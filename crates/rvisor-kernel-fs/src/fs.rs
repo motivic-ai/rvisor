@@ -194,9 +194,23 @@ pub struct BackingMetaExtra {
     pub evictable: Option<bool>,
 }
 
+/// Capacity and use of a filesystem as `statfs(2)` reports it; all zero for a
+/// filesystem with no limits (Linux `tmpfs` mounted with `size=0` reports the same).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FsUsage {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub total_inodes: u64,
+    pub free_inodes: u64,
+}
+
 /// Optional read-through backing store / inode-cleanup hook (used by `F2`
 /// extentfs / image mounts, `MemFs`, `AttrTree`, `ProcFs`, and evictable-cache tests).
 pub trait FsBacking: Send + Sync {
+    fn usage(&self) -> FsUsage {
+        FsUsage::default()
+    }
+
     /// Returns `true` if [`Self::lookup`] can materialize entries absent from the
     /// in-memory dentry cache (e.g., lazy read-through image / extent filesystems).
     ///
@@ -676,10 +690,11 @@ impl CreateInodeSpec {
     /// A `mknod(2)` FIFO, socket or device node: `mode` carries type and permissions.
     /// Character devices open as the device `rdev` names; FIFOs open a pipe.
     pub fn special(mode: u32, rdev: u64) -> Self {
-        let file_kind = if mode & S_IFMT == S_IFCHR {
-            FileKind::CHAR_DEV
-        } else {
-            FileKind::UNKNOWN
+        let file_kind = match mode & S_IFMT {
+            S_IFCHR => FileKind::CHAR_DEV,
+            crate::abi::S_IFIFO => FileKind::PIPE,
+            crate::abi::S_IFSOCK => FileKind::UNIX_SOCKET,
+            _ => FileKind::UNKNOWN,
         };
         Self {
             mode,
@@ -982,6 +997,10 @@ impl Filesystem {
     #[inline]
     pub fn alloc_next_ino(&self) -> u64 {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn usage(&self) -> FsUsage {
+        self.backing.as_ref().map(|b| b.usage()).unwrap_or_default()
     }
 
     #[inline]
@@ -2513,10 +2532,18 @@ impl Filesystem {
     ) -> Result<(), Errno> {
         validate_component_name(name)?;
         if name == b"." {
-            return Err(Errno::EINVAL);
+            return Err(if expect_dir {
+                Errno::EINVAL
+            } else {
+                Errno::EISDIR
+            });
         }
         if name == b".." {
-            return Err(Errno::ENOTEMPTY);
+            return Err(if expect_dir {
+                Errno::ENOTEMPTY
+            } else {
+                Errno::EISDIR
+            });
         }
         let name_hash = hash_name(name);
         let key_hash = hash_parent_name(parent, name_hash);

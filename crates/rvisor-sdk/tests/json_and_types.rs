@@ -225,6 +225,7 @@ fn ids_hex_and_enums_roundtrip() {
     assert_eq!(decode_hex::<2>("AbCd", "test").unwrap(), [0xab, 0xcd]);
 
     assert_eq!(parse_create_mode("create").unwrap(), CreateMode::Create);
+    assert_eq!(parse_create_mode("CLONE").unwrap(), CreateMode::Clone);
     assert_eq!(parse_create_mode("RESUME").unwrap(), CreateMode::Resume);
     assert!(parse_create_mode("other").is_err());
 
@@ -303,6 +304,34 @@ fn request_validation_and_config_errors() {
         client.create_sandbox(&resume_without_id),
         Err(Error::InvalidInput(_))
     ));
+
+    let clone_without_digest = CreateSandboxRequest::new().with_mode(CreateMode::Clone);
+    assert!(matches!(
+        client.create_sandbox(&clone_without_digest),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // SnapshotResponse JSON & KV roundtrip (both full M3 fields and legacy minimal fields).
+    let snap_full = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(
+            r#"{"job_id":"1:9","mode":"fork","snapshot_id":"ab","manifest_digest":"ab","captured_parts":3}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_full.job_id, Some(JobId::new(1, 9)));
+    assert_eq!(snap_full.mode, Some(SnapshotMode::Fork));
+    assert_eq!(snap_full.captured_parts, Some(3));
+    let snap_kv = rvisor_sdk::SnapshotResponse::from_kv_text(&snap_full.to_kv_text()).unwrap();
+    assert_eq!(snap_kv, snap_full);
+
+    let snap_legacy = rvisor_sdk::SnapshotResponse::from_json_value(
+        &parse_json(r#"{"snapshot_id":"s1","manifest_digest":"cd"}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap_legacy.job_id, None);
+    assert_eq!(snap_legacy.mode, None);
+    assert_eq!(snap_legacy.captured_parts, None);
 
     // IPv6 loopback and default port 80 URLs parse cleanly.
     assert_eq!(
@@ -470,6 +499,7 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         network_id: 9,
         port: Some(8080),
         tls_mode: Some("terminate".into()),
+        auth_mode: None,
         cert_id: None,
         directory_version: 3,
         updated_at_unix_ms: 999,
@@ -547,4 +577,68 @@ fn m5_types_roundtrip_and_path_segment_validation() {
         CustomDomainRecord::from_json_value(&dom.to_json_value()).unwrap(),
         dom
     );
+}
+
+#[test]
+fn worker_info_topology_fields_roundtrip_and_omission() {
+    use rvisor_sdk::WorkerInfo;
+
+    // All multi-region & hardware topology fields present.
+    let raw = parse_json(
+        r#"{
+            "worker_id": 42,
+            "state": "ready",
+            "endpoint": "10.0.1.5:9090",
+            "arch": "x86_64",
+            "reclaimable": false,
+            "draining": false,
+            "region_id": "us-east-1",
+            "az_id": "us-east-1a",
+            "vpc_id": "vpc-123456",
+            "cpus": 64,
+            "mem_mb": 262144,
+            "cpu_millis_total": 64000,
+            "cpu_millis_available": 48000,
+            "memory_mib_total": 262144,
+            "memory_mib_available": 200000,
+            "active_sandboxes": 3,
+            "lease_term": 7,
+            "identity": "worker-42"
+        }"#,
+    )
+    .unwrap();
+    let w = WorkerInfo::from_json_value(&raw).unwrap();
+    assert_eq!(w.worker_id, 42);
+    assert_eq!(w.region_id.as_deref(), Some("us-east-1"));
+    assert_eq!(w.az_id.as_deref(), Some("us-east-1a"));
+    assert_eq!(w.vpc_id.as_deref(), Some("vpc-123456"));
+    assert_eq!(w.cpus, Some(64));
+    assert_eq!(w.mem_mb, Some(262_144));
+
+    let rt = WorkerInfo::from_json_value(&w.to_json_value()).unwrap();
+    assert_eq!(rt, w);
+
+    // Topology fields omitted.
+    let minimal_raw = parse_json(r#"{"worker_id": 7, "state": "ready"}"#).unwrap();
+    let minimal = WorkerInfo::from_json_value(&minimal_raw).unwrap();
+    assert_eq!(minimal.region_id, None);
+    assert_eq!(minimal.az_id, None);
+    assert_eq!(minimal.vpc_id, None);
+    assert_eq!(minimal.cpus, None);
+    assert_eq!(minimal.mem_mb, None);
+    let minimal_obj = minimal.to_json_value();
+    let minimal_map = minimal_obj.as_object().unwrap();
+    for key in ["region_id", "az_id", "vpc_id", "cpus", "mem_mb"] {
+        assert!(!minimal_map.contains_key(key), "unexpected key {key}");
+    }
+
+    // Empty topology strings from membership view normalize to None.
+    let empty_raw = parse_json(
+        r#"{"worker_id": 8, "state": "ready", "region_id": "", "az_id": "", "vpc_id": ""}"#,
+    )
+    .unwrap();
+    let empty = WorkerInfo::from_json_value(&empty_raw).unwrap();
+    assert_eq!(empty.region_id, None);
+    assert_eq!(empty.az_id, None);
+    assert_eq!(empty.vpc_id, None);
 }

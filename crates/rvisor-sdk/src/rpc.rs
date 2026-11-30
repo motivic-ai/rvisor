@@ -21,7 +21,7 @@ use rvisor_rpc::{
 };
 
 use crate::error::{Error, Result};
-use crate::types::{SandboxExit, SandboxInfo, TerminateOutcome};
+use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome};
 
 const MAX_POOL_SIZE: usize = 16;
 
@@ -308,6 +308,14 @@ pub(crate) const fn to_rpc_preemption(p: PreemptionOutcome) -> edge::PreemptionO
     }
 }
 
+pub(crate) const fn to_rpc_snapshot_mode(m: SnapshotMode) -> Option<edge::SnapshotMode> {
+    match m {
+        SnapshotMode::Fork => Some(edge::SnapshotMode::Fork),
+        SnapshotMode::Stop => Some(edge::SnapshotMode::Stop),
+        SnapshotMode::Template | SnapshotMode::Pass => None,
+    }
+}
+
 const fn from_rpc_tier(t: edge::JobTier) -> JobTier {
     match t {
         edge::JobTier::OnDemand => JobTier::OnDemand,
@@ -345,6 +353,7 @@ fn placement(worker_id: u64, attempt: u32, epoch: u64) -> SandboxInfo {
     SandboxInfo {
         job_id: JobId::ZERO,
         state: String::new(),
+        runtime: None,
         worker_id: placed.then_some(worker_id),
         attempt: placed.then_some(Attempt(attempt)),
         epoch: placed.then_some(PlacementEpoch(epoch)),

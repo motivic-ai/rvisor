@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use rvisor_kernel_arch::arm64::CpuFeatures;
+use rvisor_kernel_arch::arm64::CpuFeatures as Arm64CpuFeatures;
+use rvisor_kernel_arch::x86_64::CpuFeatures as X86_64CpuFeatures;
 use rvisor_protocol::{Digest, HostArch, HostProbe};
 
 /// CLI-supplied parameters folded into the host capability probe.
@@ -48,6 +49,7 @@ pub fn probe_host(opts: &ProbeOptions) -> HostProbe {
         page_size_bytes,
         user_va_bits,
         warden_build_digest,
+        gpu_classes: Vec::new(),
     }
 }
 
@@ -275,19 +277,32 @@ fn detect_gpu_count() -> u16 {
 }
 
 /// On Linux arm64: the fingerprint of what a guest on this host is shown
-/// ([`CpuFeatures::guest_view`] of the host probe), so hosts that differ only in features hidden
-/// from guests (SVE, PAC, BTI, RNG, ...) match, and hosts whose `DCZID_EL0` / `CTR_EL0` differ
-/// (which glibc and libgcc cache, and `/proc/cpuinfo` does not show) do not. Issue #519.
+/// ([`Arm64CpuFeatures::guest_view`] of the host probe), so hosts that differ only in features
+/// hidden from guests (SVE, PAC, BTI, RNG, ...) match, and hosts whose `DCZID_EL0` / `CTR_EL0`
+/// differ (which glibc and libgcc cache, and `/proc/cpuinfo` does not show) do not. Issue #519.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
     debug_assert_eq!(arch, HostArch::Arm64);
     fingerprint_arm64_guest_view(&rvisor_kernel_platform::host_cpu_features())
 }
 
-/// Everywhere else: the first `flags` / `Features` line of `/proc/cpuinfo`. x86-64 has no guest
-/// view of its CPU on `main` yet (no `guest_view()` for `rvisor_kernel_arch::x86_64::CpuFeatures`);
-/// when it gets one, its fingerprint should hash that instead, as arm64 does (issue #519).
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+/// On Linux x86-64: the fingerprint of what a guest on this host is shown
+/// ([`X86_64CpuFeatures::guest_view`] of the host probe), so hosts that differ only in
+/// privileged, hypervisor, or unmanaged features (VMX, SMEP, SMAP, PKU, AMX, vendor string,
+/// ...) match, and hosts whose Ring-3 ISA, `XCR0`, `CLFLUSH` line size, or address widths
+/// differ do not. Issue #519.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
+    debug_assert_eq!(arch, HostArch::X86_64);
+    fingerprint_x86_64_guest_view(&rvisor_kernel_platform::host_cpu_features())
+}
+
+/// Everywhere else: the first `flags` / `Features` line of `/proc/cpuinfo` (or the host
+/// architecture name on non-Linux hosts).
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
     let mut input = Vec::with_capacity(512);
     input.push(arch as u8);
@@ -333,10 +348,10 @@ const ARM64_GUEST_VIEW_TAG: &[u8] = b"rvisor-worker/cpu-fingerprint/arm64-guest-
 /// guest is shown counts: the [`hwcap::GUEST`](rvisor_kernel_arch::arm64::hwcap::GUEST) /
 /// [`hwcap2::GUEST`](rvisor_kernel_arch::arm64::hwcap2::GUEST) bits and `DCZID_EL0` / `CTR_EL0`.
 /// Pure and portable, so it is tested on every host architecture.
-pub fn fingerprint_arm64_guest_view(features: &CpuFeatures) -> Digest {
-    // Destructured in full so a field added to `CpuFeatures` fails to compile here instead of
-    // silently staying out of the fingerprint.
-    let CpuFeatures {
+pub fn fingerprint_arm64_guest_view(features: &Arm64CpuFeatures) -> Digest {
+    // Destructured in full so a field added to `arm64::CpuFeatures` fails to compile here
+    // instead of silently staying out of the fingerprint.
+    let Arm64CpuFeatures {
         hwcap,
         hwcap2,
         id_aa64isar0,
@@ -365,6 +380,64 @@ pub fn fingerprint_arm64_guest_view(features: &CpuFeatures) -> Digest {
     }
     input.extend_from_slice(&dczid_el0.to_le_bytes());
     input.extend_from_slice(&ctr_el0.to_le_bytes());
+    sha256(&input)
+}
+
+/// Domain tag of [`fingerprint_x86_64_guest_view`]'s input; bump the version if the encoding
+/// changes. It also keeps these digests apart from the `/proc/cpuinfo` ones older workers send.
+const X86_64_GUEST_VIEW_TAG: &[u8] = b"rvisor-worker/cpu-fingerprint/x86_64-guest-view/v1\0";
+
+/// The x86-64 CPU fingerprint a worker reports in [`HostProbe::cpu_feature_fingerprint`]: SHA-256
+/// over `features.guest_view()`, each field little-endian in declaration order after a domain
+/// tag. Takes host features or a guest view alike (`guest_view` is idempotent), so only what a
+/// Ring-3 guest is shown counts: the [`cpuid_guest`](rvisor_kernel_arch::x86_64::cpuid_guest)
+/// allowlisted CPUID leaves and `XCR0`, plus `CLFLUSH` line size and address widths.
+/// Pure and portable, so it is tested on every host architecture.
+pub fn fingerprint_x86_64_guest_view(features: &X86_64CpuFeatures) -> Digest {
+    // Destructured in full so a field added to `x86_64::CpuFeatures` fails to compile here
+    // instead of silently staying out of the fingerprint.
+    let X86_64CpuFeatures {
+        vendor_id,
+        leaf1_ecx,
+        leaf1_edx,
+        leaf7_ebx,
+        leaf7_ecx,
+        leaf7_edx,
+        leaf7_1_eax,
+        ext_leaf1_ecx,
+        ext_leaf1_edx,
+        phys_addr_bits,
+        virt_addr_bits,
+        clflush_size,
+        _pad,
+        xcr0,
+        reserved,
+    } = features.guest_view();
+    let mut input =
+        Vec::with_capacity(1 + X86_64_GUEST_VIEW_TAG.len() + 12 + 8 * 4 + 4 + 8 + 2 * 8);
+    input.push(HostArch::X86_64 as u8);
+    input.extend_from_slice(X86_64_GUEST_VIEW_TAG);
+    input.extend_from_slice(&vendor_id);
+    for reg in [
+        leaf1_ecx,
+        leaf1_edx,
+        leaf7_ebx,
+        leaf7_ecx,
+        leaf7_edx,
+        leaf7_1_eax,
+        ext_leaf1_ecx,
+        ext_leaf1_edx,
+    ] {
+        input.extend_from_slice(&reg.to_le_bytes());
+    }
+    input.push(phys_addr_bits);
+    input.push(virt_addr_bits);
+    input.push(clflush_size);
+    input.push(_pad);
+    input.extend_from_slice(&xcr0.to_le_bytes());
+    for word in reserved {
+        input.extend_from_slice(&word.to_le_bytes());
+    }
     sha256(&input)
 }
 
@@ -616,11 +689,12 @@ mod tests {
     }
 
     use rvisor_kernel_arch::arm64::{hwcap, hwcap2};
+    use rvisor_kernel_arch::x86_64::cpuid_guest;
 
     /// A Neoverse-N1-like host as `host_cpu_features()` would describe it (ID registers read
     /// through `HWCAP_CPUID`), with `DCZID_EL0` = 64-byte blocks and a typical `CTR_EL0`.
-    fn n1_like_host() -> CpuFeatures {
-        CpuFeatures {
+    fn n1_like_host() -> Arm64CpuFeatures {
+        Arm64CpuFeatures {
             hwcap: hwcap::FP
                 | hwcap::ASIMD
                 | hwcap::EVTSTRM
@@ -671,14 +745,14 @@ mod tests {
             hwcap2::MOPS,
         ];
         for bit in hidden_hwcap {
-            let host = CpuFeatures {
+            let host = Arm64CpuFeatures {
                 hwcap: base.hwcap ^ bit,
                 ..base
             };
             assert_eq!(fingerprint_arm64_guest_view(&host), want, "hwcap {bit:#x}");
         }
         for bit in hidden_hwcap2 {
-            let host = CpuFeatures {
+            let host = Arm64CpuFeatures {
                 hwcap2: base.hwcap2 ^ bit,
                 ..base
             };
@@ -686,7 +760,7 @@ mod tests {
         }
         // Every hidden feature at once (a Neoverse-V1-like host with SVE, PAC, BTI, RNG), and ID
         // registers that differ (a guest is never told it may read them).
-        let v1_like = CpuFeatures {
+        let v1_like = Arm64CpuFeatures {
             hwcap: base.hwcap | !hwcap::GUEST,
             hwcap2: base.hwcap2 | !hwcap2::GUEST,
             id_aa64isar0: 0x0221_1000_1021_1120,
@@ -708,32 +782,32 @@ mod tests {
         let variants = [
             base,
             // `dc zva` block size 128 bytes instead of 64 (glibc caches it for `memset`).
-            CpuFeatures {
+            Arm64CpuFeatures {
                 dczid_el0: 0x5,
                 ..base
             },
             // `dc zva` prohibited.
-            CpuFeatures {
+            Arm64CpuFeatures {
                 dczid_el0: 0x14,
                 ..base
             },
             // Different cache-line sizes (libgcc caches them).
-            CpuFeatures {
+            Arm64CpuFeatures {
                 ctr_el0: 0x8444_8004,
                 ..base
             },
             // A shown hwcap bit missing (LSE atomics).
-            CpuFeatures {
+            Arm64CpuFeatures {
                 hwcap: base.hwcap & !hwcap::ATOMICS,
                 ..base
             },
             // A shown hwcap bit added (SHA-512).
-            CpuFeatures {
+            Arm64CpuFeatures {
                 hwcap: base.hwcap | hwcap::SHA512,
                 ..base
             },
             // A shown hwcap2 bit added (BF16).
-            CpuFeatures {
+            Arm64CpuFeatures {
                 hwcap2: base.hwcap2 | hwcap2::BF16,
                 ..base
             },
@@ -773,6 +847,261 @@ mod tests {
         assert_eq!(
             probe.cpu_feature_fingerprint,
             fingerprint_arm64_guest_view(&host)
+        );
+    }
+
+    /// A Skylake-like x86-64 host as `host_cpu_features()` would describe it, with AVX2 +
+    /// XSAVE/OSXSAVE + 64-byte `CLFLUSH` line + 46-bit physical / 48-bit virtual addresses and
+    /// typical host-only privileged/hypervisor bits set.
+    fn skylake_like_host() -> X86_64CpuFeatures {
+        X86_64CpuFeatures {
+            vendor_id: *b"GenuineIntel",
+            leaf1_ecx: cpuid_guest::LEAF1_ECX | (1 << 5) | (1 << 21) | (1 << 31),
+            leaf1_edx: cpuid_guest::LEAF1_EDX | (1 << 9) | (1 << 12) | (1 << 16),
+            leaf7_ebx: (1 << 0)
+                | (1 << 3)
+                | (1 << 5)
+                | (1 << 8)
+                | (1 << 9)
+                | (1 << 18)
+                | (1 << 19)
+                | (1 << 23)
+                | (1 << 7)
+                | (1 << 10)
+                | (1 << 20),
+            leaf7_ecx: (1 << 2) | (1 << 3) | (1 << 4),
+            leaf7_edx: (1 << 10) | (1 << 26),
+            leaf7_1_eax: 1 << 21,
+            ext_leaf1_ecx: (1 << 0) | (1 << 5) | (1 << 8) | (1 << 2),
+            ext_leaf1_edx: cpuid_guest::EXT_LEAF1_EDX | (1 << 26),
+            phys_addr_bits: 46,
+            virt_addr_bits: 48,
+            clflush_size: 8,
+            _pad: 0,
+            xcr0: 0x7 | (1 << 9),
+            reserved: [0; 2],
+        }
+    }
+
+    #[test]
+    fn x86_64_fingerprint_ignores_features_hidden_from_guests() {
+        let base = skylake_like_host();
+        let want = fingerprint_x86_64_guest_view(&base);
+        assert_ne!(want, [0u8; 32]);
+        assert_eq!(fingerprint_x86_64_guest_view(&base), want);
+
+        // Individual hidden bits across every leaf and XCR0.
+        for bit in [1u32 << 5, 1 << 6, 1 << 21, 1 << 31] {
+            let host = X86_64CpuFeatures {
+                leaf1_ecx: base.leaf1_ecx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf1_ecx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 9, 1 << 12, 1 << 16] {
+            let host = X86_64CpuFeatures {
+                leaf1_edx: base.leaf1_edx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf1_edx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 2, 1 << 7, 1 << 10, 1 << 20] {
+            let host = X86_64CpuFeatures {
+                leaf7_ebx: base.leaf7_ebx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf7_ebx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 2, 1 << 3, 1 << 4, 1 << 16] {
+            let host = X86_64CpuFeatures {
+                leaf7_ecx: base.leaf7_ecx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf7_ecx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 10, 1 << 24, 1 << 26] {
+            let host = X86_64CpuFeatures {
+                leaf7_edx: base.leaf7_edx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf7_edx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 21, 1 << 31] {
+            let host = X86_64CpuFeatures {
+                leaf7_1_eax: base.leaf7_1_eax ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "leaf7_1_eax {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 2, 1 << 12] {
+            let host = X86_64CpuFeatures {
+                ext_leaf1_ecx: base.ext_leaf1_ecx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "ext_leaf1_ecx {bit:#x}"
+            );
+        }
+        for bit in [1u32 << 26, 1 << 30] {
+            let host = X86_64CpuFeatures {
+                ext_leaf1_edx: base.ext_leaf1_edx ^ bit,
+                ..base
+            };
+            assert_eq!(
+                fingerprint_x86_64_guest_view(&host),
+                want,
+                "ext_leaf1_edx {bit:#x}"
+            );
+        }
+        for bit in [1u64 << 9, 1 << 18] {
+            let host = X86_64CpuFeatures {
+                xcr0: base.xcr0 ^ bit,
+                ..base
+            };
+            assert_eq!(fingerprint_x86_64_guest_view(&host), want, "xcr0 {bit:#x}");
+        }
+
+        // Every hidden bit at once, plus different vendor string, _pad, and reserved words.
+        let amd_with_all_hidden = X86_64CpuFeatures {
+            vendor_id: *b"AuthenticAMD",
+            leaf1_ecx: base.leaf1_ecx | !cpuid_guest::LEAF1_ECX,
+            leaf1_edx: base.leaf1_edx | !cpuid_guest::LEAF1_EDX,
+            leaf7_ebx: base.leaf7_ebx | !cpuid_guest::LEAF7_EBX,
+            leaf7_ecx: base.leaf7_ecx | !cpuid_guest::LEAF7_ECX,
+            leaf7_edx: base.leaf7_edx | !cpuid_guest::LEAF7_EDX,
+            leaf7_1_eax: base.leaf7_1_eax | !cpuid_guest::LEAF7_1_EAX,
+            ext_leaf1_ecx: base.ext_leaf1_ecx | !cpuid_guest::EXT_LEAF1_ECX,
+            ext_leaf1_edx: base.ext_leaf1_edx | !cpuid_guest::EXT_LEAF1_EDX,
+            _pad: 0xff,
+            xcr0: base.xcr0 | !cpuid_guest::XCR0,
+            reserved: [0xdead_beef, 0xcafe_babe],
+            ..base
+        };
+        assert_eq!(fingerprint_x86_64_guest_view(&amd_with_all_hidden), want);
+        // Host features and the guest view of them fingerprint the same.
+        assert_eq!(fingerprint_x86_64_guest_view(&base.guest_view()), want);
+    }
+
+    #[test]
+    fn x86_64_fingerprint_tracks_everything_a_guest_is_shown() {
+        let base = skylake_like_host();
+        let variants = [
+            base,
+            // SSE4.2 removed.
+            X86_64CpuFeatures {
+                leaf1_ecx: base.leaf1_ecx & !(1 << 20),
+                ..base
+            },
+            // AVX removed (also clears AVX-dependent bits and XCR0.YMM).
+            X86_64CpuFeatures {
+                leaf1_ecx: base.leaf1_ecx & !cpuid_guest::LEAF1_ECX_AVX,
+                ..base
+            },
+            // AVX2 removed.
+            X86_64CpuFeatures {
+                leaf7_ebx: base.leaf7_ebx & !(1 << 5),
+                ..base
+            },
+            // OSXSAVE removed (clears XCR0 and AVX/AVX-512 bits).
+            X86_64CpuFeatures {
+                leaf1_ecx: base.leaf1_ecx & !cpuid_guest::LEAF1_ECX_OSXSAVE,
+                ..base
+            },
+            // AVX-512F + AVX-512 XCR0 components added.
+            X86_64CpuFeatures {
+                leaf7_ebx: base.leaf7_ebx | (1 << 16),
+                xcr0: base.xcr0 | (1 << 5) | (1 << 6) | (1 << 7),
+                ..base
+            },
+            // VAES added in leaf 7 ECX.
+            X86_64CpuFeatures {
+                leaf7_ecx: base.leaf7_ecx | (1 << 9),
+                ..base
+            },
+            // RDTSCP removed in extended leaf 1 EDX.
+            X86_64CpuFeatures {
+                ext_leaf1_edx: base.ext_leaf1_edx & !(1 << 27),
+                ..base
+            },
+            // Different CLFLUSH line size (128 bytes instead of 64).
+            X86_64CpuFeatures {
+                clflush_size: 16,
+                ..base
+            },
+            // Different physical address width.
+            X86_64CpuFeatures {
+                phys_addr_bits: 48,
+                ..base
+            },
+            // Different virtual address width (5-level paging).
+            X86_64CpuFeatures {
+                virt_addr_bits: 57,
+                ..base
+            },
+        ];
+        let digests: Vec<Digest> = variants.iter().map(fingerprint_x86_64_guest_view).collect();
+        for i in 0..digests.len() {
+            assert_ne!(digests[i], [0u8; 32]);
+            for j in i + 1..digests.len() {
+                assert_ne!(digests[i], digests[j], "variants {i} and {j} collide");
+            }
+        }
+    }
+
+    /// Pins the byte encoding (tag, little-endian fields in declaration order): the digest is
+    /// the same on every host, whatever its endianness. Expected value computed independently
+    /// (Python `hashlib.sha256`).
+    #[test]
+    fn x86_64_fingerprint_encoding_is_pinned() {
+        let digest = fingerprint_x86_64_guest_view(&skylake_like_host());
+        assert_eq!(digest, X86_64_SKYLAKE_LIKE_DIGEST);
+    }
+
+    const X86_64_SKYLAKE_LIKE_DIGEST: Digest = [
+        0xed, 0xf1, 0xdd, 0xf0, 0x31, 0xaf, 0xc8, 0x2c, 0x3d, 0x98, 0xbe, 0xa7, 0x1f, 0xe2, 0x3e,
+        0x70, 0xc2, 0xfc, 0x96, 0xe5, 0xfc, 0xbb, 0x77, 0xf2, 0x64, 0x3d, 0xce, 0xa8, 0x78, 0x91,
+        0xd6, 0xc6,
+    ];
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn x86_64_probe_reports_the_guest_view_fingerprint() {
+        let host = rvisor_kernel_platform::host_cpu_features();
+        let probe = probe_host(&ProbeOptions {
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            warden_bin: PathBuf::from("/nonexistent/rvisor-warden"),
+        });
+        assert_ne!(probe.cpu_feature_fingerprint, [0u8; 32]);
+        assert_eq!(
+            probe.cpu_feature_fingerprint,
+            fingerprint_x86_64_guest_view(&host)
         );
     }
 }

@@ -26,6 +26,16 @@ pub const DEFAULT_LOCK_TTL_MS: u64 = 30_000;
 /// Single fixed resource key used inside each per-object [`LeaseEngine`].
 const LOCK_RESOURCE: &str = "lock";
 
+/// Why an acquire found the lock closed: `Draining` when the server is shutting down,
+/// `Cancelled` when the lock itself went away (deleted, reaped, replaced by a snapshot).
+fn closed_error(shutdown: &AtomicBool) -> DataError {
+    if shutdown.load(Ordering::Relaxed) {
+        DataError::Draining("server is shutting down".into())
+    } else {
+        DataError::Cancelled("lock closed during acquire wait".into())
+    }
+}
+
 /// Sentinel holder identifier used exclusively for non-mutating contention probes.
 const PROBE_HOLDER: &str = "__probe__";
 
@@ -489,9 +499,7 @@ impl LockObject {
 
         let result = loop {
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -517,9 +525,7 @@ impl LockObject {
             g = next_g;
             // Check closed, shutdown, and cancel BEFORE attempting try_acquire after wakeup!
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -556,7 +562,7 @@ impl LockObject {
         validate_holder(holder_id)?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed || shutdown.load(Ordering::Relaxed) {
-            return Err(DataError::Draining("lock closed".into()));
+            return Err(closed_error(shutdown));
         }
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -588,9 +594,7 @@ impl LockObject {
 
         let result = loop {
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -623,9 +627,7 @@ impl LockObject {
             g = next_g;
             // Check closed, shutdown, and cancel IMMEDIATELY after wakeup before returning retryable!
             if g.closed || shutdown.load(Ordering::Relaxed) {
-                break Err(DataError::Draining(
-                    "lock closed during acquire wait".into(),
-                ));
+                break Err(closed_error(shutdown));
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break Err(DataError::Cancelled("lock acquire cancelled".into()));
@@ -871,6 +873,12 @@ impl LockObject {
         g.engine.on_leader_change(new_term, now_ms)
     }
 
+    /// Estimate the serialized byte size produced by [`Self::encode_snapshot`].
+    pub fn estimated_snapshot_bytes(&self) -> usize {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        128usize.saturating_add(g.engine.active_lease_count().saturating_mul(96))
+    }
+
     /// Encode a canonical deterministic binary snapshot directly from [`LeaseEngine::encode_snapshot`].
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -932,5 +940,28 @@ impl LockObject {
         now_ms: u64,
     ) -> Result<u32, DataError> {
         self.commit_release(holder_id, fencing_token, now_ms)
+    }
+
+    /// Force-release all active leases held by `(holder_id, fencing_token)` (used when an owning
+    /// session is closed, expires, or is revoked by a higher placement epoch), preserving strict
+    /// fencing-token monotonicity and waking any blocked waiters.
+    pub fn force_release_holder(&self, holder_id: &str, fencing_token: u64, now_ms: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released_any = false;
+        while let Ok(outcome) = g.engine.release(
+            LOCK_RESOURCE,
+            holder_id,
+            FencingToken(fencing_token),
+            now_ms,
+        ) {
+            released_any = true;
+            if outcome.fully_released {
+                break;
+            }
+        }
+        if released_any && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+        released_any
     }
 }

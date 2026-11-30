@@ -4,7 +4,9 @@
 //! opens the host node in the broker ([`FileOps::on_open`]), `ioctl` copies its
 //! parameter block through the caller's guest memory
 //! ([`FileOps::ioctl_with_memory`]), and the last close of the open file
-//! description releases the broker descriptor ([`FileOps::release`]).
+//! description releases the broker descriptor ([`FileOps::release`]) once no guest
+//! mapping of it is left. `mmap` ([`FileOps::mmap`], with a [`DeviceRegistry`]) hands the
+//! platform a duplicate of the broker descriptor to map in the stub at the guest address.
 //! Guest-visible device numbers are virtual (`nvidia0..N`, fixed majors).
 //!
 //! Blocking `poll`/`select` and `epoll` on NVIDIA files: readiness is the broker's poll
@@ -23,15 +25,24 @@
 //! them always ready (`DEFAULT_POLLMASK`, `/dev/nvidia-uvm` here) and `epoll_ctl(ADD)`
 //! fails with `EPERM`; the broker never arms `/dev/nvidia-uvm` (its own `epoll` would refuse it).
 
+use std::collections::BTreeMap;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED};
+use rvisor_kernel_core::CacheMode;
+#[cfg(target_os = "linux")]
+use rvisor_kernel_fs::DeviceIo;
 use rvisor_kernel_fs::{
-    CreateInodeSpec, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo, IoctlFileContext,
-    O_ACCMODE, OpenFlags, PollEvents, ReadinessListener, Stat, Vfs, makedev,
+    CreateInodeSpec, DeviceMapping, FileKind, FileOpContext, FileOps, Filesystem, GuestMemoryIo,
+    IoctlFileContext, MmapRequest, O_ACCMODE, OpenFlags, PollEvents, ReadinessListener, Stat, Vfs,
+    makedev,
 };
 use rvisor_kernel_table::RegisteredThread;
 
@@ -60,8 +71,19 @@ const NVIDIA_POLL_EVENTS: u32 = PollEvents::IN.0 | PollEvents::PRI.0;
 /// Linux `DEFAULT_POLLMASK` (`POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM`) for files without `.poll`.
 const DEFAULT_POLLMASK: PollEvents = PollEvents(0x0145);
 
+/// Host descriptors the platform may map into a guest (`MapSource::Device`). The warden
+/// backs it with its `PtracePlatform`'s `BackingRegistry::register_device` /
+/// `unregister_device`.
+pub trait DeviceRegistry: Send + Sync {
+    /// Take `fd` and return the `device_id` naming it.
+    fn register(&self, fd: OwnedFd) -> Result<u32, Errno>;
+    /// Forget `device_id` (called once no guest mapping of it is left).
+    fn unregister(&self, device_id: u32);
+}
+
 /// Register [`NVIDIA_FILE_KIND`] in `vfs` and create `nvidiactl`, `nvidia-uvm`,
-/// and `nvidia0..N` (one per assigned GPU) in `dev`, the sandbox's devfs.
+/// and `nvidia0..N` (one per assigned GPU) in `dev`, the sandbox's devfs. A guest
+/// `mmap` of these files is `ENODEV`; [`install_nvidia_devices_mappable`] allows it.
 /// Starts the readiness thread when the broker sends poll notifications (at most once per
 /// proxy: the transport refuses a second notifier).
 pub fn install_nvidia_devices<B: BrokerTransport + 'static>(
@@ -69,6 +91,28 @@ pub fn install_nvidia_devices<B: BrokerTransport + 'static>(
     thread: &RegisteredThread,
     dev: &Filesystem,
     proxy: Arc<NvidiaProxy<B>>,
+) -> Result<Arc<NvidiaDeviceFile<B>>, Errno> {
+    install(vfs, thread, dev, proxy, None)
+}
+
+/// [`install_nvidia_devices`] with guest `mmap` of the device files, each mapping a
+/// broker descriptor registered in `registry`.
+pub fn install_nvidia_devices_mappable<B: BrokerTransport + 'static>(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    dev: &Filesystem,
+    proxy: Arc<NvidiaProxy<B>>,
+    registry: Arc<dyn DeviceRegistry>,
+) -> Result<Arc<NvidiaDeviceFile<B>>, Errno> {
+    install(vfs, thread, dev, proxy, Some(registry))
+}
+
+fn install<B: BrokerTransport + 'static>(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    dev: &Filesystem,
+    proxy: Arc<NvidiaProxy<B>>,
+    registry: Option<Arc<dyn DeviceRegistry>>,
 ) -> Result<Arc<NvidiaDeviceFile<B>>, Errno> {
     let gpus = proxy.assigned_gpus().len() as u32;
     let notifier = proxy
@@ -80,7 +124,12 @@ pub fn install_nvidia_devices<B: BrokerTransport + 'static>(
         .map(spawn_poll_waker)
         .transpose()
         .map_err(|_| Errno::EAGAIN)?;
-    let file = Arc::new(NvidiaDeviceFile { proxy, waiters });
+    let file = Arc::new(NvidiaDeviceFile {
+        proxy,
+        waiters,
+        registry,
+        leases: Mutex::new(BTreeMap::new()),
+    });
     vfs.register_file_ops(NVIDIA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
     let ctl = makedev(NVIDIA_MAJOR, NVIDIA_CTL_MINOR);
     add_node(thread, dev, b"nvidiactl", ctl, NVIDIA_FILE_KIND, NODE_CTL)?;
@@ -204,12 +253,17 @@ fn add_node(
 
 /// NVIDIA device file: one broker descriptor per open file description,
 /// keyed by its [`GuestFd`] side-table id in `backend_id`; the node tag sits in `backend_aux`.
-pub struct NvidiaDeviceFile<B: BrokerTransport> {
+/// The descriptor is closed when the file is released and its last mapping is gone, as a
+/// Linux `vma` keeps its file open.
+pub struct NvidiaDeviceFile<B: BrokerTransport + 'static> {
     proxy: Arc<NvidiaProxy<B>>,
     waiters: Option<Arc<PollWaiters>>,
+    registry: Option<Arc<dyn DeviceRegistry>>,
+    /// The open files' share of each broker descriptor; every mapping holds another.
+    leases: Mutex<BTreeMap<u32, Arc<FdLease<B>>>>,
 }
 
-impl<B: BrokerTransport> NvidiaDeviceFile<B> {
+impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
     /// Number of registered `poll`/`epoll` waiters (for teardown checks).
     pub fn poll_waiter_count(&self) -> usize {
         self.waiters.as_ref().map_or(0, |w| w.len())
@@ -221,7 +275,87 @@ impl<B: BrokerTransport> NvidiaDeviceFile<B> {
     }
 }
 
-impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
+struct FdLease<B: BrokerTransport> {
+    proxy: Arc<NvidiaProxy<B>>,
+    fd: GuestFd,
+}
+
+impl<B: BrokerTransport> Drop for FdLease<B> {
+    fn drop(&mut self) {
+        let _ = self.proxy.close_fd(self.fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GpuDeviceIo(rvisor_warden_gpuio::DeviceMemoryView);
+
+#[cfg(target_os = "linux")]
+impl DeviceIo for GpuDeviceIo {
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
+        self.0.read(offset, dst)
+    }
+
+    fn write(&self, offset: u64, src: &[u8]) -> Result<usize, i32> {
+        self.0.write(offset, src)
+    }
+}
+
+/// Best-effort warden-side `MAP_SHARED` view of an exported frontend GPU device descriptor
+/// for fault-tolerant `copy_in` / `copy_out`. Returns `None` if the warden cannot map the
+/// range (e.g. a non-readable BAR) so the guest `mmap` itself still succeeds.
+#[cfg(target_os = "linux")]
+fn map_warden_device_io(
+    fd: &OwnedFd,
+    offset: u64,
+    len: u64,
+    page_size: u64,
+    may_write: bool,
+) -> Option<Arc<dyn DeviceIo>> {
+    let map_len = usize::try_from(len.div_ceil(page_size).checked_mul(page_size)?).ok()?;
+    let view =
+        rvisor_warden_gpuio::DeviceMemoryView::map(fd.as_fd(), offset, map_len, may_write, None)
+            .or_else(|_| {
+                if may_write {
+                    rvisor_warden_gpuio::DeviceMemoryView::map(
+                        fd.as_fd(),
+                        offset,
+                        map_len,
+                        false,
+                        None,
+                    )
+                } else {
+                    Err(0)
+                }
+            })
+            .ok()?;
+    Some(Arc::new(GpuDeviceIo(view)))
+}
+
+/// One guest mapping's hold: unregisters the device, then lets the lease go.
+struct MappingHold<B: BrokerTransport> {
+    registry: Arc<dyn DeviceRegistry>,
+    device_id: u32,
+    _lease: Arc<FdLease<B>>,
+}
+
+impl<B: BrokerTransport> Drop for MappingHold<B> {
+    fn drop(&mut self) {
+        self.registry.unregister(self.device_id);
+    }
+}
+
+impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
+    fn drop_lease(&self, backend_id: u64) {
+        let lease = self.lock_leases().remove(&(backend_id as u32));
+        drop(lease);
+    }
+
+    fn lock_leases(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Arc<FdLease<B>>>> {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
     fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
         Err(Errno::EINVAL)
     }
@@ -257,17 +391,90 @@ impl<B: BrokerTransport> FileOps for NvidiaDeviceFile<B> {
             let _ = self.proxy.close_fd(guest_fd);
             return Err(passthrough_errno(&e));
         }
+        let lease = Arc::new(FdLease {
+            proxy: Arc::clone(&self.proxy),
+            fd: guest_fd,
+        });
+        self.lock_leases().insert(guest_fd.0, lease);
         Ok((u64::from(guest_fd.0), node))
     }
 
     fn abort_open(&self, _thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {
-        let _ = self.proxy.close_fd(GuestFd(backend_id as u32));
+        self.drop_lease(backend_id);
     }
 
     fn release(&self, ctx: &FileOpContext<'_>) {
         if !ctx.flags.contains(OpenFlags::PATH) {
-            let _ = self.proxy.close_fd(GuestFd(ctx.backend_id as u32));
+            self.drop_lease(ctx.backend_id);
         }
+    }
+
+    /// gVisor `frontend_mmap.go` / `uvm_mmap.go`, with the checks the driver makes done
+    /// here: a frontend file maps only the mmap context its own `NV_ESC_RM_MAP_MEMORY`
+    /// (or mapped `NV_ESC_RM_ALLOC_MEMORY`) created, at offset 0 and that length
+    /// (`nvidia_mmap_helper`); `/dev/nvidia-uvm` only at address == offset.
+    fn mmap(&self, ctx: &FileOpContext<'_>, req: &MmapRequest) -> Result<DeviceMapping, Errno> {
+        let registry = self.registry.as_ref().ok_or(Errno::ENODEV)?;
+        if req.flags & MAP_SHARED == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let guest_fd = GuestFd(ctx.backend_id as u32);
+        if ctx.backend_aux == NODE_UVM {
+            let fixed = req.flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+            if !fixed || req.addr != req.offset {
+                return Err(Errno::EINVAL);
+            }
+        } else {
+            let pages = |n: u64| n.div_ceil(req.page_size);
+            let len = self.proxy.mmap_length(guest_fd).ok_or(Errno::EINVAL)?;
+            if req.offset != 0 || pages(req.len) != pages(len) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let lease = self
+            .lock_leases()
+            .get(&guest_fd.0)
+            .cloned()
+            .ok_or(Errno::EBADF)?;
+        let passthrough = self.proxy.passthrough();
+        let entry = passthrough.lookup_fd(guest_fd).ok_or(Errno::EBADF)?;
+        let fd = passthrough
+            .broker()
+            .export_device_fd(entry.broker_fd)
+            .map_err(|e| passthrough_errno(&e))?;
+        #[cfg(target_os = "linux")]
+        let io = if ctx.backend_aux == NODE_UVM {
+            // Do not map `/dev/nvidia-uvm` in the warden: on real R580 hardware (recorded
+            // in `crates/rvisor-warden-gpu/BENCHMARKS.md`), `nvidia-uvm` rejects a second
+            // process mapping the same VA range with `EADDRINUSE`, which would cause the
+            // guest stub's `Platform::map` of `/dev/nvidia-uvm` to fail. Frontend nodes
+            // (`nvidiactl` / `nvidia<N>`) permit multi-process `mmap` (per `q3`).
+            None
+        } else {
+            map_warden_device_io(
+                &fd,
+                req.offset,
+                req.len,
+                req.page_size,
+                ctx.flags.is_writable(),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let io = None;
+        let device_id = registry.register(fd)?;
+        Ok(DeviceMapping {
+            device_id,
+            offset: req.offset,
+            // Not applied by the platform: the driver's own `mmap` picks the caching.
+            cache_mode: CacheMode::Uncached,
+            path: None,
+            io,
+            hold: Arc::new(MappingHold {
+                registry: Arc::clone(registry),
+                device_id,
+                _lease: lease,
+            }),
+        })
     }
 
     fn ioctl_with_memory(

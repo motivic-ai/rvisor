@@ -6,7 +6,8 @@ use rvisor_protocol::{HostArch, HostProbe, JoinRequest, JoinResponse, LeaseTerm,
 use crate::error::{RpcErrorCode, RpcErrorInfo};
 use crate::types::{
     DepartureReason, GroupId, GroupKind, Locality, MAX_GROUP_REPLICAS, MembershipEvent,
-    ReplicaEndpoint, ReplicaRole, WorkerRecord, WorkerStatus,
+    RegionState, RegionStatusEvent, RegionStatusRecord, ReplicaEndpoint, ReplicaRole, WorkerRecord,
+    WorkerStatus,
 };
 
 /// Upper bound on upfront `Vec::with_capacity` when decoding untrusted counts.
@@ -157,6 +158,37 @@ pub(crate) fn put_replicas(
     Ok(())
 }
 
+pub(crate) fn put_region_status_record(
+    out: &mut Vec<u8>,
+    rec: &RegionStatusRecord,
+) -> Result<(), WireError> {
+    put_str(out, &rec.region_id, "region_status.region_id")?;
+    out.push(rec.state.as_u8());
+    put_u64(out, rec.epoch);
+    put_u64(out, rec.updated_at_unix_ms);
+    put_str(out, &rec.reason, "region_status.reason")?;
+    Ok(())
+}
+
+pub(crate) fn put_region_status_event(
+    out: &mut Vec<u8>,
+    ev: &RegionStatusEvent,
+) -> Result<(), WireError> {
+    put_str(out, &ev.region_id, "region_status_event.region_id")?;
+    match ev.previous_state {
+        None => out.push(0),
+        Some(st) => {
+            out.push(1);
+            out.push(st.as_u8());
+        }
+    }
+    out.push(ev.state.as_u8());
+    put_u64(out, ev.epoch);
+    put_u64(out, ev.updated_at_unix_ms);
+    put_str(out, &ev.reason, "region_status_event.reason")?;
+    Ok(())
+}
+
 pub(crate) fn put_membership_event(
     out: &mut Vec<u8>,
     ev: &MembershipEvent,
@@ -190,6 +222,10 @@ pub(crate) fn put_membership_event(
             out.push(4);
             put_group_id(out, *group_id);
             put_replicas(out, replicas)?;
+        }
+        MembershipEvent::RegionStatusChanged(ev) => {
+            out.push(5);
+            put_region_status_event(out, ev)?;
         }
     }
     Ok(())
@@ -332,6 +368,7 @@ impl<'a> Cursor<'a> {
             page_size_bytes,
             user_va_bits,
             warden_build_digest,
+            gpu_classes: Vec::new(),
         })
     }
 
@@ -440,6 +477,42 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
+    pub(crate) fn get_region_status_record(&mut self) -> Result<RegionStatusRecord, WireError> {
+        Ok(RegionStatusRecord {
+            region_id: self.get_str("region_status.region_id")?,
+            state: RegionState::from_u8(self.get_u8()?)?,
+            epoch: self.get_u64()?,
+            updated_at_unix_ms: self.get_u64()?,
+            reason: self.get_str("region_status.reason")?,
+        })
+    }
+
+    pub(crate) fn get_region_status_event(&mut self) -> Result<RegionStatusEvent, WireError> {
+        let region_id = self.get_str("region_status_event.region_id")?;
+        let previous_state = match self.get_u8()? {
+            0 => None,
+            1 => Some(RegionState::from_u8(self.get_u8()?)?),
+            v => {
+                return Err(WireError::InvalidDiscriminant {
+                    field: "region_status_event.previous_state",
+                    value: u64::from(v),
+                });
+            }
+        };
+        let state = RegionState::from_u8(self.get_u8()?)?;
+        let epoch = self.get_u64()?;
+        let updated_at_unix_ms = self.get_u64()?;
+        let reason = self.get_str("region_status_event.reason")?;
+        Ok(RegionStatusEvent {
+            region_id,
+            previous_state,
+            state,
+            epoch,
+            updated_at_unix_ms,
+            reason,
+        })
+    }
+
     pub(crate) fn get_membership_event(&mut self) -> Result<MembershipEvent, WireError> {
         match self.get_u8()? {
             1 => Ok(MembershipEvent::WorkerJoined(self.get_worker_record()?)),
@@ -457,6 +530,9 @@ impl<'a> Cursor<'a> {
                 group_id: self.get_group_id()?,
                 replicas: self.get_replicas()?,
             }),
+            5 => Ok(MembershipEvent::RegionStatusChanged(
+                self.get_region_status_event()?,
+            )),
             v => Err(WireError::InvalidDiscriminant {
                 field: "membership.event",
                 value: u64::from(v),

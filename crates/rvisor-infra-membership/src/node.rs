@@ -19,11 +19,13 @@ use crate::error::MembershipError;
 use crate::events::{EventHub, EventSubscription};
 use crate::state_machine::{
     MembershipCommand, MembershipStateMachine, decode_empty_ok_reply, decode_expire_reply,
-    decode_join_reply, decode_renew_reply, decode_worker_record_reply, validate_replicas,
+    decode_join_reply, decode_region_status_reply, decode_renew_reply, decode_worker_record_reply,
+    validate_replicas,
 };
 use crate::types::{
-    DepartureReason, GroupId, JoinOutcome, Locality, MembershipConfig, RenewLeaseOutcome,
-    ReplicaEndpoint, WorkerRecord,
+    DepartureReason, GroupId, JoinOutcome, Locality, MembershipConfig, RegionState,
+    RegionStatusRecord, RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord, validate_region_id,
+    validate_region_reason,
 };
 
 /// Replicated worker membership service replica backed by Multi-Raft.
@@ -450,6 +452,79 @@ impl MembershipNode {
         let region = region_id.into();
         self.node
             .linearizable_query(move |sm| sm.is_region_empty(&region))
+            .map_err(MembershipError::from)
+    }
+
+    /// Replicate a regional health / blackout status transition through Raft and
+    /// immediately broadcast [`crate::MembershipEvent::RegionStatusChanged`] to all
+    /// subscribed edges, API servers, and autoscalers.
+    ///
+    /// First registration for an unknown `region_id` accepts any [`RegionState`] at
+    /// `epoch = 1`. Subsequent transitions must satisfy [`RegionState::can_transition_to`]
+    /// (so `Blackout -> Healthy` is always gated through `Recovering`). Passing
+    /// `expected_epoch = Some(e)` performs optimistic CAS fencing against the region's
+    /// current epoch (`0` when absent).
+    pub fn update_region_status(
+        &self,
+        region_id: impl Into<String>,
+        state: RegionState,
+        expected_epoch: Option<u64>,
+        updated_at_unix_ms: u64,
+        reason: impl Into<String>,
+    ) -> Result<RegionStatusRecord, MembershipError> {
+        let region_id = region_id.into();
+        let reason = reason.into();
+        if let Err(msg) = validate_region_id(&region_id) {
+            return Err(MembershipError::InvalidRequest(msg.into()));
+        }
+        if let Err(msg) = validate_region_reason(&reason) {
+            return Err(MembershipError::InvalidRequest(msg.into()));
+        }
+        let payload = MembershipCommand::UpdateRegionStatus {
+            region_id,
+            state,
+            expected_epoch,
+            updated_at_unix_ms,
+            reason,
+        }
+        .encode()?;
+        let receipt = self.node.propose(payload)?;
+        decode_region_status_reply(&receipt.response)
+    }
+
+    /// Linearizable lookup of the replicated health / blackout status for `region_id`.
+    pub fn get_region_status(
+        &self,
+        region_id: &str,
+    ) -> Result<Option<RegionStatusRecord>, MembershipError> {
+        let region = region_id.to_owned();
+        self.node
+            .linearizable_query(move |sm| sm.get_region_status(&region).cloned())
+            .map_err(MembershipError::from)
+    }
+
+    /// Local lookup of `region_id`'s applied health / blackout status without requiring leadership.
+    pub fn get_region_status_local(
+        &self,
+        region_id: &str,
+    ) -> Result<Option<RegionStatusRecord>, MembershipError> {
+        let region = region_id.to_owned();
+        self.node
+            .query_state(move |sm| sm.get_region_status(&region).cloned())
+            .map_err(MembershipError::from)
+    }
+
+    /// Linearizable list of all replicated region status records in deterministic `region_id` order.
+    pub fn list_region_statuses(&self) -> Result<Vec<RegionStatusRecord>, MembershipError> {
+        self.node
+            .linearizable_query(MembershipStateMachine::list_region_statuses)
+            .map_err(MembershipError::from)
+    }
+
+    /// Local list of all applied region status records on this replica without requiring leadership.
+    pub fn list_region_statuses_local(&self) -> Result<Vec<RegionStatusRecord>, MembershipError> {
+        self.node
+            .query_state(MembershipStateMachine::list_region_statuses)
             .map_err(MembershipError::from)
     }
 

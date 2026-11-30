@@ -15,7 +15,7 @@ use rvisor_kernel_core::HostError;
 use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitEntry, WaitQueue};
 use rvisor_kernel_fs::{
     EpollEvent, EpollWaitOutcome, FdTable, FileKind, OpenFlags, PATH_MAX, PathHandle, PinnedFile,
-    PollEvents, PollFd, PollOutcome, S_ALLPERMS, Vfs,
+    PollEvents, PollFd, PollOutcome, S_ALLPERMS, SelectReady, Vfs,
 };
 use rvisor_kernel_net::abi::PeerCredentials;
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -732,14 +732,14 @@ pub(crate) fn openat_impl(
 /// Convert a Linux millisecond `timeout` (`< 0` infinite, `== 0` immediate, `> 0` relative)
 /// into an optional [`Deadline`].
 #[inline]
-pub(crate) fn millis_to_deadline(timeout_ms: i32) -> Option<Deadline> {
+pub(crate) fn millis_to_deadline(tasks: &TaskTables, timeout_ms: i32) -> Option<Deadline> {
     if timeout_ms < 0 {
         None
     } else if timeout_ms == 0 {
         Some(Deadline::new(ClockId::Monotonic, 0))
     } else {
         let ns = (timeout_ms as u64).saturating_mul(1_000_000);
-        Some(ClockId::Monotonic.deadline_after(ns))
+        Some(tasks.clock_rebase().deadline_after(ClockId::Monotonic, ns))
     }
 }
 
@@ -778,8 +778,8 @@ pub(crate) fn epoll_wait_impl(
     }
 
     let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
-    let deadline =
-        resumed_restart_deadline(ctx, current_pc).or_else(|| millis_to_deadline(timeout_ms));
+    let deadline = resumed_restart_deadline(ctx, current_pc)
+        .or_else(|| millis_to_deadline(ctx.tasks, timeout_ms));
 
     let installed_sigmask = if sigmask_ptr != 0 {
         if sigsetsize != 8 {
@@ -979,4 +979,178 @@ fn write_pollfds(ctx: &SyscallCtx<'_>, fds_ptr: u64, entries: &[PollFd]) -> Resu
         raw[base + 6..base + 8].copy_from_slice(&entry.revents.to_le_bytes());
     }
     ctx.copy_out(fds_ptr, &raw)
+}
+
+/// Units of the second field of a `select(2)` (`timeval`) or `pselect6(2)` (`timespec`) timeout.
+#[derive(Clone, Copy)]
+pub(crate) enum SelectTimeout {
+    Micros,
+    Nanos,
+}
+
+impl SelectTimeout {
+    fn per_sec(self) -> u64 {
+        match self {
+            Self::Micros => 1_000_000,
+            Self::Nanos => 1_000_000_000,
+        }
+    }
+}
+
+fn read_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout) -> Result<u64, Errno> {
+    let mut raw = [0u8; 16];
+    ctx.copy_in(ptr, &mut raw)?;
+    let mut sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
+    let mut frac = i64::from_le_bytes(raw[8..].try_into().unwrap());
+    let per_sec = unit.per_sec();
+    // Linux `kern_select` folds whole seconds out of `tv_usec`; `pselect6` is strict.
+    if let SelectTimeout::Micros = unit {
+        sec = sec.saturating_add(frac / per_sec as i64);
+        frac %= per_sec as i64;
+    }
+    let (Ok(sec), Ok(frac)) = (u64::try_from(sec), u64::try_from(frac)) else {
+        return Err(Errno::EINVAL);
+    };
+    if frac >= per_sec {
+        return Err(Errno::EINVAL);
+    }
+    Ok(sec
+        .saturating_mul(1_000_000_000)
+        .saturating_add(frac * (1_000_000_000 / per_sec)))
+}
+
+/// Linux `poll_select_finish`: the time left is written back to the caller's timeout.
+fn write_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout, deadline: Deadline) {
+    let left = deadline.remaining_nanos();
+    let frac = (left % 1_000_000_000) / (1_000_000_000 / unit.per_sec());
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());
+    raw[8..].copy_from_slice(&frac.to_le_bytes());
+    let _ = ctx.copy_out(ptr, &raw);
+}
+
+/// `select(2)` / `pselect6(2)` over [`Vfs::select_fds`]: `sets` are the guest
+/// `fd_set` pointers (read, write, except; `0` for none), `sigmask` the optional
+/// `(sigset_t *, size)` installed for the wait.
+pub(crate) fn select_impl(
+    ctx: &mut SyscallCtx<'_>,
+    nfds_raw: u64,
+    sets: [u64; 3],
+    tmo_p: u64,
+    unit: SelectTimeout,
+    sigmask: Option<(u64, u64)>,
+) -> SyscallOutcome {
+    let current_pc = ctx.tasks.general_regs(ctx.owner).pc;
+    let fail = |ctx: &mut SyscallCtx<'_>, err: Errno| {
+        clear_matching_restart_record(ctx, current_pc);
+        SyscallOutcome::Error(err)
+    };
+    let (vfs, fd_table) = match require_vfs(ctx) {
+        Ok(v) => v,
+        Err(err) => return fail(ctx, err),
+    };
+    let deadline = match resumed_restart_deadline(ctx, current_pc) {
+        Some(saved) => Some(saved),
+        None if tmo_p == 0 => None,
+        None => match read_select_timeout(ctx, tmo_p, unit) {
+            Ok(0) => Some(Deadline::new(ClockId::Monotonic, 0)),
+            Ok(ns) => Some(ClockId::Monotonic.deadline_after(ns)),
+            Err(err) => return fail(ctx, err),
+        },
+    };
+    let Ok(nfds) = usize::try_from(nfds_raw as u32 as i32) else {
+        return fail(ctx, Errno::EINVAL);
+    };
+    let nfds = nfds.min(fd_table.nofile_limit() as usize);
+    let words = nfds.div_ceil(64);
+
+    let mut wanted: [Vec<u32>; 3] = Default::default();
+    for (ptr, fds) in sets.iter().zip(&mut wanted) {
+        if *ptr == 0 || words == 0 {
+            continue;
+        }
+        let mut raw = vec![0u8; words * 8];
+        if let Err(err) = ctx.copy_in(*ptr, &mut raw) {
+            return fail(ctx, err);
+        }
+        for (w, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let mut bits = u64::from_le_bytes(*chunk);
+            while bits != 0 {
+                let fd = w * 64 + bits.trailing_zeros() as usize;
+                if fd < nfds {
+                    fds.push(fd as u32);
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    let mut installed_sigmask = false;
+    if let Some((ss, ss_len)) = sigmask
+        && ss != 0
+    {
+        if ss_len != 8 {
+            return fail(ctx, Errno::EINVAL);
+        }
+        match ctx.read_sigset(ss) {
+            Ok(mask) => {
+                ctx.tasks.enter_saved_sigmask(ctx.owner, mask);
+            }
+            Err(err) => return fail(ctx, err),
+        }
+        installed_sigmask = true;
+    }
+
+    let res = vfs.select_fds(
+        fd_table, &wanted[0], &wanted[1], &wanted[2], deadline, ctx.owner, ctx.thread,
+    );
+    if matches!(
+        res,
+        Ok(SelectReady {
+            outcome: Some(PollOutcome::InterruptedByStop),
+            ..
+        })
+    ) {
+        if installed_sigmask {
+            let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
+        }
+        arm_stw_deadline_restart(ctx, current_pc, deadline);
+        return SyscallOutcome::Restart(RestartKind::StopTheWorld);
+    }
+    clear_matching_restart_record(ctx, current_pc);
+    if tmo_p != 0
+        && let Some(deadline) = deadline
+    {
+        write_select_timeout(ctx, tmo_p, unit, deadline);
+    }
+    let ready = match res {
+        Ok(SelectReady {
+            outcome: Some(PollOutcome::InterruptedBySignal),
+            ..
+        }) => return SyscallOutcome::Restart(RestartKind::NoHand),
+        Ok(ready) => ready,
+        Err(err) => {
+            if installed_sigmask {
+                let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
+            }
+            return err.into();
+        }
+    };
+    if installed_sigmask {
+        let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
+    }
+    let out = [&ready.read_fds, &ready.write_fds, &ready.except_fds];
+    for (ptr, fds) in sets.iter().zip(out) {
+        if *ptr == 0 || words == 0 {
+            continue;
+        }
+        let mut raw = vec![0u8; words * 8];
+        for &fd in fds {
+            raw[fd as usize / 8] |= 1 << (fd % 8);
+        }
+        if let Err(err) = ctx.copy_out(*ptr, &raw) {
+            return err.into();
+        }
+    }
+    SyscallOutcome::Return(out.iter().map(|f| f.len() as u64).sum())
 }

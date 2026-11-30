@@ -8,12 +8,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use rvisor_protocol::LeaderTerm;
 
 use crate::raft::wire::{
-    ClusterConfig, ConfChange, EntryKind, LogEntry, MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES,
-    MAX_SNAPSHOT_BYTES, NodeId, RaftRpc,
+    ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, LogEntry,
+    MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, MAX_SNAPSHOT_BYTES, MAX_TOTAL_SNAPSHOT_BYTES,
+    NodeId, RaftRpc,
 };
 
 /// Default heartbeat interval in milliseconds.
@@ -139,7 +141,9 @@ pub struct Snapshot {
     pub last_included_index: u64,
     pub last_included_term: LeaderTerm,
     pub config: ClusterConfig,
-    pub data: Vec<u8>,
+    /// Shared immutable snapshot payload (`Arc<[u8]>` avoids redundant multi-MiB copies
+    /// between `RaftCore`, `RaftEffect::Persist`, and `RaftEffect::InstallLocalSnapshot`).
+    pub data: Arc<[u8]>,
 }
 
 /// Durable persistence batch emitted by [`RaftCore`] to the WAL writer.
@@ -222,6 +226,9 @@ pub struct RaftCoreConfig {
     pub lease_margin_ms: u64,
     /// Deterministic PRNG seed for election timeout jitter.
     pub rng_seed: u64,
+    /// Maximum payload bytes per `InstallSnapshot` RPC chunk (default: 4 MiB).
+    /// Clamped to `1..=MAX_SNAPSHOT_BYTES` at send time.
+    pub snapshot_chunk_bytes: usize,
 }
 
 impl RaftCoreConfig {
@@ -238,6 +245,7 @@ impl RaftCoreConfig {
             lease_reads: false,
             lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             rng_seed: if seed == 0 { 1 } else { seed },
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
         }
     }
 }
@@ -257,11 +265,25 @@ struct PeerProgress {
     probe_mode: bool,
     inflight_rpcs: usize,
     snapshot_in_flight: bool,
+    /// `last_included_index` of the snapshot currently being streamed to this peer (`0` if none).
+    snapshot_target_index: u64,
+    /// Next byte offset to send for `snapshot_target_index`.
+    snapshot_offset: u64,
     last_send_ms: u64,
     last_ack_ms: u64,
     acked_read_ctx: u64,
     /// Send time of the newest `read_ctx` this peer answered in the current term.
     lease_ack_ms: Option<u64>,
+}
+
+/// Follower-side reassembly buffer for a multi-chunk `InstallSnapshot` transfer.
+#[derive(Clone, Debug)]
+struct PendingSnapshot {
+    term: LeaderTerm,
+    last_included_index: u64,
+    last_included_term: LeaderTerm,
+    config: ClusterConfig,
+    data: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,7 +319,8 @@ pub struct RaftCore {
     snapshot_index: u64,
     snapshot_term: LeaderTerm,
     snapshot_config: ClusterConfig,
-    snapshot_data: Option<Vec<u8>>,
+    snapshot_data: Option<Arc<[u8]>>,
+    pending_snapshot: Option<PendingSnapshot>,
     log: VecDeque<LogEntry>,
 
     // Durable persistence tracking (updated ONLY on `on_persisted`).
@@ -331,6 +354,13 @@ pub struct RaftCore {
     /// `(read_ctx, first send time)` for the contexts recent enough to extend the lease.
     read_ctx_sent: VecDeque<(u64, u64)>,
     pending_reads: VecDeque<PendingRead>,
+    /// Raft §3.10 active leadership transfer target (`Some` only while leader and transferring).
+    /// While `Some`, new proposals are rejected and `lease_until_ms()` returns `None`.
+    lead_transferee: Option<NodeId>,
+    /// Set to `true` once this leader emits `TimeoutNow` in `current_term`; cleared only in
+    /// `become_leader()`. Prevents an aborted transfer from re-enabling a term-`T` leader lease
+    /// while a delayed `TimeoutNow` could still trigger a forced term-`T+1` election.
+    lease_revoked_for_term: bool,
 }
 
 impl RaftCore {
@@ -384,6 +414,7 @@ impl RaftCore {
             snapshot_term,
             snapshot_config: snapshot_config.clone(),
             snapshot_data,
+            pending_snapshot: None,
             log,
             next_persist_id: 1,
             persisted_hard_state: recovered_hs,
@@ -407,6 +438,8 @@ impl RaftCore {
             read_ctx_seq: 0,
             read_ctx_sent: VecDeque::new(),
             pending_reads: VecDeque::new(),
+            lead_transferee: None,
+            lease_revoked_for_term: false,
         };
         core.rebuild_effective_config();
         core.reset_election_deadline(now_ms);
@@ -443,6 +476,18 @@ impl RaftCore {
     #[inline]
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
+    }
+
+    /// Active leadership-transfer target, if this leader is currently transferring leadership.
+    #[inline]
+    pub fn lead_transferee(&self) -> Option<NodeId> {
+        self.lead_transferee
+    }
+
+    /// Returns `true` while this leader is transferring leadership (proposals paused, lease ended).
+    #[inline]
+    pub fn is_transferring_leadership(&self) -> bool {
+        self.role == Role::Leader && self.lead_transferee.is_some()
     }
 
     #[inline]
@@ -576,6 +621,8 @@ impl RaftCore {
     pub fn lease_until_ms(&self) -> Option<u64> {
         if !self.cfg.lease_reads
             || self.role != Role::Leader
+            || self.lead_transferee.is_some()
+            || self.lease_revoked_for_term
             || !self.cfg.check_quorum
             || self.applied_index < self.leader_noop_index
         {
@@ -637,6 +684,13 @@ impl RaftCore {
                     >= self.cfg.heartbeat_interval_ms
                 {
                     self.send_heartbeats_or_retries(now_ms, effects);
+                    if let Some(target) = self.lead_transferee {
+                        if !self.config.is_voter(target) {
+                            self.lead_transferee = None;
+                        } else {
+                            self.maybe_send_timeout_now(target, effects);
+                        }
+                    }
                     self.last_heartbeat_sent_ms = now_ms;
                 }
             }
@@ -668,6 +722,12 @@ impl RaftCore {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader {
                 leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        if self.lead_transferee.is_some() {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.lead_transferee,
                 current_term: self.current_term,
             });
         }
@@ -741,6 +801,12 @@ impl RaftCore {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader {
                 leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        if self.lead_transferee.is_some() {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.lead_transferee,
                 current_term: self.current_term,
             });
         }
@@ -879,21 +945,43 @@ impl RaftCore {
         }
     }
 
+    /// Compute the exact `(term, committed_config)` at `index` if `index` is currently
+    /// covered by the in-memory log or equals `snapshot_index`.
+    ///
+    /// Used by off-loop snapshot compaction to capture consistent snapshot metadata on the
+    /// Raft actor thread at the exact instant `StateMachine::begin_async_snapshot()` runs.
+    pub fn snapshot_meta_at(&self, index: u64) -> Option<(LeaderTerm, ClusterConfig)> {
+        let term = self.term_at(index)?;
+        let mut cfg = self.snapshot_config.clone();
+        if index > self.snapshot_index {
+            let count = (index - self.snapshot_index) as usize;
+            for entry in self.log.iter().take(count) {
+                if entry.kind == EntryKind::ConfChange
+                    && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
+                {
+                    cfg = decoded;
+                }
+            }
+        }
+        Some((term, cfg))
+    }
+
     /// Compact the log prefix up through `compact_index`, persisting `snapshot_data`
     /// atomically and retaining any log suffix `> compact_index`.
     ///
     /// Returns `Ok(false)` if `compact_index <= self.snapshot_index`, and returns
     /// `Err(RaftError::Snapshot(_))` if `compact_index > self.applied_index`,
-    /// `compact_index > self.persisted_index`, or `snapshot_data.len() > MAX_SNAPSHOT_BYTES`.
+    /// `compact_index > self.persisted_index`, or `snapshot_data.len() > MAX_TOTAL_SNAPSHOT_BYTES`.
     pub fn compact(
         &mut self,
         compact_index: u64,
-        snapshot_data: Vec<u8>,
+        snapshot_data: impl Into<Arc<[u8]>>,
         effects: &mut Vec<RaftEffect>,
     ) -> Result<bool, RaftError> {
-        if snapshot_data.len() > MAX_SNAPSHOT_BYTES {
+        let snapshot_data: Arc<[u8]> = snapshot_data.into();
+        if snapshot_data.len() > MAX_TOTAL_SNAPSHOT_BYTES {
             return Err(RaftError::Snapshot(format!(
-                "snapshot payload {} bytes exceeds MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES})",
+                "snapshot payload {} bytes exceeds MAX_TOTAL_SNAPSHOT_BYTES ({MAX_TOTAL_SNAPSHOT_BYTES})",
                 snapshot_data.len()
             )));
         }
@@ -907,23 +995,14 @@ impl RaftCore {
             )));
         }
         let target = compact_index;
-        let Some(new_snap_term) = self.term_at(target) else {
+        let Some((new_snap_term, new_snap_cfg)) = self.snapshot_meta_at(target) else {
             return Err(RaftError::Snapshot(format!(
                 "cannot compact to index {target}: term unavailable (snapshot_index={})",
                 self.snapshot_index
             )));
         };
 
-        // Compute exact committed membership config at `target`.
-        let mut new_snap_cfg = self.snapshot_config.clone();
         let drop_count = (target - self.snapshot_index) as usize;
-        for entry in self.log.iter().take(drop_count) {
-            if entry.kind == EntryKind::ConfChange
-                && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
-            {
-                new_snap_cfg = decoded;
-            }
-        }
         for _ in 0..drop_count {
             self.log.pop_front();
         }
@@ -931,7 +1010,14 @@ impl RaftCore {
         self.snapshot_index = target;
         self.snapshot_term = new_snap_term;
         self.snapshot_config = new_snap_cfg.clone();
-        self.snapshot_data = Some(snapshot_data.clone());
+        self.snapshot_data = Some(Arc::clone(&snapshot_data));
+        if self
+            .pending_snapshot
+            .as_ref()
+            .is_some_and(|p| p.last_included_index <= target)
+        {
+            self.pending_snapshot = None;
+        }
         if self.last_config_index < target {
             self.last_config_index = target;
         }
@@ -987,11 +1073,13 @@ impl RaftCore {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                force,
             } => self.on_request_vote(
                 term,
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                force,
                 now_ms,
                 effects,
             ),
@@ -1000,6 +1088,7 @@ impl RaftCore {
                 from,
                 vote_granted,
             } => self.on_request_vote_resp(term, from, vote_granted, now_ms, effects),
+            RaftRpc::TimeoutNow { term, from } => self.on_timeout_now(term, from, now_ms, effects),
             RaftRpc::AppendEntries {
                 term,
                 leader_id,
@@ -1044,6 +1133,8 @@ impl RaftCore {
                 last_included_index,
                 last_included_term,
                 config,
+                offset,
+                done,
                 data,
             } => self.on_install_snapshot(
                 term,
@@ -1051,6 +1142,8 @@ impl RaftCore {
                 last_included_index,
                 last_included_term,
                 config,
+                offset,
+                done,
                 data,
                 now_ms,
                 effects,
@@ -1060,7 +1153,103 @@ impl RaftCore {
                 from,
                 success,
                 match_index,
-            } => self.on_install_snapshot_resp(term, from, success, match_index, now_ms, effects),
+                next_offset,
+            } => self.on_install_snapshot_resp(
+                term,
+                from,
+                success,
+                match_index,
+                next_offset,
+                now_ms,
+                effects,
+            ),
+        }
+    }
+
+    /// Begin a Raft §3.10 leadership transfer to `target` (or the most caught-up voter when
+    /// `None`). Stops accepting new proposals, ends the local leader lease immediately, catches
+    /// the target up if lagging, and sends `TimeoutNow` once `match_index >= last_log_index()`.
+    pub fn start_transfer_leadership(
+        &mut self,
+        target: Option<NodeId>,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) -> Result<NodeId, RaftError> {
+        if self.role != Role::Leader {
+            return Err(RaftError::NotLeader {
+                leader_hint: self.leader_id,
+                current_term: self.current_term,
+            });
+        }
+        let chosen = match target {
+            Some(id) => {
+                if id == self.cfg.id {
+                    return Err(RaftError::InvalidConfig(
+                        "cannot transfer leadership to self".to_owned(),
+                    ));
+                }
+                if !self.config.is_voter(id) {
+                    return Err(RaftError::InvalidConfig(format!(
+                        "leadership transfer target {id} is not a voter"
+                    )));
+                }
+                id
+            }
+            None => {
+                let mut best: Option<(u64, NodeId)> = None;
+                for &v in &self.config.voters {
+                    if v == self.cfg.id {
+                        continue;
+                    }
+                    let matched = self.peers.get(&v).map_or(0, |p| p.match_index);
+                    match best {
+                        None => best = Some((matched, v)),
+                        Some((best_m, best_id))
+                            if matched > best_m || (matched == best_m && v < best_id) =>
+                        {
+                            best = Some((matched, v));
+                        }
+                        _ => {}
+                    }
+                }
+                best.map(|(_, id)| id).ok_or_else(|| {
+                    RaftError::InvalidConfig("no other voter to transfer leadership to".to_owned())
+                })?
+            }
+        };
+
+        self.lead_transferee = Some(chosen);
+        if !self.maybe_send_timeout_now(chosen, effects) {
+            self.send_to_peer(chosen, false, now_ms, effects);
+        }
+        Ok(chosen)
+    }
+
+    /// Abort an in-flight leadership transfer (e.g. on timeout) so this leader resumes accepting
+    /// proposals if it is still leader. If `TimeoutNow` was already emitted in this term,
+    /// `lease_revoked_for_term` stays `true` so a delayed `TimeoutNow` cannot violate Lease Safety
+    /// (reads fall back to `ReadIndex` for the remainder of the term).
+    pub fn abort_transfer_leadership(&mut self) {
+        self.lead_transferee = None;
+    }
+
+    fn maybe_send_timeout_now(&mut self, target: NodeId, effects: &mut Vec<RaftEffect>) -> bool {
+        if self
+            .peers
+            .get(&target)
+            .is_some_and(|p| p.match_index >= self.last_log_index())
+        {
+            self.lease_revoked_for_term = true;
+            effects.push(RaftEffect::SendRpc {
+                to: target,
+                rpc: RaftRpc::TimeoutNow {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                },
+            });
+            true
+        } else {
+            false
         }
     }
 
@@ -1124,19 +1313,23 @@ impl RaftCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_request_vote(
         &mut self,
         term: LeaderTerm,
         candidate_id: NodeId,
         last_log_index: u64,
         last_log_term: LeaderTerm,
+        force: bool,
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
         // Raft §4.2.3: when CheckQuorum is enabled, ignore disruptive RequestVotes
         // arriving while we have heard from a valid leader within `election_timeout_min_ms`
         // so removed or reconnecting servers cannot disrupt a healthy cluster.
-        if self.cfg.check_quorum && self.is_leader_lease_active(now_ms) {
+        // Raft §3.10: a forced RequestVote triggered by `TimeoutNow` bypasses this guard
+        // (the old leader ended its lease before sending `TimeoutNow`).
+        if !force && self.cfg.check_quorum && self.is_leader_lease_active(now_ms) {
             let resp = RaftRpc::RequestVoteResp {
                 term: self.current_term,
                 from: self.cfg.id,
@@ -1273,6 +1466,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -1463,6 +1657,13 @@ impl RaftCore {
             let new_commit = leader_commit.min(last_new_index).min(self.last_log_index());
             if new_commit > self.commit_index {
                 self.commit_index = new_commit;
+                if self
+                    .pending_snapshot
+                    .as_ref()
+                    .is_some_and(|p| p.last_included_index <= new_commit)
+                {
+                    self.pending_snapshot = None;
+                }
                 self.emit_committed_applies(effects);
             }
         }
@@ -1557,6 +1758,9 @@ impl RaftCore {
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
+        if success && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1567,6 +1771,8 @@ impl RaftCore {
         last_included_index: u64,
         last_included_term: LeaderTerm,
         config: ClusterConfig,
+        offset: u64,
+        done: bool,
         data: Vec<u8>,
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
@@ -1577,6 +1783,7 @@ impl RaftCore {
                 from: self.cfg.id,
                 success: false,
                 match_index: self.persisted_index,
+                next_offset: 0,
             };
             if !self.is_hard_state_durable() {
                 self.attach_deferred_rpc(self.current_term, leader_id, resp, effects);
@@ -1597,6 +1804,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = Some(leader_id);
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             if was_leader {
@@ -1616,11 +1824,19 @@ impl RaftCore {
         // through `ack_match` are durable on disk.
         if last_included_index <= self.snapshot_index || last_included_index <= self.commit_index {
             let ack_match = self.commit_index.max(self.snapshot_index);
+            if self
+                .pending_snapshot
+                .as_ref()
+                .is_some_and(|p| p.last_included_index <= ack_match)
+            {
+                self.pending_snapshot = None;
+            }
             let resp = RaftRpc::InstallSnapshotResp {
                 term: self.current_term,
                 from: self.cfg.id,
                 success: true,
                 match_index: ack_match,
+                next_offset: 0,
             };
             if hard_state_changed {
                 let cur_term = self.current_term;
@@ -1649,6 +1865,160 @@ impl RaftCore {
             return;
         }
 
+        // Assemble multi-chunk snapshot (Raft §7), or take the single-chunk fast path.
+        let (final_config, assembled_data) = if offset == 0 && done {
+            if data.len() > MAX_TOTAL_SNAPSHOT_BYTES {
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: false,
+                    match_index: 0,
+                    next_offset: 0,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            }
+            self.pending_snapshot = None;
+            (config, data)
+        } else {
+            // Check compatibility with any in-progress partial snapshot.
+            if let Some(ref pending) = self.pending_snapshot {
+                if last_included_index < pending.last_included_index {
+                    // Delayed chunk from an older snapshot: ignore without disturbing `pending`.
+                    let resp = RaftRpc::InstallSnapshotResp {
+                        term: self.current_term,
+                        from: self.cfg.id,
+                        success: false,
+                        match_index: 0,
+                        next_offset: 0,
+                    };
+                    self.send_or_persist_follower_resp(
+                        hard_state_changed,
+                        leader_id,
+                        resp,
+                        effects,
+                    );
+                    return;
+                }
+                if last_included_index > pending.last_included_index
+                    || last_included_term != pending.last_included_term
+                    || term != pending.term
+                {
+                    // Superseding snapshot arrived mid-transfer: drop stale partial buffer.
+                    self.pending_snapshot = None;
+                }
+            }
+
+            if self.pending_snapshot.is_none() {
+                if offset != 0 {
+                    // Ask leader to restart from offset 0.
+                    let resp = RaftRpc::InstallSnapshotResp {
+                        term: self.current_term,
+                        from: self.cfg.id,
+                        success: true,
+                        match_index: 0,
+                        next_offset: 0,
+                    };
+                    self.send_or_persist_follower_resp(
+                        hard_state_changed,
+                        leader_id,
+                        resp,
+                        effects,
+                    );
+                    return;
+                }
+                if data.len() > MAX_TOTAL_SNAPSHOT_BYTES {
+                    let resp = RaftRpc::InstallSnapshotResp {
+                        term: self.current_term,
+                        from: self.cfg.id,
+                        success: false,
+                        match_index: 0,
+                        next_offset: 0,
+                    };
+                    self.send_or_persist_follower_resp(
+                        hard_state_changed,
+                        leader_id,
+                        resp,
+                        effects,
+                    );
+                    return;
+                }
+                let next_offset = data.len() as u64;
+                self.pending_snapshot = Some(PendingSnapshot {
+                    term,
+                    last_included_index,
+                    last_included_term,
+                    config,
+                    data,
+                });
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: true,
+                    match_index: 0,
+                    next_offset,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            }
+
+            let pending = self.pending_snapshot.as_mut().unwrap();
+            let expected_offset = pending.data.len() as u64;
+            if offset != expected_offset {
+                // Duplicate or out-of-order chunk: tell the leader our exact accepted offset.
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: true,
+                    match_index: 0,
+                    next_offset: expected_offset,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            }
+            let Some(new_len) = pending.data.len().checked_add(data.len()) else {
+                self.pending_snapshot = None;
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: false,
+                    match_index: 0,
+                    next_offset: 0,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            };
+            if new_len > MAX_TOTAL_SNAPSHOT_BYTES {
+                self.pending_snapshot = None;
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: false,
+                    match_index: 0,
+                    next_offset: 0,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            }
+            pending.data.extend_from_slice(&data);
+
+            if !done {
+                let next_offset = pending.data.len() as u64;
+                let resp = RaftRpc::InstallSnapshotResp {
+                    term: self.current_term,
+                    from: self.cfg.id,
+                    success: true,
+                    match_index: 0,
+                    next_offset,
+                };
+                self.send_or_persist_follower_resp(hard_state_changed, leader_id, resp, effects);
+                return;
+            }
+
+            let completed = self.pending_snapshot.take().unwrap();
+            (completed.config, completed.data)
+        };
+
         // Preserve any matching log suffix strictly after `last_included_index`.
         if self.term_at(last_included_index) == Some(last_included_term) {
             let drop_count = (last_included_index - self.snapshot_index) as usize;
@@ -1659,10 +2029,13 @@ impl RaftCore {
             self.log.clear();
         }
 
+        let shared_data: Arc<[u8]> = assembled_data.into();
+        let total_len = shared_data.len() as u64;
+
         self.snapshot_index = last_included_index;
         self.snapshot_term = last_included_term;
-        self.snapshot_config = config.clone();
-        self.snapshot_data = Some(data.clone());
+        self.snapshot_config = final_config.clone();
+        self.snapshot_data = Some(Arc::clone(&shared_data));
         self.commit_index = last_included_index;
         self.emitted_apply_index = last_included_index;
         self.applied_index = last_included_index;
@@ -1675,8 +2048,8 @@ impl RaftCore {
         let snap = Snapshot {
             last_included_index,
             last_included_term,
-            config,
-            data,
+            config: final_config,
+            data: shared_data,
         };
         effects.push(RaftEffect::InstallLocalSnapshot(snap.clone()));
 
@@ -1687,6 +2060,7 @@ impl RaftCore {
             from: self.cfg.id,
             success: true,
             match_index: last_included_index,
+            next_offset: total_len,
         };
 
         self.enqueue_persist(
@@ -1704,12 +2078,14 @@ impl RaftCore {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_install_snapshot_resp(
         &mut self,
         term: LeaderTerm,
         from: NodeId,
         success: bool,
         match_index: u64,
+        next_offset: u64,
         now_ms: u64,
         effects: &mut Vec<RaftEffect>,
     ) {
@@ -1720,26 +2096,72 @@ impl RaftCore {
         if self.role != Role::Leader || term != self.current_term {
             return;
         }
+        let snap_index = self.snapshot_index;
+        let snap_len = self.snapshot_data.as_ref().map_or(0, |d| d.len()) as u64;
         let mut need_resend = false;
+        let mut completed = false;
         if let Some(p) = self.peers.get_mut(&from) {
             p.last_ack_ms = now_ms;
             p.snapshot_in_flight = false;
             p.inflight_rpcs = 0;
             if success {
-                p.match_index = p.match_index.max(match_index);
-                p.next_index = p.match_index + 1;
-                p.probe_mode = false;
-                if p.next_index <= self.last_log_index() {
+                if match_index > p.match_index {
+                    p.match_index = match_index;
+                }
+                if match_index >= snap_index && match_index > 0 {
+                    p.next_index = p.match_index + 1;
+                    p.snapshot_target_index = 0;
+                    p.snapshot_offset = 0;
+                    p.probe_mode = false;
+                    completed = true;
+                    if p.next_index <= self.last_log_index() {
+                        need_resend = true;
+                    }
+                } else if p.next_index <= snap_index {
+                    if p.next_index <= p.match_index {
+                        p.next_index = p.match_index + 1;
+                    }
+                    if p.snapshot_target_index != snap_index {
+                        // Leader compacted to a newer snapshot while this chunk was in flight.
+                        p.snapshot_target_index = snap_index;
+                        p.snapshot_offset = 0;
+                    } else {
+                        p.snapshot_offset = next_offset.min(snap_len);
+                    }
                     need_resend = true;
                 }
+            } else if p.next_index <= snap_index {
+                p.snapshot_offset = 0;
             }
         }
-        if success {
+        if completed {
             self.advance_commit(now_ms, effects);
         }
         if need_resend && self.role == Role::Leader {
             self.send_to_peer(from, false, now_ms, effects);
         }
+        if completed && self.role == Role::Leader && self.lead_transferee == Some(from) {
+            self.maybe_send_timeout_now(from, effects);
+        }
+    }
+
+    fn on_timeout_now(
+        &mut self,
+        term: LeaderTerm,
+        _from: NodeId,
+        now_ms: u64,
+        effects: &mut Vec<RaftEffect>,
+    ) {
+        if term < self.current_term || !self.config.is_voter(self.cfg.id) {
+            return;
+        }
+        if self.role == Role::Leader && term == self.current_term {
+            return;
+        }
+        if term > self.current_term {
+            self.step_down_for_higher_term(term, None, now_ms, effects);
+        }
+        self.start_election_inner(true, now_ms, effects);
     }
 
     // --- Elections & role transitions ---
@@ -1776,10 +2198,16 @@ impl RaftCore {
     }
 
     fn start_election(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
+        self.start_election_inner(false, now_ms, effects);
+    }
+
+    fn start_election_inner(&mut self, force: bool, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         self.current_term = LeaderTerm(self.current_term.0 + 1);
         self.role = Role::Candidate;
         self.voted_for = Some(self.cfg.id);
         self.leader_id = None;
+        self.lead_transferee = None;
+        self.pending_snapshot = None;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.id);
         self.reset_election_deadline(now_ms);
@@ -1790,6 +2218,7 @@ impl RaftCore {
             candidate_id: self.cfg.id,
             last_log_index: self.last_log_index(),
             last_log_term: self.last_log_term(),
+            force,
         };
         let deferred: Vec<(LeaderTerm, NodeId, RaftRpc)> = self
             .config
@@ -1820,12 +2249,15 @@ impl RaftCore {
     fn become_leader(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.id);
+        self.lead_transferee = None;
+        self.lease_revoked_for_term = false;
         self.last_leader_heard_ms = None;
         self.leader_elected_ms = now_ms;
         self.last_heartbeat_sent_ms = now_ms;
         self.read_ctx_seq = 0;
         self.read_ctx_sent.clear();
         self.pending_reads.clear();
+        self.pending_snapshot = None;
 
         let next_idx = self.last_log_index() + 1;
         self.peers.clear();
@@ -1838,6 +2270,8 @@ impl RaftCore {
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
+                    snapshot_target_index: 0,
+                    snapshot_offset: 0,
                     last_send_ms: now_ms,
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
@@ -1885,6 +2319,8 @@ impl RaftCore {
         self.voted_for = None;
         self.role = Role::Follower;
         self.leader_id = leader;
+        self.lead_transferee = None;
+        self.pending_snapshot = None;
         self.votes_granted.clear();
         self.peers.clear();
         self.reset_election_deadline(now_ms);
@@ -1925,6 +2361,7 @@ impl RaftCore {
             let was_leader = self.role == Role::Leader;
             self.role = Role::Follower;
             self.leader_id = leader;
+            self.lead_transferee = None;
             self.votes_granted.clear();
             self.peers.clear();
             self.reset_election_deadline(now_ms);
@@ -2127,8 +2564,26 @@ impl RaftCore {
         let probe_mode = p.probe_mode;
 
         if next_idx <= self.snapshot_index {
-            // Peer needs compacted prefix -> send InstallSnapshot.
-            let data = self.snapshot_data.clone().unwrap_or_default();
+            // Peer needs compacted prefix -> send next InstallSnapshot chunk (Raft §7).
+            let snap_data = self.snapshot_data.as_deref().unwrap_or(&[]);
+            let total_len = snap_data.len();
+            let chunk_size = self.effective_snapshot_chunk_bytes();
+
+            let mut offset = {
+                let p = self.peers.get_mut(&pid).unwrap();
+                if p.snapshot_target_index != self.snapshot_index {
+                    p.snapshot_target_index = self.snapshot_index;
+                    p.snapshot_offset = 0;
+                }
+                (p.snapshot_offset as usize).min(total_len)
+            };
+            if total_len > 0 && offset >= total_len {
+                offset = total_len.saturating_sub(chunk_size);
+            }
+            let end = offset.saturating_add(chunk_size).min(total_len);
+            let done = end >= total_len;
+            let data = snap_data[offset..end].to_vec();
+
             effects.push(RaftEffect::SendRpc {
                 to: pid,
                 rpc: RaftRpc::InstallSnapshot {
@@ -2137,6 +2592,8 @@ impl RaftCore {
                     last_included_index: self.snapshot_index,
                     last_included_term: self.snapshot_term,
                     config: self.snapshot_config.clone(),
+                    offset: offset as u64,
+                    done,
                     data,
                 },
             });
@@ -2326,6 +2783,8 @@ impl RaftCore {
                     probe_mode: true,
                     inflight_rpcs: 0,
                     snapshot_in_flight: false,
+                    snapshot_target_index: 0,
+                    snapshot_offset: 0,
                     last_send_ms: now_ms.saturating_sub(self.cfg.heartbeat_interval_ms),
                     last_ack_ms: now_ms,
                     acked_read_ctx: 0,
@@ -2462,6 +2921,11 @@ impl RaftCore {
     }
 
     // --- Miscellaneous helpers ---
+
+    #[inline]
+    fn effective_snapshot_chunk_bytes(&self) -> usize {
+        self.cfg.snapshot_chunk_bytes.clamp(1, MAX_SNAPSHOT_BYTES)
+    }
 
     fn is_log_up_to_date(&self, last_log_index: u64, last_log_term: LeaderTerm) -> bool {
         let my_term = self.last_log_term();
@@ -2951,6 +3415,322 @@ mod tests {
         assert_eq!(
             retry_times_to_node1, expected,
             "continuous propose_conf_change must not starve heartbeat retries to probe-mode peer 1"
+        );
+    }
+
+    #[test]
+    fn chunked_install_snapshot_clean_catch_up() {
+        let heartbeat_ms = 50;
+        let (mut node1, mut node2, mut node3, start_ms) =
+            elect_node2_with_node1_dropped(heartbeat_ms, 150, 300, false);
+        node2.cfg.snapshot_chunk_bytes = 1024;
+
+        let mut now_ms = start_ms + 10;
+        let mut eff = Vec::new();
+        node2
+            .propose_batch(vec![b"e1".to_vec(), b"e2".to_vec()], None, now_ms, &mut eff)
+            .expect("propose");
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        let mut dropped = Vec::new();
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut dropped);
+
+        // Compact a 10 KiB + 37 byte snapshot (11 chunks at 1 KiB/chunk).
+        let snap_payload: Vec<u8> = (0..(10 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let compact_idx = node2.applied_index();
+        let mut compact_eff = Vec::new();
+        assert!(
+            node2
+                .compact(compact_idx, snap_payload.clone(), &mut compact_eff)
+                .expect("compact")
+        );
+        let _ = drain_local_effects(&mut node2, compact_eff, now_ms);
+
+        // Append a post-compaction tail entry so follower catches up on BOTH snapshot and tail.
+        now_ms += 10;
+        let mut tail_eff = Vec::new();
+        node2
+            .propose_batch(
+                vec![b"tail-after-snap".to_vec()],
+                None,
+                now_ms,
+                &mut tail_eff,
+            )
+            .expect("propose tail");
+        let tail_rpcs = drain_local_effects(&mut node2, tail_eff, now_ms);
+        pump_leader_and_node3(&mut node2, &mut node3, tail_rpcs, now_ms, &mut dropped);
+
+        // Trigger snapshot streaming to lagging node 1.
+        node2.peers.get_mut(&1).unwrap().next_index = 1;
+        now_ms = start_ms + heartbeat_ms;
+        let mut tick_eff = Vec::new();
+        node2.tick(now_ms, &mut tick_eff);
+
+        let mut in_flight: VecDeque<(NodeId, RaftRpc)> =
+            drain_local_effects(&mut node2, tick_eff, now_ms).into();
+        let mut chunk_count = 0usize;
+        let mut installed_snapshots = Vec::new();
+        while let Some((to, rpc)) = in_flight.pop_front() {
+            if to == 1 && matches!(rpc, RaftRpc::InstallSnapshot { .. }) {
+                chunk_count += 1;
+            }
+            let target = match to {
+                1 => &mut node1,
+                2 => &mut node2,
+                3 => &mut node3,
+                _ => continue,
+            };
+            let mut step_eff = Vec::new();
+            target.handle_rpc(rpc, now_ms, &mut step_eff);
+            for e in &step_eff {
+                if let RaftEffect::InstallLocalSnapshot(s) = e {
+                    installed_snapshots.push(s.clone());
+                }
+            }
+            in_flight.extend(drain_local_effects(target, step_eff, now_ms));
+        }
+
+        assert_eq!(
+            chunk_count, 11,
+            "expected 11 chunks for 10277 B @ 1024 B/chunk"
+        );
+        assert_eq!(
+            installed_snapshots.len(),
+            1,
+            "follower must install snapshot exactly once on done=true"
+        );
+        assert_eq!(
+            installed_snapshots[0].data.as_ref(),
+            snap_payload.as_slice()
+        );
+        assert_eq!(node1.snapshot_index(), compact_idx);
+        assert_eq!(node1.last_log_index(), node2.last_log_index());
+        assert_eq!(node1.commit_index(), node2.commit_index());
+    }
+
+    #[test]
+    fn chunked_install_snapshot_recovers_from_dropped_duplicate_and_out_of_order_chunks() {
+        let heartbeat_ms = 50;
+        let election_min_ms = 150;
+        let (mut node1, mut node2, mut node3, start_ms) =
+            elect_node2_with_node1_dropped(heartbeat_ms, election_min_ms, 300, false);
+        node2.cfg.snapshot_chunk_bytes = 1024;
+
+        let mut now_ms = start_ms + 10;
+        let mut eff = Vec::new();
+        node2
+            .propose_batch(vec![b"x".to_vec(), b"y".to_vec()], None, now_ms, &mut eff)
+            .expect("propose");
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        let mut dropped = Vec::new();
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut dropped);
+
+        let snap_payload: Vec<u8> = (0..(5 * 1024)).map(|i| ((i * 7) % 256) as u8).collect();
+        let compact_idx = node2.applied_index();
+        let mut compact_eff = Vec::new();
+        assert!(
+            node2
+                .compact(compact_idx, snap_payload.clone(), &mut compact_eff)
+                .expect("compact")
+        );
+        let _ = drain_local_effects(&mut node2, compact_eff, now_ms);
+
+        node2.peers.get_mut(&1).unwrap().next_index = 1;
+        now_ms = start_ms + heartbeat_ms;
+        let mut tick_eff = Vec::new();
+        node2.tick(now_ms, &mut tick_eff);
+        let first_rpcs = drain_local_effects(&mut node2, tick_eff, now_ms);
+
+        // Extract chunk 0 (offset=0) and deliver it to node 1.
+        let chunk0 = first_rpcs
+            .iter()
+            .find(|(to, rpc)| *to == 1 && matches!(rpc, RaftRpc::InstallSnapshot { .. }))
+            .expect("chunk 0")
+            .1
+            .clone();
+        let mut n1_eff = Vec::new();
+        node1.handle_rpc(chunk0.clone(), now_ms, &mut n1_eff);
+        let resp0 = drain_local_effects(&mut node1, n1_eff, now_ms);
+        assert!(matches!(
+            resp0.as_slice(),
+            [(
+                2,
+                RaftRpc::InstallSnapshotResp {
+                    success: true,
+                    match_index: 0,
+                    next_offset: 1024,
+                    ..
+                }
+            )]
+        ));
+
+        // 1) Inject a duplicate of chunk 0 -> follower must reply with next_offset=1024 without duplicating data.
+        let mut dup_eff = Vec::new();
+        node1.handle_rpc(chunk0.clone(), now_ms, &mut dup_eff);
+        let dup_resp = drain_local_effects(&mut node1, dup_eff, now_ms);
+        assert!(matches!(
+            dup_resp.as_slice(),
+            [(
+                2,
+                RaftRpc::InstallSnapshotResp {
+                    success: true,
+                    match_index: 0,
+                    next_offset: 1024,
+                    ..
+                }
+            )]
+        ));
+
+        // 2) Inject an out-of-order chunk (offset=3072) -> follower must reply with next_offset=1024.
+        let ooo_chunk = RaftRpc::InstallSnapshot {
+            term: node2.current_term(),
+            leader_id: 2,
+            last_included_index: compact_idx,
+            last_included_term: node2.snapshot_term(),
+            config: node2.snapshot_config().clone(),
+            offset: 3072,
+            done: false,
+            data: snap_payload[3072..4096].to_vec(),
+        };
+        let mut ooo_eff = Vec::new();
+        node1.handle_rpc(ooo_chunk, now_ms, &mut ooo_eff);
+        let ooo_resp = drain_local_effects(&mut node1, ooo_eff, now_ms);
+        assert!(matches!(
+            ooo_resp.as_slice(),
+            [(
+                2,
+                RaftRpc::InstallSnapshotResp {
+                    success: true,
+                    match_index: 0,
+                    next_offset: 1024,
+                    ..
+                }
+            )]
+        ));
+
+        // 3) Deliver resp0 to leader -> leader sends chunk 1 (offset=1024), which we DROP!
+        let mut l_eff = Vec::new();
+        node2.handle_rpc(resp0[0].1.clone(), now_ms, &mut l_eff);
+        let dropped_chunk1 = drain_local_effects(&mut node2, l_eff, now_ms);
+        assert!(dropped_chunk1.iter().any(|(to, rpc)| {
+            *to == 1
+                && matches!(
+                    rpc,
+                    RaftRpc::InstallSnapshot {
+                        offset: 1024,
+                        done: false,
+                        ..
+                    }
+                )
+        }));
+        assert!(node2.peers[&1].snapshot_in_flight);
+
+        // 4) Advance time past pipeline_rewind_ms so leader retries from offset 1024, then pump to completion.
+        now_ms += 250;
+        let mut retry_eff = Vec::new();
+        node2.tick(now_ms, &mut retry_eff);
+        let mut in_flight: VecDeque<(NodeId, RaftRpc)> =
+            drain_local_effects(&mut node2, retry_eff, now_ms).into();
+        while let Some((to, rpc)) = in_flight.pop_front() {
+            let target = match to {
+                1 => &mut node1,
+                2 => &mut node2,
+                3 => &mut node3,
+                _ => continue,
+            };
+            let mut step_eff = Vec::new();
+            target.handle_rpc(rpc, now_ms, &mut step_eff);
+            in_flight.extend(drain_local_effects(target, step_eff, now_ms));
+        }
+
+        assert_eq!(node1.snapshot_index(), compact_idx);
+        assert_eq!(
+            node1.snapshot_data.as_deref(),
+            Some(snap_payload.as_slice()),
+            "reassembled snapshot must be byte-exact after drop, dup, and out-of-order chunks"
+        );
+    }
+
+    #[test]
+    fn chunked_install_snapshot_superseding_compaction_resets_partial_buffer() {
+        let heartbeat_ms = 50;
+        let (mut node1, mut node2, mut node3, start_ms) =
+            elect_node2_with_node1_dropped(heartbeat_ms, 150, 300, false);
+        node2.cfg.snapshot_chunk_bytes = 1024;
+
+        let mut now_ms = start_ms + 10;
+        let mut eff = Vec::new();
+        node2
+            .propose_batch(vec![b"a".to_vec()], None, now_ms, &mut eff)
+            .expect("propose");
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        let mut dropped = Vec::new();
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut dropped);
+
+        // First compaction at idx1.
+        let snap1: Vec<u8> = vec![0x11; 4096];
+        let idx1 = node2.applied_index();
+        let mut c1_eff = Vec::new();
+        assert!(node2.compact(idx1, snap1, &mut c1_eff).expect("compact 1"));
+        let _ = drain_local_effects(&mut node2, c1_eff, now_ms);
+
+        // Deliver chunk 0 of snap1 to node 1, then deliver its ACK back to leader (sending chunk 1).
+        node2.peers.get_mut(&1).unwrap().next_index = 1;
+        now_ms = start_ms + heartbeat_ms;
+        let mut t1 = Vec::new();
+        node2.tick(now_ms, &mut t1);
+        let r1 = drain_local_effects(&mut node2, t1, now_ms);
+        let chunk0_s1 = r1
+            .iter()
+            .find(|(to, rpc)| *to == 1 && matches!(rpc, RaftRpc::InstallSnapshot { .. }))
+            .expect("chunk 0 snap1")
+            .1
+            .clone();
+        let mut n1_eff = Vec::new();
+        node1.handle_rpc(chunk0_s1, now_ms, &mut n1_eff);
+        let ack0_s1 = drain_local_effects(&mut node1, n1_eff, now_ms);
+        assert!(node1.pending_snapshot.is_some());
+
+        // Before completing snap1, leader commits another entry and compacts to idx2 > idx1 with snap2!
+        now_ms += 10;
+        let mut p2 = Vec::new();
+        node2
+            .propose_batch(vec![b"b".to_vec()], None, now_ms, &mut p2)
+            .expect("propose 2");
+        let p2_rpcs = drain_local_effects(&mut node2, p2, now_ms);
+        pump_leader_and_node3(&mut node2, &mut node3, p2_rpcs, now_ms, &mut dropped);
+
+        let snap2: Vec<u8> = (0..5000).map(|i| (0xA0 ^ (i % 64)) as u8).collect();
+        let idx2 = node2.applied_index();
+        assert!(idx2 > idx1);
+        let mut c2_eff = Vec::new();
+        assert!(
+            node2
+                .compact(idx2, snap2.clone(), &mut c2_eff)
+                .expect("compact 2")
+        );
+        let _ = drain_local_effects(&mut node2, c2_eff, now_ms);
+
+        // Now deliver the stale ACK for snap1 chunk 0 to leader -> leader must reset to snap2 offset 0
+        // and stream snap2 to completion, cleanly replacing node1's partial buffer for snap1.
+        let mut in_flight: VecDeque<(NodeId, RaftRpc)> = ack0_s1.into();
+        while let Some((to, rpc)) = in_flight.pop_front() {
+            let target = match to {
+                1 => &mut node1,
+                2 => &mut node2,
+                3 => &mut node3,
+                _ => continue,
+            };
+            let mut step_eff = Vec::new();
+            target.handle_rpc(rpc, now_ms, &mut step_eff);
+            in_flight.extend(drain_local_effects(target, step_eff, now_ms));
+        }
+
+        assert_eq!(node1.snapshot_index(), idx2);
+        assert!(node1.pending_snapshot.is_none());
+        assert_eq!(
+            node1.snapshot_data.as_deref(),
+            Some(snap2.as_slice()),
+            "superseding compaction must cleanly replace partial buffer with snap2"
         );
     }
 }

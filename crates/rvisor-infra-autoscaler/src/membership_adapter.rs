@@ -639,7 +639,8 @@ pub fn membership_event_to_rollout_event(
         }),
         MembershipEvent::WorkerJoined(_)
         | MembershipEvent::WorkerDeparted { .. }
-        | MembershipEvent::GroupReplicasUpdated { .. } => None,
+        | MembershipEvent::GroupReplicasUpdated { .. }
+        | MembershipEvent::RegionStatusChanged(_) => None,
     }
 }
 
@@ -770,6 +771,7 @@ mod tests {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0xAA; 32],
+                gpu_classes: Vec::new(),
             },
         }
     }

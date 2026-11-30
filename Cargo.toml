@@ -50,6 +50,9 @@ rvisor-infra-membership = { path = "crates/rvisor-infra-membership" }
 rvisor-infra-scheduler = { path = "crates/rvisor-infra-scheduler" }
 rvisor-infra-data = { path = "crates/rvisor-infra-data" }
 rvisor-infra-registry = { path = "crates/rvisor-infra-registry" }
+rvisor-infra-volume = { path = "crates/rvisor-infra-volume" }
+rvisor-infra-ami = { path = "crates/rvisor-infra-ami" }
+rvisor-infra-svid = { path = "crates/rvisor-infra-svid" }
 
 # Shared tier
 rvisor-protocol = { path = "crates/rvisor-protocol" }
@@ -77,6 +80,8 @@ webpki-roots = "1"
 ring = "0.17"
 # External dependencies (network swath: safe SO_RCVBUF/SO_SNDBUF tuning on UDP sockets without unsafe; pulls in only libc on Unix, 0 proc-macros)
 socket2 = "0.6"
+# External dependencies (network swath: safe Linux TUN device creation/IO without unsafe; pulls in only libc + once_cell on Linux, 0 proc-macros)
+tappers = "0.4"
 # External dependencies (rustix, already in the tree via wasmtime/xattr, 0 proc-macros. Network swath:
 # safe MSG_DONTWAIT recv and SO_REUSEPORT socket creation for the edge tunnel reactors, its `net`
 # module. Control swath: safe kill(2) and PR_SET_PDEATHSIG for the worker's bare runtime, its

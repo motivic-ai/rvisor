@@ -15,9 +15,11 @@ pub mod warden;
 pub mod worker;
 
 pub use ids::{
-    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm, JobId,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PolicyId, RequestId, ShapeClassId, ShardId, TenantId,
-    WorkerId, deterministic_cron_firing_id,
+    Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
+    JOB_ID_LOCAL_SHARD_BITS, JOB_ID_LOCAL_SHARD_MASK, JOB_ID_REGION_BITS, JobId, LeaderTerm,
+    LeaseTerm, MAX_JOB_LOCAL_SHARD, MAX_JOB_REGION_ID, PlacementEpoch, PolicyId, RequestId,
+    ShapeClassId, ShardId, TenantId, WorkerId, deterministic_cron_firing_id, pack_shard_id,
+    shard_local_id, shard_region_id,
 };
 pub use records::{
     AffinityHint, CreateFlags, CreateMode, ExitReason, ExitRecord, JobCreateRequest, JobKind,
@@ -36,6 +38,26 @@ pub use worker::{
     SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource,
     TelemetryBatch, TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
+pub use worker::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
+
+/// Single source of truth for the monotonic `vN` binary version across workspace binaries
+/// (`rvisor-warden`, `rvisor-worker`, `rvisor-infra-*`, `rvisor` CLI, `rvisor-bench`).
+pub const BINARY_VERSION: u64 = 1;
+
+/// Canonical wire/HTTP tag corresponding to [`BINARY_VERSION`].
+pub const BINARY_VERSION_TAG: &str = "v1";
+
+/// Minimum and default requested/limit vCPU allocation in millicores (`0.125` vCPU).
+pub const MIN_VCPU_MILLIS: u32 = 125;
+
+/// Minimum and default requested/limit RAM allocation in MiB (`256 MiB`).
+pub const MIN_RAM_MIB: u32 = 256;
+
+/// Minimum and default root disk allocation in MiB (`10 GiB`).
+pub const MIN_DISK_MIB: u64 = 10_240;
+
+/// Default TTL in milliseconds for direct-attach tickets (`60 s`).
+pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 
 /// Current wire protocol version.
 ///
@@ -44,8 +66,10 @@ pub use worker::{
 /// frame layouts identical and negotiating `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
 ///
 /// Version 3 adds [`SpawnSource::Bare`] (source tag 2 of a spawn item), `SpawnItem::tenant_id`,
-/// and the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and changes no
-/// other layout. `tenant_id` and the console messages joined version 3 before any release; a build
+/// the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and
+/// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
+/// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
+/// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
@@ -72,11 +96,26 @@ pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
 /// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
 pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 
-/// First version that carries the console messages ([`ConsoleAttachRequest`] and the rest).
+/// First version that carries the console messages ([`ConsoleAttachRequest`],
+/// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+
+/// Frame version of a `JoinRequest` that ends with `HostProbe::gpu_classes`.
+///
+/// It is above [`PROTOCOL_VERSION`] on purpose. No frame is built at it unless the sender
+/// names it, no session negotiates it, and `JoinRequest` is the only message that has it. It
+/// is not 3: that is the session version of [`SpawnSource::Bare`], where a join keeps the v2
+/// layout.
+///
+/// Only [`FrameHeader::decode_worker`] passes such a header; `FrameHeader::decode`, the
+/// warden channel and every reader built before this constant refuse it. A sender must expect
+/// an old peer to drop the connection at the header with the payload unread, which the sender
+/// usually sees as a connection reset rather than a clean close, and must fall back to the
+/// default framing on either.
+pub const JOIN_GPU_CLASSES_VERSION: u16 = 4;
 
 /// Current fixed-layout persisted log record version.
 pub const RECORD_VERSION: u16 = 1;

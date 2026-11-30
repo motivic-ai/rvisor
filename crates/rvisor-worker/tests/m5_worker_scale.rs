@@ -1902,6 +1902,7 @@ fn warden_pool_replenishes_serves_spawns_and_reaps_zero_leaks() {
             blob_dir: pool_blobs.clone(),
             socket_dir: pool_socks.clone(),
             inherit_stdout: false,
+            nic_socket: false,
         })
         .unwrap();
 
@@ -2867,8 +2868,11 @@ fn make_in_process_worker_config(
         pass_interval_ms: 0,
         inherit_warden_stdout: false,
         peer_key_file: None,
+        cgroup_root: None,
+        net: None,
         spec_validator: None,
         snapshot_committed_hook: None,
+        job_lifecycle_hooks: Vec::new(),
     }
 }
 
@@ -2898,6 +2902,7 @@ fn spec_validator_refuses_image_build_spec_before_warden_spawn_and_admits_sandbo
         image: image_id,
         argv: vec!["/bin/sh".into()],
         env: vec![],
+        tty: false,
     };
 
     // Part A: Explicit BlobSpecValidator backed by MemoryStore holding an RVBS spec

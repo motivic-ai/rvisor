@@ -829,3 +829,206 @@ kvm_capture (last trial): full_dirty_pages_scanned=4114 delta_dirty_pages_scanne
 Reopen if capture can skip never-written pages without reading them (a `Host` call answering
 `SEEK_DATA`/`SEEK_HOLE` on the backing memfd, which is a `rvisor-kernel-core` contract change),
 which removes eager's scan cost, or if bare-metal numbers rank the candidates differently.
+
+## Device Mappings: Cost for a Space Without One (#477)
+
+Question: what do the device-mapping hunks (the `DeviceRuns` list beside `ActiveState`, the
+`MappingKind::Device` checks) cost an address space that never maps a device? By reading the
+code, these are the only additions on those paths:
+- `unmap_active_ranges_locked` (every `munmap`, `MAP_FIXED` replacement, `brk` shrink and
+  `madvise` discard): one `try_write` of the empty `DeviceRuns` and one empty scan per range,
+  with no allocation.
+- `mprotect`: one `try_read` and one empty filter.
+- `handle_fault`: one kind compare.
+- `fork_cow`: one compare per VMA.
+- `destroy_address_space`: one `try_write` and an empty drain.
+
+Measured only for the fault path, the one path an existing benchmark covers here.
+
+- **Command:** `cargo bench -p rvisor-kernel-mm --bench fault_path`, in six back-to-back
+  invocations alternating with / without.
+  - "with" is branch `gpu-guest-mmap` at `e8e51a72`.
+  - "without" is the same checkout with `crates/rvisor-kernel-mm` and
+    `crates/rvisor-warden-snapshot` replaced by `origin/main` `03f3b932`, which is the same mm
+    and snapshot code as this branch's merge base `f7ea4cb9`:
+    `git checkout origin/main -- crates/rvisor-kernel-mm crates/rvisor-warden-snapshot`, run, then
+    `git checkout HEAD -- …`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+- **Machine:** AMD Ryzen 9 9950X3D (16C/32T), Ubuntu 24.04 under WSL2, Linux
+  6.18.58.1-microsoft-standard-WSL2, nested virtualisation. Shared host: the 1-minute load
+  average was 23–25 throughout, as printed with each round.
+
+Raw output (dense rows only, medians of the bench's 7 repetitions):
+
+```
+# round 1 with load 23.57 29.31 45.84
+systrap     fault_around=   1/1    touch= 10.877 us/page (min   9.733, max  11.454) | mmap+touch= 10.878 us/page | handle_fault=  4.151 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  4.820 us/page (min   3.194, max   7.532) | mmap+touch=  4.820 us/page | handle_fault= 22.626 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.927 us/page (min   4.440, max   5.010) | mmap+touch=  4.928 us/page | handle_fault= 55.145 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.171 us/page (min   2.938, max   4.307) | mmap+touch=  3.171 us/page | handle_fault= 59.487 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.878 us/page (min   2.457, max   3.847) | mmap+touch=  2.878 us/page | handle_fault= 74.561 us/fault | faults=1
+ptrace      fault_around=   1/1    touch=146.895 us/page (min 143.464, max 156.695) | mmap+touch=146.896 us/page | handle_fault= 95.781 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 11.622 us/page (min  11.456, max  12.098) | mmap+touch= 11.623 us/page | handle_fault= 97.253 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  4.796 us/page (min   4.554, max   4.904) | mmap+touch=  4.796 us/page | handle_fault= 97.452 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.448 us/page (min   3.350, max   3.486) | mmap+touch=  3.449 us/page | handle_fault=103.153 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.445 us/page (min   2.441, max   2.484) | mmap+touch=  2.446 us/page | handle_fault=111.325 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 30.512 us/page (min  29.456, max  37.506) | mmap+touch= 30.515 us/page | handle_fault=  1.850 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 17.732 us/page (min  13.736, max  21.259) | mmap+touch= 17.735 us/page | handle_fault=  8.104 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 16.149 us/page (min  14.242, max  16.319) | mmap+touch= 16.151 us/page | handle_fault= 25.471 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 14.796 us/page (min  13.765, max  18.011) | mmap+touch= 14.799 us/page | handle_fault= 55.036 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 12.014 us/page (min  11.991, max  14.146) | mmap+touch= 12.016 us/page | handle_fault=134.038 us/fault | faults=1
+# round 1 without load 23.57 29.31 45.84
+systrap     fault_around=   1/1    touch=  8.697 us/page (min   7.842, max   9.719) | mmap+touch=  8.697 us/page | handle_fault=  3.344 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  3.836 us/page (min   3.008, max   4.387) | mmap+touch=  3.838 us/page | handle_fault= 12.647 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.179 us/page (min   3.797, max   4.314) | mmap+touch=  4.179 us/page | handle_fault= 51.239 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  2.966 us/page (min   2.760, max   3.149) | mmap+touch=  2.966 us/page | handle_fault= 44.570 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.307 us/page (min   2.248, max   2.912) | mmap+touch=  2.309 us/page | handle_fault= 71.135 us/fault | faults=1
+ptrace      fault_around=   1/1    touch=145.760 us/page (min 145.591, max 147.604) | mmap+touch=145.761 us/page | handle_fault= 95.393 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 11.871 us/page (min  11.679, max  12.032) | mmap+touch= 11.871 us/page | handle_fault= 97.504 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  4.854 us/page (min   4.851, max   5.218) | mmap+touch=  4.854 us/page | handle_fault=101.649 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.404 us/page (min   3.333, max   3.753) | mmap+touch=  3.404 us/page | handle_fault= 96.024 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.514 us/page (min   2.482, max   2.637) | mmap+touch=  2.514 us/page | handle_fault=122.976 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 23.428 us/page (min  23.354, max  23.782) | mmap+touch= 23.429 us/page | handle_fault=  0.798 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 12.019 us/page (min  11.941, max  12.917) | mmap+touch= 12.020 us/page | handle_fault=  4.192 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 11.501 us/page (min  11.377, max  11.562) | mmap+touch= 11.502 us/page | handle_fault= 16.918 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 11.033 us/page (min  11.009, max  11.371) | mmap+touch= 11.034 us/page | handle_fault= 28.782 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 10.898 us/page (min  10.685, max  11.113) | mmap+touch= 10.899 us/page | handle_fault= 88.537 us/fault | faults=1
+# round 2 with load 23.66 29.15 45.61
+systrap     fault_around=   1/1    touch=  9.068 us/page (min   7.790, max   9.768) | mmap+touch=  9.069 us/page | handle_fault=  3.568 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  3.731 us/page (min   2.788, max   4.763) | mmap+touch=  3.733 us/page | handle_fault= 11.983 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.280 us/page (min   3.842, max   4.740) | mmap+touch=  4.280 us/page | handle_fault= 52.981 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.344 us/page (min   2.858, max   3.549) | mmap+touch=  3.344 us/page | handle_fault= 55.443 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.412 us/page (min   2.244, max   2.601) | mmap+touch=  2.412 us/page | handle_fault= 71.486 us/fault | faults=1
+ptrace      fault_around=   1/1    touch= 55.578 us/page (min  50.863, max 146.655) | mmap+touch= 55.581 us/page | handle_fault= 27.918 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch=  8.320 us/page (min   6.213, max   8.676) | mmap+touch=  8.322 us/page | handle_fault= 48.732 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  5.913 us/page (min   4.059, max   9.315) | mmap+touch=  5.914 us/page | handle_fault= 61.638 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  4.297 us/page (min   3.285, max   4.451) | mmap+touch=  4.298 us/page | handle_fault= 93.186 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  3.921 us/page (min   3.328, max   3.964) | mmap+touch=  3.922 us/page | handle_fault=126.939 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 36.226 us/page (min  32.249, max  38.278) | mmap+touch= 36.227 us/page | handle_fault=  1.475 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 19.888 us/page (min  17.639, max  19.897) | mmap+touch= 19.892 us/page | handle_fault=  8.076 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 18.693 us/page (min  14.835, max  18.835) | mmap+touch= 18.694 us/page | handle_fault= 25.168 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 16.242 us/page (min  15.975, max  17.644) | mmap+touch= 16.244 us/page | handle_fault= 24.539 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 15.378 us/page (min  14.531, max  17.024) | mmap+touch= 15.380 us/page | handle_fault= 59.482 us/fault | faults=1
+# round 2 without load 25.13 29.36 45.59
+systrap     fault_around=   1/1    touch= 10.563 us/page (min   7.908, max  29.142) | mmap+touch= 10.563 us/page | handle_fault=  4.525 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  4.793 us/page (min   3.870, max   8.475) | mmap+touch=  4.793 us/page | handle_fault= 18.846 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.655 us/page (min   4.484, max   4.740) | mmap+touch=  4.655 us/page | handle_fault= 58.397 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.186 us/page (min   2.898, max   3.642) | mmap+touch=  3.191 us/page | handle_fault= 62.494 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.371 us/page (min   2.298, max   3.619) | mmap+touch=  2.373 us/page | handle_fault= 79.139 us/fault | faults=1
+ptrace      fault_around=   1/1    touch=144.541 us/page (min  98.533, max 145.127) | mmap+touch=144.542 us/page | handle_fault= 94.888 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 12.297 us/page (min  10.661, max  12.782) | mmap+touch= 12.298 us/page | handle_fault=103.788 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  5.277 us/page (min   5.035, max   5.701) | mmap+touch=  5.277 us/page | handle_fault=105.680 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.724 us/page (min   3.367, max   3.887) | mmap+touch=  3.725 us/page | handle_fault=106.335 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.529 us/page (min   2.523, max   3.247) | mmap+touch=  2.529 us/page | handle_fault=108.680 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 27.288 us/page (min  26.130, max  31.309) | mmap+touch= 27.289 us/page | handle_fault=  1.056 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 13.573 us/page (min  13.377, max  15.859) | mmap+touch= 13.574 us/page | handle_fault=  5.472 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 12.593 us/page (min  11.543, max  12.844) | mmap+touch= 12.593 us/page | handle_fault= 15.442 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 12.161 us/page (min  11.614, max  12.280) | mmap+touch= 12.162 us/page | handle_fault= 30.891 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 11.994 us/page (min  11.686, max  12.070) | mmap+touch= 11.995 us/page | handle_fault= 86.428 us/fault | faults=1
+# round 3 with load 24.47 29.16 45.44
+systrap     fault_around=   1/1    touch= 11.903 us/page (min   9.400, max  14.123) | mmap+touch= 11.904 us/page | handle_fault=  5.244 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  5.114 us/page (min   3.089, max  11.794) | mmap+touch=  5.116 us/page | handle_fault= 21.240 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.865 us/page (min   4.410, max   6.090) | mmap+touch=  4.866 us/page | handle_fault= 61.235 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.501 us/page (min   2.819, max   4.526) | mmap+touch=  3.501 us/page | handle_fault= 59.716 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.975 us/page (min   2.331, max   3.573) | mmap+touch=  2.977 us/page | handle_fault=104.268 us/fault | faults=1
+ptrace      fault_around=   1/1    touch=158.074 us/page (min 156.707, max 160.853) | mmap+touch=158.075 us/page | handle_fault=103.889 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 12.749 us/page (min  12.704, max  12.861) | mmap+touch= 12.751 us/page | handle_fault=104.261 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  5.862 us/page (min   5.303, max   6.009) | mmap+touch=  5.864 us/page | handle_fault=117.565 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.987 us/page (min   3.549, max   4.158) | mmap+touch=  3.989 us/page | handle_fault=110.278 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  3.252 us/page (min   2.828, max   3.338) | mmap+touch=  3.253 us/page | handle_fault=166.059 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 26.099 us/page (min  24.645, max  28.074) | mmap+touch= 26.100 us/page | handle_fault=  1.243 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 13.101 us/page (min  13.062, max  13.358) | mmap+touch= 13.102 us/page | handle_fault=  5.861 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 12.037 us/page (min  11.922, max  12.216) | mmap+touch= 12.039 us/page | handle_fault= 19.325 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 12.412 us/page (min  12.077, max  15.419) | mmap+touch= 12.415 us/page | handle_fault= 39.049 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 11.962 us/page (min  11.765, max  13.304) | mmap+touch= 11.963 us/page | handle_fault=118.119 us/fault | faults=1
+# round 3 without load 24.76 29.14 45.34
+systrap     fault_around=   1/1    touch=  9.415 us/page (min   9.206, max  11.495) | mmap+touch=  9.416 us/page | handle_fault=  3.770 us/fault | faults=1024
+systrap     fault_around=  16/16   touch=  4.387 us/page (min   2.873, max   5.056) | mmap+touch=  4.390 us/page | handle_fault= 16.252 us/fault | faults=64
+systrap     fault_around=  64/64   touch=  4.293 us/page (min   4.009, max   4.485) | mmap+touch=  4.294 us/page | handle_fault= 51.230 us/fault | faults=16
+systrap     fault_around=  16/512  touch=  3.150 us/page (min   2.947, max   3.498) | mmap+touch=  3.152 us/page | handle_fault= 45.888 us/fault | faults=7
+systrap     fault_around=1024/1024 touch=  2.699 us/page (min   2.463, max   2.858) | mmap+touch=  2.701 us/page | handle_fault= 68.610 us/fault | faults=1
+ptrace      fault_around=   1/1    touch=156.330 us/page (min 149.197, max 158.322) | mmap+touch=156.331 us/page | handle_fault=102.590 us/fault | faults=1024
+ptrace      fault_around=  16/16   touch= 12.164 us/page (min  12.018, max  13.684) | mmap+touch= 12.164 us/page | handle_fault=100.165 us/fault | faults=64
+ptrace      fault_around=  64/64   touch=  5.132 us/page (min   4.946, max   5.187) | mmap+touch=  5.132 us/page | handle_fault=108.346 us/fault | faults=16
+ptrace      fault_around=  16/512  touch=  3.814 us/page (min   3.446, max   4.785) | mmap+touch=  3.815 us/page | handle_fault=108.238 us/fault | faults=7
+ptrace      fault_around=1024/1024 touch=  2.741 us/page (min   2.555, max   2.819) | mmap+touch=  2.742 us/page | handle_fault=115.544 us/fault | faults=1
+kvm         fault_around=   1/1    touch= 34.757 us/page (min  29.777, max  36.103) | mmap+touch= 34.762 us/page | handle_fault=  2.322 us/fault | faults=1024
+kvm         fault_around=  16/16   touch= 19.816 us/page (min  18.608, max  20.058) | mmap+touch= 19.818 us/page | handle_fault=  9.320 us/fault | faults=64
+kvm         fault_around=  64/64   touch= 17.093 us/page (min  16.061, max  17.138) | mmap+touch= 17.096 us/page | handle_fault= 24.737 us/fault | faults=16
+kvm         fault_around=  16/512  touch= 15.707 us/page (min  15.557, max  19.623) | mmap+touch= 15.708 us/page | handle_fault= 45.253 us/fault | faults=7
+kvm         fault_around=1024/1024 touch= 16.486 us/page (min  16.143, max  16.744) | mmap+touch= 16.488 us/page | handle_fault=115.649 us/fault | faults=1
+```
+
+**Decision: none.** Between rounds of the same variant the spread is wider than any gap between
+the variants. For example, kvm `handle_fault` at `fault_around=1/1` was 1.850 / 1.475 / 1.243
+µs with and 0.798 / 1.056 / 2.322 µs without; ptrace touch at `1/1` was 146.9 / 55.6 / 158.1
+with and 145.8 / 144.5 / 156.3 without. The added work, one compare per fault, is not
+measurable on this host. `munmap` and `mprotect` have no benchmark in this crate, so their
+cost is stated from the code above and not measured.
+---
+
+# Resident File Fault-Around & `destroy_address_space` Teardown (`fork_exec_cost`, 2026-11-30)
+
+## Context & Changes Measured
+
+1. **Resident contiguous file fault-around (`MmManager::handle_file_fault`, `MmConfig::file_fault_around_pages`):**
+   On non-write resident file faults (`MAP_PRIVATE` read/exec before CoW, and `MAP_SHARED` read/exec
+   when `!target_prot.write()`), maps up to `file_fault_around_pages` already-cached contiguous
+   pages from the containing `FileExtent` in a single `Platform::map`, clamped to `[vma.start, vma.end)`,
+   `valid_file_pages(file_size)` (preserving `SIGBUS`), and the unoccupied `ActiveState` gap (never
+   overwriting existing or CoW-private runs, never invoking `FileBacking::page_in`, and dropping
+   `FileContent` lock before `Platform::map`).
+2. **One-shot `destroy_address_space` teardown (`MmManager::destroy_address_space`):**
+   Removed the per-run `Platform::unmap` loop immediately preceding `Platform::destroy_address_space`
+   (after auditing all backends: `systrap/x86_64`, `systrap/arm64`, `kvm/x86_64`, `ptrace/x86_64`,
+   `ptrace/arm64`, and `MockPlatform`), and ordered `Platform::destroy_address_space` before
+   `release_pending_rmap_unpins` and `ExtentPool::release_range`.
+
+## Command & Environment
+
+- **Command:** `cargo bench -p rvisor-kernel-sys --bench fork_exec_cost`
+- **Base commit:** `b091ee22` (branch `kernel-file-fault-around`, `bench` profile `[optimized]`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2` x86_64, AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs)
+- **Load average at start:** `27.03 19.61 12.52` (interleaved across all 4 windows, 3 repeats per window)
+
+## Raw Output
+
+```text
+=== fork_exec_cost (SeccompTrapPlatform, reps=3) loadavg: 27.03 19.61 12.52 7/1419 1639443 ===
+
+[1] Isolated 256-page resident FileContent dense read-fault + destroy_address_space:
+window         min_us     med_us     max_us  med_us/pg   faults     maps   unmaps
+1              1957.9     2098.0     2175.9       8.20      256      256        0
+16             1067.1     1211.7     1440.2       4.73       16       16        0
+64             1010.7     1117.5     1427.4       4.37        4        4        0
+256             885.5      953.7     1002.4       3.73        1        1        0
+
+[2] 50 x /bin/true (fork + execve + wait4, 2074 KiB static busybox):
+window         min_ms     med_ms     max_ms    ms/iter     faults       maps     unmaps
+1              188.14     198.86     199.16      3.977       6359       6408          0
+16             166.16     171.95     177.94      3.439       2842       2884          0
+64             166.28     170.25     197.63      3.405       2023       2067          0
+256            156.78     159.25     436.36      3.185       2023       2068          0
+```
+
+## Decision
+
+**Selected:** `DEFAULT_FILE_FAULT_AROUND_PAGES = 64` (256 KiB, matching `MAX_COW_BATCH_PAGES`).
+
+1. **Captures 100% of the fault & `Platform::map` reduction on `50 x /bin/true`:**
+   - Faults drop from **6,359** (`window = 1`) to **2,023** (`window = 64`, **-68.2%**, ~40.5 faults/iter),
+     identical to `window = 256` (2,023) because `write_file` allocates extents in `MAX_COW_BATCH_PAGES = 64`-page
+     chunks, while `window = 16` leaves 819 extra faults/maps (2,842).
+   - `Platform::map` RPCs drop from **6,408** to **2,067** (**-67.7%**).
+   - `Platform::unmap` RPCs during `destroy_address_space` drop to **0** (down from ~72/iter = ~3,600 total).
+   - Median wall time on `50 x /bin/true` improves from **198.86 ms (3.977 ms/iter)** to **170.25 ms (3.405 ms/iter)**
+     (-14.4%, with `window = 16` / `64` / `256` wall spreads overlapping under high shared-host load; the fault and
+     `Platform::map` counts are deterministic).
+2. **Dense resident file read-fault microbench (256 pages):**
+   - `window = 64` cuts faults and `Platform::map` calls by **98.4%** (256 -> 4) and median wall time by
+     **46.7%** (2,098.0 µs -> 1,117.5 µs, 8.20 -> 4.37 µs/page).
+3. **Bounded over-mapping:**
+   - 256 KiB avoids mapping 1 MiB of unused PTEs on sparse accesses into large resident files while still
+     mapping full 64-page `write_file` extents in a single RPC.
+

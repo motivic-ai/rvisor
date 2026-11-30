@@ -646,6 +646,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     failed_message: String::new(),
                     exit: e.last_exit,
                     exit_count: e.exit_count,
+                    last_snapshot: e.last_snapshot,
                 },
                 None => ControlMessage::QueryJobReply {
                     found: false,
@@ -659,6 +660,7 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
                     failed_message: String::new(),
                     exit: None,
                     exit_count: 0,
+                    last_snapshot: None,
                 },
             })
         }
@@ -954,6 +956,7 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         page_size_bytes: 4096,
         user_va_bits: 47,
         warden_build_digest: [build_byte; 32],
+        gpu_classes: Vec::new(),
     }
 }
 

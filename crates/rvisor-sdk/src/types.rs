@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, CreateMode, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome,
+    Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
     RequestId, ShapeClassId, WorkerId,
 };
 
@@ -153,10 +153,29 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Create, clone, or resume mode for `POST /v1/sandboxes` and `RVRP` `CreateSandbox`/`RestoreSandbox`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum CreateMode {
+    #[default]
+    Create,
+    Clone,
+    Resume,
+}
+
+impl From<rvisor_protocol::CreateMode> for CreateMode {
+    fn from(mode: rvisor_protocol::CreateMode) -> Self {
+        match mode {
+            rvisor_protocol::CreateMode::Create => Self::Create,
+            rvisor_protocol::CreateMode::Resume => Self::Resume,
+        }
+    }
+}
+
 /// Convert [`CreateMode`] to its wire string.
 pub const fn create_mode_str(mode: CreateMode) -> &'static str {
     match mode {
         CreateMode::Create => "create",
+        CreateMode::Clone => "clone",
         CreateMode::Resume => "resume",
     }
 }
@@ -165,9 +184,26 @@ pub const fn create_mode_str(mode: CreateMode) -> &'static str {
 pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "create" => Ok(CreateMode::Create),
+        "clone" => Ok(CreateMode::Clone),
         "resume" => Ok(CreateMode::Resume),
         other => Err(Error::InvalidInput(format!(
-            "invalid mode `{other}`: expected `create` or `resume`"
+            "invalid mode `{other}`: expected `create`, `clone`, or `resume`"
+        ))),
+    }
+}
+
+/// Convert [`JobRuntime`] to its wire string.
+pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
+    runtime.as_str()
+}
+
+/// Parse [`JobRuntime`] from its wire string.
+pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rvisor" => Ok(JobRuntime::Rvisor),
+        "bare" => Ok(JobRuntime::Bare),
+        other => Err(Error::InvalidInput(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
         ))),
     }
 }
@@ -255,11 +291,12 @@ impl HealthResponse {
     }
 }
 
-/// Request payload for `POST /v1/sandboxes`.
+/// Request payload for `POST /v1/sandboxes` and `RVRP` `CreateSandbox` / `RestoreSandbox`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CreateSandboxRequest {
     pub request_id: Option<RequestId>,
     pub mode: CreateMode,
+    pub runtime: Option<JobRuntime>,
     pub job_id: Option<JobId>,
     pub manifest_digest: Option<Digest>,
     pub spec_digest: Option<Digest>,
@@ -273,12 +310,13 @@ pub struct CreateSandboxRequest {
     pub tty: Option<bool>,
     pub tier: JobTier,
     pub within_ms: Option<u64>,
-    pub preemption_outcome: PreemptionOutcome,
+    pub preemption_outcome: Option<PreemptionOutcome>,
     pub cpu_millis: Option<u32>,
     pub memory_mib: Option<u32>,
     pub shape_class: Option<ShapeClassId>,
     pub deadline_unix_ms: Option<u64>,
     pub wait_ready: Option<bool>,
+    pub name: Option<String>,
 }
 
 impl CreateSandboxRequest {
@@ -286,10 +324,27 @@ impl CreateSandboxRequest {
         Self::default()
     }
 
+    pub fn clone_from(manifest_digest: Digest) -> Self {
+        Self {
+            mode: CreateMode::Clone,
+            manifest_digest: Some(manifest_digest),
+            ..Self::default()
+        }
+    }
+
     pub fn resume(job_id: JobId) -> Self {
         Self {
             mode: CreateMode::Resume,
             job_id: Some(job_id),
+            ..Self::default()
+        }
+    }
+
+    pub fn resume_from(job_id: JobId, manifest_digest: Digest) -> Self {
+        Self {
+            mode: CreateMode::Resume,
+            job_id: Some(job_id),
+            manifest_digest: Some(manifest_digest),
             ..Self::default()
         }
     }
@@ -301,6 +356,11 @@ impl CreateSandboxRequest {
 
     pub fn with_mode(mut self, mode: CreateMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
+        self.runtime = Some(runtime);
         self
     }
 
@@ -366,7 +426,7 @@ impl CreateSandboxRequest {
     }
 
     pub fn with_preemption_outcome(mut self, outcome: PreemptionOutcome) -> Self {
-        self.preemption_outcome = outcome;
+        self.preemption_outcome = Some(outcome);
         self
     }
 
@@ -395,7 +455,17 @@ impl CreateSandboxRequest {
         self
     }
 
-    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if matches!(self.mode, CreateMode::Clone) && self.manifest_digest.is_none() {
+            return Err(Error::InvalidInput(
+                "manifest_digest is required when mode is `clone`".into(),
+            ));
+        }
         if matches!(self.mode, CreateMode::Resume) && self.job_id.is_none() {
             return Err(Error::InvalidInput(
                 "job_id is required when mode is `resume`".into(),
@@ -422,6 +492,11 @@ impl CreateSandboxRequest {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn to_json_value(&self, request_id: RequestId) -> Result<JsonValue> {
+        self.validate()?;
 
         let mut obj = JsonObject::new();
         obj.insert(
@@ -429,6 +504,9 @@ impl CreateSandboxRequest {
             JsonValue::from(encode_hex(&request_id)),
         );
         obj.insert("mode".into(), JsonValue::from(create_mode_str(self.mode)));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(id) = self.job_id {
             obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
         }
@@ -464,10 +542,12 @@ impl CreateSandboxRequest {
         if let Some(v) = self.within_ms {
             obj.insert("within_ms".into(), JsonValue::from(v));
         }
-        obj.insert(
-            "preemption_outcome".into(),
-            JsonValue::from(preemption_outcome_str(self.preemption_outcome)),
-        );
+        if let Some(p) = self.preemption_outcome {
+            obj.insert(
+                "preemption_outcome".into(),
+                JsonValue::from(preemption_outcome_str(p)),
+            );
+        }
         if let Some(v) = self.cpu_millis {
             obj.insert("cpu_millis".into(), JsonValue::from(v));
         }
@@ -482,6 +562,9 @@ impl CreateSandboxRequest {
         }
         if let Some(v) = self.wait_ready {
             obj.insert("wait_ready".into(), JsonValue::from(v));
+        }
+        if let Some(ref name) = self.name {
+            obj.insert("name".into(), JsonValue::from(name.as_str()));
         }
         Ok(JsonValue::Object(obj))
     }
@@ -547,6 +630,7 @@ impl SandboxExit {
 pub struct SandboxInfo {
     pub job_id: JobId,
     pub state: String,
+    pub runtime: Option<JobRuntime>,
     pub worker_id: Option<WorkerId>,
     pub attempt: Option<Attempt>,
     pub epoch: Option<PlacementEpoch>,
@@ -564,6 +648,11 @@ impl SandboxInfo {
     /// Canonical `<shard>:<sequence>` ID string.
     pub fn id_string(&self) -> String {
         format_job_id(self.job_id)
+    }
+
+    /// Returns `true` if this sandbox is in the `stopped` (resumable) state.
+    pub fn is_stopped(&self) -> bool {
+        self.state.eq_ignore_ascii_case("stopped")
     }
 
     /// Returns `true` if this sandbox has reached an actual exit state (`exited` or `failed`).
@@ -597,6 +686,9 @@ impl SandboxInfo {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(self.id_string()));
         obj.insert("state".into(), JsonValue::from(self.state.as_str()));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(w) = self.worker_id {
             obj.insert("worker_id".into(), JsonValue::from(w));
         }
@@ -652,6 +744,17 @@ impl SandboxInfo {
             .and_then(JsonValue::as_str)
             .unwrap_or("unknown")
             .to_owned();
+        let runtime = match obj.get("runtime") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            Some(_) => {
+                return Err(Error::Protocol(
+                    "invalid `runtime` in sandbox response: expected string".into(),
+                ));
+            }
+        };
         let worker_id = obj.get("worker_id").and_then(JsonValue::as_u64);
         let attempt = obj
             .get("attempt")
@@ -700,6 +803,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -729,6 +833,10 @@ impl SandboxInfo {
             .get("state")
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
+        let runtime = match map.get("runtime") {
+            Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let worker_id = map.get("worker_id").and_then(|s| s.parse::<u64>().ok());
         let attempt = map
             .get("attempt")
@@ -792,6 +900,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -812,6 +921,9 @@ impl SandboxInfo {
         let mut out = String::new();
         let _ = writeln!(out, "job_id={}", self.id_string());
         let _ = writeln!(out, "state={}", self.state);
+        if let Some(rt) = self.runtime {
+            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
+        }
         if let Some(w) = self.worker_id {
             let _ = writeln!(out, "worker_id={w}");
         }
@@ -922,6 +1034,11 @@ pub struct WorkerInfo {
     pub arch: Option<String>,
     pub reclaimable: Option<bool>,
     pub draining: Option<bool>,
+    pub region_id: Option<String>,
+    pub az_id: Option<String>,
+    pub vpc_id: Option<String>,
+    pub cpus: Option<u32>,
+    pub mem_mb: Option<u64>,
     pub cpu_millis_total: Option<u32>,
     pub cpu_millis_available: Option<u32>,
     pub memory_mib_total: Option<u32>,
@@ -948,6 +1065,21 @@ impl WorkerInfo {
         }
         if let Some(v) = self.draining {
             obj.insert("draining".into(), JsonValue::from(v));
+        }
+        if let Some(ref v) = self.region_id {
+            obj.insert("region_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.az_id {
+            obj.insert("az_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.vpc_id {
+            obj.insert("vpc_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(v) = self.cpus {
+            obj.insert("cpus".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.mem_mb {
+            obj.insert("mem_mb".into(), JsonValue::from(v));
         }
         if let Some(v) = self.cpu_millis_total {
             obj.insert("cpu_millis_total".into(), JsonValue::from(v));
@@ -1002,6 +1134,26 @@ impl WorkerInfo {
             .map(ToOwned::to_owned);
         let reclaimable = obj.get("reclaimable").and_then(JsonValue::as_bool);
         let draining = obj.get("draining").and_then(JsonValue::as_bool);
+        let region_id = obj
+            .get("region_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let az_id = obj
+            .get("az_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let vpc_id = obj
+            .get("vpc_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cpus = obj
+            .get("cpus")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let mem_mb = obj.get("mem_mb").and_then(JsonValue::as_u64);
         let cpu_millis_total = obj
             .get("cpu_millis_total")
             .or_else(|| obj.get("cpu_millis"))
@@ -1042,6 +1194,11 @@ impl WorkerInfo {
             arch,
             reclaimable,
             draining,
+            region_id,
+            az_id,
+            vpc_id,
+            cpus,
+            mem_mb,
             cpu_millis_total,
             cpu_millis_available,
             memory_mib_total,
@@ -1235,16 +1392,25 @@ impl SnapshotRequest {
     }
 }
 
-/// Response from `POST /v1/sandboxes/<id>/snapshot`.
+/// Response from `POST /v1/sandboxes/<id>/snapshot` or `RVRP` `SnapshotSandbox`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotResponse {
+    pub job_id: Option<JobId>,
+    pub mode: Option<SnapshotMode>,
     pub snapshot_id: String,
     pub manifest_digest: String,
+    pub captured_parts: Option<u8>,
 }
 
 impl SnapshotResponse {
     pub fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
+        if let Some(id) = self.job_id {
+            obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
+        }
+        if let Some(mode) = self.mode {
+            obj.insert("mode".into(), JsonValue::from(mode.as_str()));
+        }
         obj.insert(
             "snapshot_id".into(),
             JsonValue::from(self.snapshot_id.as_str()),
@@ -1253,6 +1419,9 @@ impl SnapshotResponse {
             "manifest_digest".into(),
             JsonValue::from(self.manifest_digest.as_str()),
         );
+        if let Some(parts) = self.captured_parts {
+            obj.insert("captured_parts".into(), JsonValue::from(u64::from(parts)));
+        }
         JsonValue::Object(obj)
     }
 
@@ -1260,11 +1429,14 @@ impl SnapshotResponse {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for snapshot response".into()))?;
-        let snapshot_id = obj
-            .get("snapshot_id")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `snapshot_id` in snapshot response".into()))?
-            .to_owned();
+        let job_id = match obj.get("job_id").and_then(JsonValue::as_str) {
+            Some(s) => Some(parse_job_id(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let mode = match obj.get("mode").and_then(JsonValue::as_str) {
+            Some(s) => Some(SnapshotMode::parse(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let manifest_digest = obj
             .get("manifest_digest")
             .and_then(JsonValue::as_str)
@@ -1272,10 +1444,81 @@ impl SnapshotResponse {
                 Error::Protocol("missing `manifest_digest` in snapshot response".into())
             })?
             .to_owned();
+        let snapshot_id = obj
+            .get("snapshot_id")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| manifest_digest.clone());
+        let captured_parts = match obj.get("captured_parts") {
+            Some(v) if !v.is_null() => Some(
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::Protocol("invalid `captured_parts` in snapshot response".into())
+                    })?,
+            ),
+            _ => None,
+        };
         Ok(Self {
+            job_id,
+            mode,
             snapshot_id,
             manifest_digest,
+            captured_parts,
         })
+    }
+
+    /// Parse plain-text `key=value\n` snapshot response.
+    pub fn from_kv_text(text: &str) -> Result<Self> {
+        let map = parse_kv_lines(text);
+        let job_id = match map.get("job_id") {
+            Some(s) => Some(parse_job_id(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let mode = match map.get("mode") {
+            Some(s) => Some(SnapshotMode::parse(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
+        let manifest_digest = map.get("manifest_digest").cloned().ok_or_else(|| {
+            Error::Protocol("missing `manifest_digest=` in plain-text snapshot response".into())
+        })?;
+        let snapshot_id = map
+            .get("snapshot_id")
+            .cloned()
+            .unwrap_or_else(|| manifest_digest.clone());
+        let captured_parts = match map.get("captured_parts") {
+            Some(s) => Some(s.parse::<u8>().map_err(|_| {
+                Error::Protocol(format!(
+                    "invalid `captured_parts` `{s}` in plain-text snapshot response"
+                ))
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            job_id,
+            mode,
+            snapshot_id,
+            manifest_digest,
+            captured_parts,
+        })
+    }
+
+    /// Format as plain-text `key=value\n` lines.
+    pub fn to_kv_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        if let Some(id) = self.job_id {
+            let _ = writeln!(out, "job_id={}", format_job_id(id));
+        }
+        if let Some(mode) = self.mode {
+            let _ = writeln!(out, "mode={}", mode.as_str());
+        }
+        let _ = writeln!(out, "snapshot_id={}", self.snapshot_id);
+        let _ = writeln!(out, "manifest_digest={}", self.manifest_digest);
+        if let Some(parts) = self.captured_parts {
+            let _ = writeln!(out, "captured_parts={parts}");
+        }
+        out
     }
 }
 
@@ -2457,7 +2700,58 @@ impl TenantRecord {
     }
 }
 
-/// Request payload for `POST /v1/ingress/routes` targeting a single sandbox job.
+/// Authentication mode for an ingress route target (`public` or `bearer_token`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ServiceAuthMode {
+    Public,
+    BearerToken,
+}
+
+impl ServiceAuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::BearerToken => "bearer_token",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim() {
+            "public" => Ok(Self::Public),
+            "bearer_token" => Ok(Self::BearerToken),
+            other => Err(Error::InvalidInput(format!(
+                "invalid auth_mode `{other}`: expected `public` or `bearer_token`"
+            ))),
+        }
+    }
+
+    pub fn to_json_value(self) -> JsonValue {
+        JsonValue::from(self.as_str())
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let s = val
+            .as_str()
+            .ok_or_else(|| Error::Protocol("expected string for `auth_mode`".into()))?;
+        Self::parse(s).map_err(|e| Error::Protocol(e.to_string()))
+    }
+}
+
+impl fmt::Display for ServiceAuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ServiceAuthMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+/// Request payload for `POST /v1/ingress/routes` targeting a single sandbox job or replica pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpsertIngressRouteRequest {
     pub hostname: String,
@@ -2468,6 +2762,8 @@ pub struct UpsertIngressRouteRequest {
     pub tls_mode: String,
     pub cert_id: Option<u64>,
     pub tenant_id: Option<u64>,
+    pub auth_mode: Option<ServiceAuthMode>,
+    pub service_id: Option<String>,
 }
 
 impl UpsertIngressRouteRequest {
@@ -2481,7 +2777,29 @@ impl UpsertIngressRouteRequest {
             tls_mode: "terminate".to_owned(),
             cert_id: None,
             tenant_id: None,
+            auth_mode: None,
+            service_id: None,
         }
+    }
+
+    pub fn replica_pool(hostname: impl Into<String>, service_id: impl Into<String>) -> Self {
+        Self {
+            hostname: hostname.into(),
+            job_id: JobId::new(0, 0),
+            port: 0,
+            network_id: None,
+            exposure_mode: "shared_proxy".to_owned(),
+            tls_mode: "terminate".to_owned(),
+            cert_id: None,
+            tenant_id: None,
+            auth_mode: None,
+            service_id: Some(service_id.into()),
+        }
+    }
+
+    pub fn with_auth_mode(mut self, auth_mode: ServiceAuthMode) -> Self {
+        self.auth_mode = Some(auth_mode);
+        self
     }
 
     pub fn to_json_value(&self) -> Result<JsonValue> {
@@ -2499,12 +2817,21 @@ impl UpsertIngressRouteRequest {
             obj.insert("cert_id".into(), JsonValue::from(cid));
         }
         let mut target = JsonObject::new();
-        target.insert("kind".into(), JsonValue::from("single_job"));
-        target.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
-        target.insert("port".into(), JsonValue::from(u64::from(self.port)));
-        target.insert("tls_mode".into(), JsonValue::from(self.tls_mode.as_str()));
+        if let Some(ref sid) = self.service_id {
+            let sid = validate_path_segment(sid, "service_id")?;
+            target.insert("kind".into(), JsonValue::from("replica_pool"));
+            target.insert("service_id".into(), JsonValue::from(sid.as_str()));
+        } else {
+            target.insert("kind".into(), JsonValue::from("single_job"));
+            target.insert("job_id".into(), JsonValue::from(format_job_id(self.job_id)));
+            target.insert("port".into(), JsonValue::from(u64::from(self.port)));
+            target.insert("tls_mode".into(), JsonValue::from(self.tls_mode.as_str()));
+        }
         if let Some(nid) = self.network_id {
             target.insert("network_id".into(), JsonValue::from(nid));
+        }
+        if let Some(am) = self.auth_mode {
+            target.insert("auth_mode".into(), am.to_json_value());
         }
         obj.insert("target".into(), JsonValue::Object(target));
         Ok(JsonValue::Object(obj))
@@ -2524,6 +2851,7 @@ pub struct IngressRouteRecord {
     pub network_id: u64,
     pub port: Option<u16>,
     pub tls_mode: Option<String>,
+    pub auth_mode: Option<ServiceAuthMode>,
     pub cert_id: Option<u64>,
     pub directory_version: u64,
     pub updated_at_unix_ms: u64,
@@ -2556,6 +2884,9 @@ impl IngressRouteRecord {
         }
         if let Some(ref tm) = self.tls_mode {
             target.insert("tls_mode".into(), JsonValue::from(tm.as_str()));
+        }
+        if let Some(am) = self.auth_mode {
+            target.insert("auth_mode".into(), am.to_json_value());
         }
         obj.insert("target".into(), JsonValue::Object(target));
         if let Some(cid) = self.cert_id {
@@ -2622,6 +2953,11 @@ impl IngressRouteRecord {
             .and_then(|t| t.get("tls_mode"))
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
+        let auth_mode = target
+            .and_then(|t| t.get("auth_mode"))
+            .filter(|v| !matches!(v, JsonValue::Null))
+            .map(ServiceAuthMode::from_json_value)
+            .transpose()?;
         let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
         let directory_version = obj
             .get("directory_version")
@@ -2642,6 +2978,7 @@ impl IngressRouteRecord {
             network_id,
             port,
             tls_mode,
+            auth_mode,
             cert_id,
             directory_version,
             updated_at_unix_ms,
@@ -2705,7 +3042,9 @@ pub struct IngressLookupResponse {
     pub exposure_mode: Option<String>,
     pub target_kind: Option<String>,
     pub job_id: Option<JobId>,
+    pub service_id: Option<String>,
     pub port: Option<u16>,
+    pub auth_mode: Option<ServiceAuthMode>,
     pub cert_id: Option<u64>,
     pub ownership_state: Option<String>,
 }
@@ -2728,7 +3067,12 @@ impl IngressLookupResponse {
         if let Some(ref em) = self.exposure_mode {
             obj.insert("exposure_mode".into(), JsonValue::from(em.as_str()));
         }
-        if self.target_kind.is_some() || self.job_id.is_some() || self.port.is_some() {
+        if self.target_kind.is_some()
+            || self.job_id.is_some()
+            || self.service_id.is_some()
+            || self.port.is_some()
+            || self.auth_mode.is_some()
+        {
             let mut target = JsonObject::new();
             if let Some(ref tk) = self.target_kind {
                 target.insert("kind".into(), JsonValue::from(tk.as_str()));
@@ -2736,8 +3080,14 @@ impl IngressLookupResponse {
             if let Some(jid) = self.job_id {
                 target.insert("job_id".into(), JsonValue::from(format_job_id(jid)));
             }
+            if let Some(ref sid) = self.service_id {
+                target.insert("service_id".into(), JsonValue::from(sid.as_str()));
+            }
             if let Some(p) = self.port {
                 target.insert("port".into(), JsonValue::from(u64::from(p)));
+            }
+            if let Some(am) = self.auth_mode {
+                target.insert("auth_mode".into(), am.to_json_value());
             }
             obj.insert("target".into(), JsonValue::Object(target));
         }
@@ -2786,10 +3136,19 @@ impl IngressLookupResponse {
             .and_then(JsonValue::as_str)
             .map(parse_job_id)
             .transpose()?;
+        let service_id = target
+            .and_then(|t| t.get("service_id"))
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
         let port = target
             .and_then(|t| t.get("port"))
             .and_then(JsonValue::as_u64)
             .and_then(|p| u16::try_from(p).ok());
+        let auth_mode = target
+            .and_then(|t| t.get("auth_mode"))
+            .filter(|v| !matches!(v, JsonValue::Null))
+            .map(ServiceAuthMode::from_json_value)
+            .transpose()?;
         let cert_id = obj.get("cert_id").and_then(JsonValue::as_u64);
         let ownership_state = obj
             .get("ownership_state")
@@ -2804,7 +3163,9 @@ impl IngressLookupResponse {
             exposure_mode,
             target_kind,
             job_id,
+            service_id,
             port,
+            auth_mode,
             cert_id,
             ownership_state,
         })
@@ -2889,6 +3250,240 @@ impl CustomDomainRecord {
             directory_version,
             updated_at_unix_ms,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M6 Control-Plane Types: Service Bearer Tokens
+// (`/v1/services/<service_id>/tokens` and `/v1/service-tokens`)
+// ---------------------------------------------------------------------------
+
+/// Scope of a service bearer token: either workspace-wide or bound to one service.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ServiceTokenScope {
+    Workspace,
+    Service(String),
+}
+
+impl ServiceTokenScope {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Service(_) => "service",
+        }
+    }
+
+    pub fn service_id(&self) -> Option<&str> {
+        match self {
+            Self::Workspace => None,
+            Self::Service(sid) => Some(sid.as_str()),
+        }
+    }
+}
+
+/// Non-secret metadata for a service bearer token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceTokenMetadata {
+    pub token_id: String,
+    pub tenant_id: u64,
+    pub scope: ServiceTokenScope,
+    pub label: String,
+    pub created_at_unix_ms: u64,
+}
+
+impl ServiceTokenMetadata {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("token_id".into(), JsonValue::from(self.token_id.as_str()));
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        match &self.scope {
+            ServiceTokenScope::Workspace => {
+                obj.insert("scope".into(), JsonValue::from("workspace"));
+            }
+            ServiceTokenScope::Service(sid) => {
+                obj.insert("scope".into(), JsonValue::from("service"));
+                obj.insert("service_id".into(), JsonValue::from(sid.as_str()));
+            }
+        }
+        obj.insert("label".into(), JsonValue::from(self.label.as_str()));
+        obj.insert(
+            "created_at_unix_ms".into(),
+            JsonValue::from(self.created_at_unix_ms),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for service token metadata".into())
+        })?;
+        let token_id = obj
+            .get("token_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `token_id` in service token metadata".into()))?
+            .to_owned();
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                Error::Protocol("missing `tenant_id` in service token metadata".into())
+            })?;
+        let scope_str = obj
+            .get("scope")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Protocol("missing `scope` in service token metadata".into()))?;
+        let scope = match scope_str {
+            "workspace" => ServiceTokenScope::Workspace,
+            "service" => {
+                let sid = obj
+                    .get("service_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::Protocol("missing `service_id` for service-scoped token".into())
+                    })?
+                    .to_owned();
+                ServiceTokenScope::Service(sid)
+            }
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unknown service token `scope` `{other}`"
+                )));
+            }
+        };
+        let label = obj
+            .get("label")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let created_at_unix_ms = obj
+            .get("created_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(Self {
+            token_id,
+            tenant_id,
+            scope,
+            label,
+            created_at_unix_ms,
+        })
+    }
+}
+
+/// Newly issued service bearer token; the plaintext `token` is returned once and redacted in `Debug`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct IssuedServiceToken {
+    pub metadata: ServiceTokenMetadata,
+    pub token: String,
+}
+
+impl fmt::Debug for IssuedServiceToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedServiceToken")
+            .field("metadata", &self.metadata)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl IssuedServiceToken {
+    pub fn to_json_value(&self) -> JsonValue {
+        let JsonValue::Object(mut obj) = self.metadata.to_json_value() else {
+            unreachable!("service token metadata is always a JSON object");
+        };
+        obj.insert("token".into(), JsonValue::from(self.token.as_str()));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for issued service token".into())
+        })?;
+        let metadata = ServiceTokenMetadata::from_json_value(val)?;
+        let token = obj
+            .get("token")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `token` in issued service token".into()))?
+            .to_owned();
+        Ok(Self { metadata, token })
+    }
+}
+
+/// Response from `GET /v1/services/<service_id>/tokens` or `GET /v1/service-tokens`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceTokenList {
+    pub tenant_id: u64,
+    pub tokens: Vec<ServiceTokenMetadata>,
+}
+
+impl ServiceTokenList {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("tenant_id".into(), JsonValue::from(self.tenant_id));
+        obj.insert(
+            "tokens".into(),
+            JsonValue::Array(
+                self.tokens
+                    .iter()
+                    .map(ServiceTokenMetadata::to_json_value)
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol("expected JSON object for service token list".into()))?;
+        let tenant_id = obj
+            .get("tenant_id")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| Error::Protocol("missing `tenant_id` in service token list".into()))?;
+        let tokens = obj
+            .get("tokens")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| Error::Protocol("missing `tokens` array in service token list".into()))?
+            .iter()
+            .map(ServiceTokenMetadata::from_json_value)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { tenant_id, tokens })
+    }
+}
+
+/// Response from `DELETE /v1/services/<service_id>/tokens/<token_id>` or
+/// `DELETE /v1/service-tokens/<token_id>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevokedServiceToken {
+    pub revoked: bool,
+    pub token_id: String,
+}
+
+impl RevokedServiceToken {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonObject::new();
+        obj.insert("revoked".into(), JsonValue::from(self.revoked));
+        obj.insert("token_id".into(), JsonValue::from(self.token_id.as_str()));
+        JsonValue::Object(obj)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self> {
+        let obj = val.as_object().ok_or_else(|| {
+            Error::Protocol("expected JSON object for revoked service token".into())
+        })?;
+        let revoked = obj
+            .get("revoked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let token_id = obj
+            .get("token_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Protocol("missing `token_id` in revoked service token".into()))?
+            .to_owned();
+        Ok(Self { revoked, token_id })
     }
 }
 

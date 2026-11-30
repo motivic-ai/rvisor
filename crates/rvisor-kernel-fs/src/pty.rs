@@ -1800,7 +1800,11 @@ impl PtyRegistry {
                 let _g = pty.lock.read();
                 let t = pty.inner.lock().unwrap().ldisc.termios();
                 if (t.c_lflag & ICANON) == 0 && t.c_cc[VMIN] == 0 && t.c_cc[VTIME] > 0 {
-                    Some(ClockId::Monotonic.deadline_after(t.c_cc[VTIME] as u64 * 100_000_000))
+                    Some(
+                        self.tasks
+                            .clock_rebase()
+                            .deadline_after(ClockId::Monotonic, t.c_cc[VTIME] as u64 * 100_000_000),
+                    )
                 } else {
                     None
                 }

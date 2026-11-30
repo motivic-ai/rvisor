@@ -189,6 +189,7 @@ fn sample_join_request(identity: &str, port: u16, idx: usize) -> JoinRequest {
             page_size_bytes: 4096,
             user_va_bits: 47,
             warden_build_digest: [0xAB; 32],
+            gpu_classes: Vec::new(),
         },
     }
 }

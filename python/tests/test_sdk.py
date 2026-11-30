@@ -83,6 +83,10 @@ class _MockControlPlane:
         self.tenant_keys: dict[int, list[dict[str, Any]]] = {1: []}
         self.ingress_domains: dict[str, dict[str, Any]] = {}
         self.ingress_routes: dict[str, dict[str, Any]] = {}
+        self.ingress_certs: dict[tuple[int, int], dict[str, Any]] = {}
+        self.acme_challenges: dict[tuple[str, str], str] = {}
+        self.service_tokens: dict[tuple[int, str, str], dict[str, Any]] = {}
+        self._next_service_token = 1
         self._dir_version = 1
         self._next_key_seq = 1
         self.requests: list[dict[str, Any]] = []
@@ -154,6 +158,16 @@ class _MockControlPlane:
             def _read_body(self) -> bytes:
                 cl = int(self.headers.get("Content-Length", "0"))
                 return self.rfile.read(cl) if cl > 0 else b""
+
+            def _query_tenant_id(self, default: int = 1) -> int:
+                qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+                for part in qs.split("&"):
+                    if part.startswith("tenant_id="):
+                        try:
+                            return int(part.split("=", 1)[1])
+                        except ValueError:
+                            return default
+                return default
 
             def _check_auth(self) -> bool:
                 if parent.api_key is None:
@@ -536,6 +550,9 @@ class _MockControlPlane:
                         )
                         self._send_json(403, {"error": err_code, "routable": False, "directory_version": dver})
                         return
+                    lookup_target = dict(route["target"])
+                    if lookup_target.get("kind") == "single_job":
+                        lookup_target.pop("auth_mode", None)
                     self._send_json(
                         200,
                         {
@@ -545,13 +562,93 @@ class _MockControlPlane:
                             "tenant_id": route["tenant_id"],
                             "domain_kind": route["domain_kind"],
                             "exposure_mode": route["exposure_mode"],
-                            "target": route["target"],
+                            "target": lookup_target,
                             "cert_id": route.get("cert_id") or 0,
                             "cert_tenant_id": route["tenant_id"],
                             "ownership_state": dom["ownership_state"] if dom else "platform_wildcard",
                         },
                         force_close=force_close,
                     )
+                    return
+
+                if path.startswith("/v1/ingress/acme/"):
+                    rest = path.removeprefix("/v1/ingress/acme/")
+                    if "/" in rest:
+                        host, token = rest.split("/", 1)
+                        host_norm = host.lower()
+                        with parent._lock:
+                            dver = parent._dir_version
+                            dom = parent.ingress_domains.get(host_norm)
+                            key_auth = (
+                                None
+                                if (dom is not None and dom.get("ownership_state") == "revoked")
+                                else parent.acme_challenges.get((host_norm, token))
+                            )
+                        if key_auth is None:
+                            self._send_json(
+                                404,
+                                {
+                                    "error": "not_found",
+                                    "message": "ACME HTTP-01 challenge not found or domain revoked",
+                                    "directory_version": dver,
+                                },
+                                force_close=force_close,
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "hostname": host_norm,
+                                "token": token,
+                                "key_authorization": key_auth,
+                                "directory_version": dver,
+                            },
+                            force_close=force_close,
+                        )
+                        return
+
+                if path == "/v1/ingress/certs":
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        items = [m for (t, _), m in parent.ingress_certs.items() if t == tid]
+                    self._send_json(200, {"tenant_id": tid, "certificates": items}, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/ingress/certs/"):
+                    cid_raw = path.removeprefix("/v1/ingress/certs/")
+                    try:
+                        cid = int(cid_raw)
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_request", "message": "cert_id must be a u64"})
+                        return
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        meta = parent.ingress_certs.get((tid, cid))
+                    if meta is None:
+                        self._send_json(404, {"error": "not_found", "message": "certificate not found"})
+                        return
+                    self._send_json(200, meta, force_close=force_close)
+                    return
+
+                if path == "/v1/service-tokens":
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        items = [
+                            m for (t, scope_key, _), m in parent.service_tokens.items()
+                            if t == tid and scope_key == "workspace"
+                        ]
+                    self._send_json(200, {"tenant_id": tid, "tokens": items}, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/services/") and path.endswith("/tokens"):
+                    svc_id = path.removeprefix("/v1/services/").removesuffix("/tokens")
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        items = [
+                            m for (t, scope_key, _), m in parent.service_tokens.items()
+                            if t == tid and scope_key == f"service:{svc_id}"
+                        ]
+                    self._send_json(200, {"tenant_id": tid, "tokens": items}, force_close=force_close)
                     return
 
                 if path.startswith("/v1/ingress/domains/"):
@@ -612,6 +709,17 @@ class _MockControlPlane:
                         if req_id and req_id in parent.idempotency:
                             existing = parent.sandboxes[parent.idempotency[req_id]]
                             self._send_json(200, self._sandbox_wire(existing), force_close=force_close)
+                            return
+
+                        if mode == "clone" and not payload.get("manifest_digest"):
+                            self._send_json(
+                                400,
+                                {
+                                    "error": "invalid_request",
+                                    "message": "manifest_digest is required when mode is `clone`",
+                                },
+                                force_close=force_close,
+                            )
                             return
 
                         if mode == "resume":
@@ -720,12 +828,24 @@ class _MockControlPlane:
                         return
 
                     if action == "snapshot":
+                        snap_mode = payload.get("mode", "fork")
                         with parent._lock:
                             n = parent._next_snap
                             parent._next_snap += 1
+                            if snap_mode == "stop":
+                                sb["state"] = "stopped"
                         snap_id = f"snap-{n}"
                         digest = f"{n:064x}"
-                        self._send_json(200, {"snapshot_id": snap_id, "manifest_digest": digest})
+                        self._send_json(
+                            200,
+                            {
+                                "job_id": jid,
+                                "mode": snap_mode,
+                                "snapshot_id": snap_id,
+                                "manifest_digest": digest,
+                                "captured_parts": 3,
+                            },
+                        )
                         return
 
                     if action == "fork":
@@ -834,29 +954,120 @@ class _MockControlPlane:
                 if path == "/v1/ingress/routes":
                     host = payload.get("hostname") or payload.get("host")
                     target = payload.get("target") or payload
-                    if not host or not target.get("job_id"):
-                        self._send_json(400, {"error": "invalid_request", "message": "missing fields"})
+                    kind = (target.get("kind") or "single_job").lower()
+                    if not host:
+                        self._send_json(400, {"error": "invalid_request", "message": "missing hostname"})
                         return
+                    tid = int(payload.get("tenant_id") or 1)
+                    if kind == "replica_pool":
+                        svc_id = target.get("service_id")
+                        if not svc_id:
+                            self._send_json(400, {"error": "invalid_request", "message": "missing service_id"})
+                            return
+                        target_rec: dict[str, Any] = {
+                            "kind": "replica_pool",
+                            "service_id": svc_id,
+                            "tenant_id": int(target.get("tenant_id") or tid),
+                            "network_id": int(target.get("network_id") or tid),
+                            "replicas": list(target.get("replicas") or []),
+                            "auth_mode": target.get("auth_mode") or "public",
+                        }
+                    else:
+                        if not target.get("job_id"):
+                            self._send_json(400, {"error": "invalid_request", "message": "missing job_id"})
+                            return
+                        target_rec = {
+                            "kind": "single_job",
+                            "job_id": target["job_id"],
+                            "network_id": int(target.get("network_id") or tid),
+                            "port": int(target.get("port") or 8080),
+                            "tls_mode": target.get("tls_mode") or "terminate",
+                            "auth_mode": target.get("auth_mode") or "public",
+                        }
                     with parent._lock:
                         parent._dir_version += 1
                         rec = {
                             "hostname": host,
-                            "tenant_id": int(payload.get("tenant_id") or 1),
+                            "tenant_id": tid,
                             "domain_kind": "custom" if host in parent.ingress_domains else "platform_wildcard",
                             "exposure_mode": payload.get("exposure_mode") or "shared_proxy",
-                            "target": {
-                                "kind": target.get("kind") or "single_job",
-                                "job_id": target["job_id"],
-                                "network_id": int(target.get("network_id") or 1),
-                                "port": int(target.get("port") or 8080),
-                                "tls_mode": target.get("tls_mode") or "terminate",
-                            },
+                            "target": target_rec,
                             "cert_id": payload.get("cert_id"),
                             "directory_version": parent._dir_version,
                             "updated_at_unix_ms": int(time.time() * 1000),
                         }
                         parent.ingress_routes[host] = rec
                     self._send_json(201, rec, force_close=force_close)
+                    return
+
+                if path == "/v1/ingress/certs":
+                    cid = int(payload.get("cert_id") or 0)
+                    pem = payload.get("cert_chain_pem") or ""
+                    pkey = payload.get("private_key") or ""
+                    if cid <= 0 or not pem.strip() or not pkey.strip():
+                        self._send_json(400, {"error": "invalid_request", "message": "invalid cert fields"})
+                        return
+                    is_wc = bool(payload.get("is_wildcard", False))
+                    tid = 0 if is_wc else int(payload.get("tenant_id") or self._query_tenant_id())
+                    meta: dict[str, Any] = {
+                        "tenant_id": tid,
+                        "cert_id": cid,
+                        "is_wildcard": is_wc,
+                        "cert_chain_pem": pem,
+                        "private_key": "<redacted-private-key>",
+                        "created_at_unix_ms": int(time.time() * 1000),
+                    }
+                    if is_wc:
+                        meta["hostname"] = "*.apps.rvisor.local"
+                    elif payload.get("hostname"):
+                        meta["hostname"] = str(payload["hostname"]).lower()
+                    if payload.get("expires_at_unix_ms") is not None:
+                        meta["expires_at_unix_ms"] = int(payload["expires_at_unix_ms"])
+                    with parent._lock:
+                        parent.ingress_certs[(tid, cid)] = meta
+                    self._send_json(201, meta, force_close=force_close)
+                    return
+
+                if path == "/v1/service-tokens":
+                    tid = self._query_tenant_id()
+                    label = str(payload.get("label") or "")
+                    with parent._lock:
+                        seq = parent._next_service_token
+                        parent._next_service_token += 1
+                        tok_id = f"tok-{seq:06d}"
+                        meta = {
+                            "token_id": tok_id,
+                            "tenant_id": tid,
+                            "scope": "workspace",
+                            "label": label,
+                            "created_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.service_tokens[(tid, "workspace", tok_id)] = meta
+                    issued = dict(meta)
+                    issued["token"] = f"rvst_{tok_id}.mocksecret{seq:08x}"
+                    self._send_json(201, issued, force_close=force_close)
+                    return
+
+                if path.startswith("/v1/services/") and path.endswith("/tokens"):
+                    svc_id = path.removeprefix("/v1/services/").removesuffix("/tokens")
+                    tid = self._query_tenant_id()
+                    label = str(payload.get("label") or "")
+                    with parent._lock:
+                        seq = parent._next_service_token
+                        parent._next_service_token += 1
+                        tok_id = f"tok-{seq:06d}"
+                        meta = {
+                            "token_id": tok_id,
+                            "tenant_id": tid,
+                            "scope": "service",
+                            "service_id": svc_id,
+                            "label": label,
+                            "created_at_unix_ms": int(time.time() * 1000),
+                        }
+                        parent.service_tokens[(tid, f"service:{svc_id}", tok_id)] = meta
+                    issued = dict(meta)
+                    issued["token"] = f"rvst_{tok_id}.mocksecret{seq:08x}"
+                    self._send_json(201, issued, force_close=force_close)
                     return
 
                 if path == "/v1/ingress/domains":
@@ -962,6 +1173,32 @@ class _MockControlPlane:
                         parent.aliases[alias] = binding
                     self._send_json(200, binding, force_close=force_close)
                     return
+                if path.startswith("/v1/ingress/acme/"):
+                    rest = path.removeprefix("/v1/ingress/acme/")
+                    if "/" in rest:
+                        host, token = rest.split("/", 1)
+                        host_norm = host.lower()
+                        key_auth = payload.get("key_authorization")
+                        if not isinstance(key_auth, str) or not key_auth.strip():
+                            self._send_json(
+                                400, {"error": "invalid_request", "message": "`key_authorization` is required"}
+                            )
+                            return
+                        with parent._lock:
+                            parent._dir_version += 1
+                            dver = parent._dir_version
+                            parent.acme_challenges[(host_norm, token)] = key_auth
+                        self._send_json(
+                            200,
+                            {
+                                "hostname": host_norm,
+                                "token": token,
+                                "key_authorization": key_auth,
+                                "directory_version": dver,
+                            },
+                            force_close=force_close,
+                        )
+                        return
                 self._send_json(404, {"error": "not_found", "message": "unknown PUT path"})
 
             def do_DELETE(self) -> None:
@@ -1016,6 +1253,27 @@ class _MockControlPlane:
                         {"deleted": True, "hostname": host, "directory_version": dver},
                         force_close=force_close,
                     )
+                    return
+                if path.startswith("/v1/service-tokens/"):
+                    tok_id = path.removeprefix("/v1/service-tokens/")
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        removed = parent.service_tokens.pop((tid, "workspace", tok_id), None)
+                    if removed is None:
+                        self._send_json(404, {"error": "not_found", "message": "service token not found"})
+                        return
+                    self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
+                    return
+                if path.startswith("/v1/services/") and "/tokens/" in path:
+                    rest = path.removeprefix("/v1/services/")
+                    svc_id, tok_id = rest.split("/tokens/", 1)
+                    tid = self._query_tenant_id()
+                    with parent._lock:
+                        removed = parent.service_tokens.pop((tid, f"service:{svc_id}", tok_id), None)
+                    if removed is None:
+                        self._send_json(404, {"error": "not_found", "message": "service token not found"})
+                        return
+                    self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
                     return
                 self._send_json(404, {"error": "not_found", "message": "unknown DELETE path"})
 
@@ -1078,9 +1336,44 @@ class TestTypesAndConfig(unittest.TestCase):
         w1 = WorkerInfo.from_dict({"worker_id": 1, "state": "ready", "active_jobs": 4})
         self.assertEqual(w1.active_jobs, 4)
         self.assertEqual(w1.active_sandboxes, 4)
+        self.assertIsNone(w1.region_id)
+        self.assertIsNone(w1.az_id)
+        self.assertIsNone(w1.vpc_id)
+        self.assertIsNone(w1.cpus)
+        self.assertIsNone(w1.mem_mb)
 
         w2 = WorkerInfo.from_dict({"worker_id": 2, "state": "ready", "active_sandboxes": 3})
         self.assertEqual(w2.active_jobs, 3)
+
+        w3 = WorkerInfo.from_dict(
+            {
+                "worker_id": 3,
+                "state": "ready",
+                "region_id": "us-west-2",
+                "az_id": "us-west-2a",
+                "vpc_id": "vpc-abc",
+                "cpus": 32,
+                "mem_mb": 131072,
+            }
+        )
+        self.assertEqual(w3.region_id, "us-west-2")
+        self.assertEqual(w3.az_id, "us-west-2a")
+        self.assertEqual(w3.vpc_id, "vpc-abc")
+        self.assertEqual(w3.cpus, 32)
+        self.assertEqual(w3.mem_mb, 131072)
+
+        w_empty = WorkerInfo.from_dict(
+            {
+                "worker_id": 4,
+                "state": "ready",
+                "region_id": "",
+                "az_id": "",
+                "vpc_id": "",
+            }
+        )
+        self.assertIsNone(w_empty.region_id)
+        self.assertIsNone(w_empty.az_id)
+        self.assertIsNone(w_empty.vpc_id)
 
         kv = parse_kv_lines("job_id=0:7\nstate=exited\nexit_code=0\nexit_count=1\n")
         self.assertEqual(kv["job_id"], "0:7")
@@ -1187,6 +1480,23 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             snap = sb1.snapshot(mode=SnapshotMode.TEMPLATE)
             self.assertEqual(snap.snapshot_id, "snap-2")
+            self.assertEqual(snap.captured_parts, 3)
+            self.assertEqual(snap.job_id, sb1.id)
+            self.assertEqual(snap.to_dict()["captured_parts"], 3)
+
+            fork_snap = sb1.snapshot(mode=SnapshotMode.FORK)
+            self.assertEqual(fork_snap.mode, SnapshotMode.FORK)
+            self.assertEqual(sb1.status().state, "running")
+            with rvisor.Sandbox.clone(fork_snap, tier=JobTier.SPOT) as cloned:
+                self.assertNotEqual(cloned.id, sb1.id)
+                self.assertEqual(cloned.info.tier, JobTier.SPOT)
+
+            stop_snap = sb1.snapshot(mode=SnapshotMode.STOP)
+            self.assertEqual(stop_snap.mode, SnapshotMode.STOP)
+            self.assertEqual(sb1.status().state, "stopped")
+            resumed_from_snap = rvisor.Sandbox.resume(sb1.id, manifest_digest=stop_snap)
+            self.assertEqual(resumed_from_snap.id, sb1.id)
+            self.assertEqual(resumed_from_snap.state, "running")
 
             from_snap = rvisor.Sandbox(image=snap)
             self.assertEqual(from_snap.info.manifest_digest, snap.manifest_digest)
@@ -1956,6 +2266,26 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=2.0)
+
+    def test_e2e_net_tier_parsing(self) -> None:
+        import importlib.util
+        import sys
+
+        e2e_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "e2e", "run_e2e.py"))
+        mod_name = "rvisor_run_e2e_net_tier_test_mod"
+        spec = importlib.util.spec_from_file_location(mod_name, e2e_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(mod_name, None)
+
+        self.assertIn("net", mod._ALL_TIERS)
+        self.assertEqual(mod._parse_tiers("net"), ["net"])
+        self.assertEqual(mod._parse_tiers("g1,m5,net"), ["g1", "m5", "net"])
+        self.assertIn("net", mod._parse_tiers("all"))
 
 
 if __name__ == "__main__":

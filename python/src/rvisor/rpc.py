@@ -22,9 +22,12 @@ from .errors import (
 )
 from .rvrpc_runtime import RvrpClientConn, RvrpError, StatusCode
 from .types import (
+    CreateMode,
     JobTier,
     PreemptionOutcome,
     SandboxInfo,
+    Snapshot,
+    SnapshotMode,
     TerminateOutcome,
     TerminateResponse,
 )
@@ -60,6 +63,10 @@ _STATE = {
     edge.SandboxState.PENDING: "pending",
     edge.SandboxState.RUNNING: "running",
     edge.SandboxState.EXITED: "exited",
+}
+_SNAPSHOT_MODE = {
+    SnapshotMode.FORK: edge.SnapshotMode.FORK,
+    SnapshotMode.STOP: edge.SnapshotMode.STOP,
 }
 
 
@@ -193,6 +200,7 @@ class RpcTransport:
         cpu_millis: int | None,
         memory_mib: int | None,
         wait_ready: bool | None,
+        name: str | None = None,
     ) -> SandboxInfo:
         req = edge.CreateSandboxRequest(
             request_id=bytes.fromhex(request_id),
@@ -203,7 +211,7 @@ class RpcTransport:
             wait_ready=bool(wait_ready),
             cpu_millis=int(cpu_millis or 0),
             memory_mib=int(memory_mib or 0),
-            name="",
+            name=name or "",
         )
         raw = self._call(edge.METHOD_CREATE_SANDBOX, req.encode(), "CreateSandbox")
         resp = edge.CreateSandboxResponse.decode(raw)
@@ -215,6 +223,69 @@ class RpcTransport:
             spec_digest=spec_digest,
             image_digest=image_digest,
             **_placement(resp.worker_id, resp.attempt, resp.epoch),
+        )
+
+    def restore_sandbox(
+        self,
+        *,
+        request_id: str,
+        manifest_digest: str,
+        mode: CreateMode,
+        job_id: str | None,
+        tier: JobTier,
+        preemption_outcome: PreemptionOutcome,
+        cpu_millis: int | None,
+        memory_mib: int | None,
+        wait_ready: bool | None,
+        name: str | None = None,
+    ) -> SandboxInfo:
+        if mode == CreateMode.CLONE:
+            rpc_mode = edge.RestoreMode.CLONE
+            shard, seq = 0, 0
+        else:
+            rpc_mode = edge.RestoreMode.RESUME
+            assert job_id is not None
+            shard, seq = (int(p) for p in job_id.split(":"))
+        req = edge.RestoreSandboxRequest(
+            request_id=bytes.fromhex(request_id),
+            manifest_digest=bytes.fromhex(manifest_digest),
+            mode=rpc_mode,
+            job_shard=shard,
+            job_seq=seq,
+            tier=_TIER[tier],
+            preemption=_PREEMPTION[preemption_outcome],
+            wait_ready=bool(wait_ready),
+            cpu_millis=int(cpu_millis or 0),
+            memory_mib=int(memory_mib or 0),
+            name=name or "",
+        )
+        raw = self._call(edge.METHOD_RESTORE_SANDBOX, req.encode(), "RestoreSandbox")
+        resp = edge.CreateSandboxResponse.decode(raw)
+        return SandboxInfo(
+            job_id=f"{resp.job_shard}:{resp.job_seq}",
+            state=_STATE[resp.state],
+            tier=tier,
+            preemption_outcome=preemption_outcome,
+            manifest_digest=manifest_digest,
+            **_placement(resp.worker_id, resp.attempt, resp.epoch),
+        )
+
+    def snapshot_sandbox(self, job_id: str, *, mode: SnapshotMode) -> Snapshot:
+        shard, seq = (int(p) for p in job_id.split(":"))
+        req = edge.SnapshotSandboxRequest(
+            job_shard=shard,
+            job_seq=seq,
+            mode=_SNAPSHOT_MODE[mode],
+        )
+        raw = self._call(edge.METHOD_SNAPSHOT_SANDBOX, req.encode(), "SnapshotSandbox")
+        resp = edge.SnapshotSandboxResponse.decode(raw)
+        digest = resp.manifest_digest.hex()
+        return Snapshot(
+            snapshot_id=digest,
+            manifest_digest=digest,
+            source_job_id=f"{resp.job_shard}:{resp.job_seq}",
+            mode=mode,
+            captured_parts=resp.captured_parts,
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:

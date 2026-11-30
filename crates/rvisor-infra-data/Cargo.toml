@@ -16,6 +16,8 @@ rvisor-lease = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-infra-log = { workspace = true }
 rvisor-rpc = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 crc32c = { workspace = true, optional = true }
 
 [[bench]]
@@ -23,8 +25,12 @@ name = "crc32c"
 harness = false
 required-features = ["crc-bench"]
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [dev-dependencies]
 rvisor-infra-registry = { workspace = true }
+rvisor-infra-svid = { workspace = true }
 
 [lints]
 workspace = true

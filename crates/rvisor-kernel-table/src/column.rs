@@ -46,10 +46,11 @@ use crate::persist::{
     query_region_dirty_pages,
 };
 use crate::plain::{
-    AtomicRow, CachePadded, Plain, is_atomic_direct_map_compatible, is_plain_direct_map_compatible,
+    AtomicRow, CachePadded, Plain, is_atomic_direct_map_compatible, is_atomic_zero_fill_init,
+    is_plain_direct_map_compatible, is_plain_zero_fill_init,
 };
 use crate::quiescence::{OnlinePin, QuiescenceDomain, SnapshotEpochPin};
-use crate::storage::{ChunkedArray, StagedChunk, StagedRadix};
+use crate::storage::{ChunkBacking, ChunkedArray, RegionGuard, StagedChunk, StagedRadix};
 use crate::table::{ColumnChunkOps, DraftSlot, Header, LiveSlot, Table, TableId};
 
 // ===========================================================================
@@ -343,7 +344,23 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
         self.chunks.ensure_atomic_chunk(chunk_idx).map(|_| ())
     }
 
-    fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+    fn attach_slab_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), HostError> {
+        self.chunks
+            .attach_slab_atomic_chunk(chunk_idx, slab, byte_offset, byte_len)
+            .map(|_| ())
+    }
+
+    fn is_zero_fill_init(&self) -> bool {
+        is_atomic_zero_fill_init::<A>()
+    }
+
+    fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking> {
         self.chunks.detach_chunk(chunk_idx)
     }
 
@@ -444,10 +461,10 @@ impl<A: AtomicRow> ColumnChunkOps for AtomicStorage<A> {
     }
 
     fn dirty_pages_in_chunk(&self, chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
-        let Some(region) = self.chunks.chunk_region(chunk_idx) else {
+        let Some((region, page_offset)) = self.chunks.chunk_region_with_offset(chunk_idx) else {
             return Ok(Vec::new());
         };
-        query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
+        query_region_dirty_pages(region, page_offset, chunk_idx, |page_off, dst| {
             self.dump_chunk_page_bytes(chunk_idx, page_off, dst)
         })
     }
@@ -1028,7 +1045,23 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
         self.chunks.ensure_plain_chunk(chunk_idx).map(|_| ())
     }
 
-    fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+    fn attach_slab_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), HostError> {
+        self.chunks
+            .attach_slab_plain_chunk(chunk_idx, slab, byte_offset, byte_len)
+            .map(|_| ())
+    }
+
+    fn is_zero_fill_init(&self) -> bool {
+        is_plain_zero_fill_init::<T>()
+    }
+
+    fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking> {
         self.chunks.detach_chunk(chunk_idx)
     }
 
@@ -1137,10 +1170,10 @@ impl<T: Plain> ColumnChunkOps for PlainStorage<T> {
     }
 
     fn dirty_pages_in_chunk(&self, chunk_idx: usize) -> Result<Vec<DirtyPageSlice>, PersistError> {
-        let Some(region) = self.chunks.chunk_region(chunk_idx) else {
+        let Some((region, page_offset)) = self.chunks.chunk_region_with_offset(chunk_idx) else {
             return Ok(Vec::new());
         };
-        query_region_dirty_pages(region, chunk_idx, |page_off, dst| {
+        query_region_dirty_pages(region, page_offset, chunk_idx, |page_off, dst| {
             self.dump_chunk_page_bytes(chunk_idx, page_off, dst)
         })
     }
@@ -1365,7 +1398,26 @@ impl ColumnChunkOps for DenseLockStorage {
         unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
-    fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+    fn attach_slab_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), HostError> {
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`.
+        unsafe {
+            self.chunks
+                .attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+        }
+        .map(|_| ())
+    }
+
+    fn is_zero_fill_init(&self) -> bool {
+        true
+    }
+
+    fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking> {
         self.chunks.detach_chunk(chunk_idx)
     }
 
@@ -1504,7 +1556,26 @@ impl ColumnChunkOps for PaddedLockStorage {
         unsafe { self.chunks.ensure_zeroed_chunk(chunk_idx) }.map(|_| ())
     }
 
-    fn detach_chunk(&self, chunk_idx: usize) -> Option<HostRegion> {
+    fn attach_slab_chunk(
+        &self,
+        chunk_idx: usize,
+        slab: Arc<RegionGuard>,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), HostError> {
+        // SAFETY: an unlocked `RowLock` is a zero `AtomicU32`; padding is free.
+        unsafe {
+            self.chunks
+                .attach_slab_zeroed_chunk(chunk_idx, slab, byte_offset, byte_len)
+        }
+        .map(|_| ())
+    }
+
+    fn is_zero_fill_init(&self) -> bool {
+        true
+    }
+
+    fn detach_chunk(&self, chunk_idx: usize) -> Option<ChunkBacking> {
         self.chunks.detach_chunk(chunk_idx)
     }
 

@@ -21,10 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_protocol::{
     AdmitDecision, Attempt, CancelRequest, CancelResponse, CancelStatus, DrainRequest,
     DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HostArch, HostProbe, JobId,
-    JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SpawnAdmitReply,
-    SpawnBatch, SpawnItem, SpawnReadyEvent, TerminateRequest, TerminateResponse, TerminateStatus,
-    WorkerId, WorkerMessage, is_supported_version,
+    JobLimits, JoinRequest, JoinResponse, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
+    LeaseTerm, MAX_FRAME_PAYLOAD_LEN, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason,
+    RequestId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, TerminateRequest,
+    TerminateResponse, TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
 /// Initial tombstone count threshold before running an expiration scan.
@@ -33,6 +33,10 @@ const INITIAL_TOMBSTONE_PRUNE_THRESHOLD: usize = 1024;
 /// Maximum number of exited sandbox records retained for duplicate cancel/terminate
 /// answers so sustained high-throughput stress runs keep bounded memory.
 const MAX_EXITED_HISTORY: usize = 262_144;
+
+/// Maximum number of in-flight `LeaseRenewRequest` timestamps retained for
+/// exact `correlation_id -> sent_at` matching.
+const MAX_PENDING_LEASE_RENEWS: usize = 32;
 
 /// Configuration for [`run_null_worker`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,6 +115,7 @@ impl NullWorkerConfig {
                 47
             },
             warden_build_digest: [0x57; 32],
+            gpu_classes: Vec::new(),
         }
     }
 }
@@ -183,8 +188,15 @@ pub struct NullWorkerState {
     negotiated_protocol_version: u16,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
+    lease_granted_at: Instant,
+    lease_duration_ms: u64,
+    fence_margin_ms: u64,
+    self_fenced: bool,
+    pending_lease_renews: VecDeque<(u64, Instant)>,
+    last_renew_sent_at: Option<Instant>,
     highest_leader_term: LeaderTerm,
     draining: bool,
+    drain_deadline: Option<Instant>,
     used_cpu_millis: u64,
     used_memory_mib: u64,
     active: HashMap<JobId, ActiveSandbox>,
@@ -203,11 +215,24 @@ pub struct NullWorkerState {
 }
 
 impl NullWorkerState {
-    /// Construct worker state after receiving and validating [`JoinResponse`].
+    /// Construct worker state after receiving and validating [`JoinResponse`],
+    /// anchoring the monotonic lease window at `Instant::now()`.
     pub fn new(
         config: NullWorkerConfig,
         advertised_listen_addr: String,
         join_resp: &JoinResponse,
+    ) -> Result<Self, String> {
+        Self::new_at(config, advertised_listen_addr, join_resp, Instant::now())
+    }
+
+    /// Construct worker state after receiving and validating [`JoinResponse`],
+    /// anchoring the monotonic lease window at `lease_granted_at` (for `join_start`
+    /// anchoring in [`run_null_worker`] and deterministic unit tests).
+    pub fn new_at(
+        config: NullWorkerConfig,
+        advertised_listen_addr: String,
+        join_resp: &JoinResponse,
+        lease_granted_at: Instant,
     ) -> Result<Self, String> {
         if !is_supported_version(join_resp.negotiated_protocol_version) {
             return Err(format!(
@@ -215,14 +240,22 @@ impl NullWorkerState {
                 join_resp.negotiated_protocol_version
             ));
         }
+        let initially_expired = join_resp.lease_duration_ms <= join_resp.fence_margin_ms;
         Ok(Self {
             config,
             advertised_listen_addr,
             negotiated_protocol_version: join_resp.negotiated_protocol_version,
             worker_id: join_resp.worker_id,
             lease_term: join_resp.lease_term,
+            lease_granted_at,
+            lease_duration_ms: join_resp.lease_duration_ms,
+            fence_margin_ms: join_resp.fence_margin_ms,
+            self_fenced: initially_expired,
+            pending_lease_renews: VecDeque::new(),
+            last_renew_sent_at: None,
             highest_leader_term: LeaderTerm(0),
             draining: false,
+            drain_deadline: None,
             used_cpu_millis: 0,
             used_memory_mib: 0,
             active: HashMap::new(),
@@ -266,8 +299,92 @@ impl NullWorkerState {
         self.draining
     }
 
-    /// Next monotonic instant at which a delayed ready event or exit retry is due.
+    /// Whether the worker has self-fenced due to lease expiry or renewal refusal.
+    pub fn is_self_fenced(&self) -> bool {
+        self.self_fenced
+    }
+
+    /// Current active `LeaseTerm`.
+    pub fn lease_term(&self) -> LeaseTerm {
+        self.lease_term
+    }
+
+    /// Current lease duration in milliseconds.
+    pub fn lease_duration_ms(&self) -> u64 {
+        self.lease_duration_ms
+    }
+
+    /// Current monotonic fence margin in milliseconds.
+    pub fn fence_margin_ms(&self) -> u64 {
+        self.fence_margin_ms
+    }
+
+    /// Monotonic instant anchoring the current lease grant.
+    pub fn lease_granted_at(&self) -> Instant {
+        self.lease_granted_at
+    }
+
+    /// Whether the monotonic fenced lease window has elapsed at `now`.
+    pub fn lease_expired(&self, now: Instant) -> bool {
+        if self.lease_duration_ms <= self.fence_margin_ms {
+            return true;
+        }
+        let fenced_window = Duration::from_millis(self.lease_duration_ms - self.fence_margin_ms);
+        match self.lease_granted_at.checked_add(fenced_window) {
+            Some(fenced_deadline) => now >= fenced_deadline,
+            None => now.saturating_duration_since(self.lease_granted_at) >= fenced_window,
+        }
+    }
+
+    fn push_pending_lease_renew(&mut self, correlation_id: u64, sent_at: Instant) {
+        while self.pending_lease_renews.len() >= MAX_PENDING_LEASE_RENEWS {
+            self.pending_lease_renews.pop_front();
+        }
+        self.pending_lease_renews
+            .push_back((correlation_id, sent_at));
+    }
+
+    fn trigger_self_fence(&mut self) {
+        self.self_fenced = true;
+        self.pending_lease_renews.clear();
+        self.last_renew_sent_at = None;
+        self.active.clear();
+        self.active_by_attempt.clear();
+        self.used_cpu_millis = 0;
+        self.used_memory_mib = 0;
+        self.pending_ready.clear();
+    }
+
+    fn lease_timer_deadline(&self) -> Option<Instant> {
+        if self.self_fenced {
+            return None;
+        }
+        let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
+        if fenced_window_ms == 0 {
+            return Some(self.lease_granted_at);
+        }
+        let fenced_window = Duration::from_millis(fenced_window_ms);
+        let fenced_deadline = self.lease_granted_at.checked_add(fenced_window);
+        let renew_deadline = if self.negotiated_protocol_version >= 2 {
+            if let Some(prev) = self.last_renew_sent_at {
+                let retry_step =
+                    (fenced_window / 4).clamp(Duration::from_millis(25), Duration::from_secs(2));
+                prev.checked_add(retry_step)
+            } else {
+                self.lease_granted_at.checked_add(fenced_window / 2)
+            }
+        } else {
+            None
+        };
+        min_opt_instant(fenced_deadline, renew_deadline)
+    }
+
+    /// Next monotonic instant at which a delayed ready event, exit retry, or
+    /// lease renewal/fence check is due.
     pub fn next_timer_deadline(&mut self) -> Option<Instant> {
+        if self.self_fenced {
+            return None;
+        }
         let ready_dl = self.pending_ready.peek().map(|r| r.0.ready_at);
         let retry_dl = loop {
             match self.exit_retry_heap.peek() {
@@ -280,15 +397,48 @@ impl NullWorkerState {
                 },
             }
         };
-        match (ready_dl, retry_dl) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        let lease_dl = self.lease_timer_deadline();
+        min_opt_instant(min_opt_instant(ready_dl, retry_dl), lease_dl)
     }
 
-    /// Fire any delayed `SpawnReadyEvent`s and overdue `ExitReport` retries due at `now`.
+    /// Fire any due lease renewal/fencing, delayed `SpawnReadyEvent`s, and
+    /// overdue `ExitReport` retries due at `now`.
     pub fn poll_timers(&mut self, now: Instant, out: &mut Vec<OutboundFrame>) {
+        if !self.self_fenced {
+            let fenced_window_ms = self.lease_duration_ms.saturating_sub(self.fence_margin_ms);
+            if fenced_window_ms == 0 || self.lease_expired(now) {
+                self.trigger_self_fence();
+            } else if self.negotiated_protocol_version >= 2 {
+                let fenced_window = Duration::from_millis(fenced_window_ms);
+                let renew_offset = fenced_window / 2;
+                let retry_step =
+                    (fenced_window / 4).clamp(Duration::from_millis(25), Duration::from_secs(2));
+                let renew_at = self.lease_granted_at.checked_add(renew_offset);
+                let due_for_renew = renew_at.is_some_and(|t| now >= t)
+                    && self
+                        .last_renew_sent_at
+                        .is_none_or(|prev| now.saturating_duration_since(prev) >= retry_step);
+                if due_for_renew {
+                    let corr = self.alloc_worker_corr_id();
+                    self.push_pending_lease_renew(corr, now);
+                    self.last_renew_sent_at = Some(now);
+                    out.push(OutboundFrame {
+                        correlation_id: corr,
+                        message: WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                            worker_id: self.worker_id,
+                            current_lease_term: self.lease_term,
+                            draining: self.draining,
+                            drain_until_ms: remaining_ms(self.drain_deadline, now),
+                        }),
+                    });
+                }
+            }
+        }
+
+        if self.self_fenced {
+            return;
+        }
+
         while let Some(Reverse(top)) = self.pending_ready.peek() {
             if top.ready_at > now {
                 break;
@@ -369,6 +519,9 @@ impl NullWorkerState {
             WorkerMessage::DrainRequest(req) => {
                 self.handle_drain(hdr.correlation_id, req, now, out);
             }
+            WorkerMessage::LeaseRenewResponse(resp) => {
+                self.handle_lease_renew_response(hdr.correlation_id, resp, now);
+            }
             WorkerMessage::ExitAck {
                 job_id,
                 attempt,
@@ -393,13 +546,57 @@ impl NullWorkerState {
             | WorkerMessage::ExitReport(_)
             | WorkerMessage::TelemetryBatch(_)
             | WorkerMessage::LeaseRenewRequest(_)
-            | WorkerMessage::LeaseRenewResponse(_)
             | WorkerMessage::SnapshotRequest(_)
             | WorkerMessage::SnapshotResponse(_)
             | WorkerMessage::ConsoleAttachRequest(_)
             | WorkerMessage::ConsoleAttachResponse(_)
             | WorkerMessage::ConsoleReadRequest(_)
             | WorkerMessage::ConsoleReadResponse(_) => {}
+        }
+    }
+
+    fn handle_lease_renew_response(
+        &mut self,
+        correlation_id: u64,
+        resp: LeaseRenewResponse,
+        now: Instant,
+    ) {
+        if resp.worker_id != self.worker_id || self.self_fenced {
+            // Ignore responses addressed to a different worker or arriving
+            // after self-fencing (only a fresh `join` with a higher `LeaseTerm`
+            // may resume).
+            return;
+        }
+        let Some(idx) = self
+            .pending_lease_renews
+            .iter()
+            .position(|(corr, _)| *corr == correlation_id)
+        else {
+            // Never fall back to `now` or another retry's `sent_at` when
+            // `correlation_id` is unknown or already superseded.
+            return;
+        };
+        let sent_at = self.pending_lease_renews[idx].1;
+        // Prune the matched request and all older superseded retries so
+        // delayed responses to earlier retries can never overwrite a newer anchor.
+        self.pending_lease_renews.drain(..=idx);
+
+        if !resp.accepted {
+            self.trigger_self_fence();
+        } else if resp.lease_term < self.lease_term {
+            // Stale lease term: ignore without mutating current grant.
+        } else if resp.lease_duration_ms <= resp.fence_margin_ms {
+            self.trigger_self_fence();
+        } else {
+            self.lease_term = resp.lease_term;
+            self.lease_granted_at = sent_at;
+            self.lease_duration_ms = resp.lease_duration_ms;
+            self.fence_margin_ms = resp.fence_margin_ms;
+            self.last_renew_sent_at = None;
+
+            if self.lease_expired(now) {
+                self.trigger_self_fence();
+            }
         }
     }
 
@@ -411,8 +608,9 @@ impl NullWorkerState {
         now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
-        // 1. LeaseTerm check first so stale-lease messages never advance highest_leader_term.
-        if batch.lease_term != self.lease_term {
+        // 1. LeaseTerm / self-fence / lease-expiry check first so stale-lease
+        // messages never advance highest_leader_term.
+        if self.self_fenced || batch.lease_term != self.lease_term || self.lease_expired(now) {
             for item in batch.items {
                 out.push(OutboundFrame {
                     correlation_id,
@@ -675,9 +873,13 @@ impl NullWorkerState {
     ) {
         let attempt_key = (req.request_id, req.attempt);
 
-        // Fencing check: stale lease or stale leader must not record a tombstone or
-        // authorize re-placement (never answer Cancelled on stale term).
-        if req.lease_term != self.lease_term || req.leader_term < self.highest_leader_term {
+        // Fencing check: stale lease, self-fenced, expired lease, or stale leader must not
+        // record a tombstone or authorize re-placement (never answer Cancelled on stale term).
+        if self.self_fenced
+            || req.lease_term != self.lease_term
+            || self.lease_expired(now)
+            || req.leader_term < self.highest_leader_term
+        {
             let status = if self.exited_attempts.contains_key(&attempt_key) {
                 CancelStatus::Exited
             } else {
@@ -747,8 +949,12 @@ impl NullWorkerState {
         now_ms: u64,
         out: &mut Vec<OutboundFrame>,
     ) {
-        // 1. LeaseTerm and LeaderTerm fencing.
-        if req.lease_term != self.lease_term || req.leader_term < self.highest_leader_term {
+        // 1. LeaseTerm, self-fence, lease-expiry, and LeaderTerm fencing.
+        if self.self_fenced
+            || req.lease_term != self.lease_term
+            || self.lease_expired(now)
+            || req.leader_term < self.highest_leader_term
+        {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::TerminateResponse(TerminateResponse {
@@ -870,7 +1076,7 @@ impl NullWorkerState {
         now: Instant,
         out: &mut Vec<OutboundFrame>,
     ) {
-        if req.lease_term != self.lease_term {
+        if self.self_fenced || req.lease_term != self.lease_term || self.lease_expired(now) {
             out.push(OutboundFrame {
                 correlation_id,
                 message: WorkerMessage::DrainResponse(DrainResponse {
@@ -884,6 +1090,14 @@ impl NullWorkerState {
         }
 
         self.draining = true;
+        if req.deadline_ms > 0 {
+            let dl = now.checked_add(Duration::from_millis(req.deadline_ms));
+            self.drain_deadline = match (self.drain_deadline, dl) {
+                (Some(existing), Some(new_dl)) => Some(existing.min(new_dl)),
+                (None, Some(new_dl)) => Some(new_dl),
+                (existing, None) => existing,
+            };
+        }
 
         // Flush any exit outbox entries that are due for retry before answering DrainResponse.
         let retry_interval = self.config.exit_retry_interval;
@@ -1008,6 +1222,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
         .map_err(|e| format!("set TCP_NODELAY: {e}"))?;
 
     // 1. One-round-trip join.
+    let join_start = Instant::now();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
@@ -1028,7 +1243,7 @@ pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
             None => return Ok(()),
         };
 
-    let mut state = NullWorkerState::new(config, bound_listen, &join_resp)?;
+    let mut state = NullWorkerState::new_at(config, bound_listen, &join_resp, join_start)?;
     let negotiated_protocol_version = state.negotiated_protocol_version();
 
     // 2. Spawn dedicated control-plane reader thread and direct `--listen` accept thread.
@@ -1321,6 +1536,21 @@ fn is_disconnect_err(e: &io::Error) -> bool {
             | ErrorKind::ConnectionAborted
             | ErrorKind::BrokenPipe
     )
+}
+
+fn min_opt_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn remaining_ms(deadline: Option<Instant>, now: Instant) -> u64 {
+    let Some(dl) = deadline else {
+        return 0;
+    };
+    u64::try_from(dl.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
 }
 
 fn now_unix_ms() -> u64 {
@@ -2136,6 +2366,289 @@ mod tests {
         );
         assert_eq!(st.pending_exits_count(), 0);
         st.poll_timers(t0 + Duration::from_millis(500), &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lease_renewal_emits_before_expiry_retries_and_updates_window() {
+        let t0 = Instant::now();
+        let join = JoinResponse {
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+            worker_id: 7,
+            lease_term: LeaseTerm(3),
+            lease_duration_ms: 2_000,
+            fence_margin_ms: 400,
+            tunnel_key: [0; 32],
+            telemetry_interval_ms: 500,
+        };
+        let mut st = NullWorkerState::new_at(
+            NullWorkerConfig::default(),
+            "127.0.0.1:9000".to_owned(),
+            &join,
+            t0,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+
+        // Fenced window = 1600ms, renew_offset = 800ms, retry_step = 400ms.
+        assert_eq!(
+            st.next_timer_deadline(),
+            Some(t0 + Duration::from_millis(800))
+        );
+
+        // Just before renew_offset -> no renewal yet.
+        st.poll_timers(t0 + Duration::from_millis(799), &mut out);
+        assert!(out.is_empty());
+        assert!(!st.is_self_fenced());
+
+        // At renew_offset (800ms) -> emits first LeaseRenewRequest.
+        let t_renew1 = t0 + Duration::from_millis(800);
+        st.poll_timers(t_renew1, &mut out);
+        assert_eq!(out.len(), 1);
+        let corr1 = out[0].correlation_id;
+        assert_eq!(
+            out[0].message,
+            WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                worker_id: 7,
+                current_lease_term: LeaseTerm(3),
+                draining: false,
+                drain_until_ms: 0,
+            })
+        );
+        out.clear();
+
+        // Before retry_step (400ms) -> no duplicate renewal.
+        assert_eq!(
+            st.next_timer_deadline(),
+            Some(t_renew1 + Duration::from_millis(400))
+        );
+        st.poll_timers(t_renew1 + Duration::from_millis(399), &mut out);
+        assert!(out.is_empty());
+
+        // At retry_step (1200ms) -> emits retry LeaseRenewRequest with new correlation_id.
+        let t_renew2 = t_renew1 + Duration::from_millis(400);
+        st.poll_timers(t_renew2, &mut out);
+        assert_eq!(out.len(), 1);
+        let corr2 = out[0].correlation_id;
+        assert_ne!(corr2, corr1);
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::LeaseRenewRequest(_)
+        ));
+        out.clear();
+
+        // Unknown correlation_id is ignored.
+        st.handle_message(
+            hdr(999_999),
+            WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 5_000,
+                fence_margin_ms: 500,
+                accepted: true,
+            }),
+            t_renew2 + Duration::from_millis(20),
+            &mut out,
+        );
+        assert_eq!(st.lease_granted_at(), t0);
+        assert_eq!(st.lease_duration_ms(), 2_000);
+
+        // Accepted response matching corr2 anchors lease_granted_at to t_renew2 and updates window.
+        st.handle_message(
+            hdr(corr2),
+            WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 3_000,
+                fence_margin_ms: 500,
+                accepted: true,
+            }),
+            t_renew2 + Duration::from_millis(50),
+            &mut out,
+        );
+        assert!(!st.is_self_fenced());
+        assert_eq!(st.lease_granted_at(), t_renew2);
+        assert_eq!(st.lease_duration_ms(), 3_000);
+        assert_eq!(st.fence_margin_ms(), 500);
+
+        // Superseded late response for corr1 is ignored and does not regress lease_granted_at.
+        st.handle_message(
+            hdr(corr1),
+            WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 2_000,
+                fence_margin_ms: 400,
+                accepted: true,
+            }),
+            t_renew2 + Duration::from_millis(60),
+            &mut out,
+        );
+        assert_eq!(st.lease_granted_at(), t_renew2);
+        assert_eq!(st.lease_duration_ms(), 3_000);
+
+        // Drain the worker, then verify next renewal at t_renew2 + 1250ms carries draining=true.
+        let t_drain = t_renew2 + Duration::from_millis(250);
+        st.handle_message(
+            hdr(50),
+            WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(3),
+                deadline_ms: 5_000,
+            }),
+            t_drain,
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::DrainResponse(r) if r.accepted
+        ));
+        out.clear();
+
+        let t_renew3 = t_renew2 + Duration::from_millis(1_250);
+        st.poll_timers(t_renew3, &mut out);
+        assert_eq!(out.len(), 1);
+        let corr3 = out[0].correlation_id;
+        assert_eq!(
+            out[0].message,
+            WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                worker_id: 7,
+                current_lease_term: LeaseTerm(3),
+                draining: true,
+                drain_until_ms: 4_000,
+            })
+        );
+        out.clear();
+
+        // Stale lease_term (< current) in an accepted response is ignored without mutating grant.
+        st.handle_message(
+            hdr(corr3),
+            WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 7,
+                lease_term: LeaseTerm(2),
+                lease_duration_ms: 10_000,
+                fence_margin_ms: 500,
+                accepted: true,
+            }),
+            t_renew3 + Duration::from_millis(10),
+            &mut out,
+        );
+        assert!(!st.is_self_fenced());
+        assert_eq!(st.lease_granted_at(), t_renew2);
+        assert_eq!(st.lease_duration_ms(), 3_000);
+    }
+
+    #[test]
+    fn lease_renewal_refusal_and_expiry_trigger_self_fence() {
+        let t0 = Instant::now();
+        let join = JoinResponse {
+            negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+            worker_id: 7,
+            lease_term: LeaseTerm(3),
+            lease_duration_ms: 2_000,
+            fence_margin_ms: 400,
+            tunnel_key: [0; 32],
+            telemetry_interval_ms: 500,
+        };
+
+        // 1. Refused LeaseRenewResponse immediately self-fences and clears active sandboxes.
+        let mut st = NullWorkerState::new_at(
+            NullWorkerConfig::default(),
+            "127.0.0.1:9000".to_owned(),
+            &join,
+            t0,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        st.handle_message(
+            hdr(1),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![sample_item(1, 1, 1, 100, 64)],
+            }),
+            t0,
+            &mut out,
+        );
+        assert_eq!(st.active_count(), 1);
+        out.clear();
+
+        st.poll_timers(t0 + Duration::from_millis(800), &mut out);
+        let corr = out[0].correlation_id;
+        out.clear();
+
+        st.handle_message(
+            hdr(corr),
+            WorkerMessage::LeaseRenewResponse(LeaseRenewResponse {
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 2_000,
+                fence_margin_ms: 400,
+                accepted: false,
+            }),
+            t0 + Duration::from_millis(820),
+            &mut out,
+        );
+        assert!(st.is_self_fenced());
+        assert_eq!(st.active_count(), 0);
+        assert_eq!(st.next_timer_deadline(), None);
+
+        // Fenced worker refuses subsequent spawns with StaleLeaseTerm and rejects drain.
+        st.handle_message(
+            hdr(2),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(2),
+                lease_term: LeaseTerm(3),
+                items: vec![sample_item(2, 2, 1, 100, 64)],
+            }),
+            t0 + Duration::from_millis(830),
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::SpawnAdmitReply(r)
+                if r.decision == AdmitDecision::Refused(RefusalReason::StaleLeaseTerm)
+        ));
+        out.clear();
+
+        st.handle_message(
+            hdr(3),
+            WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(3),
+                deadline_ms: 1_000,
+            }),
+            t0 + Duration::from_millis(840),
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].message,
+            WorkerMessage::DrainResponse(r) if !r.accepted
+        ));
+
+        // 2. Monotonic expiry without any renewal reply triggers self-fence.
+        let mut st2 = NullWorkerState::new_at(
+            NullWorkerConfig::default(),
+            "127.0.0.1:9000".to_owned(),
+            &join,
+            t0,
+        )
+        .unwrap();
+        out.clear();
+        st2.handle_message(
+            hdr(1),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![sample_item(3, 3, 1, 100, 64)],
+            }),
+            t0,
+            &mut out,
+        );
+        assert_eq!(st2.active_count(), 1);
+        out.clear();
+
+        st2.poll_timers(t0 + Duration::from_millis(1_600), &mut out);
+        assert!(st2.is_self_fenced());
+        assert_eq!(st2.active_count(), 0);
         assert!(out.is_empty());
     }
 }

@@ -8,12 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo, SigSet};
 use rvisor_kernel_arch::ArchKind;
+use rvisor_kernel_arch::arm64::Regs as Arm64Regs;
 use rvisor_kernel_arch::x86_64::is_guest_user_addr;
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Platform, VcpuId};
@@ -29,13 +30,13 @@ use rvisor_kernel_task::{
     TaskTables, ThreadCloneOptions, WaitKind, WaitResult,
 };
 
-use crate::elf::{ElfImage, ElfLoadSpec, InterpResolver, load_elf64};
+use crate::elf::{ElfImage, ElfLoadSpec, ElfMm, InterpResolver, LoadedElf, load_elf64};
 use crate::runloop::{RunLoopServices, sync_fp_from_platform};
 use crate::script::{self, BINPRM_BUF_SIZE, Shebang};
 use crate::sys::_fs::with_at;
 use crate::{
-    GuestMm, NoopHooks, RunLoopError, RunLoopStats, SyscallCtx, SyscallOutcome, TaskExit,
-    run_task_loop_with_services,
+    GuestMm, RunLoopError, RunLoopHooks, RunLoopStats, SyscallArgs, SyscallCtx, SyscallOutcome,
+    TaskExit, run_task_loop_with_services,
 };
 
 pub const CSIGNAL: u64 = 0x0000_00ff;
@@ -212,6 +213,30 @@ pub struct Kernel {
     exec_count: AtomicUsize,
     init_exit: Mutex<Option<TaskExit>>,
     stats: Mutex<RunLoopStats>,
+    syscall_trace: OnceLock<SyscallTrace>,
+}
+
+/// Debugging observer of every completed guest syscall: `(tid, nr, args, outcome)`.
+pub type SyscallTrace = Arc<dyn Fn(u32, u64, &SyscallArgs, SyscallOutcome) + Send + Sync>;
+
+struct TraceHooks<'a> {
+    trace: Option<&'a SyscallTrace>,
+    tid: u32,
+    args: SyscallArgs,
+}
+
+impl RunLoopHooks for TraceHooks<'_> {
+    fn on_syscall_enter(&mut self, _nr: u64, args: &SyscallArgs, _regs: &Arm64Regs, _bypass: bool) {
+        if self.trace.is_some() {
+            self.args = *args;
+        }
+    }
+
+    fn on_syscall_exit(&mut self, nr: u64, outcome: SyscallOutcome) {
+        if let Some(trace) = self.trace {
+            trace(self.tid, nr, &self.args, outcome);
+        }
+    }
 }
 
 impl Kernel {
@@ -235,7 +260,13 @@ impl Kernel {
             exec_count: AtomicUsize::new(0),
             init_exit: Mutex::new(None),
             stats: Mutex::new(RunLoopStats::default()),
+            syscall_trace: OnceLock::new(),
         })
+    }
+
+    /// Install a debugging observer of every completed syscall (first call wins).
+    pub fn set_syscall_trace(&self, trace: SyscallTrace) {
+        let _ = self.syscall_trace.set(trace);
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -591,6 +622,11 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
+    let tgid = kernel
+        .tasks
+        .thread_group_meta(thread, thread_group)
+        .map_or(0, |m| m.tgid);
+    let _proc_self = rvisor_kernel_fs::enter_proc_tgid(tgid);
 
     let space = match kernel.mm.platform_space(address_space) {
         Ok(s) => s,
@@ -629,7 +665,11 @@ pub fn run_guest_task(
         thread_group,
         address_space,
         thread,
-        &mut NoopHooks,
+        &mut TraceHooks {
+            trace: kernel.syscall_trace.get(),
+            tid: kernel.tasks.task_meta(thread, handle).map_or(0, |m| m.tid),
+            args: SyscallArgs::default(),
+        },
         services,
     );
     kernel.vcpus.remove(handle);
@@ -1188,6 +1228,74 @@ pub struct ExecTarget {
     pub flags: u32,
 }
 
+/// An executable opened through a task's VFS view, ready to load (the warden's
+/// cold boot), `#!` scripts resolved as `execve` resolves them.
+pub struct Executable<'a> {
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    fs_ctx: Handle<FsContext>,
+    file: Option<ExecFile>,
+}
+
+impl<'a> Executable<'a> {
+    pub fn open(
+        vfs: &'a Vfs,
+        thread: &'a RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        path: &[u8],
+        argv: &mut Vec<Vec<u8>>,
+    ) -> Result<Self, Errno> {
+        let image = ExecImage {
+            exe: ExecFile::open(vfs, thread, fs_ctx, path, false)?,
+            filename: path.to_vec(),
+            comm: None,
+            inaccessible: false,
+        };
+        if argv.is_empty() {
+            argv.push(path.to_vec());
+        }
+        Ok(Self {
+            vfs,
+            thread,
+            fs_ctx,
+            file: Some(resolve_scripts(vfs, thread, fs_ctx, image, argv)?),
+        })
+    }
+
+    /// Load it and its `PT_INTERP` into the empty address space `new_as`.
+    pub fn load(
+        self,
+        elf_mm: &dyn ElfMm,
+        new_as: Handle<AddressSpace>,
+        spec: &ElfLoadSpec<'_>,
+    ) -> Result<LoadedElf, Errno> {
+        let mut interp = VfsInterp {
+            vfs: self.vfs,
+            thread: self.thread,
+            fs_ctx: self.fs_ctx,
+            file: None,
+        };
+        let image = self
+            .file
+            .as_ref()
+            .map(ExecFile::image)
+            .ok_or(Errno::ENOEXEC)?;
+        let res = load_elf64(elf_mm, self.thread, new_as, image, &mut interp, spec);
+        if let Some(f) = interp.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+        res.map_err(|e| e.errno())
+    }
+}
+
+impl Drop for Executable<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            f.close(self.vfs, self.thread);
+        }
+    }
+}
+
 /// `execve(path, argv, envp)`.
 pub fn do_execve(
     ctx: &mut SyscallCtx<'_>,
@@ -1377,6 +1485,7 @@ fn execve_inner(
     let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut spec = ElfLoadSpec::new(&argv_refs, &envp_refs);
     spec.execfn = Some(&path);
+    spec.vdso_base = ctx.mm.vdso_base();
     (spec.hwcap, spec.hwcap2) = kernel.guest_hwcap();
     if let Some(h) = rvisor_kernel_core::try_host() {
         let _ = h.fill_random(&mut spec.random);

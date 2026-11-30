@@ -13,6 +13,8 @@
 //!    - `rvisor (SeccompTrapPlatform)`
 //!    - `rvisor (KvmPlatform)` (when `/dev/kvm` is available)
 //!    - `rvisor (PtracePlatform)`
+//!    - `rvisor-warden binary (SeccompTrap)` and `(Kvm)`: the same ELF under
+//!      `rvisor-warden --run` in its own process (`RVISOR_PLATFORM=systrap|kvm`)
 //!
 //! 2. **Workload 2 — External TCP Peer (Like-for-Like `veth mtu 1500` + Layer-by-Layer Attribution)**:
 //!    - Row 1: `native Linux (loopback)` -> host TCP echo (`127.0.0.1`)
@@ -21,6 +23,11 @@
 //!    - Row 4: `runsc (--platform=systrap --network=sandbox, veth mtu 1500)` -> external peer TCP echo (`10.200.0.1` across same `veth0 <-> veth1` via gVisor Go netstack `AF_PACKET`)
 //!    - Row 5: `rvisor Layer 1 (SeccompTrapPlatform, direct NIC -> peer NetStack)`
 //!    - Row 6: `rvisor Layer 2 (SeccompTrapPlatform, + WardenShmNicPump + Switch local)`
+//!    - Row 6k: `rvisor Layer 2 (KvmPlatform)` (when `/dev/kvm` available)
+//!    - Rows 6w: `rvisor-warden binary Layer 2 (SeccompTrap|Kvm)`: the Row 6 switch and peer,
+//!      with the guest in `rvisor-warden --run --job-id --nic-socket`, which receives its
+//!      `SharedMemNicPort` rings over `SCM_RIGHTS` (Layers 3/4 need egress port blocks the
+//!      warden does not take yet)
 //!    - Row 7: `rvisor Layer 3 (SeccompTrapPlatform, + NAT + Switch RVTN v2 plain UDP + EdgeUdpNode)`
 //!    - Row 8: `rvisor Layer 4 (SeccompTrapPlatform, + RVTN v2 HMAC-SHA256 — Full Production Stack)`
 //!    - Row 9: `rvisor Layer 1 (KvmPlatform, direct NIC -> peer NetStack)` (when `/dev/kvm` available)
@@ -38,6 +45,17 @@
 //! `GUEST_TCP_3COL_SNDBUF=<bytes>` makes both ends of the rvisor rows' Workload 2 connection
 //! request that `SO_SNDBUF` (`2097152` gives 4 MiB, doubled as on Linux); the native and
 //! `runsc` rows ignore it.
+//!
+//! The warden rows use `RVISOR_WARDEN_BIN` if set, else run
+//! `cargo build --release -p rvisor-warden` first.
+//!
+//! Two-host real-NIC mode (`RVISOR_NET_ROLE=peer|guest|multihost_smoke`):
+//! - Peer host:  `RVISOR_NET_ROLE=peer RVISOR_LISTEN=<peer_ip>:<port> cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`
+//! - Guest host: `RVISOR_NET_ROLE=guest RVISOR_NET_PEER_ADDR=<peer_ip>:<port> cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`
+//! - Local smoke: `RVISOR_NET_ROLE=multihost_smoke cargo bench -p rvisor-infra-edge --bench guest_tcp_3col`
+//!
+//! Multihost runs rvisor Layer 4 HMAC-SHA256 in-process; `rvisor-warden` binary rows remain
+//! single-host Layer 2 until `rvisor-warden` accepts egress port blocks.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn main() {
@@ -52,11 +70,14 @@ fn main() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_x86_64 {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{
+        Ipv4Addr, Ipv6Addr, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket,
+    };
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
@@ -114,6 +135,7 @@ mod linux_x86_64 {
     const TRIALS: usize = 3;
     const BENCH_TIMEOUT: Duration = Duration::from_secs(30);
     const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+    const WARDEN_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
     const LINUX_TCP_NODELAY: i32 = 1;
     const LINUX_SOL_SOCKET: i32 = 1;
     const LINUX_SO_SNDBUF: i32 = 7;
@@ -2879,6 +2901,60 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         }
     }
 
+    /// A guest process whose stdout/stderr go to files in the bench temp dir.
+    struct CapturedGuest {
+        guard: ChildGuard,
+        stdout_path: PathBuf,
+        stderr_path: PathBuf,
+        label: String,
+    }
+
+    impl CapturedGuest {
+        fn spawn(tmp_dir: &Path, mut cmd: Command, label: &str) -> Self {
+            static OUT_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stdout_path = tmp_dir.join(format!("out-{seq}.txt"));
+            let stderr_path = tmp_dir.join(format!("err-{seq}.txt"));
+            let stdout_file = fs::File::create(&stdout_path).expect("create stdout capture");
+            let stderr_file = fs::File::create(&stderr_path).expect("create stderr capture");
+            let child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+            Self {
+                guard: ChildGuard(Some(child)),
+                stdout_path,
+                stderr_path,
+                label: label.to_owned(),
+            }
+        }
+
+        /// Panic with the child's status and stderr if it has already exited.
+        fn fail_if_exited(&mut self) {
+            let child = self.guard.0.as_mut().expect("child present");
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!("{} exited early ({status})\nstderr:\n{stderr}", self.label);
+            }
+        }
+
+        fn finish(mut self, expected_mode: &str) -> BenchSample {
+            let label = &self.label;
+            let status = self.guard.wait_with_timeout(BENCH_TIMEOUT, label);
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&self.stdout_path);
+            let _ = fs::remove_file(&self.stderr_path);
+            assert!(
+                status.success(),
+                "{label} failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            parse_guest_result(&stdout, expected_mode)
+        }
+    }
+
     fn run_subprocess_guest(
         tmp_dir: &Path,
         program: &Path,
@@ -2886,32 +2962,59 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         expected_mode: &str,
         label: &str,
     ) -> BenchSample {
-        static OUT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stdout_path = tmp_dir.join(format!("out-{seq}.txt"));
-        let stderr_path = tmp_dir.join(format!("err-{seq}.txt"));
-        let stdout_file = fs::File::create(&stdout_path).expect("create stdout capture");
-        let stderr_file = fs::File::create(&stderr_path).expect("create stderr capture");
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        CapturedGuest::spawn(tmp_dir, cmd, label).finish(expected_mode)
+    }
 
-        let child = Command::new(program)
-            .args(args)
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+    /// `RVISOR_WARDEN_BIN` if set, else `cargo build --release -p rvisor-warden` (a no-op
+    /// when it is already built) and the executable path cargo reports for it.
+    fn locate_warden(tmp_dir: &Path) -> PathBuf {
+        if let Some(path) = std::env::var_os("RVISOR_WARDEN_BIN") {
+            return PathBuf::from(path);
+        }
+        let json_path = tmp_dir.join("warden-build.json");
+        let json_file = fs::File::create(&json_path).expect("create warden-build.json");
+        let child = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args([
+                "build",
+                "--release",
+                "-p",
+                "rvisor-warden",
+                "--bin",
+                "rvisor-warden",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stdout(Stdio::from(json_file))
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+            .expect("spawn cargo build -p rvisor-warden");
+        let status = ChildGuard(Some(child))
+            .wait_with_timeout(WARDEN_BUILD_TIMEOUT, "cargo build -p rvisor-warden");
+        assert!(status.success(), "cargo build -p rvisor-warden: {status}");
+        let json = fs::read_to_string(&json_path).expect("read warden-build.json");
+        json.lines()
+            .filter_map(|l| l.split_once("\"executable\":\"").map(|(_, rest)| rest))
+            .filter_map(|rest| rest.split('"').next())
+            .find(|path| path.ends_with("/rvisor-warden"))
+            .map(PathBuf::from)
+            .expect("cargo did not report an rvisor-warden executable")
+    }
 
-        let mut guard = ChildGuard(Some(child));
-        let status = guard.wait_with_timeout(BENCH_TIMEOUT, label);
-        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
-        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-        let _ = fs::remove_file(&stdout_path);
-        let _ = fs::remove_file(&stderr_path);
-
-        assert!(
-            status.success(),
-            "{label} failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-        parse_guest_result(&stdout, expected_mode)
+    fn warden_command(
+        warden: &Path,
+        platform: &str,
+        guest_bin: &Path,
+        warden_args: &[String],
+        guest_args: &[String],
+    ) -> Command {
+        let mut cmd = Command::new(warden);
+        cmd.env("RVISOR_PLATFORM", platform)
+            .arg("--run")
+            .arg(guest_bin)
+            .args(warden_args)
+            .arg("--")
+            .args(guest_args);
+        cmd
     }
 
     /// Execute `guest_elf` inside rvisor against a pre-wired [`NetSubsystem`], returning
@@ -3186,6 +3289,130 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         sample
     }
 
+    /// Layer 2 switch side shared by the in-process and the warden-binary rows: a `Switch`
+    /// with local forwarding and a peer `NetStack` echo server (`[sandbox B]:9090`) on its own
+    /// `SharedMemNicPort` + `WardenShmNicPump`. The guest registers as sandbox A.
+    struct L2SwitchPeer {
+        switch: Arc<Switch>,
+        peer_port: Arc<SharedMemNicPort>,
+        peer_ip6: Ipv6Addr,
+        peer_stack: Arc<NetStack>,
+        peer_driver: Arc<PeerEchoNicDriver>,
+        peer_pump: WardenShmNicPump,
+        switch_pump: SwitchPumpGuard,
+    }
+
+    impl L2SwitchPeer {
+        fn spawn() -> Self {
+            let locations = Arc::new(InMemoryLocationDirectory::new());
+            let aliases = Arc::new(InMemoryAliasDirectory::new());
+            let upstream = Arc::new(MockUpstreamResolver::new());
+            let clock = Arc::new(ManualClock::new(10_000));
+            let sw_cfg = SwitchConfig::new(1, 1, [0x5Au8; 32], [0xC3u8; 32]);
+            let sw_transport = Arc::new(
+                UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
+            );
+            let switch = Arc::new(
+                Switch::new(
+                    sw_cfg,
+                    sw_transport,
+                    locations as Arc<dyn LocationLookup>,
+                    aliases as Arc<dyn AliasDirectory>,
+                    upstream as Arc<dyn UpstreamResolver>,
+                    clock as Arc<dyn MonotonicClock>,
+                    None,
+                )
+                .expect("Switch::new"),
+            );
+
+            let job_b = JobId::new(1, next_job_seq());
+            let (peer_port, peer_nic) = SharedMemNicPort::pair().expect("SharedMemNicPort::pair B");
+            let peer_port = Arc::new(peer_port);
+            let peer_ip6 = Self::register_on(&switch, job_b, Arc::clone(&peer_port));
+            let peer_ident =
+                SandboxNetworkIdentity::new_default(NetJobId::new(job_b.shard, job_b.sequence));
+            assert_eq!(peer_ident.ipv6_addr, peer_ip6);
+            let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
+            let peer_listener = peer_stack.tcp_socket(AF_INET6).expect("l2 peer tcp_socket");
+            peer_stack
+                .tcp_bind(
+                    peer_listener,
+                    NetSocketAddr::new(IpAddrBytes::from_v6(peer_ip6), PEER_PORT),
+                )
+                .expect("l2 peer tcp_bind");
+            peer_stack
+                .tcp_listen(peer_listener, 16)
+                .expect("l2 peer tcp_listen");
+            let peer_driver = Arc::new(PeerEchoNicDriver::new(
+                Arc::clone(&peer_stack),
+                peer_listener,
+            ));
+            let peer_pump = WardenShmNicPump::spawn(
+                peer_nic,
+                Arc::clone(&peer_driver) as Arc<dyn WardenNicDriver>,
+                WardenNicPumpConfig::default(),
+            )
+            .expect("WardenShmNicPump::spawn B");
+            let switch_pump = SwitchPumpGuard::spawn(Arc::clone(&switch));
+            Self {
+                switch,
+                peer_port,
+                peer_ip6,
+                peer_stack,
+                peer_driver,
+                peer_pump,
+                switch_pump,
+            }
+        }
+
+        fn register_on(switch: &Switch, job_id: JobId, nic: Arc<SharedMemNicPort>) -> Ipv6Addr {
+            switch
+                .register_sandbox(SandboxRegistration {
+                    job_id,
+                    tenant_id: 88,
+                    network_id: 800,
+                    epoch: PlacementEpoch(1),
+                    lease_deadline_ms: u64::MAX,
+                    egress_blocks: vec![],
+                    dedicated_ingress_ips: vec![],
+                    egress_policy: EgressPolicy::deny_all(),
+                    rate_limits: RateLimits::UNLIMITED,
+                    nic: nic as Arc<dyn NicPort>,
+                    imported_state: None,
+                })
+                .expect("register sandbox")
+        }
+
+        fn register_guest(&self, job_id: JobId, nic: Arc<SharedMemNicPort>) {
+            let ip6 = Self::register_on(&self.switch, job_id, nic);
+            let ident =
+                SandboxNetworkIdentity::new_default(NetJobId::new(job_id.shard, job_id.sequence));
+            assert_eq!(ident.ipv6_addr, ip6);
+        }
+
+        fn guest_argv(&self) -> Vec<Vec<u8>> {
+            build_external_argv(&self.peer_ip6.to_string(), PEER_PORT)
+        }
+
+        /// Stop the peer and switch pumps, check the frames took the local path, and fill the
+        /// peer-side counters into `sample`. Call after the guest side has stopped.
+        fn finish(mut self, guest_port: &SharedMemNicPort, mut sample: BenchSample) -> BenchSample {
+            self.peer_pump.shutdown();
+            self.switch_pump.stop_and_join();
+            let sw_stats = self.switch.stats();
+            assert!(
+                sw_stats.local_forwarded_frames > 0
+                    && sw_stats.egress_forwarded_datagrams == 0
+                    && sw_stats.tunnel_rx_datagrams == 0,
+                "Layer 2 must use Switch local forwarding with zero UDP tunnel traffic, got {sw_stats:?}"
+            );
+            sample.peer_retrans = Some(self.peer_driver.finish_retrans());
+            sample.shm_rx_drops =
+                guest_port.stats().rx_dropped_frames + self.peer_port.stats().rx_dropped_frames;
+            sample
+        }
+    }
+
     /// **Layer 2**: Guest ELF -> Platform -> `rvisor-kernel-sys` -> `NetSubsystem` ->
     /// `WardenShmNicPump` (`rvisor-ring` memfd + eventfd) -> `Switch` (`SharedMemNicPort` local
     /// forwarding over bijective `/48` ULA IPv6) -> peer `SharedMemNicPort` + `WardenShmNicPump`
@@ -3195,93 +3422,17 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         platform_label: &str,
         guest_elf: &[u8],
     ) -> BenchSample {
-        let region_id = 1u16;
-        let tenant_id = 88u64;
-        let network_id = 800u64;
+        let fixture = L2SwitchPeer::spawn();
         let job_a = JobId::new(1, next_job_seq());
-        let job_b = JobId::new(1, next_job_seq());
-
-        let locations = Arc::new(InMemoryLocationDirectory::new());
-        let aliases = Arc::new(InMemoryAliasDirectory::new());
-        let upstream = Arc::new(MockUpstreamResolver::new());
-        let clock = Arc::new(ManualClock::new(10_000));
-        let sw_cfg = SwitchConfig::new(1, region_id, [0x5Au8; 32], [0xC3u8; 32]);
-        let sw_transport = Arc::new(
-            UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).expect("bind switch udp"),
-        );
-        let switch = Arc::new(
-            Switch::new(
-                sw_cfg,
-                sw_transport,
-                Arc::clone(&locations) as Arc<dyn LocationLookup>,
-                aliases as Arc<dyn AliasDirectory>,
-                upstream as Arc<dyn UpstreamResolver>,
-                clock as Arc<dyn MonotonicClock>,
-                None,
-            )
-            .expect("Switch::new"),
-        );
-
-        let (shm_port_a, warden_nic_a) =
+        let (guest_port, warden_nic_a) =
             SharedMemNicPort::pair().expect("SharedMemNicPort::pair A");
-        let shm_port_a = Arc::new(shm_port_a);
-        let (shm_port_b, warden_nic_b) =
-            SharedMemNicPort::pair().expect("SharedMemNicPort::pair B");
-        let shm_port_b = Arc::new(shm_port_b);
-
-        let sw_ipv6_a = switch
-            .register_sandbox(SandboxRegistration {
-                job_id: job_a,
-                tenant_id,
-                network_id,
-                epoch: PlacementEpoch(1),
-                lease_deadline_ms: u64::MAX,
-                egress_blocks: vec![],
-                dedicated_ingress_ips: vec![],
-                egress_policy: EgressPolicy::deny_all(),
-                rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_a) as Arc<dyn NicPort>,
-                imported_state: None,
-            })
-            .expect("register sandbox A");
-
-        let sw_ipv6_b = switch
-            .register_sandbox(SandboxRegistration {
-                job_id: job_b,
-                tenant_id,
-                network_id,
-                epoch: PlacementEpoch(1),
-                lease_deadline_ms: u64::MAX,
-                egress_blocks: vec![],
-                dedicated_ingress_ips: vec![],
-                egress_policy: EgressPolicy::deny_all(),
-                rate_limits: RateLimits::UNLIMITED,
-                nic: Arc::clone(&shm_port_b) as Arc<dyn NicPort>,
-                imported_state: None,
-            })
-            .expect("register sandbox B");
+        let guest_port = Arc::new(guest_port);
+        fixture.register_guest(job_a, Arc::clone(&guest_port));
 
         let guest_ident =
             SandboxNetworkIdentity::new_default(NetJobId::new(job_a.shard, job_a.sequence));
-        assert_eq!(guest_ident.ipv6_addr, sw_ipv6_a);
         let guest_stack = Arc::new(NetStack::new(guest_ident, 4, TcpConfig::default()));
         let guest_net = NetSubsystem::new(guest_stack);
-
-        let peer_ident =
-            SandboxNetworkIdentity::new_default(NetJobId::new(job_b.shard, job_b.sequence));
-        assert_eq!(peer_ident.ipv6_addr, sw_ipv6_b);
-        let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
-        let peer_listener = peer_stack.tcp_socket(AF_INET6).expect("l2 peer tcp_socket");
-        peer_stack
-            .tcp_bind(
-                peer_listener,
-                NetSocketAddr::new(IpAddrBytes::from_v6(sw_ipv6_b), PEER_PORT),
-            )
-            .expect("l2 peer tcp_bind");
-        peer_stack
-            .tcp_listen(peer_listener, 16)
-            .expect("l2 peer tcp_listen");
-
         let guest_driver = Arc::new(NetSubsystemNicDriver::new(Arc::clone(&guest_net)));
         let mut warden_pump_a = WardenShmNicPump::spawn(
             warden_nic_a,
@@ -3291,23 +3442,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         .expect("WardenShmNicPump::spawn A");
         guest_net.set_tx_waker(Some(warden_pump_a.tx_waker()));
 
-        let peer_driver = Arc::new(PeerEchoNicDriver::new(
-            Arc::clone(&peer_stack),
-            peer_listener,
-        ));
-        let mut warden_pump_b = WardenShmNicPump::spawn(
-            warden_nic_b,
-            Arc::clone(&peer_driver) as Arc<dyn WardenNicDriver>,
-            WardenNicPumpConfig::default(),
-        )
-        .expect("WardenShmNicPump::spawn B");
-
-        let mut switch_pump = SwitchPumpGuard::spawn(Arc::clone(&switch));
-
-        let peer_ip6_str = sw_ipv6_b.to_string();
-        let argv_owned = build_external_argv(&peer_ip6_str, PEER_PORT);
+        let argv_owned = fixture.guest_argv();
         let argv_refs: Vec<&[u8]> = argv_owned.iter().map(Vec::as_slice).collect();
-
         let stdout = execute_rvisor_guest(
             platform,
             &format!("{platform_label} L2 shm+switch-local"),
@@ -3318,29 +3454,77 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
 
         guest_net.set_tx_waker(None);
         warden_pump_a.shutdown();
-        warden_pump_b.shutdown();
-        switch_pump.stop_and_join();
-
-        let peer_retrans = peer_driver.finish_retrans();
-        let sw_stats = switch.stats();
-        assert!(
-            sw_stats.local_forwarded_frames > 0
-                && sw_stats.egress_forwarded_datagrams == 0
-                && sw_stats.tunnel_rx_datagrams == 0,
-            "Layer 2 must use Switch local forwarding with zero UDP tunnel traffic, got {sw_stats:?}"
-        );
-        let shm_rx_drops =
-            shm_port_a.stats().rx_dropped_frames + shm_port_b.stats().rx_dropped_frames;
-
         let mut sample = parse_guest_result(&stdout, "external");
-        sample.peer_retrans = Some(peer_retrans);
-        sample.paws_drops = Some(paws_drops(&guest_net, &peer_stack));
+        sample.paws_drops = Some(paws_drops(&guest_net, &fixture.peer_stack));
         sample.recovery = Some((
             guest_net.stack().tcp_engine().recovery_stats(),
-            peer_stack.tcp_engine().recovery_stats(),
+            fixture.peer_stack.tcp_engine().recovery_stats(),
         ));
-        sample.shm_rx_drops = shm_rx_drops;
-        sample
+        fixture.finish(&guest_port, sample)
+    }
+
+    /// **Layer 2, warden binary**: the same switch and peer as [`run_rvisor_external_layer2`],
+    /// but the guest runs in a separate `rvisor-warden --run --job-id --nic-socket` process,
+    /// which receives its `SharedMemNicPort` rings over `SCM_RIGHTS` and pumps `eth0` itself.
+    fn run_warden_external_layer2(
+        tmp_dir: &Path,
+        warden: &Path,
+        platform: &str,
+        guest_bin: &Path,
+    ) -> BenchSample {
+        let fixture = L2SwitchPeer::spawn();
+        let job_a = JobId::new(1, next_job_seq());
+        let sock_dir = TempDirGuard::new("rvisor-3col-nic");
+        let sock_path = sock_dir.0.join("nic.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind --nic-socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking nic listener");
+
+        let guest_args: Vec<String> = fixture.guest_argv()[1..]
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let cmd = warden_command(
+            warden,
+            platform,
+            guest_bin,
+            &[
+                format!("--job-id={}:{}", job_a.shard, job_a.sequence),
+                format!("--nic-socket={}", sock_path.display()),
+            ],
+            &guest_args,
+        );
+        let mut guest = CapturedGuest::spawn(tmp_dir, cmd, &format!("rvisor-warden {platform} L2"));
+        let sampler = std::env::var_os("RVISOR_3COL_THREAD_CPU")
+            .map(|_| ThreadSampler::start(guest.guard.0.as_ref().unwrap().id()));
+
+        let deadline = Instant::now() + BENCH_TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    guest.fail_if_exited();
+                    assert!(
+                        Instant::now() < deadline,
+                        "warden never connected to --nic-socket"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept --nic-socket: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking nic stream");
+        let guest_port =
+            Arc::new(SharedMemNicPort::send_to_peer_default(&stream).expect("send NIC to warden"));
+        fixture.register_guest(job_a, Arc::clone(&guest_port));
+
+        let sample = guest.finish("external");
+        if let Some(s) = sampler {
+            s.report(&format!("warden {platform}"));
+        }
+        drop(stream);
+        fixture.finish(&guest_port, sample)
     }
 
     /// **Layer 3 (`intra_key = None`)** and **Layer 4 (`intra_key = Some(...)`)**:
@@ -3581,6 +3765,209 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         )
     }
 
+    /// `RVISOR_3COL_ONLY_L2=1`: only the Layer 2 pairs (in-process harness against the
+    /// `rvisor-warden` binary, same switch and peer), `RVISOR_3COL_TRIALS` trials (default 15),
+    /// the order inside each pair alternating trial by trial. Prints the warden/in-process
+    /// 2 MiB goodput ratio per pair and its median per platform.
+    fn run_layer2_pairs(tmp: &Path, warden: &Path, guest_bin: &Path, guest_elf: &[u8]) {
+        let trials: usize = std::env::var("RVISOR_3COL_TRIALS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15)
+            .max(1);
+        let state = host_state();
+        println!(
+            "=== Layer 2 pairs: in-process harness vs rvisor-warden binary, trials={trials} ==="
+        );
+        println!("kvm_available: {}", state.kvm.is_some());
+        match std::env::var_os("RVISOR_WARDEN_BIN") {
+            Some(_) => println!("rvisor_warden: RVISOR_WARDEN_BIN"),
+            None => println!("rvisor_warden: cargo build --release -p rvisor-warden"),
+        }
+        println!(
+            "thread_cpu: {}",
+            std::env::var_os("RVISOR_3COL_THREAD_CPU").is_some()
+        );
+        let mut ratios: Vec<(&str, Vec<f64>)> = vec![("SeccompTrap", Vec::new())];
+        if state.kvm.is_some() {
+            ratios.push(("Kvm", Vec::new()));
+        }
+        for trial in 1..=trials {
+            for (name, rows) in &mut ratios {
+                let in_process = || match *name {
+                    "SeccompTrap" => run_rvisor_external_layer2(
+                        Arc::clone(&state.systrap),
+                        "SeccompTrapPlatform",
+                        guest_elf,
+                    ),
+                    _ => run_rvisor_external_layer2(
+                        Arc::clone(state.kvm.as_ref().unwrap()),
+                        "KvmPlatform",
+                        guest_elf,
+                    ),
+                };
+                let env = if *name == "SeccompTrap" {
+                    "systrap"
+                } else {
+                    "kvm"
+                };
+                let binary = || run_warden_external_layer2(tmp, warden, env, guest_bin);
+                let timed = |f: &dyn Fn() -> BenchSample| {
+                    let c0 = self_cpu_ms();
+                    let s = f();
+                    (s, self_cpu_ms() - c0)
+                };
+                let ((a, ca), (b, cb)) = if trial % 2 == 1 {
+                    let a = timed(&in_process);
+                    (a, timed(&binary))
+                } else {
+                    let b = timed(&binary);
+                    (timed(&in_process), b)
+                };
+                println!(
+                    "  trial {trial} | {name} cpu in-process {ca:.0} ms, warden {cb:.0} ms (whole run incl. RTT phase)"
+                );
+                print_w2_trial_line(trial, &format!("rvisor L2 ({name}, in-process)"), &a, "");
+                print_w2_trial_line(trial, &format!("rvisor-warden L2 ({name}, binary)"), &b, "");
+                let r = b.bulk_mbps / a.bulk_mbps;
+                println!("  trial {trial} | {name} warden/in-process goodput {r:.2}");
+                rows.push(r);
+            }
+        }
+        for (name, mut rows) in ratios {
+            rows.sort_by(f64::total_cmp);
+            let below = rows.iter().filter(|&&r| r < 1.0).count();
+            println!(
+                "{name}: warden/in-process 2 MiB goodput median {:.2} [{:.2}-{:.2}], {below} of {} pairs below 1",
+                rows[rows.len() / 2],
+                rows[0],
+                rows[rows.len() - 1],
+                rows.len()
+            );
+        }
+    }
+
+    /// CPU of this process and its reaped children (`/proc/self/stat` utime + stime + cutime +
+    /// cstime), in ms, assuming the usual 100 Hz `CLK_TCK`.
+    fn self_cpu_ms() -> f64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+        let f: Vec<u64> = after
+            .split_whitespace()
+            .map(|x| x.parse().unwrap_or(0))
+            .collect();
+        // Fields 14-17 of stat(5); `after` starts at field 3.
+        f.get(11..15)
+            .map_or(0.0, |v| v.iter().sum::<u64>() as f64 * 10.0)
+    }
+
+    type ThreadSamples = HashMap<u64, (String, u64, u64, u64)>;
+
+    /// Per-thread CPU (ms) and context switches of a process and its children, sampled every
+    /// 5 ms until it exits, keeping each thread's last sample. `RVISOR_3COL_THREAD_CPU=1`.
+    struct ThreadSampler {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<ThreadSamples>>,
+    }
+
+    impl ThreadSampler {
+        fn start(pid: u32) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let st = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut last: ThreadSamples = HashMap::new();
+                while !st.load(Ordering::Relaxed) {
+                    let mut pids = vec![pid.to_string()];
+                    let mut i = 0;
+                    while i < pids.len() {
+                        let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", pids[i])) else {
+                            i += 1;
+                            continue;
+                        };
+                        let prefix = if i == 0 { "" } else { "child:" };
+                        for t in tasks.flatten() {
+                            let dir = t.path();
+                            let tid: u64 = t.file_name().to_string_lossy().parse().unwrap_or(0);
+                            let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
+                                continue;
+                            };
+                            let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+                                continue;
+                            };
+                            let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+                            let f: Vec<u64> = after
+                                .split_whitespace()
+                                .map(|x| x.parse().unwrap_or(0))
+                                .collect();
+                            let ticks =
+                                f.get(11).copied().unwrap_or(0) + f.get(12).copied().unwrap_or(0);
+                            let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+                            let field = |k: &str| {
+                                status
+                                    .lines()
+                                    .find(|l| l.starts_with(k))
+                                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+                                    .unwrap_or(0u64)
+                            };
+                            let trimmed = comm.trim_end();
+                            if ticks > 0 || !trimmed.is_empty() {
+                                last.insert(
+                                    tid,
+                                    (
+                                        format!("{prefix}{trimmed}"),
+                                        ticks,
+                                        field("voluntary_ctxt_switches:"),
+                                        field("nonvoluntary_ctxt_switches:"),
+                                    ),
+                                );
+                            }
+                            if let Ok(children) = fs::read_to_string(dir.join("children")) {
+                                pids.extend(children.split_whitespace().map(str::to_owned));
+                            }
+                        }
+                        i += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                last
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        /// Stop and print CPU ms, voluntary and involuntary switches per thread name.
+        fn report(mut self, label: &str) {
+            self.stop.store(true, Ordering::Relaxed);
+            let last = self.handle.take().unwrap().join().unwrap_or_default();
+            let mut by_name: std::collections::BTreeMap<String, (u64, u64, u64, u64)> =
+                Default::default();
+            for (comm, ticks, vcs, nvcs) in last.into_values() {
+                let e = by_name.entry(comm).or_default();
+                e.0 += ticks;
+                e.1 += vcs;
+                e.2 += nvcs;
+                e.3 += 1;
+            }
+            for (comm, (ticks, vcs, nvcs, n)) in by_name {
+                println!(
+                    "    {label} thread {comm:<22} x{n:<3} cpu={:>6} ms vcs={vcs:>7} nvcs={nvcs:>6}",
+                    ticks * 10
+                );
+            }
+        }
+    }
+
+    impl Drop for ThreadSampler {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     fn print_w2_trial_line(trial: usize, label: &str, s: &BenchSample, extra: &str) {
         let mut retrans_str = match s.peer_retrans {
             Some(pr) => format!("retrans={}/{pr}", s.a_retrans),
@@ -3651,10 +4038,27 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     }
 
     pub fn run() {
+        let role = std::env::var("RVISOR_NET_ROLE").unwrap_or_default();
+        if !role.is_empty() {
+            if let Err(e) = multihost::run_role(&role) {
+                eprintln!("guest_tcp_3col: error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+
         let tmp = TempDirGuard::new("rvisor-guest-tcp-3col");
         let (guest_bin_path, guest_elf) = compile_guest_bench(&tmp.0);
         let state = host_state();
         let runsc_version = detect_runsc();
+        let warden = locate_warden(&tmp.0);
+        let warden_platforms: Vec<(&str, &str)> = std::iter::once(("systrap", "SeccompTrap"))
+            .chain(state.kvm.as_ref().map(|_| ("kvm", "Kvm")))
+            .collect();
+        if std::env::var_os("RVISOR_3COL_ONLY_L2").is_some() {
+            run_layer2_pairs(&tmp.0, &warden, &guest_bin_path, &guest_elf);
+            return;
+        }
 
         // Probe effective 4 MiB UDP socket buffer scaling once for transparent reporting.
         let probe_udp = UdpSocket::bind("127.0.0.1:0").expect("bind probe udp");
@@ -3702,6 +4106,10 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             None => println!("runsc_version: unavailable (not found in PATH)"),
         }
         println!("kvm_available: {}", state.kvm.is_some());
+        match std::env::var_os("RVISOR_WARDEN_BIN") {
+            Some(_) => println!("rvisor_warden: RVISOR_WARDEN_BIN"),
+            None => println!("rvisor_warden: cargo build --release -p rvisor-warden"),
+        }
 
         // --------------------------------------------------------------------
         // Workload 1: In-Sandbox Loopback TCP (127.0.0.1) — 3 interleaved trials
@@ -3727,6 +4135,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut w1_systrap = Vec::with_capacity(TRIALS);
         let mut w1_kvm = Vec::with_capacity(TRIALS);
         let mut w1_ptrace = Vec::with_capacity(TRIALS);
+        let mut w1_warden: Vec<Vec<BenchSample>> = vec![Vec::new(); warden_platforms.len()];
 
         for trial in 1..=TRIALS {
             let s_native = run_subprocess_guest(
@@ -3769,6 +4178,14 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             );
             print_w1_trial_line(trial, "rvisor (SeccompTrapPlatform)", &s_sys);
             w1_systrap.push(s_sys);
+
+            for ((env, name), rows) in warden_platforms.iter().zip(&mut w1_warden) {
+                let label = format!("rvisor-warden ({name})");
+                let cmd = warden_command(&warden, env, &guest_bin_path, &[], &lo_args_str);
+                let s = CapturedGuest::spawn(&tmp.0, cmd, &label).finish("loopback");
+                print_w1_trial_line(trial, &label, &s);
+                rows.push(s);
+            }
 
             if let Some(kvm) = &state.kvm {
                 let s_kvm =
@@ -3834,7 +4251,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         let mut w2_l3_systrap = Vec::with_capacity(TRIALS);
         let mut w2_l4_systrap = Vec::with_capacity(TRIALS);
         let mut w2_l1_kvm = Vec::with_capacity(TRIALS);
+        let mut w2_l2_kvm = Vec::with_capacity(TRIALS);
         let mut w2_l4_kvm = Vec::with_capacity(TRIALS);
+        let mut w2_warden_l2: Vec<Vec<BenchSample>> = vec![Vec::new(); warden_platforms.len()];
 
         for trial in 1..=TRIALS {
             // Row 1: native Linux (loopback) -> host TCP echo
@@ -3938,6 +4357,26 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 &extra_l2,
             );
             w2_l2_systrap.push(s_l2_sys);
+
+            if let Some(kvm) = &state.kvm {
+                let s = run_rvisor_external_layer2(Arc::clone(kvm), "KvmPlatform", &guest_elf);
+                let extra = format!(" shm_drops={}", s.shm_rx_drops);
+                print_w2_trial_line(
+                    trial,
+                    "rvisor L2 (KvmPlatform, + ShmNic + Switch local)",
+                    &s,
+                    &extra,
+                );
+                w2_l2_kvm.push(s);
+            }
+
+            for ((env, name), rows) in warden_platforms.iter().zip(&mut w2_warden_l2) {
+                let s = run_warden_external_layer2(&tmp.0, &warden, env, &guest_bin_path);
+                let extra = format!(" shm_drops={}", s.shm_rx_drops);
+                let label = format!("rvisor-warden L2 ({name}, + ShmNic + Switch local)");
+                print_w2_trial_line(trial, &label, &s, &extra);
+                rows.push(s);
+            }
 
             // Row 7: rvisor Layer 3 (SeccompTrapPlatform, + NAT + RVTN v2 plain UDP + EdgeUdpNode)
             let s_l3_sys = run_rvisor_external_4layer(
@@ -4057,6 +4496,12 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             "/dev/kvm unavailable",
         );
         print_summary_row_w1("rvisor (`PtracePlatform`)", Some(&w1_ptrace), "");
+        for ((_, name), rows) in warden_platforms.iter().zip(&w1_warden) {
+            print_summary_row_w1(&format!("rvisor-warden binary (`{name}`)"), Some(rows), "");
+        }
+        if state.kvm.is_none() {
+            print_summary_row_w1("rvisor-warden binary (`Kvm`)", None, "/dev/kvm unavailable");
+        }
 
         println!(
             "\n=== Summary Table — Workload 2: External TCP Peer — Like-for-Like & Layer-by-Layer (3-Trial Median [min–max]) ==="
@@ -4111,6 +4556,32 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             "rvisor Layer 2 (`SeccompTrapPlatform`, + `WardenShmNicPump` + `Switch` local)",
             Some(&w2_l2_systrap),
             "",
+        );
+        print_summary_row_w2(
+            "rvisor Layer 2 (`KvmPlatform`, + `WardenShmNicPump` + `Switch` local)",
+            (!w2_l2_kvm.is_empty()).then_some(&w2_l2_kvm[..]),
+            "/dev/kvm unavailable",
+        );
+        for ((_, name), rows) in warden_platforms.iter().zip(&w2_warden_l2) {
+            print_summary_row_w2(
+                &format!(
+                    "rvisor-warden binary Layer 2 (`{name}`, `--nic-socket` + `Switch` local)"
+                ),
+                Some(rows),
+                "",
+            );
+        }
+        if state.kvm.is_none() {
+            print_summary_row_w2(
+                "rvisor-warden binary Layer 2 (`Kvm`, `--nic-socket` + `Switch` local)",
+                None,
+                "/dev/kvm unavailable",
+            );
+        }
+        print_summary_row_w2(
+            "rvisor-warden binary Layer 3/4 (NAT + `Switch` RVTN + `EdgeUdpNode`)",
+            None,
+            "the warden takes no egress port block yet",
         );
         print_summary_row_w2(
             "rvisor Layer 3 (`SeccompTrapPlatform`, + NAT + `Switch` RVTN v2 plain UDP + `EdgeUdpNode`)",
@@ -4189,6 +4660,1224 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 l1_mbps / rs_mbps.max(0.01),
                 l4_mbps / rs_mbps.max(0.01),
             );
+        }
+    }
+
+    // ========================================================================
+    // Two-Host Real-Hop Mode (`RVISOR_NET_ROLE=peer|guest|multihost_smoke`)
+    // ========================================================================
+
+    mod multihost {
+        use super::*;
+        use rvisor_worker_switch::TunnelTransport;
+        use std::env;
+        use std::fmt::Display;
+        use std::net::IpAddr;
+
+        const MH_REGION: u16 = 1;
+        const MH_TENANT_ID: u64 = 88;
+        const MH_NETWORK_ID: u64 = 800;
+        const MH_JOB_ID: JobId = JobId::new(1, 7001);
+        const MH_SHARED_NAT_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
+        const MH_PEER_NETSTACK_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+        const MH_INTRA_KEY: [u8; 32] = [0x7Au8; 32];
+
+        const ACCEPT_DEADLINE: Duration = Duration::from_secs(900);
+        const CONNECT_DEADLINE: Duration = Duration::from_secs(600);
+        const IDLE_DEADLINE: Duration = Duration::from_secs(300);
+        const POLL: Duration = Duration::from_millis(50);
+
+        const MAX_RTT_SAMPLES: usize = 2048;
+        const MAX_CHUNK_BYTES: usize = 16_384;
+
+        type Res<T> = Result<T, String>;
+
+        trait Ctx<T> {
+            fn ctx(self, what: &str) -> Res<T>;
+        }
+
+        impl<T, E: Display> Ctx<T> for Result<T, E> {
+            fn ctx(self, what: &str) -> Res<T> {
+                self.map_err(|e| format!("{what}: {e}"))
+            }
+        }
+
+        pub(super) fn run_role(role: &str) -> Res<()> {
+            match role {
+                "peer" => {
+                    let listen_addr = env_addr("RVISOR_LISTEN")?;
+                    let listener = TcpListener::bind(listen_addr).ctx("bind RVISOR_LISTEN")?;
+                    serve_peer(listener)
+                }
+                "guest" => {
+                    let peer_addr = env_addr("RVISOR_NET_PEER_ADDR")?;
+                    let params = MultihostParams::from_env()?;
+                    run_guest(peer_addr, "multi-host real hop", &params)
+                }
+                "multihost_smoke" => run_smoke(),
+                other => Err(format!(
+                    "unknown RVISOR_NET_ROLE `{other}` (expected peer|guest|multihost_smoke)"
+                )),
+            }
+        }
+
+        fn env_addr(name: &str) -> Res<StdSocketAddr> {
+            let v = env::var(name).map_err(|_| format!("{name} must be set to <ip>:<port>"))?;
+            v.parse()
+                .map_err(|_| format!("{name} is not an <ip>:<port>"))
+        }
+
+        fn env_usize(name: &str, default: usize) -> Res<usize> {
+            let n = match env::var(name) {
+                Ok(v) => v
+                    .parse::<usize>()
+                    .map_err(|_| format!("{name} is not a valid integer"))?,
+                Err(_) => default,
+            };
+            if n == 0 {
+                return Err(format!("{name} must be at least 1"));
+            }
+            Ok(n)
+        }
+
+        #[derive(Copy, Clone, Debug)]
+        struct MultihostParams {
+            trials: usize,
+            rtt_warmup: usize,
+            rtt_iters: usize,
+            bulk_chunks: usize,
+            bulk_chunk_bytes: usize,
+        }
+
+        impl MultihostParams {
+            fn from_env() -> Res<Self> {
+                let trials = env_usize("RVISOR_TRIALS", TRIALS)?;
+                let rtt_warmup = env_usize("RVISOR_RTT_WARMUP", EXT_RTT_WARMUP)?;
+                let rtt_iters = env_usize("RVISOR_RTT_ITERS", EXT_RTT_ITERS)?;
+                let bulk_chunks = env_usize("RVISOR_BULK_CHUNKS", EXT_BULK_CHUNKS)?;
+                let bulk_chunk_bytes = env_usize("RVISOR_BULK_CHUNK_BYTES", EXT_BULK_CHUNK_BYTES)?;
+                if rtt_iters > MAX_RTT_SAMPLES {
+                    return Err(format!(
+                        "RVISOR_RTT_ITERS must be at most {MAX_RTT_SAMPLES}"
+                    ));
+                }
+                if bulk_chunk_bytes > MAX_CHUNK_BYTES {
+                    return Err(format!(
+                        "RVISOR_BULK_CHUNK_BYTES must be at most {MAX_CHUNK_BYTES}"
+                    ));
+                }
+                Ok(Self {
+                    trials,
+                    rtt_warmup,
+                    rtt_iters,
+                    bulk_chunks,
+                    bulk_chunk_bytes,
+                })
+            }
+
+            fn smoke() -> Self {
+                // 1 fast trial: 20 warmup + 100 measured RTTs, 32 x 16 KiB = 512 KiB bulk echo.
+                Self {
+                    trials: 1,
+                    rtt_warmup: 20,
+                    rtt_iters: 100,
+                    bulk_chunks: 32,
+                    bulk_chunk_bytes: MAX_CHUNK_BYTES,
+                }
+            }
+
+            fn bulk_total_bytes(&self) -> u64 {
+                (self.bulk_chunks as u64).saturating_mul(self.bulk_chunk_bytes as u64)
+            }
+        }
+
+        struct Ctl {
+            reader: BufReader<TcpStream>,
+            writer: TcpStream,
+        }
+
+        impl Ctl {
+            fn new(conn: TcpStream) -> Res<Self> {
+                conn.set_nodelay(true).ctx("control nodelay")?;
+                conn.set_read_timeout(Some(IDLE_DEADLINE))
+                    .ctx("control read timeout")?;
+                conn.set_write_timeout(Some(IDLE_DEADLINE))
+                    .ctx("control write timeout")?;
+                let reader = BufReader::new(conn.try_clone().ctx("control clone")?);
+                Ok(Self {
+                    reader,
+                    writer: conn,
+                })
+            }
+
+            fn send(&mut self, line: &str) -> Res<()> {
+                self.writer
+                    .write_all(format!("{line}\n").as_bytes())
+                    .ctx("control write")?;
+                self.writer.flush().ctx("control flush")
+            }
+
+            fn recv(&mut self) -> Res<String> {
+                let mut line = String::new();
+                match self.reader.read_line(&mut line) {
+                    Ok(0) => Err("control connection closed".to_owned()),
+                    Ok(_) => Ok(line.trim().to_owned()),
+                    Err(e) => Err(format!("control read: {e}")),
+                }
+            }
+
+            fn call(&mut self, line: &str, expect: &str, n: usize) -> Res<Vec<u64>> {
+                self.send(line)?;
+                fields(&self.recv()?, expect, n)
+            }
+        }
+
+        fn fields(line: &str, expect: &str, n: usize) -> Res<Vec<u64>> {
+            let mut it = line.split_whitespace();
+            if it.next() != Some(expect) {
+                return Err(format!("expected `{expect}`, got `{line}`"));
+            }
+            let v: Vec<u64> = it.filter_map(|f| f.parse().ok()).collect();
+            if v.len() != n {
+                return Err(format!(
+                    "expected {n} numbers after `{expect}`, got `{line}`"
+                ));
+            }
+            Ok(v)
+        }
+
+        fn accept_with_deadline(listener: &TcpListener, deadline: Duration) -> Res<TcpStream> {
+            listener.set_nonblocking(true).ctx("listener nonblocking")?;
+            let end = Instant::now() + deadline;
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).ctx("stream blocking")?;
+                        return Ok(s);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() > end {
+                            return Err(format!("no connection within {}s", deadline.as_secs()));
+                        }
+                        thread::sleep(POLL);
+                    }
+                    Err(e) => return Err(format!("accept: {e}")),
+                }
+            }
+        }
+
+        fn connect_with_deadline(addr: StdSocketAddr, deadline: Duration) -> Res<TcpStream> {
+            let end = Instant::now() + deadline;
+            loop {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                    Ok(s) => return Ok(s),
+                    Err(e) if Instant::now() > end => {
+                        return Err(format!(
+                            "peer unreachable after {}s: {e}",
+                            deadline.as_secs()
+                        ));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(500)),
+                }
+            }
+        }
+
+        fn make_peer_netstack() -> (Arc<NetStack>, TcpSocketId) {
+            let peer_ident = SandboxNetworkIdentity::new(
+                SandboxId::new(99, next_job_seq()),
+                DEFAULT_PRIVATE_PREFIX,
+                DEFAULT_CONTROL_PREFIX,
+                MH_PEER_NETSTACK_IP,
+                SandboxEpoch::INITIAL,
+            );
+            let peer_stack = Arc::new(NetStack::new(peer_ident, 4, TcpConfig::default()));
+            let peer_listener = peer_stack.tcp_socket(AF_INET).expect("peer tcp_socket");
+            peer_stack
+                .tcp_bind(
+                    peer_listener,
+                    NetSocketAddr::new(IpAddrBytes::from_v4(MH_PEER_NETSTACK_IP), PEER_PORT),
+                )
+                .expect("peer tcp_bind");
+            peer_stack
+                .tcp_listen(peer_listener, 16)
+                .expect("peer tcp_listen");
+            (peer_stack, peer_listener)
+        }
+
+        /// Native TCP echo server on the peer host, handling sequential connections from
+        /// Native Linux and `runsc` columns in `external` mode.
+        struct RemoteTcpEchoGuard {
+            port: u16,
+            stop: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+
+        impl RemoteTcpEchoGuard {
+            fn spawn(bind_ip: IpAddr) -> Res<Self> {
+                let listener = TcpListener::bind((bind_ip, 0)).ctx("bind native tcp echo")?;
+                let port = listener.local_addr().ctx("native tcp local_addr")?.port();
+                listener
+                    .set_nonblocking(true)
+                    .ctx("native tcp nonblocking")?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let handle = thread::Builder::new()
+                    .name("rvisor-mh-native-tcp-echo".to_owned())
+                    .spawn(move || {
+                        let mut buf = vec![0u8; 65_536];
+                        while !stop_bg.load(Ordering::Acquire) {
+                            match listener.accept() {
+                                Ok((mut stream, _)) => {
+                                    let _ = stream.set_nonblocking(false);
+                                    let _ = stream.set_nodelay(true);
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                                    loop {
+                                        match stream.read(&mut buf) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                if stream.write_all(&buf[..n]).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                                                continue;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .ctx("spawn native tcp echo thread")?;
+                Ok(Self {
+                    port,
+                    stop,
+                    handle: Some(handle),
+                })
+            }
+
+            fn shutdown(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        impl Drop for RemoteTcpEchoGuard {
+            fn drop(&mut self) {
+                self.shutdown();
+            }
+        }
+
+        /// Resettable in-process `NetStack` echo peer (`198.51.100.10:9090`) behind `EdgeUdpNode`.
+        /// Resets cleanly to a fresh `NetStack` + listening socket on each `NEXT_TRIAL`.
+        struct RemoteNetStackPeerGuard {
+            stop: Arc<AtomicBool>,
+            local_ip: IpAddr,
+            peer_udp_addr: StdSocketAddr,
+            reset_tx: mpsc::Sender<mpsc::Sender<u64>>,
+            rx_packets: Arc<AtomicU64>,
+            handle: Option<JoinHandle<u64>>,
+        }
+
+        impl RemoteNetStackPeerGuard {
+            fn spawn(peer_udp: UdpSocket, edge_internet_addr: StdSocketAddr) -> Res<Self> {
+                let peer_udp_addr = peer_udp.local_addr().ctx("peer_udp local_addr")?;
+                let local_ip = peer_udp_addr.ip();
+                peer_udp
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .ctx("peer_udp read timeout")?;
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = Arc::clone(&stop);
+                let rx_packets = Arc::new(AtomicU64::new(0));
+                let rx_packets_bg = Arc::clone(&rx_packets);
+                let (reset_tx, reset_rx) = mpsc::channel::<mpsc::Sender<u64>>();
+
+                let handle = thread::Builder::new()
+                    .name("rvisor-mh-peer-netstack".to_owned())
+                    .spawn(move || {
+                        let start = Instant::now();
+                        let mut udp_buf = [0u8; 65_536];
+                        let (mut peer_stack, peer_listener) = make_peer_netstack();
+                        let mut peer = PeerEchoState::new(Arc::clone(&peer_stack), peer_listener);
+                        let mut p_tx = VecTxSink::new();
+                        let mut last_timer = Instant::now();
+
+                        while !stop_bg.load(Ordering::Acquire) {
+                            let now_us =
+                                1_000_000u64.saturating_add(start.elapsed().as_micros() as u64);
+
+                            while let Ok(reply) = reset_rx.try_recv() {
+                                let retrans = peer.close_all_and_retrans(now_us);
+                                let (fresh_stack, fresh_listener) = make_peer_netstack();
+                                peer_stack = fresh_stack;
+                                peer = PeerEchoState::new(Arc::clone(&peer_stack), fresh_listener);
+                                let _ = reply.send(retrans);
+                            }
+
+                            match peer_udp.recv_from(&mut udp_buf) {
+                                Ok((n, _)) if n > 0 => {
+                                    rx_packets_bg.fetch_add(1, Ordering::Relaxed);
+                                    let batch = [(NetNicMeta::new(0, 0, n as u32), &udp_buf[..n])];
+                                    let _ = peer_stack.process_rx_batch(&batch, now_us);
+                                }
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock
+                                            | ErrorKind::TimedOut
+                                            | ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
+                            }
+
+                            peer.step(now_us);
+
+                            if last_timer.elapsed() >= Duration::from_millis(5) {
+                                last_timer = Instant::now();
+                                let _ = peer_stack.poll_timers(now_us);
+                                peer.step(now_us);
+                            }
+
+                            p_tx.clear();
+                            let _ = peer_stack.drain_tx_batch(&mut p_tx, now_us);
+                            for f in &p_tx.frames {
+                                let _ = peer_udp.send_to(&f.bytes, edge_internet_addr);
+                            }
+                        }
+
+                        let now_us =
+                            1_000_000u64.saturating_add(start.elapsed().as_micros() as u64);
+                        peer.close_all_and_retrans(now_us)
+                    })
+                    .ctx("spawn remote peer netstack thread")?;
+
+                Ok(Self {
+                    stop,
+                    local_ip,
+                    peer_udp_addr,
+                    reset_tx,
+                    rx_packets,
+                    handle: Some(handle),
+                })
+            }
+
+            fn wake_socket(&self) {
+                if let Ok(sock) = UdpSocket::bind((self.local_ip, 0)) {
+                    let _ = sock.send_to(&[], self.peer_udp_addr);
+                }
+            }
+
+            fn reset_for_next_trial(&self) -> Res<u64> {
+                let (tx, rx) = mpsc::channel();
+                self.reset_tx
+                    .send(tx)
+                    .map_err(|_| "peer netstack thread exited".to_owned())?;
+                self.wake_socket();
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "timed out resetting peer netstack".to_owned())
+            }
+
+            fn rx_packets(&self) -> u64 {
+                self.rx_packets.load(Ordering::Acquire)
+            }
+
+            fn shutdown(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                self.wake_socket();
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        impl Drop for RemoteNetStackPeerGuard {
+            fn drop(&mut self) {
+                self.shutdown();
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Peer Role
+        // --------------------------------------------------------------------
+
+        fn serve_peer(listener: TcpListener) -> Res<()> {
+            println!(
+                "role=peer waiting up to {}s for guest",
+                ACCEPT_DEADLINE.as_secs()
+            );
+            let conn = accept_with_deadline(&listener, ACCEPT_DEADLINE)?;
+            let local_ip = conn.local_addr().ctx("control local_addr")?.ip();
+            let client_ip = conn.peer_addr().ctx("control peer_addr")?.ip();
+            let mut ctl = Ctl::new(conn)?;
+
+            let hello = fields(&ctl.recv()?, "HELLO", 6)?;
+            let initial_switch_port = hello[0] as u16;
+            let trials = hello[1];
+            let rtt_warmup = hello[2];
+            let rtt_iters = hello[3];
+            let bulk_chunks = hello[4];
+            let bulk_chunk_bytes = hello[5];
+            println!(
+                "role=peer handshake: trials={trials} rtt_warmup={rtt_warmup} rtt_iters={rtt_iters} bulk={bulk_chunks}x{bulk_chunk_bytes}B"
+            );
+
+            let pool_cfg = PoolConfig::default();
+            let allocator = Arc::new(RwLock::new(
+                PortBlockAllocator::new(pool_cfg).ctx("PortBlockAllocator::new")?,
+            ));
+            {
+                let mut alloc = allocator.write().unwrap_or_else(|e| e.into_inner());
+                alloc
+                    .register_address(PoolId::Shared, MH_SHARED_NAT_IP, MH_REGION)
+                    .ctx("register shared nat ip")?;
+                alloc
+                    .allocate_block(PoolId::Shared, MH_JOB_ID, 1_000)
+                    .ctx("allocate egress port block")?;
+            }
+
+            let peer_udp = UdpSocket::bind((local_ip, 0)).ctx("bind peer udp")?;
+            let (peer_rcv, peer_snd) = configure_udp_socket_buffers(
+                &peer_udp,
+                DEFAULT_UDP_SOCKET_BUF_BYTES,
+                DEFAULT_UDP_SOCKET_BUF_BYTES,
+            );
+            let peer_udp_addr = peer_udp.local_addr().ctx("peer_udp local_addr")?;
+
+            let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
+            let mut shared_ips = HashSet::new();
+            shared_ips.insert(MH_SHARED_NAT_IP);
+            let edge_router = EdgeRouter::new(
+                EdgeRouterConfig {
+                    local_region_id: MH_REGION,
+                    shared_egress_ips: shared_ips,
+                    intra_region_key: Some(MH_INTRA_KEY),
+                    ..EdgeRouterConfig::default()
+                },
+                edge_dir.clone(),
+                Arc::new(AllocatorPortBlockLookup(Arc::clone(&allocator))),
+                edge_dir.clone(),
+            );
+            let any_local = StdSocketAddr::new(local_ip, 0);
+            let mut edge = EdgeUdpNode::spawn(
+                edge_router,
+                any_local,
+                any_local,
+                any_local,
+                Some(peer_udp_addr),
+            )
+            .ctx("spawn EdgeUdpNode")?;
+
+            let (edge_rcv, edge_snd) = edge.effective_socket_buffer_sizes();
+            println!(
+                "role=peer socket buffers rcv/snd bytes: edge={edge_rcv}/{edge_snd} peer_udp={peer_rcv}/{peer_snd}"
+            );
+
+            let mut tcp_echo = RemoteTcpEchoGuard::spawn(local_ip)?;
+            let mut peer_netstack = RemoteNetStackPeerGuard::spawn(peer_udp, edge.internet_addr())?;
+
+            let mut epoch: u64 = 1;
+            let mut active_worker_id: Option<u64> = None;
+            if initial_switch_port != 0 {
+                edge_dir.set_location(
+                    MH_JOB_ID,
+                    LookupResult::Found(SandboxLocation {
+                        job_id: MH_JOB_ID,
+                        worker_id: epoch,
+                        worker_addr: StdSocketAddr::new(client_ip, initial_switch_port),
+                        epoch: PlacementEpoch(epoch),
+                        network_id: MH_NETWORK_ID,
+                        region_id: MH_REGION,
+                    }),
+                );
+                active_worker_id = Some(epoch);
+            }
+
+            let edge_tunnel_port = edge.tunnel_addr().port();
+            ctl.send(&format!("READY {} {edge_tunnel_port}", tcp_echo.port))?;
+
+            loop {
+                let line = ctl.recv()?;
+                let mut it = line.split_whitespace();
+                match it.next() {
+                    Some("NEXT_TRIAL") => {
+                        let v = fields(&line, "NEXT_TRIAL", 1)?;
+                        let switch_port = v[0] as u16;
+                        if switch_port == 0 {
+                            return Err("NEXT_TRIAL switch_tunnel_port must be nonzero".to_owned());
+                        }
+                        let _prev_retrans = peer_netstack.reset_for_next_trial()?;
+                        if let Some(prev_worker) = active_worker_id {
+                            let _ = edge.on_worker_departed(prev_worker);
+                        }
+                        epoch = epoch.saturating_add(1);
+                        edge_dir.set_location(
+                            MH_JOB_ID,
+                            LookupResult::Found(SandboxLocation {
+                                job_id: MH_JOB_ID,
+                                worker_id: epoch,
+                                worker_addr: StdSocketAddr::new(client_ip, switch_port),
+                                epoch: PlacementEpoch(epoch),
+                                network_id: MH_NETWORK_ID,
+                                region_id: MH_REGION,
+                            }),
+                        );
+                        active_worker_id = Some(epoch);
+                        ctl.send("OK")?;
+                    }
+                    Some("DONE") => {
+                        let edge_tunnel_rx = peer_netstack.rx_packets();
+                        let edge_tunnel_tx = edge.metrics().egress_returns_routed;
+                        ctl.send(&format!("BYE {edge_tunnel_rx} {edge_tunnel_tx}"))?;
+                        break;
+                    }
+                    _ => return Err(format!("unexpected control command `{line}`")),
+                }
+            }
+
+            peer_netstack.shutdown();
+            tcp_echo.shutdown();
+            edge.shutdown();
+            println!("role=peer done");
+            Ok(())
+        }
+
+        // --------------------------------------------------------------------
+        // Guest Role
+        // --------------------------------------------------------------------
+
+        #[derive(Clone, Debug)]
+        enum RunscMode {
+            Unavailable(String),
+            HostInet,
+            Sandbox,
+        }
+
+        fn resolve_runsc_mode(runsc_version: &Option<String>) -> RunscMode {
+            let setting = env::var("RVISOR_RUNSC_NETWORK").unwrap_or_default();
+            if matches!(setting.as_str(), "unavailable" | "none") {
+                return RunscMode::Unavailable("disabled via RVISOR_RUNSC_NETWORK".to_owned());
+            }
+            if runsc_version.is_none() {
+                return RunscMode::Unavailable("runsc not found in PATH".to_owned());
+            }
+            match setting.as_str() {
+                "sandbox" => RunscMode::Sandbox,
+                "host" => RunscMode::HostInet,
+                "" => RunscMode::Unavailable(
+                    "requires root/netns routing to remote NIC for --network=sandbox (set RVISOR_RUNSC_NETWORK=sandbox when configured, or RVISOR_RUNSC_NETWORK=host for hostinet reference)".to_owned(),
+                ),
+                other => RunscMode::Unavailable(format!(
+                    "unrecognized RVISOR_RUNSC_NETWORK=`{other}` (expected sandbox|host|unavailable)"
+                )),
+            }
+        }
+
+        fn build_mh_external_argv(ip: &str, port: u16, params: &MultihostParams) -> Vec<Vec<u8>> {
+            vec![
+                b"/bin/guest_tcp_bench".to_vec(),
+                b"external".to_vec(),
+                ip.as_bytes().to_vec(),
+                port.to_string().into_bytes(),
+                params.rtt_warmup.to_string().into_bytes(),
+                params.rtt_iters.to_string().into_bytes(),
+                params.bulk_chunks.to_string().into_bytes(),
+                params.bulk_chunk_bytes.to_string().into_bytes(),
+                ext_sndbuf().to_string().into_bytes(),
+            ]
+        }
+
+        fn try_run_subprocess_guest(
+            tmp_dir: &Path,
+            program: &Path,
+            args: &[String],
+            expected_mode: &str,
+            label: &str,
+        ) -> Res<BenchSample> {
+            static MH_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = MH_OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stdout_path = tmp_dir.join(format!("mh-out-{seq}.txt"));
+            let stderr_path = tmp_dir.join(format!("mh-err-{seq}.txt"));
+            let stdout_file = fs::File::create(&stdout_path).ctx("create stdout capture")?;
+            let stderr_file = fs::File::create(&stderr_path).ctx("create stderr capture")?;
+
+            let child = Command::new(program)
+                .args(args)
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .map_err(|e| format!("failed to spawn {label}: {e}"))?;
+
+            let mut guard = ChildGuard(Some(child));
+            let deadline = Instant::now() + BENCH_TIMEOUT;
+            let status = loop {
+                let Some(child_ref) = guard.0.as_mut() else {
+                    return Err(format!("{label}: child handle missing"));
+                };
+                match child_ref.try_wait() {
+                    Ok(Some(status)) => {
+                        guard.0 = None;
+                        break status;
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            drop(guard);
+                            let _ = fs::remove_file(&stdout_path);
+                            let _ = fs::remove_file(&stderr_path);
+                            return Err(format!(
+                                "timed out after {BENCH_TIMEOUT:?} waiting for {label}"
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        drop(guard);
+                        let _ = fs::remove_file(&stdout_path);
+                        let _ = fs::remove_file(&stderr_path);
+                        return Err(format!("try_wait {label}: {e}"));
+                    }
+                }
+            };
+            let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
+
+            if !status.success() {
+                let err_tail = stderr.trim();
+                return Err(format!("{label} failed ({status}): {err_tail}"));
+            }
+            Ok(parse_guest_result(&stdout, expected_mode))
+        }
+
+        fn try_run_runsc_sandbox_remote(
+            tmp_dir: &Path,
+            guest_bin: &Path,
+            peer_ip: IpAddr,
+            native_tcp_port: u16,
+            params: &MultihostParams,
+            trial: usize,
+        ) -> Res<BenchSample> {
+            let bundle_dir = tmp_dir.join(format!("mh-runsc-bundle-t{trial}"));
+            let state_dir = tmp_dir.join(format!("mh-runsc-state-t{trial}"));
+            fs::create_dir_all(&bundle_dir).ctx("create runsc bundle dir")?;
+            fs::create_dir_all(&state_dir).ctx("create runsc state dir")?;
+            let _ = fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755));
+
+            let guest_bin_str = guest_bin.to_string_lossy();
+            let config_json = format!(
+                r#"{{
+  "ociVersion": "1.0.0",
+  "process": {{
+    "terminal": false,
+    "user": {{ "uid": 0, "gid": 0 }},
+    "args": [
+      "{guest_bin_str}",
+      "external",
+      "{peer_ip}",
+      "{native_tcp_port}",
+      "{warmup}",
+      "{iters}",
+      "{chunks}",
+      "{chunk_bytes}"
+    ],
+    "env": ["PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
+    "cwd": "/"
+  }},
+  "root": {{ "path": "/", "readonly": true }},
+  "linux": {{
+    "namespaces": [
+      {{ "type": "pid" }},
+      {{ "type": "ipc" }},
+      {{ "type": "uts" }},
+      {{ "type": "mount" }},
+      {{ "type": "network", "path": "/proc/self/ns/net" }}
+    ]
+  }}
+}}
+"#,
+                warmup = params.rtt_warmup,
+                iters = params.rtt_iters,
+                chunks = params.bulk_chunks,
+                chunk_bytes = params.bulk_chunk_bytes,
+            );
+            fs::write(bundle_dir.join("config.json"), config_json)
+                .ctx("write runsc OCI config.json")?;
+
+            let cid = format!("rvisor-mh-3col-{}-t{trial}", std::process::id());
+            let args = vec![
+                format!("--root={}", state_dir.display()),
+                "--platform=systrap".to_owned(),
+                "--ignore-cgroups".to_owned(),
+                "--network=sandbox".to_owned(),
+                "run".to_owned(),
+                format!("--bundle={}", bundle_dir.display()),
+                cid,
+            ];
+            let res = try_run_subprocess_guest(
+                tmp_dir,
+                Path::new("runsc"),
+                &args,
+                "external",
+                "runsc --network=sandbox remote",
+            );
+            let _ = fs::remove_dir_all(&bundle_dir);
+            let _ = fs::remove_dir_all(&state_dir);
+            res
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_rvisor_multihost_l4_trial<P: Platform + 'static>(
+            ctl: &mut Ctl,
+            platform: Arc<P>,
+            platform_label: &str,
+            guest_elf: &[u8],
+            argv: &[&[u8]],
+            local_ip: IpAddr,
+            edge_tunnel_addr: StdSocketAddr,
+            epoch: u64,
+        ) -> Res<BenchSample> {
+            let pool_cfg = PoolConfig::default();
+            let mut alloc = PortBlockAllocator::new(pool_cfg).ctx("PortBlockAllocator::new")?;
+            alloc
+                .register_address(PoolId::Shared, MH_SHARED_NAT_IP, MH_REGION)
+                .ctx("register shared nat ip")?;
+            let grant = alloc
+                .allocate_block(PoolId::Shared, MH_JOB_ID, 1_000)
+                .ctx("allocate egress port block")?;
+
+            let locations = Arc::new(InMemoryLocationDirectory::new());
+            let aliases = Arc::new(InMemoryAliasDirectory::new());
+            let upstream = Arc::new(MockUpstreamResolver::new());
+            let clock = Arc::new(ManualClock::new(10_000));
+            let mut sw_cfg = SwitchConfig::new(epoch, MH_REGION, [0x5Au8; 32], [0xC3u8; 32]);
+            sw_cfg.tunnel_crypto.intra_region_key = Some(MH_INTRA_KEY);
+            sw_cfg.edge_addrs.insert(MH_REGION, edge_tunnel_addr);
+            sw_cfg.default_edge_addr = Some(edge_tunnel_addr);
+            sw_cfg.authenticated_edges.insert(edge_tunnel_addr);
+
+            let sw_transport = Arc::new(
+                UdpTunnelTransport::bind(StdSocketAddr::new(local_ip, 0))
+                    .ctx("bind switch udp transport")?,
+            );
+            let switch_tunnel_port = sw_transport.local_addr().port();
+
+            let switch = Arc::new(
+                Switch::new(
+                    sw_cfg,
+                    sw_transport,
+                    Arc::clone(&locations) as Arc<dyn LocationLookup>,
+                    aliases as Arc<dyn AliasDirectory>,
+                    upstream as Arc<dyn UpstreamResolver>,
+                    clock as Arc<dyn MonotonicClock>,
+                    None,
+                )
+                .ctx("Switch::new")?,
+            );
+
+            let (shm_port, warden_nic) = SharedMemNicPort::pair().ctx("SharedMemNicPort::pair")?;
+            let shm_port = Arc::new(shm_port);
+            let _sw_ipv6 = switch
+                .register_sandbox(SandboxRegistration {
+                    job_id: MH_JOB_ID,
+                    tenant_id: MH_TENANT_ID,
+                    network_id: MH_NETWORK_ID,
+                    epoch: PlacementEpoch(epoch),
+                    lease_deadline_ms: u64::MAX,
+                    egress_blocks: vec![EgressBlock {
+                        region_id: MH_REGION,
+                        public_ipv4: MH_SHARED_NAT_IP,
+                        port_base: grant.first_port(),
+                        port_len: grant.port_count,
+                    }],
+                    dedicated_ingress_ips: vec![],
+                    egress_policy: EgressPolicy::allow_cidrs([IpCidr::v4(
+                        Ipv4Addr::new(198, 51, 100, 0),
+                        24,
+                    )]),
+                    rate_limits: RateLimits::UNLIMITED,
+                    nic: Arc::clone(&shm_port) as Arc<dyn NicPort>,
+                    imported_state: None,
+                })
+                .ctx("register sandbox")?;
+
+            locations.upsert(LocationEntry {
+                job_id: MH_JOB_ID,
+                worker_id: switch.worker_id(),
+                worker_addr: switch.local_tunnel_addr(),
+                region_id: MH_REGION,
+                epoch: PlacementEpoch(epoch),
+                network_id: MH_NETWORK_ID,
+            });
+
+            let guest_ident = SandboxNetworkIdentity::new_default(NetJobId::new(
+                MH_JOB_ID.shard,
+                MH_JOB_ID.sequence,
+            ));
+            let guest_stack = Arc::new(NetStack::new(guest_ident, 4, TcpConfig::default()));
+            guest_stack.add_egress_block(EgressPortBlock::from_placement_u64(
+                grant.to_placement_u64(),
+                MH_REGION,
+                pool_cfg.port_start,
+            ));
+            let guest_net = NetSubsystem::new(guest_stack);
+
+            let nic_driver = Arc::new(NetSubsystemNicDriver::new(Arc::clone(&guest_net)));
+            let mut warden_pump = WardenShmNicPump::spawn(
+                warden_nic,
+                nic_driver as Arc<dyn WardenNicDriver>,
+                WardenNicPumpConfig::default(),
+            )
+            .ctx("WardenShmNicPump::spawn")?;
+            guest_net.set_tx_waker(Some(warden_pump.tx_waker()));
+
+            let mut switch_pump = SwitchPumpGuard::spawn(Arc::clone(&switch));
+
+            // Tell remote peer to update SandboxLocation with bumped PlacementEpoch and reset
+            // its NetStack echo listener before we launch the guest.
+            ctl.call(&format!("NEXT_TRIAL {switch_tunnel_port}"), "OK", 0)?;
+
+            let udp_err_before = read_linux_udp_rcvbuf_errors();
+            let stdout = execute_rvisor_guest(
+                platform,
+                &format!("{platform_label} L4 multihost HMAC"),
+                &guest_net,
+                guest_elf,
+                argv,
+            );
+            let udp_err_after = read_linux_udp_rcvbuf_errors();
+            let udp_drops = match (udp_err_before, udp_err_after) {
+                (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+                _ => None,
+            };
+
+            guest_net.set_tx_waker(None);
+            warden_pump.shutdown();
+            switch_pump.stop_and_join();
+            let shm_rx_drops = shm_port.stats().rx_dropped_frames;
+
+            let mut sample = parse_guest_result(&stdout, "external");
+            sample.shm_rx_drops = shm_rx_drops;
+            sample.udp_rcvbuf_drops = udp_drops;
+            Ok(sample)
+        }
+
+        fn run_guest(
+            peer_ctrl: StdSocketAddr,
+            mode_label: &str,
+            params: &MultihostParams,
+        ) -> Res<()> {
+            let tmp = TempDirGuard::new("rvisor-guest-tcp-3col-mh");
+            let (guest_bin_path, guest_elf) = compile_guest_bench(&tmp.0);
+            let state = host_state();
+            let runsc_version = detect_runsc();
+            let mut runsc_mode = resolve_runsc_mode(&runsc_version);
+
+            let probe_udp = UdpSocket::bind("127.0.0.1:0").ctx("bind probe udp")?;
+            let (udp_eff_rcv, udp_eff_snd) = configure_udp_socket_buffers(
+                &probe_udp,
+                DEFAULT_UDP_SOCKET_BUF_BYTES,
+                DEFAULT_UDP_SOCKET_BUF_BYTES,
+            );
+            drop(probe_udp);
+
+            let tcp_default = TcpConfig::default();
+
+            println!(
+                "=== Two-Host 3-Column Live Guest TCP Benchmark (native Linux | gVisor runsc | rvisor Layer 4 HMAC) ==="
+            );
+            println!("mode={mode_label} trials={}", params.trials);
+            println!(
+                "workload: rtt_warmup={} rtt_iters={} (64 B echo), bulk={}x{} B ({} KiB sent + echoed), rvisor SO_SNDBUF request={}",
+                params.rtt_warmup,
+                params.rtt_iters,
+                params.bulk_chunks,
+                params.bulk_chunk_bytes,
+                params.bulk_total_bytes() / 1024,
+                ext_sndbuf(),
+            );
+            println!(
+                "rvisor_tcp_config: TcpConfig::default() (mtu={}, rcvbuf={}->{}, sndbuf={}->{}, autotuning={})",
+                tcp_default.mtu,
+                tcp_default.default_rcvbuf,
+                tcp_default.max_rcvbuf,
+                tcp_default.default_sndbuf,
+                tcp_default.max_sndbuf,
+                tcp_default.enable_rcv_autotuning,
+            );
+            println!(
+                "udp_socket_buffers: requested={} B effective=(rcv={udp_eff_rcv} B, snd={udp_eff_snd} B)",
+                DEFAULT_UDP_SOCKET_BUF_BYTES
+            );
+            match &runsc_version {
+                Some(ver) => println!("runsc_version: {ver}"),
+                None => println!("runsc_version: unavailable (not found in PATH)"),
+            }
+            println!("kvm_available: {}", state.kvm.is_some());
+            println!(
+                "role=guest connecting to peer control listener (deadline {}s)",
+                CONNECT_DEADLINE.as_secs()
+            );
+
+            let conn = connect_with_deadline(peer_ctrl, CONNECT_DEADLINE)?;
+            let local_ip = conn.local_addr().ctx("control local_addr")?.ip();
+            let peer_ip = conn.peer_addr().ctx("control peer_addr")?.ip();
+            let mut ctl = Ctl::new(conn)?;
+
+            let ready = ctl.call(
+                &format!(
+                    "HELLO 0 {} {} {} {} {}",
+                    params.trials,
+                    params.rtt_warmup,
+                    params.rtt_iters,
+                    params.bulk_chunks,
+                    params.bulk_chunk_bytes
+                ),
+                "READY",
+                2,
+            )?;
+            let native_tcp_port = ready[0] as u16;
+            let edge_tunnel_port = ready[1] as u16;
+            let edge_tunnel_addr = StdSocketAddr::new(peer_ip, edge_tunnel_port);
+
+            let native_ext_args: Vec<String> = vec![
+                "external".to_owned(),
+                peer_ip.to_string(),
+                native_tcp_port.to_string(),
+                params.rtt_warmup.to_string(),
+                params.rtt_iters.to_string(),
+                params.bulk_chunks.to_string(),
+                params.bulk_chunk_bytes.to_string(),
+            ];
+            let rvisor_ext_argv_owned = build_mh_external_argv("198.51.100.10", PEER_PORT, params);
+            let rvisor_ext_argv_refs: Vec<&[u8]> =
+                rvisor_ext_argv_owned.iter().map(Vec::as_slice).collect();
+
+            println!("\n=== Per-Trial Raw Output ({mode_label}) ===");
+
+            let mut native_samples = Vec::with_capacity(params.trials);
+            let mut runsc_samples = Vec::with_capacity(params.trials);
+            let mut l4_systrap_samples = Vec::with_capacity(params.trials);
+            let mut l4_kvm_samples = Vec::with_capacity(params.trials);
+            let mut epoch_seq = 1u64;
+
+            for trial in 1..=params.trials {
+                // Column 1: Native Linux (real hop)
+                let s_native = run_subprocess_guest(
+                    &tmp.0,
+                    &guest_bin_path,
+                    &native_ext_args,
+                    "external",
+                    "native remote TCP echo",
+                );
+                print_w2_trial_line(trial, "native Linux (remote TCP echo)", &s_native, "");
+                native_samples.push(s_native);
+
+                // Column 2: gVisor runsc (real hop, strictly labelled)
+                match &runsc_mode {
+                    RunscMode::HostInet => {
+                        let mut runsc_args = vec![
+                            "--platform=systrap".to_owned(),
+                            "--rootless".to_owned(),
+                            "--ignore-cgroups".to_owned(),
+                            "--network=host".to_owned(),
+                            "do".to_owned(),
+                            "-quiet".to_owned(),
+                            guest_bin_path.to_string_lossy().into_owned(),
+                        ];
+                        runsc_args.extend(native_ext_args.iter().cloned());
+                        match try_run_subprocess_guest(
+                            &tmp.0,
+                            Path::new("runsc"),
+                            &runsc_args,
+                            "external",
+                            "runsc --network=host remote",
+                        ) {
+                            Ok(s_runsc) => {
+                                print_w2_trial_line(
+                                    trial,
+                                    "runsc (systrap, --network=host, hostinet)",
+                                    &s_runsc,
+                                    "",
+                                );
+                                runsc_samples.push(s_runsc);
+                            }
+                            Err(reason) => {
+                                println!("  trial {trial} | runsc unavailable: {reason}");
+                                runsc_mode = RunscMode::Unavailable(reason);
+                            }
+                        }
+                    }
+                    RunscMode::Sandbox => {
+                        match try_run_runsc_sandbox_remote(
+                            &tmp.0,
+                            &guest_bin_path,
+                            peer_ip,
+                            native_tcp_port,
+                            params,
+                            trial,
+                        ) {
+                            Ok(s_runsc) => {
+                                print_w2_trial_line(
+                                    trial,
+                                    "runsc (systrap, --network=sandbox)",
+                                    &s_runsc,
+                                    "",
+                                );
+                                runsc_samples.push(s_runsc);
+                            }
+                            Err(reason) => {
+                                println!(
+                                    "  trial {trial} | runsc --network=sandbox unavailable: {reason}"
+                                );
+                                runsc_mode = RunscMode::Unavailable(reason);
+                            }
+                        }
+                    }
+                    RunscMode::Unavailable(_) => {}
+                }
+
+                // Column 3a: rvisor Layer 4 (SeccompTrapPlatform, RVTN v2 HMAC)
+                epoch_seq += 1;
+                let s_l4_sys = run_rvisor_multihost_l4_trial(
+                    &mut ctl,
+                    Arc::clone(&state.systrap),
+                    "SeccompTrapPlatform",
+                    &guest_elf,
+                    &rvisor_ext_argv_refs,
+                    local_ip,
+                    edge_tunnel_addr,
+                    epoch_seq,
+                )?;
+                let extra_l4 = format!(
+                    " shm_drops={} udp_drops={}",
+                    s_l4_sys.shm_rx_drops,
+                    s_l4_sys
+                        .udp_rcvbuf_drops
+                        .map_or_else(|| "-".to_owned(), |d| d.to_string())
+                );
+                print_w2_trial_line(
+                    trial,
+                    "rvisor L4 (SeccompTrap, RVTN v2 HMAC remote)",
+                    &s_l4_sys,
+                    &extra_l4,
+                );
+                l4_systrap_samples.push(s_l4_sys);
+
+                // Column 3b: rvisor Layer 4 (KvmPlatform, RVTN v2 HMAC) when /dev/kvm is available
+                if let Some(kvm) = &state.kvm {
+                    epoch_seq += 1;
+                    let s_l4_kvm = run_rvisor_multihost_l4_trial(
+                        &mut ctl,
+                        Arc::clone(kvm),
+                        "KvmPlatform",
+                        &guest_elf,
+                        &rvisor_ext_argv_refs,
+                        local_ip,
+                        edge_tunnel_addr,
+                        epoch_seq,
+                    )?;
+                    let extra_kvm = format!(
+                        " shm_drops={} udp_drops={}",
+                        s_l4_kvm.shm_rx_drops,
+                        s_l4_kvm
+                            .udp_rcvbuf_drops
+                            .map_or_else(|| "-".to_owned(), |d| d.to_string())
+                    );
+                    print_w2_trial_line(
+                        trial,
+                        "rvisor L4 (KvmPlatform, RVTN v2 HMAC remote)",
+                        &s_l4_kvm,
+                        &extra_kvm,
+                    );
+                    l4_kvm_samples.push(s_l4_kvm);
+                }
+            }
+
+            let bye = ctl.call("DONE", "BYE", 2)?;
+            let (edge_tunnel_rx, edge_tunnel_tx) = (bye[0], bye[1]);
+
+            let bulk_kib = params.bulk_total_bytes() / 1024;
+            println!(
+                "\n=== Summary Table — Two-Host 3-Column ({mode_label}, {}-Trial Median [min–max]) ===",
+                params.trials
+            );
+            println!(
+                "| Runtime / Path | 64 B Echo RTT p50 | 64 B Echo RTT p99 | {bulk_kib} KiB Echo Goodput (Mbps) | {bulk_kib} KiB Echo Goodput (MiB/s) | Total Retrans (`guest/peer`) |"
+            );
+            println!("|---|---:|---:|---:|---:|---:|");
+            print_summary_row_w2("native Linux (remote TCP echo)", Some(&native_samples), "");
+            let (runsc_label, runsc_reason) = match &runsc_mode {
+                RunscMode::HostInet => (
+                    "runsc (`--platform=systrap --network=host`, hostinet — NOT gVisor netstack)",
+                    "",
+                ),
+                RunscMode::Sandbox => ("runsc (`--platform=systrap --network=sandbox`)", ""),
+                RunscMode::Unavailable(reason) => (
+                    "runsc (`--platform=systrap --network=sandbox`)",
+                    reason.as_str(),
+                ),
+            };
+            print_summary_row_w2(
+                runsc_label,
+                if runsc_samples.is_empty() {
+                    None
+                } else {
+                    Some(&runsc_samples)
+                },
+                runsc_reason,
+            );
+            print_summary_row_w2(
+                "rvisor Layer 4 (`SeccompTrapPlatform`, RVTN v2 HMAC-SHA256)",
+                Some(&l4_systrap_samples),
+                "",
+            );
+            print_summary_row_w2(
+                "rvisor Layer 4 (`KvmPlatform`, RVTN v2 HMAC-SHA256)",
+                if l4_kvm_samples.is_empty() {
+                    None
+                } else {
+                    Some(&l4_kvm_samples)
+                },
+                "/dev/kvm unavailable",
+            );
+            println!("edge_tunnel_packets: rx={edge_tunnel_rx} tx={edge_tunnel_tx}");
+            println!("role=guest done");
+            Ok(())
+        }
+
+        // --------------------------------------------------------------------
+        // Self-Contained Loopback Smoke Role (`RVISOR_NET_ROLE=multihost_smoke`)
+        // --------------------------------------------------------------------
+
+        fn run_smoke() -> Res<()> {
+            let listener = TcpListener::bind("127.0.0.1:0").ctx("bind smoke control")?;
+            let ctrl_addr = listener.local_addr().ctx("smoke control local_addr")?;
+            let peer_handle = thread::Builder::new()
+                .name("rvisor-mh-smoke-peer".to_owned())
+                .spawn(move || serve_peer(listener))
+                .ctx("spawn smoke peer thread")?;
+
+            let smoke_params = MultihostParams::smoke();
+            let guest_res = run_guest(ctrl_addr, "multihost_smoke (loopback)", &smoke_params);
+            if guest_res.is_err() {
+                // Unblock peer accept_with_deadline if guest failed before connecting.
+                let _ = TcpStream::connect_timeout(&ctrl_addr, Duration::from_millis(200));
+            }
+            let peer_res = peer_handle
+                .join()
+                .map_err(|_| "smoke peer thread panicked".to_owned())?;
+            guest_res.and(peer_res)
         }
     }
 }

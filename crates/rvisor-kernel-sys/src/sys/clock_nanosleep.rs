@@ -51,7 +51,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             let res = if absolute {
                 clock.absolute_timespec(req)
             } else {
-                timespec_to_nanos(req).map(|ns| clock.deadline_after(ns))
+                timespec_to_nanos(req).map(|ns| ctx.tasks.clock_rebase().deadline_after(clock, ns))
             };
             match res {
                 Ok(dl) => dl,

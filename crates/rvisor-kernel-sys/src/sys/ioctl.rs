@@ -97,13 +97,22 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
                 Ok(p) => p,
                 Err(err) => return err.into(),
             };
-            let kind = {
+            let (kind, flags) = {
                 let pin = ctx.thread.pin();
-                vfs.file_table()
-                    .meta_lockfree(&pin, pinned.handle())
-                    .map(|m| FileKind::from_raw(m.kind))
+                (
+                    vfs.file_table()
+                        .meta_lockfree(&pin, pinned.handle())
+                        .map(|m| FileKind::from_raw(m.kind)),
+                    vfs.file_table().status_flags(&pin, pinned.handle()),
+                )
             };
             vfs.unpin_file(ctx.thread, pinned);
+            let Some(flags) = flags else {
+                return Errno::EBADF.into();
+            };
+            if flags.contains(OpenFlags::PATH) {
+                return Errno::EBADF.into();
+            }
             let is_socket = matches!(
                 kind,
                 Some(FileKind::INET_SOCKET | FileKind::UNIX_SOCKET | FileKind::NETLINK_SOCKET)

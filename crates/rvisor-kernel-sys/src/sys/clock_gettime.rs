@@ -1,6 +1,7 @@
-//! `clock_gettime(2)` — read host-backed guest clocks via `Host` (Rule H1)
-//! and write `Timespec` through `rvisor-kernel-mm` (marking R2 dirty pages).
+//! `clock_gettime(2)` — read the sandbox's rebased guest clocks (host-backed via
+//! `Host`, Rule H1) and write `Timespec` through `rvisor-kernel-mm`.
 
+use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::arm64::syscall::SYS_CLOCK_GETTIME;
 use rvisor_kernel_task::ClockId;
 
@@ -19,7 +20,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Err(err) => return err.into(),
     };
 
-    let ts = clock.now_timespec();
+    let ts = Timespec::from_nanos(ctx.tasks.now_nanos(clock));
     match ctx.write_timespec(tp_ptr, ts) {
         Ok(()) => SyscallOutcome::Return(0),
         Err(err) => err.into(),

@@ -15,8 +15,8 @@ use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext, Task, Threa
 use rvisor_kernel_core::{Access, Platform, SpaceId};
 use rvisor_kernel_fs::{EpollEvent, FdTable, Vfs};
 use rvisor_kernel_mm::{
-    FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager, ResolvedGuestWord,
-    prot_from_abi,
+    DeviceMapping, FaultError, FaultResolution, Madvise, MappingFlags, MmError, MmManager,
+    ResolvedGuestWord, prot_from_abi,
 };
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, decode_sockaddr, encode_sockaddr};
 use rvisor_kernel_net::vfs_seam::NetSubsystem;
@@ -115,6 +115,22 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
+    /// `MAP_SHARED` mapping of a host device descriptor (see [`MmManager::mmap_device`]).
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_device_abi(
+        &self,
+        _thread: &RegisteredThread,
+        _as_handle: Handle<AddressSpace>,
+        _addr: u64,
+        _len: u64,
+        _prot_bits: u32,
+        _flags: u32,
+        _may_write: bool,
+        _map: DeviceMapping,
+    ) -> Result<u64, MmError> {
+        Err(MmError::Unsupported)
+    }
+
     /// Linux `madvise(2)` range operations (see [`MmManager::madvise`]).
     fn madvise(
         &self,
@@ -165,7 +181,12 @@ pub trait GuestMm: Send + Sync {
         Err(MmError::Unsupported)
     }
 
-    /// Fresh address space holding only the Rule H2 trampoline (`execve`).
+    /// Guest address of the vDSO mapped into every address space (`AT_SYSINFO_EHDR`).
+    fn vdso_base(&self) -> Option<u64> {
+        None
+    }
+
+    /// Fresh address space holding only the Rule H2 trampoline and vDSO pages (`execve`).
     fn create_address_space(
         &self,
         thread: &RegisteredThread,
@@ -342,6 +363,31 @@ impl<P: Platform> GuestMm for MmManager<P> {
     }
 
     #[inline]
+    fn mmap_device_abi(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot_bits: u32,
+        flags: u32,
+        may_write: bool,
+        map: DeviceMapping,
+    ) -> Result<u64, MmError> {
+        MmManager::mmap_device(
+            self,
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot_from_abi(prot_bits)?,
+            flags,
+            may_write,
+            map,
+        )
+    }
+
+    #[inline]
     fn madvise(
         &self,
         thread: &RegisteredThread,
@@ -395,6 +441,10 @@ impl<P: Platform> GuestMm for MmManager<P> {
 
     fn platform_space(&self, as_handle: Handle<AddressSpace>) -> Result<SpaceId, MmError> {
         MmManager::platform_space(self, as_handle)
+    }
+
+    fn vdso_base(&self) -> Option<u64> {
+        MmManager::vdso_base(self)
     }
 
     fn create_address_space(

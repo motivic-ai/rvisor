@@ -172,12 +172,11 @@ pub(crate) fn resolve_map_source(
 ///
 /// What a caller has to know:
 /// - `dev.len` is not checked against the device (a character device has no
-///   size). Where the driver backs nothing, the host raises `SIGBUS`. On x86-64
-///   (`ptrace` and systrap) `Platform::run` returns it as `Exit::Signal` with
-///   `SIGBUS`, `BUS_ADRERR` and the address; the arm64 `ptrace` backend still
-///   returns `Exit::Fault` with unknown access at an address that is mapped
-///   with enough protection. Either way it is a bus error for the guest, not an
-///   extent fault to fix up and retry.
+///   size). Where the driver backs nothing, the host raises `SIGBUS`. Both
+///   x86-64 and arm64 (`ptrace` and systrap) return every host `SIGBUS` from
+///   `Platform::run` as `Exit::Signal` with `SIGBUS`, `BUS_ADRERR` and the
+///   address: it is a bus error for the guest, not an extent fault to fix up
+///   and retry.
 /// - A `map` that fails before the driver is asked (a bad id, `EACCES`) leaves
 ///   what was at `at` in place. One that fails inside the driver's own `mmap`
 ///   handler may already have replaced it.
@@ -186,7 +185,7 @@ pub(crate) fn resolve_map_source(
 ///   `NV_ESC_RM_MAP_MEMORY` on can; `/dev/nvidia-uvm` only if `UVM_INITIALIZE`
 ///   carried `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE`, else `EOPNOTSUPP`
 ///   (`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Native NVIDIA confirmation
-///   probe: first run").
+///   probe: first run"), and then only once per range at a time.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(crate) fn resolve_device_range(

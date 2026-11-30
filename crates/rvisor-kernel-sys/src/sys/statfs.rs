@@ -29,7 +29,7 @@ pub(crate) fn statfs_for_mount(
         vfs.mounts().meta_lockfree(&pin, mount)
     }
     .map_or(MountFlags::EMPTY, |m| MountFlags(m.flags));
-    Ok(encode_statfs(fs_magic(fs.fs_type()), dev, flags))
+    Ok(encode_statfs(fs_magic(fs.fs_type()), dev, flags, fs.usage()))
 }
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {

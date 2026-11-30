@@ -10,10 +10,13 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
+rvisor-image = { workspace = true }
+rvisor-infra-registry = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
 rvisor-worker-data = { workspace = true }
+rvisor-warden-gpu = { workspace = true }
 rvisor-warden-gpuio = { workspace = true }
 rvisor-warden-control = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
@@ -28,8 +31,8 @@ rvisor-infra-log = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }
 
-# `host_cpu_features()` (the arm64 host probe behind the CPU fingerprint) exists only here.
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+# `host_cpu_features()` (the Linux host probe behind the CPU fingerprint) exists on arm64 and x86_64.
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 rvisor-kernel-platform = { workspace = true }
 
 [lints]
@@ -41,4 +44,8 @@ harness = false
 
 [[bench]]
 name = "console"
+harness = false
+
+[[bench]]
+name = "live_upgrade_cutover"
 harness = false

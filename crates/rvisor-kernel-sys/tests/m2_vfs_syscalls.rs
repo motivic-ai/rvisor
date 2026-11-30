@@ -530,6 +530,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("preadv", 69, 295),
         ("pwritev", 70, 296),
         ("sendfile", 71, 40),
+        ("pselect6", 72, 270),
         ("readlinkat", 78, 267),
         ("newfstatat", 79, 262),
         ("fstat", 80, 5),
@@ -548,6 +549,7 @@ fn every_vfs_syscall_is_registered_at_its_linux_number() {
         ("lstat", 6),
         ("access", 21),
         ("pipe", 22),
+        ("select", 23),
         ("dup2", 33),
         ("rename", 82),
         ("mkdir", 83),
@@ -1751,6 +1753,257 @@ fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
     });
 }
 
+/// Linux `generic_copy_file_checks`: file kinds before access modes, the count
+/// shortened to the input's EOF before the same-file overlap check.
+#[test]
+fn copy_file_range_clamps_to_eof_before_the_overlap_check() {
+    each_arch(|env| {
+        env.create("/tmp/c", &[7u8; 100]);
+        let fd = env.open("/tmp/c", O_RDWR, 0);
+        let (pin, pout) = (env.put(&0u64.to_le_bytes()), env.put(&200u64.to_le_bytes()));
+        assert_eq!(
+            env.ok("copy_file_range", &[fd, pin, fd, pout, 1 << 40, 0]),
+            100
+        );
+        let off = |env: &Env, p: u64| u64::from_le_bytes(env.read(p, 8).try_into().unwrap());
+        assert_eq!((off(env, pin), off(env, pout)), (100, 300));
+        assert_eq!(env.ok("lseek", &[fd, 0, SEEK_END]), 300);
+
+        env.write(pin, &0u64.to_le_bytes());
+        env.write(pout, &50u64.to_le_bytes());
+        assert_eq!(
+            env.err("copy_file_range", &[fd, pin, fd, pout, 100, 0]),
+            Errno::EINVAL
+        );
+        env.write(pin, &400u64.to_le_bytes());
+        assert_eq!(env.ok("copy_file_range", &[fd, pin, fd, pout, 100, 0]), 0);
+
+        let dir = env.open("/tmp", O_RDONLY | env.o_directory(), 0);
+        let ro = env.open("/tmp/c", O_RDONLY, 0);
+        assert_eq!(
+            env.err("copy_file_range", &[dir, 0, ro, 0, 1, 0]),
+            Errno::EISDIR
+        );
+        assert_eq!(
+            env.err("copy_file_range", &[ro, 0, ro, 0, 1, 0]),
+            Errno::EBADF
+        );
+        let app = env.open("/tmp/c", O_WRONLY | O_APPEND, 0);
+        assert_eq!(
+            env.err("copy_file_range", &[fd, 0, app, 0, 1, 0]),
+            Errno::EBADF
+        );
+        assert_eq!(
+            env.err("copy_file_range", &[fd, 0, fd, 0, 1, 1]),
+            Errno::EINVAL
+        );
+    });
+}
+
+/// No filesystem stores extended attributes: names in known namespaces read
+/// (and remove) as absent, lists are empty, set is refused, the target must
+/// still resolve, and names and flags are checked as on Linux tmpfs.
+#[test]
+fn xattr_calls_report_no_attributes() {
+    const ENODATA: Errno = Errno(61);
+    each_arch(|env| {
+        env.create("/tmp/x", b"x");
+        let (path, name, buf) = (env.cstr("/tmp/x"), env.cstr("user.a"), env.alloc(64));
+        let fd = env.open("/tmp/x", O_RDONLY, 0);
+        for get in ["getxattr", "lgetxattr"] {
+            assert_eq!(env.err(get, &[path, name, buf, 64]), ENODATA);
+        }
+        assert_eq!(env.err("fgetxattr", &[fd, name, buf, 64]), ENODATA);
+        for list in ["listxattr", "llistxattr"] {
+            assert_eq!(env.ok(list, &[path, buf, 64]), 0);
+        }
+        assert_eq!(env.ok("flistxattr", &[fd, buf, 64]), 0);
+        for change in ["setxattr", "lsetxattr"] {
+            assert_eq!(env.err(change, &[path, name, buf, 1, 0]), Errno::EOPNOTSUPP);
+        }
+        assert_eq!(
+            env.err("fsetxattr", &[fd, name, buf, 1, 0]),
+            Errno::EOPNOTSUPP
+        );
+        assert_eq!(env.err("removexattr", &[path, name]), ENODATA);
+        assert_eq!(env.err("fremovexattr", &[fd, name]), ENODATA);
+        let (empty, long) = (env.cstr(""), env.cstr(&"u".repeat(256)));
+        let (bogus, bare) = (env.cstr("bogus.a"), env.cstr("user."));
+        let acl = env.cstr("system.posix_acl_access");
+        assert_eq!(env.err("getxattr", &[path, empty, buf, 64]), Errno::ERANGE);
+        assert_eq!(env.err("getxattr", &[path, long, buf, 64]), Errno::ERANGE);
+        assert_eq!(
+            env.err("getxattr", &[path, bogus, buf, 64]),
+            Errno::EOPNOTSUPP
+        );
+        assert_eq!(env.err("getxattr", &[path, bare, buf, 64]), Errno::EINVAL);
+        assert_eq!(env.err("getxattr", &[path, acl, buf, 64]), ENODATA);
+        assert_eq!(env.err("getxattr", &[path, BAD, buf, 64]), Errno::EFAULT);
+        assert_eq!(env.err("setxattr", &[path, name, buf, 1, 4]), Errno::EINVAL);
+        assert_eq!(
+            env.err("setxattr", &[path, empty, buf, 1, 0]),
+            Errno::ERANGE
+        );
+        assert_eq!(
+            env.err("setxattr", &[path, name, buf, 65_537, 0]),
+            Errno::E2BIG
+        );
+        assert_eq!(env.err("removexattr", &[path, bogus]), Errno::EOPNOTSUPP);
+        let missing = env.cstr("/tmp/none");
+        assert_eq!(
+            env.err("getxattr", &[missing, name, buf, 64]),
+            Errno::ENOENT
+        );
+        assert_eq!(env.err("fgetxattr", &[999, name, buf, 64]), Errno::EBADF);
+    });
+}
+
+// ============================================================================
+// select and pselect6
+// ============================================================================
+
+fn fd_set(env: &Env, fds: &[u64]) -> u64 {
+    env.put(&fds.iter().fold(0u64, |m, fd| m | 1 << fd).to_le_bytes())
+}
+
+fn fd_bits(env: &Env, set: u64) -> u64 {
+    u64::from_le_bytes(env.read(set, 8).try_into().unwrap())
+}
+
+fn timeout(env: &Env, sec: i64, frac: i64) -> u64 {
+    env.put(&[sec.to_le_bytes(), frac.to_le_bytes()].concat())
+}
+
+fn time_left(env: &Env, ptr: u64) -> (i64, i64) {
+    let raw = env.read(ptr, 16);
+    let word = |i: usize| i64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    (word(0), word(1))
+}
+
+/// Linux `select`/`pselect6`: sets are rewritten with only the ready bits, the
+/// count is the number of bits set, the time left is written back, a zero
+/// timeout polls, and bad sets, counts, timeouts and masks fail.
+fn check_select(env: &mut Env, name: &str, per_sec: i64, sig: impl Fn(&Env) -> u64) {
+    let fds = env.alloc(8);
+    env.ok("pipe2", &[fds, 0]);
+    let r = u64::from(env.u32_at(fds));
+    let w = u64::from(env.u32_at(fds + 4));
+    let nfds = w.max(r) + 1;
+
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[r, w]));
+    let tmo = timeout(env, 5, 0);
+    let sigarg = sig(env);
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, tmo, sigarg]), 1);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (0, 1 << w));
+    let (sec, frac) = time_left(env, tmo);
+    assert!(
+        (4..=5).contains(&sec) && (0..per_sec).contains(&frac),
+        "{sec}.{frac}"
+    );
+
+    env.write_fd(w, b"x");
+    let (rs, ws) = (fd_set(env, &[r]), fd_set(env, &[w]));
+    assert_eq!(env.ok(name, &[nfds, rs, ws, 0, 0, sigarg]), 2);
+    assert_eq!((fd_bits(env, rs), fd_bits(env, ws)), (1 << r, 1 << w));
+    env.read_fd(r, 1);
+
+    let rs = fd_set(env, &[r]);
+    let zero = timeout(env, 0, 0);
+    assert_eq!(env.ok(name, &[nfds, rs, 0, 0, zero, sigarg]), 0);
+    assert_eq!(fd_bits(env, rs), 0);
+    let short = timeout(env, 0, per_sec / 100);
+    assert_eq!(
+        env.ok(name, &[nfds, fd_set(env, &[r]), 0, 0, short, sigarg]),
+        0
+    );
+    assert_eq!(time_left(env, short), (0, 0));
+    assert_eq!(env.ok(name, &[0, 0, 0, 0, zero, sigarg]), 0);
+
+    let bad_fd = fd_set(env, &[40]);
+    assert_eq!(
+        env.err(name, &[41, bad_fd, 0, 0, zero, sigarg]),
+        Errno::EBADF
+    );
+    assert_eq!(
+        env.err(name, &[u64::MAX, 0, 0, 0, zero, sigarg]),
+        Errno::EINVAL
+    );
+    let neg = timeout(env, -1, 0);
+    assert_eq!(env.err(name, &[nfds, rs, 0, 0, neg, sigarg]), Errno::EINVAL);
+    let neg_frac = timeout(env, 0, -1);
+    assert_eq!(
+        env.err(name, &[nfds, rs, 0, 0, neg_frac, sigarg]),
+        Errno::EINVAL
+    );
+    assert_eq!(
+        env.ok(name, &[1 << 32, 0, 0, 0, zero, sigarg]),
+        0,
+        "nfds is an int"
+    );
+    // `pselect6` refuses tv_nsec >= 1e9; `select` folds whole seconds out of tv_usec.
+    let over = timeout(env, 0, per_sec + per_sec / 50);
+    if name == "pselect6" {
+        assert_eq!(
+            env.err(name, &[nfds, rs, 0, 0, over, sigarg]),
+            Errno::EINVAL
+        );
+    } else {
+        let started = std::time::Instant::now();
+        assert_eq!(env.ok(name, &[0, 0, 0, 0, over, sigarg]), 0);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1020));
+        assert_eq!(time_left(env, over), (0, 0));
+    }
+    assert_eq!(
+        env.err(name, &[nfds, BAD, 0, 0, zero, sigarg]),
+        Errno::EFAULT
+    );
+}
+
+#[test]
+fn pselect6_and_select_wait_on_fd_sets() {
+    each_arch(|env| {
+        let mask = env.put(&0u64.to_le_bytes());
+        check_select(env, "pselect6", 1_000_000_000, |env| {
+            env.put(&[mask.to_le_bytes(), 8u64.to_le_bytes()].concat())
+        });
+        let bad_len = env.put(&[mask.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        let zero = timeout(env, 0, 0);
+        assert_eq!(
+            env.err("pselect6", &[0, 0, 0, 0, zero, bad_len]),
+            Errno::EINVAL
+        );
+        let no_mask = env.put(&[0u64.to_le_bytes(), 7u64.to_le_bytes()].concat());
+        assert_eq!(env.ok("pselect6", &[0, 0, 0, 0, zero, no_mask]), 0);
+        if env.arch == ArchKind::X86_64 {
+            check_select(env, "select", 1_000_000, |_| 0);
+        }
+    });
+}
+
+/// `ld.so` reserves a library with `MAP_DENYWRITE` (arm64 Ubuntu's 64 KiB `p_align`);
+/// Linux ignores it and the other legacy hint flags on anonymous mappings too.
+#[test]
+fn mmap_anonymous_ignores_denywrite_and_hint_flags() {
+    const MAP_DENYWRITE: u64 = 0x0800;
+    const MAP_NORESERVE: u64 = 0x4000;
+    const MAP_POPULATE: u64 = 0x8000;
+    each_arch(|env| {
+        let reserve = MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE;
+        let SyscallOutcome::Return(va) = mmap(env, 4 * PAGE, 0, reserve, u64::MAX, 0) else {
+            panic!("PROT_NONE MAP_DENYWRITE reservation");
+        };
+        assert!(env.mm.copy_out(env.as_handle, va, b"x").is_err());
+        let hints = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_POPULATE;
+        let SyscallOutcome::Return(rw) =
+            mmap(env, PAGE, PROT_READ | PROT_WRITE, hints, u64::MAX, 0)
+        else {
+            panic!("MAP_NORESERVE | MAP_POPULATE anonymous mapping");
+        };
+        env.mm.copy_out(env.as_handle, rw, b"ok").unwrap();
+        assert_eq!(env.read(rw, 2), b"ok");
+    });
+}
+
 #[test]
 fn madvise_dontneed_semantics_and_advice_validation() {
     each_arch(|env| {
@@ -2832,6 +3085,322 @@ fn renameat2_exchange_swaps_entries_and_rejects_ancestors() {
             SyscallOutcome::Error(Errno::EEXIST)
         );
     });
+}
+
+#[test]
+fn o_path_open_of_fifo_socket_and_special_nodes_fstat_without_side_effects() {
+    const O_PATH: u64 = 0o10000000;
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o640, 0));
+        ret(env.mknod("/tmp/sock", S_IFSOCK | 0o600, 0));
+        ret(env.mknod("/tmp/blk", S_IFBLK | 0o600, 7 << 8));
+        ret(env.mknod("/tmp/null", S_IFCHR | 0o666, (1 << 8) | 3));
+        env.create("/tmp/reg", b"abc");
+        let d = env.cstr("/tmp/dir");
+        env.ok("mkdirat", &[AT_FDCWD, d, 0o755]);
+        let (tgt, lnk) = (env.cstr("/tmp/reg"), env.cstr("/tmp/lnk"));
+        env.ok("symlinkat", &[tgt, AT_FDCWD, lnk]);
+
+        // O_PATH open of a FIFO must not block, must not create a pipe or touch refcounts,
+        // and fstat must report S_IFIFO with the inode's mode and ino.
+        let expected_fifo = env.stat_path("/tmp/fifo", 0);
+        let fifo_fd = env.open("/tmp/fifo", O_PATH, 0);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+        let buf = env.alloc(env.stat_size() as u64);
+        env.ok("fstat", &[fifo_fd, buf]);
+        assert_eq!(env.stat_fields(buf), expected_fifo);
+        assert_eq!(env.stat_fields(buf).0 & S_IFMT, S_IFIFO);
+        // I/O and pipe fcntl on an O_PATH FIFO must fail with EBADF (not ENOSYS).
+        let io_buf = env.alloc(8);
+        assert_eq!(env.err("read", &[fifo_fd, io_buf, 8]), Errno::EBADF);
+        assert_eq!(env.err("write", &[fifo_fd, io_buf, 1]), Errno::EBADF);
+        assert_eq!(env.err("fcntl", &[fifo_fd, F_GETPIPE_SZ]), Errno::EBADF);
+        // A non-blocking writer still sees ENXIO (O_PATH open is not a reader).
+        assert_eq!(
+            env.open_err("/tmp/fifo", O_WRONLY | O_NONBLOCK),
+            Errno::ENXIO
+        );
+        env.ok("close", &[fifo_fd]);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+
+        // O_PATH open of a Unix socket, block device, char device, regular file, dir, symlink.
+        let nofollow = env.o_nofollow();
+        for (path, flags, expected_type) in [
+            ("/tmp/sock", O_PATH, S_IFSOCK),
+            ("/tmp/blk", O_PATH, S_IFBLK),
+            ("/tmp/null", O_PATH, S_IFCHR),
+            ("/tmp/reg", O_PATH, S_IFREG),
+            ("/tmp/dir", O_PATH, S_IFDIR),
+            ("/tmp/lnk", O_PATH | nofollow, S_IFLNK),
+        ] {
+            let expected = env.stat_path(path, AT_SYMLINK_NOFOLLOW);
+            let fd = env.open(path, flags, 0);
+            let sb = env.alloc(env.stat_size() as u64);
+            env.ok("fstat", &[fd, sb]);
+            let got = env.stat_fields(sb);
+            assert_eq!(got, expected, "fstat mismatch for O_PATH {path}");
+            assert_eq!(got.0 & S_IFMT, expected_type, "file type for {path}");
+            assert_eq!(env.err("read", &[fd, io_buf, 1]), Errno::EBADF, "{path}");
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn o_path_ioctl_returns_ebadf() {
+    use rvisor_kernel_net::sockabi::{
+        FIONBIO, FIONREAD, IFREQ_LEN, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
+        SIOCGIFMTU, SIOCGIFNETMASK,
+    };
+
+    const O_PATH: u64 = 0o10000000;
+    const TCGETS: u64 = 0x5401;
+
+    each_arch(|env| {
+        ret(env.mknod("/tmp/sock", S_IFSOCK | 0o600, 0));
+        env.create("/tmp/reg", b"abc");
+
+        let arg = env.alloc(IFREQ_LEN as u64);
+        let cmds = [
+            SIOCGIFFLAGS,
+            SIOCGIFADDR,
+            SIOCGIFNETMASK,
+            SIOCGIFMTU,
+            SIOCGIFHWADDR,
+            SIOCGIFINDEX,
+            FIONBIO,
+            FIONREAD,
+            TCGETS,
+        ];
+
+        for path in ["/tmp/sock", "/tmp/reg"] {
+            let fd = env.open(path, O_PATH, 0);
+            for cmd in cmds {
+                assert_eq!(
+                    env.err("ioctl", &[fd, cmd, arg]),
+                    Errno::EBADF,
+                    "ioctl({path}, {cmd:#x}) on O_PATH fd must return EBADF"
+                );
+            }
+            env.ok("close", &[fd]);
+        }
+    });
+}
+
+#[test]
+fn unlink_and_rmdir_dot_dotdot_and_trailing_slash_errnos_match_linux() {
+    each_arch(|env| {
+        let d = env.cstr("/tmp/dir");
+        env.ok("mkdirat", &[AT_FDCWD, d, 0o755]);
+        env.create("/tmp/file", b"x");
+
+        let unlink = |env: &mut Env, path: &str, flags: u64| {
+            let p = env.cstr(path);
+            env.err("unlinkat", &[AT_FDCWD, p, flags])
+        };
+
+        // Non-AT_REMOVEDIR unlink of `.`, `..`, `dir/.`, `dir/./`, `dir/..`, `dir/../`, `dir/`, `/`.
+        for path in [
+            ".",
+            "..",
+            "/tmp/dir/.",
+            "/tmp/dir/./",
+            "/tmp/dir/..",
+            "/tmp/dir/../",
+            "/tmp/dir/",
+            "/",
+        ] {
+            assert_eq!(unlink(env, path, 0), Errno::EISDIR, "unlink({path:?})");
+        }
+        for path in ["/tmp/file/", "/tmp/file/.", "/tmp/file/./"] {
+            assert_eq!(unlink(env, path, 0), Errno::ENOTDIR, "unlink({path:?})");
+        }
+
+        // AT_REMOVEDIR (rmdir) errnos.
+        for path in [".", "/tmp/dir/.", "/tmp/dir/./"] {
+            assert_eq!(
+                unlink(env, path, AT_REMOVEDIR),
+                Errno::EINVAL,
+                "rmdir({path:?})"
+            );
+        }
+        for path in ["..", "/tmp/dir/..", "/tmp/dir/../"] {
+            assert_eq!(
+                unlink(env, path, AT_REMOVEDIR),
+                Errno::ENOTEMPTY,
+                "rmdir({path:?})"
+            );
+        }
+        assert_eq!(unlink(env, "/tmp/file/", AT_REMOVEDIR), Errno::ENOTDIR);
+        assert_eq!(unlink(env, "/", AT_REMOVEDIR), Errno::EBUSY);
+    });
+}
+
+#[test]
+fn fifo_blocked_open_survives_stop_the_world_and_unblocks_on_writer() {
+    use rvisor_kernel_sys::RestartKind;
+    use rvisor_kernel_task::StopTheWorldCoordinator;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    each_arch(|env| {
+        ret(env.mknod("/tmp/fifo", S_IFIFO | 0o644, 0));
+        let path = env.cstr("/tmp/fifo");
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let restarts_peer = Arc::clone(&restarts);
+
+        // Peer task blocks in open("/tmp/fifo", O_RDONLY), parking cleanly on STW restart.
+        let (peer_task, join_peer) = spawn_peer(env, move |peer| {
+            loop {
+                match peer.call("openat", &[AT_FDCWD, path, O_RDONLY, 0]) {
+                    SyscallOutcome::Return(fd) => return fd,
+                    SyscallOutcome::Restart(RestartKind::StopTheWorld) => {
+                        let owner = peer.owner.take().unwrap();
+                        let (owner, parked) =
+                            peer.p.tasks.park_if_stop_requested(owner, &mut peer.thread);
+                        peer.owner = Some(owner);
+                        assert!(parked, "peer must observe stop-the-world park");
+                        restarts_peer.fetch_add(1, Ordering::Release);
+                    }
+                    other => panic!("unexpected openat outcome: {other:?}"),
+                }
+            }
+        });
+        wait_until_blocked(env, peer_task);
+
+        // Run a stop-the-world pause while the peer is blocked in FIFO open.
+        let tasks_coord = Arc::clone(&env.tasks);
+        let q_coord = Arc::clone(&env._quiescence);
+        let vfs_coord = Arc::clone(&env.vfs);
+        let coord = std::thread::spawn(move || {
+            let stw = StopTheWorldCoordinator::new();
+            let guard = stw
+                .stop_the_world(&tasks_coord, &q_coord, Duration::from_secs(5), |_| {})
+                .expect("stop-the-world must succeed while a task is blocked in FIFO open");
+            assert!(
+                guard.parked_tasks().contains(&peer_task),
+                "blocked FIFO reader must be parked during STW"
+            );
+            assert_eq!(
+                vfs_coord.pipe_store().active_count(),
+                0,
+                "abandoned FIFO open must leave no dangling pipe refcount during STW"
+            );
+            guard.resume();
+        });
+
+        // Park the main Env task so STW can complete.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let owner = env.owner.take().unwrap();
+            let (owner, parked) = env.tasks.park_if_stop_requested(owner, &mut env.thread);
+            env.owner = Some(owner);
+            if parked {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "main task never observed STW request"
+            );
+            std::thread::yield_now();
+        }
+        coord.join().unwrap();
+
+        // Wait for the peer to re-enter open("/tmp/fifo", O_RDONLY) after resume.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while restarts.load(Ordering::Acquire) < 1 {
+            assert!(std::time::Instant::now() < deadline, "peer never restarted");
+            std::thread::yield_now();
+        }
+        wait_until_blocked(env, peer_task);
+
+        // A writer opening the FIFO now unblocks the reader cleanly.
+        let w = env.ok("openat", &[AT_FDCWD, path, O_WRONLY, 0]);
+        let r = join_peer.join().unwrap();
+        assert_eq!(env.write_fd(w, b"stw-ok"), 6);
+        assert_eq!(env.read_fd(r, 8), b"stw-ok");
+        env.ok("close", &[r]);
+        env.ok("close", &[w]);
+        assert_eq!(env.vfs.pipe_store().active_count(), 0);
+    });
+}
+
+#[test]
+fn tmpfs_linked_and_mapped_at_exit_tears_down_with_zero_leaks() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let initial = vec![0xABu8; 2 * PAGE as usize];
+        env.create("/tmp/still_linked", &initial);
+        let fd = env.open("/tmp/still_linked", O_RDWR, 0);
+
+        // Map the still-linked TmpFs file both MAP_SHARED and MAP_PRIVATE, and dirty both.
+        let SyscallOutcome::Return(shared_va) = mmap(
+            &mut env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        ) else {
+            panic!("tmpfs MAP_SHARED failed");
+        };
+        let SyscallOutcome::Return(priv_va) = mmap(
+            &mut env,
+            2 * PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE,
+            fd,
+            0,
+        ) else {
+            panic!("tmpfs MAP_PRIVATE failed");
+        };
+        env.write(shared_va, b"shared-page0");
+        env.write(shared_va + PAGE, b"shared-page1");
+        env.write(priv_va, b"private-cow0");
+        env.write(priv_va + PAGE, b"private-cow1");
+        let fc = env
+            .vfs
+            .file_content_for_fd(&env.thread, &env.fds, fd as u32)
+            .unwrap()
+            .expect("mapped tmpfs file has a FileContent");
+        let pool = Arc::clone(env.mm.pool());
+        assert!(
+            pool.live_frames() > 1,
+            "faulted TmpFs + CoW pages must allocate live frames"
+        );
+        assert_eq!(env.tmp.stats().used_inodes, 2, "root + still_linked");
+
+        // Guest exits with `/tmp/still_linked` STILL LINKED, STILL OPEN, and STILL MAPPED.
+        // Run the warden teardown order: destroy address space -> close fds -> release file contents.
+        env.mm
+            .destroy_address_space(&env.thread, env.as_handle)
+            .expect("destroy_address_space");
+        env.vfs.close_all_fds(&env.thread, &env.fds);
+        env.vfs.release_file_contents(&env.thread);
+
+        assert!(
+            env.mm.file_content_size(fc).is_err(),
+            "{arch:?}: FileContent for still-linked TmpFs file must be destroyed at teardown"
+        );
+        assert_eq!(
+            env.vfs.file_table().stats().live_rows,
+            0,
+            "{arch:?}: zero file descriptions may leak after teardown"
+        );
+        assert_eq!(
+            env.tmp.filesystem().memory_stats().inode_live_rows,
+            2,
+            "{arch:?}: no leaked inodes (only root + still_linked)"
+        );
+
+        // Dropping the sandbox without unlinking `/tmp/still_linked` must free every frame.
+        env.teardown();
+        assert_eq!(
+            pool.live_frames(),
+            0,
+            "{arch:?}: zero frames may leak after teardown of a linked+mapped TmpFs file"
+        );
+    }
 }
 
 #[test]

@@ -10,6 +10,8 @@ readme.workspace = true
 [dependencies]
 rvisor-blob = { workspace = true }
 rvisor-protocol = { workspace = true }
+rvisor-ring = { workspace = true }
+rustix = { workspace = true }
 
 [lints]
 workspace = true

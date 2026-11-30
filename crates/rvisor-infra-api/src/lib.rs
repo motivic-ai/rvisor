@@ -30,8 +30,10 @@ mod routes;
 mod routes_m5;
 mod rpc_edge;
 pub mod service_auth;
+pub mod spec;
 pub mod tenancy;
 mod worker_rpc;
+pub mod workflows;
 
 use std::fmt;
 use std::io::{self, ErrorKind};
@@ -90,9 +92,22 @@ pub use service_auth::{
     ServiceTokenScope, ServiceTokenStore, authorize_service_request, service_auth_snapshot,
     service_token_hash,
 };
+pub use spec::{
+    MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
+    parse_blob_id_hex, parse_image_alias,
+};
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
+};
+pub use workflows::{
+    CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
+    MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_RUNS_PER_WORKFLOW, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, MAX_WORKFLOWS_PER_TENANT, PatchWorkflowInput, StepCheckpointInput,
+    WorkflowDefinition, WorkflowError, WorkflowRun, WorkflowRunStatus, WorkflowStepRecord,
+    WorkflowStepStatus, WorkflowStore,
 };
 
 use backend::LogBackend;
@@ -145,6 +160,8 @@ pub struct ApiConfig {
     pub router_tokens: RouterTokenStore,
     /// Tenant-scoped 5-field UTC cron triggers (Roadmap Step 4).
     pub cron_triggers: CronTriggerStore,
+    /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
+    pub workflows: WorkflowStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -153,6 +170,9 @@ pub struct ApiConfig {
     pub ingress_sign_rate_limit: IngressSignRateLimit,
     /// Optional live C0 membership bridge for replicated worker listing and shard discovery.
     pub membership: Option<MembershipApiBridge>,
+    /// Blob store for specs composed from a create's `image`, `argv`, `env` and `tty`, with
+    /// the image aliases. Without it such a create is refused with `501`.
+    pub spec_store: Option<SpecStore>,
     /// Hard cap on concurrently serviced HTTP client connections.
     pub max_connections: usize,
     /// Overall per-request read deadline covering headers + body (prevents slowloris stalls).
@@ -195,6 +215,7 @@ impl fmt::Debug for ApiConfig {
             .field("service_tokens", &self.service_tokens)
             .field("router_tokens", &self.router_tokens)
             .field("cron_triggers", &self.cron_triggers)
+            .field("workflows", &self.workflows)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -205,6 +226,10 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field(
+                "spec_store",
+                &self.spec_store.as_ref().map(SpecStore::image_alias_count),
+            )
             .field("max_connections", &self.max_connections)
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
@@ -234,10 +259,12 @@ impl ApiConfig {
             service_tokens: ServiceTokenStore::new(),
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
+            workflows: WorkflowStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
             membership: None,
+            spec_store: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
@@ -317,6 +344,12 @@ impl ApiConfig {
         self
     }
 
+    /// Supply a pre-populated [`WorkflowStore`] for `/v1/workflows`.
+    pub fn with_workflows(mut self, workflows: WorkflowStore) -> Self {
+        self.workflows = workflows;
+        self
+    }
+
     /// Attach a custom [`IngressWakeupHandler`] for `POST /v1/internal/ingress/wakeup`.
     pub fn with_ingress_wakeup_handler(mut self, handler: Arc<dyn IngressWakeupHandler>) -> Self {
         self.ingress_wakeup_handler = Some(handler);
@@ -338,6 +371,12 @@ impl ApiConfig {
     /// Attach a live [`MembershipApiBridge`] so worker listing endpoints serve live C0 state.
     pub fn with_membership(mut self, membership: MembershipApiBridge) -> Self {
         self.membership = Some(membership);
+        self
+    }
+
+    /// Accept creates that name `image`, `argv`, `env` and `tty`, writing their specs to `specs`.
+    pub fn with_spec_store(mut self, specs: SpecStore) -> Self {
+        self.spec_store = Some(specs);
         self
     }
 
@@ -482,11 +521,13 @@ impl ApiServer {
             service_tokens: config.service_tokens,
             router_tokens: config.router_tokens,
             functions: Arc::new(FunctionPoolStore::default()),
+            workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
             membership: config.membership,
+            spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
@@ -666,6 +707,11 @@ impl ApiServer {
     /// Access the server's live [`FunctionPoolStore`].
     pub fn functions(&self) -> &FunctionPoolStore {
         &self.state.functions
+    }
+
+    /// Access the server's live [`WorkflowStore`].
+    pub fn workflows(&self) -> &WorkflowStore {
+        &self.state.workflows
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

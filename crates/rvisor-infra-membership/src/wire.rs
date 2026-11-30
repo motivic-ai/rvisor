@@ -15,13 +15,13 @@ use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
     Cursor, MAX_INITIAL_VEC_CAP, put_group_id, put_join_request, put_join_response, put_locality,
-    put_membership_event, put_opt_u64, put_replicas, put_rpc_error_info,
-    put_trailing_opt_lease_term, put_u32, put_u64, put_worker_record, put_worker_status,
+    put_membership_event, put_opt_u64, put_region_status_record, put_replicas, put_rpc_error_info,
+    put_str, put_trailing_opt_lease_term, put_u32, put_u64, put_worker_record, put_worker_status,
 };
 use crate::error::{MembershipError, RpcErrorInfo};
 use crate::types::{
-    GroupId, JoinOutcome, Locality, MembershipEvent, RenewLeaseOutcome, ReplicaEndpoint,
-    WorkerRecord,
+    GroupId, JoinOutcome, Locality, MembershipEvent, RegionState, RegionStatusRecord,
+    RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord,
 };
 
 /// 4-byte frame magic identifying membership RPC frames (`"RVMB"`).
@@ -205,6 +205,22 @@ pub enum MembershipMessage {
         raft_index: u64,
         error: Option<RpcErrorInfo>,
     },
+    UpdateRegionStatus {
+        region_id: String,
+        state: RegionState,
+        expected_epoch: Option<u64>,
+        updated_at_unix_ms: u64,
+        reason: String,
+    },
+    UpdateRegionStatusReply {
+        record: Option<RegionStatusRecord>,
+        error: Option<RpcErrorInfo>,
+    },
+    ListRegionStatuses,
+    ListRegionStatusesReply {
+        regions: Vec<RegionStatusRecord>,
+        error: Option<RpcErrorInfo>,
+    },
 }
 
 impl MembershipMessage {
@@ -229,6 +245,10 @@ impl MembershipMessage {
     const MSG_GET_GROUP_REPLICAS_REPLY: u16 = 19;
     const MSG_SET_GROUP_REPLICAS: u16 = 20;
     const MSG_SET_GROUP_REPLICAS_REPLY: u16 = 21;
+    const MSG_UPDATE_REGION_STATUS: u16 = 22;
+    const MSG_UPDATE_REGION_STATUS_REPLY: u16 = 23;
+    const MSG_LIST_REGION_STATUSES: u16 = 24;
+    const MSG_LIST_REGION_STATUSES_REPLY: u16 = 25;
 
     /// Encode this message with a versioned [`MembershipFrameHeader`].
     pub fn encode_frame(&self, correlation_id: u64) -> Result<Vec<u8>, WireError> {
@@ -404,6 +424,36 @@ impl MembershipMessage {
                 put_opt_error(&mut payload, error.as_ref())?;
                 Self::MSG_SET_GROUP_REPLICAS_REPLY
             }
+            Self::UpdateRegionStatus {
+                region_id,
+                state,
+                expected_epoch,
+                updated_at_unix_ms,
+                reason,
+            } => {
+                put_str(&mut payload, region_id, "update_region_status.region_id")?;
+                payload.push(state.as_u8());
+                put_opt_u64(&mut payload, *expected_epoch);
+                put_u64(&mut payload, *updated_at_unix_ms);
+                put_str(&mut payload, reason, "update_region_status.reason")?;
+                Self::MSG_UPDATE_REGION_STATUS
+            }
+            Self::UpdateRegionStatusReply { record, error } => {
+                put_opt_region_status_record(&mut payload, record.as_ref())?;
+                put_opt_error(&mut payload, error.as_ref())?;
+                Self::MSG_UPDATE_REGION_STATUS_REPLY
+            }
+            Self::ListRegionStatuses => Self::MSG_LIST_REGION_STATUSES,
+            Self::ListRegionStatusesReply { regions, error } => {
+                let count = u32::try_from(regions.len())
+                    .map_err(|_| WireError::InvalidField("list_region_statuses.count"))?;
+                put_u32(&mut payload, count);
+                for r in regions {
+                    put_region_status_record(&mut payload, r)?;
+                }
+                put_opt_error(&mut payload, error.as_ref())?;
+                Self::MSG_LIST_REGION_STATUSES_REPLY
+            }
         };
 
         let payload_len =
@@ -570,6 +620,34 @@ impl MembershipMessage {
                 raft_index: cur.get_u64()?,
                 error: get_opt_error(&mut cur)?,
             },
+            Self::MSG_UPDATE_REGION_STATUS => Self::UpdateRegionStatus {
+                region_id: cur.get_str("update_region_status.region_id")?,
+                state: RegionState::from_u8(cur.get_u8()?)?,
+                expected_epoch: cur.get_opt_u64("update_region_status.expected_epoch")?,
+                updated_at_unix_ms: cur.get_u64()?,
+                reason: cur.get_str("update_region_status.reason")?,
+            },
+            Self::MSG_UPDATE_REGION_STATUS_REPLY => Self::UpdateRegionStatusReply {
+                record: get_opt_region_status_record(&mut cur)?,
+                error: get_opt_error(&mut cur)?,
+            },
+            Self::MSG_LIST_REGION_STATUSES => Self::ListRegionStatuses,
+            Self::MSG_LIST_REGION_STATUSES_REPLY => {
+                let count = cur.get_u32()? as usize;
+                let min_bytes = count.saturating_mul(21);
+                if min_bytes > cur.remaining() {
+                    return Err(WireError::BufferTooShort {
+                        expected: min_bytes,
+                        actual: cur.remaining(),
+                    });
+                }
+                let mut regions = Vec::with_capacity(count.min(MAX_INITIAL_VEC_CAP));
+                for _ in 0..count {
+                    regions.push(cur.get_region_status_record()?);
+                }
+                let error = get_opt_error(&mut cur)?;
+                Self::ListRegionStatusesReply { regions, error }
+            }
             other => {
                 return Err(WireError::InvalidDiscriminant {
                     field: "membership.msg_type",
@@ -625,6 +703,35 @@ fn get_opt_worker_record(cur: &mut Cursor<'_>) -> Result<Option<WorkerRecord>, W
         1 => Ok(Some(cur.get_worker_record()?)),
         v => Err(WireError::InvalidDiscriminant {
             field: "membership_reply.worker_record",
+            value: u64::from(v),
+        }),
+    }
+}
+
+fn put_opt_region_status_record(
+    out: &mut Vec<u8>,
+    rec: Option<&RegionStatusRecord>,
+) -> Result<(), WireError> {
+    match rec {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(r) => {
+            out.push(1);
+            put_region_status_record(out, r)
+        }
+    }
+}
+
+fn get_opt_region_status_record(
+    cur: &mut Cursor<'_>,
+) -> Result<Option<RegionStatusRecord>, WireError> {
+    match cur.get_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(cur.get_region_status_record()?)),
+        v => Err(WireError::InvalidDiscriminant {
+            field: "membership_reply.region_status_record",
             value: u64::from(v),
         }),
     }
@@ -874,6 +981,7 @@ mod tests {
                 page_size_bytes: 4096,
                 user_va_bits: 47,
                 warden_build_digest: [0x44; 32],
+                gpu_classes: Vec::new(),
             },
             locality: Locality::new("us-east-1", "us-east-1c", "vpc-42"),
             lease_term: LeaseTerm(9),
@@ -911,6 +1019,29 @@ mod tests {
             code: RpcErrorCode::NotLeader,
             leader_hint: Some(2),
             message: "try node 2".into(),
+        };
+        let region_rec = RegionStatusRecord {
+            region_id: "us-east-1".into(),
+            state: RegionState::Blackout,
+            epoch: 3,
+            updated_at_unix_ms: 1_700_000_000_000,
+            reason: "regional blackout detected".into(),
+        };
+        let region_ev_initial = crate::types::RegionStatusEvent {
+            region_id: "us-east-1".into(),
+            previous_state: None,
+            state: RegionState::Healthy,
+            epoch: 1,
+            updated_at_unix_ms: 1_700_000_000_000,
+            reason: "boot".into(),
+        };
+        let region_ev_transition = crate::types::RegionStatusEvent {
+            region_id: "us-east-1".into(),
+            previous_state: Some(RegionState::Blackout),
+            state: RegionState::Recovering,
+            epoch: 4,
+            updated_at_unix_ms: 1_700_000_010_000,
+            reason: "probes green".into(),
         };
 
         let samples = vec![
@@ -1014,6 +1145,8 @@ mod tests {
                 group_id: gid,
                 replicas: reps.clone(),
             }),
+            MembershipMessage::Event(MembershipEvent::RegionStatusChanged(region_ev_initial)),
+            MembershipMessage::Event(MembershipEvent::RegionStatusChanged(region_ev_transition)),
             MembershipMessage::GetGroupReplicas { group_id: gid },
             MembershipMessage::GetGroupReplicasReply {
                 replicas: Some(reps.clone()),
@@ -1025,6 +1158,49 @@ mod tests {
             },
             MembershipMessage::SetGroupReplicasReply {
                 raft_index: 25,
+                error: Some(err.clone()),
+            },
+            MembershipMessage::UpdateRegionStatus {
+                region_id: "us-east-1".into(),
+                state: RegionState::Blackout,
+                expected_epoch: Some(2),
+                updated_at_unix_ms: 1_700_000_000_000,
+                reason: "regional blackout detected".into(),
+            },
+            MembershipMessage::UpdateRegionStatus {
+                region_id: "eu-west-1".into(),
+                state: RegionState::Healthy,
+                expected_epoch: None,
+                updated_at_unix_ms: 1_700_000_000_001,
+                reason: String::new(),
+            },
+            MembershipMessage::UpdateRegionStatusReply {
+                record: Some(region_rec.clone()),
+                error: None,
+            },
+            MembershipMessage::UpdateRegionStatusReply {
+                record: None,
+                error: Some(RpcErrorInfo {
+                    code: RpcErrorCode::RegionEpochConflict,
+                    leader_hint: None,
+                    message: "epoch mismatch".into(),
+                }),
+            },
+            MembershipMessage::UpdateRegionStatusReply {
+                record: None,
+                error: Some(RpcErrorInfo {
+                    code: RpcErrorCode::InvalidRegionTransition,
+                    leader_hint: None,
+                    message: "blackout -> healthy disallowed".into(),
+                }),
+            },
+            MembershipMessage::ListRegionStatuses,
+            MembershipMessage::ListRegionStatusesReply {
+                regions: vec![region_rec],
+                error: None,
+            },
+            MembershipMessage::ListRegionStatusesReply {
+                regions: Vec::new(),
                 error: Some(err),
             },
         ];

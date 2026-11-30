@@ -1,0 +1,299 @@
+== os-release
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.5 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+== ls -la /
+drwxr-xr-x root root .
+drwxr-xr-x root root ..
+lrwxrwxrwx root root usr/bin
+drwxr-xr-x root root boot
+drwxr-xr-x root root dev
+drwxr-xr-x root root etc
+drwxr-xr-x root root home
+lrwxrwxrwx root root usr/lib
+lrwxrwxrwx root root usr/lib64
+drwxr-xr-x root root media
+drwxr-xr-x root root mnt
+drwxr-xr-x root root opt
+dr-xr-xr-x root root proc
+drwx------ root root root
+drwxr-xr-x root root run
+lrwxrwxrwx root root usr/sbin
+drwxr-xr-x root root srv
+dr-xr-xr-x root root sys
+drwxrwxrwt root root tmp
+drwxr-xr-x root root usr
+drwxr-xr-x root root var
+== ls -l
+lrwxrwxrwx root root usr/bin
+drwxr-xr-x root root boot
+drwxr-xr-x root root dev
+drwxr-xr-x root root etc
+drwxr-xr-x root root home
+lrwxrwxrwx root root usr/lib
+lrwxrwxrwx root root usr/lib64
+drwxr-xr-x root root media
+drwxr-xr-x root root mnt
+drwxr-xr-x root root opt
+dr-xr-xr-x root root proc
+drwx------ root root root
+drwxr-xr-x root root run
+lrwxrwxrwx root root usr/sbin
+drwxr-xr-x root root srv
+dr-xr-xr-x root root sys
+drwxrwxrwt root root tmp
+drwxr-xr-x root root usr
+drwxr-xr-x root root var
+drwxr-xr-x root .
+drwxr-xr-x root ..
+-rw------- root .pwd.lock
+drwxr-xr-x root alternatives
+drwxr-xr-x root apt
+-rw-r--r-- root bash.bashrc
+-rw-r--r-- root bindresvport.blacklist
+drwxr-xr-x root cloud
+drwxr-xr-x root cron.d
+drwxr-xr-x root cron.daily
+-rw-r--r-- root debconf.conf
+-rw-r--r-- root debian_version
+drwxr-xr-x root default
+drwxr-xr-x root dpkg
+-rw-r--r-- root e2scrub.conf
+-rw-r--r-- root environment
+-rw-r--r-- root fstab
+-rw-r--r-- root gai.conf
+drwxr-xr-x root gnutls
+-rw-r--r-- root group
+-rw-r----- root gshadow
+-rw-r--r-- root host.conf
+-rw-r--r-- root hostname
+-rw-r--r-- root hosts
+drwxr-xr-x root init.d
+-rw-r--r-- root issue
+-rw-r--r-- root issue.net
+drwxr-xr-x root kernel
+-rw-r--r-- root ld.so.cache
+-rw-r--r-- root ld.so.conf
+drwxr-xr-x root ld.so.conf.d
+-rw-r--r-- root legal
+-rw-r--r-- root libaudit.conf
+-rw-r--r-- root login.defs
+drwxr-xr-x root logrotate.d
+-rw-r--r-- root lsb-release
+-rw-r--r-- root machine-id
+-rw-r--r-- root mke2fs.conf
+-rw-r--r-- root networks
+-rw-r--r-- root nsswitch.conf
+drwxr-xr-x root opt
+lrwxrwxrwx root ../usr/lib/os-release
+-rw-r--r-- root pam.conf
+drwxr-xr-x root pam.d
+-rw-r--r-- root passwd
+-rw-r--r-- root profile
+drwxr-xr-x root profile.d
+drwxr-xr-x root rc0.d
+drwxr-xr-x root rc1.d
+drwxr-xr-x root rc2.d
+drwxr-xr-x root rc3.d
+drwxr-xr-x root rc4.d
+drwxr-xr-x root rc5.d
+drwxr-xr-x root rc6.d
+drwxr-xr-x root rcS.d
+-rw-r--r-- root resolv.conf
+lrwxrwxrwx root /usr/sbin/rmt
+drwxr-xr-x root security
+drwxr-xr-x root selinux
+-rw-r----- root shadow
+-rw-r--r-- root shells
+drwxr-xr-x root skel
+-rw-r--r-- root subgid
+-rw-r--r-- root subuid
+-rw-r--r-- root sysctl.conf
+drwxr-xr-x root sysctl.d
+drwxr-xr-x root systemd
+drwxr-xr-x root terminfo
+drwxr-xr-x root update-motd.d
+-rw-r--r-- root xattr.conf
+== id
+uid=0(root) gid=0(root) groups=0(root)
+== uname
+Linux GNU/Linux
+machine-ok
+Linux 1
+== pipelines
+296
+1
+root:0:/root
+nobody:65534:/nonexistent
+name=Ubuntu
+bin
+daemon
+games
+lp
+mail
+     16 /usr/sbin/nologin
+      1 /bin/sync
+      1 /bin/bash
+[
+addpart
+apt
+zless
+zmore
+znew
+== substitution and subshells
+etc entries: 1
+nested: deep
+/usr
+/
+subshell status 3
+inner
+outer
+== redirects
+one
+two
+ls status 2
+cannot access '/nonexistent': No such file or directory
+err
+out
+via-fd3
+via-dev-stdout
+via-dev-fd
+== here-doc
+home=/root
+LITERAL $HOME
+string here
+== loops
+1,2,3,
+while 5
+line a
+line b
+line c
+== jobs
+started 1
+bg-done
+wait status 0
+bg exit 7
+waited all
+== exit statuses
+true 0
+false 1
+sh 42
+missing 127
+negated 0
+or-branch
+and-branch
+== env
+child sees hello
+FOO=bar
+after unset []
+path /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+== files in /tmp
+/tmp/a:
+b
+
+/tmp/a/b:
+c
+
+/tmp/a/b/c:
+f
+data
+/tmp/a/src
+data
+640 -rw-r----- root root 5 regular file
+symbolic link '/tmp/a/link' -> '/tmp/a/src'
+/tmp/a2
+/tmp/a2/b
+/tmp/a2/b/c
+/tmp/a2/b/c/f
+/tmp/a2/link
+/tmp/a2/moved
+/tmp/a2/src
+cannot access '/tmp/a': No such file or directory
+== files in /root
+work:
+sub
+z
+
+work/sub:
+.bashrc
+.profile
+== ownership
+root:shadow 640 /etc/shadow
+root:shadow 2755 /usr/bin/chage
+root:mail 2775 /var/mail
+root:staff 2775 /var/local
+root:root 4755 /usr/bin/passwd
+root:root 1777 /tmp
+== find
+e79f081b3029e36f0b9500e4c28a990e  -
+113
+/etc/os-release
+== date and sleep
+1970-01-01 00:00:00 UTC
+date sane
+slept 1
+== pid
+pid 1
+child pid differs 1
+== proc status
+Name: awk
+State: R (running)
+Pid: 1
+PPid: 1
+Uid: 0 0 0 0
+Gid: 0 0 0 0
+1
+== proc maps
+maps libc
+maps stack
+maps text
+== proc auxv
+1
+ 0000000000000000 0000000000000000
+== proc self auxv
+ 0000000000000000 0000000000000000
+== cpuinfo
+cpuinfo processor
+flags
+== meminfo
+MemTotal: kB 1
+MemFree: kB 1
+MemAvailable: kB 1
+== df
+Filesystem 1024-blocks Used Available Capacity Mounted on
+6 /
+df status 0
+== ps
+1 bash
+== dpkg and apt
+Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
+|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)
+||/ Name                    Version                      Architecture Description
++++-=======================-============================-============-========================================================================
+1
+apt 2.8.3
+== locks
+dpkg audit 0
+apt-get check 0
+locked
+flock -n 0
+contended 1
+== perl
+ok
+2,4,6
+== script by path
+script args: a b
+script exit 5
+sh script /tmp/t.sh
+== done

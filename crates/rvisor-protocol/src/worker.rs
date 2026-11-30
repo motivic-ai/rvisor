@@ -8,9 +8,16 @@ use crate::ids::{
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::ExitRecord;
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, MAX_FRAME_PAYLOAD_LEN,
-    SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
+    MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, WireError,
+    is_supported_version,
 };
+
+/// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
+fn is_supported_frame(version: u16, msg_type: u16) -> bool {
+    is_supported_version(version)
+        || (version == JOIN_GPU_CLASSES_VERSION && msg_type == WorkerMessage::MSG_JOIN_REQ)
+}
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -34,7 +41,18 @@ impl FrameHeader {
         out
     }
 
+    /// Header of a frame at a session version. The warden channel reads only these.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with(bytes, |version, _| is_supported_version(version))
+    }
+
+    /// Header on the worker channel: a session version, or a `JoinRequest` at
+    /// [`JOIN_GPU_CLASSES_VERSION`].
+    pub fn decode_worker(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with(bytes, is_supported_frame)
+    }
+
+    fn decode_with(bytes: &[u8], supported: fn(u16, u16) -> bool) -> Result<Self, WireError> {
         if bytes.len() < Self::WIRE_LEN {
             return Err(WireError::BufferTooShort {
                 expected: Self::WIRE_LEN,
@@ -46,7 +64,8 @@ impl FrameHeader {
             return Err(WireError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        if !is_supported_version(version) {
+        let msg_type = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+        if !supported(version, msg_type) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -58,7 +77,7 @@ impl FrameHeader {
         }
         Ok(Self {
             version,
-            msg_type: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+            msg_type,
             payload_len,
             correlation_id: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
         })
@@ -73,6 +92,40 @@ pub enum HostArch {
     X86_64 = 2,
 }
 
+/// Most GPU slot classes one host may report in [`HostProbe::gpu_classes`].
+pub const MAX_GPU_SLOT_CLASSES: usize = 64;
+
+/// Longest `model`, `driver_version` or `mig_profile` of a [`GpuSlotClass`], in bytes.
+pub const MAX_GPU_CLASS_STRING_LEN: usize = 128;
+
+/// What a GPU restore has to match exactly; a new job matches all of it but `driver_version`.
+/// Nothing in it identifies a host.
+///
+/// Wire rule: classes compare by `pci_vendor_id`, then `pci_device_id`, `memory_mib`,
+/// `driver_version`, `mig_profile`, strings by their bytes. `Ord` is derived, so the fields
+/// must stay declared in that order.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct GpuClass {
+    pub pci_vendor_id: u16,
+    pub pci_device_id: u16,
+    /// Memory of one slot in MiB.
+    pub memory_mib: u32,
+    /// Host driver version, e.g. `580.105.08`.
+    pub driver_version: String,
+    /// MIG profile (e.g. `1g.10gb`) when a slot is a slice of a card; empty for a whole card.
+    pub mig_profile: String,
+}
+
+/// The slots of one [`GpuClass`] a host offers: whole cards, or MIG slices of one profile.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct GpuSlotClass {
+    pub class: GpuClass,
+    /// Card model as the driver names it, e.g. `NVIDIA H100 80GB HBM3`. For display only: it
+    /// is not part of the class, and two hosts may spell it differently for one class.
+    pub model: String,
+    pub count: u16,
+}
+
 /// Host capability probe sent on `join` in one round trip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostProbe {
@@ -83,6 +136,7 @@ pub struct HostProbe {
     pub has_kvm: bool,
     pub reclaimable: bool,
     pub reclaim_notice_ms: u32,
+    /// Physical GPUs on the host. Carried by every protocol version.
     pub gpu_count: u16,
     pub kernel_major: u16,
     pub kernel_minor: u16,
@@ -91,6 +145,11 @@ pub struct HostProbe {
     /// Guest-usable virtual address width in bits (48 on arm64, 47 on x86-64).
     pub user_va_bits: u8,
     pub warden_build_digest: Digest,
+    /// Assignable GPU slots by class: strictly ascending by [`GpuClass`], no zero `count`, at
+    /// most [`MAX_GPU_SLOT_CLASSES`]. Carried, and checked, only by a `JoinRequest` framed at
+    /// [`JOIN_GPU_CLASSES_VERSION`]; a frame below it, which is what `encode_frame` builds,
+    /// drops it unread and its reader sees `gpu_count` alone.
+    pub gpu_classes: Vec<GpuSlotClass>,
 }
 
 /// Worker join request (control plane answers in one round trip with [`JoinResponse`]).
@@ -642,7 +701,9 @@ impl WorkerMessage {
         version: u16,
         correlation_id: u64,
     ) -> Result<Vec<u8>, WireError> {
-        if !is_supported_version(version) {
+        let join_with_classes =
+            version == JOIN_GPU_CLASSES_VERSION && matches!(self, Self::JoinRequest(_));
+        if !is_supported_version(version) && !join_with_classes {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
@@ -665,6 +726,19 @@ impl WorkerMessage {
                 put_u32(&mut payload, m.probe.page_size_bytes);
                 payload.push(m.probe.user_va_bits);
                 payload.extend_from_slice(&m.probe.warden_build_digest);
+                if version >= JOIN_GPU_CLASSES_VERSION {
+                    validate_gpu_classes(&m.probe.gpu_classes)?;
+                    put_u16(&mut payload, m.probe.gpu_classes.len() as u16);
+                    for slot in &m.probe.gpu_classes {
+                        put_u16(&mut payload, slot.count);
+                        put_u16(&mut payload, slot.class.pci_vendor_id);
+                        put_u16(&mut payload, slot.class.pci_device_id);
+                        put_u32(&mut payload, slot.class.memory_mib);
+                        put_str(&mut payload, &slot.model)?;
+                        put_str(&mut payload, &slot.class.driver_version)?;
+                        put_str(&mut payload, &slot.class.mig_profile)?;
+                    }
+                }
                 Self::MSG_JOIN_REQ
             }
             Self::JoinResponse(m) => {
@@ -943,7 +1017,7 @@ impl WorkerMessage {
 
     /// Decode a complete frame (`FrameHeader` + payload) into `(header, message)`.
     pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), WireError> {
-        let header = FrameHeader::decode(bytes)?;
+        let header = FrameHeader::decode_worker(bytes)?;
         let expected_total = FrameHeader::WIRE_LEN + header.payload_len as usize;
         if bytes.len() < expected_total {
             return Err(WireError::BufferTooShort {
@@ -958,7 +1032,7 @@ impl WorkerMessage {
 
     /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
     pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
-        if !is_supported_version(version) {
+        if !is_supported_frame(version, msg_type) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut cur = Cursor::new(payload);
@@ -990,6 +1064,32 @@ impl WorkerMessage {
                 let page_size_bytes = cur.get_u32()?;
                 let user_va_bits = cur.get_u8()?;
                 let warden_build_digest = cur.get_array::<32>()?;
+                let mut gpu_classes = Vec::new();
+                if version >= JOIN_GPU_CLASSES_VERSION {
+                    let count = cur.get_u16()? as usize;
+                    if count > MAX_GPU_SLOT_CLASSES {
+                        return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
+                    }
+                    for _ in 0..count {
+                        let count = cur.get_u16()?;
+                        let pci_vendor_id = cur.get_u16()?;
+                        let pci_device_id = cur.get_u16()?;
+                        let memory_mib = cur.get_u32()?;
+                        let model = cur.get_gpu_class_str()?;
+                        gpu_classes.push(GpuSlotClass {
+                            class: GpuClass {
+                                pci_vendor_id,
+                                pci_device_id,
+                                memory_mib,
+                                driver_version: cur.get_gpu_class_str()?,
+                                mig_profile: cur.get_gpu_class_str()?,
+                            },
+                            model,
+                            count,
+                        });
+                    }
+                    validate_gpu_classes(&gpu_classes)?;
+                }
                 Self::JoinRequest(JoinRequest {
                     min_protocol_version,
                     max_protocol_version,
@@ -1009,6 +1109,7 @@ impl WorkerMessage {
                         page_size_bytes,
                         user_va_bits,
                         warden_build_digest,
+                        gpu_classes,
                     },
                 })
             }
@@ -1420,6 +1521,23 @@ impl WorkerMessage {
     }
 }
 
+const GPU_CLASSES_FIELD: &str = "host_probe.gpu_classes";
+
+fn validate_gpu_classes(classes: &[GpuSlotClass]) -> Result<(), WireError> {
+    let fits = |s: &String| s.len() <= MAX_GPU_CLASS_STRING_LEN;
+    let ok = classes.len() <= MAX_GPU_SLOT_CLASSES
+        && classes.windows(2).all(|w| w[0].class < w[1].class)
+        && classes.iter().all(|slot| {
+            let c = &slot.class;
+            slot.count != 0 && fits(&slot.model) && fits(&c.driver_version) && fits(&c.mig_profile)
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(WireError::InvalidField(GPU_CLASSES_FIELD))
+    }
+}
+
 fn get_console_status(cur: &mut Cursor<'_>) -> Result<ConsoleStatus, WireError> {
     match cur.get_u8()? {
         0 => Ok(ConsoleStatus::Ok),
@@ -1530,6 +1648,16 @@ impl<'a> Cursor<'a> {
 
     pub(crate) fn get_u64(&mut self) -> Result<u64, WireError> {
         Ok(u64::from_le_bytes(self.get_array::<8>()?))
+    }
+
+    fn get_gpu_class_str(&mut self) -> Result<String, WireError> {
+        let len = self.get_u16()? as usize;
+        if len > MAX_GPU_CLASS_STRING_LEN {
+            return Err(WireError::InvalidField(GPU_CLASSES_FIELD));
+        }
+        std::str::from_utf8(self.get_slice(len)?)
+            .map(ToOwned::to_owned)
+            .map_err(|_| WireError::InvalidField(GPU_CLASSES_FIELD))
     }
 
     pub(crate) fn get_str(&mut self, field: &'static str) -> Result<String, WireError> {

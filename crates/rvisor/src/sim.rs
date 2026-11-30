@@ -17,11 +17,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_sdk::{
-    Attempt, CertificateMetadata, CreateMode, ExitReason, JobId, JobTier, JsonObject, JsonValue,
-    PlacementEpoch, PreemptionOutcome, SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome,
-    TerminateResponse, WorkerInfo, encode_hex, generate_request_id, parse_create_mode,
-    parse_job_id, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
-    parse_request_id,
+    Attempt, CertificateMetadata, CreateMode, ExitReason, IssuedServiceToken, JobId, JobRuntime,
+    JobTier, JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken,
+    SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
+    SnapshotMode, SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
+    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
+    parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -232,6 +233,8 @@ struct SimState {
     console_refusals: (u32, u16, &'static str),
     terminate_requests: u64,
     kill_on_close_kills: u64,
+    next_service_token: u64,
+    service_tokens: Vec<ServiceTokenMetadata>,
     ingress_dir_version: u64,
     acme_challenges: BTreeMap<(String, String), (String, u64)>,
     ingress_certs: BTreeMap<(u64, u64), CertificateMetadata>,
@@ -255,6 +258,8 @@ impl SimState {
             console_refusals: (0, 0, ""),
             terminate_requests: 0,
             kill_on_close_kills: 0,
+            next_service_token: 1,
+            service_tokens: Vec::new(),
             ingress_dir_version: 0,
             acme_challenges: BTreeMap::new(),
             ingress_certs: BTreeMap::new(),
@@ -295,6 +300,11 @@ impl SimState {
             arch: Some(std::env::consts::ARCH.to_owned()),
             reclaimable: Some(false),
             draining: Some(false),
+            region_id: Some("local".to_owned()),
+            az_id: Some("local-a".to_owned()),
+            vpc_id: Some("vpc-local".to_owned()),
+            cpus: Some(4),
+            mem_mb: Some(4096),
             cpu_millis_total: Some(4000),
             cpu_millis_available: Some(4000u32.saturating_sub(active.saturating_mul(250))),
             memory_mib_total: Some(4096),
@@ -326,6 +336,18 @@ impl ParsedRequest {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    fn query_param(&self, name: &str) -> Option<&str> {
+        let q = self.query.as_deref()?;
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == name
+            {
+                return Some(v);
+            }
+        }
+        None
     }
 
     fn wants_json(&self) -> bool {
@@ -1056,6 +1078,13 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         return dispatch_frontend(req, path, &state);
     }
 
+    if path == "/v1/service-tokens"
+        || path.starts_with("/v1/service-tokens/")
+        || path.starts_with("/v1/services/")
+    {
+        return dispatch_service_tokens(req, path, &mut state);
+    }
+
     if path == "/v1/ingress/certs"
         || path.starts_with("/v1/ingress/certs/")
         || path.starts_with("/v1/ingress/acme/")
@@ -1497,6 +1526,7 @@ fn dispatch_ingress_certs(req: &ParsedRequest, path: &str, state: &mut SimState)
 struct CreateFields {
     request_id: Option<String>,
     mode: CreateMode,
+    runtime: JobRuntime,
     job_id: Option<JobId>,
     manifest_digest: Option<String>,
     spec_digest: Option<String>,
@@ -1504,6 +1534,7 @@ struct CreateFields {
     image: Option<String>,
     tier: JobTier,
     preemption_outcome: PreemptionOutcome,
+    explicit_preemption_outcome: bool,
     cpu_millis: Option<u32>,
     memory_mib: Option<u32>,
     shape_class: Option<u32>,
@@ -1528,6 +1559,14 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = obj.get("mode").and_then(JsonValue::as_str) {
             fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(v) = obj.get("runtime")
+            && !v.is_null()
+        {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
+            fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
         if let Some(s) = obj
             .get("job_id")
@@ -1557,6 +1596,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = obj.get("preemption_outcome").and_then(JsonValue::as_str) {
             fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+            fields.explicit_preemption_outcome = true;
         }
         fields.cpu_millis = obj
             .get("cpu_millis")
@@ -1581,6 +1621,9 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         if let Some(s) = kv.get("mode") {
             fields.mode = parse_create_mode(s).map_err(|e| e.to_string())?;
         }
+        if let Some(s) = kv.get("runtime") {
+            fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
+        }
         if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
@@ -1593,6 +1636,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         }
         if let Some(s) = kv.get("preemption_outcome") {
             fields.preemption_outcome = parse_preemption_outcome(s).map_err(|e| e.to_string())?;
+            fields.explicit_preemption_outcome = true;
         }
         if let Some(s) = kv.get("cpu_millis") {
             fields.cpu_millis = Some(
@@ -1670,7 +1714,7 @@ fn handle_create_sandbox(
     state: &mut SimState,
     wants_json: bool,
 ) -> RawResponse {
-    let fields = match parse_create_fields(req) {
+    let mut fields = match parse_create_fields(req) {
         Ok(f) => f,
         Err(msg) => {
             return RawResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
@@ -1678,6 +1722,74 @@ fn handle_create_sandbox(
     };
     if let Some(resp) = refuse_unscheduled_tier(fields.tier, wants_json) {
         return resp;
+    }
+
+    let mut parsed_spec_digest = None;
+    if fields.runtime == JobRuntime::Bare {
+        if state.api_key.is_none() {
+            return RawResponse::error(
+                wants_json,
+                403,
+                "Forbidden",
+                "forbidden_runtime",
+                "runtime `bare` requires an admin API key",
+            );
+        }
+        if matches!(fields.mode, CreateMode::Resume) || fields.manifest_digest.is_some() {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job has no snapshot: it cannot be resumed or start from a manifest",
+            );
+        }
+        let Some(ref raw_spec) = fields.spec_digest else {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job needs `spec_digest` naming its cold-boot spec",
+            );
+        };
+        match parse_digest(raw_spec) {
+            Ok(d) if d == [0u8; 32] => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "a `bare` job needs `spec_digest` naming its cold-boot spec",
+                );
+            }
+            Ok(d) => parsed_spec_digest = Some(d),
+            Err(e) => {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
+        }
+        if fields.explicit_preemption_outcome
+            && fields.preemption_outcome != PreemptionOutcome::Terminate
+        {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_request",
+                "a `bare` job cannot be moved or stopped: `preemption_outcome` is `terminate`",
+            );
+        }
+        fields.preemption_outcome = PreemptionOutcome::Terminate;
+    } else if let Some(ref raw_spec) = fields.spec_digest
+        && let Ok(d) = parse_digest(raw_spec)
+    {
+        parsed_spec_digest = Some(d);
     }
 
     let req_key = fields
@@ -1692,11 +1804,32 @@ fn handle_create_sandbox(
     }
 
     match fields.mode {
-        CreateMode::Create => {
+        CreateMode::Create | CreateMode::Clone => {
+            if matches!(fields.mode, CreateMode::Clone) {
+                let Some(ref digest) = fields.manifest_digest else {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        "manifest_digest is required when mode is `clone`",
+                    );
+                };
+                if let Err(e) = parse_digest(digest) {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            }
             let id = state.alloc_job_id();
             let info = SandboxInfo {
                 job_id: id,
                 state: "running".to_owned(),
+                runtime: Some(fields.runtime),
                 worker_id: Some(1),
                 attempt: Some(Attempt(1)),
                 epoch: Some(PlacementEpoch(1)),
@@ -1706,7 +1839,7 @@ fn handle_create_sandbox(
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
                 region: None,
-                spec_digest: None,
+                spec_digest: parsed_spec_digest,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -1733,6 +1866,17 @@ fn handle_create_sandbox(
                     "job_id is required for mode=resume",
                 );
             };
+            if let Some(ref digest) = fields.manifest_digest
+                && let Err(e) = parse_digest(digest)
+            {
+                return RawResponse::error(
+                    wants_json,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    &e.to_string(),
+                );
+            }
             let Some(sb) = state.sandboxes.get_mut(&target_id) else {
                 return RawResponse::error(
                     wants_json,
@@ -2322,8 +2466,8 @@ fn handle_snapshot(
         }
     };
     let mode = if body_str.is_empty() {
-        SnapshotMode::Stop
-    } else {
+        SnapshotMode::Fork
+    } else if body_str.starts_with('{') {
         let val = match parse_json(body_str) {
             Ok(v) => v,
             Err(e) => {
@@ -2349,7 +2493,24 @@ fn handle_snapshot(
                     );
                 }
             },
-            None => SnapshotMode::Stop,
+            None => SnapshotMode::Fork,
+        }
+    } else {
+        let kv = parse_kv_lines(body_str);
+        match kv.get("mode") {
+            Some(m) => match SnapshotMode::parse(m) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return RawResponse::error(
+                        wants_json,
+                        400,
+                        "Bad Request",
+                        "invalid_request",
+                        &e.to_string(),
+                    );
+                }
+            },
+            None => SnapshotMode::Fork,
         }
     };
 
@@ -2361,10 +2522,18 @@ fn handle_snapshot(
         sb.state = "stopped".to_owned();
     }
 
-    let mut obj = JsonObject::new();
-    obj.insert("snapshot_id".into(), JsonValue::from(snapshot_id));
-    obj.insert("manifest_digest".into(), JsonValue::from(manifest_digest));
-    RawResponse::json(200, "OK", &JsonValue::Object(obj))
+    let snap = SnapshotResponse {
+        job_id: Some(id),
+        mode: Some(mode),
+        snapshot_id,
+        manifest_digest,
+        captured_parts: Some(3),
+    };
+    if wants_json {
+        RawResponse::json(200, "OK", &snap.to_json_value())
+    } else {
+        RawResponse::text(200, "OK", snap.to_kv_text())
+    }
 }
 
 fn handle_fork(
@@ -2525,6 +2694,7 @@ fn handle_fork(
     let info = SandboxInfo {
         job_id: new_id,
         state: "running".to_owned(),
+        runtime: Some(JobRuntime::Rvisor),
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),
@@ -2549,6 +2719,151 @@ fn handle_fork(
     state.sandboxes.insert(new_id, info.clone());
     state.sandbox_resources.insert(new_id, src_resources);
     format_sandbox_response(&info, 201, "Created", wants_json)
+}
+
+fn dispatch_service_tokens(req: &ParsedRequest, path: &str, state: &mut SimState) -> RawResponse {
+    let bad_route = || RawResponse::error(true, 404, "Not Found", "not_found", "unknown route");
+    let (scope, token_id) = if let Some(rest) = path.strip_prefix("/v1/services/") {
+        let Some((service_id, tail)) = rest.split_once('/') else {
+            return bad_route();
+        };
+        let Some(tail) = tail.strip_prefix("tokens") else {
+            return bad_route();
+        };
+        let token_id = match tail {
+            "" => None,
+            t => match t.strip_prefix('/') {
+                Some(id) if !id.is_empty() && !id.contains('/') => Some(id),
+                _ => return bad_route(),
+            },
+        };
+        (ServiceTokenScope::Service(service_id.to_owned()), token_id)
+    } else if let Some(rest) = path.strip_prefix("/v1/service-tokens") {
+        let token_id = match rest {
+            "" => None,
+            t => match t.strip_prefix('/') {
+                Some(id) if !id.is_empty() && !id.contains('/') => Some(id),
+                _ => return bad_route(),
+            },
+        };
+        (ServiceTokenScope::Workspace, token_id)
+    } else {
+        return bad_route();
+    };
+
+    let tenant_id = match req.query_param("tenant_id") {
+        None => DEFAULT_SIM_TENANT_ID,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(tid) if tid != 0 => tid,
+            _ => {
+                return RawResponse::error(
+                    true,
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`tenant_id` must be a non-zero unsigned integer",
+                );
+            }
+        },
+    };
+
+    match (req.method.as_str(), token_id) {
+        ("POST", None) => {
+            let label = if req.body.iter().all(u8::is_ascii_whitespace) {
+                String::new()
+            } else {
+                let body_str = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s.trim(),
+                    Err(_) => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be valid UTF-8",
+                        );
+                    }
+                };
+                match parse_json(body_str) {
+                    Ok(JsonValue::Object(obj)) => match obj.get("label") {
+                        None | Some(JsonValue::Null) => String::new(),
+                        Some(JsonValue::String(s)) => s.trim().to_owned(),
+                        Some(_) => {
+                            return RawResponse::error(
+                                true,
+                                400,
+                                "Bad Request",
+                                "invalid_request",
+                                "`label` must be a string",
+                            );
+                        }
+                    },
+                    _ => {
+                        return RawResponse::error(
+                            true,
+                            400,
+                            "Bad Request",
+                            "invalid_request",
+                            "request body must be a JSON object",
+                        );
+                    }
+                }
+            };
+            let n = state.next_service_token;
+            state.next_service_token += 1;
+            let token_id = format!("tok-{n:06}");
+            let token = format!("rvst_{token_id}.simsecret{n:016x}");
+            let metadata = ServiceTokenMetadata {
+                token_id,
+                tenant_id,
+                scope,
+                label,
+                created_at_unix_ms: now_unix_ms(),
+            };
+            state.service_tokens.push(metadata.clone());
+            let issued = IssuedServiceToken { metadata, token };
+            RawResponse::json(201, "Created", &issued.to_json_value())
+                .with_header("Cache-Control", "no-store")
+        }
+        ("GET" | "HEAD", None) => {
+            let tokens: Vec<ServiceTokenMetadata> = state
+                .service_tokens
+                .iter()
+                .filter(|t| t.tenant_id == tenant_id && t.scope == scope)
+                .cloned()
+                .collect();
+            let list = ServiceTokenList { tenant_id, tokens };
+            RawResponse::json(200, "OK", &list.to_json_value())
+        }
+        ("DELETE", Some(id)) => {
+            let Some(pos) = state
+                .service_tokens
+                .iter()
+                .position(|t| t.tenant_id == tenant_id && t.scope == scope && t.token_id == id)
+            else {
+                return RawResponse::error(
+                    true,
+                    404,
+                    "Not Found",
+                    "not_found",
+                    "service token not found",
+                );
+            };
+            state.service_tokens.remove(pos);
+            let resp = RevokedServiceToken {
+                revoked: true,
+                token_id: id.to_owned(),
+            };
+            RawResponse::json(200, "OK", &resp.to_json_value())
+        }
+        _ => RawResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "tokens: POST, GET; a token: DELETE",
+        ),
+    }
 }
 
 fn now_unix_ms() -> u64 {

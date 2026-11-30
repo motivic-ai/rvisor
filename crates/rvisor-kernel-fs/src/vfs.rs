@@ -36,7 +36,7 @@ use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
 use crate::mount::{MountTable, PathHandle, PinnedPath};
 use crate::ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
-    ReadinessListener,
+    MmapRequest, ReadinessListener,
 };
 use crate::pipe::{PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE, PipeStore};
 use crate::procfs::{ProcFs, ProcFsConfig, VfsMountsProvider};
@@ -46,6 +46,7 @@ use crate::pty::{
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
+use rvisor_kernel_mm::DeviceMapping;
 
 /// Core sandbox Virtual Filesystem coordinator.
 pub struct Vfs {
@@ -754,9 +755,16 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = match rp {
+            Ok(rp) => rp,
+            Err(Errno::EBUSY) => return Err(Errno::EISDIR),
+            Err(e) => return Err(e),
+        };
 
         let res = (|| {
+            if rp.name == b"." || rp.name == b".." {
+                return Err(Errno::EISDIR);
+            }
             let fs = self
                 .mounts
                 .get_fs_for_thread(thread, rp.parent.mount)
@@ -1523,6 +1531,7 @@ impl Vfs {
         match self.files.alloc(thread, spec) {
             Ok(file_h) => {
                 if kind == FileKind::ATTR
+                    && !flags.contains(OpenFlags::PATH)
                     && let Err(e) = self.attr_store.notify_open(
                         file_h,
                         target.inode,
@@ -2135,6 +2144,9 @@ impl Vfs {
         fd: u32,
     ) -> Result<usize, Errno> {
         self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             if ctx.kind != FileKind::PIPE {
                 return Err(Errno::EINVAL);
             }
@@ -2151,6 +2163,9 @@ impl Vfs {
         requested: usize,
     ) -> Result<usize, Errno> {
         self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
             if ctx.kind != FileKind::PIPE {
                 return Err(Errno::EINVAL);
             }
@@ -2467,7 +2482,15 @@ impl Vfs {
             (meta, flags, fs)
         };
         let kind = FileKind::from_raw(meta.kind);
-        let ops = self.ops.get(kind).ok_or(Errno::ENOSYS)?;
+        let ops_arc;
+        let ops: &dyn FileOps = if flags.contains(OpenFlags::PATH) {
+            // `O_PATH` descriptors never open the underlying device/FIFO/socket;
+            // they only support path-level metadata (`fstat`) and reject I/O with `EBADF`.
+            &SymlinkFileOps
+        } else {
+            ops_arc = self.ops.get(kind).ok_or(Errno::ENOSYS)?;
+            ops_arc.as_ref()
+        };
         let pin = thread.pin();
         let offset = self.files.offset_atomic(&pin, file).ok_or(Errno::EBADF)?;
         let ctx = FileOpContext {
@@ -2483,7 +2506,7 @@ impl Vfs {
             offset,
             fs: fs.as_ref(),
         };
-        f(ops.as_ref(), &ctx)
+        f(ops, &ctx)
     }
 
     pub fn read(
@@ -2701,9 +2724,14 @@ impl Vfs {
                 self.pins.lock().unwrap().push(pinned);
                 let pin = thread.pin();
                 let meta = files.meta_lockfree(&pin, file).ok_or(Errno::EBADF)?;
+                let flags = files.status_flags(&pin, file).ok_or(Errno::EBADF)?;
+                // As `fget`: an `O_PATH` description names no open device.
+                if flags.contains(OpenFlags::PATH) {
+                    return Err(Errno::EBADF);
+                }
                 Ok(CallerFile {
                     kind: FileKind::from_raw(meta.kind),
-                    flags: files.status_flags(&pin, file).ok_or(Errno::EBADF)?,
+                    flags,
                     backend_id: meta.backend_id,
                     backend_aux: meta.backend_aux,
                 })
@@ -2754,6 +2782,30 @@ impl Vfs {
             fs: fs.as_ref(),
         };
         ops.ioctl_with_memory(&ioctl_ctx, cmd, arg, &caller)
+    }
+
+    /// [`FileOps::mmap`] of descriptor `fd`: the device mapping its file grants `req`,
+    /// named by the file's path unless the device named it.
+    pub fn mmap_device(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        req: &MmapRequest,
+    ) -> Result<DeviceMapping, Errno> {
+        self.with_file_ops(thread, fd_table, fd, |ops, ctx| {
+            if ctx.flags.contains(OpenFlags::PATH) {
+                return Err(Errno::EBADF);
+            }
+            let mut map = ops.mmap(ctx, req)?;
+            if map.path.is_none() {
+                let path = self
+                    .mounts
+                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry);
+                map.path = path.map(Arc::from);
+            }
+            Ok(map)
+        })
     }
 
     pub fn register_waiter(
