@@ -1445,7 +1445,10 @@ dependencies = [
 name = "rvisor-warden-volume"
 version = "0.1.0"
 dependencies = [
+ "rvisor-kernel-abi",
  "rvisor-kernel-core",
+ "rvisor-kernel-fs",
+ "rvisor-kernel-table",
  "rvisor-protocol",
  "rvisor-ring",
 ]
