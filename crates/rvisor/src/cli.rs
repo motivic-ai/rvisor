@@ -17,8 +17,8 @@ use rvisor_sdk::{
 };
 
 use crate::local::{
-    LocalMode, LocalStack, LocalUpOptions, WorkerKind, create_api_key_file_if_missing,
-    run_local_smoke,
+    LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
+    create_api_key_file_if_missing, run_local_smoke,
 };
 #[cfg(unix)]
 use crate::shell;
@@ -101,6 +101,7 @@ impl GlobalOpts {
     }
 }
 
+#[derive(Debug)]
 struct CliExit {
     code: i32,
     message: Option<String>,
@@ -3459,6 +3460,14 @@ fn parse_local_opts(
                 let raw = &arg["--worker=".len()..];
                 opts.worker = WorkerKind::parse(raw).map_err(CliExit::usage)?;
             }
+            "--workers" => {
+                let raw = next_value(args, &mut i, "--workers")?;
+                opts.workers = parse_local_workers(&raw)?;
+            }
+            arg if arg.starts_with("--workers=") => {
+                let raw = &arg["--workers=".len()..];
+                opts.workers = parse_local_workers(raw)?;
+            }
             "--bind-host" => {
                 let raw = next_value(args, &mut i, "--bind-host")?;
                 opts.bind_host = raw
@@ -3674,6 +3683,19 @@ fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, CliE
 fn parse_u32(raw: &str, flag: &str) -> Result<u32, CliExit> {
     raw.parse::<u32>()
         .map_err(|_| CliExit::usage(format!("invalid integer for {flag}: `{raw}`")))
+}
+
+fn parse_local_workers(raw: &str) -> Result<usize, CliExit> {
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| CliExit::usage(format!("invalid integer for --workers: `{raw}`")))?;
+    if n == 0 || n > MAX_LOCAL_WORKERS {
+        return Err(CliExit::usage(format!(
+            "invalid --workers `{n}`: must be between 1 and {MAX_LOCAL_WORKERS}"
+        )));
+    }
+    Ok(n)
 }
 
 /// Seconds, fractions allowed; `0` is `None` (off).
@@ -3930,6 +3952,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
              \x20 --worker <real|null>         Worker for real mode: rvisor-worker + rvisor-warden, or rvisor-bench null-worker (default: real)\n\
+             \x20 --workers <N>                Number of worker processes in real mode (default: 1, max: 16)\n\
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
@@ -3953,5 +3976,39 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
         _ => print_root_help(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_local_workers_accepts_valid_counts_and_rejects_invalid() {
+        let mut global = GlobalOpts::default();
+        let opts = parse_local_opts(&mut global, &s(&["--workers", "2"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.workers, 2);
+
+        let opts_eq = parse_local_opts(&mut global, &s(&["--workers=16"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts_eq.workers, MAX_LOCAL_WORKERS);
+
+        for bad in [
+            &["--workers", "0"][..],
+            &["--workers", "abc"][..],
+            &["--workers", "99"][..],
+            &["--workers=17"][..],
+        ] {
+            let err = parse_local_opts(&mut global, &s(bad), "local up")
+                .expect_err("expected usage error");
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
     }
 }
