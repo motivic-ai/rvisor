@@ -1000,8 +1000,10 @@ dependencies = [
 name = "rvisor-bench"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "rvisor-blob",
  "rvisor-protocol",
+ "rvisor-ring",
 ]
 
 [[package]]
