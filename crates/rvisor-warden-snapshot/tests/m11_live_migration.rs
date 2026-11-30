@@ -1581,7 +1581,7 @@ fn l1_target_abort_on_commit_received_send_failure_returns_empty_residue_tracker
     let thaw_count = Arc::new(AtomicUsize::new(0));
     let exit_count = Arc::new(AtomicUsize::new(0));
     let mut src_cb = TestSourceCallbacks {
-        manifest,
+        manifest: manifest.clone(),
         thaw_count: Arc::clone(&thaw_count),
         exit_count: Arc::clone(&exit_count),
     };
@@ -1594,7 +1594,8 @@ fn l1_target_abort_on_commit_received_send_failure_returns_empty_residue_tracker
     );
     let tgt_out = tgt_handle.join().expect("target thread must not panic");
 
-    // Target failed sending CommitReceived -> aborted cleanly with empty residue_tracker.
+    // Target failed sending CommitReceived -> aborted cleanly with empty residue_tracker
+    // AND rolled back the in-flight commit epoch guard so min_placement_epoch stays at from_epoch!
     assert_eq!(tgt_out.final_phase, MigrationPhase::Aborted);
     assert!(tgt_out.aborted);
     assert!(!tgt_out.guest_owned_by_target);
@@ -1605,6 +1606,11 @@ fn l1_target_abort_on_commit_received_send_failure_returns_empty_residue_tracker
         0,
         "aborted target outcome must return an empty PeerResidueTracker"
     );
+    assert_eq!(
+        fence.min_placement_epoch(),
+        from_epoch,
+        "failed CommitReceived send must NOT advance min_placement_epoch"
+    );
 
     // Source never observed CommitReceived and fence is still valid -> rolled back and thawed.
     assert_eq!(src_out.final_phase, MigrationPhase::Aborted);
@@ -1612,6 +1618,85 @@ fn l1_target_abort_on_commit_received_send_failure_returns_empty_residue_tracker
     assert!(src_out.rolled_back);
     assert_eq!(thaw_count.load(Ordering::SeqCst), 1);
     assert_eq!(exit_count.load(Ordering::SeqCst), 0);
+
+    // Subsequent retry of the exact same `from_epoch -> to_epoch` transition MUST succeed cleanly!
+    let retry_move_id = move_id + 1;
+    let retry_manifest = TransientMigrationManifest {
+        move_id: retry_move_id,
+        peer_ranges: vec![
+            sample_peer_range(1, 0x10000, 0x4000, 7, retry_move_id, 51),
+            sample_peer_range(1, 0x20000, 0x2000, 7, retry_move_id, 51),
+        ],
+        ..manifest
+    };
+    let (retry_src, retry_tgt, retry_thaws, retry_exits, _) = run_l1_pair(
+        SourceMigrationDriver::new(retry_move_id, job_id, from_epoch, to_epoch, cpu),
+        TargetMigrationDriver::new(cpu),
+        retry_manifest,
+        fence.clone(),
+        MigrationCrashInjector::none(),
+    );
+    assert_eq!(retry_src.final_phase, MigrationPhase::SourceExited);
+    assert!(retry_src.commit_confirmed);
+    assert!(retry_src.ack_received);
+    assert!(!retry_src.guest_owned_by_source);
+    assert_eq!(retry_thaws, 0);
+    assert_eq!(retry_exits, 1);
+
+    assert_eq!(retry_tgt.final_phase, MigrationPhase::Committed);
+    assert!(retry_tgt.guest_owned_by_target);
+    assert!(retry_tgt.resumed);
+    assert!(retry_tgt.ack_sent);
+    assert_eq!(retry_tgt.residue_tracker.pending_residue_bytes(), 0x6000);
+    assert_eq!(fence.min_placement_epoch(), to_epoch);
+}
+
+#[test]
+fn l1_commit_epoch_guard_fences_concurrent_commit_and_rolls_back_on_drop() {
+    let _host = ensure_test_host();
+    let from_epoch = PlacementEpoch(70);
+    let to_epoch = PlacementEpoch(71);
+    let authority = MigrationFenceAuthority::new(from_epoch, LeaderTerm(3), LeaseTerm(2), u64::MAX);
+    let lease_fence = authority.current_fence();
+
+    // Phase 1: acquire CommitEpochGuard; epoch floor must NOT advance yet.
+    let guard = authority
+        .try_begin_commit_epoch(from_epoch, to_epoch, &lease_fence)
+        .expect("initial try_begin_commit_epoch must succeed");
+    assert_eq!(authority.min_placement_epoch(), from_epoch);
+
+    // While the guard is held (before commit()), any concurrent attempt for the same
+    // transition must fail closed with StalePlacementEpoch.
+    let concurrent = authority.try_begin_commit_epoch(from_epoch, to_epoch, &lease_fence);
+    assert!(matches!(
+        concurrent,
+        Err(MigrationError::StalePlacementEpoch {
+            expected_min,
+            actual,
+        }) if expected_min == to_epoch && actual == from_epoch
+    ));
+
+    // Dropping the uncommitted guard rolls back commit_in_progress without advancing epoch.
+    drop(guard);
+    assert_eq!(authority.min_placement_epoch(), from_epoch);
+
+    // Retry succeeds cleanly and commit() advances min_placement_epoch to to_epoch.
+    let retry_guard = authority
+        .try_begin_commit_epoch(from_epoch, to_epoch, &lease_fence)
+        .expect("retry after uncommitted drop must succeed");
+    assert_eq!(authority.min_placement_epoch(), from_epoch);
+    retry_guard.commit();
+    assert_eq!(authority.min_placement_epoch(), to_epoch);
+
+    // After commit(), repeating from_epoch -> to_epoch is permanently fenced.
+    let post_commit = authority.try_begin_commit_epoch(from_epoch, to_epoch, &lease_fence);
+    assert!(matches!(
+        post_commit,
+        Err(MigrationError::StalePlacementEpoch {
+            expected_min,
+            actual,
+        }) if expected_min == to_epoch && actual == from_epoch
+    ));
 }
 
 #[test]

@@ -55,15 +55,16 @@ pub use manifest::{
     TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
 };
 pub use migration::{
-    DirtySource, GuestPageRange, InMemoryMigrationTransport, MAX_MIGRATION_FRAME_BYTES,
-    MAX_MIGRATION_MANIFEST_BYTES, MAX_PEER_RANGES, MAX_PINNED_RANGES, MIGRATION_MANIFEST_MAGIC,
-    MIGRATION_MANIFEST_VERSION, MIGRATION_WIRE_MAGIC, MIGRATION_WIRE_VERSION,
-    MigrationCrashInjector, MigrationCrashPoint, MigrationError, MigrationFenceAuthority,
-    MigrationLeaseFence, MigrationMessage, MigrationPhase, MigrationTransport, PeerRangeDescriptor,
-    PeerRangePusher, PeerResidueTracker, PreCopyPolicy, PreCopyRoundStats, PreCopySession,
-    PreCopyStats, PreCopyStopReason, ReleasedPeer, ResiduePullGuard, SourceMigrationCallbacks,
-    SourceMigrationDriver, SourceMigrationOutcome, TargetMigrationCallbacks, TargetMigrationDriver,
-    TargetMigrationOutcome, TransientMigrationManifest, canonicalize_guest_ranges,
+    CommitEpochGuard, DirtySource, GuestPageRange, InMemoryMigrationTransport,
+    MAX_MIGRATION_FRAME_BYTES, MAX_MIGRATION_MANIFEST_BYTES, MAX_PEER_RANGES, MAX_PINNED_RANGES,
+    MIGRATION_MANIFEST_MAGIC, MIGRATION_MANIFEST_VERSION, MIGRATION_WIRE_MAGIC,
+    MIGRATION_WIRE_VERSION, MigrationCrashInjector, MigrationCrashPoint, MigrationError,
+    MigrationFenceAuthority, MigrationLeaseFence, MigrationMessage, MigrationPhase,
+    MigrationTransport, PeerRangeDescriptor, PeerRangePusher, PeerResidueTracker, PreCopyPolicy,
+    PreCopyRoundStats, PreCopySession, PreCopyStats, PreCopyStopReason, ReleasedPeer,
+    ResiduePullGuard, SourceMigrationCallbacks, SourceMigrationDriver, SourceMigrationOutcome,
+    TargetMigrationCallbacks, TargetMigrationDriver, TargetMigrationOutcome,
+    TransientMigrationManifest, canonicalize_guest_ranges,
 };
 pub use passes::{ExposureTracker, PassMetrics, PassPolicy, PassScheduler, PassTrigger};
 pub use profile::{

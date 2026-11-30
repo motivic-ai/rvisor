@@ -1513,10 +1513,61 @@ pub struct MigrationFenceAuthority {
 #[derive(Debug)]
 struct FenceAuthorityInner {
     min_placement_epoch: PlacementEpoch,
+    commit_in_progress: Option<PlacementEpoch>,
     current_leader_term: LeaderTerm,
     min_lease_term: LeaseTerm,
     lease_revoked: bool,
     lease_expires_at_ns: u64,
+}
+
+/// RAII guard for a two-phase placement-epoch commit on [`MigrationFenceAuthority`].
+///
+/// Acquired by [`MigrationFenceAuthority::try_begin_commit_epoch`] before sending
+/// `CommitReceived`. While held, `commit_in_progress` fences any concurrent commit
+/// attempt without prematurely advancing `min_placement_epoch`.
+///
+/// Calling [`Self::commit`] advances `min_placement_epoch` to `to_epoch` and clears
+/// `commit_in_progress`. Dropping the guard without calling [`Self::commit`] clears
+/// `commit_in_progress` and leaves `min_placement_epoch` unchanged so a retry of
+/// `from_epoch -> to_epoch` can succeed.
+#[must_use = "call commit() after CommitReceived succeeds, or drop to roll back"]
+#[derive(Debug)]
+pub struct CommitEpochGuard<'a> {
+    authority: &'a MigrationFenceAuthority,
+    to_epoch: PlacementEpoch,
+    committed: bool,
+}
+
+impl CommitEpochGuard<'_> {
+    /// Finalize the epoch transition, advancing `min_placement_epoch` to `to_epoch`
+    /// and clearing `commit_in_progress`.
+    pub fn commit(mut self) {
+        let mut g = self
+            .authority
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.to_epoch > g.min_placement_epoch {
+            g.min_placement_epoch = self.to_epoch;
+        }
+        g.commit_in_progress = None;
+        self.committed = true;
+    }
+}
+
+impl Drop for CommitEpochGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut g = self
+                .authority
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.commit_in_progress == Some(self.to_epoch) {
+                g.commit_in_progress = None;
+            }
+        }
+    }
 }
 
 impl MigrationFenceAuthority {
@@ -1530,6 +1581,7 @@ impl MigrationFenceAuthority {
         Self {
             inner: Arc::new(Mutex::new(FenceAuthorityInner {
                 min_placement_epoch,
+                commit_in_progress: None,
                 current_leader_term,
                 min_lease_term,
                 lease_revoked: false,
@@ -1629,18 +1681,21 @@ impl MigrationFenceAuthority {
         }
     }
 
-    /// Atomically verify `fence` and the strict monotonic epoch transition
-    /// (`to_epoch == from_epoch + 1`, `from_epoch >= min_placement_epoch`), and advance
-    /// `min_placement_epoch` to `to_epoch` under a single lock acquisition.
+    /// Phase 1 of an atomic two-phase placement-epoch commit.
     ///
-    /// Used at the target commit point before sending `CommitReceived` so concurrent
-    /// duplicate moves sharing a [`MigrationFenceAuthority`] are fenced cleanly.
-    pub fn try_commit_epoch(
+    /// Under a single lock acquisition, verifies `fence` and the strict monotonic epoch
+    /// transition (`to_epoch == from_epoch + 1`, `from_epoch >= min_placement_epoch`),
+    /// and rejects any concurrent in-flight commit (`commit_in_progress.is_some()`).
+    ///
+    /// Records `commit_in_progress = Some(to_epoch)` without advancing `min_placement_epoch`
+    /// yet. Call [`CommitEpochGuard::commit`] once `CommitReceived` has been sent to
+    /// finalize the epoch advancement, or drop the guard on failure to roll back cleanly.
+    pub fn try_begin_commit_epoch(
         &self,
         from_epoch: PlacementEpoch,
         to_epoch: PlacementEpoch,
         fence: &MigrationLeaseFence,
-    ) -> Result<(), MigrationError> {
+    ) -> Result<CommitEpochGuard<'_>, MigrationError> {
         let expected_to = from_epoch.0.checked_add(1).map(PlacementEpoch).ok_or(
             MigrationError::InvalidEpochTransition {
                 from_epoch,
@@ -1675,9 +1730,31 @@ impl MigrationFenceAuthority {
                 actual: from_epoch,
             });
         }
-        if to_epoch > g.min_placement_epoch {
-            g.min_placement_epoch = to_epoch;
+        if let Some(in_flight) = g.commit_in_progress {
+            return Err(MigrationError::StalePlacementEpoch {
+                expected_min: in_flight,
+                actual: from_epoch,
+            });
         }
+        g.commit_in_progress = Some(to_epoch);
+        Ok(CommitEpochGuard {
+            authority: self,
+            to_epoch,
+            committed: false,
+        })
+    }
+
+    /// Atomically verify `fence` and the strict monotonic epoch transition
+    /// (`to_epoch == from_epoch + 1`, `from_epoch >= min_placement_epoch`), and advance
+    /// `min_placement_epoch` to `to_epoch`.
+    pub fn try_commit_epoch(
+        &self,
+        from_epoch: PlacementEpoch,
+        to_epoch: PlacementEpoch,
+        fence: &MigrationLeaseFence,
+    ) -> Result<(), MigrationError> {
+        self.try_begin_commit_epoch(from_epoch, to_epoch, fence)?
+            .commit();
         Ok(())
     }
 }
@@ -3153,27 +3230,37 @@ impl TargetMigrationDriver {
             );
         }
 
-        // Atomically re-check fence + epoch and advance `min_placement_epoch` right before
+        // Atomically re-check fence + epoch and reserve the in-flight commit slot right before
         // sending `CommitReceived` so concurrent duplicate moves sharing `fence_authority`
-        // are fenced cleanly.
-        if let Err(err) = fence_authority.try_commit_epoch(from_epoch, to_epoch, &commit_fence) {
-            return abort_target(
-                transport,
-                callbacks,
-                PeerResidueTracker::new(),
-                Some(move_id),
-                err,
-            );
-        }
+        // are fenced cleanly without advancing `min_placement_epoch` prematurely.
+        let commit_guard =
+            match fence_authority.try_begin_commit_epoch(from_epoch, to_epoch, &commit_fence) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    return abort_target(
+                        transport,
+                        callbacks,
+                        PeerResidueTracker::new(),
+                        Some(move_id),
+                        err,
+                    );
+                }
+            };
 
         // 6. Send `CommitReceived` strictly BEFORE resuming the sandbox!
         //    If sending fails, Source will not observe `CommitReceived` and will roll back,
-        //    so Target MUST NOT resume, and aborted outcomes return an empty `residue_tracker`.
+        //    so Target drops `commit_guard` (leaving `min_placement_epoch == from_epoch`),
+        //    MUST NOT resume, and aborted outcomes return an empty `residue_tracker`.
         if let Err(err) =
             transport.send_message(&MigrationMessage::CommitReceived { move_id, to_epoch })
         {
+            drop(commit_guard);
             return abort_target(transport, callbacks, PeerResidueTracker::new(), None, err);
         }
+
+        // `CommitReceived` succeeded: finalize the epoch advancement immediately before
+        // resuming the guest.
+        commit_guard.commit();
 
         // 7. Resume the sandbox on Target!
         if let Err(err) = callbacks.resume_guest(&manifest, &residue_tracker) {
