@@ -88,6 +88,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{DanglingReason, DanglingRef, RegistryError};
 use crate::family::FamilyRegistry;
 use crate::gc::{FamilyArenas, GarbageCollector, GcReport, Traced, trace_roots};
+use crate::region::SweepGate;
 use crate::registry::ManifestRegistry;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
@@ -1436,6 +1437,7 @@ pub struct StagingGarbageCollector {
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
     families: Option<FamilyArenas>,
+    sweep_gate: Option<Arc<SweepGate>>,
     clock: Arc<dyn Clock>,
     collect_lock: Mutex<()>,
 }
@@ -1445,6 +1447,7 @@ impl std::fmt::Debug for StagingGarbageCollector {
         f.debug_struct("StagingGarbageCollector")
             .field("config", &self.config)
             .field("has_family_registry", &self.families.is_some())
+            .field("has_sweep_gate", &self.sweep_gate.is_some())
             .finish()
     }
 }
@@ -1469,6 +1472,7 @@ impl StagingGarbageCollector {
             live_roots,
             volume_roots,
             families: None,
+            sweep_gate: None,
             clock,
             collect_lock: Mutex::new(()),
         })
@@ -1486,6 +1490,13 @@ impl StagingGarbageCollector {
             registry: families,
             arena,
         });
+        self
+    }
+
+    /// Attach a shared [`SweepGate`] so planned region evacuations can pause GC sweeps
+    /// (condemn and purge phases) and wait for any in-flight sweep to drain.
+    pub fn with_sweep_gate(mut self, gate: Arc<SweepGate>) -> Self {
+        self.sweep_gate = Some(gate);
         self
     }
 
@@ -1552,6 +1563,17 @@ impl StagingGarbageCollector {
     /// Run Phase 1 only: condemn unmarked blobs in `main` (past `condemn_grace_ms`) to
     /// `staging`. Nothing is permanently deleted.
     pub fn sweep_phase1_condemn(
+        &self,
+        mark: &StagingMarkResult,
+    ) -> Result<CondemnPhaseResult, RegistryError> {
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+        self.sweep_phase1_condemn_inner(mark)
+    }
+
+    fn sweep_phase1_condemn_inner(
         &self,
         mark: &StagingMarkResult,
     ) -> Result<CondemnPhaseResult, RegistryError> {
@@ -1622,6 +1644,18 @@ impl StagingGarbageCollector {
     /// stale duplicates already present in `main`, retain entries still within
     /// `staging_grace_ms`, and permanently delete untouched expired entries.
     pub fn sweep_phase2_purge(
+        &self,
+        mark: &StagingMarkResult,
+        phase1: &CondemnPhaseResult,
+    ) -> Result<StagingGcReport, RegistryError> {
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+        self.sweep_phase2_purge_inner(mark, phase1)
+    }
+
+    fn sweep_phase2_purge_inner(
         &self,
         mark: &StagingMarkResult,
         phase1: &CondemnPhaseResult,
@@ -1803,8 +1837,12 @@ impl StagingGarbageCollector {
     /// Run Phase 1 (`condemn`) followed by Phase 2 (`purge`) against a completed
     /// [`StagingMarkResult`].
     pub fn sweep(&self, mark: &StagingMarkResult) -> Result<StagingGcReport, RegistryError> {
-        let phase1 = self.sweep_phase1_condemn(mark)?;
-        self.sweep_phase2_purge(mark, &phase1)
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+        let phase1 = self.sweep_phase1_condemn_inner(mark)?;
+        self.sweep_phase2_purge_inner(mark, &phase1)
     }
 
     /// Run a complete fail-closed mark + condemn + purge cycle.
@@ -1812,6 +1850,11 @@ impl StagingGarbageCollector {
     /// Serialized per instance via an internal mutex so concurrent callers on the same
     /// collector cannot overlap Phase 1 condemnations with Phase 2 purges.
     pub fn collect(&self) -> Result<StagingGcReport, RegistryError> {
+        if let Some(gate) = &self.sweep_gate
+            && let Some(reason) = gate.pause_reason()
+        {
+            return Err(RegistryError::SweepPaused { reason });
+        }
         let _guard = self.collect_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mark = self.mark()?;
         self.sweep(&mark)

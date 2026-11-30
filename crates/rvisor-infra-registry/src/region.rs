@@ -1,16 +1,18 @@
 //! Multi-region replication status, region health/blackout transitions,
 //! planned region-evacuation closure copy, and strict GC sweep-pause gating.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rvisor_blob::{
-    BlobError, BlobId, EvacuationConfig, EvacuationReport, ReplicatedRegionStore, ReplicationStats,
+    BlobClass, BlobError, BlobId, BlobStore, EvacuationConfig, EvacuationReport, FamilyArenaStore,
+    FamilyId, IndexEnvelope, ReplicatedRegionStore, ReplicationStats,
 };
 
-use crate::error::RegistryError;
+use crate::error::{DanglingReason, DanglingRef, RegistryError};
 use crate::family::FamilyRegistry;
+use crate::gc::FamilyArenas;
 use crate::registry::ManifestRegistry;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 
@@ -269,7 +271,7 @@ pub struct RegionReplicationController {
     registry: Arc<ManifestRegistry>,
     live_roots: Arc<dyn LiveRootSource>,
     volume_roots: Arc<dyn VolumeRootSource>,
-    families: Option<Arc<FamilyRegistry>>,
+    families: Option<FamilyArenas>,
     sweep_gate: Arc<SweepGate>,
     region_states: RwLock<BTreeMap<String, RegionHealthState>>,
 }
@@ -285,8 +287,9 @@ impl fmt::Debug for RegionReplicationController {
 }
 
 impl RegionReplicationController {
-    /// Construct a new [`RegionReplicationController`], initializing health state for every
-    /// region in `store.topology().groups()` plus `store.local_region()`.
+    /// Construct a new [`RegionReplicationController`], initializing health state for
+    /// `store.local_region()`, every region in `store.topology().groups()`, and every
+    /// configured peer in `store.peer_regions()`.
     pub fn new(
         store: Arc<ReplicatedRegionStore>,
         registry: Arc<ManifestRegistry>,
@@ -295,24 +298,24 @@ impl RegionReplicationController {
         sweep_gate: Arc<SweepGate>,
     ) -> Self {
         let mut initial_states = BTreeMap::new();
-        let local = store.local_region();
-        initial_states.insert(
-            local.to_owned(),
-            if store.is_region_blackout(local) {
+        let state_for = |region: &str| {
+            if store.is_region_blackout(region) {
                 RegionHealthState::Blackout
             } else {
                 RegionHealthState::Healthy
-            },
-        );
+            }
+        };
+
+        let local = store.local_region();
+        initial_states.insert(local.to_owned(), state_for(local));
         for members in store.topology().groups().values() {
             for region in members {
-                let state = if store.is_region_blackout(region) {
-                    RegionHealthState::Blackout
-                } else {
-                    RegionHealthState::Healthy
-                };
-                initial_states.insert(region.clone(), state);
+                initial_states.insert(region.clone(), state_for(region));
             }
+        }
+        for peer in store.peer_regions() {
+            let state = state_for(&peer);
+            initial_states.insert(peer, state);
         }
 
         Self {
@@ -326,10 +329,18 @@ impl RegionReplicationController {
         }
     }
 
-    /// Attach a [`FamilyRegistry`] so planned evacuations include active family `base_image`,
-    /// profile hints, and shared snapshot roots.
-    pub fn with_family_registry(mut self, families: Arc<FamilyRegistry>) -> Self {
-        self.families = Some(families);
+    /// Attach a [`FamilyRegistry`] and [`FamilyArenaStore`] so planned evacuations include
+    /// active family `base_image`, profile hints, shared snapshots, and any shared-store
+    /// blobs referenced through family-arena-scoped snapshots.
+    pub fn with_family_registry(
+        mut self,
+        families: Arc<FamilyRegistry>,
+        arena: Arc<FamilyArenaStore>,
+    ) -> Self {
+        self.families = Some(FamilyArenas {
+            registry: families,
+            arena,
+        });
         self
     }
 
@@ -406,25 +417,31 @@ impl RegionReplicationController {
     }
 
     /// Fail-closed collection of all live shared-store root [`BlobId`]s across:
-    /// 1. [`ManifestRegistry`] committed roots and active reservation pins,
+    /// 1. [`ManifestRegistry`] committed roots (strict) and uploaded pre-upload reservation pins,
     /// 2. [`LiveRootSource::live_job_roots`],
     /// 3. [`VolumeRootSource::live_volume_roots`], and
-    /// 4. optional [`FamilyRegistry::global_roots`].
+    /// 4. optional [`FamilyRegistry::global_roots_at`] (resolving family-arena-only index blobs
+    ///    via [`FamilyArenaStore`] to discover their shared-store descendants).
     ///
-    /// Returns a deterministically sorted, deduplicated list of root [`BlobId`]s.
+    /// Returns a deterministically sorted, deduplicated list of shared-store root [`BlobId`]s.
     pub fn gather_all_live_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
         let now = self.registry.clock().now_unix_ms();
         let (committed, reserved) = self.registry.collect_committed_and_reserved(now);
         let live_job_roots = self.live_roots.live_job_roots()?;
         let volume_roots = self.volume_roots.live_volume_roots()?;
 
+        let local_store = self.store.local_store();
         let mut roots = BTreeSet::new();
         roots.extend(committed);
-        roots.extend(reserved);
+        for id in reserved {
+            if local_store.head(&id)?.is_some() {
+                roots.insert(id);
+            }
+        }
         roots.extend(live_job_roots);
         roots.extend(volume_roots.iter_all());
-        if let Some(families) = &self.families {
-            roots.extend(families.global_roots());
+        if let Some(fa) = &self.families {
+            resolve_family_roots(local_store.as_ref(), fa, now, &mut roots)?;
         }
         Ok(roots.into_iter().collect())
     }
@@ -470,6 +487,12 @@ impl RegionReplicationController {
             }
         }
 
+        if !self.store.has_peer_store(target_region) {
+            return Err(RegistryError::InvalidInput(format!(
+                "target region '{target_region}' has no configured peer store"
+            )));
+        }
+
         if let Err(err) = cfg.validate() {
             return Err(RegistryError::InvalidInput(err.to_string()));
         }
@@ -506,4 +529,123 @@ impl RegionReplicationController {
             }
         })
     }
+}
+
+fn resolve_family_roots(
+    local_store: &dyn BlobStore,
+    fa: &FamilyArenas,
+    now: u64,
+    shared_roots: &mut BTreeSet<BlobId>,
+) -> Result<(), RegistryError> {
+    let family_roots = fa.registry.global_roots_at(now);
+    if family_roots.is_empty() {
+        return Ok(());
+    }
+
+    let family_ids = fa.registry.family_ids();
+    let mut family_of: HashMap<BlobId, FamilyId> = HashMap::new();
+    let mut visited_arena: HashSet<BlobId> = HashSet::new();
+    let mut worklist: VecDeque<(Option<BlobId>, BlobId)> = VecDeque::new();
+
+    for root in family_roots {
+        if local_store.head(&root)?.is_some() {
+            shared_roots.insert(root);
+            continue;
+        }
+        if root.tag.class() == BlobClass::Index {
+            if visited_arena.insert(root) {
+                worklist.push_back((None, root));
+            }
+        } else if find_in_family_arenas(fa, &family_ids, None, &root)?.is_none() {
+            return Err(RegistryError::MarkAborted {
+                dangling_refs: vec![DanglingRef {
+                    parent: None,
+                    missing: root,
+                    reason: DanglingReason::MissingDataBlob,
+                }],
+            });
+        }
+    }
+
+    while let Some((parent, id)) = worklist.pop_front() {
+        let hint = match parent {
+            Some(p) => family_of.get(&p).copied(),
+            None => fa
+                .registry
+                .get_snapshot_lease(&id)
+                .and_then(|lease| lease.family_id),
+        };
+
+        let Some((fid, bytes)) = fetch_from_family_arenas(fa, &family_ids, hint, &id)? else {
+            return Err(RegistryError::MarkAborted {
+                dangling_refs: vec![DanglingRef {
+                    parent,
+                    missing: id,
+                    reason: DanglingReason::MissingIndexBlob,
+                }],
+            });
+        };
+        family_of.insert(id, fid);
+
+        let (_kind, refs) =
+            IndexEnvelope::parse_refs(&bytes).map_err(|err| RegistryError::MarkAborted {
+                dangling_refs: vec![DanglingRef {
+                    parent,
+                    missing: id,
+                    reason: DanglingReason::InvalidIndexEnvelope(err.to_string()),
+                }],
+            })?;
+
+        for child in refs {
+            if local_store.head(&child)?.is_some() {
+                shared_roots.insert(child);
+            } else if child.tag.class() == BlobClass::Index && visited_arena.insert(child) {
+                worklist.push_back((Some(id), child));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn fetch_from_family_arenas(
+    fa: &FamilyArenas,
+    family_ids: &[FamilyId],
+    hint: Option<FamilyId>,
+    id: &BlobId,
+) -> Result<Option<(FamilyId, Vec<u8>)>, RegistryError> {
+    for fid in hint
+        .into_iter()
+        .chain(family_ids.iter().copied().filter(|&f| Some(f) != hint))
+    {
+        if !fa.arena.family_dir(fid).try_exists()? {
+            continue;
+        }
+        match fa.arena.family_store(fid)?.get(id) {
+            Ok(bytes) => return Ok(Some((fid, bytes))),
+            Err(BlobError::NotFound(_)) => {}
+            Err(other) => return Err(RegistryError::Blob(other)),
+        }
+    }
+    Ok(None)
+}
+
+fn find_in_family_arenas(
+    fa: &FamilyArenas,
+    family_ids: &[FamilyId],
+    hint: Option<FamilyId>,
+    id: &BlobId,
+) -> Result<Option<FamilyId>, RegistryError> {
+    for fid in hint
+        .into_iter()
+        .chain(family_ids.iter().copied().filter(|&f| Some(f) != hint))
+    {
+        if !fa.arena.family_dir(fid).try_exists()? {
+            continue;
+        }
+        if fa.arena.family_store(fid)?.head(id)?.is_some() {
+            return Ok(Some(fid));
+        }
+    }
+    Ok(None)
 }

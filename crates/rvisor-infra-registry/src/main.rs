@@ -111,7 +111,7 @@ fn run(args: CliArgs) -> Result<(), String> {
 
     let mut family_collector_builder = FamilyCollector::new(
         Arc::clone(&families),
-        arena,
+        Arc::clone(&arena),
         clock,
         args.gc_config.grace_period_g_ms,
         DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
@@ -150,7 +150,7 @@ fn run(args: CliArgs) -> Result<(), String> {
                 volume_roots,
                 gate,
             )
-            .with_family_registry(Arc::clone(&families)),
+            .with_family_registry(Arc::clone(&families), arena),
         ))
     } else {
         None

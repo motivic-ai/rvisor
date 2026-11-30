@@ -17,14 +17,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, EvacuationConfig, FamilyArenaStore,
     IndexEnvelope, IndexKind, LocalDirStore, ReplicatedRegionStore, ReplicationConfig,
-    ReplicationTopology, format_key,
+    ReplicationTopology, format_key, hash_data, hash_index,
 };
 use rvisor_infra_registry::{
     BuildEntry, Clock, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
-    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, ManifestRegistry,
-    ManualClock, ProfileHintKey, RegionHealthState, RegionReplicationController, RegistryError,
-    RegistryHttpHandler, RegistryHttpServer, SnapshotEntry, SweepGate, VolumeRootSource,
-    VolumeRoots, verify_reachable_closure,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LocalStagingTier,
+    ManifestRegistry, ManualClock, ProfileHintKey, RegionHealthState, RegionReplicationController,
+    RegistryError, RegistryHttpHandler, RegistryHttpServer, SnapshotEntry, StagingGarbageCollector,
+    StagingGcConfig, StagingTier, SweepGate, VolumeRootSource, VolumeRoots,
+    verify_reachable_closure,
 };
 
 struct TempDir(PathBuf);
@@ -522,6 +523,7 @@ fn planned_region_evacuation_copies_all_live_root_closures_and_converges_under_c
         .with_sweep_gate(Arc::clone(&sweep_gate)),
     );
 
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arenas")).unwrap());
     let controller = Arc::new(
         RegionReplicationController::new(
             Arc::clone(&repl_store),
@@ -530,7 +532,7 @@ fn planned_region_evacuation_copies_all_live_root_closures_and_converges_under_c
             Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
             Arc::clone(&sweep_gate),
         )
-        .with_family_registry(Arc::clone(&families)),
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
     );
 
     let server = RegistryHttpServer::bind("127.0.0.1:0", registry, gc)
@@ -728,7 +730,7 @@ fn sweep_pause_guard_blocks_gc_during_evacuation_and_waits_for_active_sweep() {
             Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
             Arc::clone(&sweep_gate),
         )
-        .with_family_registry(Arc::clone(&families)),
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
     );
 
     let server = RegistryHttpServer::bind("127.0.0.1:0", Arc::clone(&registry), Arc::clone(&gc))
@@ -1219,4 +1221,474 @@ fn registry_binary_serves_replication_status_state_and_evacuation() {
         dangling.is_empty(),
         "expected zero dangling refs in us-west-2, got {dangling:?}"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Test 6 (Finding 1): Family-arena-scoped snapshots evacuate shared descendants
+// -----------------------------------------------------------------------------
+
+#[test]
+fn family_arena_scoped_snapshot_evacuates_shared_descendants_without_not_found() {
+    let tmp = TempDir::new("evac-family-arena");
+    let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
+    let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
+    let arena = Arc::new(FamilyArenaStore::open(tmp.path().join("arenas")).unwrap());
+
+    let mut topology = ReplicationTopology::new();
+    topology.add_group("grp-a", ["region-a"]).unwrap();
+    topology.add_group("grp-b", ["region-b"]).unwrap();
+
+    let mut peers: BTreeMap<String, Arc<dyn BlobStore>> = BTreeMap::new();
+    peers.insert(
+        "region-b".into(),
+        Arc::clone(&peer_dir) as Arc<dyn BlobStore>,
+    );
+
+    let repl_store = Arc::new(
+        ReplicatedRegionStore::new(
+            "region-a",
+            Arc::clone(&local_dir) as Arc<dyn BlobStore>,
+            topology,
+            peers,
+            ReplicationConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let registry = Arc::new(ManifestRegistry::in_memory(Arc::clone(&clock) as Arc<_>));
+    let live_roots = Arc::new(InMemoryLiveRootSource::default());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let sweep_gate = Arc::new(SweepGate::new());
+
+    // Shared-store blobs referenced by a family-arena-scoped snapshot chain.
+    let (fam_base_root, _, _) = make_two_level_closure(local_dir.as_ref(), "fam-base");
+    let (shared_fs_root, shared_fs_mid, shared_fs_leaf) =
+        make_two_level_closure(local_dir.as_ref(), "shared-fs-descendant");
+    let shared_direct_blob = put_data_blob(local_dir.as_ref(), b"shared-direct-from-arena");
+    let orphan_shared_blob = put_data_blob(local_dir.as_ref(), b"unreferenced-shared-orphan");
+
+    let families = Arc::new(FamilyRegistry::new(Arc::clone(&clock) as Arc<_>));
+    let fam_id = families.create_family(Some(fam_base_root));
+
+    // Store a nested family-arena-scoped snapshot graph ONLY in `FamilyArenaStore`:
+    //   arena_snap_root (arena) -> [arena_child_idx (arena), shared_direct_blob (shared)]
+    //   arena_child_idx (arena) -> [shared_fs_root (shared), arena_delta_data (arena)]
+    let fam_store = arena.family_store(fam_id).unwrap();
+    let arena_delta_data = put_data_blob(fam_store.as_ref(), b"arena-only-delta-page");
+    let arena_child_idx = put_index_blob(
+        fam_store.as_ref(),
+        IndexKind::ExtentTreeNode,
+        vec![shared_fs_root, arena_delta_data],
+        b"arena-child-idx",
+    );
+    let arena_snap_root = put_index_blob(
+        fam_store.as_ref(),
+        IndexKind::Manifest,
+        vec![arena_child_idx, shared_direct_blob],
+        b"arena-snap-root",
+    );
+    // Confirm the arena snapshot does NOT exist in `local_dir` (shared store).
+    assert!(local_dir.head(&arena_snap_root).unwrap().is_none());
+    assert!(local_dir.head(&arena_child_idx).unwrap().is_none());
+
+    families
+        .register_pinned_snapshot(arena_snap_root, Some(fam_id), 256)
+        .unwrap();
+
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::default(),
+            Arc::clone(&registry),
+            Arc::clone(&repl_store) as Arc<dyn BlobStore>,
+            Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+            Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+            Arc::clone(&clock) as Arc<_>,
+        )
+        .unwrap()
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena))
+        .with_sweep_gate(Arc::clone(&sweep_gate)),
+    );
+
+    let controller = Arc::new(
+        RegionReplicationController::new(
+            Arc::clone(&repl_store),
+            Arc::clone(&registry),
+            Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+            Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+            Arc::clone(&sweep_gate),
+        )
+        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
+    );
+
+    let handler = RegistryHttpHandler::new(Arc::clone(&registry), Arc::clone(&gc))
+        .with_replication(Arc::clone(&controller));
+
+    let resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/regions/region-a/evacuate".into(),
+        query: None,
+        body: br#"{"target_region":"region-b"}"#.to_vec(),
+    });
+    let body = String::from_utf8(resp.body).unwrap();
+    assert_eq!(resp.status, 200, "body={body}");
+    assert!(body.contains("\"converged\":true"), "body={body}");
+
+    // Every shared blob reachable through the family-arena snapshot must exist in region-b.
+    let expected_shared = vec![fam_base_root, shared_fs_root, shared_direct_blob];
+    let dangling = verify_reachable_closure(peer_dir.as_ref(), &expected_shared).unwrap();
+    assert!(
+        dangling.is_empty(),
+        "expected zero dangling refs in region-b, got {dangling:?}"
+    );
+    assert!(peer_dir.head(&shared_fs_mid).unwrap().is_some());
+    assert!(peer_dir.head(&shared_fs_leaf).unwrap().is_some());
+
+    // Arena-only blobs and unreferenced shared orphans must NOT be in region-b.
+    assert!(peer_dir.head(&arena_snap_root).unwrap().is_none());
+    assert!(peer_dir.head(&arena_child_idx).unwrap().is_none());
+    assert!(peer_dir.head(&arena_delta_data).unwrap().is_none());
+    assert!(peer_dir.head(&orphan_shared_blob).unwrap().is_none());
+
+    // Fail-closed check: a family-scoped snapshot missing from BOTH shared store and arena
+    // must abort evacuation with RegistryError::MarkAborted (409 Conflict).
+    let missing_snap_id = hash_index(b"missing-from-both-stores");
+    families
+        .register_pinned_snapshot(missing_snap_id, Some(fam_id), 64)
+        .unwrap();
+    let err = controller
+        .evacuate_region("region-a", "region-b", &EvacuationConfig::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::MarkAborted { .. }),
+        "expected MarkAborted for missing family-arena index root, got {err:?}"
+    );
+    assert!(!sweep_gate.is_paused());
+}
+
+// -----------------------------------------------------------------------------
+// Test 7 (Finding 2): Un-uploaded pre-upload reservations do not abort evacuation
+// -----------------------------------------------------------------------------
+
+struct MidEvacUploadRootSource {
+    initial_root: BlobId,
+    store: Arc<LocalDirStore>,
+    late_payload: Vec<u8>,
+    late_id: BlobId,
+    calls: AtomicUsize,
+}
+
+impl LiveRootSource for MidEvacUploadRootSource {
+    fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            // Simulate an uploader finishing its upload of a pre-reserved blob between pass 1
+            // and pass 2 of evacuation!
+            self.store.put(&self.late_id, &self.late_payload).unwrap();
+        }
+        Ok(vec![self.initial_root])
+    }
+}
+
+#[test]
+fn unuploaded_reservation_does_not_abort_evacuation_and_mid_evac_upload_is_copied() {
+    let tmp = TempDir::new("evac-reservations");
+    let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
+    let peer_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
+
+    let mut peers: BTreeMap<String, Arc<dyn BlobStore>> = BTreeMap::new();
+    peers.insert(
+        "region-b".into(),
+        Arc::clone(&peer_dir) as Arc<dyn BlobStore>,
+    );
+
+    let repl_store = Arc::new(
+        ReplicatedRegionStore::new(
+            "region-a",
+            Arc::clone(&local_dir) as Arc<dyn BlobStore>,
+            ReplicationTopology::new(),
+            peers,
+            ReplicationConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let registry = Arc::new(ManifestRegistry::in_memory(Arc::clone(&clock) as Arc<_>));
+
+    let initial_root = put_data_blob(local_dir.as_ref(), b"initial-committed-live-blob");
+
+    // Pre-upload reservations for two blobs not yet uploaded to `local_dir`:
+    // 1. `never_uploaded_id`: stays absent throughout evacuation (must NOT abort).
+    // 2. `late_upload_id`: uploaded between pass 1 and pass 2 (must be picked up and copied!).
+    let never_uploaded_id = hash_data(b"still-in-flight-never-lands");
+    let late_payload = b"reserved-then-uploaded-mid-evacuation".to_vec();
+    let late_upload_id = hash_data(&late_payload);
+    registry
+        .reserve_blobs(&[never_uploaded_id, late_upload_id], 60_000)
+        .unwrap();
+
+    assert!(local_dir.head(&never_uploaded_id).unwrap().is_none());
+    assert!(local_dir.head(&late_upload_id).unwrap().is_none());
+
+    let live_roots = Arc::new(MidEvacUploadRootSource {
+        initial_root,
+        store: Arc::clone(&local_dir),
+        late_payload,
+        late_id: late_upload_id,
+        calls: AtomicUsize::new(0),
+    });
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let sweep_gate = Arc::new(SweepGate::new());
+
+    let controller = Arc::new(RegionReplicationController::new(
+        Arc::clone(&repl_store),
+        Arc::clone(&registry),
+        Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+        Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+        Arc::clone(&sweep_gate),
+    ));
+
+    let report = controller
+        .evacuate_region("region-a", "region-b", &EvacuationConfig::default())
+        .unwrap();
+    assert!(report.converged, "report={report:?}");
+    assert!(
+        report.passes >= 3,
+        "expected >= 3 passes (pass1 initial, pass2 late upload, pass3 converge), got {report:?}"
+    );
+    assert!(peer_dir.head(&initial_root).unwrap().is_some());
+    assert!(
+        peer_dir.head(&late_upload_id).unwrap().is_some(),
+        "reserved blob uploaded mid-evacuation must be copied before convergence"
+    );
+    assert!(
+        peer_dir.head(&never_uploaded_id).unwrap().is_none(),
+        "never-uploaded reservation should simply be skipped without aborting"
+    );
+
+    // Committed roots MUST remain strictly fail-closed!
+    let missing_committed = hash_index(b"missing-committed-template");
+    registry
+        .register_template("broken-app", missing_committed, 1)
+        .unwrap();
+    let err = controller
+        .evacuate_region("region-a", "region-b", &EvacuationConfig::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::Blob(BlobError::NotFound(id)) if id == missing_committed),
+        "expected strict BlobError::NotFound for missing committed root, got {err:?}"
+    );
+    assert!(!sweep_gate.is_paused());
+}
+
+// -----------------------------------------------------------------------------
+// Test 8 (Finding 3): Ungrouped peer stores & topology-only regions without peer stores
+// -----------------------------------------------------------------------------
+
+#[test]
+fn ungrouped_peer_stores_work_and_topology_only_regions_without_peer_store_return_400() {
+    let tmp = TempDir::new("evac-peer-regions");
+    let local_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-a")).unwrap());
+    let peer_b_dir = Arc::new(LocalDirStore::open(tmp.path().join("region-b")).unwrap());
+
+    // Configure topology with another group containing `region-c` (NO peer store configured),
+    // while `region-b` is an ungrouped/out-of-group peer WITH a configured peer store.
+    let mut topology = ReplicationTopology::new();
+    topology.add_group("grp-c", ["region-c"]).unwrap();
+
+    let mut peers: BTreeMap<String, Arc<dyn BlobStore>> = BTreeMap::new();
+    peers.insert(
+        "region-b".into(),
+        Arc::clone(&peer_b_dir) as Arc<dyn BlobStore>,
+    );
+
+    let repl_store = Arc::new(
+        ReplicatedRegionStore::new(
+            "region-a",
+            Arc::clone(&local_dir) as Arc<dyn BlobStore>,
+            topology,
+            peers,
+            ReplicationConfig::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(repl_store.peer_regions(), vec!["region-b".to_owned()]);
+    assert!(repl_store.has_peer_store("region-b"));
+    assert!(!repl_store.has_peer_store("region-c"));
+
+    let clock = Arc::new(ManualClock::new(now_unix_ms()));
+    let registry = Arc::new(ManifestRegistry::in_memory(Arc::clone(&clock) as Arc<_>));
+    let (tmpl_root, _, _) = make_two_level_closure(local_dir.as_ref(), "ungrouped-peer-tmpl");
+    registry.register_template("app", tmpl_root, 1).unwrap();
+
+    let live_roots = Arc::new(InMemoryLiveRootSource::default());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let sweep_gate = Arc::new(SweepGate::new());
+
+    let gc = Arc::new(
+        GarbageCollector::new(
+            GcConfig::default(),
+            Arc::clone(&registry),
+            Arc::clone(&repl_store) as Arc<dyn BlobStore>,
+            Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+            Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+            Arc::clone(&clock) as Arc<_>,
+        )
+        .unwrap()
+        .with_sweep_gate(Arc::clone(&sweep_gate)),
+    );
+
+    let controller = Arc::new(RegionReplicationController::new(
+        Arc::clone(&repl_store),
+        Arc::clone(&registry),
+        Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+        Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+        Arc::clone(&sweep_gate),
+    ));
+
+    let handler = RegistryHttpHandler::new(Arc::clone(&registry), Arc::clone(&gc))
+        .with_replication(Arc::clone(&controller));
+
+    // 1. GET /v1/replication/status includes local region-a, ungrouped peer region-b, and topology region-c.
+    let status_resp = handler.handle(&HttpRequest {
+        method: "GET".into(),
+        path: "/v1/replication/status".into(),
+        query: None,
+        body: Vec::new(),
+    });
+    let status_body = String::from_utf8(status_resp.body).unwrap();
+    assert_eq!(status_resp.status, 200, "body={status_body}");
+    assert!(
+        status_body.contains(
+            "\"region_states\":{\"region-a\":\"healthy\",\"region-b\":\"healthy\",\"region-c\":\"healthy\"}"
+        ),
+        "body={status_body}"
+    );
+
+    // 2. Ungrouped peer `region-b` accepts POST /v1/regions/region-b/state.
+    let state_resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/regions/region-b/state".into(),
+        query: None,
+        body: br#"{"state":"degraded"}"#.to_vec(),
+    });
+    assert_eq!(state_resp.status, 200);
+    let state_resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/regions/region-b/state".into(),
+        query: None,
+        body: br#"{"state":"healthy"}"#.to_vec(),
+    });
+    assert_eq!(state_resp.status, 200);
+
+    // 3. Topology-only region `region-c` (no configured peer store) returns 400 (never 500)
+    //    and leaves sweep_paused == false.
+    let no_peer_resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/regions/region-a/evacuate".into(),
+        query: None,
+        body: br#"{"target_region":"region-c"}"#.to_vec(),
+    });
+    let no_peer_body = String::from_utf8(no_peer_resp.body).unwrap();
+    assert_eq!(
+        no_peer_resp.status, 400,
+        "expected 400 for topology-only region without peer store, got {} body={no_peer_body}",
+        no_peer_resp.status
+    );
+    assert!(
+        !sweep_gate.is_paused(),
+        "invalid target without peer store must never leave sweep_paused == true"
+    );
+
+    // 4. Ungrouped peer `region-b` succeeds on POST /v1/regions/region-a/evacuate!
+    let evac_resp = handler.handle(&HttpRequest {
+        method: "POST".into(),
+        path: "/v1/regions/region-a/evacuate".into(),
+        query: None,
+        body: br#"{"target_region":"region-b"}"#.to_vec(),
+    });
+    let evac_body = String::from_utf8(evac_resp.body).unwrap();
+    assert_eq!(evac_resp.status, 200, "body={evac_body}");
+    assert!(evac_body.contains("\"converged\":true"), "body={evac_body}");
+
+    let dangling = verify_reachable_closure(peer_b_dir.as_ref(), &[tmpl_root]).unwrap();
+    assert!(dangling.is_empty(), "dangling={dangling:?}");
+}
+
+// -----------------------------------------------------------------------------
+// Test 9 (Finding 4): StagingGarbageCollector respects SweepGate
+// -----------------------------------------------------------------------------
+
+#[test]
+fn staging_garbage_collector_respects_sweep_gate() {
+    let tmp = TempDir::new("staging-sweep-gate");
+    let main_store = Arc::new(LocalDirStore::open(tmp.path().join("main")).unwrap());
+    let staging_store = Arc::new(LocalDirStore::open(tmp.path().join("staging")).unwrap());
+    let tier = Arc::new(LocalStagingTier::new(main_store, staging_store));
+
+    let live_blob = put_data_blob(tier.main_store(), b"staging-gc-live-blob");
+    let orphan_blob = put_data_blob(tier.main_store(), b"staging-gc-orphan-blob");
+
+    // Advance clock well past condemn and staging grace windows.
+    let future_now = now_unix_ms() + 10 * 60 * 60 * 1000;
+    let clock = Arc::new(ManualClock::new(future_now));
+    let registry = Arc::new(ManifestRegistry::in_memory(Arc::clone(&clock) as Arc<_>));
+    registry
+        .register_template("live-app", live_blob, 1)
+        .unwrap();
+    let live_roots = Arc::new(InMemoryLiveRootSource::default());
+    let volume_roots = Arc::new(InMemoryVolumeRootSource::default());
+    let sweep_gate = Arc::new(SweepGate::new());
+
+    let staging_gc = StagingGarbageCollector::new(
+        StagingGcConfig::default(),
+        Arc::clone(&registry),
+        Arc::clone(&tier) as Arc<dyn StagingTier>,
+        Arc::clone(&live_roots) as Arc<dyn LiveRootSource>,
+        Arc::clone(&volume_roots) as Arc<dyn VolumeRootSource>,
+        Arc::clone(&clock) as Arc<_>,
+    )
+    .unwrap()
+    .with_sweep_gate(Arc::clone(&sweep_gate));
+
+    // Mark succeeds even while paused (read-only phase); capture a mark to test direct sweep entry points.
+    let mark = staging_gc.mark().unwrap();
+
+    // Hold SweepPauseGuard -> every sweep/collect entry point fails closed with SweepPaused.
+    let pause = sweep_gate.acquire_sweep_pause("evacuate region-a -> region-b");
+
+    assert!(matches!(
+        staging_gc.collect(),
+        Err(RegistryError::SweepPaused { .. })
+    ));
+    assert!(matches!(
+        staging_gc.sweep(&mark),
+        Err(RegistryError::SweepPaused { .. })
+    ));
+    assert!(matches!(
+        staging_gc.sweep_phase1_condemn(&mark),
+        Err(RegistryError::SweepPaused { .. })
+    ));
+
+    // Build a phase1 result before pause or test phase2_purge while paused after releasing & re-acquiring.
+    drop(pause);
+    let phase1 = staging_gc.sweep_phase1_condemn(&mark).unwrap();
+    assert_eq!(phase1.condemned_count, 1);
+
+    let pause2 = sweep_gate.acquire_sweep_pause("evacuate region-a -> region-b (phase 2)");
+    assert!(matches!(
+        staging_gc.sweep_phase2_purge(&mark, &phase1),
+        Err(RegistryError::SweepPaused { .. })
+    ));
+    drop(pause2);
+
+    // After releasing the pause guard, phase2 and full collect succeed normally.
+    let report = staging_gc.sweep_phase2_purge(&mark, &phase1).unwrap();
+    assert_eq!(report.condemned_count, 1);
+    assert!(tier.main_store().head(&live_blob).unwrap().is_some());
+    assert!(tier.main_store().head(&orphan_blob).unwrap().is_none());
+
+    let full_report = staging_gc.collect().unwrap();
+    assert_eq!(full_report.marked_count, 1);
 }
