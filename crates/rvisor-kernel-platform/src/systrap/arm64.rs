@@ -195,8 +195,10 @@ const LINUX_TASK_SIZE_MAX: u64 = 0x0001_0000_0000_0000;
 
 /// Fixed file descriptor number inside the stub process for the Unix socketpair.
 const STUB_SOCK_FD: i32 = 3;
-/// Stub fd of the MM reply memfd: the MM thread `pwrite64`s each MM status byte into it.
+/// Stub fd of the MM reply memfd: installed during child bootstrap and never mapped in the
+/// stub; the MM thread `pwrite64`s each MM status byte into it.
 const STUB_REPLY_FD: i32 = 4;
+const _: () = assert!(STUB_SOCK_FD == 3 && STUB_REPLY_FD == 4);
 /// Size of the MM reply memfd; the warden reads byte 0.
 const MM_REPLY_SIZE: usize = 4096;
 
@@ -287,8 +289,6 @@ const CMD_MMAP_INSTALL: u32 = 8;
 const CMD_MMAP_FD: u32 = 9;
 /// Close cache fd `mm_arg5`.
 const CMD_CLOSE: u32 = 10;
-/// Move the `SCM_RIGHTS` fd (always fd 0) to fd `mm_arg5` (the reply memfd at boot).
-const CMD_FD_INSTALL: u32 = 11;
 
 const EXIT_SYSCALL: u32 = 1;
 const EXIT_FAULT: u32 = 2;
@@ -693,6 +693,7 @@ struct SpawnRequest {
     shm_fd: i32,
     parent_sock_fd: i32,
     child_sock_fd: i32,
+    reply_fd: i32,
     max_fd_fallback: u32,
     probe_start_slot: u64,
     entry_off: u64,
@@ -771,11 +772,12 @@ const _: () = {
     assert!(offset_of!(SpawnRequest, shm_fd) == 16);
     assert!(offset_of!(SpawnRequest, parent_sock_fd) == 20);
     assert!(offset_of!(SpawnRequest, child_sock_fd) == 24);
-    assert!(offset_of!(SpawnRequest, max_fd_fallback) == 28);
-    assert!(offset_of!(SpawnRequest, probe_start_slot) == 32);
-    assert!(offset_of!(SpawnRequest, entry_off) == 40);
-    assert!(offset_of!(SpawnRequest, result) == 48);
-    assert!(core::mem::size_of::<SpawnRequest>() == 56);
+    assert!(offset_of!(SpawnRequest, reply_fd) == 28);
+    assert!(offset_of!(SpawnRequest, max_fd_fallback) == 32);
+    assert!(offset_of!(SpawnRequest, probe_start_slot) == 40);
+    assert!(offset_of!(SpawnRequest, entry_off) == 48);
+    assert!(offset_of!(SpawnRequest, result) == 56);
+    assert!(core::mem::size_of::<SpawnRequest>() == 64);
 };
 
 unsafe extern "C" {
@@ -1027,7 +1029,7 @@ global_asm!(
     "b.ne .Lst_arm64_boot_fatal",
     "add sp, sp, #128",
 
-    // Close `notif_fd` in the stub so only `STUB_SOCK_FD (3)` remains open.
+    // Close `notif_fd` in the stub so only `STUB_SOCK_FD (3)` and `STUB_REPLY_FD (4)` remain open.
     "mov w0, w24",
     "mov x8, #57",                          // SYS_CLOSE
     "svc #0",
@@ -1188,12 +1190,10 @@ global_asm!(
     "b.eq .Lst_arm64_mm_cmd_mmap",
     "cmp w9, #{CMD_CLOSE}",
     "b.eq .Lst_arm64_mm_cmd_close",
-    "cmp w9, #{CMD_FD_INSTALL}",
-    "b.eq .Lst_arm64_mm_cmd_mmap",
     "mov x0, #-22",                         // -EINVAL
     "b .Lst_arm64_mm_reply_ret",
 
-    // --- CMD_MMAP / CMD_MMAP_INSTALL / CMD_FD_INSTALL: recvmsg(fd=3) one SCM_RIGHTS fd ---
+    // --- CMD_MMAP / CMD_MMAP_INSTALL: recvmsg(fd=3) one SCM_RIGHTS fd ---
     // Guest vCPUs can rewrite this RW stack at any time, so nothing is read back from it:
     // fds 0..2 are closed and cache fds start at FD_CACHE_BASE, so the received fd is fd 0.
     ".Lst_arm64_mm_cmd_mmap:",
@@ -1251,7 +1251,7 @@ global_asm!(
     "b.eq .Lst_arm64_mm_reply_ok",
     "b .Lst_arm64_mm_reply_ret",
 
-    // --- Install tail: dup3(0, mm_arg5), close(0); CMD_MMAP_INSTALL then maps mm_arg5 ---
+    // --- CMD_MMAP_INSTALL tail: dup3(0, mm_arg5), close(0), then map mm_arg5 ---
     ".Lst_arm64_mm_install:",
     "mov x0, #0",
     "ldr x1, [x21, #{OFF_MM_ARG5}]",
@@ -1264,9 +1264,6 @@ global_asm!(
     "svc #0",
     "mov x0, x24",
     "tbnz x0, #63, .Lst_arm64_mm_reply_ret",
-    "ldr w9, [x21, #{OFF_MM_CMD}]",
-    "cmp w9, #{CMD_FD_INSTALL}",
-    "b.eq .Lst_arm64_mm_reply_ok",
 
     // --- CMD_MMAP_FD: map cache fd `mm_arg5` (a warden-chosen number in stub-RO memory) ---
     ".Lst_arm64_mm_cmd_mmap_fd:",
@@ -2142,17 +2139,44 @@ global_asm!(
     "add x12, x21, #{OFF_MM_BPF_FILTERS}",
     "str x12, [x21, #{OFF_MM_BPF_FPROG_FILTER}]",
 
-    // 10. Place child socket at STUB_SOCK_FD (3) via `dup3` (skip if already 3),
-    //     close fds 0, 1, 2, and close everything >= 4 via `close_range` (with fallback).
-    "ldrsw x0, [x19, #{REQ_CHILD_SOCK_FD}]",
-    "cmp w0, #{STUB_SOCK_FD}",
+    // 10. Place child socket at STUB_SOCK_FD (3) and reply memfd at STUB_REPLY_FD (4) via
+    //     `dup3`, close fds 0, 1, 2, and close everything >= 5 via `close_range` (with fallback).
+    //     All mmaps are complete, so only `child_sock` (w22) and `reply_fd` (w23) are needed.
+    "ldr w22, [x19, #{REQ_CHILD_SOCK_FD}]",
+    "ldr w23, [x19, #{REQ_REPLY_FD}]",
+    "cmp w23, #{STUB_SOCK_FD}",
+    "b.ne .Lst_arm64_child_reply_not_sock",
+    "mov w1, #5",
+    "mov w9, #6",
+    "cmp w22, #5",
+    "csel w1, w9, w1, eq",                  // tmp = (child_sock == 5) ? 6 : 5
+    "mov w0, w23",
+    "mov w23, w1",
+    "mov x2, #0",                           // flags = 0
+    "mov x8, #24",                          // SYS_DUP3
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_child_die_112",
+    ".Lst_arm64_child_reply_not_sock:",
+
+    "cmp w22, #{STUB_SOCK_FD}",
     "b.eq .Lst_arm64_child_sock_ready",
+    "mov w0, w22",
     "mov x1, #{STUB_SOCK_FD}",
     "mov x2, #0",                           // flags = 0
     "mov x8, #24",                          // SYS_DUP3
     "svc #0",
     "tbnz x0, #63, .Lst_arm64_child_die_109",
     ".Lst_arm64_child_sock_ready:",
+
+    "cmp w23, #{STUB_REPLY_FD}",
+    "b.eq .Lst_arm64_child_reply_ready",
+    "mov w0, w23",
+    "mov x1, #{STUB_REPLY_FD}",
+    "mov x2, #0",                           // flags = 0
+    "mov x8, #24",                          // SYS_DUP3
+    "svc #0",
+    "tbnz x0, #63, .Lst_arm64_child_die_112",
+    ".Lst_arm64_child_reply_ready:",
 
     "mov x0, #0",                           // close(0)
     "mov x8, #57",                          // SYS_CLOSE
@@ -2164,16 +2188,16 @@ global_asm!(
     "mov x8, #57",
     "svc #0",
 
-    "mov w0, #{STUB_SOCK_FD_NEXT}",         // 4
+    "mov w0, #{STUB_REPLY_FD_NEXT}",        // 5
     "mov w1, #-1",                          // 0xffffffff
     "mov x2, #0",
     "mov x8, #436",                         // SYS_CLOSE_RANGE
     "svc #0",
     "cbz x0, .Lst_arm64_child_fds_done",
 
-    // Fallback when close_range is unavailable: close 4..max_fd_fallback
+    // Fallback when close_range is unavailable: close 5..max_fd_fallback
     // plus any explicitly passed fd >= max_fd_fallback.
-    "mov w22, #{STUB_SOCK_FD_NEXT}",
+    "mov w22, #{STUB_REPLY_FD_NEXT}",
     "ldr w23, [x19, #{REQ_MAX_FD_FALLBACK}]",
     ".Lst_arm64_child_close_loop:",
     "cmp w22, w23",
@@ -2211,6 +2235,12 @@ global_asm!(
     ".Lst_arm64_ce_4:",
     "ldr w0, [x19, #{REQ_CHILD_SOCK_FD}]",
     "cmp w0, w23",
+    "b.lo .Lst_arm64_ce_5",
+    "mov x8, #57",
+    "svc #0",
+    ".Lst_arm64_ce_5:",
+    "ldr w0, [x19, #{REQ_REPLY_FD}]",
+    "cmp w0, w23",
     "b.lo .Lst_arm64_child_fds_done",
     "mov x8, #57",
     "svc #0",
@@ -2236,6 +2266,7 @@ global_asm!(
     ".Lst_arm64_child_die_109: mov x0, #109; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_110: mov x0, #110; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die_111: mov x0, #111; b .Lst_arm64_child_die",
+    ".Lst_arm64_child_die_112: mov x0, #112; b .Lst_arm64_child_die",
     ".Lst_arm64_child_die:",
     "mov x8, #94",                          // SYS_EXIT_GROUP
     "svc #0",
@@ -2272,7 +2303,8 @@ global_asm!(
     SPAWNER_STACK_SIZE = const STUB_SPAWNER_STACK_SIZE,
     SPAWNER_STACK_TOP = const STUB_SPAWNER_STACK_TOP,
     STUB_SOCK_FD = const STUB_SOCK_FD,
-    STUB_SOCK_FD_NEXT = const (STUB_SOCK_FD + 1),
+    STUB_REPLY_FD = const STUB_REPLY_FD,
+    STUB_REPLY_FD_NEXT = const (STUB_REPLY_FD + 1),
     SECCOMP_SET_MODE_FILTER = const SECCOMP_SET_MODE_FILTER,
     SECCOMP_FILTER_FLAG_NEW_LISTENER = const SECCOMP_FILTER_FLAG_NEW_LISTENER,
     SYS_SECCOMP = const SYS_SECCOMP,
@@ -2300,8 +2332,6 @@ global_asm!(
     CMD_MMAP_INSTALL = const CMD_MMAP_INSTALL,
     CMD_MMAP_FD = const CMD_MMAP_FD,
     CMD_CLOSE = const CMD_CLOSE,
-    CMD_FD_INSTALL = const CMD_FD_INSTALL,
-    STUB_REPLY_FD = const STUB_REPLY_FD,
     CMD_GET_FP = const CMD_GET_FP,
     CMD_SET_FP = const CMD_SET_FP,
     CMD_DRAIN_KICK = const CMD_DRAIN_KICK,
@@ -2376,6 +2406,7 @@ global_asm!(
     REQ_SHM_FD = const offset_of!(SpawnRequest, shm_fd),
     REQ_PARENT_SOCK_FD = const offset_of!(SpawnRequest, parent_sock_fd),
     REQ_CHILD_SOCK_FD = const offset_of!(SpawnRequest, child_sock_fd),
+    REQ_REPLY_FD = const offset_of!(SpawnRequest, reply_fd),
     REQ_MAX_FD_FALLBACK = const offset_of!(SpawnRequest, max_fd_fallback),
     REQ_PROBE_START_SLOT = const offset_of!(SpawnRequest, probe_start_slot),
     REQ_ENTRY_OFF = const offset_of!(SpawnRequest, entry_off),
@@ -3492,6 +3523,7 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, PlatformError> {
             shm_fd: -1,
             parent_sock_fd: -1,
             child_sock_fd: -1,
+            reply_fd: -1,
             max_fd_fallback: FALLBACK_MAX_FD_CAP as u32,
             probe_start_slot: 0,
             entry_off: 0,
@@ -3558,6 +3590,7 @@ impl StubSpawner {
         shm_fd: i32,
         parent_sock_fd: i32,
         child_sock_fd: i32,
+        reply_fd: i32,
     ) -> Result<i32, PlatformError> {
         let _guard = self
             .lock
@@ -3575,6 +3608,7 @@ impl StubSpawner {
             core::ptr::write_volatile(&raw mut (*req_ptr).shm_fd, shm_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).parent_sock_fd, parent_sock_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).child_sock_fd, child_sock_fd);
+            core::ptr::write_volatile(&raw mut (*req_ptr).reply_fd, reply_fd);
             core::ptr::write_volatile(&raw mut (*req_ptr).max_fd_fallback, fallback_max_close_fd());
             core::ptr::write_volatile(
                 &raw mut (*req_ptr).probe_start_slot,
@@ -4131,6 +4165,7 @@ impl StubProcess {
             shm_fd.as_raw_fd(),
             parent_sock.as_raw_fd(),
             child_sock.as_raw_fd(),
+            reply_fd.as_raw_fd(),
         ) {
             Ok(pid) => pid,
             Err(e) => {
@@ -4211,7 +4246,8 @@ impl StubProcess {
         }
 
         // Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`, installs
-        // `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`.
+        // `mm_bpf_fprog`, and publishes `mm_ack_seq == 0`. `STUB_REPLY_FD (4)` is already
+        // installed from child bootstrap, so no post-boot `CMD_FD_INSTALL` RPC is needed.
         if let Err(e) = stub.wait_for_mm_ack(0) {
             stub.terminate_and_reap();
             return Err(e);
@@ -4225,21 +4261,6 @@ impl StubProcess {
                 return Err(e);
             }
         };
-
-        // Hand the stub its reply memfd; this RPC's own completion is the first reply byte.
-        let installed = {
-            let mut mm = stub
-                .mm_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stub.rpc_mm_prepare_locked(&mm, CMD_FD_INSTALL, [0, 0, 0, 0, 0, STUB_REPLY_FD as u64]);
-            send_fd_over_socket(stub.parent_sock.as_raw_fd(), stub._reply_fd.as_raw_fd())
-                .and_then(|()| stub.rpc_mm_submit_locked(&mut mm))
-        };
-        if let Err(e) = installed {
-            stub.terminate_and_reap();
-            return Err(e);
-        }
 
         let stub_arc = Arc::new(stub);
         match stub_arc
