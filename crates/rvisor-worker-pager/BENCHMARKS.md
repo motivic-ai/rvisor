@@ -900,3 +900,65 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; fini
   WarmCacheHit |      99.79 |      96.16 |     125.22 |     165.52 |        n/a
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.28s
 ```
+
+---
+
+## Live Ubuntu 24.04 Image Cold Start via Worker Pager (`image_pager_bench`)
+
+End-to-end start-to-exit of a workload reading Ubuntu 24.04's `bash`, loader, `libc.so.6`, `libtinfo.so.6`, `/etc/ld.so.cache`, and listing `/etc` from the pinned Ubuntu 24.04 root (`2,562` files, `171` blobs, `75.5 MiB` in store; `99.1 MiB` whole-image charge at 256 KiB units), comparing:
+- `a-local`: `rvisor-warden --image --blob-dir` (local blob dir, warm host page cache).
+- `b-pager-warm`: `rvisor-warden --image --pager-socket` (warm pager cache, 0 S3 requests).
+- `c-pager-cold` / `c-pager-cold@1024KiB`: fresh empty pager cache over `MockS3Server` with `20 ms` injected per-request latency (256 KiB vs 1 MiB fetch unit).
+- `d-pager-cold+profile` / `d-pager-cold+profile@1024KiB`: same as `c`, with the working set recorded from a prior boot (`24` ranges, `5.42 MiB`) queued via admin `PREFETCH` just before starting the warden.
+- `e-runsc`: `runsc release-20261123.2 --platform=systrap --rootless --network=none do --root <tree>` on the exact same locally present tree.
+
+- **Command:** `cargo test --release -p rvisor-warden --test image_pager_bench -- --ignored --nocapture --test-threads=1` (3 back-to-back runs, each 1 warm-up + 5 interleaved rotated rounds)
+- **Commit:** `storage-image-via-pager` (over `4b79753d` merged with `main` `681a1881`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, `x86_64`), 78 GiB RAM, Ubuntu 24.04 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), shared host (1-min load average 5.82–13.73)
+- **Exit status:** `0` for all 3 runs
+
+### Raw Output (3 Runs)
+
+```text
+Run 1 (load 6.24-6.69):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 24.8 | 24.3-30.2 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 28.5 | 26.4-32.1 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 819.8 | 816.3-826.2 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 301.8 | 299.5-305.0 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 530.5 | 526.0-532.1 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 303.2 | 302.2-305.5 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 62.4 | 55.8-66.0 | 0,0,0,0,0 | 0.00 | 0.0 |
+
+Run 2 (load 5.82-11.01, brief host contention spike during rounds 4-5):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 50.6 | 27.6-182.3 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 40.6 | 28.7-108.0 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 910.3 | 821.6-1024.9 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 320.0 | 303.1-328.8 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 568.8 | 530.5-680.0 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 323.8 | 303.7-410.6 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 101.5 | 69.2-153.6 | 0,0,0,0,0 | 0.00 | 0.0 |
+
+Run 3 (load 12.39-13.73):
+| column | median ms | min-max ms | S3 requests | MiB from S3 | job charge MiB |
+|---|---|---|---|---|---|
+| a-local | 25.4 | 25.3-26.4 | 0,0,0,0,0 | 0.00 | 0.0 |
+| b-pager-warm | 27.5 | 27.4-32.0 | 0,0,0,0,0 | 0.00 | 13.8 |
+| c-pager-cold | 824.9 | 823.8-871.2 | 38,38,38,38,38 | 5.42 | 13.8 |
+| d-pager-cold+profile | 303.0 | 300.9-308.1 | 39,39,39,39,39 | 5.42 | 13.8 |
+| c-pager-cold@1024KiB | 532.7 | 529.0-534.9 | 24,24,24,24,24 | 6.17 | 17.1 |
+| d-pager-cold+profile@1024KiB | 305.0 | 303.7-306.8 | 25,25,25,25,25 | 6.17 | 17.1 |
+| e-runsc | 63.5 | 60.0-68.9 | 0,0,0,0,0 | 0.00 | 0.0 |
+```
+
+### Decision
+
+- **Keep `DEFAULT_FETCH_UNIT = 256 KiB`:** With working-set profile prefetch (`d-pager-cold+profile`), 256 KiB (`301.8–320.0 ms`) and 1 MiB (`303.2–323.8 ms`) finish in the same time, while 256 KiB transfers 12% fewer bytes (`5.42` vs `6.17 MiB`, just 7.2% of the 75.5 MiB Ubuntu root) and charges 19% less job quota (`13.8` vs `17.1 MiB`).
+- **Working-set profile prefetch cuts cold S3 boot by 2.72x–2.84x** (`819.8–910.3 ms` -> `301.8–320.0 ms` at 20 ms RTT) with identical transferred bytes (`5.42 MiB`).
+- **Warm pager boot (`27.5–40.6 ms`) adds ~2–4 ms over local blob dir (`24.8–50.6 ms`)** and stays **2.19x–2.50x faster than `runsc` (`62.4–101.5 ms`)** on the same locally present Ubuntu tree.
+- Not measured: real WAN AWS S3 (see `#533`), `arm64` Linux, or dynamic `/bin/bash` init directly (waits on kernel `#430`).
+

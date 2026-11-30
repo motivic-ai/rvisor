@@ -333,6 +333,7 @@ impl Env {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.vfs),
             fd_table: Some(&self.fds),
             fs_ctx: Some(self.fs_ctx),
@@ -1669,6 +1670,31 @@ fn mmap_tmpfs_file_private_shared_devzero_and_errnos() {
             panic!("offset mmap");
         };
         assert_eq!(env.read(off_va, 10), b"second-pg!");
+        // gVisor `MMapFileTest.Map*Page`: the end must fit in `MAX_LFS_FILESIZE`.
+        let last = i64::MAX as u64 & !(PAGE - 1);
+        for off in [last, i64::MIN as u64, -(2 * PAGE as i64) as u64] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, off),
+                SyscallOutcome::Error(Errno(75)),
+                "offset {off:#x}"
+            );
+        }
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, MAP_PRIVATE, fd, last - PAGE),
+            SyscallOutcome::Return(_)
+        ));
+        // Linux `do_mmap`: `MAP_SHARED_VALIDATE` (0x03) refuses flags it does not know.
+        assert!(matches!(
+            mmap(env, PAGE, PROT_READ, 0x03 | 0x2000, fd, 0),
+            SyscallOutcome::Return(_)
+        ));
+        for flags in [0x03 | 0x8_0000, 0x03 | 0x80] {
+            assert_eq!(
+                mmap(env, PAGE, PROT_READ, flags, fd, 0),
+                SyscallOutcome::Error(Errno::EOPNOTSUPP),
+                "flags {flags:#x}"
+            );
+        }
         let SyscallOutcome::Return(ro_shared) = mmap(env, PAGE, PROT_READ, MAP_SHARED, fd, 0)
         else {
             panic!("read-only MAP_SHARED of an O_RDONLY tmpfs fd");
@@ -2258,6 +2284,7 @@ impl Peer {
             syscall_nr: nr as u64,
             orig_arg0: args[0],
             fp_restored: false,
+            fp_xstate: None,
             vfs: Some(&self.p.vfs),
             fd_table: Some(&self.p.fds),
             fs_ctx: Some(self.p.fs_ctx),
