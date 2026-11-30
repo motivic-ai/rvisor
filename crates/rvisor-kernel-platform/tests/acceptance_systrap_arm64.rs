@@ -246,30 +246,48 @@ unsafe extern "C" {
 }
 
 fn assert_pid_fully_reaped(pid: i32) {
-    let mut status: core::ffi::c_int = 0;
-    // SAFETY: `waitpid` with `WNOHANG` checks whether `pid` is still an unreaped child.
-    let rc = unsafe {
-        waitpid(pid, &raw mut status, 1 /* WNOHANG */)
-    };
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    assert!(
-        rc == -1 && err == Errno::ECHILD.raw(),
-        "stub pid {pid} was not reaped: waitpid returned {rc}, errno={err}"
-    );
+    // Orderly `destroy_address_space` defers `wait4` reaping to the platform's background
+    // keeper after synchronously unmapping guest memory and sending `SIGKILL`; poll briefly
+    // for the keeper to finish reaping, while still failing if a zombie lingers.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut status: core::ffi::c_int = 0;
+        // SAFETY: `waitpid` with `WNOHANG` checks whether `pid` is still an unreaped child.
+        let rc = unsafe {
+            waitpid(pid, &raw mut status, 1 /* WNOHANG */)
+        };
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if rc == -1 && err == Errno::ECHILD.raw() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stub pid {pid} was not reaped within 2s: waitpid returned {rc}, errno={err}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     let our_pid = std::process::id();
-    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
-        && let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest)
-    {
-        let mut fields = after_comm.split_whitespace();
-        let _state = fields.next();
-        if let Some(ppid_str) = fields.next()
-            && let Ok(ppid) = ppid_str.parse::<u32>()
-        {
-            assert_ne!(
-                ppid, our_pid,
-                "stub pid {pid} is still a child of our process: {stat}"
-            );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let still_child = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after_comm = stat.rsplit_once(')')?.1;
+                let mut fields = after_comm.split_whitespace();
+                let _state = fields.next()?;
+                let ppid: u32 = fields.next()?.parse().ok()?;
+                (ppid == our_pid).then_some(stat)
+            });
+        match still_child {
+            None => break,
+            Some(stat) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "stub pid {pid} is still a child of our process: {stat}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

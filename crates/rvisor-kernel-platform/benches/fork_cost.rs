@@ -356,13 +356,18 @@ mod bench {
     fn find_runsc() -> Option<(PathBuf, String)> {
         let bin = PathBuf::from(std::env::var_os("RUNSC").unwrap_or_else(|| "runsc".into()));
         let (out, _) = run_bounded(Command::new(&bin).arg("--version")).ok()?;
-        Some((bin, out.lines().next().unwrap_or_default().trim().to_owned()))
+        Some((
+            bin,
+            out.lines().next().unwrap_or_default().trim().to_owned(),
+        ))
     }
+
+    type MakeCmd = Box<dyn Fn(&[&str]) -> Command>;
 
     struct Column {
         label: String,
         /// Builds the command that runs `argv` in this column's runtime.
-        make: Box<dyn Fn(&[&str]) -> Command>,
+        make: MakeCmd,
     }
 
     fn columns(warden: Option<&Path>, runsc: Option<&Path>) -> Vec<Column> {
@@ -442,7 +447,9 @@ mod bench {
             }
         }
         for ((col, v), err) in cols.iter().zip(&mut values).zip(errors) {
-            let note = err.map(|e| format!(" | last error: {e}")).unwrap_or_default();
+            let note = err
+                .map(|e| format!(" | last error: {e}"))
+                .unwrap_or_default();
             println!("{:<26} | {}{note}", col.label, summary(v));
         }
     }
@@ -457,7 +464,9 @@ mod bench {
         let runsc = find_runsc();
 
         println!();
-        println!("=== Part 2: fork + child exit + wait, end to end (us per fork, {forks} forks per run, {n_rounds} rounds) ===");
+        println!(
+            "=== Part 2: fork + child exit + wait, end to end (us per fork, {forks} forks per run, {n_rounds} rounds) ==="
+        );
         match &runsc {
             Some((_, version)) => println!("runsc: {version}, --rootless --network=none do"),
             None => println!("runsc: not found, column left out"),
