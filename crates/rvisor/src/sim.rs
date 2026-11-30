@@ -153,6 +153,41 @@ impl SimServer {
         state.kill_on_close_kills
     }
 
+    /// Override a sandbox's state string (for testing transitions such as `region_blackout`
+    /// and `missing`). Clears any prior `exit` record when the new state is not an exit state.
+    pub fn set_sandbox_state(&self, id: JobId, new_state: impl Into<String>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sb) = state.sandboxes.get_mut(&id) else {
+            return false;
+        };
+        let next = new_state.into();
+        if !next.eq_ignore_ascii_case("exited") && !next.eq_ignore_ascii_case("failed") {
+            sb.exit = None;
+        }
+        sb.state = next;
+        true
+    }
+
+    /// Set or clear a sandbox's optional `region` field (for testing).
+    pub fn set_sandbox_region(&self, id: JobId, region: Option<String>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sb) = state.sandboxes.get_mut(&id) else {
+            return false;
+        };
+        sb.region = region;
+        true
+    }
+
+    /// Transition a sandbox into `region_blackout` state (for testing).
+    pub fn mark_region_blackout(&self, id: JobId) -> bool {
+        self.set_sandbox_state(id, "region_blackout")
+    }
+
+    /// Transition a sandbox into `missing` state (for testing).
+    pub fn mark_missing(&self, id: JobId) -> bool {
+        self.set_sandbox_state(id, "missing")
+    }
+
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::SeqCst) {
             let _ = TcpStream::connect(connect_addr_for_bind(self.addr));
@@ -1337,6 +1372,7 @@ fn handle_create_sandbox(
                 batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
                 image: fields.image,
+                region: None,
                 exit: None,
             };
             state.idempotency.insert(req_key, id);
@@ -1461,12 +1497,16 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         let mut placed = 0u64;
         let mut running = 0u64;
         let mut exited = 0u64;
+        let mut region_blackout = 0u64;
+        let mut missing = 0u64;
         let mut items = Vec::with_capacity(state.sandboxes.len());
         for sb in state.sandboxes.values() {
             match sb.state.as_str() {
                 "pending" => pending += 1,
                 "placed" => placed += 1,
                 "running" => running += 1,
+                "region_blackout" => region_blackout += 1,
+                "missing" => missing += 1,
                 _ => exited += 1,
             }
             let mut val = sb.to_json_value();
@@ -1484,6 +1524,8 @@ fn dispatch_frontend(req: &ParsedRequest, path: &str, state: &SimState) -> RawRe
         summary.insert("placed".into(), JsonValue::from(placed));
         summary.insert("running".into(), JsonValue::from(running));
         summary.insert("exited".into(), JsonValue::from(exited));
+        summary.insert("region_blackout".into(), JsonValue::from(region_blackout));
+        summary.insert("missing".into(), JsonValue::from(missing));
         summary.insert("shard_count".into(), JsonValue::from(1u64));
 
         let mut obj = JsonObject::new();
@@ -2160,6 +2202,7 @@ fn handle_fork(
         batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),
         image: src_image,
+        region: None,
         exit: None,
     };
     let src_resources = state

@@ -560,8 +560,11 @@ class Client:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Poll `GET /v1/sandboxes/<id>` until the sandbox reports an exit."""
+        """Poll `GET /v1/sandboxes/<id>` until the sandbox reaches a terminal state
+        (`exited`, `failed`, `missing`), or enters `region_blackout` when
+        `wait_through_blackout` is `False`."""
         jid = validate_job_id(job_id)
         if timeout is not None and timeout < 0:
             raise ValueError(f"timeout must be non-negative, got {timeout!r}")
@@ -569,7 +572,7 @@ class Client:
         sleep_s = max(0.005, float(poll_interval))
         while True:
             info = self.get_sandbox(jid)
-            if info.is_exited:
+            if info.is_terminal or (info.is_region_blackout and not wait_through_blackout):
                 return info
             if deadline is not None:
                 remaining = deadline - time.monotonic()
