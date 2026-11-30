@@ -28,9 +28,23 @@ pub const DEFAULT_IMDS_TOKEN_TTL_SECS: u64 = 21_600;
 /// the worker CLI nor the notice payload specifies a tighter duration.
 pub const DEFAULT_RECLAIM_FALLBACK_MS: u64 = 120_000;
 
+/// Default GCP Spot/Preemptible termination notice window (30 s).
+pub const DEFAULT_GCP_NOTICE_WINDOW_MS: u64 = 30_000;
+
+/// Default Azure Spot Scheduled Events fallback notice window (30 s).
+pub const DEFAULT_AZURE_NOTICE_WINDOW_MS: u64 = 30_000;
+
+/// Default per-request timeout for GCP and Azure metadata adapters.
+pub const DEFAULT_CLOUD_METADATA_REQUEST_TIMEOUT: Duration = DEFAULT_TOTAL_TIMEOUT;
+
 const IMDS_TOKEN_PATH: &str = "/latest/api/token";
 const IMDS_RECLAIM_PATH: &str = "/latest/meta-data/spot/instance-action";
 const IMDS_REBALANCE_PATH: &str = "/latest/meta-data/events/recommendations/rebalance";
+const GCP_PREEMPTED_PATH: &str = "/computeMetadata/v1/instance/preempted";
+const GCP_MAINTENANCE_EVENT_PATH: &str = "/computeMetadata/v1/instance/maintenance-event";
+const AZURE_SCHEDULED_EVENTS_PATH: &str = "/metadata/scheduledevents?api-version=2020-07-01";
+const MAX_JSON_DEPTH: usize = 32;
+const MAX_AZURE_EVENTS: usize = 256;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -255,10 +269,16 @@ impl ImdsClient {
     /// rebalance endpoint is treated as best-effort (`None`) so the critical
     /// reclaim notice is never discarded.
     pub fn poll_once(&mut self) -> Result<ImdsPollOutcome, ImdsError> {
+        self.poll_once_at(current_unix_ms())
+    }
+
+    /// Deterministic variant of [`Self::poll_once`] using an explicit `now_unix_ms`.
+    pub fn poll_once_at(&mut self, now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError> {
         let reclaim = match self.get_metadata(IMDS_RECLAIM_PATH)? {
-            Some(body) => Some(parse_reclaim_notice(
+            Some(body) => Some(parse_reclaim_notice_at(
                 &body,
                 self.config.configured_reclaim_notice_ms,
+                now_unix_ms,
             )),
             None => None,
         };
@@ -351,41 +371,59 @@ impl ImdsClient {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<HttpResponse, ImdsError> {
-        validate_token_safe(method, "HTTP method")?;
-        validate_path_safe(path)?;
-
-        let mut req = Vec::with_capacity(256);
-        req.extend_from_slice(method.as_bytes());
-        req.push(b' ');
-        req.extend_from_slice(path.as_bytes());
-        req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-        req.extend_from_slice(self.config.endpoint.host_header().as_bytes());
-        req.extend_from_slice(b"\r\nConnection: close\r\n");
-        for &(k, v) in headers {
-            validate_token_safe(k, "header name")?;
-            validate_header_safe(v, "header value")?;
-            req.extend_from_slice(k.as_bytes());
-            req.extend_from_slice(b": ");
-            req.extend_from_slice(v.as_bytes());
-            req.extend_from_slice(b"\r\n");
-        }
-        req.extend_from_slice(b"\r\n");
-
-        // Enforce a single monotonic end-to-end deadline across connect, write, and full read
-        // so Slowloris peers drip-feeding bytes cannot hang polling or worker shutdown.
-        let deadline = Instant::now() + self.config.total_timeout;
-        let connect_budget = remaining_budget(deadline)?.min(self.config.connect_timeout);
-
-        let mut stream = self
-            .config
-            .endpoint
-            .connect(connect_budget)
-            .map_err(|e| ImdsError::Io(e.to_string()))?;
-        let _ = stream.set_nodelay(true);
-
-        write_all_with_deadline(&mut stream, &req, deadline, self.config.io_timeout)?;
-        read_bounded_http_response_stream(&mut stream, deadline, self.config.io_timeout)
+        send_http_request(
+            &self.config.endpoint,
+            method,
+            path,
+            headers,
+            self.config.connect_timeout,
+            self.config.io_timeout,
+            self.config.total_timeout,
+        )
     }
+}
+
+fn send_http_request(
+    endpoint: &ImdsEndpoint,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<HttpResponse, ImdsError> {
+    validate_token_safe(method, "HTTP method")?;
+    validate_path_safe(path)?;
+
+    let mut req = Vec::with_capacity(256);
+    req.extend_from_slice(method.as_bytes());
+    req.push(b' ');
+    req.extend_from_slice(path.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req.extend_from_slice(endpoint.host_header().as_bytes());
+    req.extend_from_slice(b"\r\nConnection: close\r\n");
+    for &(k, v) in headers {
+        validate_token_safe(k, "header name")?;
+        validate_header_safe(v, "header value")?;
+        req.extend_from_slice(k.as_bytes());
+        req.extend_from_slice(b": ");
+        req.extend_from_slice(v.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+
+    // Enforce a single monotonic end-to-end deadline across connect, write, and full read
+    // so Slowloris peers drip-feeding bytes cannot hang polling or worker shutdown.
+    let deadline = Instant::now() + total_timeout;
+    let connect_budget = remaining_budget(deadline)?.min(connect_timeout);
+
+    let mut stream = endpoint
+        .connect(connect_budget)
+        .map_err(|e| ImdsError::Io(e.to_string()))?;
+    let _ = stream.set_nodelay(true);
+
+    write_all_with_deadline(&mut stream, &req, deadline, io_timeout)?;
+    read_bounded_http_response_stream(&mut stream, deadline, io_timeout)
 }
 
 struct HttpResponse {
@@ -1015,6 +1053,853 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Hyperscaler metadata endpoint flavor polled by a [`CloudMetadataAdapter`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MetadataProviderKind {
+    AwsImdsV2,
+    GcpMetadata,
+    AzureScheduledEvents,
+}
+
+impl fmt::Display for MetadataProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AwsImdsV2 => f.write_str("aws-imdsv2"),
+            Self::GcpMetadata => f.write_str("gcp-metadata"),
+            Self::AzureScheduledEvents => f.write_str("azure-scheduled-events"),
+        }
+    }
+}
+
+/// Uniform per-hyperscaler worker-local metadata preemption poller interface.
+pub trait CloudMetadataAdapter: Send + Sync {
+    fn provider(&self) -> MetadataProviderKind;
+    fn poll_once(&mut self, now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError>;
+}
+
+/// AWS EC2 IMDSv2 adapter wrapping [`ImdsClient`] behind [`CloudMetadataAdapter`].
+pub struct AwsImdsV2Adapter {
+    client: ImdsClient,
+}
+
+impl AwsImdsV2Adapter {
+    pub fn new(config: ImdsConfig) -> Self {
+        Self {
+            client: ImdsClient::new(config),
+        }
+    }
+
+    pub fn from_client(client: ImdsClient) -> Self {
+        Self { client }
+    }
+
+    pub fn client(&self) -> &ImdsClient {
+        &self.client
+    }
+
+    pub fn client_mut(&mut self) -> &mut ImdsClient {
+        &mut self.client
+    }
+}
+
+impl CloudMetadataAdapter for AwsImdsV2Adapter {
+    fn provider(&self) -> MetadataProviderKind {
+        MetadataProviderKind::AwsImdsV2
+    }
+
+    fn poll_once(&mut self, now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError> {
+        self.client.poll_once_at(now_unix_ms)
+    }
+}
+
+/// Configuration for [`GcpMetadataAdapter`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcpMetadataConfig {
+    pub endpoint: ImdsEndpoint,
+    pub request_timeout: Duration,
+    /// Remaining deadline budget (ms) surfaced when GCP reports preemption or
+    /// host-maintenance termination (defaults to `30_000` ms).
+    pub notice_window_ms: u64,
+}
+
+impl GcpMetadataConfig {
+    pub fn new(endpoint: ImdsEndpoint) -> Self {
+        Self {
+            endpoint,
+            request_timeout: DEFAULT_CLOUD_METADATA_REQUEST_TIMEOUT,
+            notice_window_ms: DEFAULT_GCP_NOTICE_WINDOW_MS,
+        }
+    }
+}
+
+/// GCP Compute Engine local metadata preemption and maintenance-event poller.
+///
+/// Polls:
+/// - `GET /computeMetadata/v1/instance/preempted`
+/// - `GET /computeMetadata/v1/instance/maintenance-event`
+///
+/// Always sends the required `Metadata-Flavor: Google` header.
+pub struct GcpMetadataAdapter {
+    config: GcpMetadataConfig,
+}
+
+impl GcpMetadataAdapter {
+    pub fn new(config: GcpMetadataConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &GcpMetadataConfig {
+        &self.config
+    }
+
+    fn get_gcp_metadata(&self, path: &str) -> Result<Option<String>, ImdsError> {
+        validate_path_safe(path)?;
+        let resp = send_http_request(
+            &self.config.endpoint,
+            "GET",
+            &self.config.endpoint.full_path(path),
+            &[("Metadata-Flavor", "Google")],
+            self.config.request_timeout,
+            self.config.request_timeout,
+            self.config.request_timeout,
+        )?;
+        match resp.status {
+            200 => Ok(Some(decode_utf8_body(&resp.body)?)),
+            404 => Ok(None),
+            code => Err(ImdsError::HttpStatus(code)),
+        }
+    }
+}
+
+impl CloudMetadataAdapter for GcpMetadataAdapter {
+    fn provider(&self) -> MetadataProviderKind {
+        MetadataProviderKind::GcpMetadata
+    }
+
+    fn poll_once(&mut self, _now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError> {
+        let mut reclaim = match self.get_gcp_metadata(GCP_PREEMPTED_PATH)? {
+            Some(body) => {
+                let trimmed = body.trim();
+                if trimmed.eq_ignore_ascii_case("true") {
+                    Some(ReclaimNotice {
+                        action: "terminate".into(),
+                        raw_time: None,
+                        deadline_ms: self.config.notice_window_ms,
+                    })
+                } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("false") {
+                    None
+                } else {
+                    return Err(ImdsError::Protocol(format!(
+                        "unexpected GCP preempted value `{trimmed}`"
+                    )));
+                }
+            }
+            None => None,
+        };
+
+        let mut rebalance = None;
+        match self.get_gcp_metadata(GCP_MAINTENANCE_EVENT_PATH) {
+            Ok(Some(body)) => {
+                let trimmed = body.trim();
+                if trimmed.eq_ignore_ascii_case("TERMINATE_ON_HOST_MAINTENANCE") {
+                    if reclaim.is_none() {
+                        reclaim = Some(ReclaimNotice {
+                            action: "terminate".into(),
+                            raw_time: None,
+                            deadline_ms: self.config.notice_window_ms,
+                        });
+                    }
+                } else if trimmed.eq_ignore_ascii_case("MIGRATE_ON_HOST_MAINTENANCE") {
+                    rebalance = Some(RebalanceNotice { notice_time: None });
+                }
+            }
+            Ok(None) => {}
+            Err(_) if reclaim.is_some() => {}
+            Err(err) => return Err(err),
+        }
+
+        Ok(ImdsPollOutcome { rebalance, reclaim })
+    }
+}
+
+/// Configuration for [`AzureScheduledEventsAdapter`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AzureMetadataConfig {
+    pub endpoint: ImdsEndpoint,
+    pub request_timeout: Duration,
+    /// Fallback deadline budget (ms) when an Azure `Preempt`/`Terminate` event
+    /// omits `NotBefore` or supplies an unparseable timestamp (defaults to `30_000` ms).
+    pub default_notice_window_ms: u64,
+}
+
+impl AzureMetadataConfig {
+    pub fn new(endpoint: ImdsEndpoint) -> Self {
+        Self {
+            endpoint,
+            request_timeout: DEFAULT_CLOUD_METADATA_REQUEST_TIMEOUT,
+            default_notice_window_ms: DEFAULT_AZURE_NOTICE_WINDOW_MS,
+        }
+    }
+}
+
+/// Azure Instance Metadata Service Scheduled Events poller.
+///
+/// Polls `GET /metadata/scheduledevents?api-version=2020-07-01` with the
+/// required `Metadata: true` header.
+pub struct AzureScheduledEventsAdapter {
+    config: AzureMetadataConfig,
+}
+
+impl AzureScheduledEventsAdapter {
+    pub fn new(config: AzureMetadataConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &AzureMetadataConfig {
+        &self.config
+    }
+}
+
+impl CloudMetadataAdapter for AzureScheduledEventsAdapter {
+    fn provider(&self) -> MetadataProviderKind {
+        MetadataProviderKind::AzureScheduledEvents
+    }
+
+    fn poll_once(&mut self, now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError> {
+        let resp = send_http_request(
+            &self.config.endpoint,
+            "GET",
+            &self.config.endpoint.full_path(AZURE_SCHEDULED_EVENTS_PATH),
+            &[("Metadata", "true")],
+            self.config.request_timeout,
+            self.config.request_timeout,
+            self.config.request_timeout,
+        )?;
+        match resp.status {
+            200 => {
+                let body = decode_utf8_body(&resp.body)?;
+                parse_azure_scheduled_events_at(
+                    &body,
+                    self.config.default_notice_window_ms,
+                    now_unix_ms,
+                )
+            }
+            404 => Ok(ImdsPollOutcome::default()),
+            code => Err(ImdsError::HttpStatus(code)),
+        }
+    }
+}
+
+/// Zero-vtable polymorphic wrapper over all supported cloud metadata adapters.
+pub enum MultiCloudMetadataPoller {
+    Aws(AwsImdsV2Adapter),
+    Gcp(GcpMetadataAdapter),
+    Azure(AzureScheduledEventsAdapter),
+}
+
+impl MultiCloudMetadataPoller {
+    pub fn aws(config: ImdsConfig) -> Self {
+        Self::Aws(AwsImdsV2Adapter::new(config))
+    }
+
+    pub fn gcp(config: GcpMetadataConfig) -> Self {
+        Self::Gcp(GcpMetadataAdapter::new(config))
+    }
+
+    pub fn azure(config: AzureMetadataConfig) -> Self {
+        Self::Azure(AzureScheduledEventsAdapter::new(config))
+    }
+}
+
+impl CloudMetadataAdapter for MultiCloudMetadataPoller {
+    fn provider(&self) -> MetadataProviderKind {
+        match self {
+            Self::Aws(adapter) => adapter.provider(),
+            Self::Gcp(adapter) => adapter.provider(),
+            Self::Azure(adapter) => adapter.provider(),
+        }
+    }
+
+    fn poll_once(&mut self, now_unix_ms: u64) -> Result<ImdsPollOutcome, ImdsError> {
+        match self {
+            Self::Aws(adapter) => adapter.poll_once(now_unix_ms),
+            Self::Gcp(adapter) => adapter.poll_once(now_unix_ms),
+            Self::Azure(adapter) => adapter.poll_once(now_unix_ms),
+        }
+    }
+}
+
+/// Parse an RFC 1123 / IMF-fixdate UTC timestamp (e.g.
+/// `"Mon, 19 Sep 2016 18:29:47 GMT"`) into Unix milliseconds.
+pub fn parse_rfc1123_utc_unix_ms(ts: &str) -> Option<u64> {
+    let trimmed = ts.trim();
+    let (weekday, rest) = trimmed.split_once(',')?;
+    let weekday = weekday.trim();
+    if !matches!(
+        weekday,
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) && !matches!(
+        weekday.to_ascii_lowercase().as_str(),
+        "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+    ) {
+        return None;
+    }
+
+    let mut parts = rest.split_ascii_whitespace();
+    let day_s = parts.next()?;
+    let month_s = parts.next()?;
+    let year_s = parts.next()?;
+    let hms_s = parts.next()?;
+    let tz_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if !tz_s.eq_ignore_ascii_case("GMT") && !tz_s.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+
+    if !(1..=2).contains(&day_s.len())
+        || year_s.len() != 4
+        || !day_s.bytes().all(|b| b.is_ascii_digit())
+        || !year_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let month = match month_s.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+
+    let year: i64 = year_s.parse().ok()?;
+    let day: u32 = day_s.parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+
+    let mut t = hms_s.split(':');
+    let hour_s = t.next()?;
+    let min_s = t.next()?;
+    let sec_s = t.next()?;
+    if t.next().is_some()
+        || hour_s.len() != 2
+        || min_s.len() != 2
+        || sec_s.len() != 2
+        || !hour_s.bytes().all(|b| b.is_ascii_digit())
+        || !min_s.bytes().all(|b| b.is_ascii_digit())
+        || !sec_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u64 = hour_s.parse().ok()?;
+    let min: u64 = min_s.parse().ok()?;
+    let sec: u64 = sec_s.parse().ok()?;
+    if hour >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    total_secs.checked_mul(1_000)
+}
+
+fn parse_cloud_timestamp_utc_unix_ms(ts: &str) -> Option<u64> {
+    parse_rfc3339_utc_unix_ms(ts).or_else(|| parse_rfc1123_utc_unix_ms(ts))
+}
+
+#[derive(Default)]
+struct AzureScheduledEvent {
+    event_type: Option<String>,
+    event_status: Option<String>,
+    not_before: Option<String>,
+}
+
+/// Parse an Azure Scheduled Events JSON payload into an [`ImdsPollOutcome`].
+pub fn parse_azure_scheduled_events_at(
+    body: &str,
+    default_notice_window_ms: u64,
+    now_unix_ms: u64,
+) -> Result<ImdsPollOutcome, ImdsError> {
+    let mut parser = JsonParser::new(body);
+    let events = parser.parse_azure_root()?;
+
+    let mut reclaim: Option<ReclaimNotice> = None;
+    let mut rebalance: Option<RebalanceNotice> = None;
+
+    for ev in events {
+        if let Some(ref status) = ev.event_status
+            && (status.eq_ignore_ascii_case("Completed") || status.eq_ignore_ascii_case("Canceled"))
+        {
+            continue;
+        }
+        let Some(ref ev_type) = ev.event_type else {
+            continue;
+        };
+        let not_before = ev.not_before.filter(|s| !s.trim().is_empty());
+
+        if ev_type.eq_ignore_ascii_case("Preempt") || ev_type.eq_ignore_ascii_case("Terminate") {
+            let deadline_ms = match not_before
+                .as_deref()
+                .and_then(parse_cloud_timestamp_utc_unix_ms)
+            {
+                Some(target_ms) => target_ms.saturating_sub(now_unix_ms),
+                None => default_notice_window_ms,
+            };
+            let candidate = ReclaimNotice {
+                action: ev_type.to_ascii_lowercase(),
+                raw_time: not_before,
+                deadline_ms,
+            };
+            let replace = match &reclaim {
+                Some(existing) => candidate.deadline_ms < existing.deadline_ms,
+                None => true,
+            };
+            if replace {
+                reclaim = Some(candidate);
+            }
+        } else if (ev_type.eq_ignore_ascii_case("Freeze")
+            || ev_type.eq_ignore_ascii_case("Reboot")
+            || ev_type.eq_ignore_ascii_case("Redeploy"))
+            && rebalance.is_none()
+        {
+            rebalance = Some(RebalanceNotice {
+                notice_time: not_before,
+            });
+        }
+    }
+
+    Ok(ImdsPollOutcome { rebalance, reclaim })
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), ImdsError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b) => Err(ImdsError::Protocol(format!(
+                "invalid Azure scheduled events JSON: expected `{}`, found byte 0x{b:02x}",
+                expected as char
+            ))),
+            None => Err(ImdsError::Protocol(format!(
+                "invalid Azure scheduled events JSON: unexpected EOF waiting for `{}`",
+                expected as char
+            ))),
+        }
+    }
+
+    fn enter_nesting(&mut self) -> Result<(), ImdsError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(ImdsError::Protocol(
+                "Azure scheduled events JSON exceeded maximum nesting depth".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave_nesting(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn parse_azure_root(&mut self) -> Result<Vec<AzureScheduledEvent>, ImdsError> {
+        self.expect_byte(b'{')?;
+        self.enter_nesting()?;
+        self.skip_ws();
+
+        let mut events: Option<Vec<AzureScheduledEvent>> = None;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.leave_nesting();
+        } else {
+            loop {
+                let key = self.parse_string()?;
+                self.expect_byte(b':')?;
+                if key == "Events" {
+                    events = Some(self.parse_events_array()?);
+                } else {
+                    self.skip_value()?;
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        self.leave_nesting();
+                        break;
+                    }
+                    _ => {
+                        return Err(ImdsError::Protocol(
+                            "invalid Azure scheduled events JSON: expected `,` or `}`".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(ImdsError::Protocol(
+                "invalid Azure scheduled events JSON: trailing data after root object".into(),
+            ));
+        }
+
+        events.ok_or_else(|| {
+            ImdsError::Protocol(
+                "invalid Azure scheduled events JSON: missing `Events` array".into(),
+            )
+        })
+    }
+
+    fn parse_events_array(&mut self) -> Result<Vec<AzureScheduledEvent>, ImdsError> {
+        self.expect_byte(b'[')?;
+        self.enter_nesting()?;
+        self.skip_ws();
+
+        let mut out = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.leave_nesting();
+            return Ok(out);
+        }
+
+        loop {
+            if out.len() >= MAX_AZURE_EVENTS {
+                return Err(ImdsError::Protocol(format!(
+                    "Azure scheduled events JSON exceeded {MAX_AZURE_EVENTS} event limit"
+                )));
+            }
+            out.push(self.parse_event_object()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.leave_nesting();
+                    return Ok(out);
+                }
+                _ => {
+                    return Err(ImdsError::Protocol(
+                        "invalid Azure scheduled events JSON: expected `,` or `]`".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_event_object(&mut self) -> Result<AzureScheduledEvent, ImdsError> {
+        self.expect_byte(b'{')?;
+        self.enter_nesting()?;
+        self.skip_ws();
+
+        let mut ev = AzureScheduledEvent::default();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.leave_nesting();
+            return Ok(ev);
+        }
+
+        loop {
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            self.skip_ws();
+            match key.as_str() {
+                "EventType" => {
+                    ev.event_type = self.parse_optional_string()?;
+                }
+                "EventStatus" => {
+                    ev.event_status = self.parse_optional_string()?;
+                }
+                "NotBefore" => {
+                    ev.not_before = self.parse_optional_string()?;
+                }
+                _ => {
+                    self.skip_value()?;
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.leave_nesting();
+                    return Ok(ev);
+                }
+                _ => {
+                    return Err(ImdsError::Protocol(
+                        "invalid Azure scheduled events JSON: expected `,` or `}` in event object"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_optional_string(&mut self) -> Result<Option<String>, ImdsError> {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(b"null") {
+            self.pos += 4;
+            return Ok(None);
+        }
+        self.parse_string().map(Some)
+    }
+
+    fn parse_string(&mut self) -> Result<String, ImdsError> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err(ImdsError::Protocol(
+                            "unterminated escape sequence in JSON string".into(),
+                        ));
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
+                                ImdsError::Protocol(
+                                    "truncated \\uXXXX escape in JSON string".into(),
+                                )
+                            })?;
+                            let hex_str = std::str::from_utf8(hex).map_err(|_| {
+                                ImdsError::Protocol("invalid \\uXXXX escape in JSON string".into())
+                            })?;
+                            let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
+                                ImdsError::Protocol("invalid \\uXXXX escape in JSON string".into())
+                            })?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        }
+                        _ => {
+                            return Err(ImdsError::Protocol(
+                                "invalid escape character in JSON string".into(),
+                            ));
+                        }
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(ImdsError::Protocol(
+                        "unescaped control character in JSON string".into(),
+                    ));
+                }
+                _ => {
+                    // Advance across full UTF-8 character slice from the already-validated `&str`.
+                    let start = self.pos - 1;
+                    while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xC0) == 0x80 {
+                        self.pos += 1;
+                    }
+                    let slice =
+                        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+                            ImdsError::Protocol("invalid UTF-8 inside JSON string".into())
+                        })?;
+                    out.push_str(slice);
+                }
+            }
+        }
+        Err(ImdsError::Protocol("unterminated JSON string".into()))
+    }
+
+    fn skip_value(&mut self) -> Result<(), ImdsError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.enter_nesting()?;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.leave_nesting();
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.leave_nesting();
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(ImdsError::Protocol(
+                                "malformed JSON object in Azure scheduled events".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.enter_nesting()?;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.leave_nesting();
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.leave_nesting();
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(ImdsError::Protocol(
+                                "malformed JSON array in Azure scheduled events".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'-') | Some(b'0'..=b'9') => self.skip_number(),
+            _ => Err(ImdsError::Protocol(
+                "unexpected token in Azure scheduled events JSON".into(),
+            )),
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), ImdsError> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(ImdsError::Protocol(
+                    "invalid number in Azure scheduled events JSON".into(),
+                ));
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(ImdsError::Protocol(
+                    "invalid fractional number in Azure scheduled events JSON".into(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(ImdsError::Protocol(
+                    "invalid exponent in Azure scheduled events JSON".into(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
