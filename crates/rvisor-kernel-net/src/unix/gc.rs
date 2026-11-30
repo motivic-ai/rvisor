@@ -221,7 +221,7 @@ impl UnixTable {
                         hook.unbind_path(&path, item.id);
                     } else {
                         let mut ns = self.path_ns.lock().expect("path_ns poisoned");
-                        if ns.get(&path) == Some(&item.id) {
+                        if ns.get(&path).map(|(id, _)| *id) == Some(item.id) {
                             ns.remove(&path);
                         }
                     }
