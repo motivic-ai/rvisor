@@ -30,18 +30,18 @@ Last full pass at `origin/main` `c0f5e1fd` (2026-11-30; reconstituted under issu
 
 ### In Trunk Merge Queue (approved & green on both Blacksmith legs)
 - **PR #667 `devex-bench-snapshot` (M3 S7):** `rvisor-bench snapshot` size-scaling and multi-clone PSS density scoreboard.
-- **PR #708 `devex-u2-snapshot-compat` (M8 U2):** `rvisor-conformance` snapshot format compatibility corpus and restore-on-HEAD suite.
 - **PR #609 `devex-m3-snapshot-sdk` (M3):** Snapshot, clone, and resume over HTTP + RVRP (`SnapshotSandbox`/`RestoreSandbox`) across `rvisor-sdk`, `rvisor` CLI/sim, `python/`, and `e2e --tier m3`.
 
 ### Open / Resolving / WIP (next to land)
+- **PR #708 `devex-u2-snapshot-compat` (M8 U2):** `rvisor-conformance` snapshot format compatibility corpus and restore-on-HEAD suite (updating `SnapshotManifest::guest_cpu` after `#682` before re-queuing in Trunk).
 - **PR #676 `devex-service-tokens-sdk` (M6):** Service bearer tokens (`/v1/services/*/tokens`, `/v1/service-tokens`) and ingress `auth_mode` across `rvisor-sdk`, `rvisor` CLI, and `python/`. Green on both arches; re-queue via `/trunk merge` once `#609` clears Trunk (shared adjacent lines in `crates/rvisor-sdk/src/client.rs` and `crates/rvisor/src/sim.rs`).
-- **PR #728 `devex-blackout-states` (Draft, Part of #689):** Surface `region_blackout` and `missing` job states cleanly across `rvisor-sdk`, `rvisor` CLI (`ls`/`inspect`/`wait`), and `python/`. Needs rebase onto `origin/main`, verification, independent review, and `/trunk merge`.
+- **PR #728 `devex-blackout-states` (Part of #689):** Surface `region_blackout` and `missing` job states cleanly across `rvisor-sdk`, `rvisor` CLI (`ls`/`inspect`/`wait`), and `python/`. Rebased on `origin/main` and ready for review.
 - **WIP `devex-registry-sdk` (M8 U6/U8):** `rvisor-sdk` + `python/` client & live tests for `rvisor-infra-registry` warden builds and template schema-epoch HTTP routes (server routes already merged in storage `#699`). Needs rebase onto `origin/main`, CLI wiring check, verification, independent review, and PR.
-- **PR #587 `devex-shell-stack` (Draft, Issue #356):** `rvisor local up --shell` / `--ubuntu-tarball` Ubuntu seeding + `e2e --tier shell`. Rebase and wire `--peer-key-file` / `--blob-dir` / `--image-alias ubuntu=<id>` once `#396`, `#409`, `#430`, `#422` (plus `#694`, `#695`) land on `main`.
+- **PR #587 `devex-shell-stack` (Draft, Issue #356):** `rvisor local up --shell` / `--ubuntu-tarball` Ubuntu seeding + `e2e --tier shell`. Rebase and wire `--peer-key-file` / `--blob-dir` / `--image-alias ubuntu=<id>` once `#409`, `#430`, `#422` (plus `#694`, `#695`) land on `main` (`#396` merged at `73a74ea9`).
 
 ### Cross-swath dependencies landed vs still open
-- **Landed on `main` (unblocking devex Phase 2 work now):** `#355` (snapshot/clone/resume API + bench), `#432` (worker lease renewal), `#603` (`runtime` field on sandbox API + bare drain termination), `#649` (`/v1/functions` pool CRUD), `#661` (`/v1/triggers/cron` CRUD), `#671` (M8 live warden blue-green handover), `#672` (M9 V7 shared volume comparator), `#685` (`rvisor-infra-svid` & `rvisor-infra-ami`), `#699` (M8 U6/U8 `rvisor-infra-registry` HTTP routes), `#725` (M11 cross-region live evacuation E2E). Hardware runs closed: `#710` (4-VM NVMe Raft vs NATS), `#533` (100k AWS S3 GC), `#526`/`#537` (native arm64 Neoverse-V1), `#550` (two-machine GSO/GRO tunnel).
-- **Still open / tracked in peer swaths:** `#396` (control console API/worker relay + `#695`), `#409` (control/storage create by `image`/`argv`/`env`/`tty`), `#430` (kernel Ubuntu userland), `#422` (kernel `--tty` + `#694`), `#265` (warden `NetSubsystem` for `rvisor` TCP scoreboard cells), `#338` (guest-driven ready signal), `#687` / `#794` (control wire schemas for `vN`, scheduling constraints, and direct attach tickets).
+- **Landed on `main` (unblocking devex Phase 2 work now):** `#355` (snapshot/clone/resume API + bench), `#396` (control console attach/output), `#432` (worker lease renewal), `#603` (`runtime` field on sandbox API + bare drain termination), `#649` (`/v1/functions` pool CRUD), `#661` (`/v1/triggers/cron` CRUD), `#671` (M8 live warden blue-green handover), `#672` (M9 V7 shared volume comparator), `#685` (`rvisor-infra-svid` & `rvisor-infra-ami`), `#699` (M8 U6/U8 `rvisor-infra-registry` HTTP routes), `#725` (M11 cross-region live evacuation E2E). Hardware runs closed: `#710` (4-VM NVMe Raft vs NATS), `#533` (100k AWS S3 GC), `#526`/`#537` (native arm64 Neoverse-V1), `#550` (two-machine GSO/GRO tunnel).
+- **Still open / tracked in peer swaths:** `#695` (post-exit output 409 + resize forwarding follow-up to `#396`), `#409` (control/storage create by `image`/`argv`/`env`/`tty`), `#430` (kernel Ubuntu userland), `#422` (kernel `--tty` + `#694`), `#265` (warden `NetSubsystem` for `rvisor` TCP scoreboard cells), `#338` (guest-driven ready signal), `#687` / `#794` (control wire schemas for `vN`, scheduling constraints, and direct attach tickets).
 
 ---
 
@@ -54,7 +54,7 @@ Last full pass at `origin/main` `c0f5e1fd` (2026-11-30; reconstituted under issu
 - **Step 6 (Storage done `#465`; Network rows done `#345`, `rvisor` TCP cells wait on `#265`):** `cargo xtask bench storage` and `cargo xtask bench net` / runtime TCP rows.
 - **Step 7 (SDK/CLI done `#424`, `#547`, `#589`; local `--shell` + `e2e --tier shell` in `#587`):** `rvisor shell --image`, `attach`, `output`, heartbeats, 503 retry, `~.` escape.
 - **Step 8 (Queued `#609`, `#667`; `rvisor-guest` S8 done `#662`):** M3 snapshot/clone/resume SDK/CLI/Python/e2e and S7 snapshot size-scaling/PSS scoreboard.
-- **Step 9 (Batch done `#595`; server `/v1/functions` & `/v1/triggers/cron` now unblocked -> Step 13).**
+- **Step 9 (Batch done `#595`; server `/v1/functions` & `/v1/triggers/cron` now unblocked -> Step 12).**
 - **Step 10 (Done `#275`, `#355`, `#628`):** `create` per-stage breakdown and `cargo xtask bench drain --live --worker null|real`.
 
 ---
@@ -171,7 +171,7 @@ Last full pass at `origin/main` `c0f5e1fd` (2026-11-30; reconstituted under issu
 ### Open cross-swath asks
 - **`#794` (`[to:control]`):** Align shared wire schemas for `#689` — `vN` binary version source, scheduling constraints JSON/RVRP fields, and direct attach ticket schema.
 - **`#695` (`[to:control]`) & `#694` (`[to:kernel]`):** `#356` shell seam fixes (post-exit `GET /v1/sandboxes/<id>/output` 409 + `ConsoleResize` forwarding; `ColdBootSpec::tty` in warden control-socket mode).
-- **`#192` / PR `#265` (`network`/`kernel`):** Warden `NetSubsystem` for `rvisor` TCP cells in `rvisor-bench runtime` / `bench net`.
+- **PR `#265` (`network`/`kernel`):** Warden `NetSubsystem` for `rvisor` TCP cells in `rvisor-bench runtime` / `bench net` (issue `#192` closed; cells stay empty until `#265` lands).
 - **`#338` (`kernel`):** Guest-driven ready signal to replace fixed settle timers in `local smoke` / `e2e`.
 
 ### Hardware to request (Issue `#229`)
