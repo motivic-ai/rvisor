@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import select
 import socket
 import threading
 import time
@@ -1404,6 +1405,7 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
         exec_hits = 0
         drop_next_exec_after_recv = threading.Event()
         drop_next_body_midway = threading.Event()
+        three_at_once: threading.Barrier | None = threading.Barrier(3)
 
         def handle_peer(conn: socket.socket) -> None:
             nonlocal exec_hits
@@ -1457,6 +1459,8 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                             )
                             return
                         else:
+                            if three_at_once is not None:
+                                three_at_once.wait(timeout=10.0)
                             body = b'{"status":"ok"}'
                             resp = (
                                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -1484,40 +1488,36 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
                     idle_conns.append(c)
                 threading.Thread(target=handle_peer, args=(c,), daemon=True).start()
 
+        def close_idle_server_sockets() -> None:
+            with idle_lock:
+                for c in idle_conns:
+                    try:
+                        c.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                idle_conns.clear()
+            for pooled in client._transport._pool:
+                self.assertTrue(select.select([pooled.sock], [], [], 10.0)[0])
+
         t = threading.Thread(target=accept_loop, daemon=True)
         t.start()
         try:
             with rvisor.connect(f"http://{host}:{port}") as client:
-                # Populate >=2 idle pooled keep-alive sockets via parallel GET /healthz.
+                # The server answers only once three GET /healthz are in flight, so three sockets pool.
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     self.assertTrue(all(ex.map(lambda _: client.health().ok, range(3))))
-                self.assertGreaterEqual(len(client._transport._pool), 2)
+                three_at_once = None
+                self.assertEqual(len(client._transport._pool), 3)
 
-                # Forcibly close ALL server-side sockets while idle in the client pool!
-                with idle_lock:
-                    for c in idle_conns:
-                        try:
-                            c.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        c.close()
-                    idle_conns.clear()
-                time.sleep(0.05)
+                # Close ALL server-side sockets while idle in the client pool, and wait for each FIN.
+                close_idle_server_sockets()
 
                 # 1. Idempotent GET recovers in 1 retry onto a FRESH socket even with >=2 stale pooled sockets!
                 self.assertTrue(client.health().ok)
 
                 # 2. Close server-side socket again while idle; non-idempotent POST /exec probes
                 #    and evicts stale socket BEFORE sending, so it succeeds on a fresh socket!
-                with idle_lock:
-                    for c in idle_conns:
-                        try:
-                            c.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        c.close()
-                    idle_conns.clear()
-                time.sleep(0.05)
+                close_idle_server_sockets()
                 res = client.exec_sandbox("0:1", ["echo", "ok"])
                 self.assertTrue(res.ok)
                 self.assertEqual(exec_hits, 1)

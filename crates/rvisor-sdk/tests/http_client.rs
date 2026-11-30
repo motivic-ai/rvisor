@@ -71,6 +71,9 @@ impl MockServer {
                         r.lock().unwrap().push(cap.clone());
                         let raw_resp = h(&cap, conn_idx * 1000 + req_idx_on_conn);
                         req_idx_on_conn += 1;
+                        if raw_resp.is_empty() {
+                            break;
+                        }
                         let resp_closes = raw_resp.starts_with(b"HTTP/1.0 ")
                             || raw_resp
                                 .windows(b"Connection: close".len())
@@ -502,6 +505,48 @@ fn recovers_transparently_when_server_closes_idle_keep_alive_socket() {
     thread::sleep(Duration::from_millis(20));
     assert!(client.health().unwrap().is_ok());
     assert_eq!(server.accepted_connections(), 2);
+}
+
+#[test]
+fn post_is_retried_after_a_reused_socket_drops_only_with_an_idempotency_key() {
+    let execs = Arc::new(AtomicUsize::new(0));
+    let creates = Arc::new(AtomicUsize::new(0));
+    let (seen_execs, seen_creates) = (Arc::clone(&execs), Arc::clone(&creates));
+    let server = MockServer::start(
+        true,
+        Arc::new(move |req, _| {
+            if req.target.ends_with("/exec") {
+                if seen_execs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Vec::new();
+                }
+                return http_json("200 OK", r#"{"exit_code":0,"stdout":"","stderr":""}"#, true);
+            }
+            if req.target == "/v1/sandboxes?wait=false" {
+                if seen_creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Vec::new();
+                }
+                return http_json("201 Created", r#"{"job_id":"0:1","state":"running"}"#, true);
+            }
+            http_json("200 OK", r#"{"status":"ok"}"#, true)
+        }),
+    );
+
+    let client = Client::connect(server.url()).unwrap();
+    let exec = || client.exec_sandbox(JobId::new(0, 1), &ExecRequest::new(["true"]));
+    assert!(client.health().unwrap().is_ok());
+    assert_eq!(exec().unwrap().exit_code, 0);
+    assert!(exec().unwrap_err().is_transport());
+    assert_eq!(execs.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 1);
+
+    assert!(client.health().unwrap().is_ok());
+    let create = CreateSandboxRequest::new().with_wait_ready(false);
+    assert_eq!(
+        client.create_sandbox(&create).unwrap().job_id,
+        JobId::new(0, 1)
+    );
+    assert_eq!(creates.load(Ordering::SeqCst), 2);
+    assert_eq!(server.accepted_connections(), 3);
 }
 
 #[test]
