@@ -85,7 +85,7 @@ impl<P: Platform> MmManager<P> {
                 return None;
             }
             let run = active.find(uaddr)?;
-            if !run.vma_prot.read() {
+            if !crate::space::prot_allows_read(run.vma_prot) {
                 return None;
             }
             let page_va = uaddr & !(page_size - 1);
@@ -99,5 +99,90 @@ impl<P: Platform> MmManager<P> {
                 .ok()
         };
         Ok(f(&load))
+    }
+
+    /// Run `f` with non-faulting atomic `u32` load and CAS closures over a single
+    /// resident, writable guest word at `uaddr`, holding `AddressSpaceActive`
+    /// shared for the entire call so no concurrent `fork_cow`, `mprotect`,
+    /// `munmap`, or dirty-tracking downgrade can interleave with the atomic RMW.
+    ///
+    /// Returns:
+    /// - `Err(MmError::InvalidArgument)` if `uaddr` is not 4-byte aligned.
+    /// - `Err(MmError::Fault { addr: uaddr, copied: 0 })` if `uaddr` is mapped
+    ///   without `Prot::WRITE` (avoiding futile fault-retry loops).
+    /// - `Ok(None)` if `uaddr` is not yet resident, not yet installed writable,
+    ///   or still points at an externally shared private CoW extent (caller
+    ///   should drop locks, fault `uaddr` with `Access::WRITE`, and retry).
+    /// - `Ok(Some(r))` if `f` ran against a private/shared writable extent.
+    ///
+    /// `f` may take locks above `AddressSpaceActive` (such as `FutexBucket`)
+    /// but must not block.
+    pub fn with_writable_u32_word<R>(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        uaddr: u64,
+        f: impl FnOnce(
+            &dyn Fn(u64) -> Option<u32>,
+            &dyn Fn(u64, u32, u32) -> Option<Result<u32, u32>>,
+        ) -> R,
+    ) -> Result<Option<R>, MmError> {
+        if !uaddr.is_multiple_of(4) {
+            return Err(MmError::InvalidArgument);
+        }
+        let slot = self.get_slot(as_handle)?;
+        let _active_r = self
+            .active_lock
+            .read(&self.as_table, as_handle)
+            .ok_or(MmError::InvalidAddressSpace)?;
+        let active = slot
+            .active
+            .try_read()
+            .expect("active_lock guarantees reader safety");
+        let Some(run) = active.find(uaddr) else {
+            return Ok(None);
+        };
+        if !run.vma_prot.write() {
+            return Err(MmError::Fault {
+                addr: uaddr,
+                copied: 0,
+            });
+        }
+        let Some(installed) = run.installed_prot else {
+            return Ok(None);
+        };
+        if !installed.write() {
+            return Ok(None);
+        }
+        let page_size = self.layout().page_size;
+        let page_va = uaddr & !(page_size - 1);
+        let slice = run.slice_for_page(page_va);
+        // Never mutate an externally-shared private CoW extent in place.
+        if run.flags.is_private() && self.pool.is_shared(slice) {
+            return Ok(None);
+        }
+        let extent = slice.extent;
+        let offset = slice.byte_offset() + (uaddr - page_va);
+        let load = |addr: u64| -> Option<u32> {
+            if addr != uaddr {
+                return None;
+            }
+            self.pool.load_u32(extent, offset, Ordering::SeqCst).ok()
+        };
+        let cas = |addr: u64, expected: u32, desired: u32| -> Option<Result<u32, u32>> {
+            if addr != uaddr {
+                return None;
+            }
+            self.pool
+                .cas_u32(
+                    extent,
+                    offset,
+                    expected,
+                    desired,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .ok()
+        };
+        Ok(Some(f(&load, &cas)))
     }
 }

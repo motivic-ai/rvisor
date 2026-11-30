@@ -44,9 +44,29 @@ use crate::wire::tcp::{
 
 /// Linux TCP socket option constants not in the 27-entry core `sockopt/` codegen table.
 pub const TCP_SYNCNT: i32 = 7;
+pub const TCP_LINGER2: i32 = 8;
 pub const TCP_DEFER_ACCEPT: i32 = 9;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_CONGESTION: i32 = 13;
+
+/// Default Linux `TCP_LINGER2` (`net.ipv4.tcp_fin_timeout`, 60 seconds).
+const DEFAULT_TCP_LINGER2_SECS: i32 = 60;
+
+#[inline]
+fn write_trunc_i32(out: &mut [u8], value: i32) -> usize {
+    let bytes = value.to_ne_bytes();
+    let n = out.len().min(bytes.len());
+    out[..n].copy_from_slice(&bytes[..n]);
+    n
+}
+
+/// Returns true for `IPPROTO_TCP` integer socket options whose Linux `do_tcp_getsockopt`
+/// truncates the 4-byte integer result to `min(optlen, sizeof(int))` instead of failing
+/// with `EINVAL` on sub-4-byte buffers.
+#[inline]
+const fn is_tcp_int_sockopt(optname: i32) -> bool {
+    matches!(optname, 1..=10 | 12 | 18 | 36)
+}
 
 /// Default number of cache-line-isolated flow-hash shards (power of two).
 pub const DEFAULT_TCP_SHARDS: usize = 16;
@@ -116,6 +136,7 @@ pub struct ControlSocketState {
     pub syn_children: Vec<ConnHandle>,
     pub sockopts: SocketOptions,
     pub quickack: bool,
+    pub linger2: i32,
     pub cc_algo: CongestionAlgo,
     pub defer_accept_secs: u32,
     pub syn_retries: u8,
@@ -201,6 +222,7 @@ struct TcpConnExtraOpts {
     no_check: bool,
     timestamp: bool,
     tcp_syncnt: u8,
+    tcp_linger2: i32,
     tcp_defer_accept: u32,
     tcp_window_clamp: u32,
     tcp_inq: bool,
@@ -235,6 +257,7 @@ impl TcpConnExtraOpts {
             no_check: opts.no_check,
             timestamp: opts.timestamp,
             tcp_syncnt: opts.tcp_syncnt,
+            tcp_linger2: DEFAULT_TCP_LINGER2_SECS,
             tcp_defer_accept: opts.tcp_defer_accept,
             tcp_window_clamp: opts.tcp_window_clamp,
             tcp_inq: opts.tcp_inq,
@@ -601,6 +624,7 @@ impl TcpEngine {
                 syn_children: Vec::new(),
                 sockopts,
                 quickack: false,
+                linger2: DEFAULT_TCP_LINGER2_SECS,
                 cc_algo: self.config.default_cc,
                 defer_accept_secs: 0,
                 syn_retries: 6,
@@ -936,7 +960,9 @@ impl TcpEngine {
             let mut ctrl = self.control.write().unwrap();
             let extra = if let Some(s) = ctrl.sockets.get_mut(&id) {
                 s.promoted = Some(h);
-                TcpConnExtraOpts::from_options(&s.sockopts)
+                let mut e = TcpConnExtraOpts::from_options(&s.sockopts);
+                e.tcp_linger2 = s.linger2;
+                e
             } else {
                 TcpConnExtraOpts::default()
             };
@@ -1223,6 +1249,28 @@ impl TcpEngine {
             .is_some_and(|s| s.sockopts.tcp_inq)
     }
 
+    /// Check whether `SO_TIMESTAMP` cmsg reporting is enabled on `sock`.
+    pub fn tcp_timestamp_enabled(&self, sock: TcpSocketId) -> bool {
+        if let Some(h) = self.resolve_conn(sock) {
+            return self
+                .control
+                .read()
+                .unwrap()
+                .conn_extra_opts
+                .get(&h)
+                .is_some_and(|e| e.timestamp);
+        }
+        let TcpSocketId::Control(id) = sock else {
+            return false;
+        };
+        self.control
+            .read()
+            .unwrap()
+            .sockets
+            .get(&id)
+            .is_some_and(|s| s.sockopts.timestamp)
+    }
+
     pub fn unread_bytes(&self, sock: TcpSocketId) -> Result<usize, Errno> {
         if let Some(h) = self.resolve_conn(sock) {
             return self
@@ -1349,6 +1397,38 @@ impl TcpEngine {
                     }
                     return Err(Errno::EBADF);
                 }
+                TCP_LINGER2 => {
+                    if val.len() < 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let raw = i32::from_ne_bytes(val[..4].try_into().unwrap());
+                    let stored = if raw < 0 {
+                        -1
+                    } else if raw == 0 || raw > DEFAULT_TCP_LINGER2_SECS {
+                        DEFAULT_TCP_LINGER2_SECS
+                    } else {
+                        raw
+                    };
+                    if let Some(h) = self.resolve_conn(sock) {
+                        {
+                            let shard = self.lock_shard(h.shard as usize);
+                            shard.opts_row(h).ok_or(Errno::EBADF)?;
+                        }
+                        let mut ctrl = self.control.write().unwrap();
+                        let entry = ctrl.conn_extra_opts.entry(h).or_default();
+                        entry.tcp_linger2 = stored;
+                        if entry.is_default() {
+                            ctrl.conn_extra_opts.remove(&h);
+                        }
+                        return Ok(());
+                    }
+                    if let TcpSocketId::Control(id) = sock {
+                        let mut ctrl = self.control.write().unwrap();
+                        ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?.linger2 = stored;
+                        return Ok(());
+                    }
+                    return Err(Errno::EBADF);
+                }
                 TCP_CONGESTION => {
                     let s = core::str::from_utf8(val).map_err(|_| Errno::EINVAL)?;
                     let algo = CongestionAlgo::parse_name(s).ok_or(Errno::ENOENT)?;
@@ -1469,7 +1549,9 @@ impl TcpEngine {
                 if new_ttl != tuple.ttl {
                     shard.set_ttl(h, new_ttl)?;
                 }
-                TcpConnExtraOpts::from_options(&adapter.opts)
+                let mut extra = TcpConnExtraOpts::from_options(&adapter.opts);
+                extra.tcp_linger2 = prev_extra.tcp_linger2;
+                extra
             };
             if new_extra != prev_extra {
                 let mut ctrl = self.control.write().unwrap();
@@ -1502,9 +1584,6 @@ impl TcpEngine {
         if level == IPPROTO_TCP {
             match optname {
                 TCP_QUICKACK => {
-                    if out.len() < 4 {
-                        return Err(Errno::EINVAL);
-                    }
                     let on = if let Some(h) = self.resolve_conn(sock) {
                         let o = self
                             .lock_shard(h.shard as usize)
@@ -1522,8 +1601,32 @@ impl TcpEngine {
                     } else {
                         return Err(Errno::EBADF);
                     };
-                    out[..4].copy_from_slice(&i32::from(on).to_ne_bytes());
-                    return Ok(4);
+                    return Ok(write_trunc_i32(out, i32::from(on)));
+                }
+                TCP_LINGER2 => {
+                    let linger2 = if let Some(h) = self.resolve_conn(sock) {
+                        {
+                            let shard = self.lock_shard(h.shard as usize);
+                            shard.opts_row(h).ok_or(Errno::EBADF)?;
+                        }
+                        self.control
+                            .read()
+                            .unwrap()
+                            .conn_extra_opts
+                            .get(&h)
+                            .map_or(DEFAULT_TCP_LINGER2_SECS, |e| e.tcp_linger2)
+                    } else if let TcpSocketId::Control(id) = sock {
+                        self.control
+                            .read()
+                            .unwrap()
+                            .sockets
+                            .get(&id)
+                            .ok_or(Errno::EBADF)?
+                            .linger2
+                    } else {
+                        return Err(Errno::EBADF);
+                    };
+                    return Ok(write_trunc_i32(out, linger2));
                 }
                 TCP_CONGESTION => {
                     let algo = if let Some(h) = self.resolve_conn(sock) {
@@ -1576,6 +1679,13 @@ impl TcpEngine {
             {
                 adapter.opts.last_error = shard.take_last_error(h);
             }
+            if level == IPPROTO_TCP && is_tcp_int_sockopt(optname) && out.len() < 4 {
+                let mut tmp = [0u8; 4];
+                let got = sockopt::getsockopt(&mut adapter, level, optname, &mut tmp)?;
+                let n = out.len().min(got);
+                out[..n].copy_from_slice(&tmp[..n]);
+                return Ok(n);
+            }
             return sockopt::getsockopt(&mut adapter, level, optname, out);
         }
 
@@ -1585,6 +1695,13 @@ impl TcpEngine {
         let mut ctrl = self.control.write().unwrap();
         let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
         let mut adapter = ControlSockoptAdapter { state: s };
+        if level == IPPROTO_TCP && is_tcp_int_sockopt(optname) && out.len() < 4 {
+            let mut tmp = [0u8; 4];
+            let got = sockopt::getsockopt(&mut adapter, level, optname, &mut tmp)?;
+            let n = out.len().min(got);
+            out[..n].copy_from_slice(&tmp[..n]);
+            return Ok(n);
+        }
         sockopt::getsockopt(&mut adapter, level, optname, out)
     }
 

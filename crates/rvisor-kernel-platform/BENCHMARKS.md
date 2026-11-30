@@ -14615,3 +14615,156 @@ pageout   | 16 MiB | 25%_strided | madv_err=0 | expected= 1024 | pm_scan=    0 |
 ```
 
 </details>
+
+---
+
+## arm64 live stub descriptor handover (`live_handover`, M8/M10, #953, Docker VM)
+
+- **Command:** `cargo bench -p rvisor-kernel-platform --bench live_handover` (3 back-to-back runs in `--bench` / optimised release profile)
+- **Commit:** `973e6b52` (stacked on `#1009` `c014a48d` / `#565` `8e5b080b`)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`
+- **Machine:** Apple M3 Pro (11 cores, 18 GiB, macOS) running Docker `rvisor-dev:arm64` (`Linux 6.12.54-linuxkit aarch64`, 11 vCPUs, 7.7 GiB VM RAM, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, default Docker seccomp, no `/dev/kvm`, no SVE). Shared dev host; 3 runs reported as min–max spread. Native arm64 Linux VM not yet run.
+
+### Summary (3 runs, min–max spread)
+
+**Part 1 — Transferable lifeline spawn/teardown (strictly interleaved, `N = 50` pairs):**
+
+| Operation | `lifeline = 0` (`PR_SET_PDEATHSIG`) p50 (µs) | `lifeline = 100 ms` p50 (µs) | Notes |
+|---|---:|---:|---|
+| `new_address_space` | 388.6 – 433.1 | 396.9 – 423.2 | Overlapping; zero extra thread or `clone` |
+| `spawn + destroy` | 453.3 – 493.4 | 452.6 – 499.0 | Overlapping |
+
+**Part 2 — Idle CPU & wakeups (`32` simultaneous idle spaces, `2000 ms` window, `/proc/<pid>/task/*/schedstat`):**
+
+| Lifeline setting | Total CPU across 32 spaces (ms) | `%` of 1 core per 100 idle sandboxes | Voluntary wakeups (`/space/s`) | Median stub PSS (KiB) |
+|---|---:|---:|---:|---:|
+| `0` (`PR_SET_PDEATHSIG`) | 0.000 | 0.000% | 0.0 | 20 |
+| `50 ms` (20 Hz) | 35.533 – 48.756 | 5.525% – 7.601% | 18.4 – 18.9 | 20 |
+| `100 ms` (10 Hz) | 20.529 – 22.003 | 3.191% – 3.422% | 9.4 | 20 |
+| `250 ms` (4 Hz) | 8.607 – 11.073 | 1.339% – 1.726% | 4.0 | 20 |
+| `1000 ms` (1 Hz) | 2.497 – 3.742 | 0.389% – 0.582% | 1.0 | 20 |
+
+**Part 3 — Live stub handover cutover (`Blue -> Green` over `UnixStream::pair` `SCM_RIGHTS`, `N = 50`):**
+
+| Stage | 1 vCPU slot p50 (µs) | 4 vCPU slots p50 (µs) |
+|---|---:|---:|
+| `1. export_space_live` | 2.5 – 5.4 | 4.1 – 4.5 |
+| `2. encode + SCM_RIGHTS + decode` | 3.0 – 6.2 | 4.1 – 4.4 |
+| `3. import_space_live` (passive `/proc` + `pidfd`) | 19.4 – 40.5 | 47.2 – 49.9 |
+| `4. commit_space_handoff` | 6.1 – 9.5 | 7.8 – 9.2 |
+| `5. activate + first SYS_getpid` | 28.5 – 81.6 | 98.8 – 107.5 |
+| **TOTAL live handover cutover** | **60.4 – 145.8** | **163.3 – 177.6** |
+| Pre-commit `abort_space_handoff` + Blue resume | 29.7 – 47.6 | — |
+
+### What was decided
+
+- **Keep the zero-thread MM-thread `FUTEX_WAIT` timeout + `recvfrom(MSG_PEEK | MSG_DONTWAIT)` transferable lifeline over a dedicated blocking lifeline thread (settles #953 on Docker VM; re-verify on native arm64 after #1009 lands):**
+  - Zero spawn latency penalty (`396.9–423.2 µs` vs `388.6–433.1 µs`), zero extra `clone` / thread stack / seccomp filter, and identical **20 KiB** median stub PSS.
+  - At `lifeline_ns = 1_000_000_000` (1 s orphan cleanup bound after a warden `SIGKILL`), 100 idle live-upgradeable sandboxes cost **0.39%–0.58% of a single core** (`1.0` wakeup/space/s). Non-upgradeable sandboxes default to `lifeline_ns = 0` (`PR_SET_PDEATHSIG(SIGKILL)`, `0.000%` idle CPU).
+  - Live stub handover cutover completes in **60–146 µs** (1 vCPU) and **163–178 µs** (4 vCPUs), with pre-commit abort + rollback in **30–48 µs**.
+
+<details>
+<summary>Raw output (3 runs of <code>live_handover</code> at <code>973e6b52</code>)</summary>
+
+```text
+========== RUN 1 ==========
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0x9444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  388.6 us  p95=  486.1 us  min=  304.0  max=  685.9
+  new_address_space (lifeline=100ms) p50=  396.9 us  p95=  476.5 us  min=  336.4  max=  933.8
+  spawn+destroy (lifeline=0)       p50=  453.3 us  p95=  546.5 us  min=  373.8  max=  709.8
+  spawn+destroy (lifeline=100ms)   p50=  452.6 us  p95=  528.1 us  min=  369.7  max= 1112.9
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu=41.866 ms (schedstat)  per100=6.514% core  vol_ctxt= 1215 ( 18.9/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=100ms           cpu=22.003 ms (schedstat)  per100=3.422% core  vol_ctxt=  607 (  9.4/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu=11.073 ms (schedstat)  per100=1.726% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=1000ms          cpu= 3.742 ms (schedstat)  per100=0.582% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    5.4 us  p95=    6.4 us  min=    3.0  max=   30.9
+  2. encode + SCM_RIGHTS + decode  p50=    6.2 us  p95=    8.0 us  min=    3.7  max=   18.5
+  3. import_space_live (passive)   p50=   40.5 us  p95=   59.5 us  min=   22.5  max=   91.8
+  4. commit_space_handoff          p50=    9.5 us  p95=   15.8 us  min=    5.4  max=   26.7
+  5. activate + first SYS_getpid   p50=   81.6 us  p95=   94.5 us  min=   33.6  max=  118.8
+  TOTAL live handover cutover      p50=  145.8 us  p95=  178.3 us  min=   70.4  max=  249.8
+  pre-commit abort + Blue resume   p50=   37.7 us  p95=   81.2 us  min=   35.9  max=  144.7
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    4.5 us  p95=    5.4 us  min=    4.1  max=    8.6
+  2. encode + SCM_RIGHTS + decode  p50=    4.4 us  p95=    6.0 us  min=    4.0  max=    8.7
+  3. import_space_live (passive)   p50=   49.9 us  p95=   69.1 us  min=   44.9  max=   75.4
+  4. commit_space_handoff          p50=    9.2 us  p95=   26.8 us  min=    6.4  max=   34.9
+  5. activate + first SYS_getpid   p50=  105.7 us  p95=  138.5 us  min=   95.4  max=  492.5
+  TOTAL live handover cutover      p50=  177.6 us  p95=  220.5 us  min=  160.0  max=  575.8
+
+========== RUN 2 ==========
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0x9444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  433.1 us  p95=  510.8 us  min=  316.6  max=  538.5
+  new_address_space (lifeline=100ms) p50=  411.4 us  p95=  517.9 us  min=  316.5  max= 1101.5
+  spawn+destroy (lifeline=0)       p50=  491.5 us  p95=  573.4 us  min=  349.7  max=  623.0
+  spawn+destroy (lifeline=100ms)   p50=  475.0 us  p95=  634.8 us  min=  381.4  max= 1123.2
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu=48.756 ms (schedstat)  per100=7.601% core  vol_ctxt= 1211 ( 18.9/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=100ms           cpu=21.054 ms (schedstat)  per100=3.282% core  vol_ctxt=  606 (  9.4/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu= 8.607 ms (schedstat)  per100=1.339% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=1000ms          cpu= 2.497 ms (schedstat)  per100=0.389% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    2.5 us  p95=    2.8 us  min=    2.4  max=    5.0
+  2. encode + SCM_RIGHTS + decode  p50=    3.0 us  p95=    3.6 us  min=    2.9  max=    6.5
+  3. import_space_live (passive)   p50=   19.4 us  p95=   27.3 us  min=   18.4  max=   40.8
+  4. commit_space_handoff          p50=    6.1 us  p95=   12.4 us  min=    4.2  max=   20.6
+  5. activate + first SYS_getpid   p50=   28.5 us  p95=   37.9 us  min=   26.7  max=   59.2
+  TOTAL live handover cutover      p50=   60.4 us  p95=   74.3 us  min=   55.9  max=  132.1
+  pre-commit abort + Blue resume   p50=   29.7 us  p95=   37.7 us  min=   28.3  max=   48.4
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    4.1 us  p95=    5.0 us  min=    3.2  max=    5.2
+  2. encode + SCM_RIGHTS + decode  p50=    4.1 us  p95=    4.8 us  min=    3.2  max=    5.3
+  3. import_space_live (passive)   p50=   48.8 us  p95=   56.0 us  min=   35.7  max=   70.8
+  4. commit_space_handoff          p50=    7.8 us  p95=   11.2 us  min=    4.8  max=   18.3
+  5. activate + first SYS_getpid   p50=   98.8 us  p95=  126.7 us  min=   75.7  max=  145.4
+  TOTAL live handover cutover      p50=  163.3 us  p95=  202.5 us  min=  124.1  max=  220.2
+
+========== RUN 3 ==========
+live_handover (arm64 SeccompTrapPlatform) | pac_disabled=true | dczid=0x4 | ctr=0x9444c004
+
+=== Part 1: Transferable lifeline spawn/teardown (interleaved, N=50) ===
+  new_address_space (lifeline=0)   p50=  409.2 us  p95=  557.4 us  min=  309.1  max=  614.9
+  new_address_space (lifeline=100ms) p50=  423.2 us  p95=  529.5 us  min=  306.5  max=  605.6
+  spawn+destroy (lifeline=0)       p50=  493.4 us  p95=  625.3 us  min=  344.1  max=  684.5
+  spawn+destroy (lifeline=100ms)   p50=  499.0 us  p95=  591.6 us  min=  335.8  max=  742.1
+
+=== Part 2: Idle CPU & wakeups (32 simultaneous idle spaces, window=2000 ms) ===
+  lifeline=0 (PDEATHSIG)   cpu= 0.000 ms (schedstat)  per100=0.000% core  vol_ctxt=    0 (  0.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=50ms            cpu=35.533 ms (schedstat)  per100=5.525% core  vol_ctxt= 1185 ( 18.4/sp/s)  nonvol=  1  med_pss=20 KiB
+  lifeline=100ms           cpu=20.529 ms (schedstat)  per100=3.191% core  vol_ctxt=  606 (  9.4/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=250ms           cpu= 9.702 ms (schedstat)  per100=1.509% core  vol_ctxt=  256 (  4.0/sp/s)  nonvol=  0  med_pss=20 KiB
+  lifeline=1000ms          cpu= 2.855 ms (schedstat)  per100=0.444% core  vol_ctxt=   64 (  1.0/sp/s)  nonvol=  0  med_pss=20 KiB
+
+=== Part 3: Live stub handover cutover (1 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    4.6 us  p95=    4.8 us  min=    3.9  max=    8.1
+  2. encode + SCM_RIGHTS + decode  p50=    5.3 us  p95=    6.2 us  min=    4.6  max=   12.7
+  3. import_space_live (passive)   p50=   34.9 us  p95=   42.9 us  min=   29.7  max=   93.3
+  4. commit_space_handoff          p50=    8.3 us  p95=   10.8 us  min=    6.5  max=   17.3
+  5. activate + first SYS_getpid   p50=   70.6 us  p95=   78.9 us  min=   53.9  max=  239.6
+  TOTAL live handover cutover      p50=  123.5 us  p95=  140.1 us  min=  102.9  max=  287.5
+  pre-commit abort + Blue resume   p50=   47.6 us  p95=  102.7 us  min=   45.1  max=  239.4
+
+=== Part 3: Live stub handover cutover (4 vCPU slot(s), N=50) ===
+  1. export_space_live             p50=    4.3 us  p95=    5.1 us  min=    4.1  max=   15.0
+  2. encode + SCM_RIGHTS + decode  p50=    4.4 us  p95=    5.5 us  min=    4.0  max=    9.2
+  3. import_space_live (passive)   p50=   47.2 us  p95=   58.1 us  min=   44.8  max=   71.7
+  4. commit_space_handoff          p50=    8.8 us  p95=   18.0 us  min=    6.5  max=   24.7
+  5. activate + first SYS_getpid   p50=  107.5 us  p95=  126.3 us  min=   94.6  max=  208.0
+  TOTAL live handover cutover      p50=  177.5 us  p95=  214.1 us  min=  156.8  max=  309.2
+```
+
+</details>

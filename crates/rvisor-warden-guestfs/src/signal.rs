@@ -124,6 +124,35 @@ impl SignalRegistry {
             .collect()
     }
 
+    /// Export all registered `(ThreadGroup, EventKey, signo)` entries.
+    pub(crate) fn export_entries(&self) -> Vec<(Handle<ThreadGroup>, EventKey, i32)> {
+        let guard = self.entries.lock().unwrap();
+        guard
+            .iter()
+            .map(|(&(tg, key), &signo)| (tg, key, signo))
+            .collect()
+    }
+
+    /// Restore validated `(ThreadGroup, EventKey, signo)` entries.
+    pub(crate) fn restore_entries(
+        &self,
+        entries: &[(Handle<ThreadGroup>, EventKey, i32)],
+    ) -> Result<(), Errno> {
+        for &(tg, _, signo) in entries {
+            if !tg.is_valid() {
+                return Err(Errno::ESRCH);
+            }
+            if !is_valid_signal(signo) || is_uncatchable(signo) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        let mut guard = self.entries.lock().unwrap();
+        for &(tg, key, signo) in entries {
+            guard.insert((tg, key), signo);
+        }
+        Ok(())
+    }
+
     /// Install or replace the [`GuestSignalSink`] invoked when events fire.
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn GuestSignalSink>>) {
         *self.sink.write().unwrap() = sink;

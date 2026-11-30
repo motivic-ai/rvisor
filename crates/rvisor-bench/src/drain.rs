@@ -189,6 +189,7 @@ pub struct GpuDrainSummary {
 /// Complete spot drain scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrainReport {
+    pub binary_version: String,
     pub mode: String,
     pub host_os: &'static str,
     pub host_arch: &'static str,
@@ -213,6 +214,7 @@ impl DrainReport {
     /// Skeleton report when real M5 C6 drain RPCs are not targeted.
     pub fn unimplemented_skeleton(notice_window_ms: u64) -> Self {
         Self {
+            binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
             mode: "live".to_owned(),
             host_os: std::env::consts::OS,
             host_arch: std::env::consts::ARCH,
@@ -258,8 +260,13 @@ impl DrainReport {
         let mut out = String::new();
         out.push_str("=== rvisor drain scoreboard (completeness first, speed second) ===\n");
         out.push_str(&format!(
-            "mode: {} | host: {}/{} ({} CPUs) | notice_window: {} ms\n",
-            self.mode, self.host_os, self.host_arch, self.host_cpus, self.notice_window_ms
+            "mode: {} | host: {}/{} ({} CPUs) | notice_window: {} ms | binary_version: {}\n",
+            self.mode,
+            self.host_os,
+            self.host_arch,
+            self.host_cpus,
+            self.notice_window_ms,
+            self.binary_version
         ));
         if let Some(ref reason) = self.pending_reason {
             out.push_str(&format!("\nstatus: pending ({reason})\n"));
@@ -357,7 +364,8 @@ impl DrainReport {
             ),
         };
         format!(
-            "{{\"scoreboard\":\"drain\",\"mode\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},{},\"notice_window_ms\":{},\"completeness\":{{\"total_jobs\":{},\"unaccounted_jobs\":{},\"graceful_moves\":{},\"graceful_stops\":{},\"graceful_terminates\":{},\"hard_kills\":{}}},\"latency_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3},\"total_drain\":{:.3}}}{gpu_json}}}",
+            "{{\"scoreboard\":\"drain\",\"binary_version\":\"{}\",\"mode\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"host_cpus\":{},{},\"notice_window_ms\":{},\"completeness\":{{\"total_jobs\":{},\"unaccounted_jobs\":{},\"graceful_moves\":{},\"graceful_stops\":{},\"graceful_terminates\":{},\"hard_kills\":{}}},\"latency_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3},\"total_drain\":{:.3}}}{gpu_json}}}",
+            escape_json(&self.binary_version),
             escape_json(&self.mode),
             self.host_os,
             self.host_arch,
@@ -726,6 +734,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
     let pending_or_active = state.active_count() + state.pending_exits_count();
     let unaccounted_jobs = total_jobs.saturating_sub(accounted).max(pending_or_active);
     Ok(DrainReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         mode: "sim".to_owned(),
         host_os: std::env::consts::OS,
         host_arch: std::env::consts::ARCH,
@@ -1029,6 +1038,7 @@ fn run_live_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
     };
 
     Ok(DrainReport {
+        binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
         mode: mode.to_owned(),
         host_os: std::env::consts::OS,
         host_arch: std::env::consts::ARCH,

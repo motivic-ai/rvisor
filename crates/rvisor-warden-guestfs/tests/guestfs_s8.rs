@@ -2202,6 +2202,345 @@ fn audit_pr143_tx_nonblocking_unwind_epoch_fence_hold_notify_and_invalid_tg() {
 }
 
 #[test]
+fn export_restore_signals_holds_and_tx_resolution_resume_vs_clone() {
+    use rvisor_warden_guestfs::{GuestFsOpenFd, GuestFsSnapshotState};
+
+    struct RecordingSink(Mutex<Vec<(Handle<ThreadGroup>, EventKey, i32)>>);
+    impl GuestSignalSink for RecordingSink {
+        fn raise_group_signal(&self, tg: Handle<ThreadGroup>, event: EventKey, signo: i32) {
+            self.0.lock().unwrap().push((tg, event, signo));
+        }
+    }
+
+    let orig_job = JobId::new(9, 100);
+    let fx = MountedGuestFs::new(
+        GuestFsConfig::new(orig_job, "tpl", "us-east", JobTier::OnDemand).with_sandbox_epoch(2),
+    );
+    let tg1 = Handle::<ThreadGroup>::from_raw_parts(1, 1);
+
+    with_calling_thread_group(tg1, || {
+        let sig_fd = fx
+            .vfs
+            .open(
+                &fx.thread,
+                fx.ctx,
+                &fx.fds,
+                b"/run/rvisor/signal",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        fx.vfs
+            .write(
+                &fx.thread,
+                &fx.fds,
+                sig_fd,
+                b"resumed SIGUSR1\ncloned SIGUSR2\n",
+            )
+            .unwrap();
+        fx.vfs.close(&fx.thread, &fx.fds, sig_fd).unwrap();
+    });
+
+    let hold_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/hold",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    fx.vfs
+        .write(&fx.thread, &fx.fds, hold_fd, b"pause 5000\n")
+        .unwrap();
+
+    let snap_fd = fx
+        .vfs
+        .open(
+            &fx.thread,
+            fx.ctx,
+            &fx.fds,
+            b"/run/rvisor/snapshot",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    fx.vfs
+        .write(
+            &fx.thread,
+            &fx.fds,
+            snap_fd,
+            b"action snapshot\nmode full\n",
+        )
+        .unwrap();
+
+    let (hold_open_id, snap_open_id) = {
+        let pin = fx.thread.pin();
+        let fds_list = fx.fds.list_open_fds();
+        let hold_open_id = fx
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, fds_list[0].1)
+            .unwrap()
+            .backend_id;
+        let snap_open_id = fx
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, fds_list[1].1)
+            .unwrap()
+            .backend_id;
+        (hold_open_id, snap_open_id)
+    };
+
+    let open_fds = vec![
+        GuestFsOpenFd {
+            fd: hold_fd,
+            rel_path: "hold".into(),
+            open_flags: OpenFlags::RDWR.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 1,
+            attr_open_id: Some(hold_open_id),
+        },
+        GuestFsOpenFd {
+            fd: snap_fd,
+            rel_path: "snapshot".into(),
+            open_flags: OpenFlags::RDWR.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 2,
+            attr_open_id: Some(snap_open_id),
+        },
+    ];
+    let exported = fx
+        .guestfs
+        .export_snapshot_state(open_fds, |tg| (tg == tg1).then_some(1));
+    let wire = exported.encode_bytes();
+    let decoded = GuestFsSnapshotState::decode_bytes(&wire).unwrap();
+    assert_eq!(decoded.signals.len(), 2);
+    assert_eq!(decoded.holds.len(), 1);
+    assert_eq!(decoded.transactions.len(), 1);
+
+    // --- Restore in Resume mode ---
+    let fx_r = MountedGuestFs::new(
+        GuestFsConfig::new(orig_job, "tpl", "us-east", JobTier::OnDemand).with_sandbox_epoch(2),
+    );
+    let sink_r = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+    fx_r.guestfs.set_signal_sink(Some(Arc::clone(&sink_r) as _));
+
+    let r_hold_fd = fx_r
+        .vfs
+        .open(
+            &fx_r.thread,
+            fx_r.ctx,
+            &fx_r.fds,
+            b"/run/rvisor/hold",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let r_snap_fd = fx_r
+        .vfs
+        .open(
+            &fx_r.thread,
+            fx_r.ctx,
+            &fx_r.fds,
+            b"/run/rvisor/snapshot",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let (r_hold_oid, r_snap_oid) = {
+        let pin = fx_r.thread.pin();
+        let r_list = fx_r.fds.list_open_fds();
+        let r_hold_oid = fx_r
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, r_list[0].1)
+            .unwrap()
+            .backend_id;
+        let r_snap_oid = fx_r
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, r_list[1].1)
+            .unwrap()
+            .backend_id;
+        (r_hold_oid, r_snap_oid)
+    };
+    let mut oid_map = HashMap::new();
+    oid_map.insert(hold_open_id, r_hold_oid);
+    oid_map.insert(snap_open_id, r_snap_oid);
+
+    let tg_r = Handle::<ThreadGroup>::from_raw_parts(2, 1);
+    let tx_oids = fx_r
+        .guestfs
+        .restore_snapshot_state(&decoded, &oid_map, |tgid| (tgid == 1).then_some(tg_r))
+        .unwrap();
+    for oid in tx_oids {
+        fx_r.vfs.attr_store().mark_transaction_done(oid);
+    }
+
+    assert_eq!(fx_r.guestfs.active_hold_count(), 1);
+    assert_eq!(fx_r.guestfs.max_hold_ms(MaintenanceKind::Pause), Some(5000));
+    assert_eq!(
+        fx_r.guestfs.resolve_pending_for_resume(
+            orig_job,
+            Some("snap-1".into()),
+            Some("digest-1".into()),
+        ),
+        1
+    );
+    assert_eq!(fx_r.guestfs.record_resume(), 1);
+    assert_eq!(
+        *sink_r.0.lock().unwrap(),
+        vec![(tg_r, EventKey::Resumed, SIGUSR1)]
+    );
+
+    let text = fx_r.read_all_fd(r_snap_fd);
+    let parsed = GuestTransactionResult::parse(&text, Path::new("/run/rvisor/snapshot")).unwrap();
+    assert_eq!(parsed.role, GuestRole::Parent);
+    assert_eq!(
+        parsed.extra.get("outcome").map(String::as_str),
+        Some("resumed")
+    );
+    assert_eq!(
+        fx_r.vfs
+            .write(&fx_r.thread, &fx_r.fds, r_snap_fd, b"action snapshot\n")
+            .unwrap_err(),
+        Errno::EBUSY
+    );
+    fx_r.vfs.close(&fx_r.thread, &fx_r.fds, r_hold_fd).unwrap();
+    assert_eq!(fx_r.guestfs.active_hold_count(), 0);
+    fx_r.vfs.close(&fx_r.thread, &fx_r.fds, r_snap_fd).unwrap();
+
+    // --- Restore in Clone mode ---
+    let clone_job = JobId::new(9, 200);
+    let fx_c = MountedGuestFs::new(
+        GuestFsConfig::new(clone_job, "tpl", "us-east", JobTier::OnDemand).with_sandbox_epoch(3),
+    );
+    let sink_c = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+    fx_c.guestfs.set_signal_sink(Some(Arc::clone(&sink_c) as _));
+
+    let c_hold_fd = fx_c
+        .vfs
+        .open(
+            &fx_c.thread,
+            fx_c.ctx,
+            &fx_c.fds,
+            b"/run/rvisor/hold",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let c_snap_fd = fx_c
+        .vfs
+        .open(
+            &fx_c.thread,
+            fx_c.ctx,
+            &fx_c.fds,
+            b"/run/rvisor/snapshot",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    let (c_hold_oid, c_snap_oid) = {
+        let pin = fx_c.thread.pin();
+        let c_list = fx_c.fds.list_open_fds();
+        let c_hold_oid = fx_c
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, c_list[0].1)
+            .unwrap()
+            .backend_id;
+        let c_snap_oid = fx_c
+            .vfs
+            .file_table()
+            .meta_lockfree(&pin, c_list[1].1)
+            .unwrap()
+            .backend_id;
+        (c_hold_oid, c_snap_oid)
+    };
+    let mut c_map = HashMap::new();
+    c_map.insert(hold_open_id, c_hold_oid);
+    c_map.insert(snap_open_id, c_snap_oid);
+
+    let tg_c = Handle::<ThreadGroup>::from_raw_parts(3, 1);
+    let _ = fx_c
+        .guestfs
+        .restore_snapshot_state(&decoded, &c_map, |tgid| (tgid == 1).then_some(tg_c))
+        .unwrap();
+    assert_eq!(
+        fx_c.guestfs.resolve_pending_transactions_for_clone(
+            clone_job,
+            3,
+            Some("snap-1".into()),
+            Some("digest-1".into()),
+        ),
+        1
+    );
+    assert_eq!(fx_c.guestfs.record_clone(), 1);
+    assert_eq!(
+        *sink_c.0.lock().unwrap(),
+        vec![(tg_c, EventKey::Cloned, SIGUSR2)]
+    );
+
+    let text_c = fx_c.read_all_fd(c_snap_fd);
+    let parsed_c =
+        GuestTransactionResult::parse(&text_c, Path::new("/run/rvisor/snapshot")).unwrap();
+    assert_eq!(parsed_c.role, GuestRole::Clone);
+    assert_eq!(
+        parsed_c.extra.get("outcome").map(String::as_str),
+        Some("cloned")
+    );
+
+    fx_c.vfs.close(&fx_c.thread, &fx_c.fds, c_hold_fd).unwrap();
+    fx_c.vfs.close(&fx_c.thread, &fx_c.fds, c_snap_fd).unwrap();
+    fx.vfs.close(&fx.thread, &fx.fds, hold_fd).unwrap();
+    fx.vfs.close(&fx.thread, &fx.fds, snap_fd).unwrap();
+}
+
+#[test]
+fn restore_snapshot_state_rejects_mismatched_open_id_binding() {
+    use rvisor_warden_guestfs::{GuestFsOpenFd, GuestFsSnapshotState, SavedHold};
+    use std::collections::BTreeSet;
+
+    let fx = MountedGuestFs::new(GuestFsConfig::new(
+        JobId::new(1, 77),
+        "tpl",
+        "us-east",
+        JobTier::OnDemand,
+    ));
+    let mismatched = GuestFsSnapshotState {
+        holds: vec![SavedHold {
+            open_id: 42,
+            kind: MaintenanceKind::Pause,
+            max_ms: 1000,
+            acked_events: BTreeSet::new(),
+        }],
+        open_fds: vec![GuestFsOpenFd {
+            fd: 3,
+            rel_path: "events".into(),
+            open_flags: OpenFlags::RDONLY.bits(),
+            cloexec: false,
+            offset: 0,
+            desc_id: 1,
+            attr_open_id: Some(42),
+        }],
+        ..GuestFsSnapshotState::default()
+    };
+    let mut oid_map = HashMap::new();
+    oid_map.insert(42, 100);
+    assert_eq!(
+        fx.guestfs
+            .restore_snapshot_state(&mismatched, &oid_map, |_| None),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(fx.guestfs.active_hold_count(), 0);
+}
+
+#[test]
 fn add_custom_node_validates_kind_and_name_and_dispatches_file_ops() {
     use rvisor_kernel_fs::{FileKind, FileOpContext, FileOps, S_IFCHR, S_IFMT, Stat, makedev};
     use rvisor_warden_guestfs::CustomNodeSpec;

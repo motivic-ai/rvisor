@@ -293,6 +293,8 @@ struct InFlightPersist {
     hard_state: Option<HardState>,
     /// Highest log index covered by this persist if no subsequent truncation invalidated it.
     max_log_index: u64,
+    /// Snapshot `last_included_index` persisted by this request, if any.
+    snapshot_index: Option<u64>,
     /// Whether this persist still corresponds to the current log prefix (not truncated away).
     log_valid: bool,
     /// Outbound RPCs gated on this persistence completing (only sent if `rpc_term == current_term`).
@@ -327,6 +329,7 @@ pub struct RaftCore {
     next_persist_id: u64,
     persisted_hard_state: HardState,
     persisted_index: u64,
+    persisted_snapshot_index: u64,
     in_flight_persists: VecDeque<InFlightPersist>,
 
     // Commit and apply watermarks.
@@ -419,6 +422,7 @@ impl RaftCore {
             next_persist_id: 1,
             persisted_hard_state: recovered_hs,
             persisted_index: last_recovered_idx,
+            persisted_snapshot_index: snapshot_index,
             in_flight_persists: VecDeque::new(),
             commit_index: snapshot_index,
             emitted_apply_index: snapshot_index,
@@ -508,6 +512,13 @@ impl RaftCore {
     #[inline]
     pub fn snapshot_index(&self) -> u64 {
         self.snapshot_index
+    }
+
+    /// Highest snapshot `last_included_index` confirmed durable via [`Self::on_persisted`]
+    /// (or recovered on startup).
+    #[inline]
+    pub fn persisted_snapshot_index(&self) -> u64 {
+        self.persisted_snapshot_index
     }
 
     #[inline]
@@ -909,6 +920,11 @@ impl RaftCore {
             let item = self.in_flight_persists.pop_front().unwrap();
             if let Some(hs) = item.hard_state {
                 self.persisted_hard_state = hs;
+            }
+            if let Some(snap_idx) = item.snapshot_index
+                && snap_idx > self.persisted_snapshot_index
+            {
+                self.persisted_snapshot_index = snap_idx;
             }
             if item.log_valid && item.max_log_index > self.persisted_index {
                 self.persisted_index = item.max_log_index.min(self.last_log_index());
@@ -2842,10 +2858,12 @@ impl RaftCore {
         let persist_id = self.next_persist_id;
         self.next_persist_id += 1;
 
+        let snapshot_index = snapshot.as_ref().map(|s| s.last_included_index);
         self.in_flight_persists.push_back(InFlightPersist {
             persist_id,
             hard_state,
             max_log_index,
+            snapshot_index,
             log_valid: true,
             deferred_rpcs,
         });
@@ -3732,5 +3750,155 @@ mod tests {
             Some(snap2.as_slice()),
             "superseding compaction must cleanly replace partial buffer with snap2"
         );
+    }
+
+    #[test]
+    fn persisted_snapshot_index_waits_for_on_persisted_on_compact_and_install_snapshot() {
+        let cluster = ClusterConfig::voters_only(vec![
+            (1, dummy_addr(1)),
+            (2, dummy_addr(2)),
+            (3, dummy_addr(3)),
+        ]);
+
+        // Recovered snapshot starts already durable.
+        let recovered_core = RaftCore::new(
+            test_config(1, 50, 150, 300, false),
+            cluster.clone(),
+            RecoveredState {
+                hard_state: HardState {
+                    term: LeaderTerm(2),
+                    voted_for: None,
+                },
+                snapshot: Some(Snapshot {
+                    last_included_index: 7,
+                    last_included_term: LeaderTerm(2),
+                    config: cluster.clone(),
+                    data: Arc::from(b"recovered".as_slice()),
+                }),
+                entries: Vec::new(),
+            },
+            0,
+        );
+        assert_eq!(recovered_core.snapshot_index(), 7);
+        assert_eq!(recovered_core.persisted_snapshot_index(), 7);
+
+        let heartbeat_ms = 50;
+        let (mut node1, mut node2, mut node3, start_ms) =
+            elect_node2_with_node1_dropped(heartbeat_ms, 150, 300, false);
+
+        let now_ms = start_ms + 10;
+        let mut eff = Vec::new();
+        node2
+            .propose_batch(vec![b"k1".to_vec(), b"k2".to_vec()], None, now_ms, &mut eff)
+            .expect("propose");
+        let rpcs = drain_local_effects(&mut node2, eff, now_ms);
+        let mut dropped = Vec::new();
+        pump_leader_and_node3(&mut node2, &mut node3, rpcs, now_ms, &mut dropped);
+
+        // 1. Local compact(): snapshot_index advances immediately, persisted_snapshot_index waits.
+        let compact_idx = node2.applied_index();
+        assert!(compact_idx > 0);
+        assert_eq!(node2.persisted_snapshot_index(), 0);
+        let mut compact_eff = Vec::new();
+        assert!(
+            node2
+                .compact(compact_idx, b"snap-v1".to_vec(), &mut compact_eff)
+                .expect("compact")
+        );
+        assert_eq!(node2.snapshot_index(), compact_idx);
+        assert_eq!(
+            node2.persisted_snapshot_index(),
+            0,
+            "persisted_snapshot_index must not advance before on_persisted"
+        );
+        let compact_pid = compact_eff
+            .iter()
+            .find_map(|e| match e {
+                RaftEffect::Persist(req) if req.snapshot.is_some() => Some(req.persist_id),
+                _ => None,
+            })
+            .expect("compact must emit snapshot Persist");
+        let mut ack_eff = Vec::new();
+        node2.on_persisted(
+            PersistAck {
+                persist_id: compact_pid,
+            },
+            now_ms,
+            &mut ack_eff,
+        );
+        assert_eq!(node2.persisted_snapshot_index(), compact_idx);
+
+        // 2. Follower on_install_snapshot(): persisted_snapshot_index waits for snapshot persist_id
+        //    even if an earlier non-snapshot persist is still in flight.
+        let mut pre_eff = Vec::new();
+        node1.handle_rpc(
+            RaftRpc::RequestVote {
+                term: node2.current_term(),
+                candidate_id: 2,
+                last_log_index: compact_idx,
+                last_log_term: node2.current_term(),
+                force: false,
+            },
+            now_ms,
+            &mut pre_eff,
+        );
+        let earlier_pid = pre_eff
+            .iter()
+            .find_map(|e| match e {
+                RaftEffect::Persist(req) => Some(req.persist_id),
+                _ => None,
+            })
+            .expect("RequestVote must emit HardState Persist");
+
+        let mut install_eff = Vec::new();
+        node1.handle_rpc(
+            RaftRpc::InstallSnapshot {
+                term: node2.current_term(),
+                leader_id: 2,
+                last_included_index: compact_idx,
+                last_included_term: node2.snapshot_term(),
+                config: cluster,
+                offset: 0,
+                done: true,
+                data: b"snap-v1".to_vec(),
+            },
+            now_ms,
+            &mut install_eff,
+        );
+        assert_eq!(node1.snapshot_index(), compact_idx);
+        assert_eq!(
+            node1.persisted_snapshot_index(),
+            0,
+            "follower persisted_snapshot_index must stay 0 before snapshot on_persisted"
+        );
+
+        // Acknowledging the earlier non-snapshot persist must not advance persisted_snapshot_index.
+        let mut n1_ack1 = Vec::new();
+        node1.on_persisted(
+            PersistAck {
+                persist_id: earlier_pid,
+            },
+            now_ms,
+            &mut n1_ack1,
+        );
+        assert_eq!(node1.persisted_snapshot_index(), 0);
+
+        let install_pid = install_eff
+            .iter()
+            .find_map(|e| match e {
+                RaftEffect::Persist(req) if req.snapshot.is_some() => Some(req.persist_id),
+                _ => None,
+            })
+            .expect("InstallSnapshot must emit snapshot Persist");
+        assert!(install_pid > earlier_pid);
+        let mut n1_ack2 = Vec::new();
+        node1.on_persisted(
+            PersistAck {
+                persist_id: install_pid,
+            },
+            now_ms,
+            &mut n1_ack2,
+        );
+        assert_eq!(node1.persisted_snapshot_index(), compact_idx);
     }
 }

@@ -10,6 +10,7 @@ pub mod direct;
 pub mod error;
 pub mod fs_mount;
 pub mod gpu_handover;
+pub mod gpu_snapshot;
 pub mod guestfs_bridge;
 pub mod handover_transport;
 pub mod image;

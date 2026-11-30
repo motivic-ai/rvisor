@@ -18,7 +18,8 @@ use rvisor_bench::{
 
 fn print_usage() {
     eprintln!(
-        "Usage: rvisor-bench <subcommand> [options]\n\n\
+        "Usage: rvisor-bench <subcommand> [options]\n\
+         \x20      rvisor-bench -V | --version\n\n\
          Subcommands:\n\
          \x20 list                      List available benchmarks and scoreboards\n\
          \x20 join [options]            Run the worker join scoreboard (--live, --ssh, --json, --save, --compare)\n\
@@ -1507,6 +1508,7 @@ fn main() {
         }
         "null-worker" => cmd_null_worker(&args),
         "loadgen" => cmd_loadgen(&args),
+        "-V" | "--version" => println!("{}", rvisor_bench::version_string()),
         "-h" | "--help" | "help" => print_usage(),
         other => {
             eprintln!("error: unknown benchmark `{other}`");
