@@ -8,17 +8,32 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rustls_pki_types::ServerName;
 use rvisor_blob::{
     BlobStore, FamilyArenaStore, LocalDirStore, ReplicatedRegionStore, ReplicationConfig,
     ReplicationTopology,
 };
 use rvisor_infra_registry::{
-    CompositeLiveRootSource, DataServiceLiveRootSource, FamilyCollector, FamilyRegistry,
-    GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
-    LogClientLiveRootSource, ManifestRegistry, RegionReplicationController, RegistryHttpServer,
-    SweepGate, SystemClock, VolumeRootSource, VolumeServiceRootSource,
+    CompositeLiveRootSource, DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_VOLUME_TLS_SERVER_NAME,
+    DataServiceLiveRootSource, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
+    ManifestRegistry, RegionReplicationController, RegistryHttpServer, SweepGate, SystemClock,
+    VolumeRootSource, VolumeServiceRootSource, build_registry_server_tls, build_volume_client_tls,
+    load_svid_from_pem_files, parse_client_roles, parse_server_name, parse_volume_shard_endpoints,
 };
+use rvisor_infra_svid::SvidRoleKind;
 use rvisor_protocol::BINARY_VERSION_TAG;
+
+struct TlsCliArgs {
+    cert: PathBuf,
+    key: PathBuf,
+    trust_bundle: PathBuf,
+    trust_domain: String,
+    region: String,
+    client_roles: Vec<SvidRoleKind>,
+    volume_cluster: Option<String>,
+    volume_server_name: ServerName<'static>,
+}
 
 struct CliArgs {
     listen: String,
@@ -35,6 +50,7 @@ struct CliArgs {
     region: Option<String>,
     replication_topology: ReplicationTopology,
     peer_blob_dirs: BTreeMap<String, PathBuf>,
+    tls: Option<TlsCliArgs>,
 }
 
 const DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD: f64 = 0.20;
@@ -93,14 +109,48 @@ fn run(args: CliArgs) -> Result<(), String> {
         1 => sources.pop().expect("len == 1"),
         _ => Arc::new(CompositeLiveRootSource::new(sources)),
     };
+    let (server_tls, volume_tls) = if let Some(tls) = &args.tls {
+        let mat =
+            load_svid_from_pem_files(&tls.cert, &tls.key, &tls.trust_bundle, &tls.trust_domain)
+                .map_err(|e| e.to_string())?;
+        let srv_tls = build_registry_server_tls(
+            Arc::clone(&mat.resolver),
+            mat.trust_bundle.clone(),
+            tls.trust_domain.clone(),
+            Some(tls.region.clone()),
+            &tls.client_roles,
+        )
+        .map_err(|e| e.to_string())?;
+        let vol_tls = if !args.volume_addrs.is_empty() {
+            let cfg = build_volume_client_tls(
+                Arc::clone(&mat.resolver),
+                mat.trust_bundle,
+                tls.trust_domain.clone(),
+                tls.region.clone(),
+                tls.volume_cluster.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            Some((tls.volume_server_name.clone(), cfg))
+        } else {
+            None
+        };
+        (Some(srv_tls), vol_tls)
+    } else {
+        (None, None)
+    };
+
     let volume_roots: Arc<dyn VolumeRootSource> = if args.volume_addrs.is_empty() {
         Arc::new(InMemoryVolumeRootSource::new())
     } else {
-        Arc::new(VolumeServiceRootSource::with_max_total(
+        let mut src = VolumeServiceRootSource::with_max_total(
             args.volume_addrs,
             VolumeServiceRootSource::DEFAULT_TIMEOUT,
             args.max_volume_roots,
-        ))
+        );
+        if let Some((sni, cfg)) = volume_tls {
+            src = src.with_tls_config(sni, cfg);
+        }
+        Arc::new(src)
     };
 
     let sweep_gate = args.region.as_ref().map(|_| Arc::new(SweepGate::new()));
@@ -174,6 +224,9 @@ fn run(args: CliArgs) -> Result<(), String> {
     if let Some(controller) = replication_controller {
         server = server.with_replication(controller);
     }
+    if let Some(tls_cfg) = server_tls {
+        server = server.with_tls_config(tls_cfg);
+    }
     let bound = server.local_addr().map_err(|e| e.to_string())?;
 
     if let Some(addr_file) = &args.addr_file {
@@ -205,6 +258,14 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut replication_topology = ReplicationTopology::new();
     let mut saw_replication_group = false;
     let mut peer_blob_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_trust_bundle: Option<PathBuf> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut tls_client_roles: Option<Vec<SvidRoleKind>> = None;
+    let mut tls_volume_cluster: Option<String> = None;
+    let mut tls_volume_server_name: Option<ServerName<'static>> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -228,12 +289,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
             }
             "--volume-addr" => {
                 let addr = next_value(&mut iter, "--volume-addr")?;
-                if addr.is_empty() || addr.trim() != addr {
-                    return Err(
-                        "--volume-addr must not be empty or contain leading/trailing whitespace"
-                            .to_owned(),
-                    );
-                }
+                parse_volume_shard_endpoints(&addr)
+                    .map_err(|e| format!("invalid --volume-addr: {e}"))?;
                 volume_addrs.push(addr);
             }
             "--max-volume-roots" => {
@@ -310,6 +367,62 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                     ));
                 }
             }
+            "--tls-cert" => {
+                let raw = next_value(&mut iter, "--tls-cert")?;
+                if raw.is_empty() {
+                    return Err("--tls-cert must not be empty".to_owned());
+                }
+                tls_cert = Some(PathBuf::from(raw));
+            }
+            "--tls-key" => {
+                let raw = next_value(&mut iter, "--tls-key")?;
+                if raw.is_empty() {
+                    return Err("--tls-key must not be empty".to_owned());
+                }
+                tls_key = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-bundle" => {
+                let raw = next_value(&mut iter, "--tls-trust-bundle")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-bundle must not be empty".to_owned());
+                }
+                tls_trust_bundle = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-domain" => {
+                let raw = next_value(&mut iter, "--tls-trust-domain")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-domain must not be empty".to_owned());
+                }
+                tls_trust_domain = Some(raw);
+            }
+            "--tls-region" => {
+                let raw = next_value(&mut iter, "--tls-region")?;
+                if raw.is_empty() {
+                    return Err("--tls-region must not be empty".to_owned());
+                }
+                tls_region = Some(raw);
+            }
+            "--tls-client-roles" => {
+                let raw = next_value(&mut iter, "--tls-client-roles")?;
+                tls_client_roles = Some(
+                    parse_client_roles(&raw)
+                        .map_err(|e| format!("invalid --tls-client-roles: {e}"))?,
+                );
+            }
+            "--tls-volume-cluster" => {
+                let raw = next_value(&mut iter, "--tls-volume-cluster")?;
+                if raw.is_empty() {
+                    return Err("--tls-volume-cluster must not be empty".to_owned());
+                }
+                tls_volume_cluster = Some(raw);
+            }
+            "--tls-volume-server-name" => {
+                let raw = next_value(&mut iter, "--tls-volume-server-name")?;
+                tls_volume_server_name = Some(
+                    parse_server_name(&raw)
+                        .map_err(|e| format!("invalid --tls-volume-server-name: {e}"))?,
+                );
+            }
             "-V" | "--version" => {
                 println!("rvisor-infra-registry {BINARY_VERSION_TAG}");
                 std::process::exit(0);
@@ -328,6 +441,66 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     if max_volume_roots_set && volume_addrs.is_empty() {
         return Err("--max-volume-roots requires at least one --volume-addr".to_owned());
     }
+
+    let any_tls = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some()
+        || tls_client_roles.is_some()
+        || tls_volume_cluster.is_some()
+        || tls_volume_server_name.is_some();
+
+    let tls = if any_tls {
+        let cert = tls_cert
+            .ok_or_else(|| "mTLS flags are all-or-nothing: missing --tls-cert <path>".to_owned())?;
+        let key = tls_key
+            .ok_or_else(|| "mTLS flags are all-or-nothing: missing --tls-key <path>".to_owned())?;
+        let trust_bundle = tls_trust_bundle.ok_or_else(|| {
+            "mTLS flags are all-or-nothing: missing --tls-trust-bundle <path>".to_owned()
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            "mTLS flags are all-or-nothing: missing --tls-trust-domain <domain>".to_owned()
+        })?;
+        let tls_reg = tls_region.ok_or_else(|| {
+            "mTLS flags are all-or-nothing: missing --tls-region <region>".to_owned()
+        })?;
+        if (tls_volume_cluster.is_some() || tls_volume_server_name.is_some())
+            && volume_addrs.is_empty()
+        {
+            return Err(
+                "--tls-volume-cluster / --tls-volume-server-name requires at least one --volume-addr"
+                    .to_owned(),
+            );
+        }
+        for shard in &volume_addrs {
+            for ep in parse_volume_shard_endpoints(shard).map_err(|e| e.to_string())? {
+                if ep.starts_with("unix://") || ep.starts_with("unix:") {
+                    return Err(format!(
+                        "--tls-* mTLS is supported for TCP --volume-addr endpoints only; unix endpoint {ep:?} is not supported"
+                    ));
+                }
+            }
+        }
+        let client_roles =
+            tls_client_roles.unwrap_or_else(|| DEFAULT_REGISTRY_CLIENT_ROLES.to_vec());
+        let volume_server_name = match tls_volume_server_name {
+            Some(sni) => sni,
+            None => parse_server_name(DEFAULT_VOLUME_TLS_SERVER_NAME).map_err(|e| e.to_string())?,
+        };
+        Some(TlsCliArgs {
+            cert,
+            key,
+            trust_bundle,
+            trust_domain,
+            region: tls_reg,
+            client_roles,
+            volume_cluster: tls_volume_cluster,
+            volume_server_name,
+        })
+    } else {
+        None
+    };
 
     if region.is_none() && (saw_replication_group || !peer_blob_dirs.is_empty()) {
         return Err(
@@ -366,6 +539,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         region,
         replication_topology,
         peer_blob_dirs,
+        tls,
     })
 }
 
@@ -392,8 +566,8 @@ fn print_usage() {
          \x20 --log-addr <host:port>               Query live job roots from rvisor-infra-log (repeatable)\n\
          \x20 --data-addr <host:port>              Query spilled blob roots from rvisor-infra-data (repeatable)\n\
          \x20 --max-data-roots <usize>             Per-member spilled root cap (default: {})\n\
-         \x20 --volume-addr <addr>                 Query live volume GC roots from rvisor-infra-volume (<host:port|unix:///path>, repeatable; volume servers must share --blob-dir / object store with registry)\n\
-         \x20 --max-volume-roots <usize>           Aggregate volume GC root cap across all --volume-addr servers (default: {})\n\
+         \x20 --volume-addr <addr[,addr...]>       Query live volume GC roots from rvisor-infra-volume (<host:port|unix:///path>, comma-separated for a Raft shard, repeatable per shard)\n\
+         \x20 --max-volume-roots <usize>           Aggregate volume GC root cap across all --volume-addr shards (default: {})\n\
          \x20 --freshness-ms <u64>                 GC freshness window F in ms (default: 900000)\n\
          \x20 --max-commit-ms <u64>                GC max commit time in ms (default: 300000)\n\
          \x20 --clock-slack-ms <u64>               GC clock slack in ms (default: 60000)\n\
@@ -402,6 +576,14 @@ fn print_usage() {
          \x20 --region <name>                      Local region name; enables multi-region replication & evacuation routes\n\
          \x20 --replication-group <g>=<r1,r2,...>  Named replication group with comma-separated regions (repeatable, requires --region)\n\
          \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)\n\
+         \x20 --tls-cert <path>                    PEM X.509-SVID certificate chain (enables mTLS 1.3; all-or-nothing with --tls-*)\n\
+         \x20 --tls-key <path>                     PEM PKCS#8 Ed25519 private key matching --tls-cert\n\
+         \x20 --tls-trust-bundle <path>            PEM trust-domain root CA bundle\n\
+         \x20 --tls-trust-domain <domain>          SPIFFE trust domain for peer SVID verification\n\
+         \x20 --tls-region <region>                Region enforced on peer SVID identities\n\
+         \x20 --tls-client-roles <r1,r2,...>       Allowed inbound HTTP client SVID roles (default: worker,api,scheduler,autoscaler)\n\
+         \x20 --tls-volume-cluster <name>          Exact SvidRole::Log shard enforced on outbound --volume-addr mTLS connections\n\
+         \x20 --tls-volume-server-name <name>      TLS SNI server name for outbound --volume-addr mTLS connections (default: {DEFAULT_VOLUME_TLS_SERVER_NAME})\n\
          \x20 -V, --version                        Print monotonic binary version ({BINARY_VERSION_TAG}) and exit\n\
          \x20 -h, --help                           Print usage and exit",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,
@@ -727,5 +909,169 @@ mod tests {
             ])
             .is_err()
         );
+        for bad in [
+            "127.0.0.1:7001,",
+            ",127.0.0.1:7001",
+            "127.0.0.1:7001, 127.0.0.1:7002",
+        ] {
+            assert!(
+                parse(&[
+                    "--blob-dir",
+                    "/tmp/b",
+                    "--state-dir",
+                    "/tmp/s",
+                    "--volume-addr",
+                    bad,
+                ])
+                .is_err(),
+                "should reject malformed --volume-addr {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_tls_flags_valid_and_fail_closed() {
+        // Valid full mTLS flags + comma-separated Raft volume shard + explicit roles/cluster/SNI.
+        let parsed = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--volume-addr",
+            "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-client-roles",
+            "worker,api",
+            "--tls-volume-cluster",
+            "vol-shard-0",
+            "--tls-volume-server-name",
+            "volume.rvisor.internal",
+        ])
+        .unwrap();
+        let tls = parsed.tls.expect("tls configured");
+        assert_eq!(tls.trust_domain, "rvisor.test");
+        assert_eq!(tls.region, "us-east-1");
+        assert_eq!(
+            tls.client_roles,
+            vec![SvidRoleKind::Worker, SvidRoleKind::Api]
+        );
+        assert_eq!(tls.volume_cluster.as_deref(), Some("vol-shard-0"));
+        assert_eq!(
+            tls.volume_server_name,
+            ServerName::try_from("volume.rvisor.internal").unwrap()
+        );
+
+        // Valid minimal mTLS flags apply default client roles and volume SNI.
+        let minimal = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+        ])
+        .unwrap();
+        let minimal_tls = minimal.tls.expect("minimal tls");
+        assert_eq!(minimal_tls.client_roles, DEFAULT_REGISTRY_CLIENT_ROLES);
+        assert!(minimal_tls.volume_cluster.is_none());
+
+        // Partial --tls-* flags fail closed.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+        ])
+        .err()
+        .expect("partial tls must fail");
+        assert!(err.contains("all-or-nothing"), "err={err}");
+
+        // --tls-volume-cluster without --volume-addr fails closed.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-volume-cluster",
+            "vol-0",
+        ])
+        .err()
+        .expect("--tls-volume-cluster without --volume-addr must fail");
+        assert!(err.contains("--volume-addr"), "err={err}");
+
+        // --tls-* combined with unix:// --volume-addr fails closed.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--volume-addr",
+            "unix:///tmp/vol.sock",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+        ])
+        .err()
+        .expect("tls with unix volume-addr must fail");
+        assert!(err.contains("unix"), "err={err}");
+
+        // Unknown --tls-client-roles rejected.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-client-roles",
+            "worker,unknown_role",
+        ])
+        .err()
+        .expect("unknown client role must fail");
+        assert!(err.contains("--tls-client-roles"), "err={err}");
     }
 }
