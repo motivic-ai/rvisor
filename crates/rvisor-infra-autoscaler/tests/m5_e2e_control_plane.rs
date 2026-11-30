@@ -729,6 +729,13 @@ fn dispatch_shard_rpc(shared: &ShardRpcShared, msg: ControlMessage) -> Option<Co
             let roots = log.live_job_roots().ok()?;
             Some(ControlMessage::LiveJobRootsReply { roots })
         }
+        ControlMessage::GetShardCapabilities => {
+            let caps = log.capabilities();
+            Some(ControlMessage::ShardCapabilitiesReply {
+                supported_version: caps.supported_version,
+                effective_version: caps.effective_version,
+            })
+        }
         ControlMessage::RegisterWorker { .. }
         | ControlMessage::UnregisterWorker { .. }
         | ControlMessage::ReportReady { .. } => Some(ControlMessage::Ack),
