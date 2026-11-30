@@ -24,8 +24,8 @@ use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind,
-    Opcode, negotiate_data_version,
+    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
 };
 use crate::queue::QueueObject;
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
@@ -647,6 +647,20 @@ impl DataService {
         roots.into_iter().collect()
     }
 
+    /// The `limit` smallest of [`Self::live_blob_roots`] above `after`, ascending, and whether
+    /// none remain past them.
+    pub fn blob_roots_page(&self, after: BlobId, limit: usize) -> (Vec<BlobId>, bool) {
+        let mut ids = self.live_blob_roots();
+        ids.retain(|id| *id > after);
+        let done = ids.len() <= limit;
+        if !done {
+            ids.select_nth_unstable(limit);
+            ids.truncate(limit);
+        }
+        ids.sort_unstable();
+        (ids, done)
+    }
+
     /// Returns `true` if dispatching `(opcode, flags, req_payload)` may block or perform slow
     /// disk/network I/O (so the server MUST flush any buffered pipelined responses beforehand).
     pub fn may_block_or_slow_op(&self, opcode: Opcode, flags: u16, req_payload: &[u8]) -> bool {
@@ -1258,6 +1272,7 @@ impl DataService {
             Opcode::DeleteObject => self.handle_delete_object(&req_payload, out),
             Opcode::ListObjects => self.handle_list_objects(&req_payload, out),
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
+            Opcode::BlobRoots => self.handle_blob_roots(&req_payload, out),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, flags, stream_id, &req_payload, out)
@@ -2519,6 +2534,23 @@ impl DataService {
             out.write_u8(1);
         } else {
             out.write_u8(0);
+        }
+        Ok(())
+    }
+
+    fn handle_blob_roots(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let after = r.read_blob_id()?;
+        let limit = match r.read_u32()? as usize {
+            0 => MAX_BLOB_ROOTS_PAGE,
+            n => n.min(MAX_BLOB_ROOTS_PAGE),
+        };
+        r.finish()?;
+        let (ids, done) = self.blob_roots_page(after, limit);
+        out.write_u8(u8::from(done));
+        out.write_u32(ids.len() as u32);
+        for id in &ids {
+            out.write_raw(&id.to_bytes());
         }
         Ok(())
     }
