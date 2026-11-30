@@ -23,18 +23,19 @@ pub use systrap::SeccompTrapConfig;
 #[cfg(target_os = "linux")]
 pub use host::LinuxHost;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use cpu::host_cpu_features;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub use cpu::{
-    Arm64HostInfo, arm64_ami_cpu_caps_mask, decode_ctr_dminline_bytes, decode_ctr_iminline_bytes,
-    decode_dczid_block_bytes,
+    Arm64HostInfo, X86_64HostInfo, arm64_ami_cpu_caps_mask, decode_clflush_line_bytes,
+    decode_ctr_dminline_bytes, decode_ctr_iminline_bytes, decode_dczid_block_bytes,
+    x86_64_ami_cpu_caps_mask,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use cpu::{arm64_host_info, guest_pac_keys_disabled, host_cpu_features};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use cpu::{host_cpu_features, x86_64_host_info};
 
 #[cfg(all(
     target_os = "linux",
