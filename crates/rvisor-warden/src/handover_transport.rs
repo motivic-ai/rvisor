@@ -452,6 +452,7 @@ pub fn handover_live_sandbox_blue(
 
     // Honor `BlueBeforePrepare` before even stopping the world.
     if let Err(err) = injector.check(CrashPoint::BlueBeforePrepare) {
+        transport.close();
         return Ok(BlueLiveHandoverResult {
             outcome: BlueHandoverOutcome {
                 final_phase: rvisor_warden_snapshot::HandoverPhase::RolledBack,

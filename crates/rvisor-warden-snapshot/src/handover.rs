@@ -1342,6 +1342,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
 
     // 2. Preparing -> Prepared (guest is now frozen / STW).
     if let Err(err) = sm.transition(HandoverPhase::Preparing) {
+        transport.close();
         return BlueHandoverOutcome {
             final_phase: sm.phase(),
             guest_owned_by_blue: true,
@@ -1356,6 +1357,7 @@ pub fn run_blue_handover<T: HandoverTransport>(
     let (envelope, fds) = match callbacks.prepare() {
         Ok(pair) => pair,
         Err(err) => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.thaw_on_rollback();
             return BlueHandoverOutcome {
@@ -1672,6 +1674,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let (msg, fds) = match transport.recv_message() {
         Ok(pair) => pair,
         Err(err) => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1688,6 +1691,7 @@ pub fn run_green_handover<T: HandoverTransport>(
     let envelope = match msg {
         HandoverMessage::Prepare { envelope } => envelope,
         HandoverMessage::Abort { reason, .. } => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1700,6 +1704,7 @@ pub fn run_green_handover<T: HandoverTransport>(
             };
         }
         other => {
+            transport.close();
             let _ = sm.transition(HandoverPhase::RolledBack);
             callbacks.abort_staged();
             return GreenHandoverOutcome {
@@ -1888,7 +1893,7 @@ pub fn run_green_handover<T: HandoverTransport>(
                     }),
                 };
             }
-            if let Err(err) = lease_fence.advance(rx_epoch) {
+            if let Err(err) = lease_fence.verify(rx_epoch) {
                 transport.close();
                 let _ = sm.transition(HandoverPhase::RolledBack);
                 callbacks.abort_staged();
@@ -1933,9 +1938,37 @@ pub fn run_green_handover<T: HandoverTransport>(
     }
 
     // 6. Commit received and validated! Send `CommitReceived` strictly BEFORE
-    //    resuming so Blue transitions to `CommitSent` atomically with Green's
-    //    commit even if Green later crashes at `GreenAfterCommitBeforeAck`.
-    let _ = transport.send_message(&HandoverMessage::CommitReceived { handover_id }, &[]);
+    //    advancing the fence or resuming the guest. If `CommitReceived` fails to
+    //    send, Blue will not observe `CommitReceived` and will roll back/thaw, so
+    //    Green MUST abort without resuming to prevent split-brain.
+    if let Err(err) = transport.send_message(&HandoverMessage::CommitReceived { handover_id }, &[])
+    {
+        transport.close();
+        let _ = sm.transition(HandoverPhase::RolledBack);
+        callbacks.abort_staged();
+        return GreenHandoverOutcome {
+            final_phase: sm.phase(),
+            guest_owned_by_green: false,
+            resumed: false,
+            ack_sent: false,
+            rejected: false,
+            error: Some(err),
+        };
+    }
+
+    if let Err(err) = lease_fence.advance(placement_epoch) {
+        transport.close();
+        let _ = sm.transition(HandoverPhase::RolledBack);
+        callbacks.abort_staged();
+        return GreenHandoverOutcome {
+            final_phase: sm.phase(),
+            guest_owned_by_green: false,
+            resumed: false,
+            ack_sent: false,
+            rejected: false,
+            error: Some(err),
+        };
+    }
 
     let _ = sm.transition(HandoverPhase::Committed);
     debug_assert!(sm.can_green_resume());

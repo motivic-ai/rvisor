@@ -20,8 +20,8 @@ use rvisor_warden_snapshot::{
     BlueHandoverCallbacks, CrashInjector, CrashPoint, ExtentPayloadDescriptor,
     ExternalFdDescriptor, ExternalFdKind, GreenHandoverCallbacks, HANDOVER_MAGIC,
     HANDOVER_PROTOCOL_VERSION, HandoverEnvelope, HandoverError, HandoverMessage, HandoverMetadata,
-    HandoverPhase, HandoverStateMachine, InMemoryFd, InMemoryHandoverTransport, LeaseFence,
-    MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, SchemaRegistry,
+    HandoverPhase, HandoverStateMachine, HandoverTransport, InMemoryFd, InMemoryHandoverTransport,
+    LeaseFence, MAX_HANDOVER_ENVELOPE_BYTES, MigrationRowView, MultiHopSchemaStep, SchemaRegistry,
     SnapshotTableTarget, TableImageDescriptor, TableTarget, load_handover_tables,
     run_blue_handover, run_green_handover, table_schema_digest,
 };
@@ -691,6 +691,89 @@ fn u3_green_after_ready_before_commit_stress_zero_orphan_zero_split_brain() {
             }
         }
     }
+}
+
+#[test]
+fn u3_green_commit_received_send_failure_aborts_green_and_rolls_back_blue() {
+    struct FailOnCommitReceived {
+        inner: InMemoryHandoverTransport,
+    }
+
+    impl HandoverTransport for FailOnCommitReceived {
+        type Fd = InMemoryFd;
+
+        fn send_frame(&mut self, payload: &[u8], fds: &[Self::Fd]) -> Result<(), HandoverError> {
+            if matches!(
+                HandoverMessage::decode(payload),
+                Ok(HandoverMessage::CommitReceived { .. })
+            ) {
+                return Err(HandoverError::Transport(
+                    "injected CommitReceived send failure".into(),
+                ));
+            }
+            self.inner.send_frame(payload, fds)
+        }
+
+        fn recv_frame(&mut self) -> Result<(Vec<u8>, Vec<Self::Fd>), HandoverError> {
+            self.inner.recv_frame()
+        }
+
+        fn close(&mut self) {
+            self.inner.close();
+        }
+    }
+
+    let (mut blue_tx, green_inner) = InMemoryHandoverTransport::pair();
+    let mut green_tx = FailOnCommitReceived { inner: green_inner };
+
+    let thaw_calls = Arc::new(AtomicUsize::new(0));
+    let exit_calls = Arc::new(AtomicUsize::new(0));
+    let staged = Arc::new(AtomicBool::new(false));
+    let resumed = Arc::new(AtomicBool::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
+
+    let g_staged = Arc::clone(&staged);
+    let g_resumed = Arc::clone(&resumed);
+    let g_aborted = Arc::clone(&aborted);
+    let green_handle = thread::spawn(move || {
+        let mut fence = LeaseFence::new(PlacementEpoch(40));
+        let inj = CrashInjector::none();
+        let mut cb = SimpleGreen {
+            staged: g_staged,
+            resumed: g_resumed,
+            aborted: g_aborted,
+        };
+        let out = run_green_handover(&mut green_tx, 11, &mut fence, &inj, &mut cb);
+        (out, fence.min_placement_epoch())
+    });
+
+    let mut blue_fence = LeaseFence::new(PlacementEpoch(40));
+    let mut blue_cb = SimpleBlue {
+        handover_id: 40_001,
+        epoch: 40,
+        thaw_calls: Arc::clone(&thaw_calls),
+        exit_calls: Arc::clone(&exit_calls),
+    };
+    let blue_out = run_blue_handover(
+        &mut blue_tx,
+        &mut blue_fence,
+        &CrashInjector::none(),
+        &mut blue_cb,
+    );
+    let (green_out, green_min_epoch) = green_handle.join().expect("green thread");
+
+    assert!(blue_out.guest_owned_by_blue ^ green_out.guest_owned_by_green);
+    assert!(blue_out.guest_owned_by_blue && blue_out.rolled_back && !blue_out.commit_sent);
+    assert_eq!(thaw_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(exit_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(blue_fence.min_placement_epoch(), PlacementEpoch(40));
+
+    assert!(!green_out.guest_owned_by_green && !green_out.resumed);
+    assert_eq!(green_out.final_phase, HandoverPhase::RolledBack);
+    assert!(staged.load(Ordering::SeqCst));
+    assert!(!resumed.load(Ordering::SeqCst));
+    assert!(aborted.load(Ordering::SeqCst));
+    assert_eq!(green_min_epoch, PlacementEpoch(40));
 }
 
 // ===========================================================================
