@@ -134,6 +134,13 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
         return routes_m5::dispatch_scoped_ingress_lookup(req, &scope, state);
     }
 
+    if req.path == "/v1/internal/ingress/wakeup"
+        && let Some(token) = extract_bearer_token(req)
+        && let Some(scope) = state.router_tokens.authenticate(token)
+    {
+        return internal_ingress::dispatch_scoped_ingress_wakeup(req, &scope, state);
+    }
+
     let auth = match authenticate_request(req, state, wants_json) {
         Ok(id) => id,
         Err(resp) => return resp,
