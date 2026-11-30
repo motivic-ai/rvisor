@@ -764,6 +764,52 @@ fn futex_wake_op_end_to_end_cross_thread_and_errors() {
             "{arch:?}: unwritable PROT_READ uaddr2"
         );
         assert_eq!(u32_at(&env, ro_page), 42);
+        // Write-only VMA (`PROT_WRITE` without `PROT_READ`) must succeed cleanly on the
+        // first writable fault without spinning `EAGAIN` (and `PROT_NONE` returns `-EFAULT`).
+        let wo_page = map_rw(&env, PAGE_U64);
+        write(&env, wo_page, &7u32.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[wo_page, PAGE_U64, u64::from(PROT_WRITE)])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: mprotect PROT_WRITE"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, wo_page, valid_val3])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: PROT_WRITE-only uaddr2 succeeds"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "mprotect",
+                a(&[wo_page, PAGE_U64, u64::from(PROT_READ | PROT_WRITE)])
+            ),
+            SyscallOutcome::Return(0),
+            "{arch:?}: restore PROT_READ|PROT_WRITE on wo_page"
+        );
+        assert_eq!(u32_at(&env, wo_page), 8);
+        assert_eq!(
+            call(&mut env, "mprotect", a(&[wo_page, PAGE_U64, 0])),
+            SyscallOutcome::Return(0),
+            "{arch:?}: mprotect PROT_NONE"
+        );
+        assert_eq!(
+            call(
+                &mut env,
+                "futex",
+                a(&[fa, wake_op, 1, 1, wo_page, valid_val3])
+            ),
+            err(Errno::EFAULT),
+            "{arch:?}: PROT_NONE uaddr2 returns EFAULT"
+        );
         let bad_op = u64::from(futex_wake_op_val3(6, 1, FUTEX_OP_CMP_EQ, 0));
         assert_eq!(
             call(&mut env, "futex", a(&[fa, wake_op, 1, 1, fb, bad_op])),

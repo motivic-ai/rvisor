@@ -554,52 +554,15 @@ impl<P: Platform> GuestMm for MmManager<P> {
         MmManager::with_resident_u32_reader(self, as_handle, |load| f(load))
     }
 
+    #[inline]
     fn with_writable_u32_word(
         &self,
         as_handle: Handle<AddressSpace>,
         uaddr: u64,
         f: &mut dyn FnMut(&GuestU32Reader<'_>, &GuestU32Cas<'_>),
     ) -> Result<bool, MmError> {
-        if !uaddr.is_multiple_of(4) {
-            return Err(MmError::InvalidArgument);
-        }
-        let Some(prot) = MmManager::installed_prot(self, as_handle, uaddr)? else {
-            return Ok(false);
-        };
-        if !prot.read() || !prot.write() {
-            return Ok(false);
-        }
-        let page_size = self.layout().page_size;
-        let page_va = uaddr & !(page_size - 1);
-        let Some(slice) = MmManager::backing_slice_for_page(self, as_handle, page_va)? else {
-            return Ok(false);
-        };
-        let extent = slice.extent;
-        let offset = slice.byte_offset() + (uaddr - page_va);
-        let pool = MmManager::pool(self);
-        let load = |addr: u64| -> Option<u32> {
-            if addr != uaddr {
-                return None;
-            }
-            pool.load_u32(extent, offset, core::sync::atomic::Ordering::SeqCst)
-                .ok()
-        };
-        let cas = |addr: u64, expected: u32, desired: u32| -> Option<Result<u32, u32>> {
-            if addr != uaddr {
-                return None;
-            }
-            pool.cas_u32(
-                extent,
-                offset,
-                expected,
-                desired,
-                core::sync::atomic::Ordering::SeqCst,
-                core::sync::atomic::Ordering::SeqCst,
-            )
-            .ok()
-        };
-        f(&load, &cas);
-        Ok(true)
+        MmManager::with_writable_u32_word(self, as_handle, uaddr, |load, cas| f(load, cas))
+            .map(|opt| opt.is_some())
     }
 
     #[inline]
