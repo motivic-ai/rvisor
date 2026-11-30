@@ -2,7 +2,7 @@
 //! sets, [`MountTable`], lock-free path walk, [`FileDescriptionTable`], [`FdTable`],
 //! [`FsContextTable`], [`FileOpsRegistry`], [`AttrFileStore`], and [`MemFileStore`].
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -30,8 +30,10 @@ use crate::extentfs::{
     ExtentFileStore, ExtentFs, ExtentFsConfig, ExtentImageSource, FileContentHost,
 };
 use crate::fd_table::FdTable;
-use crate::file::{FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
-use crate::fs::{CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker};
+use crate::file::{FileDescMeta, FileDescSpec, FileDescriptionTable, FileReleaseHook, PinnedFile};
+use crate::fs::{
+    BackingSetattr, CreateInodeSpec, Filesystem, FsBudget, MagicLink, TableMemoryTracker,
+};
 use crate::fs_context::FsContextTable;
 use crate::lock::FileLocks;
 use crate::memfs::{DirectoryFileOps, MemFileStore, SymlinkFileOps};
@@ -891,9 +893,20 @@ impl Vfs {
                 }
                 let backend_id = self.mem_store.alloc_buffer();
                 let spec = CreateInodeSpec::regular(perms, backend_id);
-                if let Err(e) = fs.create_entry(thread, parent, &rp.name, &spec, false) {
-                    self.mem_store.remove_buffer(thread, backend_id);
-                    return Err(e);
+                match fs.create_entry(thread, parent, &rp.name, &spec, false) {
+                    Ok((_, child_inode)) => {
+                        if fs.has_backing_mutations()
+                            && let Ok(meta) = fs.read_inode_meta(child_inode)
+                            && (meta.file_kind != FileKind::REGULAR.raw()
+                                || meta.backend_id != backend_id)
+                        {
+                            self.mem_store.remove_buffer(thread, backend_id);
+                        }
+                    }
+                    Err(e) => {
+                        self.mem_store.remove_buffer(thread, backend_id);
+                        return Err(e);
+                    }
                 }
                 return Ok(());
             }
@@ -1510,6 +1523,19 @@ impl Vfs {
             }
         }
         if truncates && is_reg(meta.mode) {
+            if fs.has_backing_mutations()
+                && let Err(e) = fs.setattr_in_backing(
+                    thread,
+                    target.inode,
+                    &BackingSetattr {
+                        size: Some(0),
+                        ..BackingSetattr::default()
+                    },
+                )
+            {
+                self.unpin_path(thread, target);
+                return Err(e);
+            }
             match fs.truncate_inode(thread, target.inode, 0) {
                 Ok(true) => {
                     fs.set_dentry_evictable(thread, target.dentry, false);
@@ -1522,6 +1548,13 @@ impl Vfs {
                         let now = host().realtime_nanos();
                         let _ = fs.update_inode_meta(target.inode, |m| {
                             m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(0);
+                            m.mtime_ns = now;
+                            m.ctime_ns = now;
+                        });
+                    } else if fs.has_backing_mutations() && kind.raw() >= FileKind::CUSTOM_BASE {
+                        let now = host().realtime_nanos();
+                        let _ = fs.update_inode_meta(target.inode, |m| {
+                            m.size = 0;
                             m.mtime_ns = now;
                             m.ctime_ns = now;
                         });
@@ -1799,7 +1832,16 @@ impl Vfs {
                     let backend_id = self.mem_store.alloc_buffer();
                     let spec = CreateInodeSpec::regular(mode_perms & !umask, backend_id);
                     match fs.create_entry(thread, rp.parent.dentry, &rp.name, &spec, true) {
-                        Ok(pair) => pair,
+                        Ok((child_dentry, child_inode)) => {
+                            if fs.has_backing_mutations()
+                                && let Ok(meta) = fs.read_inode_meta(child_inode)
+                                && (meta.file_kind != FileKind::REGULAR.raw()
+                                    || meta.backend_id != backend_id)
+                            {
+                                self.mem_store.remove_buffer(thread, backend_id);
+                            }
+                            (child_dentry, child_inode)
+                        }
                         Err(e) => {
                             self.mem_store.remove_buffer(thread, backend_id);
                             return Err(e);
@@ -1905,21 +1947,40 @@ impl Vfs {
             if !is_reg(meta.mode) {
                 return Err(Errno::EINVAL);
             }
+            let kind = FileKind::from_raw(meta.file_kind);
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    target.inode,
+                    &BackingSetattr {
+                        size: Some(new_len),
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             if fs.truncate_inode(thread, target.inode, new_len)? {
                 fs.set_dentry_evictable(thread, target.dentry, false);
                 return Ok(());
             }
-            if FileKind::from_raw(meta.file_kind) != FileKind::REGULAR {
-                return Err(Errno::EINVAL);
+            if kind == FileKind::REGULAR {
+                self.mem_store
+                    .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
+                let now = host().realtime_nanos();
+                return fs.update_inode_meta(target.inode, |m| {
+                    m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
+                    m.mtime_ns = now;
+                    m.ctime_ns = now;
+                });
             }
-            self.mem_store
-                .truncate_with_fs(meta.backend_id, new_len, Some(&fs))?;
-            let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
-                m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
-                m.mtime_ns = now;
-                m.ctime_ns = now;
-            })
+            if fs.has_backing_mutations() && kind.raw() >= FileKind::CUSTOM_BASE {
+                let now = host().realtime_nanos();
+                return fs.update_inode_meta(target.inode, |m| {
+                    m.size = new_len;
+                    m.mtime_ns = now;
+                    m.ctime_ns = now;
+                });
+            }
+            Err(Errno::EINVAL)
         })();
         self.unpin_path(thread, target);
         res
@@ -1933,31 +1994,50 @@ impl Vfs {
         fd: u32,
         new_len: u64,
     ) -> Result<(), Errno> {
-        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
-            if !ctx.flags.is_writable() {
+        self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
+            if !flags.is_writable() {
                 return Err(Errno::EINVAL);
             }
-            if ctx.mount.is_valid() {
-                self.check_mount_writable(thread, ctx.mount)?;
+            if meta.mount.is_valid() {
+                self.check_mount_writable(thread, meta.mount)?;
             }
-            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
-            if fs.truncate_inode(thread, ctx.inode, new_len)? {
-                if ctx.dentry.is_valid() {
-                    fs.set_dentry_evictable(thread, ctx.dentry, false);
+            let fs = fs.ok_or(Errno::EINVAL)?;
+            let kind = FileKind::from_raw(meta.kind);
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    meta.inode,
+                    &BackingSetattr {
+                        size: Some(new_len),
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
+            if fs.truncate_inode(thread, meta.inode, new_len)? {
+                if meta.dentry.is_valid() {
+                    fs.set_dentry_evictable(thread, meta.dentry, false);
                 }
                 return Ok(());
             }
-            if ctx.kind != FileKind::REGULAR {
-                return Err(Errno::EINVAL);
+            if kind == FileKind::REGULAR {
+                self.mem_store
+                    .truncate_with_fs(meta.backend_id, new_len, Some(fs))?;
+                let now = host().realtime_nanos();
+                return fs.update_inode_meta(meta.inode, |m| {
+                    m.size = self.mem_store.file_size(meta.backend_id).unwrap_or(new_len);
+                    m.mtime_ns = now;
+                    m.ctime_ns = now;
+                });
             }
-            self.mem_store
-                .truncate_with_fs(ctx.backend_id, new_len, Some(fs))?;
-            let now = host().realtime_nanos();
-            fs.update_inode_meta(ctx.inode, |m| {
-                m.size = self.mem_store.file_size(ctx.backend_id).unwrap_or(new_len);
-                m.mtime_ns = now;
-                m.ctime_ns = now;
-            })
+            if fs.has_backing_mutations() && kind.raw() >= FileKind::CUSTOM_BASE {
+                let now = host().realtime_nanos();
+                return fs.update_inode_meta(meta.inode, |m| {
+                    m.size = new_len;
+                    m.mtime_ns = now;
+                    m.ctime_ns = now;
+                });
+            }
+            Err(Errno::EINVAL)
         })
     }
 
@@ -1976,6 +2056,18 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, target.mount)
                 .ok_or(Errno::ENOENT)?;
+            if fs.has_backing_mutations() {
+                let cur_mode = fs.read_inode_meta(target.inode)?.mode;
+                let new_mode = (cur_mode & S_IFMT) | (mode_perms & S_ALLPERMS);
+                fs.setattr_in_backing(
+                    thread,
+                    target.inode,
+                    &BackingSetattr {
+                        mode: Some(new_mode),
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             let now = host().realtime_nanos();
             fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
@@ -1996,23 +2088,35 @@ impl Vfs {
         fd: u32,
         mode_perms: u32,
     ) -> Result<(), Errno> {
-        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
-            if ctx.flags.contains(OpenFlags::PATH) {
+        self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
+            if flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            if ctx.mount.is_valid() {
-                self.check_mount_writable(thread, ctx.mount)?;
+            if meta.mount.is_valid() {
+                self.check_mount_writable(thread, meta.mount)?;
             }
-            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            let fs = fs.ok_or(Errno::EINVAL)?;
+            if fs.has_backing_mutations() {
+                let cur_mode = fs.read_inode_meta(meta.inode)?.mode;
+                let new_mode = (cur_mode & S_IFMT) | (mode_perms & S_ALLPERMS);
+                fs.setattr_in_backing(
+                    thread,
+                    meta.inode,
+                    &BackingSetattr {
+                        mode: Some(new_mode),
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(ctx.inode, |m| {
+            fs.update_inode_meta(meta.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
             })?;
             fs.notify_metadata_changed(
                 thread,
-                ctx.dentry.is_valid().then_some(ctx.dentry),
-                ctx.inode,
+                meta.dentry.is_valid().then_some(meta.dentry),
+                meta.inode,
             );
             Ok(())
         })
@@ -2040,6 +2144,17 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, target.mount)
                 .ok_or(Errno::ENOENT)?;
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    target.inode,
+                    &BackingSetattr {
+                        uid,
+                        gid,
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             let now = host().realtime_nanos();
             fs.update_inode_meta(target.inode, |m| {
                 if let Some(u) = uid {
@@ -2068,16 +2183,27 @@ impl Vfs {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<(), Errno> {
-        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
-            if ctx.flags.contains(OpenFlags::PATH) {
+        self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
+            if flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            if ctx.mount.is_valid() {
-                self.check_mount_writable(thread, ctx.mount)?;
+            if meta.mount.is_valid() {
+                self.check_mount_writable(thread, meta.mount)?;
             }
-            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
+            let fs = fs.ok_or(Errno::EINVAL)?;
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    meta.inode,
+                    &BackingSetattr {
+                        uid,
+                        gid,
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(ctx.inode, |m| {
+            fs.update_inode_meta(meta.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2090,8 +2216,8 @@ impl Vfs {
             })?;
             fs.notify_metadata_changed(
                 thread,
-                ctx.dentry.is_valid().then_some(ctx.dentry),
-                ctx.inode,
+                meta.dentry.is_valid().then_some(meta.dentry),
+                meta.inode,
             );
             Ok(())
         })
@@ -2119,6 +2245,17 @@ impl Vfs {
                 .mounts
                 .get_fs_for_thread(thread, target.mount)
                 .ok_or(Errno::ENOENT)?;
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    target.inode,
+                    &BackingSetattr {
+                        atime,
+                        mtime,
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
             apply_utimens(&fs, target.inode, atime, mtime)?;
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
@@ -2136,19 +2273,30 @@ impl Vfs {
         atime: UtimeSpec,
         mtime: UtimeSpec,
     ) -> Result<(), Errno> {
-        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| {
-            if ctx.flags.contains(OpenFlags::PATH) {
+        self.with_pinned_fd_meta(thread, fd_table, fd, |_handle, meta, flags, _off, fs| {
+            if flags.contains(OpenFlags::PATH) {
                 return Err(Errno::EBADF);
             }
-            if ctx.mount.is_valid() {
-                self.check_mount_writable(thread, ctx.mount)?;
+            if meta.mount.is_valid() {
+                self.check_mount_writable(thread, meta.mount)?;
             }
-            let fs = ctx.fs.ok_or(Errno::EINVAL)?;
-            apply_utimens(fs, ctx.inode, atime, mtime)?;
+            let fs = fs.ok_or(Errno::EINVAL)?;
+            if fs.has_backing_mutations() {
+                fs.setattr_in_backing(
+                    thread,
+                    meta.inode,
+                    &BackingSetattr {
+                        atime,
+                        mtime,
+                        ..BackingSetattr::default()
+                    },
+                )?;
+            }
+            apply_utimens(fs, meta.inode, atime, mtime)?;
             fs.notify_metadata_changed(
                 thread,
-                ctx.dentry.is_valid().then_some(ctx.dentry),
-                ctx.inode,
+                meta.dentry.is_valid().then_some(meta.dentry),
+                meta.inode,
             );
             Ok(())
         })
@@ -2725,6 +2873,117 @@ impl Vfs {
             .poll_file_readiness(self, thread, pinned.handle(), 0);
         self.unpin_file(thread, pinned);
         Ok(ev)
+    }
+
+    /// Pin `fd`, extract its metadata/flags/offset/filesystem under a short epoch pin,
+    /// then drop the epoch pin before invoking `f` with zero VFS/table locks held.
+    fn with_pinned_fd_meta<R>(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+        f: impl FnOnce(
+            Handle<FileDescription>,
+            FileDescMeta,
+            OpenFlags,
+            u64,
+            Option<&Arc<Filesystem>>,
+        ) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        struct UnpinGuard<'a> {
+            vfs: &'a Vfs,
+            thread: &'a RegisteredThread,
+            pinned: Option<PinnedFile>,
+        }
+        impl Drop for UnpinGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(pinned) = self.pinned.take() {
+                    self.vfs.unpin_file(self.thread, pinned);
+                }
+            }
+        }
+
+        let pinned = fd_table.get_and_pin(thread, &self.files, fd)?;
+        let handle = pinned.handle();
+        let _unpin = UnpinGuard {
+            vfs: self,
+            thread,
+            pinned: Some(pinned),
+        };
+        let (meta, flags, offset_val, fs) = {
+            let pin = thread.pin();
+            let meta = self.files.meta_lockfree(&pin, handle).ok_or(Errno::EBADF)?;
+            let flags = self.files.status_flags(&pin, handle).ok_or(Errno::EBADF)?;
+            let offset_val = self
+                .files
+                .offset_atomic(&pin, handle)
+                .map_or(0, |a| a.load(Ordering::Acquire));
+            let fs = if meta.mount.is_valid() {
+                self.mounts.get_fs_for_thread(thread, meta.mount)
+            } else {
+                None
+            };
+            (meta, flags, offset_val, fs)
+        };
+        f(handle, meta, flags, offset_val, fs.as_ref())
+    }
+
+    /// Synchronize an open file descriptor (`fsync(2)` when `datasync == false`,
+    /// `fdatasync(2)` when `datasync == true`).
+    ///
+    /// - Rejects invalid or `O_PATH` descriptors with `EBADF`.
+    /// - Built-in `REGULAR`, `DIRECTORY`, `EXTENT_FILE`, and `MEMFD` return `Ok(())`
+    ///   immediately on the lock-free fast path.
+    /// - Custom kinds (`>= FileKind::CUSTOM_BASE`) dispatch to [`FileOps::fsync`]
+    ///   strictly outside all VFS/table locks and with no quiescence epoch pin held
+    ///   (returning `EINVAL` if no [`FileOps`] is registered or via the default).
+    /// - Built-in non-syncable kinds (pipes, sockets, eventfd, epoll, procfs,
+    ///   built-in devices) return `EINVAL`.
+    pub fn fsync(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: i32,
+        datasync: bool,
+    ) -> Result<(), Errno> {
+        let fd = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+        self.with_pinned_fd_meta(
+            thread,
+            fd_table,
+            fd,
+            |handle, meta, flags, offset_val, fs| {
+                if flags.contains(OpenFlags::PATH) {
+                    return Err(Errno::EBADF);
+                }
+                match FileKind::from_raw(meta.kind) {
+                    FileKind::REGULAR
+                    | FileKind::DIRECTORY
+                    | FileKind::EXTENT_FILE
+                    | FileKind::MEMFD => Ok(()),
+                    kind if kind.raw() >= FileKind::CUSTOM_BASE => {
+                        let Some(ops) = self.ops.get(kind) else {
+                            return Err(Errno::EINVAL);
+                        };
+                        let offset = AtomicU64::new(offset_val);
+                        let op_ctx = FileOpContext {
+                            thread,
+                            file: handle,
+                            kind,
+                            flags,
+                            mount: meta.mount,
+                            dentry: meta.dentry,
+                            inode: meta.inode,
+                            backend_id: meta.backend_id,
+                            backend_aux: meta.backend_aux,
+                            offset: &offset,
+                            fs,
+                        };
+                        ops.fsync(&op_ctx, datasync)
+                    }
+                    _ => Err(Errno::EINVAL),
+                }
+            },
+        )
     }
 
     pub fn ioctl(
