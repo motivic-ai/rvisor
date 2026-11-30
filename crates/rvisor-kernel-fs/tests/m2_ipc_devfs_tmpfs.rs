@@ -410,7 +410,7 @@ fn pipe_buf_atomicity_and_concurrent_atomic_writers() {
     );
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, rfd).unwrap(),
-        PollEvents::IN
+        PollEvents::IN | PollEvents::RDNORM
     );
 
     env.vfs.close(&env.thread, &env.fds, rfd).unwrap();
@@ -501,7 +501,7 @@ fn pipe_blocking_producer_consumer_eof_epipe_dup_and_poll_masks() {
     );
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, wfd).unwrap(),
-        PollEvents::OUT
+        PollEvents::OUT | PollEvents::WRNORM
     );
 
     // Transfer 256 KiB (4x default pipe capacity) across threads.
@@ -1239,7 +1239,7 @@ fn eventfd_counter_semaphore_nonblock_and_overflow_blocking() {
     );
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, efd).unwrap(),
-        PollEvents::IN | PollEvents::OUT
+        PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM
     );
     let mut buf = [0u8; 8];
     assert_eq!(
@@ -1249,7 +1249,7 @@ fn eventfd_counter_semaphore_nonblock_and_overflow_blocking() {
     assert_eq!(u64::from_le_bytes(buf), 17);
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, efd).unwrap(),
-        PollEvents::OUT
+        PollEvents::OUT | PollEvents::WRNORM
     );
     assert_eq!(
         env.vfs.read(&env.thread, &env.fds, efd, &mut buf),
@@ -1293,7 +1293,7 @@ fn eventfd_counter_semaphore_nonblock_and_overflow_blocking() {
     );
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, blk).unwrap(),
-        PollEvents::IN
+        PollEvents::IN | PollEvents::RDNORM
     );
 
     let (wtask, wowner) = env.spawn_worker_task();
@@ -3802,7 +3802,7 @@ fn audit_6_minor_select_hup_write_isig_same_len_and_epoll_poll_readiness() {
     env.vfs.write(&env.thread, &env.fds, wfd, b"k").unwrap();
     assert_eq!(
         env.vfs.poll_readiness(&env.thread, &env.fds, ep).unwrap(),
-        PollEvents::IN
+        PollEvents::IN | PollEvents::RDNORM
     );
     // Deliver LT event (re-queues rfd), then drain rfd -> poll_readiness(ep) must return EMPTY!
     assert_eq!(

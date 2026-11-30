@@ -962,6 +962,7 @@ pub(crate) fn poll_impl(
     ctx: &mut SyscallCtx<'_>,
     fds_ptr: u64,
     nfds_raw: u64,
+    tmo_p: u64,
     deadline: Option<Deadline>,
     sigmask_ptr: u64,
     sigsetsize: u64,
@@ -1039,6 +1040,11 @@ pub(crate) fn poll_impl(
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             if nfds > 0
                 && let Err(err) = write_pollfds(ctx, fds_ptr, &entries)
             {
@@ -1051,6 +1057,11 @@ pub(crate) fn poll_impl(
             if installed_sigmask {
                 let _ = ctx.tasks.restore_saved_sigmask(ctx.owner);
             }
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             if nfds > 0
                 && let Err(err) = write_pollfds(ctx, fds_ptr, &entries)
             {
@@ -1060,6 +1071,11 @@ pub(crate) fn poll_impl(
         }
         Ok(PollOutcome::InterruptedBySignal) => {
             clear_matching_restart_record(ctx, current_pc);
+            if tmo_p != 0
+                && let Some(dl) = deadline
+            {
+                write_select_timeout(ctx, tmo_p, SelectTimeout::Nanos, dl);
+            }
             SyscallOutcome::Restart(RestartKind::NoHand)
         }
         Ok(PollOutcome::InterruptedByStop) => {
@@ -1130,7 +1146,7 @@ fn read_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout) -> R
 
 /// Linux `poll_select_finish`: the time left is written back to the caller's timeout.
 fn write_select_timeout(ctx: &SyscallCtx<'_>, ptr: u64, unit: SelectTimeout, deadline: Deadline) {
-    let left = deadline.remaining_nanos();
+    let left = ctx.tasks.clock_rebase().remaining_nanos(deadline);
     let frac = (left % 1_000_000_000) / (1_000_000_000 / unit.per_sec());
     let mut raw = [0u8; 16];
     raw[..8].copy_from_slice(&(left / 1_000_000_000).to_le_bytes());

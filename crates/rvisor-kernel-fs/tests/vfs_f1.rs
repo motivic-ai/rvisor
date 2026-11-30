@@ -1860,7 +1860,7 @@ fn attribute_file_framework_show_store_transaction_and_notify() {
     );
     assert_eq!(
         vfs.poll_readiness(&thread, &fds, ev_fd).unwrap(),
-        PollEvents::IN | PollEvents::PRI
+        PollEvents::IN | PollEvents::PRI | PollEvents::RDNORM
     );
 
     let n = vfs.read(&thread, &fds, ev_fd, &mut full).unwrap();

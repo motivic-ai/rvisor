@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::signal::SigSet;
 use rvisor_kernel_core::kind::{FileContent, FileDescription, FsContext, Mount, Task};
 use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
-use rvisor_kernel_task::{Deadline, TaskTables, WaitTable};
+use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
 
 use crate::abi::{
     Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_NONBLOCK, O_RDONLY, O_WRONLY,
@@ -47,6 +48,7 @@ use crate::procfs::{ProcFs, ProcFsConfig, ProcMemory, ProcProcessRegistry, VfsMo
 use crate::pty::{
     DevPtsFs, PtyIoctl, PtyIoctlResult, PtyMasterFileOps, PtyRegistry, PtySlaveFileOps,
 };
+use crate::signalfd::{SFD_CLOEXEC, SFD_NONBLOCK, SignalFdStore};
 use crate::sysfs::{SysFs, SysFsConfig};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::walk::{LookupFlags, WalkStats, lookup_parent, lookup_path};
@@ -68,6 +70,7 @@ pub struct Vfs {
     epoll: Arc<EpollRegistry>,
     pipes: Arc<PipeStore>,
     eventfds: Arc<EventFdStore>,
+    signalfds: Arc<SignalFdStore>,
     ptys: Arc<PtyRegistry>,
     locks: Arc<FileLocks>,
     walk_stats: WalkStats,
@@ -123,7 +126,10 @@ impl Vfs {
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
         let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let eventfds = EventFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
+        let signalfds = SignalFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
+
+        tasks.set_signalfd_notifier(Arc::clone(&signalfds) as Arc<dyn SignalFdNotifier>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
 
@@ -143,6 +149,10 @@ impl Vfs {
         ops.register(FileKind::ATTR, Arc::clone(&attr_store) as Arc<dyn FileOps>);
         ops.register(FileKind::PIPE, Arc::clone(&pipes) as Arc<dyn FileOps>);
         ops.register(FileKind::EVENTFD, Arc::clone(&eventfds) as Arc<dyn FileOps>);
+        ops.register(
+            FileKind::SIGNALFD,
+            Arc::clone(&signalfds) as Arc<dyn FileOps>,
+        );
         ops.register(FileKind::EPOLL, Arc::clone(&epoll) as Arc<dyn FileOps>);
         ops.register(
             FileKind::PTY_MASTER,
@@ -166,6 +176,7 @@ impl Vfs {
             epoll,
             pipes,
             eventfds,
+            signalfds,
             ptys,
             locks,
             walk_stats: WalkStats::default(),
@@ -207,6 +218,11 @@ impl Vfs {
     #[inline]
     pub fn eventfd_store(&self) -> &Arc<EventFdStore> {
         &self.eventfds
+    }
+
+    #[inline]
+    pub fn signalfd_store(&self) -> &Arc<SignalFdStore> {
+        &self.signalfds
     }
 
     #[inline]
@@ -2500,6 +2516,59 @@ impl Vfs {
         }
     }
 
+    /// Create (`fd == -1`) or update (`fd >= 0`) a Linux `signalfd4(2)` file descriptor.
+    pub fn signalfd4(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        owner: &PrivateOwner<Task>,
+        fd: i32,
+        mask: SigSet,
+        flags: u32,
+    ) -> Result<u32, Errno> {
+        SignalFdStore::validate_flags(flags)?;
+        if fd == -1 {
+            let task = owner.handle();
+            let tg = self
+                .tasks
+                .task_meta(thread, task)
+                .ok_or(Errno::ESRCH)?
+                .thread_group;
+            let id = self.signalfds.create(thread, task, tg, mask)?;
+            let mut open_flags = OpenFlags::RDWR;
+            if (flags & SFD_NONBLOCK) != 0 {
+                open_flags |= OpenFlags::NONBLOCK;
+            }
+            if (flags & SFD_CLOEXEC) != 0 {
+                open_flags |= OpenFlags::CLOEXEC;
+            }
+            match self.create_anon_fd(thread, fd_table, FileKind::SIGNALFD, open_flags, id, 0) {
+                Ok(new_fd) => Ok(new_fd),
+                Err(e) => {
+                    self.signalfds.destroy(id, thread);
+                    Err(e)
+                }
+            }
+        } else {
+            let fd_u32 = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+            let pinned = fd_table.get_and_pin(thread, &self.files, fd_u32)?;
+            let meta = {
+                let pin = thread.pin();
+                self.files.meta_lockfree(&pin, pinned.handle())
+            };
+            let res = match meta {
+                Some(m) if FileKind::from_raw(m.kind) == FileKind::SIGNALFD => self
+                    .signalfds
+                    .update_mask(m.backend_id, mask, thread)
+                    .map(|()| fd_u32),
+                Some(_) => Err(Errno::EINVAL),
+                None => Err(Errno::EBADF),
+            };
+            self.unpin_file(thread, pinned);
+            res
+        }
+    }
+
     /// Create an `epoll_create1` descriptor and install it into `fd_table`.
     pub fn epoll_create1(
         &self,
@@ -2699,6 +2768,10 @@ impl Vfs {
                 ),
                 FileKind::EVENTFD => {
                     self.eventfds
+                        .read_blocking(meta.backend_id, flags, buf, owner, thread)
+                }
+                FileKind::SIGNALFD => {
+                    self.signalfds
                         .read_blocking(meta.backend_id, flags, buf, owner, thread)
                 }
                 FileKind::PTY_MASTER => {

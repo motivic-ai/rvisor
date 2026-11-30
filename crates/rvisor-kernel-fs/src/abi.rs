@@ -266,7 +266,24 @@ impl PollEvents {
     pub const ERR: Self = Self(0x0008);
     pub const HUP: Self = Self(0x0010);
     pub const NVAL: Self = Self(0x0020);
+    pub const RDNORM: Self = Self(0x0040);
+    pub const RDBAND: Self = Self(0x0080);
+    pub const WRNORM: Self = Self(0x0100);
+    pub const WRBAND: Self = Self(0x0200);
     pub const RDHUP: Self = Self(0x2000);
+
+    /// Expand Linux `POLLIN -> POLLRDNORM` and `POLLOUT -> POLLWRNORM` aliases.
+    #[inline]
+    pub const fn with_norm_aliases(self) -> Self {
+        let mut bits = self.0;
+        if (bits & Self::IN.0) != 0 {
+            bits |= Self::RDNORM.0;
+        }
+        if (bits & Self::OUT.0) != 0 {
+            bits |= Self::WRNORM.0;
+        }
+        Self(bits)
+    }
 
     #[inline]
     pub const fn empty() -> Self {

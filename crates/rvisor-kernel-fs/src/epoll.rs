@@ -821,6 +821,7 @@ impl EpollRegistry {
         if item.disabled {
             return;
         }
+        let events = events.with_norm_aliases();
         let mask = item.events | EPOLLERR | EPOLLHUP;
         if events.bits() != 0 && (events.bits() & mask) == 0 {
             return;
@@ -830,10 +831,12 @@ impl EpollRegistry {
             item.in_ready = true;
             inner.ready_queue.push_back(key);
         }
-        let _ = self
-            .tasks
-            .wait_table()
-            .notify(ep.wq, PollEvents::IN.bits(), thread, next_deferred);
+        let _ = self.tasks.wait_table().notify(
+            ep.wq,
+            (PollEvents::IN | PollEvents::RDNORM).bits(),
+            thread,
+            next_deferred,
+        );
     }
 
     /// Poll a pinned `FileDescription` safely outside `EpollReady`, handling nested
@@ -859,7 +862,7 @@ impl EpollRegistry {
             return PollEvents::NVAL;
         }
         let Some(ep_id) = child_epoll_id else {
-            return basic_mask;
+            return basic_mask.with_norm_aliases();
         };
         if depth > MAX_EPOLL_NESTING_DEPTH {
             return PollEvents::EMPTY;
@@ -918,7 +921,7 @@ impl EpollRegistry {
             let rev = self.poll_file_readiness(vfs, thread, fh, depth + 1);
             vfs.unpin_file(thread, PinnedFile(fh));
             if (rev.bits() & (mask | EPOLLERR | EPOLLHUP)) != 0 {
-                return PollEvents::IN;
+                return PollEvents::IN | PollEvents::RDNORM;
             }
             stale_keys.push((key, snapped_gen));
         }
@@ -1153,7 +1156,7 @@ impl EpollRegistry {
                     }
                     let _ = self.tasks.wait_table().notify(
                         ep.wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1244,7 +1247,7 @@ impl EpollRegistry {
                     }
                     let _ = self.tasks.wait_table().notify(
                         ep.wq,
-                        PollEvents::IN.bits(),
+                        (PollEvents::IN | PollEvents::RDNORM).bits(),
                         thread,
                         &mut deferred,
                     );
@@ -1589,7 +1592,7 @@ impl EpollRegistry {
             if has_more && (delivered > 0 || requeued_any) {
                 let _ = self.tasks.wait_table().notify(
                     ep.wq,
-                    PollEvents::IN.bits(),
+                    (PollEvents::IN | PollEvents::RDNORM).bits(),
                     thread,
                     &mut deferred,
                 );
@@ -1700,12 +1703,12 @@ impl FileOps for EpollRegistry {
             .iter()
             .any(|k| inner.by_key.get(k).is_some_and(|it| !it.disabled));
         if has_enabled_ready {
-            return PollEvents::IN;
+            return PollEvents::IN | PollEvents::RDNORM;
         }
         if ep.last_sandbox_epoch.load(Ordering::Acquire) != cur_epoch
             && inner.by_key.values().any(|it| !it.disabled)
         {
-            return PollEvents::IN;
+            return PollEvents::IN | PollEvents::RDNORM;
         }
         PollEvents::EMPTY
     }

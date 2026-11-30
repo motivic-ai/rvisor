@@ -954,13 +954,13 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.master_readable_bytes() > 0 {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         let slave_hup = inner.slave_ever_opened && inner.slave_open_count == 0;
         if slave_hup {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.total_input_bytes() < PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
@@ -970,12 +970,12 @@ impl Pty {
         let inner = self.inner.lock().unwrap();
         let mut ev = PollEvents::EMPTY;
         if inner.ldisc.slave_has_readable_data() {
-            ev |= PollEvents::IN;
+            ev |= PollEvents::IN | PollEvents::RDNORM;
         }
         if !inner.master_open || inner.hung_up {
             ev |= PollEvents::HUP;
         } else if inner.ldisc.master_readable_bytes() + 2 <= PTY_BUF_CAPACITY {
-            ev |= PollEvents::OUT;
+            ev |= PollEvents::OUT | PollEvents::WRNORM;
         }
         ev
     }
