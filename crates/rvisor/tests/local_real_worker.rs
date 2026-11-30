@@ -204,9 +204,18 @@ type StackEnv = std::collections::BTreeMap<String, String>;
 
 /// `rvisor local up --worker real` in `tmp`, with the `KEY=value` lines of its banner.
 fn local_up_real(bin_dir: &Path, tmp: &TempDir) -> (ChildGuard, StackEnv) {
+    local_up_real_with_args(bin_dir, tmp, &[])
+}
+
+fn local_up_real_with_args(
+    bin_dir: &Path,
+    tmp: &TempDir,
+    extra_args: &[&str],
+) -> (ChildGuard, StackEnv) {
     let env_file = tmp.0.join("stack.env");
     let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .args(["local", "up", "--mode", "real", "--worker", "real"])
+        .args(extra_args)
         .arg("--bin-dir")
         .arg(bin_dir)
         .arg("--state-dir")
@@ -324,4 +333,132 @@ fn local_up_real_worker_sigterm_reaps_running_wardens() {
         leaked.is_empty(),
         "processes leaked after SIGTERM: {leaked:?}"
     );
+}
+
+fn proc_cmdline(pid: u32) -> Option<Vec<String>> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+fn find_descendant_cmdlines(root: u32, comm: &str) -> Vec<Vec<String>> {
+    descendants(root)
+        .into_iter()
+        .filter(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == comm)
+        })
+        .filter_map(proc_cmdline)
+        .collect()
+}
+
+#[test]
+fn local_smoke_real_worker_no_net_succeeds() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor"))
+        .args([
+            "--json", "local", "smoke", "--mode", "real", "--worker", "real", "--no-net",
+        ])
+        .arg("--bin-dir")
+        .arg(&bin_dir)
+        .args(["--startup-timeout-ms", "20000"])
+        .output()
+        .expect("run rvisor local smoke --no-net");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "smoke --no-net failed ({}): {stdout}\n{stderr}",
+        output.status
+    );
+    let report = parse_json(stdout.trim()).expect("smoke JSON");
+    let obj = report.as_object().expect("smoke JSON object");
+    assert_eq!(obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(obj.get("simulator").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(obj.get("exit_code").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(obj.get("exit_count").and_then(|v| v.as_u64()), Some(1));
+}
+
+#[test]
+fn local_up_real_worker_enables_net_and_host_uplink_by_default_and_respects_no_net() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+
+    // 1. Default `--worker real`: spawns rvisor-worker with `--net --egress-uplink host`,
+    //    and the worker attaches a NIC socket (`--nic-socket`) to spawned wardens.
+    {
+        let tmp = TempDir::new("net-default");
+        let (guard, env) = local_up_real(&bin_dir, &tmp);
+        let rvisor_pid = guard.0.as_ref().unwrap().id();
+        create_running_guest(&env);
+
+        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        assert!(
+            !workers.is_empty(),
+            "expected a live rvisor-worker descendant"
+        );
+        for cmdline in &workers {
+            assert!(
+                cmdline
+                    .windows(3)
+                    .any(|w| w == ["--net", "--egress-uplink", "host"]),
+                "expected default rvisor-worker to receive `--net --egress-uplink host`, got {cmdline:?}"
+            );
+        }
+
+        let wardens = find_descendant_cmdlines(rvisor_pid, "rvisor-warden");
+        assert!(
+            !wardens.is_empty(),
+            "expected a live rvisor-warden descendant"
+        );
+        assert!(
+            wardens
+                .iter()
+                .all(|cmdline| cmdline.iter().any(|a| a == "--nic-socket")),
+            "expected rvisor-warden to receive `--nic-socket` when worker networking is enabled, got {wardens:?}"
+        );
+    }
+
+    // 2. Opt-out `--no-net`: omits `--net` and `--egress-uplink` from rvisor-worker,
+    //    and wardens are spawned without `--nic-socket`.
+    {
+        let tmp = TempDir::new("no-net");
+        let (guard, env) = local_up_real_with_args(&bin_dir, &tmp, &["--no-net"]);
+        let rvisor_pid = guard.0.as_ref().unwrap().id();
+        create_running_guest(&env);
+
+        let workers = find_descendant_cmdlines(rvisor_pid, "rvisor-worker");
+        assert!(
+            !workers.is_empty(),
+            "expected a live rvisor-worker descendant"
+        );
+        for cmdline in &workers {
+            assert!(
+                !cmdline.iter().any(|a| a == "--net"),
+                "expected `--no-net` to omit `--net`, got {cmdline:?}"
+            );
+            assert!(
+                !cmdline.iter().any(|a| a.starts_with("--egress-uplink")),
+                "expected `--no-net` to omit `--egress-uplink`, got {cmdline:?}"
+            );
+        }
+
+        let wardens = find_descendant_cmdlines(rvisor_pid, "rvisor-warden");
+        assert!(
+            !wardens.is_empty(),
+            "expected a live rvisor-warden descendant"
+        );
+        assert!(
+            wardens
+                .iter()
+                .all(|cmdline| !cmdline.iter().any(|a| a == "--nic-socket")),
+            "expected rvisor-warden to omit `--nic-socket` with `--no-net`, got {wardens:?}"
+        );
+    }
 }

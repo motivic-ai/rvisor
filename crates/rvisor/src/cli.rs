@@ -19,8 +19,8 @@ use rvisor_sdk::{
 };
 
 use crate::local::{
-    LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
-    create_api_key_file_if_missing, run_local_smoke,
+    EgressUplinkMode, LocalMode, LocalStack, LocalUpOptions, MAX_LOCAL_WORKERS, WorkerKind,
+    create_api_key_file_if_missing, run_local_smoke, validate_ip_cidr, validate_net_egress_block,
 };
 #[cfg(unix)]
 use crate::shell;
@@ -4192,6 +4192,8 @@ fn parse_local_opts(
     if let Some(ref key) = global.api_key {
         opts.api_key = Some(key.clone());
     }
+    let mut explicit_net = false;
+    let mut explicit_no_net = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -4299,6 +4301,64 @@ fn parse_local_opts(
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
             }
+            "--net" => {
+                explicit_net = true;
+                opts.net = true;
+            }
+            "--no-net" => {
+                explicit_no_net = true;
+                opts.net = false;
+            }
+            "--egress-uplink" => {
+                let raw = next_value(args, &mut i, "--egress-uplink")?;
+                opts.egress_uplink = Some(EgressUplinkMode::parse(&raw).map_err(CliExit::usage)?);
+            }
+            arg if arg.starts_with("--egress-uplink=") => {
+                let raw = &arg["--egress-uplink=".len()..];
+                opts.egress_uplink = Some(EgressUplinkMode::parse(raw).map_err(CliExit::usage)?);
+            }
+            "--egress-uplink-allow" => {
+                let raw = next_value(args, &mut i, "--egress-uplink-allow")?;
+                validate_ip_cidr(&raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-allow: {e}")))?;
+                opts.egress_uplink_allow.push(raw);
+            }
+            arg if arg.starts_with("--egress-uplink-allow=") => {
+                let raw = &arg["--egress-uplink-allow=".len()..];
+                validate_ip_cidr(raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-allow: {e}")))?;
+                opts.egress_uplink_allow.push(raw.to_owned());
+            }
+            "--egress-uplink-deny" => {
+                let raw = next_value(args, &mut i, "--egress-uplink-deny")?;
+                validate_ip_cidr(&raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-deny: {e}")))?;
+                opts.egress_uplink_deny.push(raw);
+            }
+            arg if arg.starts_with("--egress-uplink-deny=") => {
+                let raw = &arg["--egress-uplink-deny=".len()..];
+                validate_ip_cidr(raw)
+                    .map_err(|e| CliExit::usage(format!("--egress-uplink-deny: {e}")))?;
+                opts.egress_uplink_deny.push(raw.to_owned());
+            }
+            "--net-tenant" => {
+                let raw = next_value(args, &mut i, "--net-tenant")?;
+                opts.net_tenant = Some(parse_u64(&raw, "--net-tenant")?);
+            }
+            arg if arg.starts_with("--net-tenant=") => {
+                let raw = &arg["--net-tenant=".len()..];
+                opts.net_tenant = Some(parse_u64(raw, "--net-tenant")?);
+            }
+            "--net-egress-block" => {
+                let raw = next_value(args, &mut i, "--net-egress-block")?;
+                validate_net_egress_block(&raw).map_err(CliExit::usage)?;
+                opts.net_egress_blocks.push(raw);
+            }
+            arg if arg.starts_with("--net-egress-block=") => {
+                let raw = &arg["--net-egress-block=".len()..];
+                validate_net_egress_block(raw).map_err(CliExit::usage)?;
+                opts.net_egress_blocks.push(raw.to_owned());
+            }
             "--json" => {
                 global.json = true;
             }
@@ -4310,6 +4370,16 @@ fn parse_local_opts(
         }
         i += 1;
     }
+
+    if explicit_net && explicit_no_net {
+        return Err(CliExit::usage("pass only one of `--net` and `--no-net`"));
+    }
+    if explicit_net && (opts.mode == LocalMode::Sim || opts.worker == WorkerKind::Null) {
+        return Err(CliExit::usage(
+            "worker networking flags (`--net`, `--egress-uplink*`, `--net-tenant`, `--net-egress-block`) require `--worker real` and are not supported with `--worker null` or `--mode sim`",
+        ));
+    }
+    opts.validate_net_options().map_err(CliExit::usage)?;
 
     if let Some(ref path) = opts.api_key_file {
         if opts.api_key.is_some() {
@@ -4748,6 +4818,13 @@ fn print_subcommand_help(cmd: &str) {
              \x20                              the one file a client on another machine needs\n\
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
+             \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
+             \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
+             \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
+             \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\
+             \x20 --egress-uplink-deny <CIDR>  CIDR denied by host egress uplink (repeatable; requires --egress-uplink host)\n\
+             \x20 --net-tenant <U64>           Default network tenant ID forwarded to rvisor-worker --net-tenant\n\
+             \x20 --net-egress-block <IP:P:N>  Egress port block forwarded to rvisor-worker --net-egress-block (repeatable)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
@@ -4784,6 +4861,135 @@ mod tests {
         ] {
             let err = parse_local_opts(&mut global, &s(bad), "local up")
                 .expect_err("expected usage error");
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_local_net_flags_defaults_and_forwarding() {
+        let mut global = GlobalOpts::default();
+        let default_opts = parse_local_opts(&mut global, &s(&[]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(default_opts.net);
+        assert_eq!(
+            default_opts.effective_egress_uplink(),
+            Some(EgressUplinkMode::Host)
+        );
+
+        let no_net = parse_local_opts(&mut global, &s(&["--no-net"]), "local up")
+            .unwrap()
+            .unwrap();
+        assert!(!no_net.net);
+        assert_eq!(no_net.effective_egress_uplink(), None);
+
+        let uplink_none = parse_local_opts(
+            &mut global,
+            &s(&["--net", "--egress-uplink", "none"]),
+            "local smoke",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(uplink_none.net);
+        assert_eq!(
+            uplink_none.effective_egress_uplink(),
+            Some(EgressUplinkMode::None)
+        );
+
+        let full = parse_local_opts(
+            &mut global,
+            &s(&[
+                "--mode",
+                "real",
+                "--worker",
+                "real",
+                "--egress-uplink=host",
+                "--egress-uplink-allow",
+                "10.0.0.0/8",
+                "--egress-uplink-allow=2001:db8::/32",
+                "--egress-uplink-deny",
+                "169.254.169.254/32",
+                "--egress-uplink-deny=100.64.0.0/10",
+                "--net-tenant=7",
+                "--net-egress-block",
+                "198.51.100.1:40000:64",
+                "--net-egress-block=198.51.100.2:41000:32",
+            ]),
+            "local up",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(full.net);
+        assert_eq!(full.egress_uplink, Some(EgressUplinkMode::Host));
+        assert_eq!(
+            full.egress_uplink_allow,
+            vec!["10.0.0.0/8", "2001:db8::/32"]
+        );
+        assert_eq!(
+            full.egress_uplink_deny,
+            vec!["169.254.169.254/32", "100.64.0.0/10"]
+        );
+        assert_eq!(full.net_tenant, Some(7));
+        assert_eq!(
+            full.net_egress_blocks,
+            vec!["198.51.100.1:40000:64", "198.51.100.2:41000:32"]
+        );
+
+        // Default --mode sim and --worker null with no explicit net flags succeed.
+        assert!(
+            parse_local_opts(&mut global, &s(&["--mode", "sim"]), "local up")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_local_opts(
+                &mut global,
+                &s(&["--mode", "real", "--worker", "null"]),
+                "local up"
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_local_net_flags_rejects_invalid_combinations() {
+        let mut global = GlobalOpts::default();
+        let cases: &[&[&str]] = &[
+            &["--net", "--no-net"],
+            &["--no-net", "--egress-uplink", "host"],
+            &["--no-net", "--egress-uplink-allow", "1.2.3.4/32"],
+            &["--no-net", "--egress-uplink-deny", "10.0.0.0/8"],
+            &["--no-net", "--net-tenant", "1"],
+            &["--no-net", "--net-egress-block", "198.51.100.1:40000:16"],
+            &[
+                "--egress-uplink",
+                "none",
+                "--egress-uplink-allow",
+                "1.2.3.4/32",
+            ],
+            &[
+                "--egress-uplink",
+                "none",
+                "--egress-uplink-deny",
+                "10.0.0.0/8",
+            ],
+            &["--egress-uplink", "bogus"],
+            &["--egress-uplink-allow", "not-a-cidr"],
+            &["--egress-uplink-deny", "1.2.3.4/33"],
+            &["--net-tenant", "not-a-u64"],
+            &["--net-egress-block", "198.51.100.1:40000:0"],
+            &["--net-egress-block", "bad"],
+            &["--worker", "null", "--net"],
+            &["--worker", "null", "--egress-uplink", "host"],
+            &["--worker", "null", "--net-tenant", "1"],
+            &["--mode", "sim", "--net"],
+            &["--mode", "sim", "--egress-uplink", "host"],
+            &["--mode", "sim", "--egress-uplink-allow", "1.2.3.4/32"],
+        ];
+        for bad in cases {
+            let err = parse_local_opts(&mut global, &s(bad), "local up")
+                .expect_err(&format!("expected usage error for {bad:?}"));
             assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
         }
     }
