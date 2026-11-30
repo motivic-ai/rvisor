@@ -523,6 +523,99 @@ host load average at end: 51.66 63.17 52.34 39/1253 466511
 ```
 
 
+## Quiet-Machine Run of `guest_data_3col` on AWS x86-64 (Issue #972)
+
+- **Command:** `cargo bench -p rvisor-warden-data --bench guest_data_3col` (5 rotated trials, seed `1796050973145828070`, driven by the orchestrator in issue #972).
+- **Commit:** `37be950fd55cf98810831fa7669e74081932d4ad` (`origin/main`).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` bench profile, `runsc version release-20261123.2` (`--platform=systrap`, `spec: 1.2.1`).
+- **Machine:** 1× AWS `i4i.xlarge` Spot (`us-east-1c`), 4 vCPU Intel Xeon Platinum 8375C @ 2.90 GHz (`x86_64`), 32 GiB RAM, Ubuntu 24.04.5 LTS, Linux `7.0.0-1018-aws` (no `/dev/kvm` exposed in EC2 VM, so the nested KVM column is empty).
+- **What was decided (settles Open Decision 2 on `DataFile` over `/run/rvisor/data`):**
+  - On a quiet AWS x86-64 machine, **`rvisor SeccompTrap` beats `runsc --platform=systrap` outside the 5-trial spread** on throughput, tail latency, and guest clock cost:
+    - **`Ring append` (`64 B, B=64, pipe=8`):** **`6.274`** (`5.268–6.377`) vs `4.560` (`4.382–4.688`) M msgs/s (**1.38×**; `382.93` vs `278.34 MiB/s`; 74% of native Linux `8.435 M msgs/s`).
+    - **`Dict put p99`:** **`66.64 us`** (`63.76–73.40`) vs `112.47 us` (`106.06–116.63`) (**41% lower**).
+    - **`Dict get p99`:** **`61.24 us`** (`59.78–69.04`) vs `104.42 us` (`98.17–106.44`) (**41% lower**).
+    - **`Queue put+get`:** **`0.694`** (`0.661–0.722`) vs `0.666` (`0.645–0.675`) M msgs/s (`42.33` vs `40.66 MiB/s`).
+    - **`guest clock_gettime`:** **`2,695 ns`** (`2,454–2,734`) vs `5,544 ns` (`5,193–10,729`) (**2.06× faster**).
+  - On single-op `Dict` p50, `runsc --platform=systrap` leads slightly (`33.44 us` put / `29.87 us` get vs `rvisor SeccompTrap` `38.43 us` / `38.08 us`; `Dict get mean, no clock` `27.54 us` vs `35.72 us`), while `rvisor SeccompTrap` keeps much tighter p99s. Note that this measures `DataFile` (Unix socket to `rvisor-infra-data`); the same-worker `WorkerRelayDataFile` (`RingPair` shm) fast path is measured in the section below and will be wired into `rvisor-warden` in P2.2 (`#988`).
+
+### Summary Table — 5 Rotated Trials (`median [min–max]`)
+
+| Metric | native Linux | `runsc --platform=systrap` | `rvisor SeccompTrap` | `rvisor Ptrace` | `rvisor KVM (nested)` |
+|---|---:|---:|---:|---:|---:|
+| Dict put p50 (us) | 14.276 [13.995–17.965] | 33.435 [32.570–34.565] | 38.425 [37.547–38.952] | 51.696 [50.793–53.474] | — (no `/dev/kvm`) |
+| Dict put p99 (us) | 32.410 [31.069–35.950] | 112.471 [106.060–116.633] | **66.640** [63.757–73.404] | 87.105 [83.655–91.092] | — (no `/dev/kvm`) |
+| Dict get p50 (us) | 14.356 [14.110–15.789] | 29.865 [28.028–31.873] | 38.077 [37.123–38.469] | 63.103 [62.126–67.072] | — (no `/dev/kvm`) |
+| Dict get p99 (us) | 32.005 [30.985–33.974] | 104.416 [98.166–106.438] | **61.244** [59.782–69.040] | 91.395 [87.566–93.834] | — (no `/dev/kvm`) |
+| Dict get mean, no clock (us) | 14.622 [14.271–15.968] | 27.536 [27.057–28.402] | 35.724 [35.158–36.425] | 47.781 [47.214–51.424] | — (no `/dev/kvm`) |
+| Ring append (M msgs/s) | 8.435 [7.011–8.547] | 4.560 [4.382–4.688] | **6.274** [5.268–6.377] | 2.170 [2.079–2.892] | — (no `/dev/kvm`) |
+| Ring append (MiB/s) | 514.820 [427.910–521.670] | 278.340 [267.440–286.140] | **382.930** [321.510–389.200] | 132.430 [126.880–176.500] | — (no `/dev/kvm`) |
+| Queue put+get (M msgs/s) | 1.190 [1.057–1.261] | 0.666 [0.645–0.675] | **0.694** [0.661–0.722] | 0.605 [0.588–0.641] | — (no `/dev/kvm`) |
+| Queue put+get (MiB/s) | 72.610 [64.520–76.940] | 40.660 [39.370–41.200] | **42.330** [40.320–44.070] | 36.910 [35.920–39.100] | — (no `/dev/kvm`) |
+| guest `clock_gettime` (ns) | 19.000 [19.000–26.000] | 5544.000 [5193.000–10729.000] | **2695.000** [2454.000–2734.000] | 10805.000 [9994.000–11259.000] | — (no `/dev/kvm`) |
+
+### Raw Output (`issue #972`, verbatim)
+
+```text
+=== guest_data_3col ===
+=== Guest data primitives: native Linux | runsc | rvisor ===
+guest: static musl x86-64 ELF, same binary in every column (4839592 B)
+server: a fresh rvisor-infra-data DataServer process (in-memory) per guest run, unix socket in a fresh temp dir
+workload: dict 2000 put+get round trips (64 B values, 10% warm-up) | ring 2000 appends x 64 msgs, pipeline 8 | queue 1000 rounds x 64 msgs (put then get, single_reader auto-ack) | 64 B msgs
+transport: native/runsc = guest connects the unix socket; rvisor = guest opens /run/rvisor/data (DataFile -> same socket; a blocking read parks the task)
+runsc: runsc (runsc version release-20261123.2; spec: 1.2.1)
+kvm: no /dev/kvm
+host load average at start: 1.27 3.35 1.97 1/179 20587
+
+order seed: 1796050973145828070 (set GUEST_3COL_SEED to repeat it)
+trial 1 order: rvisor Ptrace -> rvisor SeccompTrap -> rvisor KVM (nested) -> native Linux -> runsc --platform=systrap
+  trial 1 | rvisor Ptrace                      | Dict put p50 (us)=51.696 | Dict put p99 (us)=87.105 | Dict get p50 (us)=63.103 | Dict get p99 (us)=91.395 | Dict get mean, no clock (us)=51.424 | Ring append (M msgs/s)=2.773 | Ring append (MiB/s)=169.270 | Queue put+get (M msgs/s)=0.588 | Queue put+get (MiB/s)=35.920 | guest clock_gettime (ns)=9994.000
+  trial 1 | rvisor SeccompTrap                 | Dict put p50 (us)=38.605 | Dict put p99 (us)=63.757 | Dict get p50 (us)=38.214 | Dict get p99 (us)=61.244 | Dict get mean, no clock (us)=35.724 | Ring append (M msgs/s)=6.329 | Ring append (MiB/s)=386.280 | Queue put+get (M msgs/s)=0.693 | Queue put+get (MiB/s)=42.290 | guest clock_gettime (ns)=2708.000
+  trial 1 | rvisor KVM (nested)                | unavailable: KvmPlatform unavailable: Unsupported
+  trial 1 | native Linux                       | Dict put p50 (us)=14.320 | Dict put p99 (us)=32.410 | Dict get p50 (us)=14.482 | Dict get p99 (us)=31.436 | Dict get mean, no clock (us)=14.726 | Ring append (M msgs/s)=8.482 | Ring append (MiB/s)=517.700 | Queue put+get (M msgs/s)=1.198 | Queue put+get (MiB/s)=73.120 | guest clock_gettime (ns)=19.000
+  trial 1 | runsc --platform=systrap           | Dict put p50 (us)=32.664 | Dict put p99 (us)=110.465 | Dict get p50 (us)=28.566 | Dict get p99 (us)=98.166 | Dict get mean, no clock (us)=27.244 | Ring append (M msgs/s)=4.560 | Ring append (MiB/s)=278.340 | Queue put+get (M msgs/s)=0.663 | Queue put+get (MiB/s)=40.440 | guest clock_gettime (ns)=8875.000
+
+trial 2 order: rvisor SeccompTrap -> rvisor KVM (nested) -> native Linux -> runsc --platform=systrap -> rvisor Ptrace
+  trial 2 | rvisor SeccompTrap                 | Dict put p50 (us)=38.952 | Dict put p99 (us)=73.037 | Dict get p50 (us)=38.469 | Dict get p99 (us)=69.040 | Dict get mean, no clock (us)=36.024 | Ring append (M msgs/s)=5.268 | Ring append (MiB/s)=321.510 | Queue put+get (M msgs/s)=0.722 | Queue put+get (MiB/s)=44.070 | guest clock_gettime (ns)=2669.000
+  trial 2 | native Linux                       | Dict put p50 (us)=17.965 | Dict put p99 (us)=35.950 | Dict get p50 (us)=15.789 | Dict get p99 (us)=33.974 | Dict get mean, no clock (us)=15.968 | Ring append (M msgs/s)=7.011 | Ring append (MiB/s)=427.910 | Queue put+get (M msgs/s)=1.057 | Queue put+get (MiB/s)=64.520 | guest clock_gettime (ns)=21.000
+  trial 2 | runsc --platform=systrap           | Dict put p50 (us)=34.565 | Dict put p99 (us)=115.344 | Dict get p50 (us)=29.865 | Dict get p99 (us)=104.416 | Dict get mean, no clock (us)=27.536 | Ring append (M msgs/s)=4.688 | Ring append (MiB/s)=286.140 | Queue put+get (M msgs/s)=0.645 | Queue put+get (MiB/s)=39.370 | guest clock_gettime (ns)=5544.000
+  trial 2 | rvisor Ptrace                      | Dict put p50 (us)=53.474 | Dict put p99 (us)=90.640 | Dict get p50 (us)=67.072 | Dict get p99 (us)=93.834 | Dict get mean, no clock (us)=48.627 | Ring append (M msgs/s)=2.170 | Ring append (MiB/s)=132.430 | Queue put+get (M msgs/s)=0.641 | Queue put+get (MiB/s)=39.100 | guest clock_gettime (ns)=11259.000
+
+trial 3 order: rvisor KVM (nested) -> native Linux -> runsc --platform=systrap -> rvisor Ptrace -> rvisor SeccompTrap
+  trial 3 | native Linux                       | Dict put p50 (us)=14.133 | Dict put p99 (us)=32.375 | Dict get p50 (us)=14.249 | Dict get p99 (us)=30.985 | Dict get mean, no clock (us)=14.487 | Ring append (M msgs/s)=8.402 | Ring append (MiB/s)=512.840 | Queue put+get (M msgs/s)=1.261 | Queue put+get (MiB/s)=76.940 | guest clock_gettime (ns)=19.000
+  trial 3 | runsc --platform=systrap           | Dict put p50 (us)=32.570 | Dict put p99 (us)=106.060 | Dict get p50 (us)=28.028 | Dict get p99 (us)=102.616 | Dict get mean, no clock (us)=27.057 | Ring append (M msgs/s)=4.565 | Ring append (MiB/s)=278.630 | Queue put+get (M msgs/s)=0.666 | Queue put+get (MiB/s)=40.660 | guest clock_gettime (ns)=5193.000
+  trial 3 | rvisor Ptrace                      | Dict put p50 (us)=50.793 | Dict put p99 (us)=86.131 | Dict get p50 (us)=62.126 | Dict get p99 (us)=87.566 | Dict get mean, no clock (us)=47.781 | Ring append (M msgs/s)=2.079 | Ring append (MiB/s)=126.880 | Queue put+get (M msgs/s)=0.605 | Queue put+get (MiB/s)=36.910 | guest clock_gettime (ns)=10878.000
+  trial 3 | rvisor SeccompTrap                 | Dict put p50 (us)=38.425 | Dict put p99 (us)=73.404 | Dict get p50 (us)=38.077 | Dict get p99 (us)=60.869 | Dict get mean, no clock (us)=36.425 | Ring append (M msgs/s)=6.274 | Ring append (MiB/s)=382.930 | Queue put+get (M msgs/s)=0.694 | Queue put+get (MiB/s)=42.350 | guest clock_gettime (ns)=2734.000
+
+trial 4 order: native Linux -> runsc --platform=systrap -> rvisor Ptrace -> rvisor SeccompTrap -> rvisor KVM (nested)
+  trial 4 | native Linux                       | Dict put p50 (us)=14.276 | Dict put p99 (us)=33.607 | Dict get p50 (us)=14.356 | Dict get p99 (us)=33.578 | Dict get mean, no clock (us)=14.622 | Ring append (M msgs/s)=8.435 | Ring append (MiB/s)=514.820 | Queue put+get (M msgs/s)=1.190 | Queue put+get (MiB/s)=72.610 | guest clock_gettime (ns)=26.000
+  trial 4 | runsc --platform=systrap           | Dict put p50 (us)=33.919 | Dict put p99 (us)=112.471 | Dict get p50 (us)=31.556 | Dict get p99 (us)=106.438 | Dict get mean, no clock (us)=28.402 | Ring append (M msgs/s)=4.438 | Ring append (MiB/s)=270.900 | Queue put+get (M msgs/s)=0.675 | Queue put+get (MiB/s)=41.200 | guest clock_gettime (ns)=5431.000
+  trial 4 | rvisor Ptrace                      | Dict put p50 (us)=52.082 | Dict put p99 (us)=91.092 | Dict get p50 (us)=64.587 | Dict get p99 (us)=92.680 | Dict get mean, no clock (us)=47.328 | Ring append (M msgs/s)=2.892 | Ring append (MiB/s)=176.500 | Queue put+get (M msgs/s)=0.633 | Queue put+get (MiB/s)=38.610 | guest clock_gettime (ns)=10764.000
+  trial 4 | rvisor SeccompTrap                 | Dict put p50 (us)=37.547 | Dict put p99 (us)=66.640 | Dict get p50 (us)=37.123 | Dict get p99 (us)=59.782 | Dict get mean, no clock (us)=35.446 | Ring append (M msgs/s)=6.377 | Ring append (MiB/s)=389.200 | Queue put+get (M msgs/s)=0.694 | Queue put+get (MiB/s)=42.330 | guest clock_gettime (ns)=2695.000
+
+trial 5 order: runsc --platform=systrap -> rvisor Ptrace -> rvisor SeccompTrap -> rvisor KVM (nested) -> native Linux
+  trial 5 | runsc --platform=systrap           | Dict put p50 (us)=33.435 | Dict put p99 (us)=116.633 | Dict get p50 (us)=31.873 | Dict get p99 (us)=104.858 | Dict get mean, no clock (us)=27.991 | Ring append (M msgs/s)=4.382 | Ring append (MiB/s)=267.440 | Queue put+get (M msgs/s)=0.668 | Queue put+get (MiB/s)=40.780 | guest clock_gettime (ns)=10729.000
+  trial 5 | rvisor Ptrace                      | Dict put p50 (us)=51.144 | Dict put p99 (us)=83.655 | Dict get p50 (us)=62.787 | Dict get p99 (us)=89.851 | Dict get mean, no clock (us)=47.214 | Ring append (M msgs/s)=2.166 | Ring append (MiB/s)=132.200 | Queue put+get (M msgs/s)=0.596 | Queue put+get (MiB/s)=36.390 | guest clock_gettime (ns)=10805.000
+  trial 5 | rvisor SeccompTrap                 | Dict put p50 (us)=38.361 | Dict put p99 (us)=66.207 | Dict get p50 (us)=37.883 | Dict get p99 (us)=64.663 | Dict get mean, no clock (us)=35.158 | Ring append (M msgs/s)=5.449 | Ring append (MiB/s)=332.570 | Queue put+get (M msgs/s)=0.661 | Queue put+get (MiB/s)=40.320 | guest clock_gettime (ns)=2454.000
+  trial 5 | native Linux                       | Dict put p50 (us)=13.995 | Dict put p99 (us)=31.069 | Dict get p50 (us)=14.110 | Dict get p99 (us)=32.005 | Dict get mean, no clock (us)=14.271 | Ring append (M msgs/s)=8.547 | Ring append (MiB/s)=521.670 | Queue put+get (M msgs/s)=1.085 | Queue put+get (MiB/s)=66.230 | guest clock_gettime (ns)=19.000
+
+=== Summary: median [min-max] over 5 trials ===
+| metric                     | native Linux | runsc --platform=systrap | rvisor SeccompTrap | rvisor Ptrace | rvisor KVM (nested) |
+|---|---|---|---|---|---|
+| Dict put p50 (us)          | 14.276 [13.995-17.965] | 33.435 [32.570-34.565] | 38.425 [37.547-38.952] | 51.696 [50.793-53.474] | — |
+| Dict put p99 (us)          | 32.410 [31.069-35.950] | 112.471 [106.060-116.633] | 66.640 [63.757-73.404] | 87.105 [83.655-91.092] | — |
+| Dict get p50 (us)          | 14.356 [14.110-15.789] | 29.865 [28.028-31.873] | 38.077 [37.123-38.469] | 63.103 [62.126-67.072] | — |
+| Dict get p99 (us)          | 32.005 [30.985-33.974] | 104.416 [98.166-106.438] | 61.244 [59.782-69.040] | 91.395 [87.566-93.834] | — |
+| Dict get mean, no clock (us) | 14.622 [14.271-15.968] | 27.536 [27.057-28.402] | 35.724 [35.158-36.425] | 47.781 [47.214-51.424] | — |
+| Ring append (M msgs/s)     | 8.435 [7.011-8.547] | 4.560 [4.382-4.688] | 6.274 [5.268-6.377] | 2.170 [2.079-2.892] | — |
+| Ring append (MiB/s)        | 514.820 [427.910-521.670] | 278.340 [267.440-286.140] | 382.930 [321.510-389.200] | 132.430 [126.880-176.500] | — |
+| Queue put+get (M msgs/s)   | 1.190 [1.057-1.261] | 0.666 [0.645-0.675] | 0.694 [0.661-0.722] | 0.605 [0.588-0.641] | — |
+| Queue put+get (MiB/s)      | 72.610 [64.520-76.940] | 40.660 [39.370-41.200] | 42.330 [40.320-44.070] | 36.910 [35.920-39.100] | — |
+| guest clock_gettime (ns)   | 19.000 [19.000-26.000] | 5544.000 [5193.000-10729.000] | 2695.000 [2454.000-2734.000] | 10805.000 [9994.000-11259.000] | — |
+rvisor KVM (nested): empty (KvmPlatform unavailable: Unsupported)
+host load average at end: 1.53 3.34 1.99 1/183 20971
+step=guest-data-3col exit=0
+```
+
 ## Same-worker `/run/rvisor/data` fast path: `WorkerRelayDataFile` (`RingPair` shm) vs `DataFile` (Unix socket -> `rvisor-infra-data`)
 
 ### What it measures

@@ -194,6 +194,7 @@ fn make_create(req_id: RequestId, tier: JobTier, deadline_unix_ms: u64) -> JobCr
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     }
 }
 
@@ -954,6 +955,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
         affinity_hint: AffinityHint::default(),
         job_id,
         batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
     };
     shared_log
         .append_create(None, resume_req, now)
@@ -1405,6 +1407,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
             affinity_hint: AffinityHint::default(),
             job_id,
             batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
         };
         shared_log
             .append_create(None, resume, now)

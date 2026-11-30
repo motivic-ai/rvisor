@@ -977,23 +977,23 @@ pub fn build_create_fleet_params(
     }
 
     params.push((
-        "TagSpecifications.1.ResourceType".to_owned(),
+        "TagSpecification.1.ResourceType".to_owned(),
         "instance".to_owned(),
     ));
     params.push((
-        "TagSpecifications.1.Tag.1.Key".to_owned(),
+        "TagSpecification.1.Tag.1.Key".to_owned(),
         "rvisor:cluster".to_owned(),
     ));
     params.push((
-        "TagSpecifications.1.Tag.1.Value".to_owned(),
+        "TagSpecification.1.Tag.1.Value".to_owned(),
         cfg.cluster_tag.clone(),
     ));
     params.push((
-        "TagSpecifications.1.Tag.2.Key".to_owned(),
+        "TagSpecification.1.Tag.2.Key".to_owned(),
         "rvisor:region".to_owned(),
     ));
     params.push((
-        "TagSpecifications.1.Tag.2.Value".to_owned(),
+        "TagSpecification.1.Tag.2.Value".to_owned(),
         cfg.region.clone(),
     ));
 
@@ -1416,7 +1416,10 @@ pub fn parse_create_fleet_xml(
     }
 
     let mut launched = Vec::new();
-    if let Some(instances_set) = root.child("instancesSet") {
+    if let Some(instances_set) = root
+        .child("fleetInstanceSet")
+        .or_else(|| root.child("instancesSet"))
+    {
         for item in instances_set.children_named("item") {
             let machine_type = item
                 .child_text("instanceType")
@@ -1430,12 +1433,17 @@ pub fn parse_create_fleet_xml(
             let capacity_type =
                 parse_capacity_lifecycle(item.child_text("lifecycle"), fallback_capacity);
             let availability_zone = item
-                .path_text(&[
-                    "launchTemplateAndOverrides",
-                    "overrides",
-                    "availabilityZone",
-                ])
+                .child_text("availabilityZone")
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.path_text(&[
+                        "launchTemplateAndOverrides",
+                        "overrides",
+                        "availabilityZone",
+                    ])
+                    .filter(|s| !s.is_empty())
+                })
+                .or_else(|| item.child_text("subnetId").filter(|s| !s.is_empty()))
                 .or_else(|| {
                     item.path_text(&["launchTemplateAndOverrides", "overrides", "subnetId"])
                         .filter(|s| !s.is_empty())

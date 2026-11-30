@@ -514,6 +514,7 @@ where
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
+        data_socket: args.data_socket.clone(),
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
