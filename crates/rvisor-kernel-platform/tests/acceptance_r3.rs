@@ -390,7 +390,10 @@ fn r3_ptrace_preserves_fp_state_across_guest_run() {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn r3_ptrace_surfaces_fault_address_and_signal_info() {
-    use rvisor_kernel_abi::signal::{BUS_ADRALN, SIGBUS, SIGILL, SIGTRAP};
+    use std::thread;
+    use std::time::Duration;
+
+    use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_USER, SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
     use rvisor_kernel_arch::Regs;
     use rvisor_kernel_core::{Access, Exit, Host, Platform, VcpuConfig, VcpuId};
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
@@ -398,6 +401,7 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
     let host = LinuxHost::new();
     let platform = PtracePlatform::new().expect("PtracePlatform::new");
     let space = platform.new_address_space().expect("new_address_space");
+    let stub_pid = platform.stub_pid(space).expect("stub_pid");
     let vcpu = platform
         .new_vcpu(&VcpuConfig {
             id: VcpuId(3),
@@ -406,9 +410,10 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
         .expect("new_vcpu");
 
     let code_addr = 0x0000_0000_0042_0000u64;
-    // Offset 0: `ldr x1, [x0]` (data fault on unmapped address)
-    // Offset 4: `brk #0`       (synchronous SIGTRAP)
-    // Offset 8: `udf #0`       (synchronous SIGILL)
+    // Offset 0:  `ldr x1, [x0]` (data fault on unmapped address)
+    // Offset 4:  `brk #0`       (synchronous SIGTRAP)
+    // Offset 8:  `udf #0`       (synchronous SIGILL)
+    // Offset 12: `b .`          (spin loop for synthetic SI_USER SIGSEGV test)
     let code_region = arm64_helpers::map_code_page(
         &host,
         &platform,
@@ -418,6 +423,7 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
             arm64_helpers::INSN_LDR_X1_X0,
             arm64_helpers::INSN_BRK0,
             arm64_helpers::INSN_UDF0,
+            arm64_helpers::INSN_B_SELF,
         ],
     );
 
@@ -481,6 +487,29 @@ fn r3_ptrace_surfaces_fault_address_and_signal_info() {
             assert_eq!(info.addr, code_addr + 2);
         }
         other => panic!("expected Exit::Signal(SIGBUS), got {other:?}"),
+    }
+
+    // 5. Non-page-fault SIGSEGV (`SI_USER` via `kill(stub_pid, SIGSEGV)`) -> Exit::Signal(SIGSEGV).
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    regs.pt.pc = code_addr + 12;
+    let exit = thread::scope(|s| {
+        let runner = s.spawn(|| platform.run(vcpu, space, &mut regs));
+        thread::sleep(Duration::from_millis(10));
+        let rc = unsafe { kill(stub_pid, SIGSEGV) };
+        assert_eq!(rc, 0, "kill(stub_pid, SIGSEGV) failed");
+        runner
+            .join()
+            .expect("runner thread joined")
+            .expect("synthetic SIGSEGV run")
+    });
+    match exit {
+        Exit::Signal(info) => {
+            assert_eq!(info.signo, SIGSEGV);
+            assert_eq!(info.code, SI_USER);
+        }
+        other => panic!("expected Exit::Signal(SIGSEGV, SI_USER), got {other:?}"),
     }
 
     platform.destroy_vcpu(vcpu).expect("destroy_vcpu");
