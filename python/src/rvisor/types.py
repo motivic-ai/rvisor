@@ -826,6 +826,8 @@ class SandboxInfo:
             out["image_digest"] = self.image_digest
         if self.region is not None:
             out["region"] = self.region
+        if self.last_snapshot is not None:
+            out["last_snapshot"] = self.last_snapshot
         if self.exit is not None:
             out["exit"] = self.exit.to_dict()
         return out

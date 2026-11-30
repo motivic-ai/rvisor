@@ -149,9 +149,14 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 stopped = client.get_sandbox("0:1")
                 self.assertEqual(stopped.state, "stopped")
                 self.assertEqual(stopped.last_snapshot, snap_hex)
+                stopped_dict = stopped.to_dict()
+                self.assertEqual(stopped_dict["last_snapshot"], snap_hex)
+                self.assertEqual(SandboxInfo.from_dict(stopped_dict), stopped)
 
                 running = client.get_sandbox("0:2")
                 self.assertIsNone(running.last_snapshot)
+                self.assertNotIn("last_snapshot", running.to_dict())
+                self.assertEqual(SandboxInfo.from_dict(running.to_dict()), running)
 
                 kv_stopped = client.get_sandbox("0:3")
                 self.assertEqual(kv_stopped.last_snapshot, snap_lower)
