@@ -2,16 +2,21 @@
 
 //! Runnable HTTP/1.1 daemon for `rvisor-infra-registry`.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobStore, FamilyArenaStore, LocalDirStore};
+use rvisor_blob::{
+    BlobStore, FamilyArenaStore, LocalDirStore, ReplicatedRegionStore, ReplicationConfig,
+    ReplicationTopology,
+};
 use rvisor_infra_registry::{
     CompositeLiveRootSource, DataServiceLiveRootSource, FamilyCollector, FamilyRegistry,
     GarbageCollector, GcConfig, InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource,
-    LogClientLiveRootSource, ManifestRegistry, RegistryHttpServer, SystemClock,
+    LogClientLiveRootSource, ManifestRegistry, RegionReplicationController, RegistryHttpServer,
+    SweepGate, SystemClock, VolumeRootSource,
 };
 
 struct CliArgs {
@@ -24,6 +29,9 @@ struct CliArgs {
     data_addrs: Vec<String>,
     max_data_roots: usize,
     gc_config: GcConfig,
+    region: Option<String>,
+    replication_topology: ReplicationTopology,
+    peer_blob_dirs: BTreeMap<String, PathBuf>,
 }
 
 const DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD: f64 = 0.20;
@@ -82,37 +90,78 @@ fn run(args: CliArgs) -> Result<(), String> {
         1 => sources.pop().expect("len == 1"),
         _ => Arc::new(CompositeLiveRootSource::new(sources)),
     };
-    let volume_roots = Arc::new(InMemoryVolumeRootSource::new());
+    let volume_roots: Arc<dyn VolumeRootSource> = Arc::new(InMemoryVolumeRootSource::new());
 
-    let gc = Arc::new(
-        GarbageCollector::new(
-            args.gc_config.clone(),
-            Arc::clone(&registry),
-            Arc::clone(&store) as Arc<dyn BlobStore>,
-            Arc::clone(&live_roots),
-            volume_roots,
-            clock.clone(),
-        )
-        .map_err(|e| e.to_string())?
-        .with_family_registry(Arc::clone(&families), Arc::clone(&arena)),
-    );
+    let sweep_gate = args.region.as_ref().map(|_| Arc::new(SweepGate::new()));
 
-    let family_collector = Arc::new(
-        FamilyCollector::new(
-            Arc::clone(&families),
-            arena,
-            clock,
-            args.gc_config.grace_period_g_ms,
-            DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
-        )
-        .map_err(|e| e.to_string())?
-        .with_live_roots(live_roots)
-        .with_shared_store(store),
-    );
+    let mut gc_builder = GarbageCollector::new(
+        args.gc_config.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&store) as Arc<dyn BlobStore>,
+        Arc::clone(&live_roots),
+        Arc::clone(&volume_roots),
+        clock.clone(),
+    )
+    .map_err(|e| e.to_string())?
+    .with_family_registry(Arc::clone(&families), Arc::clone(&arena));
+    if let Some(gate) = &sweep_gate {
+        gc_builder = gc_builder.with_sweep_gate(Arc::clone(gate));
+    }
+    let gc = Arc::new(gc_builder);
 
-    let server = RegistryHttpServer::bind(&args.listen, registry, gc)
+    let mut family_collector_builder = FamilyCollector::new(
+        Arc::clone(&families),
+        arena,
+        clock,
+        args.gc_config.grace_period_g_ms,
+        DEFAULT_FAMILY_DEAD_SHARE_THRESHOLD,
+    )
+    .map_err(|e| e.to_string())?
+    .with_live_roots(Arc::clone(&live_roots))
+    .with_shared_store(Arc::clone(&store) as Arc<dyn BlobStore>);
+    if let Some(gate) = &sweep_gate {
+        family_collector_builder = family_collector_builder.with_sweep_gate(Arc::clone(gate));
+    }
+    let family_collector = Arc::new(family_collector_builder);
+
+    let replication_controller = if let Some(local_region) = args.region {
+        let mut peer_stores: BTreeMap<String, Arc<dyn BlobStore>> = BTreeMap::new();
+        for (peer_region, peer_dir) in args.peer_blob_dirs {
+            let peer_store =
+                LocalDirStore::open(&peer_dir).map_err(|e| format!("peer '{peer_region}': {e}"))?;
+            peer_stores.insert(peer_region, Arc::new(peer_store) as Arc<dyn BlobStore>);
+        }
+        let replicated_store = Arc::new(
+            ReplicatedRegionStore::new(
+                local_region,
+                Arc::clone(&store) as Arc<dyn BlobStore>,
+                args.replication_topology,
+                peer_stores,
+                ReplicationConfig::default(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let gate = sweep_gate.expect("sweep_gate initialized when --region is set");
+        Some(Arc::new(
+            RegionReplicationController::new(
+                replicated_store,
+                Arc::clone(&registry),
+                live_roots,
+                volume_roots,
+                gate,
+            )
+            .with_family_registry(Arc::clone(&families)),
+        ))
+    } else {
+        None
+    };
+
+    let mut server = RegistryHttpServer::bind(&args.listen, registry, gc)
         .map_err(|e| e.to_string())?
         .with_families(families, family_collector);
+    if let Some(controller) = replication_controller {
+        server = server.with_replication(controller);
+    }
     let bound = server.local_addr().map_err(|e| e.to_string())?;
 
     if let Some(addr_file) = &args.addr_file {
@@ -137,6 +186,10 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut data_addrs: Vec<String> = Vec::new();
     let mut max_data_roots: usize = DataServiceLiveRootSource::DEFAULT_MAX_TOTAL;
     let mut gc_config = GcConfig::default();
+    let mut region: Option<String> = None;
+    let mut replication_topology = ReplicationTopology::new();
+    let mut saw_replication_group = false;
+    let mut peer_blob_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -176,6 +229,52 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                     .parse::<bool>()
                     .map_err(|_| format!("invalid boolean for --abort-on-missing-index: {raw}"))?;
             }
+            "--region" => {
+                let raw = next_value(&mut iter, "--region")?;
+                if raw.is_empty() {
+                    return Err("--region must not be empty".to_owned());
+                }
+                region = Some(raw);
+            }
+            "--replication-group" => {
+                let raw = next_value(&mut iter, "--replication-group")?;
+                let Some((group, members_raw)) = raw.split_once('=') else {
+                    return Err(format!(
+                        "invalid --replication-group value '{raw}': expected <group>=<r1,r2,...>"
+                    ));
+                };
+                let members: Vec<&str> = members_raw.split(',').collect();
+                replication_topology
+                    .add_group(group, members)
+                    .map_err(|e| format!("invalid --replication-group '{raw}': {e}"))?;
+                saw_replication_group = true;
+            }
+            "--peer-blob-dir" => {
+                let raw = next_value(&mut iter, "--peer-blob-dir")?;
+                let Some((peer_region, dir_raw)) = raw.split_once('=') else {
+                    return Err(format!(
+                        "invalid --peer-blob-dir value '{raw}': expected <region>=<dir>"
+                    ));
+                };
+                if peer_region.is_empty() {
+                    return Err(format!(
+                        "invalid --peer-blob-dir value '{raw}': peer region must not be empty"
+                    ));
+                }
+                if dir_raw.is_empty() {
+                    return Err(format!(
+                        "invalid --peer-blob-dir value '{raw}': peer directory must not be empty"
+                    ));
+                }
+                if peer_blob_dirs
+                    .insert(peer_region.to_owned(), PathBuf::from(dir_raw))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "duplicate --peer-blob-dir for region '{peer_region}'"
+                    ));
+                }
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -188,6 +287,28 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let blob_dir = blob_dir.ok_or_else(|| "missing required --blob-dir <dir>".to_owned())?;
     let state_dir = state_dir.ok_or_else(|| "missing required --state-dir <dir>".to_owned())?;
 
+    if region.is_none() && (saw_replication_group || !peer_blob_dirs.is_empty()) {
+        return Err(
+            "--region <name> is required when --replication-group or --peer-blob-dir is specified"
+                .to_owned(),
+        );
+    }
+
+    if let Some(ref local_region) = region {
+        if peer_blob_dirs.contains_key(local_region) {
+            return Err(format!(
+                "--peer-blob-dir must not specify local region '{local_region}'"
+            ));
+        }
+        for peer in replication_topology.peers_of(local_region) {
+            if !peer_blob_dirs.contains_key(&peer) {
+                return Err(format!(
+                    "same-group peer '{peer}' for region '{local_region}' requires --peer-blob-dir {peer}=<dir>"
+                ));
+            }
+        }
+    }
+
     Ok(CliArgs {
         listen,
         blob_dir,
@@ -198,6 +319,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         data_addrs,
         max_data_roots,
         gc_config,
+        region,
+        replication_topology,
+        peer_blob_dirs,
     })
 }
 
@@ -216,19 +340,244 @@ fn print_usage() {
     eprintln!(
         "Usage: rvisor-infra-registry --listen <host:port> --blob-dir <dir> --state-dir <dir> [options]\n\n\
          Options:\n\
-         \x20 --listen <host:port>             Address to bind (default: 127.0.0.1:0)\n\
-         \x20 --blob-dir <dir>                 Local blob store directory\n\
-         \x20 --family-arena-dir <dir>         Optional family arena root (default: --blob-dir)\n\
-         \x20 --state-dir <dir>                Durable registry state directory\n\
-         \x20 --addr-file <path>               Atomically write bound host:port after bind\n\
-         \x20 --log-addr <host:port>           Query live job roots from rvisor-infra-log (repeatable)\n\
-         \x20 --data-addr <host:port>          Query spilled blob roots from rvisor-infra-data (repeatable)\n\
-         \x20 --max-data-roots <usize>         Per-member spilled root cap (default: {})\n\
-         \x20 --freshness-ms <u64>             GC freshness window F in ms (default: 900000)\n\
-         \x20 --max-commit-ms <u64>            GC max commit time in ms (default: 300000)\n\
-         \x20 --clock-slack-ms <u64>           GC clock slack in ms (default: 60000)\n\
-         \x20 --grace-ms <u64>                 GC grace period G in ms (default: 1800000)\n\
-         \x20 --abort-on-missing-index <bool>  Abort sweep on missing index blob (default: true)",
+         \x20 --listen <host:port>                 Address to bind (default: 127.0.0.1:0)\n\
+         \x20 --blob-dir <dir>                     Local blob store directory\n\
+         \x20 --family-arena-dir <dir>             Optional family arena root (default: --blob-dir)\n\
+         \x20 --state-dir <dir>                    Durable registry state directory\n\
+         \x20 --addr-file <path>                   Atomically write bound host:port after bind\n\
+         \x20 --log-addr <host:port>               Query live job roots from rvisor-infra-log (repeatable)\n\
+         \x20 --data-addr <host:port>              Query spilled blob roots from rvisor-infra-data (repeatable)\n\
+         \x20 --max-data-roots <usize>             Per-member spilled root cap (default: {})\n\
+         \x20 --freshness-ms <u64>                 GC freshness window F in ms (default: 900000)\n\
+         \x20 --max-commit-ms <u64>                GC max commit time in ms (default: 300000)\n\
+         \x20 --clock-slack-ms <u64>               GC clock slack in ms (default: 60000)\n\
+         \x20 --grace-ms <u64>                     GC grace period G in ms (default: 1800000)\n\
+         \x20 --abort-on-missing-index <bool>      Abort sweep on missing index blob (default: true)\n\
+         \x20 --region <name>                      Local region name; enables multi-region replication & evacuation routes\n\
+         \x20 --replication-group <g>=<r1,r2,...>  Named replication group with comma-separated regions (repeatable, requires --region)\n\
+         \x20 --peer-blob-dir <region>=<dir>       Peer region local blob store directory (repeatable, requires --region)",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliArgs, String> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parse_minimal_args_keeps_replication_disabled() {
+        let parsed = parse(&["--blob-dir", "/tmp/blobs", "--state-dir", "/tmp/state"]).unwrap();
+        assert_eq!(parsed.listen, "127.0.0.1:0");
+        assert_eq!(parsed.blob_dir, PathBuf::from("/tmp/blobs"));
+        assert_eq!(parsed.state_dir, PathBuf::from("/tmp/state"));
+        assert!(parsed.region.is_none());
+        assert!(parsed.replication_topology.groups().is_empty());
+        assert!(parsed.peer_blob_dirs.is_empty());
+    }
+
+    #[test]
+    fn parse_region_ungrouped_succeeds() {
+        let parsed = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "ap-south-1",
+        ])
+        .unwrap();
+        assert_eq!(parsed.region.as_deref(), Some("ap-south-1"));
+        assert!(parsed.replication_topology.groups().is_empty());
+        assert!(parsed.peer_blob_dirs.is_empty());
+    }
+
+    #[test]
+    fn parse_region_with_groups_and_peers() {
+        let parsed = parse(&[
+            "--blob-dir",
+            "/tmp/us-east-1",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "us-east-1",
+            "--replication-group",
+            "us=us-east-1,us-west-2",
+            "--replication-group",
+            "eu=eu-west-1,eu-central-1",
+            "--peer-blob-dir",
+            "us-west-2=/tmp/us-west-2",
+            "--peer-blob-dir",
+            "eu-west-1=/tmp/eu-west-1",
+        ])
+        .unwrap();
+        assert_eq!(parsed.region.as_deref(), Some("us-east-1"));
+        assert_eq!(
+            parsed.replication_topology.peers_of("us-east-1"),
+            vec!["us-west-2".to_owned()]
+        );
+        assert_eq!(
+            parsed.replication_topology.group_of("eu-central-1"),
+            Some("eu")
+        );
+        assert_eq!(
+            parsed.peer_blob_dirs.get("us-west-2"),
+            Some(&PathBuf::from("/tmp/us-west-2"))
+        );
+        assert_eq!(
+            parsed.peer_blob_dirs.get("eu-west-1"),
+            Some(&PathBuf::from("/tmp/eu-west-1"))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_replication_flag_combinations() {
+        // --peer-blob-dir without --region
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--peer-blob-dir",
+            "us-west-2=/tmp/peer",
+        ])
+        .err()
+        .expect("should reject --peer-blob-dir without --region");
+        assert!(err.contains("--region"), "err={err}");
+
+        // --replication-group without --region
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--replication-group",
+            "us=us-east-1,us-west-2",
+        ])
+        .err()
+        .expect("should reject --replication-group without --region");
+        assert!(err.contains("--region"), "err={err}");
+
+        // Empty --region
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "",
+        ])
+        .err()
+        .expect("should reject empty --region");
+        assert!(err.contains("--region"), "err={err}");
+
+        // Duplicate --peer-blob-dir
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "us-east-1",
+            "--peer-blob-dir",
+            "us-west-2=/tmp/a",
+            "--peer-blob-dir",
+            "us-west-2=/tmp/b",
+        ])
+        .err()
+        .expect("should reject duplicate peer");
+        assert!(err.contains("duplicate"), "err={err}");
+
+        // Self peer
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "us-east-1",
+            "--peer-blob-dir",
+            "us-east-1=/tmp/self",
+        ])
+        .err()
+        .expect("should reject self peer");
+        assert!(err.contains("local region"), "err={err}");
+
+        // Malformed --peer-blob-dir (no '=', empty region, empty dir)
+        for bad in ["us-west-2", "=dir", "us-west-2="] {
+            let err = parse(&[
+                "--blob-dir",
+                "/tmp/blobs",
+                "--state-dir",
+                "/tmp/state",
+                "--region",
+                "us-east-1",
+                "--peer-blob-dir",
+                bad,
+            ])
+            .err()
+            .unwrap_or_else(|| panic!("should reject malformed --peer-blob-dir '{bad}'"));
+            assert!(err.contains("--peer-blob-dir"), "bad={bad} err={err}");
+        }
+
+        // Malformed --replication-group (no '=', empty group, empty region, duplicate region)
+        for bad in [
+            "us",
+            "=us-east-1,us-west-2",
+            "us=",
+            "us=us-east-1,",
+            "us=us-east-1,us-east-1",
+        ] {
+            let err = parse(&[
+                "--blob-dir",
+                "/tmp/blobs",
+                "--state-dir",
+                "/tmp/state",
+                "--region",
+                "us-east-1",
+                "--replication-group",
+                bad,
+            ])
+            .err()
+            .unwrap_or_else(|| panic!("should reject malformed --replication-group '{bad}'"));
+            assert!(err.contains("--replication-group"), "bad={bad} err={err}");
+        }
+
+        // Duplicate region across two groups
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "us-east-1",
+            "--replication-group",
+            "g1=us-east-1,us-west-2",
+            "--replication-group",
+            "g2=us-west-2,eu-west-1",
+            "--peer-blob-dir",
+            "us-west-2=/tmp/peer",
+        ])
+        .err()
+        .expect("should reject duplicate region across groups");
+        assert!(err.contains("already assigned"), "err={err}");
+
+        // Missing --peer-blob-dir for same-group peer
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/blobs",
+            "--state-dir",
+            "/tmp/state",
+            "--region",
+            "us-east-1",
+            "--replication-group",
+            "us=us-east-1,us-west-2",
+        ])
+        .err()
+        .expect("should reject missing same-group peer dir");
+        assert!(err.contains("us-west-2"), "err={err}");
+    }
 }

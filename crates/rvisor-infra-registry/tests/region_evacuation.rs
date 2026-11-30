@@ -8,15 +8,16 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, EvacuationConfig, FamilyArenaStore,
     IndexEnvelope, IndexKind, LocalDirStore, ReplicatedRegionStore, ReplicationConfig,
-    ReplicationTopology,
+    ReplicationTopology, format_key,
 };
 use rvisor_infra_registry::{
     BuildEntry, Clock, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, HttpRequest,
@@ -1059,4 +1060,163 @@ fn evacuation_fail_closed_validation() {
         }
     ));
     assert!(!sweep_gate.is_paused());
+}
+
+// -----------------------------------------------------------------------------
+// Test 5: Black-box daemon CLI integration test for replication & evacuation
+// -----------------------------------------------------------------------------
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.0.as_mut().and_then(|c| c.try_wait().ok()).flatten()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn wait_for_addr_file(path: &Path, child: &mut ChildGuard) -> SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(addr) = raw.trim().parse::<SocketAddr>()
+        {
+            return addr;
+        }
+        if let Some(status) = child.try_wait() {
+            panic!("rvisor-infra-registry exited early before writing addr file: {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for addr file {path:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn registry_binary_serves_replication_status_state_and_evacuation() {
+    let tmp = TempDir::new("daemon-evac");
+    let local_dir_path = tmp.path().join("us-east-1");
+    let peer_dir_path = tmp.path().join("us-west-2");
+    let state_dir_path = tmp.path().join("state");
+    let addr_file = tmp.path().join("addr");
+
+    // Populate a real template index + leaf blob closure in us-east-1.
+    let local_store = LocalDirStore::open(&local_dir_path).expect("open local store");
+    let (root, mid, leaf) = make_two_level_closure(&local_store, "daemon-app");
+
+    let peer_arg = format!("us-west-2={}", peer_dir_path.display());
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--addr-file")
+        .arg(&addr_file)
+        .arg("--blob-dir")
+        .arg(&local_dir_path)
+        .arg("--state-dir")
+        .arg(&state_dir_path)
+        .arg("--region")
+        .arg("us-east-1")
+        .arg("--replication-group")
+        .arg("us=us-east-1,us-west-2")
+        .arg("--peer-blob-dir")
+        .arg(&peer_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-registry");
+    let mut guard = ChildGuard(Some(child));
+
+    let addr = wait_for_addr_file(&addr_file, &mut guard);
+
+    // Register template via POST /v1/templates/app.
+    let manifest_key = format_key(&root).expect("format root key");
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/templates/app",
+        &format!(r#"{{"manifest":"{manifest_key}","schema_epoch":1}}"#),
+    );
+    assert_eq!(code, 200, "POST /v1/templates/app body={body}");
+
+    // Verify GET /v1/replication/status.
+    let (code, body) = http_request(addr, "GET", "/v1/replication/status", "");
+    assert_eq!(code, 200, "GET /v1/replication/status body={body}");
+    assert!(
+        body.contains("\"local_region\":\"us-east-1\""),
+        "body={body}"
+    );
+    assert!(
+        body.contains("\"same_group_peers\":[\"us-west-2\"]"),
+        "body={body}"
+    );
+    assert!(body.contains("\"sweep_paused\":false"), "body={body}");
+
+    // Transition us-west-2 -> blackout -> evacuate must return 409 Conflict -> back to healthy.
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/regions/us-west-2/state",
+        r#"{"state":"blackout"}"#,
+    );
+    assert_eq!(code, 200, "blackout transition body={body}");
+    assert!(body.contains("\"blackout\":true"), "body={body}");
+
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/regions/us-east-1/evacuate",
+        r#"{"target_region":"us-west-2"}"#,
+    );
+    assert_eq!(
+        code, 409,
+        "expected 409 Conflict when target region is in blackout, got {code} body={body}"
+    );
+
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/regions/us-west-2/state",
+        r#"{"state":"healthy"}"#,
+    );
+    assert_eq!(code, 200, "healthy transition body={body}");
+    assert!(body.contains("\"blackout\":false"), "body={body}");
+
+    // Evacuate us-east-1 -> us-west-2 and verify convergence + copied closure in us-west-2.
+    let (code, body) = http_request(
+        addr,
+        "POST",
+        "/v1/regions/us-east-1/evacuate",
+        r#"{"target_region":"us-west-2"}"#,
+    );
+    assert_eq!(code, 200, "evacuate body={body}");
+    assert!(body.contains("\"converged\":true"), "body={body}");
+    let copied = extract_json_usize(&body, "blobs_copied");
+    assert!(
+        copied > 0,
+        "expected blobs_copied > 0, got {copied}, body={body}"
+    );
+
+    let peer_store = LocalDirStore::open(&peer_dir_path).expect("open peer store");
+    for (label, id) in [("root", root), ("mid", mid), ("leaf", leaf)] {
+        assert!(
+            peer_store.head(&id).expect("peer head").is_some(),
+            "expected {label} blob {id:?} to exist in us-west-2 after evacuation"
+        );
+    }
+    let dangling = verify_reachable_closure(&peer_store, &[root]).expect("verify peer closure");
+    assert!(
+        dangling.is_empty(),
+        "expected zero dangling refs in us-west-2, got {dangling:?}"
+    );
 }
