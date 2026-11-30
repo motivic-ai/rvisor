@@ -1213,6 +1213,7 @@ fn t3_multithreaded_concurrent_connect_send_recv_close_gc_stress() {
     let acceptor = thread::spawn(move || {
         let mut d = DeferredActions::new();
         let mut buf = [0u8; 64];
+        let mut draining = false;
         loop {
             match table_acc.accept(listener, &mut d) {
                 Ok((peer, _)) => {
@@ -1223,11 +1224,14 @@ fn t3_multithreaded_concurrent_connect_send_recv_close_gc_stress() {
                     d.clear();
                 }
                 Err(Errno::EAGAIN) => {
+                    if draining {
+                        break;
+                    }
                     if done_acc.load(Ordering::Acquire) == num_workers {
-                        // One final drain check.
-                        if table_acc.accept(listener, &mut d).is_err() {
-                            break;
-                        }
+                        // All workers have finished (Release -> Acquire); drain every
+                        // connection enqueued between our previous EAGAIN and their exit
+                        // through the normal Ok arm so each accepted endpoint is closed.
+                        draining = true;
                     } else {
                         thread::yield_now();
                     }
