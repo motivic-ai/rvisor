@@ -40,6 +40,22 @@ variants = [
   { name = "Exited", value = 2 },
 ]
 
+[[enum]]
+name = "RestoreMode"
+repr = "u8"
+variants = [
+  { name = "Resume", value = 0 },
+  { name = "Clone", value = 1 },
+]
+
+[[enum]]
+name = "SnapshotMode"
+repr = "u8"
+variants = [
+  { name = "Fork", value = 0 },
+  { name = "Stop", value = 1 },
+]
+
 [[message]]
 name = "CreateSandboxRequest"
 fields = [
@@ -120,6 +136,42 @@ fields = [
   { name = "exit_code", ty = "i32" },
 ]
 
+# A sandbox from a snapshot manifest. `Resume` keeps `job_shard:job_seq` (the job must be
+# stopped or exited) and the job's tier and limits; `Clone` gets a new job id and ignores it.
+[[message]]
+name = "RestoreSandboxRequest"
+fields = [
+  { name = "request_id", ty = "bytes16" },
+  { name = "manifest_digest", ty = "bytes32" },
+  { name = "mode", ty = "RestoreMode" },
+  { name = "job_shard", ty = "u16" },
+  { name = "job_seq", ty = "u64" },
+  { name = "tier", ty = "JobTier" },
+  { name = "preemption", ty = "PreemptionOutcome" },
+  { name = "wait_ready", ty = "bool" },
+  { name = "cpu_millis", ty = "u32" },
+  { name = "memory_mib", ty = "u32" },
+  { name = "name", ty = "string" },
+]
+
+# `Fork` keeps the sandbox running; `Stop` stops it once the snapshot commits.
+[[message]]
+name = "SnapshotSandboxRequest"
+fields = [
+  { name = "job_shard", ty = "u16" },
+  { name = "job_seq", ty = "u64" },
+  { name = "mode", ty = "SnapshotMode" },
+]
+
+[[message]]
+name = "SnapshotSandboxResponse"
+fields = [
+  { name = "job_shard", ty = "u16" },
+  { name = "job_seq", ty = "u64" },
+  { name = "manifest_digest", ty = "bytes32" },
+  { name = "captured_parts", ty = "u8" },
+]
+
 [[message]]
 name = "ExecStreamRequest"
 fields = [
@@ -172,3 +224,17 @@ name = "StreamExec"
 request = "ExecStreamRequest"
 response = "ExecStreamChunk"
 kind = "bidi_stream"
+
+[[method]]
+id = 6
+name = "RestoreSandbox"
+request = "RestoreSandboxRequest"
+response = "CreateSandboxResponse"
+kind = "unary"
+
+[[method]]
+id = 7
+name = "SnapshotSandbox"
+request = "SnapshotSandboxRequest"
+response = "SnapshotSandboxResponse"
+kind = "unary"
