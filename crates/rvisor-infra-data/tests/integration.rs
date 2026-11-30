@@ -3846,7 +3846,8 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
         );
     }
 
-    // State MUST be 100% unmutated!
+    // The log refused every frame before writing it, so state is unmutated now and after a
+    // restart. A sync that fails after the write is covered by `service::tests`.
     assert_eq!(c.counter_get(cnt.object_id, false).unwrap(), 0);
     let d_got = c.dict_get(dict.object_id, &["k5", "k6"], false).unwrap();
     assert!(d_got[0].is_none() && d_got[1].is_none());

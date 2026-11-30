@@ -30,27 +30,41 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 - `opt_u64`: `tag: u8` (`0` = None, `1` = Some followed by `u64`)
 
 ## 3. Status Codes (`u16`)
-- `0` `Ok`
-- `1` `InvalidFrame` (payload: `msg: str`)
-- `2` `InvalidArgument` (payload: `msg: str`)
-- `3` `NotFound` (payload: `msg: str`)
-- `4` `KindMismatch` (payload: `msg: str`)
-- `5` `AlreadyExists` (payload: `msg: str`)
-- `6` `RingLagged` (payload: `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str`)
-- `7` `LockContended` (payload: `current_token: u64, expires_at_ms: u64, msg: str`)
-- `8` `LockExpired` (payload: `expired_at_ms: u64, last_token: u64, msg: str`)
-- `9` `LockTaken` (payload: `current_token: u64, current_holder: str, msg: str`)
-- `10` `LockNotHeld` (payload: `msg: str`)
-- `11` `FutureAlreadyResolved` (payload: `msg: str`)
-- `12` `Unauthorized` (payload: `msg: str`)
-- `13` `CasMismatch` (payload: `msg: str`)
-- `14` `BoundViolated` (payload: `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str`)
-- `15` `TxConflict` (payload: `msg: str`)
-- `16` `Timeout` (payload: `msg: str`)
-- `17` `Cancelled` (payload: `msg: str`); also a waiting `LockAcquire` whose lock was deleted, reaped or replaced meanwhile (not acquired)
-- `18` `NotLeader` (payload: `leader_addr: str, msg: str`); see section 6
-- `19` `InternalError` (payload: `msg: str`)
-- `20` `Draining` (payload: `msg: str`); this server is shutting down and the request was not applied, see section 8
+
+The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). A read changes nothing whatever its status.
+
+| code | status | payload | outcome | what a client may do |
+|---:|---|---|---|---|
+| `0` | `Ok` | the opcode's response | applied | |
+| `1` | `InvalidFrame` | `msg: str` | not applied | fix the request |
+| `2` | `InvalidArgument` | `msg: str` | not applied | fix the request |
+| `3` | `NotFound` | `msg: str` | not applied | |
+| `4` | `KindMismatch` | `msg: str` | not applied | |
+| `5` | `AlreadyExists` | `msg: str` | not applied | |
+| `6` | `RingLagged` | `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str` | not applied (a read) | seek forward and fetch again |
+| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later |
+| `8` | `LockExpired` | `expired_at_ms: u64, last_token: u64, msg: str` | not applied | |
+| `9` | `LockTaken` | `current_token: u64, current_holder: str, msg: str` | not applied | |
+| `10` | `LockNotHeld` | `msg: str` | not applied | |
+| `11` | `FutureAlreadyResolved` | `msg: str` | not applied | |
+| `12` | `Unauthorized` | `msg: str` | not applied | |
+| `13` | `CasMismatch` | `msg: str` | not applied | |
+| `14` | `BoundViolated` | `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str` | not applied | |
+| `15` | `TxConflict` | `msg: str` | not applied | re-read and retry the transaction |
+| `16` | `Timeout` | `msg: str` | **unknown** | read the object back before resending; never resend a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) blindly |
+| `17` | `Cancelled` | `msg: str` | not applied | also a waiting `LockAcquire` whose lock was deleted, reaped or replaced meanwhile |
+| `18` | `NotLeader` | `leader_addr: str, msg: str` | not applied | resend to `leader_addr` (section 6) |
+| `19` | `InternalError` | `msg: str` | not applied | a server whose WAL failed refuses every write until it is restarted; resend after that |
+| `20` | `Draining` | `msg: str` | not applied | resend to another member, or after the restart (section 8) |
+
+A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
+
+`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a `LockAcquire` whose `wait_ms` ran out granted nothing, and a server that timed out reading a request never ran it. The unknown causes:
+
+- **Raft mode:** a proposal that failed after it reached Raft (section 6).
+- **Local WAL (`--durability fdatasync`):** a write or `fdatasync` of the WAL failed and the batch could not be removed from the file. The server first truncates the file back to the length of its last successful sync and syncs that; when both succeed, the batch can never be replayed and its writers get `InternalError` (not applied). Only when that repair fails too do they get `Timeout`: their records may still be in the file, and a restart replays whatever of them is there. A page Linux failed to write back may be marked clean and stay readable from the page cache without being on disk, so a restart within the same boot can replay a batch that a power loss would then drop. Treat a state directory that produced this `Timeout` as suspect until its device has been checked.
+
+Requests refused after the WAL has failed (anything written once the server has poisoned its log) get `InternalError` and were never written. With `--durability buffered` there is no sync: `Ok` holds across a process restart, not across a machine crash, and a write that failed part-way through a multi-record batch is not removed from the file (open gap).
 
 ## 4. Shared Enums (`u8`)
 - `ObjectKind`: `1 = Ring`, `2 = Queue`, `3 = Dict`, `4 = Counter`, `5 = Lock`, `6 = RLock`, `7 = RWLock`, `8 = Future`
@@ -225,7 +239,7 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Reads (`ListObjects`, `RingFetch`, `RingSeek`, `RingStats`, `QueueStats`, `QueueStatsV2`, `DictGet`, `DictKeys`, `DictLen`, `CounterGet`, `LockCheck`, `FutureAwait`) are served by the leader after a `ReadIndex` round confirms it still leads, so a deposed leader cannot answer them. Each read runs its own round (sharing one was measured slower, `BENCHMARKS.md`). The first request after a leader takes over a term also resyncs from the committed state. With `FLAG_STALE_OK` the leader skips the `ReadIndex` round, and a follower serves the read from its local applied state; either may then be stale.
 - Some mutating requests are answered without proposing anything, because the answer comes from local state. Examples: a `DictCas` or `CounterCas` mismatch, `LockContended`, a counter bound rejection, opening an existing object, an unknown session. Such an answer is sent only after a `ReadIndex` round confirms leadership. If that round fails, the client gets `NotLeader` or `Timeout` instead.
 - A follower answers those mutating opcodes, and those reads without `FLAG_STALE_OK`, with `NotLeader`; other opcodes are not leader-checked. `leader_addr` is the leader's client address as configured through `--raft-peer <id>=<raft>,<client>`, empty while no leader is known, or `node-<id>` when the leader's client address was not configured. The request was not applied, so a client may resend it to `leader_addr`.
-- A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly.
+- A `NotLeader` is a clean rejection. Any failure of a proposal after it reached Raft is reported as `Timeout`, because it may still commit. A dropped connection or `Timeout` after a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) was sent is ambiguous: the write may have committed. Clients must not resend such a request blindly (section 3).
 - Lock fencing tokens are part of the replicated state, so a grant after a leader change is fenced strictly above every grant before it. A lease that was live at failover stays held until it expires.
 - Known gap:
   - **CRDT sync deltas.** `SyncDictDelta` and `SyncCounterDelta` are proposed to Raft only for `durable_default` objects. For any other object a merged delta stays on the leader and is lost at failover. Both are max-merge CRDTs, so the next sync from the remote region repairs the loss.
@@ -237,7 +251,7 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Transport: `RVRP` v2 `HELLO` handshake, then one unary call per stream: `OPEN | FLAG_HALF_CLOSE | FLAG_NO_META` carrying the request payload of section 5, answered by `DATA | FLAG_END_STREAM` (status `0`) carrying the response payload, or `END_STREAM` with an error.
 - Method id: `0x1000 | opcode` (`rvisor_rpc::data_method_id`).
 - Flags: `FLAG_DURABLE` → `RVRP` `0x08`, `FLAG_STALE_OK` → `RVRP` `0x10`. `FLAG_CANCEL` has no equivalent, and an `RVRP` `CANCEL` frame only stops a parked call that has not started yet. `CancelStream` (`target_stream_id` = the `RVRP` stream id) always runs inline and wakes the target once it is waiting; a cancel that overtakes a still-queued call is lost (open gap), and so is one aimed at a durable write held for a burst in the same read chunk: that write commits. An `RVRP` `CANCEL` of a held burst write does stop it.
-- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged.
+- Errors: `END_STREAM.aux` carries the `RVRP` status (`InvalidFrame`/`InvalidArgument` → `InvalidArgument`, `Unauthorized` → `PermissionDenied`, `Timeout` → `DeadlineExceeded`, `InternalError` → `Internal`, the others by name, domain codes `256..=266`); `details` carries the section 3 error payload unchanged. The mapping is one-to-one for every status but `InvalidFrame`, so the outcomes of section 3 hold over `RVRP` too: `DeadlineExceeded` is unknown.
 - Single frame only: a unary call opened without `FLAG_HALF_CLOSE` (request body in later `DATA` frames) is rejected with `InvalidArgument`. `RvrpServer` would run it on its own thread, outside the connection's order and `CancelStream` scope.
 - Ordering: a connection executes its calls in order. Burst-eligible writes with `FLAG_DURABLE` on the wire wait on the connection thread and commit together at the end of their read chunk, before any later call on the connection runs; a burst shares one `fdatasync` at best, and takes more when it reaches 64 writes or 4 MiB, when the chunk is cut (`PING`, reply-buffer cap), or when it holds writes the burst path runs one by one. Those one-by-one writes, including a durable write to a remote `Global` object, run on the connection thread, as in `RVDT`. Other calls that may block run on a per-connection worker; once one is queued, later calls on that connection queue behind it. Replies may arrive in any order; clients match them by stream id.
 

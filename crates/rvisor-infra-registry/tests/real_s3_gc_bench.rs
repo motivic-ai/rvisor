@@ -2901,6 +2901,18 @@ fn bench_0_three_columns_mock_rustfs_aws() {
             .map(|(_, c)| cell(c, &|r| r.counts.total().to_string()))
             .collect(),
     );
+    if columns
+        .iter()
+        .any(|(_, c)| matches!(c, Column::Done(r) if r.counts.retries() > 0))
+    {
+        print_row(
+            "  retries (included above)",
+            columns
+                .iter()
+                .map(|(_, c)| cell(c, &|r| r.counts.retries().to_string()))
+                .collect(),
+        );
+    }
     print_row(
         "leftover under run prefix after cleanup",
         columns

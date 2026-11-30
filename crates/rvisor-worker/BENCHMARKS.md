@@ -85,3 +85,80 @@ pool_stats: hits=85 misses=0 total_prestarted=93
 ## Spawn-from-manifest to Ready through the worker
 
 The benchmark lives in `rvisor-warden`, which owns the warden binary it drives. Command, raw output and decision are in `crates/rvisor-warden/BENCHMARKS.md`, section "Spawn-to-Ready through `rvisor-worker`".
+
+
+---
+
+# Console: what the control plane adds (issue #356)
+
+## Command
+
+```sh
+cargo bench -p rvisor-worker --bench console
+```
+
+Source: [`benches/console.rs`](benches/console.rs) (`harness = false`). One invocation runs three trials back to back of each part:
+
+- **keystroke**: one byte in, its echo out, 2000 per trial, measured at the client. `api+worker` goes through the in-process `rvisor-infra-api` (HTTP Upgrade relay) and the real `rvisor-worker` binary to a stand-in warden (this binary re-executed) whose guest echoes its stdin to its stdout; `bare pipe` is the same echo loop as a child with a stdin and a stdout pipe. Keystrokes alternate between the two paths in the same loop.
+- **bulk**: the guest writes 64 MiB after one input byte; the client reads until the last byte. Over `api+worker` the worker never blocks the guest, so a client that falls 1 MiB behind loses bytes and gets a `Start` frame; the line says how many bytes arrived.
+- **consoles**: 1000 idle consoles, as a reader thread per job (std default stack, blocked in `read` on a pipe) against the worker's `ConsoleHub` (one poll thread, `Console` + two registered pipe ends per job); RSS delta per job, then the wake-up latency of one more job from a guest write to the bytes on an attached TCP socket, 2000 samples.
+
+## Run
+
+- **Commit:** `cbe32f3` (branch `control-console`, clean tree)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, profile `bench`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18; shared with other agents, load average 64-120 during the run.
+
+| | trial 1 | trial 2 | trial 3 | spread |
+|---|---:|---:|---:|---:|
+| keystroke bare pipe p50 / p99 | 12.5 / 101.0 us | 12.8 / 36.2 us | 12.4 / 37.0 us | 12.4-12.8 / 36.2-101.0 us |
+| keystroke api+worker p50 / p99 | 75.6 / 377.2 us | 74.2 / 156.6 us | 74.6 / 250.8 us | 74.2-75.6 / 156.6-377.2 us |
+| bulk bare pipe | 2258 MiB/s | 2223 MiB/s | 1968 MiB/s | 1968-2258 MiB/s |
+| bulk api+worker | 587 MiB/s, all bytes | 721 MiB/s, 196,608 bytes dropped (1 `Start`) | 621 MiB/s, all bytes | 587-721 MiB/s |
+| idle memory per job: thread / poll loop | 14.09 / 0.36 KiB | 11.82 / 0.36 KiB | 11.81 / 0.36 KiB | 11.81-14.09 / 0.36 KiB |
+| wake p50 / p99: thread | 14.7 / 69.7 us | 15.0 / 94.1 us | 99.1 / 293.3 us | 14.7-99.1 / 69.7-293.3 us |
+| wake p50 / p99: poll loop | 21.8 / 75.9 us | 18.9 / 69.4 us | 19.0 / 177.9 us | 18.9-21.8 / 69.4-177.9 us |
+
+## Decided
+
+- **One poll loop for all consoles, not a reader thread per job.** Idle memory is 0.36 KiB per job against 11.8-14.1 KiB of RSS per thread (and the thread's kernel stack and task, which RSS does not count, comes on top); at thousands of sandboxes that is the difference between a few MiB and tens. Wake-up latency does not decide it: the spreads overlap (thread p50 14.7-99.1 us, poll loop 18.9-21.8 us). The poll loop is also the one that can drain every pipe without ever waiting on a client.
+- **What the control plane adds to a keystroke:** p50 74.2-75.6 us through API and worker against 12.4-12.8 us over a bare pipe, so about 62 us at the median on this loaded host; p99 156.6-377.2 us against 36.2-101.0 us. Nothing was tuned on this number.
+- **Bulk:** 587-721 MiB/s to the client against 1968-2258 MiB/s over a pipe. In one trial of three the client fell behind the 1 MiB ring once and lost 192 KiB, which is the designed behaviour (the guest is never held up).
+
+Raw output:
+
+```text
+=== rvisor-worker console benchmark ===
+keystrokes per trial: 2000, bulk: 64 MiB, idle consoles: 1000
+join_trace worker_id=11 lease_term=5 proto=3 probe_us=304 bind_us=249 connect_us=140 join_rtt_us=355 total_us=1084
+--- trial 1 ---
+keystroke bare pipe: p50 12.5 us, p99 101.0 us
+keystroke api+worker: p50 75.6 us, p99 377.2 us
+bulk bare pipe: 64 MiB in 28.3 ms = 2258 MiB/s
+bulk api+worker: 67108864 of 67108864 bytes (0 Start frames) in 109.0 ms = 587 MiB/s
+--- trial 2 ---
+keystroke bare pipe: p50 12.8 us, p99 36.2 us
+keystroke api+worker: p50 74.2 us, p99 156.6 us
+bulk bare pipe: 64 MiB in 28.8 ms = 2223 MiB/s
+bulk api+worker: 66912256 of 67108864 bytes (1 Start frames) in 88.5 ms = 721 MiB/s
+--- trial 3 ---
+keystroke bare pipe: p50 12.4 us, p99 37.0 us
+keystroke api+worker: p50 74.6 us, p99 250.8 us
+bulk bare pipe: 64 MiB in 32.5 ms = 1968 MiB/s
+bulk api+worker: 67108864 of 67108864 bytes (0 Start frames) in 103.0 ms = 621 MiB/s
+--- consoles trial 1 ---
+idle reader thread per job: 14.09 KiB per job (RSS 5120 -> 19212 KiB)
+wake guest->socket, reader thread per job: p50 14.7 us, p99 69.7 us
+idle console in one poll loop: 0.36 KiB per job (RSS 7588 -> 7948 KiB)
+wake guest->socket, one poll loop (ring + frame): p50 21.8 us, p99 75.9 us
+--- consoles trial 2 ---
+idle reader thread per job: 11.82 KiB per job (RSS 7952 -> 19768 KiB)
+wake guest->socket, reader thread per job: p50 15.0 us, p99 94.1 us
+idle console in one poll loop: 0.36 KiB per job (RSS 8064 -> 8424 KiB)
+wake guest->socket, one poll loop (ring + frame): p50 18.9 us, p99 69.4 us
+--- consoles trial 3 ---
+idle reader thread per job: 11.81 KiB per job (RSS 8428 -> 20236 KiB)
+wake guest->socket, reader thread per job: p50 99.1 us, p99 293.3 us
+idle console in one poll loop: 0.36 KiB per job (RSS 8532 -> 8888 KiB)
+wake guest->socket, one poll loop (ring + frame): p50 19.0 us, p99 177.9 us
+```

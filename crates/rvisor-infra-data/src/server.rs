@@ -930,6 +930,10 @@ fn handle_connection(
             }
         }
 
+        let is_fetch = hdr.opcode == Opcode::RingFetch;
+        if is_fetch {
+            crate::longpoll_probe::mark_fetch_enter();
+        }
         let raised = in_dispatch
             .as_deref()
             .map(|f| InDispatch::raise(f, hdr.opcode));
@@ -946,6 +950,9 @@ fn handle_connection(
             )
         };
         drop(raised);
+        if is_fetch {
+            crate::longpoll_probe::mark_fetch_encoded();
+        }
         req_payload = if recycled_buf.capacity() > MAX_RETAINED_REQ_BUF_CAP {
             Vec::with_capacity(64 * 1024)
         } else {
@@ -995,6 +1002,9 @@ fn handle_connection(
         // buffered in `reader.buffer()`!
         if !has_complete_buffered_frame(reader.buffer()) && writer.flush().is_err() {
             break;
+        }
+        if is_fetch {
+            crate::longpoll_probe::mark_reply_dispatched();
         }
     }
 

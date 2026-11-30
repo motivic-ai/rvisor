@@ -13,6 +13,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::console::ConsoleUpgrade;
 use crate::json::{JsonObject, JsonValue};
 
 pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
@@ -87,13 +88,16 @@ fn contains_application_json(header_val: &str) -> bool {
 }
 
 /// Outbound HTTP/1.1 response.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) reason: &'static str,
     pub(crate) content_type: &'static str,
     pub(crate) extra_headers: Vec<(&'static str, Cow<'static, str>)>,
     pub(crate) body: Vec<u8>,
+    /// Set on a `101`: after the head the connection leaves HTTP and is handed back to
+    /// the caller of [`serve_connection`] with this.
+    pub(crate) upgrade: Option<Box<ConsoleUpgrade>>,
 }
 
 impl HttpResponse {
@@ -106,17 +110,42 @@ impl HttpResponse {
             content_type: "application/json",
             extra_headers: Vec::new(),
             body: s.into_bytes(),
+            upgrade: None,
         }
     }
 
     pub(crate) fn text(status: u16, reason: &'static str, body: String) -> Self {
+        Self::bytes(
+            status,
+            reason,
+            "text/plain; charset=utf-8",
+            body.into_bytes(),
+        )
+    }
+
+    pub(crate) fn bytes(
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Self {
         Self {
             status,
             reason,
-            content_type: "text/plain; charset=utf-8",
+            content_type,
             extra_headers: Vec::new(),
-            body: body.into_bytes(),
+            body,
+            upgrade: None,
         }
+    }
+
+    pub(crate) fn switching_protocols(protocol: &'static str, upgrade: ConsoleUpgrade) -> Self {
+        Self {
+            upgrade: Some(Box::new(upgrade)),
+            ..Self::bytes(101, "Switching Protocols", "", Vec::new())
+        }
+        .with_header("Connection", "Upgrade")
+        .with_header("Upgrade", protocol)
     }
 
     pub(crate) fn with_header(
@@ -148,12 +177,16 @@ impl HttpResponse {
 
 /// Serve a single TCP connection over HTTP/1.1 until `Connection: close`, EOF,
 /// parse/timeout error, idle timeout, or `stop` is signaled.
+///
+/// After a `101` response the connection is returned with its upgrade and the bytes
+/// already read past the request head, which belong to the new protocol.
 pub(crate) fn serve_connection<F>(
     stream: TcpStream,
     stop: &AtomicBool,
     request_read_timeout: Duration,
     mut handler: F,
-) where
+) -> Option<(Box<ConsoleUpgrade>, TcpStream, Vec<u8>)>
+where
     F: FnMut(&HttpRequest) -> HttpResponse,
 {
     let _ = stream.set_nodelay(true);
@@ -162,7 +195,7 @@ pub(crate) fn serve_connection<F>(
     // keep-alive waits AND active header/body reads wake promptly for shutdown
     // and enforce a strict overall per-request deadline against slowloris stalls.
     if stream.set_read_timeout(Some(IDLE_READ_POLL)).is_err() {
-        return;
+        return None;
     }
     let mut reader = BufReader::with_capacity(READ_BUF_CAPACITY, stream);
 
@@ -171,23 +204,40 @@ pub(crate) fn serve_connection<F>(
             ReadOutcome::Request(req) => {
                 let is_head = req.method == "HEAD";
                 let keep_alive = req.keep_alive && !stop.load(Ordering::Acquire);
-                let resp = handler(&req);
+                let mut resp = handler(&req);
+                if let Some(upgrade) = resp.upgrade.take() {
+                    if write_upgrade_head(reader.get_mut(), &resp).is_err() {
+                        return None;
+                    }
+                    let buffered = reader.buffer().to_vec();
+                    return Some((upgrade, reader.into_inner(), buffered));
+                }
                 if write_response(reader.get_mut(), &resp, keep_alive, is_head).is_err() {
-                    return;
+                    return None;
                 }
                 if !keep_alive {
-                    return;
+                    return None;
                 }
             }
             ReadOutcome::Reject(r) => {
                 let resp =
                     HttpResponse::error(r.wants_json, r.status, r.reason, r.code, &r.message);
                 let _ = write_response(reader.get_mut(), &resp, false, false);
-                return;
+                return None;
             }
-            ReadOutcome::Eof | ReadOutcome::Shutdown | ReadOutcome::Io => return,
+            ReadOutcome::Eof | ReadOutcome::Shutdown | ReadOutcome::Io => return None,
         }
     }
+}
+
+fn write_upgrade_head<W: Write>(writer: &mut W, resp: &HttpResponse) -> io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    for (name, value) in &resp.extra_headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.push_str("\r\n");
+    write_all_retry(writer, head.as_bytes())?;
+    writer.flush()
 }
 
 struct RejectInfo {

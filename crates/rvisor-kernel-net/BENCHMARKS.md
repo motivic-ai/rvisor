@@ -14,7 +14,9 @@ This file is the consolidated benchmark index for all four `rvisor-kernel-net` p
 | **T3 & T4** | `AF_UNIX` stream throughput, 10,000-socket cycle-collector GC pause, `NETLINK_ROUTE` dump latency | `cargo test -p rvisor-kernel-net --release --test acceptance_t3_t4 bench_t3_t4 -- --nocapture` | Linux 6.18.58 (3x, re-measured from `7a9e433`) | `b9cd313` | [Below](#packages-t3--t4-af_unix-gc--netlink_route-benchmarks) |
 | **Step 2** | `NetStack` TX path: frames routed under the emitting lock so `tx_queue` keeps per-flow order (section 6 of `t2_tcp_bench`) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench` (`-- netstack` for section 6 alone) | Linux 6.18.58 (3x A/B interleaved) | `35695e6` | [Below](#network-roadmap-step-2-netstack-tx-path-and-tx_queue-order) |
 | **Window scale + RACK** | Receive window scale sized for the autotuned buffer (section 7: one flow over an emulated bandwidth-delay product), RACK on every ACK (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bdp` (`-- bulk`, `-- netstack` for sections 1 and 6) | Linux 6.18.58 (3x A/B interleaved) | `6118a2f` | [Below](#receive-window-scale-and-rack-on-every-ack) |
+| **Any-destination listener** | `NetStack::tcp_listen_any_destination` for the host-socket uplink: cost on the listener lookup unmatched SYNs take (section 8) and on the established path (section 6) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- accept` (`-- netstack` for section 6) | Linux 6.18.58 (3x A/B interleaved) | `87173f2` | [Below](#any-destination-listener-for-the-host-socket-uplink) |
 | **TSval monotonic** | TCP timestamps never go backwards within a connection (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- bulk` (`-- netstack`) | Linux 6.18.58 (A/B interleaved, 11 + 9 pairs) | `7c8e877` | [Below](#tcp-timestamps-monotonic-per-connection) |
+| **Bounded `tx_queue`** | `tx_queue` drops at the tail past 4096 frames (section 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- netstack` | Linux 6.18.58 (A/B interleaved, 5 pairs) | `45554df` | [Below](#bounded-tx_queue-drop-tail-past-4096-frames) |
 | **Burst recovery** | One flow overshoots a 512 KiB drop-tail queue in slow start (section 8, virtual time); recovery without RTOs (sections 1 and 6 for cost) | `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- burst` (`-- bulk`, `-- netstack`) | Linux 6.18.58 (virtual time; 8 A/B pairs for cost) | `00ed633` | [Below](#recovery-from-a-burst-of-drops-at-a-bounded-queue) |
 | **Native arm64** | First arm64 run of `t2_tcp_bench` and `tls_split`, one invocation each (issue `#373`) | `cargo bench -q -p rvisor-kernel-net --bench t2_tcp_bench`, then `--bench tls_split` | Linux 7.0.0 arm64, Neoverse-V1 (1x) | `3cd2f55` | [Below](#native-arm64-run-of-t2_tcp_bench-and-tls_split-issue-373) |
 
@@ -1812,6 +1814,83 @@ inlined   0.732    0.561
 
 </details>
 
+## Any-destination listener for the host-socket uplink
+
+`NetStack::tcp_listen_any_destination` adds one flag per listener and one branch per listening
+socket in `ControlTable::match_listener`, which only segments without an established connection
+reach. Brief: it must not slow the normal demux path.
+
+- **Command**: `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench -- accept` (section 8, new:
+  connect, accept and reset 20,000 connections to one listener over `TwoNodeLink`, with 0, 16
+  or 256 other listeners bound; 7 reps) and `-- netstack` (section 6). Two binaries built back
+  to back from the same benchmark source: "before" is `87173f2` with
+  `crates/rvisor-kernel-net/src/tcp/engine.rs` and `src/stack/mod.rs` from `origin/main`
+  (`c468eec`; unchanged in `e0866d8`), "after" is `87173f2`. Run interleaved before/after, three
+  pairs.
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimised).
+- **Machine**: x86-64 AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under
+  WSL2, Linux 6.18.58. Shared with other agents: 1-minute load average 118 at the end, 5-minute
+  146.
+- **Decided**: nothing measurable. Section 8 medians per pair, before / after, with 16 other
+  listeners: 3.26 / 4.38, 3.42 / 4.16, 4.72 / 3.47 us; with 256: 5.30 / 4.53, 4.44 / 3.98,
+  3.85 / 3.87 us. The spread within each rep set and between pairs is wider than any gap, in both
+  directions; section 6 likewise. The established path does not run `match_listener` at all.
+
+<details><summary>Raw output (section 8 table rows and section 6 rows, in run order)</summary>
+
+```
+== before 1
+| 0 | 3.931 [3.396-6.143] |
+| 16 | 3.264 [3.009-4.029] |
+| 256 | 5.302 [4.581-10.070] |
+| 1 flow, 1 thread (send + pump), Gbps | 20.31 [9.63-30.50] |
+| 1 flow, sender thread + NIC thread, Gbps | 10.68 [4.33-17.48] |
+| 64 B round trip p50, us | 1.01 [0.99-1.03] |
+| 64 B round trip p99, us | 2.67 [2.51-2.88] |
+== after 1
+| 0 | 7.809 [4.209-20.767] |
+| 16 | 4.381 [3.422-5.456] |
+| 256 | 4.532 [3.866-5.825] |
+| 1 flow, 1 thread (send + pump), Gbps | 20.05 [15.31-29.13] |
+| 1 flow, sender thread + NIC thread, Gbps | 27.27 [1.34-31.07] |
+| 64 B round trip p50, us | 1.00 [0.95-1.04] |
+| 64 B round trip p99, us | 2.59 [1.50-3.47] |
+== before 2
+| 0 | 5.844 [4.062-7.533] |
+| 16 | 3.420 [3.171-4.286] |
+| 256 | 4.443 [3.693-5.402] |
+| 1 flow, 1 thread (send + pump), Gbps | 10.94 [7.11-27.09] |
+| 1 flow, sender thread + NIC thread, Gbps | 2.55 [0.56-10.50] |
+| 64 B round trip p50, us | 0.99 [0.97-1.02] |
+| 64 B round trip p99, us | 3.21 [2.71-3.40] |
+== after 2
+| 0 | 5.652 [3.247-8.554] |
+| 16 | 4.157 [3.165-7.476] |
+| 256 | 3.978 [3.292-4.454] |
+| 1 flow, 1 thread (send + pump), Gbps | 12.60 [9.23-20.91] |
+| 1 flow, sender thread + NIC thread, Gbps | 3.48 [1.81-24.65] |
+| 64 B round trip p50, us | 1.01 [0.97-1.02] |
+| 64 B round trip p99, us | 1.99 [1.29-2.75] |
+== before 3
+| 0 | 3.312 [3.146-4.376] |
+| 16 | 4.719 [3.152-14.906] |
+| 256 | 3.851 [3.639-4.615] |
+| 1 flow, 1 thread (send + pump), Gbps | 28.55 [27.65-31.59] |
+| 1 flow, sender thread + NIC thread, Gbps | 20.82 [14.68-22.06] |
+| 64 B round trip p50, us | 0.94 [0.76-0.98] |
+| 64 B round trip p99, us | 2.36 [1.63-3.61] |
+== after 3
+| 0 | 3.433 [2.856-3.525] |
+| 16 | 3.468 [3.270-9.095] |
+| 256 | 3.868 [2.926-5.637] |
+| 1 flow, 1 thread (send + pump), Gbps | 34.01 [33.34-34.89] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.25 [9.74-27.29] |
+| 64 B round trip p50, us | 1.02 [1.00-1.09] |
+| 64 B round trip p99, us | 2.80 [2.44-3.81] |
+```
+
+</details>
+
 ## TCP Timestamps Monotonic per Connection
 
 Senders read the clock before they take the shard lock, so two threads sending on one connection
@@ -3177,3 +3256,136 @@ step=tls_split exit=0
 ```
 
 </details>
+
+## Bounded `tx_queue`: drop-tail past 4096 frames
+
+`NetStack::tx_queue` was unbounded. A sandbox with no NIC, or whose switch closed the rings, kept every off-box frame in warden memory (the kernel review of #265 measured about 145 MB after 100,000 UDP sends of 1,400 B). It now drops at the tail past `TX_QUEUE_MAX_FRAMES` (4096) and counts the drop in `eth0`'s `tx_drop`. The bound sits on the TX routing path that section 6 exercises (`tcp_send` -> `tx_queue` -> `drain_tx_batch`), so section 6 measures what it costs.
+
+- **Command:** `cargo bench -p rvisor-kernel-net --bench t2_tcp_bench --no-run` at each tree, then the two executables alternately with `--bench netstack`: before, after, before, after, 5 pairs in one script.
+- **Before:** `origin/main` `084d206`. Its `rvisor-kernel-net` is identical to the PR's base `ca60258`.
+- **After:** the bound as committed in `45554df`. The binary was built from the same change before it was rebased (its commit `5f9953a` is on no branch any more). `45554df` also carries `main`'s #507 (loopback delivery, which this section's NIC path does not use). Against before, only `rvisor-kernel-net` and `rvisor-warden` differ, and only `rvisor-kernel-net` is in this binary.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile.
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D 16C/32T, 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18. Shared host, 1-minute load average 64–67 during the 10 runs.
+
+### Summary: median of the 5 per-run medians `[min–max]`
+
+| Case | Before | After |
+|---|---:|---:|
+| 1 flow, 1 thread, Gbps | 24.47 `[20.17–28.01]` | 27.50 `[22.95–33.65]` |
+| 1 flow, sender + NIC thread, Gbps | 17.54 `[13.09–25.17]` | 17.73 `[17.47–23.50]` |
+| 8 flows, 8 senders + NIC thread, Gbps | 9.82 `[7.67–10.87]` | 9.90 `[9.71–10.02]` |
+| 64 B round trip p50, us | 0.98 `[0.88–1.02]` | 0.99 `[0.98–1.01]` |
+| 64 B round trip p99, us | 2.40 `[1.77–3.50]` | 2.81 `[2.76–3.08]` |
+
+### Decision
+
+The bound costs nothing measurable. Every case overlaps between before and after, and the spread is wider than any gap. The check is one length comparison under the `tx_queue` lock the push already takes.
+
+The count of 4096 holds a 4 MiB send window (`max_sndbuf`) at the smallest MSS the stack uses (1,220 B: 3,438 frames) behind a full 512 KiB NIC ring, so a single flow with a draining NIC never reaches it. GSO is off by default, so frames are at most one MTU, and the queue holds at most about 6 MiB. `tests/tx_queue_bound.rs` checks three things:
+- undrained sends stop at the bound and count as drops;
+- a stack without `eth0` routes returns `ENETUNREACH`;
+- a TCP transfer through a NIC that takes 4 frames per drain, with the bound set to 8, still delivers every byte in order after drops.
+
+### Raw output
+
+```text
+=== pair 1 before load 64.39
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 28.01 [25.48-32.82] |
+| 1 flow, sender thread + NIC thread, Gbps | 25.17 [15.32-29.67] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.76 [4.87-12.27] |
+| 64 B round trip p50, us | 1.00 [0.95-1.05] |
+| 64 B round trip p99, us | 2.40 [1.29-3.42] |
+
+=== pair 1 after load 65.40
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 27.50 [24.27-33.24] |
+| 1 flow, sender thread + NIC thread, Gbps | 23.50 [16.96-27.99] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.90 [7.88-11.37] |
+| 64 B round trip p50, us | 1.00 [0.97-1.02] |
+| 64 B round trip p99, us | 3.08 [2.78-4.09] |
+
+=== pair 2 before load 64.80
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 26.89 [24.14-29.38] |
+| 1 flow, sender thread + NIC thread, Gbps | 20.60 [18.50-26.85] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.71 [8.58-13.39] |
+| 64 B round trip p50, us | 1.02 [0.93-1.03] |
+| 64 B round trip p99, us | 3.50 [1.50-4.32] |
+
+=== pair 2 after load 64.80
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 22.95 [15.06-28.24] |
+| 1 flow, sender thread + NIC thread, Gbps | 17.47 [5.91-25.59] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.85 [9.07-12.85] |
+| 64 B round trip p50, us | 1.01 [0.97-1.06] |
+| 64 B round trip p99, us | 2.76 [2.28-3.66] |
+
+=== pair 3 before load 65.86
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 20.17 [10.85-28.80] |
+| 1 flow, sender thread + NIC thread, Gbps | 17.54 [7.42-23.52] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 7.67 [5.52-11.67] |
+| 64 B round trip p50, us | 0.98 [0.95-1.02] |
+| 64 B round trip p99, us | 2.18 [1.32-3.59] |
+
+=== pair 3 after load 67.47
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 26.75 [16.80-31.97] |
+| 1 flow, sender thread + NIC thread, Gbps | 17.63 [9.70-21.85] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.02 [8.11-12.10] |
+| 64 B round trip p50, us | 0.98 [0.95-1.01] |
+| 64 B round trip p99, us | 2.84 [1.26-3.31] |
+
+=== pair 4 before load 66.87
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 24.47 [22.47-30.30] |
+| 1 flow, sender thread + NIC thread, Gbps | 13.09 [7.37-18.73] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 10.87 [8.18-12.15] |
+| 64 B round trip p50, us | 0.88 [0.68-1.01] |
+| 64 B round trip p99, us | 1.77 [0.91-4.72] |
+
+=== pair 4 after load 66.87
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 28.02 [22.46-34.84] |
+| 1 flow, sender thread + NIC thread, Gbps | 20.42 [2.24-26.10] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.71 [4.28-14.35] |
+| 64 B round trip p50, us | 0.99 [0.96-1.04] |
+| 64 B round trip p99, us | 2.81 [2.61-3.00] |
+
+=== pair 5 before load 67.37
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 24.45 [16.16-32.34] |
+| 1 flow, sender thread + NIC thread, Gbps | 17.09 [15.65-25.68] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.82 [8.74-12.28] |
+| 64 B round trip p50, us | 0.98 [0.95-1.03] |
+| 64 B round trip p99, us | 2.90 [1.63-4.14] |
+
+=== pair 5 after load 64.77
+## 6. NetStack TX Path (tcp_send -> tx_queue -> drain_tx_batch, 16 KiB writes, 1460 B MSS, 7 reps: median [min-max])
+| Case | Result |
+|---|---:|
+| 1 flow, 1 thread (send + pump), Gbps | 33.65 [30.14-35.12] |
+| 1 flow, sender thread + NIC thread, Gbps | 17.73 [15.59-20.40] |
+| 8 flows, 8 sender threads + NIC thread, Gbps | 9.95 [4.22-13.97] |
+| 64 B round trip p50, us | 0.99 [0.90-1.04] |
+| 64 B round trip p99, us | 2.81 [1.69-3.57] |
+```
