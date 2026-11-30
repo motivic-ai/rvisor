@@ -1,4 +1,4 @@
-//! `futex(2)` — `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`REQUEUE`/`CMP_REQUEUE`
+//! `futex(2)` — `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`
 //! over `rvisor-kernel-task`'s sharded futex table.
 //!
 //! - Every futex is keyed by `(address space, uaddr)`. `FUTEX_PRIVATE_FLAG` is
@@ -19,20 +19,23 @@
 //! - `FUTEX_CMP_REQUEUE` compares the word while the address space's active map
 //!   is held shared (it never blocks), so a concurrent CoW break cannot make it
 //!   compare a stale copy.
-//! - `FUTEX_WAKE_OP` and the PI operations return `ENOSYS`.
+//! - The PI operations return `ENOSYS`.
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::arm64::syscall::SYS_FUTEX as SYS_FUTEX_ARM64;
 use rvisor_kernel_arch::x86_64::syscall::SYS_FUTEX as SYS_FUTEX_X86_64;
+use rvisor_kernel_core::Access;
 use rvisor_kernel_core::kind::AddressSpace;
-use rvisor_kernel_mm::ResolvedGuestWord;
+use rvisor_kernel_mm::{FaultError, ResolvedGuestWord};
 use rvisor_kernel_table::Handle;
 use rvisor_kernel_task::{
     ClockId, Deadline, FUTEX_BITSET_MATCH_ANY, FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK,
-    FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, FutexError, FutexKey, FutexMemError, GuestFutexMemory, timespec_to_nanos,
+    FUTEX_CMP_REQUEUE, FUTEX_OP_CMP_GE, FUTEX_OP_XOR, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+    FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, FutexError, FutexKey, FutexMemError,
+    GuestFutexMemory, timespec_to_nanos,
 };
 
+use crate::ctx::{GuestU32Cas, GuestU32Reader};
 use crate::signal::restart_record_matches;
 use crate::{GuestMm, RestartKind, SyscallArgs, SyscallCtx, SyscallOutcome};
 
@@ -86,6 +89,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             timeout_or_val2 as u32,
             Some(val3),
         ),
+        FUTEX_WAKE_OP => wake_op(ctx, uaddr, uaddr2, val, timeout_or_val2 as u32, val3),
         _ => Errno::ENOSYS.into(),
     }
 }
@@ -146,6 +150,43 @@ impl GuestFutexMemory for HeldActiveWord<'_> {
         _desired: u32,
     ) -> Result<Result<u32, u32>, FutexMemError> {
         Err(FutexMemError::Fault)
+    }
+}
+
+/// Non-faulting atomic read/CAS view over a pre-resolved writable guest `u32` word.
+struct WritableActiveWord<'a> {
+    load: &'a GuestU32Reader<'a>,
+    cas: &'a GuestU32Cas<'a>,
+    uaddr: u64,
+}
+
+impl GuestFutexMemory for WritableActiveWord<'_> {
+    fn load_u32_nonfaulting(&self, uaddr: u64) -> Result<u32, FutexMemError> {
+        if uaddr != self.uaddr {
+            return Err(FutexMemError::WouldFault);
+        }
+        (self.load)(uaddr).ok_or(FutexMemError::WouldFault)
+    }
+
+    fn cmpxchg_u32_nonfaulting(
+        &self,
+        uaddr: u64,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, FutexMemError> {
+        if uaddr != self.uaddr {
+            return Err(FutexMemError::WouldFault);
+        }
+        (self.cas)(uaddr, expected, desired).ok_or(FutexMemError::WouldFault)
+    }
+}
+
+#[inline]
+fn fault_err_to_errno(err: FaultError) -> Errno {
+    match err {
+        FaultError::SigSegv { .. } | FaultError::SigBus { .. } => Errno::EFAULT,
+        FaultError::OutOfMemory => Errno::ENOMEM,
+        _ => Errno::EINVAL,
     }
 }
 
@@ -384,6 +425,72 @@ fn requeue(
                 let mut buf = [0u8; 4];
                 if let Err(err) = ctx.copy_in(uaddr, &mut buf) {
                     return err.into();
+                }
+            }
+            Err(err) => return err.to_errno().into(),
+        }
+    }
+    Errno::EAGAIN.into()
+}
+
+/// `FUTEX_WAKE_OP`: atomically apply `val3`'s op to `*uaddr2`, wake up to `val`
+/// waiters on `uaddr`, and if `cmp(oldval, cmparg)` holds also wake up to `val2`
+/// waiters on `uaddr2`.
+fn wake_op(
+    ctx: &mut SyscallCtx<'_>,
+    uaddr: u64,
+    uaddr2: u64,
+    val: u32,
+    val2: u32,
+    val3: u32,
+) -> SyscallOutcome {
+    if (uaddr & 3) != 0 || (uaddr2 & 3) != 0 {
+        return Errno::EINVAL.into();
+    }
+    let op = (val3 >> 28) & 0x7;
+    let cmp = (val3 >> 24) & 0xf;
+    if op > FUTEX_OP_XOR || cmp > FUTEX_OP_CMP_GE {
+        return Errno::ENOSYS.into();
+    }
+    // Linux wakes one waiter even when `val <= 0` or `val2 <= 0`.
+    let n1 = if (val as i32) <= 0 { 1 } else { val };
+    let n2 = if (val2 as i32) <= 0 { 1 } else { val2 };
+    let key1 = private_key(ctx, uaddr);
+    let key2 = private_key(ctx, uaddr2);
+    let futex = ctx.tasks.futex_table();
+
+    for _ in 0..MAX_RESOLVE_ROUNDS {
+        let mut res = None;
+        match ctx
+            .mm
+            .with_writable_u32_word(ctx.address_space, uaddr2, &mut |load, cas| {
+                let mem = WritableActiveWord {
+                    load,
+                    cas,
+                    uaddr: uaddr2,
+                };
+                res = Some(futex.futex_wake_op_at(
+                    ctx.tasks, key1, key2, uaddr2, n1, n2, val3, &mem,
+                ));
+            }) {
+            Ok(true) => match res.expect("callback ran") {
+                Ok(woken) => return SyscallOutcome::Return(u64::from(woken)),
+                Err(FutexError::WouldFault(_)) => {
+                    if let Err(err) = ctx
+                        .mm
+                        .handle_fault(ctx.address_space, uaddr2, Access::WRITE)
+                    {
+                        return fault_err_to_errno(err).into();
+                    }
+                }
+                Err(err) => return err.to_errno().into(),
+            },
+            Ok(false) => {
+                if let Err(err) = ctx
+                    .mm
+                    .handle_fault(ctx.address_space, uaddr2, Access::WRITE)
+                {
+                    return fault_err_to_errno(err).into();
                 }
             }
             Err(err) => return err.to_errno().into(),

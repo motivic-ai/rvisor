@@ -318,6 +318,9 @@ pub struct CaptureOptions {
     pub gpu_meta: Option<GpuSnapshotMeta>,
     /// Optional [`BlobProfile`] guiding `Full` snapshot hot-first contiguous layout.
     pub layout_profile: Option<BlobProfile>,
+    /// Optional serialized `/run/rvisor` guestfs state (`GuestFsSnapshotState` bytes)
+    /// persisted in `SnapshotManifest::guestfs_state` (Issue #659).
+    pub guestfs_state: Option<Vec<u8>>,
     /// Optional guest-visible CPU feature descriptor recorded in
     /// [`SnapshotManifest::guest_cpu`] (Issue #457 / #960).
     pub guest_cpu: Option<GuestCpuFeatures>,
@@ -344,6 +347,7 @@ impl CaptureOptions {
             fs_roots: Vec::new(),
             gpu_meta: None,
             layout_profile: None,
+            guestfs_state: None,
             guest_cpu: None,
         }
     }
@@ -556,6 +560,11 @@ impl FrozenSnapshot {
         self.mem_guard.hold.held_slice_count()
     }
 
+    /// Attach or replace serialized `/run/rvisor` guestfs state captured at STW time.
+    pub fn set_guestfs_state(&mut self, guestfs_state: Option<Vec<u8>>) {
+        self.options.guestfs_state = guestfs_state;
+    }
+
     /// Stop-the-world pause duration in nanoseconds.
     #[inline]
     pub fn stw_pause_ns(&self) -> u64 {
@@ -750,6 +759,7 @@ impl FrozenSnapshot {
             transient_secrets,
             live_tasks,
             guest_cpu: options.guest_cpu,
+            guestfs_state: options.guestfs_state,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;

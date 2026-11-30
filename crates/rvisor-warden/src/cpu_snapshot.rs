@@ -165,6 +165,7 @@ mod tests {
             transient_secrets: None,
             live_tasks: Vec::new(),
             guest_cpu,
+            guestfs_state: None,
         }
     }
 

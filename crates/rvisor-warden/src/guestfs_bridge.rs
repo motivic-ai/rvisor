@@ -9,14 +9,15 @@
 //!   transactions, coalesces concurrently queued snapshot requests into a single
 //!   [`LiveSnapshotter::snapshot_live`] call, and resolves each still-pending transaction with
 //!   the committed manifest `BlobId` (or structured error).
-//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so live `maintenance` notices
-//!   automatically queue catchable signals registered via `/run/rvisor/signal` using
-//!   [`TaskTables::queue_group_signal`] and kick the target thread group's vCPUs.
-//!   The sink is also installed before `record_resume()` / `on_clone_restore()` on restore;
-//!   persisting `/run/rvisor/signal` registrations (along with open `/run/rvisor/*` FDs and
-//!   holds) across snapshot/restore so `resumed`/`cloned` transitions auto-deliver them is
-//!   tracked in issue #659.
+//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so `resumed`, `cloned`,
+//!   and `maintenance` events automatically queue catchable signals registered via
+//!   `/run/rvisor/signal` using [`TaskTables::queue_group_signal`] and kick the target
+//!   thread group's vCPUs.
+//!   `/run/rvisor/*` open FDs, signal registrations, active holds, and pending
+//!   transactions are persisted in `SnapshotManifest::guestfs_state` across restore/clone
+//!   (Issue #659).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
@@ -92,26 +93,37 @@ struct SnapshotTxJob {
     mode: SnapshotMode,
 }
 
+#[derive(Default)]
+struct ReplayDedup {
+    replay_started: bool,
+    replay_done: bool,
+    claimed_by_submit: HashSet<u64>,
+    claimed_by_replay: HashSet<u64>,
+}
+
 /// Non-blocking [`GuestTxBackend`] bridging `/run/rvisor/snapshot` and `/run/rvisor/fork`
 /// onto a dedicated worker thread outside guest vCPU quiescence registration.
 ///
-/// # Snapshot / Restore Limitation (tracked in #659)
-///
 /// Open `/run/rvisor/*` FDs (including in-flight `/run/rvisor/snapshot` transaction FDs),
-/// `/run/rvisor/signal` registrations, and `/run/rvisor/hold` registrations are not yet
-/// serialized across snapshot/restore. A restored sandbox starts with a fresh `GuestFs`
-/// and only its base console FDs (0/1/2), so pre-snapshot guestfs FD numbers return
-/// `EBADF` in the restored guest until #659 lands.
+/// `/run/rvisor/signal` registrations, and `/run/rvisor/hold` records are serialized into
+/// `SnapshotManifest::guestfs_state` and restored at their original FD numbers on
+/// resume/clone (Issue #659).
 pub struct WardenGuestTxBackend {
     tx: Mutex<Option<mpsc::SyncSender<SnapshotTxJob>>>,
     shutdown: Arc<AtomicBool>,
     fork_handler: RwLock<Option<ForkTxHandler>>,
     last_manifest_id: Arc<Mutex<Option<BlobId>>>,
+    replay_dedup: Mutex<ReplayDedup>,
 }
 
 impl WardenGuestTxBackend {
     /// Construct a [`WardenGuestTxBackend`] and spawn its dedicated non-registered
     /// snapshot worker thread (`warden-guestfs-tx`).
+    ///
+    /// Callers that install the returned backend via `GuestFs::set_tx_backend` should
+    /// invoke [`Self::dispatch_pending`] once immediately afterward so pre-existing
+    /// pending transactions are dispatched and replay deduplication bookkeeping is
+    /// finalized.
     pub fn spawn(
         guestfs: Weak<GuestFs>,
         snapshotter: LiveSnapshotter,
@@ -150,6 +162,7 @@ impl WardenGuestTxBackend {
             shutdown: Arc::clone(&shutdown),
             fork_handler: RwLock::new(fork_handler),
             last_manifest_id: Arc::clone(&last_manifest_id),
+            replay_dedup: Mutex::new(ReplayDedup::default()),
         });
         let handle = WardenGuestTxHandle {
             guestfs,
@@ -172,16 +185,63 @@ impl WardenGuestTxBackend {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Dispatch any transactions that were already submitted to `guestfs` before this
+    /// backend was installed (for example under the default `PendingTxBackend` between
+    /// sandbox launch and `RunningSandbox::attach_snapshot_tx_backend`).
+    ///
+    /// Coordinates with [`GuestTxBackend::submit`] via `replay_dedup` so a transaction
+    /// submitted concurrently with `GuestFs::set_tx_backend` is dispatched at most once.
+    ///
+    /// Strictly one-shot: subsequent calls on the same backend are no-ops.
+    pub fn dispatch_pending(&self, guestfs: &GuestFs) {
+        {
+            let mut dedup = self.replay_dedup.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::replace(&mut dedup.replay_started, true) {
+                return;
+            }
+        }
+        let pending = guestfs.pending_transactions();
+        for tx in pending {
+            let claimed = {
+                let mut dedup = self.replay_dedup.lock().unwrap_or_else(|e| e.into_inner());
+                if dedup.claimed_by_submit.contains(&tx.tx_gen) {
+                    false
+                } else {
+                    dedup.claimed_by_replay.insert(tx.tx_gen)
+                }
+            };
+            if !claimed {
+                continue;
+            }
+            let submission = TxSubmission {
+                open_id: tx.open_id,
+                tx_gen: tx.tx_gen,
+                sandbox_epoch: tx.submitted_epoch,
+                request: tx.request,
+            };
+            match self.dispatch_submission(submission) {
+                Ok(TxOutcome::Pending) => {}
+                Ok(TxOutcome::Ready(resp)) => {
+                    let _ = guestfs.complete_transaction(tx.tx_gen, resp);
+                }
+                Err(errno) => {
+                    let _ = guestfs.fail_transaction(tx.tx_gen, errno);
+                }
+            }
+        }
+        let mut dedup = self.replay_dedup.lock().unwrap_or_else(|e| e.into_inner());
+        dedup.claimed_by_submit.clear();
+        dedup.replay_done = true;
+    }
+
     /// Signal the worker to stop accepting new transactions and close its channel.
     fn begin_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.take();
     }
-}
 
-impl GuestTxBackend for WardenGuestTxBackend {
-    fn submit(&self, submission: TxSubmission) -> Result<TxOutcome, Errno> {
+    fn dispatch_submission(&self, submission: TxSubmission) -> Result<TxOutcome, Errno> {
         match &submission.request {
             TxRequest::Fork(_) => {
                 let handler = self
@@ -216,6 +276,21 @@ impl GuestTxBackend for WardenGuestTxBackend {
                 }
             }
         }
+    }
+}
+
+impl GuestTxBackend for WardenGuestTxBackend {
+    fn submit(&self, submission: TxSubmission) -> Result<TxOutcome, Errno> {
+        {
+            let mut dedup = self.replay_dedup.lock().unwrap_or_else(|e| e.into_inner());
+            if dedup.claimed_by_replay.remove(&submission.tx_gen) {
+                return Ok(TxOutcome::Pending);
+            }
+            if !dedup.replay_done {
+                dedup.claimed_by_submit.insert(submission.tx_gen);
+            }
+        }
+        self.dispatch_submission(submission)
     }
 }
 

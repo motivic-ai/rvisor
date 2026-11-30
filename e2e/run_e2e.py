@@ -78,6 +78,40 @@ if _SDK_SRC not in sys.path and os.path.isdir(_SDK_SRC):
 
 from rvisor import resolve_api_key, resolve_api_url, resolve_data_url, rvisor  # noqa: E402
 
+# Monotonic binary version tag matching `rvisor_protocol::BINARY_VERSION_TAG`.
+_BINARY_VERSION = "v1"
+
+
+def _http_request(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    api_key: str | None = None,
+    json_body: Mapping[str, Any] | None = None,
+    accept: str = "application/json",
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], str]:
+    """Perform a single HTTP/1.1 request and return `(status, lowercased_headers, body_text)`."""
+    parts = urlsplit(base_url)
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parts.hostname, parts.port, timeout=timeout)
+    headers: dict[str, str] = {"Accept": accept}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    body_bytes: bytes | None = None
+    if json_body is not None:
+        body_bytes = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        conn.request(method, path, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, raw
+    finally:
+        conn.close()
+
 
 @dataclass
 class CaseResult:
@@ -2062,7 +2096,273 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                         except rvisor.RvisorError:
                             pass
 
+        def case_version_endpoint_and_binary_version_header() -> str:
+            status, headers, body = _http_request(api_url, "GET", "/v1/version")
+            if status == 404:
+                raise rvisor.UnsupportedOperationError(
+                    501,
+                    "control plane does not implement /v1/version (HTTP 404)",
+                )
+            if status != 200:
+                raise AssertionError(f"GET /v1/version expected 200, got {status}: {body}")
+            hdr_ver = headers.get("x-rvisor-binary-version")
+            if hdr_ver != _BINARY_VERSION:
+                raise AssertionError(
+                    f"X-Rvisor-Binary-Version header mismatch: expected {_BINARY_VERSION!r}, got {hdr_ver!r}"
+                )
+            data = json.loads(body)
+            if data.get("binary_version") != 1:
+                raise AssertionError(f"/v1/version binary_version expected 1, got {data!r}")
+            tag_val = data.get("binary_version_tag") or data.get("version_tag")
+            if tag_val != _BINARY_VERSION:
+                raise AssertionError(f"/v1/version tag expected {_BINARY_VERSION!r}, got {data!r}")
+
+            hz_status, hz_headers, _ = _http_request(api_url, "GET", "/healthz", accept="text/plain")
+            if hz_status != 200 or hz_headers.get("x-rvisor-binary-version") != _BINARY_VERSION:
+                raise AssertionError(
+                    f"GET /healthz header check failed: status={hz_status}, hdr={hz_headers.get('x-rvisor-binary-version')!r}"
+                )
+            return f"version=1, tag={tag_val}, header={hdr_ver}"
+
+        def case_sandbox_constraints_and_attach_ticket() -> str:
+            api_key = resolve_api_key()
+            host_arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+            create_payload: dict[str, Any] = {
+                "request_id": secrets.token_hex(16),
+                "arch": host_arch,
+                "os": "linux",
+                "region": "us-west",
+                "vcpus": 0.25,
+                "vcpus_limit": 0.5,
+                "ram_mib": 256,
+                "ram_mib_limit": 512,
+                "disk_mib": 10240,
+                "sensitive": False,
+            }
+            status, headers, body = _http_request(
+                api_url,
+                "POST",
+                "/v1/sandboxes",
+                api_key=api_key,
+                json_body=create_payload,
+            )
+            if status == 404:
+                raise rvisor.UnsupportedOperationError(
+                    501,
+                    "control plane does not implement POST /v1/sandboxes (HTTP 404)",
+                )
+            if status not in (200, 201):
+                raise AssertionError(
+                    f"POST /v1/sandboxes with #794 constraints expected 201, got {status}: {body}"
+                )
+            created = json.loads(body)
+            job_id = created.get("job_id")
+            if not isinstance(job_id, str) or not job_id:
+                raise AssertionError(f"POST /v1/sandboxes missing job_id: {created!r}")
+
+            try:
+                # Wait briefly for placement so attach-ticket hits a placed/running sandbox when workers exist.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    g_status, _, g_body = _http_request(
+                        api_url, "GET", f"/v1/sandboxes/{job_id}", api_key=api_key
+                    )
+                    if g_status == 200:
+                        g_data = json.loads(g_body)
+                        if g_data.get("state") in ("placed", "running", "ready", "exited", "stopped"):
+                            break
+                    time.sleep(0.05)
+
+                t_status, _, t_body = _http_request(
+                    api_url,
+                    "POST",
+                    f"/v1/sandboxes/{job_id}/attach-ticket",
+                    api_key=api_key,
+                    json_body={"kind": "pty"},
+                )
+                if t_status == 404:
+                    raise rvisor.UnsupportedOperationError(
+                        501,
+                        "control plane does not implement POST /v1/sandboxes/<id>/attach-ticket (HTTP 404)",
+                    )
+                if t_status == 200:
+                    ticket_data = json.loads(t_body)
+                    for req_key in (
+                        "ticket",
+                        "target_addr",
+                        "target_kind",
+                        "session_id",
+                        "expires_at_unix_ms",
+                        "fallback_attach_url",
+                    ):
+                        if req_key not in ticket_data or not ticket_data[req_key]:
+                            raise AssertionError(
+                                f"attach-ticket 200 response missing {req_key!r}: {ticket_data!r}"
+                            )
+                    if len(str(ticket_data["session_id"])) != 32:
+                        raise AssertionError(f"unexpected attach-ticket session_id: {ticket_data!r}")
+                    if ticket_data["target_kind"] not in ("worker", "edge"):
+                        raise AssertionError(f"unexpected attach-ticket target_kind: {ticket_data!r}")
+                    ticket_note = f"attach_ticket=200({ticket_data['target_kind']})"
+                elif t_status == 501:
+                    err_data = json.loads(t_body)
+                    if err_data.get("error") != "attach_tickets_disabled":
+                        raise AssertionError(f"unexpected 501 from attach-ticket: {err_data!r}")
+                    ticket_note = "attach_ticket=501(attach_tickets_disabled)"
+                elif t_status == 409:
+                    err_data = json.loads(t_body)
+                    if err_data.get("error") != "not_running":
+                        raise AssertionError(f"unexpected 409 from attach-ticket: {err_data!r}")
+                    ticket_note = "attach_ticket=409(not_running)"
+                else:
+                    raise AssertionError(
+                        f"POST /v1/sandboxes/{job_id}/attach-ticket expected 200, 409, or 501, got {t_status}: {t_body}"
+                    )
+            finally:
+                try:
+                    _http_request(
+                        api_url,
+                        "POST",
+                        f"/v1/sandboxes/{job_id}/terminate",
+                        api_key=api_key,
+                        json_body={"grace_ms": 1000},
+                    )
+                except Exception:
+                    pass
+            hdr_ver = headers.get("x-rvisor-binary-version", "n/a")
+            return f"job_id={job_id}, arch={host_arch}, {ticket_note}, header={hdr_ver}"
+
+        def case_workflows_control_plane_crud_and_run() -> str:
+            wf_name = f"e2e-wf-{tag}"
+            with rvisor.Client() as client:
+                created_ok = False
+                deleted_ok = False
+                try:
+                    try:
+                        created = client.create_workflow(
+                            wf_name,
+                            description="e2e phase2 workflow",
+                            steps=["prepare", "finish"],
+                            max_retries=2,
+                            timeout_ms=30_000,
+                            enabled=True,
+                        )
+                    except rvisor.NotFoundError as exc:
+                        raise rvisor.UnsupportedOperationError(
+                            501,
+                            f"control plane does not implement /v1/workflows (HTTP 404: {exc.message})",
+                        ) from exc
+                    created_ok = True
+                    if created.name != wf_name or list(created.steps) != ["prepare", "finish"]:
+                        raise AssertionError(f"unexpected created workflow: {created}")
+
+                    fetched = client.get_workflow(wf_name)
+                    if fetched.name != wf_name:
+                        raise AssertionError(f"get_workflow mismatch: {fetched}")
+
+                    listed = client.list_workflows()
+                    if wf_name not in {w.name for w in listed.workflows}:
+                        raise AssertionError(f"{wf_name} missing from GET /v1/workflows")
+
+                    patched = client.patch_workflow(
+                        wf_name,
+                        description="e2e phase2 workflow updated",
+                        max_retries=3,
+                    )
+                    if patched.max_retries != 3:
+                        raise AssertionError(f"patch_workflow mismatch: {patched}")
+
+                    idem_key = f"e2e-idem-{tag}"
+                    run = client.start_workflow_run(wf_name, idempotency_key=idem_key)
+                    run_dup = client.start_workflow_run(wf_name, idempotency_key=idem_key)
+                    if run.run_id != run_dup.run_id:
+                        raise AssertionError(
+                            f"start_workflow_run idempotency mismatch: {run.run_id} != {run_dup.run_id}"
+                        )
+
+                    step_resp = client.record_workflow_step(
+                        wf_name,
+                        run.run_id,
+                        "prepare",
+                        status="succeeded",
+                        output_digest="b" * 64,
+                        complete_run="succeeded",
+                    )
+                    if step_resp.run_status.value != "succeeded":
+                        raise AssertionError(f"unexpected workflow run status after step: {step_resp}")
+
+                    got_run = client.get_workflow_run(wf_name, run.run_id)
+                    if got_run.run_id != run.run_id or got_run.status.value != "succeeded":
+                        raise AssertionError(f"get_workflow_run mismatch: {got_run}")
+
+                    runs = client.list_workflow_runs(wf_name)
+                    if run.run_id not in {r.run_id for r in runs.runs}:
+                        raise AssertionError(f"{run.run_id} missing from list_workflow_runs")
+
+                    del_resp = client.delete_workflow(wf_name)
+                    if not del_resp.deleted:
+                        raise AssertionError(f"delete_workflow returned deleted=False: {del_resp}")
+                    deleted_ok = True
+                    return f"name={wf_name}, run_id={run.run_id}, idem+step+delete=ok"
+                finally:
+                    if created_ok and not deleted_ok:
+                        try:
+                            client.delete_workflow(wf_name)
+                        except rvisor.RvisorError:
+                            pass
+
+        def case_bare_runtime_admin_only_enforcement() -> str:
+            tid = 40000 + secrets.randbelow(50000)
+            with rvisor.Client() as client:
+                try:
+                    tenant = client.create_tenant(
+                        tid,
+                        name=f"e2e-bare-check-{tag}",
+                        issue_key=True,
+                    )
+                except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
+                    raise rvisor.UnsupportedOperationError(
+                        501,
+                        f"control plane does not implement /v1/tenants for bare-runtime check: {exc}",
+                    ) from exc
+
+            status, headers, body = _http_request(
+                api_url,
+                "POST",
+                "/v1/sandboxes",
+                api_key=tenant.api_key,
+                json_body={"request_id": secrets.token_hex(16), "runtime": "bare"},
+            )
+            if status in (200, 201) and not resolve_api_key() and "x-rvisor-binary-version" not in headers:
+                try:
+                    created_id = json.loads(body).get("job_id")
+                    if created_id:
+                        _http_request(
+                            api_url,
+                            "POST",
+                            f"/v1/sandboxes/{created_id}/terminate",
+                            json_body={"grace_ms": 1000},
+                        )
+                except Exception:
+                    pass
+                raise rvisor.UnsupportedOperationError(
+                    501,
+                    "unauthenticated mock server does not enforce bare-runtime restriction",
+                )
+            if status != 403:
+                raise AssertionError(
+                    f"non-admin POST /v1/sandboxes runtime='bare' expected 403, got {status}: {body}"
+                )
+            data = json.loads(body)
+            if data.get("error") != "forbidden_runtime":
+                raise AssertionError(f"expected error='forbidden_runtime', got {data!r}")
+            return f"tenant_id={tenant.tenant_id}, non_admin_bare=403(forbidden_runtime)"
+
         for name, fn in [
+            ("version_endpoint_and_binary_version_header", case_version_endpoint_and_binary_version_header),
+            ("sandbox_constraints_and_attach_ticket", case_sandbox_constraints_and_attach_ticket),
+            ("workflows_control_plane_crud_and_run", case_workflows_control_plane_crud_and_run),
+            ("bare_runtime_admin_only_enforcement", case_bare_runtime_admin_only_enforcement),
             ("functions_control_plane_crud", case_functions_control_plane_crud),
             ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
         ]:
@@ -2201,7 +2501,7 @@ def _ms_stats(vals: list[float]) -> dict[str, float]:
     return {"n": len(s), "min": round(s[0], 3), "p50": round(_percentile(s, 50), 3), "max": round(s[-1], 3)}
 
 
-_CLIENT_ENV_KEYS = ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_SPEC_DIGEST")
+_CLIENT_ENV_KEYS = ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_RPC_URL", "RVISOR_SPEC_DIGEST")
 
 
 def _read_client_env(path: str) -> dict[str, str]:
@@ -3222,11 +3522,12 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.pop("RVISOR_API_KEY_FILE", None)
         if api_url:
             os.environ["RVISOR_API_URL"] = api_url
+        rpc_url = args.rpc_url or client_env.get("RVISOR_RPC_URL")
         if remote_flags:
-            # Only an explicit --rpc-url moves the lifecycle calls (and the key) onto RVRP.
+            # Propagate explicit --rpc-url or RVISOR_RPC_URL from --client-env.
             os.environ.pop("RVISOR_RPC_URL", None)
-            if args.rpc_url:
-                os.environ["RVISOR_RPC_URL"] = args.rpc_url
+            if rpc_url:
+                os.environ["RVISOR_RPC_URL"] = rpc_url
         if args.api_key_file:
             os.environ.pop("RVISOR_API_KEY", None)
             os.environ["RVISOR_API_KEY_FILE"] = os.path.abspath(args.api_key_file)
@@ -3377,7 +3678,9 @@ def main(argv: list[str] | None = None) -> int:
         failed = sum(1 for r in all_results if r.status == "fail")
 
         report: dict[str, Any] = {
+            "binary_version": _BINARY_VERSION,
             "environment": {
+                "binary_version": _BINARY_VERSION,
                 "python": platform.python_version(),
                 "system": platform.system(),
                 "release": platform.release(),
@@ -3420,7 +3723,7 @@ def main(argv: list[str] | None = None) -> int:
                 else f"self_test={args.self_test}"
             )
             print(
-                f"=== rvisor e2e ({env['system']} {env['release']} {env['machine']}, "
+                f"=== rvisor e2e ({_BINARY_VERSION}, {env['system']} {env['release']} {env['machine']}, "
                 f"Python {env['python']}, {mode_tag}) ==="
             )
             for r in all_results:
