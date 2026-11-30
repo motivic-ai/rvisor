@@ -10,6 +10,7 @@ readme.workspace = true
 [dependencies]
 rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
+rvisor-infra-registry = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
