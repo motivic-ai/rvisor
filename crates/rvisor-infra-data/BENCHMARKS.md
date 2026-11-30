@@ -1216,6 +1216,227 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 257.75s
 ```
 
+## WAL Group Commit on a Rented NVMe Disk: Thread Committer vs Leader/Follower (issue 473: leader ahead at 1 client, thread ahead at 16 clients; which committer `main` carries is not decided)
+
+- **Commit:** `00f8b00`, the commit where both committers are selectable (see the section above). The orchestrator ran, from a clean checkout:
+  ```sh
+  git checkout -q 00f8b00
+  for i in 1 2 3; do timeout 900 cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1 bench_5; echo "step=committers-$i exit=$?"; done
+  ```
+  with `TMPDIR` on the NVMe, so every server's state directory and Valkey's AOF are on it. Each trial `1 passed; 0 failed`, every step exit 0. It ran right after the three comparator trials at `bf6e6b7` recorded in `COMPARATOR_BENCHMARKS.md`, "Rented NVMe run after the group-commit change".
+- **Toolchain, profile:** `rustc 1.100.0`, release.
+- **Machine:** one rented x86-64 virtual machine, 4 vCPUs (Intel Xeon Platinum 8375C), 15 GiB, one local NVMe disk of 220.7 GiB (instance storage, non-rotational; ext4, `noatime`), Ubuntu 24.04.5, kernel `7.0.0-1018-aws`. Nothing else ran on it. Valkey 7.2.14, `appendfsync=always`.
+- **Run order:** this run predates the order rotation. At `00f8b00` every row runs buffered, thread, leader, Valkey in that fixed order, so the thread committer always runs directly before leader/follower and leader/follower directly before Valkey. `bench_5_durable_writes` now runs row `r` of trial `t` in order `k = t + r` (`t` is `RVISOR_BENCH_TRIAL`): the servers rotated by `k % n`, in reverse direction on alternate blocks of `n`. With `n = 3` servers on `main`, 3 consecutive trials balance which server runs first in every row, and 6 consecutive trials also balance which server directly precedes which (all 6 orders once per row); 3 trials cannot balance both. With `RVISOR_BENCH_TRIAL` unset, `t` comes from the clock and is printed with the output, but trials started seconds apart get arbitrary rather than consecutive `t`, so a multi-trial run must set it: `for i in 1 2 3; do RVISOR_BENCH_TRIAL=$i timeout 900 cargo test --release -p rvisor-infra-data --test comparator_bench -- --ignored --nocapture --test-threads=1 bench_5; done`. That code has not been run on any machine yet.
+
+### NVMe, 3 trials, min-max
+
+| row | buffered /s | thread /s | leader /s | Valkey /s | thread p50 us | leader p50 us | Valkey p50 us | leader/thread (same trial) | throughput; p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| CounterAdd 1c P=1 | 47,396-47,931 | 6,668-6,778 | 7,152-7,420 | 7,077-7,315 | 144.6-147.3 | 132.3-137.6 | 135.0-141.7 | 1.07x-1.11x | leader ahead, disjoint; p50 leader lower, disjoint |
+| CounterAdd 1c P=16 | 524,811-574,577 | 102,155-103,940 | 111,752-112,792 | 100,564-103,175 | 150.6-153.0 | 138.8-140.4 | 148.0-152.1 | 1.08x-1.10x | leader ahead, disjoint; p50 leader lower, disjoint |
+| DictPut 1c P=1 | 44,240-46,618 | 6,475-6,591 | 7,112-7,465 | 6,946-7,240 | 147.2-152.7 | 130.4-138.0 | 134.6-142.6 | 1.08x-1.14x | leader ahead, disjoint; p50 leader lower, disjoint |
+| DictPut 1c B=64 | 1,390,023-1,529,320 | 301,442-303,807 | 323,296-325,593 | 311,637-327,314 | 207.6-209.8 | 194.5-196.6 | 193.3-205.0 | 1.07x-1.08x | leader ahead, disjoint; p50 leader lower, disjoint |
+| Lock 1c | 13,811-16,028 | 3,001-3,168 | 3,416-3,479 | 3,272-3,328 | 310.9-330.3 | 283.0-288.8 | 294.6-301.3 | 1.09x-1.14x | leader ahead, disjoint; p50 leader lower, disjoint |
+| CounterAdd 16c P=1 | 180,909-193,117 | 54,826-55,420 | 52,216-53,171 | 56,195-56,298 | 283.2-286.5 | 290.0-294.1 | 260.3-261.0 | 0.95x-0.96x | thread ahead, disjoint; p50 thread lower, disjoint |
+| CounterAdd 16c P=16 | 1,533,429-1,651,433 | 639,866-649,257 | 618,208-637,222 | 472,193-475,943 | 389.7-398.1 | 364.1-368.8 | 486.6-490.4 | 0.95x-1.00x | thread ahead, disjoint; p50 leader lower, disjoint |
+| DictPut 16c P=1 | 161,176-168,815 | 50,705-51,940 | 48,554-49,218 | 51,813-52,485 | 303.0-311.0 | 315.2-316.0 | 281.8-284.3 | 0.93x-0.97x | thread ahead, disjoint; p50 thread lower, disjoint |
+| DictPut 16c B=64 | 2,169,809-2,189,891 | 1,271,470-1,296,539 | 1,172,575-1,189,189 | 1,392,755-1,423,769 | 777.9-785.3 | 867.7-877.7 | 641.6-654.0 | 0.92x-0.93x | thread ahead, disjoint; p50 thread lower, disjoint |
+| Lock 16c | 57,841-66,115 | 24,446-24,841 | 21,255-21,825 | 17,062-17,211 | 641.1-650.6 | 674.8-691.7 | 874.6-882.1 | 0.86x-0.88x | thread ahead, disjoint; p50 thread lower, disjoint |
+
+Against Valkey in the same trials (throughput ratio):
+
+| row | leader/Valkey | thread/Valkey |
+|---|---:|---:|
+| CounterAdd 1c P=1 | 0.99x-1.04x | 0.92x-0.96x |
+| CounterAdd 1c P=16 | 1.08x-1.12x | 1.00x-1.03x |
+| DictPut 1c P=1 | 0.99x-1.07x | 0.89x-0.95x |
+| DictPut 1c B=64 | 0.99x-1.04x | 0.93x-0.97x |
+| Lock 1c | 1.04x-1.05x | 0.92x-0.95x |
+| CounterAdd 16c P=1 | 0.93x-0.94x | 0.97x-0.99x |
+| CounterAdd 16c P=16 | 1.30x-1.35x | 1.35x-1.37x |
+| DictPut 16c P=1 | 0.93x-0.95x | 0.97x-1.00x |
+| DictPut 16c B=64 | 0.84x-0.84x | 0.90x-0.91x |
+| Lock 16c | 1.24x-1.27x | 1.43x-1.44x |
+
+### What was decided
+
+- **Which committer `main` should carry: nothing is decided.** On NVMe, leader/follower gains 7-14% throughput at 1 client. At 16 clients it costs 3-14% throughput on four of the five rows (0-5% on `CounterAdd 16c P=16`) and has 1.18-1.50x the p99 on four of the five (not `DictPut 16c B=64`). `main` carries leader/follower as an interim trade. The candidates for concurrent writers are being built on branch `data-commit-hybrid` for another rented run.
+- **Thread committer against leader/follower on a real disk, row by row:** neither wins everywhere. With 1 client, leader/follower is ahead on all 5 rows with disjoint spreads on throughput (1.07-1.14x in the same trial) and p50 (9-42 us lower in the same trial); its same-trial p99 is lower on 4 of the 5 (`CounterAdd 1c P=16`: 0.95-1.01x). With 16 clients, the thread committer is ahead on all 5 rows with disjoint throughput spreads (leader/thread 0.86-1.00x), with the lower p50 on 4 of them (all but `CounterAdd 16c P=16`) and the lower p99 on 4 of them (all but `DictPut 16c B=64`, 0.74-1.08x; on the other four the leader's p99 is 1.18-1.50x the thread's in the same trial, for example `Lock 16c` 1101.5-1156.0 against 767.9-772.0 us). This is the first disk on which the 16-client rows separate; on tmpfs (above) no row had the thread committer ahead, and on the WSL2 disk every row overlapped.
+- **The two 16-client rows the review of PR 461 flagged on the WSL2 disk** (`Lock 16c`, `CounterAdd 16c P=1`) lean the same way here and are now disjoint: `Lock 16c` leader/thread 0.86-0.88x, p50 674.8-691.7 against 641.1-650.6 us; `CounterAdd 16c P=1` 0.95-0.96x, p50 290.0-294.1 against 283.2-286.5 us.
+- **Against Valkey `appendfsync=always`:** the single-client gap is closed by leader/follower (every 1-client row 0.99x or better; the thread committer is behind Valkey at 0.89-0.97x on four of the five). The 64-key `DictPut` batch row at 16 clients is not: leader 0.84x of Valkey, thread 0.90-0.91x. At 16 clients with one op in flight, leader/follower is 5-7% behind Valkey on `CounterAdd` and `DictPut`, where the thread committer is at 0.97-1.00x.
+- **Caveats, run order:** every row ran in the same fixed order: thread directly before leader, leader directly before Valkey (and, in the comparator trials at `bf6e6b7`, rvisor before Valkey in every section). So both the thread/leader readings and the against-Valkey readings rest on an unbalanced order. On this idle machine the thread and leader spreads at 16 clients are 1-3% wide and the gaps 3-14% on four rows (0-5% on `CounterAdd 16c P=16`); a drift that large in one direction is not ruled out by this run, and the rotation above is for the next one. Two facts from this run are evidence against a pure order effect, not proof: the sign flips between the 1-client rows (leader ahead) and the 16-client rows (thread ahead) under the same order, which a drift in one direction by position would not produce; and the leader-only `[5]` rows at `bf6e6b7`, where the fsync server follows the buffered one rather than the thread committer, overlap this run's leader column on all 10 rows, which suggests that following the thread committer did not move the leader numbers (it says nothing about the thread column).
+- **Caveats, code:** the leader/follower code at `00f8b00` predates `085ec9b` and `96cbfbf`; the leader-only `bench_5` rows at `bf6e6b7`, run on the same machine just before (in `COMPARATOR_BENCHMARKS.md`), overlap this run's leader column on every row (for example `Lock 16c` 21,599-21,897, `DictPut 16c B=64` 1,169,102-1,177,953 keys/s): no measurable change from those two commits. The spreads overlap, and these were two binaries run one after the other, not one run.
+
+### Raw output (`00f8b00`, three trials back to back)
+
+Copied from issue 473. The orchestrator removed cargo's unused-dependency warnings and `Compiling` lines; the six `Finished` lines are omitted here.
+
+```text
+00f8b009 [data] DictPut: no per-key clone or second hash lookup on insert
+     Running tests/comparator_bench.rs (target/release/build/rvisor-infra-data/966ecc0639f9abaa/out/comparator_bench-966ecc0639f9abaa)
+
+running 1 test
+test bench_5_durable_committers ... 
+=== [5] Durable writes: buffered, thread committer, leader committer, Valkey ===
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          47396 ops/s     op p50=   20.5us  p99=    37.1us
+  CounterAdd 1c P=1   rvisor fsync thread                           6712 ops/s     op p50=  146.5us  p99=   177.3us
+  CounterAdd 1c P=1   rvisor fsync leader                           7420 ops/s     op p50=  132.3us  p99=   167.6us
+  INCRBY     1c P=1   valkey appendfsync=always                     7315 ops/s     op p50=  135.0us  p99=   164.2us
+  CounterAdd 1c P=16  rvisor WAL buffered                         574577 ops/s     wave p50=   25.7us  p99=    44.8us
+  CounterAdd 1c P=16  rvisor fsync thread                         102155 ops/s     wave p50=  153.0us  p99=   191.1us
+  CounterAdd 1c P=16  rvisor fsync leader                         112792 ops/s     wave p50=  138.8us  p99=   180.6us
+  INCRBY     1c P=16  valkey appendfsync=always                   100564 ops/s     wave p50=  152.1us  p99=   209.1us
+  DictPut    1c P=1   rvisor WAL buffered                          46618 ops/s     op p50=   20.8us  p99=    38.4us
+  DictPut    1c P=1   rvisor fsync thread                           6591 ops/s     op p50=  147.2us  p99=   208.6us
+  DictPut    1c P=1   rvisor fsync leader                           7112 ops/s     op p50=  138.0us  p99=   184.1us
+  SET        1c P=1   valkey appendfsync=always                     6946 ops/s     op p50=  142.6us  p99=   186.1us
+  DictPut    1c B=64  rvisor WAL buffered                        1390023 keys/s    batch p50=   44.6us  p99=    68.0us
+  DictPut    1c B=64  rvisor fsync thread                         301442 keys/s    batch p50=  209.8us  p99=   243.1us
+  DictPut    1c B=64  rvisor fsync leader                         324704 keys/s    batch p50=  196.6us  p99=   225.8us
+  MSET       1c B=64  valkey appendfsync=always                   316425 keys/s    batch p50=  200.4us  p99=   227.1us
+  Lock       1c       rvisor WAL buffered                          14355 cyc/s     cycle p50=   72.1us  p99=    94.1us
+  Lock       1c       rvisor fsync thread                           3168 cyc/s     cycle p50=  310.9us  p99=   363.6us
+  Lock       1c       rvisor fsync leader                           3465 cyc/s     cycle p50=  283.6us  p99=   332.9us
+  Lock       1c       valkey appendfsync=always                     3328 cyc/s     cycle p50=  294.6us  p99=   345.5us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                        193117 ops/s     op p50=   76.4us  p99=   192.9us
+  CounterAdd 16c P=1   rvisor fsync thread                         54826 ops/s     op p50=  286.5us  p99=   409.0us
+  CounterAdd 16c P=1   rvisor fsync leader                         52216 ops/s     op p50=  294.1us  p99=   528.7us
+  INCRBY     16c P=1   valkey appendfsync=always                   56260 ops/s     op p50=  260.3us  p99=   511.7us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1651433 ops/s     wave p50=  117.8us  p99=   462.3us
+  CounterAdd 16c P=16  rvisor fsync thread                        647965 ops/s     wave p50=  393.4us  p99=   550.3us
+  CounterAdd 16c P=16  rvisor fsync leader                        622551 ops/s     wave p50=  364.1us  p99=   674.5us
+  INCRBY     16c P=16  valkey appendfsync=always                  472193 ops/s     wave p50=  490.4us  p99=   951.7us
+  DictPut    16c P=1   rvisor WAL buffered                        163401 ops/s     op p50=   85.2us  p99=   264.0us
+  DictPut    16c P=1   rvisor fsync thread                         50705 ops/s     op p50=  311.0us  p99=   454.9us
+  DictPut    16c P=1   rvisor fsync leader                         49218 ops/s     op p50=  315.2us  p99=   587.0us
+  SET        16c P=1   valkey appendfsync=always                   52074 ops/s     op p50=  284.1us  p99=   554.9us
+  DictPut    16c B=64  rvisor WAL buffered                       2186988 keys/s    batch p50=  454.8us  p99=  1790.8us
+  DictPut    16c B=64  rvisor fsync thread                       1278402 keys/s    batch p50=  785.3us  p99=  1073.1us
+  DictPut    16c B=64  rvisor fsync leader                       1188733 keys/s    batch p50=  867.7us  p99=  1141.5us
+  MSET       16c B=64  valkey appendfsync=always                 1412887 keys/s    batch p50=  646.6us  p99=  1260.6us
+  Lock       16c       rvisor WAL buffered                         63274 cyc/s     cycle p50=  220.6us  p99=   419.9us
+  Lock       16c       rvisor fsync thread                         24841 cyc/s     cycle p50=  641.1us  p99=   771.6us
+  Lock       16c       rvisor fsync leader                         21825 cyc/s     cycle p50=  674.8us  p99=  1101.5us
+  Lock       16c       valkey appendfsync=always                   17211 cyc/s     cycle p50=  874.6us  p99=  1335.8us
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 5.72s
+
+step=committers-1 exit=0
+     Running tests/comparator_bench.rs (target/release/build/rvisor-infra-data/966ecc0639f9abaa/out/comparator_bench-966ecc0639f9abaa)
+
+running 1 test
+test bench_5_durable_committers ... 
+=== [5] Durable writes: buffered, thread committer, leader committer, Valkey ===
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          47931 ops/s     op p50=   20.3us  p99=    36.3us
+  CounterAdd 1c P=1   rvisor fsync thread                           6778 ops/s     op p50=  144.6us  p99=   181.1us
+  CounterAdd 1c P=1   rvisor fsync leader                           7363 ops/s     op p50=  133.1us  p99=   167.8us
+  INCRBY     1c P=1   valkey appendfsync=always                     7077 ops/s     op p50=  141.7us  p99=   170.0us
+  CounterAdd 1c P=16  rvisor WAL buffered                         528227 ops/s     wave p50=   29.6us  p99=    45.9us
+  CounterAdd 1c P=16  rvisor fsync thread                         102735 ops/s     wave p50=  152.6us  p99=   195.5us
+  CounterAdd 1c P=16  rvisor fsync leader                         111931 ops/s     wave p50=  140.4us  p99=   192.6us
+  INCRBY     1c P=16  valkey appendfsync=always                   103175 ops/s     wave p50=  148.0us  p99=   198.2us
+  DictPut    1c P=1   rvisor WAL buffered                          44240 ops/s     op p50=   20.9us  p99=    39.2us
+  DictPut    1c P=1   rvisor fsync thread                           6574 ops/s     op p50=  148.1us  p99=   194.5us
+  DictPut    1c P=1   rvisor fsync leader                           7465 ops/s     op p50=  130.4us  p99=   176.1us
+  SET        1c P=1   valkey appendfsync=always                     6978 ops/s     op p50=  142.4us  p99=   186.6us
+  DictPut    1c B=64  rvisor WAL buffered                        1398840 keys/s    batch p50=   44.4us  p99=    66.3us
+  DictPut    1c B=64  rvisor fsync thread                         303807 keys/s    batch p50=  207.6us  p99=   238.5us
+  DictPut    1c B=64  rvisor fsync leader                         325593 keys/s    batch p50=  194.5us  p99=   224.9us
+  MSET       1c B=64  valkey appendfsync=always                   327314 keys/s    batch p50=  193.3us  p99=   220.0us
+  Lock       1c       rvisor WAL buffered                          16028 cyc/s     cycle p50=   60.9us  p99=    80.3us
+  Lock       1c       rvisor fsync thread                           3063 cyc/s     cycle p50=  322.7us  p99=   375.6us
+  Lock       1c       rvisor fsync leader                           3479 cyc/s     cycle p50=  283.0us  p99=   332.7us
+  Lock       1c       valkey appendfsync=always                     3310 cyc/s     cycle p50=  295.2us  p99=   353.3us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                        186984 ops/s     op p50=   72.0us  p99=   187.9us
+  CounterAdd 16c P=1   rvisor fsync thread                         55399 ops/s     op p50=  283.2us  p99=   403.3us
+  CounterAdd 16c P=1   rvisor fsync leader                         52501 ops/s     op p50=  291.9us  p99=   544.1us
+  INCRBY     16c P=1   valkey appendfsync=always                   56195 ops/s     op p50=  261.0us  p99=   507.7us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1533429 ops/s     wave p50=  116.2us  p99=   585.7us
+  CounterAdd 16c P=16  rvisor fsync thread                        649257 ops/s     wave p50=  389.7us  p99=   576.2us
+  CounterAdd 16c P=16  rvisor fsync leader                        618208 ops/s     wave p50=  368.8us  p99=   677.4us
+  INCRBY     16c P=16  valkey appendfsync=always                  475943 ops/s     wave p50=  486.8us  p99=   940.8us
+  DictPut    16c P=1   rvisor WAL buffered                        168815 ops/s     op p50=   81.0us  p99=   242.9us
+  DictPut    16c P=1   rvisor fsync thread                         51940 ops/s     op p50=  303.7us  p99=   447.9us
+  DictPut    16c P=1   rvisor fsync leader                         49015 ops/s     op p50=  316.0us  p99=   567.5us
+  SET        16c P=1   valkey appendfsync=always                   52485 ops/s     op p50=  281.8us  p99=   551.0us
+  DictPut    16c B=64  rvisor WAL buffered                       2189891 keys/s    batch p50=  460.9us  p99=  1771.4us
+  DictPut    16c B=64  rvisor fsync thread                       1296539 keys/s    batch p50=  777.9us  p99=  1032.4us
+  DictPut    16c B=64  rvisor fsync leader                       1189189 keys/s    batch p50=  869.0us  p99=  1118.1us
+  MSET       16c B=64  valkey appendfsync=always                 1423769 keys/s    batch p50=  641.6us  p99=  1256.9us
+  Lock       16c       rvisor WAL buffered                         66115 cyc/s     cycle p50=  209.5us  p99=   416.4us
+  Lock       16c       rvisor fsync thread                         24697 cyc/s     cycle p50=  644.8us  p99=   767.9us
+  Lock       16c       rvisor fsync leader                         21255 cyc/s     cycle p50=  691.7us  p99=  1129.8us
+  Lock       16c       valkey appendfsync=always                   17162 cyc/s     cycle p50=  881.6us  p99=  1326.7us
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 5.71s
+
+step=committers-2 exit=0
+     Running tests/comparator_bench.rs (target/release/build/rvisor-infra-data/966ecc0639f9abaa/out/comparator_bench-966ecc0639f9abaa)
+
+running 1 test
+test bench_5_durable_committers ... 
+=== [5] Durable writes: buffered, thread committer, leader committer, Valkey ===
+
+--- [5] 1 client(s) ---
+  CounterAdd 1c P=1   rvisor WAL buffered                          47488 ops/s     op p50=   20.5us  p99=    35.2us
+  CounterAdd 1c P=1   rvisor fsync thread                           6668 ops/s     op p50=  147.3us  p99=   175.2us
+  CounterAdd 1c P=1   rvisor fsync leader                           7152 ops/s     op p50=  137.6us  p99=   167.9us
+  INCRBY     1c P=1   valkey appendfsync=always                     7211 ops/s     op p50=  137.8us  p99=   166.2us
+  CounterAdd 1c P=16  rvisor WAL buffered                         524811 ops/s     wave p50=   29.7us  p99=    45.4us
+  CounterAdd 1c P=16  rvisor fsync thread                         103940 ops/s     wave p50=  150.6us  p99=   195.0us
+  CounterAdd 1c P=16  rvisor fsync leader                         111752 ops/s     wave p50=  140.0us  p99=   197.3us
+  INCRBY     1c P=16  valkey appendfsync=always                   101387 ops/s     wave p50=  150.8us  p99=   211.0us
+  DictPut    1c P=1   rvisor WAL buffered                          46236 ops/s     op p50=   20.9us  p99=    37.5us
+  DictPut    1c P=1   rvisor fsync thread                           6475 ops/s     op p50=  152.7us  p99=   196.2us
+  DictPut    1c P=1   rvisor fsync leader                           7202 ops/s     op p50=  137.4us  p99=   185.7us
+  SET        1c P=1   valkey appendfsync=always                     7240 ops/s     op p50=  134.6us  p99=   183.5us
+  DictPut    1c B=64  rvisor WAL buffered                        1529320 keys/s    batch p50=   40.6us  p99=    61.3us
+  DictPut    1c B=64  rvisor fsync thread                         303303 keys/s    batch p50=  208.1us  p99=   241.0us
+  DictPut    1c B=64  rvisor fsync leader                         323296 keys/s    batch p50=  195.9us  p99=   224.8us
+  MSET       1c B=64  valkey appendfsync=always                   311637 keys/s    batch p50=  205.0us  p99=   237.9us
+  Lock       1c       rvisor WAL buffered                          13811 cyc/s     cycle p50=   72.3us  p99=    95.1us
+  Lock       1c       rvisor fsync thread                           3001 cyc/s     cycle p50=  330.3us  p99=   390.8us
+  Lock       1c       rvisor fsync leader                           3416 cyc/s     cycle p50=  288.8us  p99=   347.7us
+  Lock       1c       valkey appendfsync=always                     3272 cyc/s     cycle p50=  301.3us  p99=   355.5us
+
+--- [5] 16 client(s) ---
+  CounterAdd 16c P=1   rvisor WAL buffered                        180909 ops/s     op p50=   76.6us  p99=   219.8us
+  CounterAdd 16c P=1   rvisor fsync thread                         55420 ops/s     op p50=  284.8us  p99=   396.7us
+  CounterAdd 16c P=1   rvisor fsync leader                         53171 ops/s     op p50=  290.0us  p99=   522.7us
+  INCRBY     16c P=1   valkey appendfsync=always                   56298 ops/s     op p50=  260.7us  p99=   501.2us
+  CounterAdd 16c P=16  rvisor WAL buffered                       1591581 ops/s     wave p50=  111.9us  p99=   616.5us
+  CounterAdd 16c P=16  rvisor fsync thread                        639866 ops/s     wave p50=  398.1us  p99=   561.0us
+  CounterAdd 16c P=16  rvisor fsync leader                        637222 ops/s     wave p50=  364.7us  p99=   660.8us
+  INCRBY     16c P=16  valkey appendfsync=always                  472613 ops/s     wave p50=  486.6us  p99=   944.5us
+  DictPut    16c P=1   rvisor WAL buffered                        161176 ops/s     op p50=   83.0us  p99=   272.9us
+  DictPut    16c P=1   rvisor fsync thread                         51940 ops/s     op p50=  303.0us  p99=   451.7us
+  DictPut    16c P=1   rvisor fsync leader                         48554 ops/s     op p50=  316.0us  p99=   617.2us
+  SET        16c P=1   valkey appendfsync=always                   51813 ops/s     op p50=  284.3us  p99=   553.4us
+  DictPut    16c B=64  rvisor WAL buffered                       2169809 keys/s    batch p50=  465.7us  p99=  1795.1us
+  DictPut    16c B=64  rvisor fsync thread                       1271470 keys/s    batch p50=  780.0us  p99=  1540.1us
+  DictPut    16c B=64  rvisor fsync leader                       1172575 keys/s    batch p50=  877.7us  p99=  1134.1us
+  MSET       16c B=64  valkey appendfsync=always                 1392755 keys/s    batch p50=  654.0us  p99=  1285.0us
+  Lock       16c       rvisor WAL buffered                         57841 cyc/s     cycle p50=  229.2us  p99=   478.9us
+  Lock       16c       rvisor fsync thread                         24446 cyc/s     cycle p50=  650.6us  p99=   772.0us
+  Lock       16c       rvisor fsync leader                         21302 cyc/s     cycle p50=  687.6us  p99=  1156.0us
+  Lock       16c       valkey appendfsync=always                   17062 cyc/s     cycle p50=  882.1us  p99=  1336.4us
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 5.74s
+
+step=committers-3 exit=0
+```
+
 ## Queue put stamp for `QueueStatsV2` (before/after, no regression visible; nothing decided)
 
 `QueueStatsV2` needs the time each queued message was put. Each `QueueEntry` keeps the low 32 bits
@@ -1398,6 +1619,204 @@ exit 0
 Queue put+get single-reader (64B, batch=256):    1221923 msgs/s
 Queue put+get+ack multi-reader (64B, batch=256):     769702 msgs/s (single-reader speedup: 1.59x)
 exit 0
+```
+
+## WAL Checksum: Slice-by-16 vs the `crc32c` Crate (not settled; waits for a quiet machine)
+
+- **Commit:** `64ac0c3a888391b9ee809169b56002f00f7bec3b`
+- **Toolchain, profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (inherits `release`, `opt-level = 3`), `--features crc-bench`.
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86_64, SSE4.2), 78 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (virtualized WSL2 guest, shared host). Load average 36-44 on 32 threads during the three runs.
+- **Command** (three back-to-back invocations, 16 s each):
+  ```sh
+  cargo bench -p rvisor-infra-data --features crc-bench --bench crc32c
+  ```
+- **The two implementations:**
+  - `slice-by-16`: `util::crc32c_slice16`, what ships.
+  - `crc32c-crate`: `crc32c::crc32c_append` from `crc32c` 0.6.9, which uses SSE4.2 `crc32` on this CPU after run-time detection (arm64: `crc32c` when `crc` is detected; otherwise its own software fallback).
+  - The off-by-default `crc-bench` feature makes `crc32c` an optional dependency and makes `util::crc32c_update` choose between the two from `RVISOR_DATA_CRC32C` (`slice-by-16`, the default, or `crc32c-crate`), read once on first use. Without the feature, `crc32c_update` is a re-export of `crc32c_slice16`: no dispatch and no dependency.
+- **What it measures:**
+  - Part 1: both functions on the same buffer, five alternating 100 ms windows each, median.
+  - Part 2: the server binary of the same build, started once per implementation per trial in rotating order, `--durability buffered`, state under `TMPDIR`. One client over TCP loopback appends `B=1024` batches with `durable=true`: the comparator's `RingAppend 4 KiB B=1024 WAL buf` row, and the same at 1 KiB and 64 B. Each trial moves 256 MiB of items (64 batches at 4 KiB, 256 at 1 KiB, 4096 at 64 B) after 2 warm-up batches.
+  - `server cpu/batch` is the server's on-CPU time over the timed batches (sum of `/proc/<pid>/task/*/schedstat`) divided by the batch count.
+  - `checksum of one batch's items` times one call per item over the batch in-process, for scale.
+
+### Part 1, GB/s (1e9 bytes), min-max of the 3 runs
+
+| bytes | slice-by-16 | `crc32c` crate | ratio within a run |
+|---:|---:|---:|---:|
+| 64 | 2.72-2.79 | 9.71-10.11 | 3.5-3.6x |
+| 1 KiB | 2.72-2.78 | 22.40-22.93 | 8.1-8.3x |
+| 4 KiB | 2.67-2.75 | 26.71-28.58 | 10.0-10.4x |
+| 64 KiB | 2.51-2.79 | 30.65-35.60 | 12.1-12.8x |
+| 4 MiB | 2.60-2.74 | 32.65-34.72 | 12.6-12.7x |
+
+### Part 2, `RingAppend B=1024 WAL buf`, min-max of the 3 trials within each run
+
+| run | items | implementation | msgs/s | batch p50 us | server cpu/batch us | one batch's checksum us |
+|---|---|---|---:|---:|---:|---:|
+| 1 | 4 KiB | slice-by-16 | 103433-142361 | 7339.3-9089.2 | 6204.0-8484.2 | 1629.8 |
+| 1 | 4 KiB | crc32c-crate | 137182-206395 | 4636.7-6073.2 | 4324.1-5339.9 | 165.9 |
+| 2 | 4 KiB | slice-by-16 | 139339-163234 | 5935.4-7403.1 | 5603.5-6781.2 | 1830.6 |
+| 2 | 4 KiB | crc32c-crate | 129097-256361 | 3909.1-8412.3 | 3593.2-6414.5 | 175.5 |
+| 3 | 4 KiB | slice-by-16 | 118363-216475 | 4704.5-8258.0 | 4387.8-7790.4 | 1507.5 |
+| 3 | 4 KiB | crc32c-crate | 213865-293440 | 3505.5-4692.3 | 3186.7-4027.8 | 150.2 |
+| 1 | 1 KiB | slice-by-16 | 708001-738439 | 1371.0-1420.9 | 1193.1-1226.8 | 397.1 |
+| 1 | 1 KiB | crc32c-crate | 890952-972579 | 1048.0-1218.0 | 849.6-928.6 | 54.6 |
+| 2 | 1 KiB | slice-by-16 | 380353-800844 | 1299.4-1860.5 | 1100.4-1651.5 | 404.4 |
+| 2 | 1 KiB | crc32c-crate | 929619-999126 | 1010.8-1093.6 | 822.8-881.1 | 53.1 |
+| 3 | 1 KiB | slice-by-16 | 819470-923715 | 1115.5-1198.7 | 953.5-1099.5 | 386.7 |
+| 3 | 1 KiB | crc32c-crate | 1076609-1137585 | 900.7-950.9 | 733.4-781.9 | 45.7 |
+| 1 | 64 B | slice-by-16 | 4154166-5437467 | 162.0-242.6 | 138.8-171.8 | 23.5 |
+| 1 | 64 B | crc32c-crate | 4500512-6106117 | 138.5-221.7 | 121.1-150.8 | 6.6 |
+| 2 | 64 B | slice-by-16 | 3907814-4238145 | 238.2-254.7 | 168.0-180.1 | 23.9 |
+| 2 | 64 B | crc32c-crate | 4448823-4974275 | 186.9-232.7 | 136.9-155.5 | 7.9 |
+| 3 | 64 B | slice-by-16 | 4430980-4683729 | 214.1-225.4 | 151.8-160.6 | 23.7 |
+| 3 | 64 B | crc32c-crate | 4556484-5025339 | 199.4-220.0 | 136.0-151.0 | 8.6 |
+
+- **Spread against gap, within each run:**
+  - **1 KiB:** `crc32c-crate` is outside the spread on msgs/s, batch p50 and server CPU in all three runs.
+  - **4 KiB (the comparator row):** msgs/s overlaps in all three runs. Batch p50 and server CPU are outside the spread in runs 1 and 3, and overlap in run 2.
+  - **64 B:** msgs/s, p50 and CPU are outside the spread in run 2 only. CPU is barely outside in run 3 (151.0 against 151.8 us). Everything else overlaps.
+- **Decision:** not settled; the WAL stays on slice-by-16 for now.
+  - On this host the 1 KiB end-to-end row is ahead for the `crc32c` crate, with disjoint spreads on msgs/s, p50 and CPU in all three runs.
+  - The 4 KiB row, the one the question is about, overlaps on msgs/s.
+  - The production decision waits for two things: a re-run of the command on a quiet machine, and a choice of where the `unsafe` lives (see below).
+  - The one-batch checksum (1507.5-1830.6 us of slice-by-16 against 150.2-175.5 us at 4 KiB) is the right size to explain the 4 KiB p50 and CPU gaps.
+- **Earlier runs:** six runs at load average 100-190 (commits `6d74aecb183bc40ccfd84c00b99fce3ab4af19a2` and `56109b3c917f9e72fb81c73eb0e9777a8d86efd6`, the 4 KiB row only, with server builds swapped by hand) overlapped on every end-to-end metric. They are superseded by this section and their raw output is not reproduced.
+- **Where hardware CRC32C could live (rustc 1.100.0, checked with the compiler):**
+  - A safe `#[target_feature(enable = "sse4.2")]` function may call `_mm_crc32_u64` without `unsafe`.
+  - Calling that function from any function without the feature is `E0133` (needs `unsafe`). That holds after `is_x86_feature_detected!`, and also when the whole build has `-C target-feature=+sse4.2` or `-C target-cpu=x86-64-v2`. rustc: "the sse4.2 target feature being enabled in the build configuration does not remove the requirement to list it in `#[target_feature]`".
+  - Such a function does not coerce to a safe `fn` pointer, and `main` may not carry `#[target_feature]`.
+  - The same holds on arm64 for `crc` and `__crc32cd`.
+  - The workspace sets no `target-cpu` or `rustflags`. `x86_64-unknown-linux-gnu` enables only `fxsr`, `sse` and `sse2`, and the arm64 Linux targets only `neon`.
+  - No other dependency computes CRC32C (`crc32fast` is CRC-32/IEEE), and no crate on the unsafe allowlist does.
+  - So first-party hardware CRC32C needs one `unsafe` call and belongs in an allowlisted crate. The other route is the `crc32c` crate as a reviewed dependency, with its `unsafe` inside it.
+- **Not run:** arm64 and macOS. `crc32c` was type-checked for `aarch64-unknown-linux-musl` here; its build script turned on its arm64 instruction path. `rvisor-infra-data` itself was not built for arm64 here: `ring` needs a cross C compiler that this host lacks.
+- **Not built by CI:** CI builds and tests the default configuration only. `crc-bench` is a short-lived measurement switch: the quiet-machine run will either promote the crate path to the default or delete the feature. Check it by hand with these two commands. Both exited 0 on this host at the commit that added this line:
+  ```sh
+  cargo clippy -p rvisor-infra-data --features crc-bench --all-targets -- -D warnings
+  timeout 900 cargo test -p rvisor-infra-data --features crc-bench
+  ```
+  The test run reported 61 passed and 10 ignored; the 2 ignored beyond the default 8 are the child halves of the cross-implementation test, which runs them itself.
+
+```text
+=== RUN 1 ===
+--- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
+instructions: x86-64 SSE4.2 crc32
+    bytes   slice-by-16  crc32c crate   ratio
+       64          2.72          9.82    3.6x
+     1024          2.72         22.40    8.2x
+     4096          2.67         26.71   10.0x
+    65536          2.51         30.65   12.2x
+  4194304          2.60         32.65   12.6x
+--- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     103433 msgs/s  batch p50   9089.2 us  server cpu/batch 8484.2 us
+trial 1  crc32c-crate    203218 msgs/s  batch p50   4946.6 us  server cpu/batch 4324.1 us
+trial 2  crc32c-crate    206395 msgs/s  batch p50   4636.7 us  server cpu/batch 4329.0 us
+trial 2  slice-by-16     142361 msgs/s  batch p50   7339.3 us  server cpu/batch 6301.7 us
+trial 3  slice-by-16     129410 msgs/s  batch p50   8035.7 us  server cpu/batch 6204.0 us
+trial 3  crc32c-crate    137182 msgs/s  batch p50   6073.2 us  server cpu/batch 5339.9 us
+slice-by-16  103433-142361 msgs/s  batch p50 7339.3-9089.2 us  server cpu/batch 6204.0-8484.2 us (min-max of 3)
+crc32c-crate 137182-206395 msgs/s  batch p50 4636.7-6073.2 us  server cpu/batch 4324.1-5339.9 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1629.8 us, crc32c crate 165.9 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     738439 msgs/s  batch p50   1371.0 us  server cpu/batch 1193.1 us
+trial 1  crc32c-crate    972579 msgs/s  batch p50   1048.0 us  server cpu/batch 857.5 us
+trial 2  crc32c-crate    942262 msgs/s  batch p50   1153.8 us  server cpu/batch 849.6 us
+trial 2  slice-by-16     723919 msgs/s  batch p50   1420.9 us  server cpu/batch 1195.0 us
+trial 3  slice-by-16     708001 msgs/s  batch p50   1406.6 us  server cpu/batch 1226.8 us
+trial 3  crc32c-crate    890952 msgs/s  batch p50   1218.0 us  server cpu/batch 928.6 us
+slice-by-16  708001-738439 msgs/s  batch p50 1371.0-1420.9 us  server cpu/batch 1193.1-1226.8 us (min-max of 3)
+crc32c-crate 890952-972579 msgs/s  batch p50 1048.0-1218.0 us  server cpu/batch 849.6-928.6 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 397.1 us, crc32c crate 54.6 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    5437467 msgs/s  batch p50    162.0 us  server cpu/batch 138.8 us
+trial 1  crc32c-crate   6106117 msgs/s  batch p50    138.5 us  server cpu/batch 121.1 us
+trial 2  crc32c-crate   4912560 msgs/s  batch p50    220.1 us  server cpu/batch 144.0 us
+trial 2  slice-by-16    5384593 msgs/s  batch p50    163.4 us  server cpu/batch 144.5 us
+trial 3  slice-by-16    4154166 msgs/s  batch p50    242.6 us  server cpu/batch 171.8 us
+trial 3  crc32c-crate   4500512 msgs/s  batch p50    221.7 us  server cpu/batch 150.8 us
+slice-by-16  4154166-5437467 msgs/s  batch p50 162.0-242.6 us  server cpu/batch 138.8-171.8 us (min-max of 3)
+crc32c-crate 4500512-6106117 msgs/s  batch p50 138.5-221.7 us  server cpu/batch 121.1-150.8 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.5 us, crc32c crate 6.6 us
+=== RUN 2 ===
+--- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
+instructions: x86-64 SSE4.2 crc32
+    bytes   slice-by-16  crc32c crate   ratio
+       64          2.77          9.71    3.5x
+     1024          2.78         22.93    8.3x
+     4096          2.75         28.58   10.4x
+    65536          2.79         35.60   12.8x
+  4194304          2.74         34.72   12.7x
+--- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     139339 msgs/s  batch p50   7403.1 us  server cpu/batch 6781.2 us
+trial 1  crc32c-crate    256361 msgs/s  batch p50   3909.1 us  server cpu/batch 3593.2 us
+trial 2  crc32c-crate    233874 msgs/s  batch p50   4265.9 us  server cpu/batch 3844.9 us
+trial 2  slice-by-16     160264 msgs/s  batch p50   6075.7 us  server cpu/batch 5611.5 us
+trial 3  slice-by-16     163234 msgs/s  batch p50   5935.4 us  server cpu/batch 5603.5 us
+trial 3  crc32c-crate    129097 msgs/s  batch p50   8412.3 us  server cpu/batch 6414.5 us
+slice-by-16  139339-163234 msgs/s  batch p50 5935.4-7403.1 us  server cpu/batch 5603.5-6781.2 us (min-max of 3)
+crc32c-crate 129097-256361 msgs/s  batch p50 3909.1-8412.3 us  server cpu/batch 3593.2-6414.5 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1830.6 us, crc32c crate 175.5 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     615647 msgs/s  batch p50   1585.7 us  server cpu/batch 1403.7 us
+trial 1  crc32c-crate    929619 msgs/s  batch p50   1093.6 us  server cpu/batch 881.1 us
+trial 2  crc32c-crate    958508 msgs/s  batch p50   1038.4 us  server cpu/batch 846.4 us
+trial 2  slice-by-16     380353 msgs/s  batch p50   1860.5 us  server cpu/batch 1651.5 us
+trial 3  slice-by-16     800844 msgs/s  batch p50   1299.4 us  server cpu/batch 1100.4 us
+trial 3  crc32c-crate    999126 msgs/s  batch p50   1010.8 us  server cpu/batch 822.8 us
+slice-by-16  380353-800844 msgs/s  batch p50 1299.4-1860.5 us  server cpu/batch 1100.4-1651.5 us (min-max of 3)
+crc32c-crate 929619-999126 msgs/s  batch p50 1010.8-1093.6 us  server cpu/batch 822.8-881.1 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 404.4 us, crc32c crate 53.1 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    3907814 msgs/s  batch p50    254.7 us  server cpu/batch 180.1 us
+trial 1  crc32c-crate   4974275 msgs/s  batch p50    186.9 us  server cpu/batch 136.9 us
+trial 2  crc32c-crate   4448823 msgs/s  batch p50    232.7 us  server cpu/batch 155.5 us
+trial 2  slice-by-16    4229066 msgs/s  batch p50    243.3 us  server cpu/batch 168.1 us
+trial 3  slice-by-16    4238145 msgs/s  batch p50    238.2 us  server cpu/batch 168.0 us
+trial 3  crc32c-crate   4588767 msgs/s  batch p50    217.7 us  server cpu/batch 148.1 us
+slice-by-16  3907814-4238145 msgs/s  batch p50 238.2-254.7 us  server cpu/batch 168.0-180.1 us (min-max of 3)
+crc32c-crate 4448823-4974275 msgs/s  batch p50 186.9-232.7 us  server cpu/batch 136.9-155.5 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.9 us, crc32c crate 7.9 us
+=== RUN 3 ===
+--- CRC32C, GB/s (1e9 bytes), median of 5 alternating 100 ms windows ---
+instructions: x86-64 SSE4.2 crc32
+    bytes   slice-by-16  crc32c crate   ratio
+       64          2.79         10.11    3.6x
+     1024          2.78         22.49    8.1x
+     4096          2.71         27.35   10.1x
+    65536          2.75         33.33   12.1x
+  4194304          2.71         34.06   12.6x
+--- RingAppend 4096 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 64 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     118363 msgs/s  batch p50   8258.0 us  server cpu/batch 7790.4 us
+trial 1  crc32c-crate    213865 msgs/s  batch p50   4692.3 us  server cpu/batch 4027.8 us
+trial 2  crc32c-crate    293440 msgs/s  batch p50   3505.5 us  server cpu/batch 3186.7 us
+trial 2  slice-by-16     181499 msgs/s  batch p50   5345.7 us  server cpu/batch 5296.9 us
+trial 3  slice-by-16     216475 msgs/s  batch p50   4704.5 us  server cpu/batch 4387.8 us
+trial 3  crc32c-crate    269765 msgs/s  batch p50   3722.4 us  server cpu/batch 3431.2 us
+slice-by-16  118363-216475 msgs/s  batch p50 4704.5-8258.0 us  server cpu/batch 4387.8-7790.4 us (min-max of 3)
+crc32c-crate 213865-293440 msgs/s  batch p50 3505.5-4692.3 us  server cpu/batch 3186.7-4027.8 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 1507.5 us, crc32c crate 150.2 us
+--- RingAppend 1024 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 256 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16     819470 msgs/s  batch p50   1198.7 us  server cpu/batch 1099.5 us
+trial 1  crc32c-crate   1076609 msgs/s  batch p50    930.4 us  server cpu/batch 781.9 us
+trial 2  crc32c-crate   1092654 msgs/s  batch p50    950.9 us  server cpu/batch 752.6 us
+trial 2  slice-by-16     878906 msgs/s  batch p50   1192.4 us  server cpu/batch 1010.7 us
+trial 3  slice-by-16     923715 msgs/s  batch p50   1115.5 us  server cpu/batch 953.5 us
+trial 3  crc32c-crate   1137585 msgs/s  batch p50    900.7 us  server cpu/batch 733.4 us
+slice-by-16  819470-923715 msgs/s  batch p50 1115.5-1198.7 us  server cpu/batch 953.5-1099.5 us (min-max of 3)
+crc32c-crate 1076609-1137585 msgs/s  batch p50 900.7-950.9 us  server cpu/batch 733.4-781.9 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 386.7 us, crc32c crate 45.7 us
+--- RingAppend 64 B, B=1024, durable=true, WAL buffered, 1 client over TCP loopback, 4096 waves after 2 warm-up, 3 trials ---
+trial 1  slice-by-16    4430980 msgs/s  batch p50    225.4 us  server cpu/batch 160.6 us
+trial 1  crc32c-crate   4616438 msgs/s  batch p50    214.1 us  server cpu/batch 148.6 us
+trial 2  crc32c-crate   4556484 msgs/s  batch p50    220.0 us  server cpu/batch 151.0 us
+trial 2  slice-by-16    4496129 msgs/s  batch p50    220.8 us  server cpu/batch 157.7 us
+trial 3  slice-by-16    4683729 msgs/s  batch p50    214.1 us  server cpu/batch 151.8 us
+trial 3  crc32c-crate   5025339 msgs/s  batch p50    199.4 us  server cpu/batch 136.0 us
+slice-by-16  4430980-4683729 msgs/s  batch p50 214.1-225.4 us  server cpu/batch 151.8-160.6 us (min-max of 3)
+crc32c-crate 4556484-5025339 msgs/s  batch p50 199.4-220.0 us  server cpu/batch 136.0-151.0 us (min-max of 3)
+checksum of one batch's items, one call per item, mean over 100 ms: slice-by-16 23.7 us, crc32c crate 8.6 us
 ```
 
 ## `RVDT` v1 vs `RVRP` v2 after the parked-durable flush hook (PR #425) — roadmap decision 4, re-measured
@@ -1882,4 +2301,128 @@ trial=4/4 op=DictPut ratio(16s/1s)=1.71x
 trial=4/4 op=CounterAdd shards=16 ops/s=4370 p50_us=3599 p99_us=5554 redirects=0 errors=0 rss_kib=158776 (delta=+3756) threads=406 (delta=+404)
 trial=4/4 op=CounterAdd shards= 1 ops/s=4791 p50_us=3444 p99_us=5288 redirects=0 errors=0 rss_kib=158140 (delta=+64) threads=27 (delta=+25)
 trial=4/4 op=CounterAdd ratio(16s/1s)=0.91x
+```
+
+## `RVDT` v1 vs `RVRP` v2: 64–1024 Connection Scaling & Long-Poll Wake Diagnosis (Open Decision 4 + Step 7)
+
+**Decision: stay on `RVDT` v1; keep the direct `AsyncRingWaiter` optimization in `src/rpc.rs`.**
+1. **High-fanout scaling (64 / 256 / 1024 connections):** Both `DataServer` (`RVDT`) and `RvrpServer` (`RVRP`) spawn `N + 2` OS threads (`+66`, `+258`, `+1026`), because `RvrpServer` currently runs one `rvrpc-srv-conn` thread + one `mio::Poll` (epoll fd + eventfd waker = 3 server fds/conn vs `RVDT`'s 2 server fds/conn) per accepted connection rather than a shared N-to-M reactor. `RVDT` wins **12 of 12** same-trial pairs across 64, 256, and 1024 connections (median `RVRP / RVDT` 0.91 at 64c, 0.89 at 256c, 0.86 at 1024c; 10–18 µs lower p50). `RVRP` uses ~86 MiB less `VmRSS` at 1024 connections (+159.1–161.1 MiB vs `RVDT` +246.0–249.0 MiB, peak ~204–206 MiB vs ~291–293 MiB) because `RVDT`'s `handle_connection` allocates 256 KiB `BufReader` + 256 KiB `BufWriter` per connection vs `RvrpServer`'s 64 KiB `read_buf` + 64 KiB `OutBuf` + 16 KiB `reply_slab`.
+2. **Long-poll `RingFetch` wake diagnosis + `AsyncRingWaiter` fix:** Fine-grained stage timestamps located both parts of the PR #512 gap:
+   - **Worker-hop cost (~38 µs in `parked-sync`):** Previously (`RVRP-wk-fetch`), `RingFetch` always parked on a per-connection `ConnWorker` thread, paying `RingObject::cv` -> worker wake (32.4 µs) **plus** `UnaryResponder::finish` / `eventfd` `waker.wake()` (19.4 µs) -> `epoll_wait` -> `drive_write` (65.8 µs). In the back-to-back `racing` benchmark shape, only 82/1500 fetches even parked in `RingObject::cv` because the event-loop-to-worker handoff lost the race to `RingAppend`, yet every call still paid the worker-to-event-loop wake.
+   - **Fix inside `rvisor-infra-data` (`AsyncRingWaiter` + `AsyncGate`):** `DataRpcHandler` now checks `RingObject::try_fetch_or_register_waiter` inline (returning `Ready` immediately when data is present) and otherwise registers an `AsyncRingWaiter` directly on `RingObject` without spawning a `ConnWorker`. `RingObject::append_batch` encodes ready inline entries and completes the `UnaryResponder` directly on the producer thread (`notify->woke` drops from 32.4 µs to 0.1 µs). Across 12 same-trial pairs (2 × 6 trials), `RVRP` beats `RVRP-wk-fetch` **12/12** (median ratio vs `RVDT` rises from **0.86 / 0.83** to **0.96 / 0.95**), matching blocking `RVRP-inl-fetch` (**0.97 / 0.94**) while staying non-blocking, cancellable (`CancelStream` and `FRAME_CANCEL`), and preserving per-connection arrival order (`AsyncGate`).
+   - **Irreducible remaining `RvrpServer` cost (~4–5%, ~5–10 µs):** `RVRP` still trails `RVDT` in 10 of 12 same-trial pairs (median 0.95–0.96). Stage timestamps attribute this to `rvisor-rpc::RvrpServer`: +4.1–4.3 µs on inbound `send -> app_in` (`epoll_wait` + `drive_read_bounded` issuing `read` + extra `read(WouldBlock)` vs `RVDT`'s single blocking `read()`) and +1–5 µs on outbound wake+write (`eventfd` `waker.wake()` + `epoll_wait` + `shared.inner` mutex locks + `reply_slab`/`OutBuf` copy vs `RVDT`'s `Condvar` wake + direct `write()`).
+
+- **Commands:**
+  ```sh
+  ulimit -n 16384
+  RVRP_BENCH_TRIALS=4 cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_fanout_scaling -- --ignored --nocapture --test-threads=1
+  cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_longpoll_stages -- --ignored --nocapture --test-threads=1
+  RVRP_BENCH_CASE=RingFetch RVRP_BENCH_TRIALS=6 cargo test --release -p rvisor-infra-data --test rvrp_bench rvdt_vs_rvrp_same_run -- --ignored --nocapture --test-threads=1
+  ```
+  (The third command was run twice back to back, runs A and B.)
+- **Commit:** `641d4cdcd26e0cd2d242e638e3878c7410236602` (branch `data-rvrp-fanout`, clean tree; printed in each log).
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0`, `--release` test profile.
+- **Machine:** x86-64 AMD Ryzen 9 9950X3D 16C/32T, 78 GiB RAM, Ubuntu 24.04 under WSL2, Linux `6.18.58.1-microsoft-standard-WSL2`. Shared host: 1-minute load average 12.40 (start), 10.71 (mid), 9.67 (end) on 32 logical CPUs.
+- **Not verified here:** bare-metal Linux, arm64, TLS, Unix sockets, or >1024 connections. In-process `VmRSS` deltas reflect glibc arena retention across trials in the same process (first trial delta is higher than later trials; both before->peak and delta are reported).
+
+### Summary: High-Fanout Connection Scaling (4 trials per tier, alternating `RVDT`/`RVRP` order)
+
+| Connections | `RVDT` ops/s (p50 µs) | `RVRP` ops/s (p50 µs) | `RVRP / RVDT` (ahead) | `RVDT` RSS delta / peak | `RVRP` RSS delta / peak | Threads delta (`RVDT` / `RVRP`) |
+|---:|---|---|---|---:|---:|---:|
+| 64 | 132,224–134,243 (115.4–116.3) | 115,006–122,978 (126.3–128.9) | 0.86–0.93, med 0.91 (0/4) | +8.4–18.8 / 22.0–25.9 MiB | +8.4–9.8 / 23.0–25.6 MiB | +66 / +66 |
+| 256 | 132,012–141,897 (111.8–117.4) | 115,363–123,234 (124.8–131.6) | 0.82–0.92, med 0.89 (0/4) | +33.8–59.4 / 76.6–79.4 MiB | +33.8–38.7 / 78.1–79.3 MiB | +258 / +258 |
+| 1024 | 124,778–143,742 (112.0–120.0) | 106,778–116,251 (131.2–135.1) | 0.81–0.87, med 0.86 (0/4) | +246.0–249.0 / 290.3–293.2 MiB | +159.1–161.1 / 204.0–206.1 MiB | +1026 / +1026 |
+
+### Summary: Long-Poll `RingFetch` Stage Breakdown (`parked-sync`, 1500/1500 parked, p50 / p99 µs)
+
+| Variant | `send->app_in` | `app_in->notify` | `notify->woke` | `woke->enc` | `enc->disp` | `disp->recv` | Total (`send->cons_recv`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `RVDT` | 47.2 / 91.9 | 0.3 / 4.7 | 32.3 / 67.1 | 1.2 / 2.6 | 31.9 / 52.8 | 16.3 / 47.2 | **131.6 / 217.9** |
+| `RVRP` (direct `AsyncRingWaiter`) | 51.5 / 93.4 | 0.3 / 0.4 | **0.1 / 0.4** | 0.3 / 0.6 | 18.9 / 39.4 | 63.4 / 102.4 | **137.1 / 208.8** |
+| `RVRP-wk-fetch` (before: `ConnWorker`) | 52.8 / 89.9 | 0.2 / 0.4 | 32.4 / 60.0 | 1.4 / 2.7 | 19.4 / 38.0 | 65.8 / 118.9 | **174.9 / 264.5** |
+| `RVRP-inl-fetch` (blocking event loop) | 51.3 / 82.4 | 0.3 / 4.7 | 32.2 / 57.4 | 1.3 / 2.7 | 0.1 / 0.5 | 48.9 / 77.9 | **136.2 / 191.4** |
+
+### Summary: Long-Poll `RingFetch` Same-Run Before vs After (2 × 6 trials = 12 trials)
+
+| Variant | Run A wakes/s (`ratio` vs `RVDT`, ahead) | Run B wakes/s (`ratio` vs `RVDT`, ahead) | Combined ahead vs `RVDT` | `RVRP` ahead vs `RVRP-wk-fetch` |
+|---|---|---|---|---|
+| `RVDT` | 6,010–6,900 | 5,464–7,734 | — | — |
+| `RVRP` (direct `AsyncRingWaiter`) | 6,030–6,304 (0.89–1.00, med **0.96**, 1/6) | 5,758–6,104 (0.74–1.08, med **0.95**, 1/6) | 2/12 | **12/12** |
+| `RVRP-wk-fetch` (before) | 5,166–5,793 (0.77–0.89, med 0.86, 0/6) | 4,955–5,470 (0.70–0.97, med 0.83, 0/6) | 0/12 | — |
+| `RVRP-inl-fetch` (blocking) | 5,817–6,558 (0.88–1.01, med 0.97, 1/6) | 5,395–6,250 (0.81–1.00, med 0.94, 0/6) | 1/12 | — |
+
+### Raw output (`641d4cdc`)
+
+```text
+=== rvisor-infra-data: Open Decision 4 — High-Fanout Connection Scaling (RVDT vs RVRP) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+RLIMIT_NOFILE (soft): 16384, trials: 4
+=== tier: 64 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4   64c RVDT      134243 ops/s  p50=  115.4us p99=   204.1us  rss=  3.2-> 22.0MiB (delta +18.8MiB)  threads=+66
+  trial 1/4   64c RVRP      121121 ops/s  p50=  126.5us p99=   229.7us  rss= 13.2-> 23.0MiB (delta  +9.8MiB)  threads=+66
+  trial 2/4   64c RVRP      122978 ops/s  p50=  126.3us p99=   208.6us  rss= 14.8-> 23.2MiB (delta  +8.4MiB)  threads=+66
+  trial 2/4   64c RVDT      132224 ops/s  p50=  116.1us p99=   230.7us  rss= 15.1-> 24.7MiB (delta  +9.6MiB)  threads=+66
+  trial 3/4   64c RVDT      134144 ops/s  p50=  115.8us p99=   235.5us  rss= 15.3-> 24.6MiB (delta  +9.3MiB)  threads=+66
+  trial 3/4   64c RVRP      115006 ops/s  p50=  128.9us p99=   291.0us  rss= 15.9-> 25.3MiB (delta  +9.4MiB)  threads=+66
+  trial 4/4   64c RVRP      120277 ops/s  p50=  127.3us p99=   229.4us  rss= 17.2-> 25.6MiB (delta  +8.4MiB)  threads=+66
+  trial 4/4   64c RVDT      132370 ops/s  p50=  116.3us p99=   199.9us  rss= 17.5-> 25.9MiB (delta  +8.4MiB)  threads=+66
+  summary 64c RVDT: 132224-134243 ops/s  p50=115.4-116.3us  rss_delta=8.4-18.8MiB  threads=+66
+  summary 64c RVRP: 115006-122978 ops/s  p50=126.3-128.9us  rss_delta=8.4-9.8MiB  threads=+66  ratio 0.86-0.93 (med 0.91) ahead 0/4
+=== tier: 256 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4  256c RVDT      141897 ops/s  p50=  111.8us p99=   276.6us  rss= 17.2-> 76.6MiB (delta +59.4MiB)  threads=+258
+  trial 1/4  256c RVRP      123234 ops/s  p50=  124.8us p99=   215.3us  rss= 39.4-> 78.1MiB (delta +38.7MiB)  threads=+258
+  trial 2/4  256c RVRP      115363 ops/s  p50=  131.6us p99=   256.8us  rss= 44.4-> 78.4MiB (delta +34.0MiB)  threads=+258
+  trial 2/4  256c RVDT      141238 ops/s  p50=  113.3us p99=   271.7us  rss= 44.7-> 78.8MiB (delta +34.1MiB)  threads=+258
+  trial 3/4  256c RVDT      132012 ops/s  p50=  117.4us p99=   207.4us  rss= 40.6-> 77.4MiB (delta +36.9MiB)  threads=+258
+  trial 3/4  256c RVRP      121750 ops/s  p50=  125.8us p99=   225.8us  rss= 40.6-> 79.2MiB (delta +38.6MiB)  threads=+258
+  trial 4/4  256c RVRP      121875 ops/s  p50=  126.5us p99=   223.0us  rss= 45.5-> 79.3MiB (delta +33.8MiB)  threads=+258
+  trial 4/4  256c RVDT      134775 ops/s  p50=  115.1us p99=   204.0us  rss= 45.5-> 79.4MiB (delta +33.8MiB)  threads=+258
+  summary 256c RVDT: 132012-141897 ops/s  p50=111.8-117.4us  rss_delta=33.8-59.4MiB  threads=+258
+  summary 256c RVRP: 115363-123234 ops/s  p50=124.8-131.6us  rss_delta=33.8-38.7MiB  threads=+258  ratio 0.82-0.92 (med 0.89) ahead 0/4
+=== tier: 1024 concurrent connections (16 active workers round-robin DictGet 64B) ===
+  trial 1/4 1024c RVDT      124778 ops/s  p50=  120.0us p99=   245.2us  rss= 41.3->290.3MiB (delta +249.0MiB)  threads=+1026
+  trial 1/4 1024c RVRP      106778 ops/s  p50=  135.1us p99=   312.1us  rss= 42.9->204.0MiB (delta +161.1MiB)  threads=+1026
+  trial 2/4 1024c RVRP      114930 ops/s  p50=  131.3us p99=   259.0us  rss= 45.9->205.0MiB (delta +159.1MiB)  threads=+1026
+  trial 2/4 1024c RVDT      131895 ops/s  p50=  116.7us p99=   203.1us  rss= 46.8->292.8MiB (delta +246.0MiB)  threads=+1026
+  trial 3/4 1024c RVDT      143742 ops/s  p50=  112.0us p99=   285.7us  rss= 44.4->291.4MiB (delta +247.0MiB)  threads=+1026
+  trial 3/4 1024c RVRP      116251 ops/s  p50=  131.2us p99=   258.0us  rss= 44.9->206.0MiB (delta +161.1MiB)  threads=+1026
+  trial 4/4 1024c RVRP      115545 ops/s  p50=  131.8us p99=   231.9us  rss= 46.5->206.1MiB (delta +159.6MiB)  threads=+1026
+  trial 4/4 1024c RVDT      135232 ops/s  p50=  117.2us p99=   231.6us  rss= 46.9->293.2MiB (delta +246.4MiB)  threads=+1026
+  summary 1024c RVDT: 124778-143742 ops/s  p50=112.0-120.0us  rss_delta=246.0-249.0MiB  threads=+1026
+  summary 1024c RVRP: 106778-116251 ops/s  p50=131.2-135.1us  rss_delta=159.1-161.1MiB  threads=+1026  ratio 0.81-0.87 (med 0.86) ahead 0/4
+
+=== rvisor-infra-data: Step 7 — Long-Poll RingFetch Wake Stage Breakdown ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+--- mode: parked-sync (1500 cycles) ---
+  [parked-sync] RVDT           parked=1500/1500  total p50= 131.6us p99=  217.9us
+      send->app_in= 47.2/  91.9  app_in->notify= 0.3/  4.7  notify->woke= 32.3/  67.1  woke->enc= 1.2/  2.6  enc->disp= 31.9/  52.8  disp->recv= 16.3/  47.2  (notify->prod_recv= 65.1/ 117.8) [p50/p99 us]
+  [parked-sync] RVRP           parked=1500/1500  total p50= 137.1us p99=  208.8us
+      send->app_in= 51.5/  93.4  app_in->notify= 0.3/  0.4  notify->woke=  0.1/   0.4  woke->enc= 0.3/  0.6  enc->disp= 18.9/  39.4  disp->recv= 63.4/ 102.4  (notify->prod_recv= 68.1/ 111.1) [p50/p99 us]
+  [parked-sync] RVRP-wk-fetch  parked=1500/1500  total p50= 174.9us p99=  264.5us
+      send->app_in= 52.8/  89.9  app_in->notify= 0.2/  0.4  notify->woke= 32.4/  60.0  woke->enc= 1.4/  2.7  enc->disp= 19.4/  38.0  disp->recv= 65.8/ 118.9  (notify->prod_recv= 66.3/ 105.0) [p50/p99 us]
+  [parked-sync] RVRP-inl-fetch parked=1500/1500  total p50= 136.2us p99=  191.4us
+      send->app_in= 51.3/  82.4  app_in->notify= 0.3/  4.7  notify->woke= 32.2/  57.4  woke->enc= 1.3/  2.7  enc->disp=  0.1/   0.5  disp->recv= 48.9/  77.9  (notify->prod_recv= 65.6/ 101.0) [p50/p99 us]
+--- mode: racing (1500 cycles) ---
+  [racing     ] RVDT           parked=1397/1500  total p50= 129.1us p99=  190.1us
+      send->app_in= 49.3/  77.5  app_in->notify= 0.2/  2.2  notify->woke= 31.5/  59.8  woke->enc= 1.2/  2.4  enc->disp= 31.4/  58.7  disp->recv= 14.3/  41.0  (notify->prod_recv= 63.1/ 106.0) [p50/p99 us]
+  [racing     ] RVRP           parked=1422/1500  total p50= 143.7us p99=  208.7us
+      send->app_in= 58.0/  90.4  app_in->notify= 0.3/  1.0  notify->woke=  0.1/   0.3  woke->enc= 0.5/  0.9  enc->disp= 20.3/  38.6  disp->recv= 63.3/ 102.7  (notify->prod_recv= 71.2/ 114.7) [p50/p99 us]
+  [racing     ] RVRP-wk-fetch  parked=  82/1500  total p50= 167.8us p99=  289.5us
+      send->app_in= 59.0/ 101.6  app_in->notify= 0.3/  0.6  notify->woke= 35.0/  98.1  woke->enc= 1.4/  2.6  enc->disp= 20.7/  37.3  disp->recv= 65.9/ 122.0  (notify->prod_recv= 51.1/  93.0) [p50/p99 us]
+  [racing     ] RVRP-inl-fetch parked=1421/1500  total p50= 145.7us p99=  214.0us
+      send->app_in= 58.4/  99.1  app_in->notify= 0.2/  4.6  notify->woke= 34.2/  62.9  woke->enc= 1.4/  2.4  enc->disp=  0.1/   0.5  disp->recv= 51.5/  89.0  (notify->prod_recv= 68.6/ 110.1) [p50/p99 us]
+
+=== Run A: RingFetch long-poll wake 1c (6 trials) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+  RingFetch long-poll wake 1c            RVDT                  6010-6900        wakes/s
+  RingFetch long-poll wake 1c            RVRP                  6030-6304        wakes/s ratio 0.89-1.00 (median 0.96) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-wk-fetch         5166-5793        wakes/s ratio 0.77-0.89 (median 0.86) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5817-6558        wakes/s ratio 0.88-1.01 (median 0.97) ahead 1/6
+
+=== Run B: RingFetch long-poll wake 1c (6 trials, back to back) ===
+commit: 641d4cdcd26e0cd2d242e638e3878c7410236602
+  RingFetch long-poll wake 1c            RVDT                  5464-7734        wakes/s
+  RingFetch long-poll wake 1c            RVRP                  5758-6104        wakes/s ratio 0.74-1.08 (median 0.95) ahead 1/6
+  RingFetch long-poll wake 1c            RVRP-wk-fetch         4955-5470        wakes/s ratio 0.70-0.97 (median 0.83) ahead 0/6
+  RingFetch long-poll wake 1c            RVRP-inl-fetch        5395-6250        wakes/s ratio 0.81-1.00 (median 0.94) ahead 0/6
 ```

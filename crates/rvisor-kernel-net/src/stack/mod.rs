@@ -12,7 +12,7 @@ pub mod snapshot;
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -20,7 +20,7 @@ use rvisor_kernel_abi::errno::Errno;
 use crate::abi::{DeferredActions, MsgFlags, Readiness, SandboxEpoch, SnapshotError, net_errno};
 use crate::addr::{SandboxId, SandboxNetworkIdentity};
 use crate::icmp::{IcmpEngine, IcmpIngressAction, IcmpRxMessage, IcmpSocketId};
-use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL};
+use crate::iface::{ETH0_IFINDEX, InterfaceTable, LO_IFINDEX, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::nat::{
     DomainGuardrail, DomainPolicy, EgressPortBlock, GuardrailVerdict, NatOutcome, NatTable,
 };
@@ -74,6 +74,13 @@ impl TxFrameSink for StackTx<'_> {
     }
 }
 
+/// Frames `tx_queue` holds before it drops new ones at the tail (Linux's `txqueuelen` for
+/// `eth0` is 1000). Frames are at most one MTU (GSO is off by default), so this bounds the queue
+/// at about 6 MiB. It holds one connection's whole send window (`max_sndbuf`, 4 MiB) at the
+/// smallest MSS the stack uses (1220 B, IPv6 minimum MTU: 3438 frames) behind a full NIC ring,
+/// so a stack with a draining NIC does not drop on that path.
+pub const TX_QUEUE_MAX_FRAMES: usize = 4096;
+
 /// Complete per-sandbox network stack.
 pub struct NetStack {
     iface: RwLock<InterfaceTable>,
@@ -85,6 +92,7 @@ pub struct NetStack {
     guardrail: Mutex<DomainGuardrail>,
     sysctl: RwLock<SysctlConfig>,
     tx_queue: Mutex<VecDeque<CapturedFrame>>,
+    tx_queue_limit: AtomicUsize,
     lo_queue: Mutex<VecDeque<CapturedFrame>>,
     stats_lo: Mutex<InterfaceCounters>,
     stats_eth0: Mutex<InterfaceCounters>,
@@ -111,6 +119,7 @@ impl NetStack {
             guardrail: Mutex::new(DomainGuardrail::default()),
             sysctl: RwLock::new(SysctlConfig::default()),
             tx_queue: Mutex::new(VecDeque::new()),
+            tx_queue_limit: AtomicUsize::new(TX_QUEUE_MAX_FRAMES),
             lo_queue: Mutex::new(VecDeque::new()),
             stats_lo: Mutex::new(InterfaceCounters::default()),
             stats_eth0: Mutex::new(InterfaceCounters::default()),
@@ -255,6 +264,7 @@ impl NetStack {
         remote: SocketAddr,
         now_us: u64,
     ) -> Result<(ConnHandle, DeferredActions), Errno> {
+        self.require_route(remote.ip)?;
         let (v4, v6) = self.default_local_addrs();
         let (h, actions) = self.with_tx(now_us, |tx| {
             self.tcp.connect(sock, remote, v4, v6, now_us, tx)
@@ -386,6 +396,7 @@ impl NetStack {
     }
 
     pub fn udp_connect(&self, id: UdpSocketId, peer: SocketAddr) -> Result<(), Errno> {
+        self.require_route(peer.ip)?;
         let (v4, v6) = self.default_local_addrs();
         self.udp.lock().unwrap().connect(id, peer, v4, v6)
     }
@@ -397,6 +408,9 @@ impl NetStack {
         dest: Option<SocketAddr>,
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
+        if let Some(dest) = dest {
+            self.require_route(dest.ip)?;
+        }
         let (v4, v6) = self.default_local_addrs();
         let (n, actions) = self.with_tx(now_us, |tx| {
             self.udp
@@ -509,6 +523,34 @@ impl NetStack {
 
     pub fn icmp_close(&self, id: IcmpSocketId) -> Result<(), Errno> {
         self.icmp.lock().unwrap().close(id)
+    }
+
+    /// Bound `tx_queue` at `frames` (default [`TX_QUEUE_MAX_FRAMES`]); frames past it are dropped
+    /// at the tail and counted in `eth0`'s `tx_drop`.
+    pub fn set_tx_queue_limit(&self, frames: usize) {
+        self.tx_queue_limit.store(frames, Ordering::Relaxed);
+    }
+
+    /// Remove `eth0`'s routes, for a sandbox with no NIC behind `eth0`: off-box destinations
+    /// then fail with `ENETUNREACH`, as on Linux with no route, instead of queueing frames.
+    pub fn remove_eth0_routes(&self) {
+        self.iface
+            .write()
+            .unwrap()
+            .remove_routes_via(ETH0_IFINDEX, RT_TABLE_MAIN);
+    }
+
+    /// `ENETUNREACH` for a destination that is neither local nor covered by a route.
+    fn require_route(&self, dst: IpAddrBytes) -> Result<(), Errno> {
+        let ip = dst.to_v4_mapped().map_or_else(|| dst.to_ip(), IpAddr::V4);
+        if ip.is_loopback()
+            || ip.is_unspecified()
+            || self.iface.read().unwrap().lookup_route(ip).is_some()
+        {
+            Ok(())
+        } else {
+            Err(net_errno::ENETUNREACH)
+        }
     }
 
     /// Returns `true` if external outbound frames are currently queued for virtual NIC TX drain.
@@ -629,15 +671,14 @@ impl NetStack {
                     NatOutcome::Translated { .. } | NatOutcome::Bypassed
                 )
         };
-        if keep {
-            {
-                let mut st = self.stats_eth0.lock().unwrap();
-                st.tx_packets += 1;
-                st.tx_bytes += frame.bytes.len() as u64;
-            }
-            self.tx_queue.lock().unwrap().push_back(frame);
+        let mut q = self.tx_queue.lock().unwrap();
+        let mut st = self.stats_eth0.lock().unwrap();
+        if keep && q.len() < self.tx_queue_limit.load(Ordering::Relaxed) {
+            st.tx_packets += 1;
+            st.tx_bytes += frame.bytes.len() as u64;
+            q.push_back(frame);
         } else {
-            self.stats_eth0.lock().unwrap().tx_drop += 1;
+            st.tx_drop += 1;
         }
         false
     }
@@ -953,6 +994,7 @@ impl NetStack {
             guardrail: Mutex::new(DomainGuardrail::new(snap.guardrail_policy.clone())),
             sysctl: RwLock::new(snap.sysctl),
             tx_queue: Mutex::new(VecDeque::new()),
+            tx_queue_limit: AtomicUsize::new(TX_QUEUE_MAX_FRAMES),
             lo_queue: Mutex::new(VecDeque::new()),
             stats_lo: Mutex::new(InterfaceCounters::default()),
             stats_eth0: Mutex::new(InterfaceCounters::default()),

@@ -634,8 +634,9 @@ impl Client {
         })
     }
 
-    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
-    /// or `options.timeout` expires.
+    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal state
+    /// (`exited`, `failed`, `missing`), enters `region_blackout` (unless
+    /// `options.wait_through_blackout` is `true`), or `options.timeout` expires.
     pub fn wait_for_exit(&self, id: JobId, options: WaitOptions) -> Result<SandboxInfo> {
         let deadline = options.timeout.map(|d| Instant::now() + d);
         let poll_interval = if options.poll_interval.is_zero() {
@@ -646,7 +647,7 @@ impl Client {
 
         loop {
             let info = self.get_sandbox(id)?;
-            if info.is_exited() {
+            if info.is_terminal() || (info.is_region_blackout() && !options.wait_through_blackout) {
                 return Ok(info);
             }
             if let Some(dl) = deadline {
