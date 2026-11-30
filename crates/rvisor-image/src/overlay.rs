@@ -541,35 +541,99 @@ fn validate_symlink_target(target: &[u8]) -> Result<(), ImageError> {
     Ok(())
 }
 
-fn slice_patch(p: &OverlayExtentPatch, from: u64, to: u64) -> OverlayExtentPatch {
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PatchDataRef<'a> {
+    Bytes(&'a [u8]),
+    Extent {
+        blob_id: BlobId,
+        blob_offset: u32,
+        len: u32,
+    },
+    Zero(u64),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PatchEntry<'a> {
+    file_offset: u64,
+    data: PatchDataRef<'a>,
+}
+
+impl<'a> PatchEntry<'a> {
+    fn from_patch(patch: &'a OverlayExtentPatch) -> Self {
+        let data = match &patch.data {
+            OverlayPatchData::Bytes(b) => PatchDataRef::Bytes(b.as_slice()),
+            OverlayPatchData::Extent {
+                blob_id,
+                blob_offset,
+                len,
+            } => PatchDataRef::Extent {
+                blob_id: *blob_id,
+                blob_offset: *blob_offset,
+                len: *len,
+            },
+            OverlayPatchData::Zero(len) => PatchDataRef::Zero(*len),
+        };
+        Self {
+            file_offset: patch.file_offset,
+            data,
+        }
+    }
+
+    const fn bytes(file_offset: u64, bytes: &'a [u8]) -> Self {
+        Self {
+            file_offset,
+            data: PatchDataRef::Bytes(bytes),
+        }
+    }
+
+    const fn zero(file_offset: u64, len: u64) -> Self {
+        Self {
+            file_offset,
+            data: PatchDataRef::Zero(len),
+        }
+    }
+
+    const fn len(&self) -> u64 {
+        match self.data {
+            PatchDataRef::Bytes(b) => b.len() as u64,
+            PatchDataRef::Extent { len, .. } => len as u64,
+            PatchDataRef::Zero(len) => len,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn slice_patch<'a>(p: PatchEntry<'a>, from: u64, to: u64) -> PatchEntry<'a> {
     let skip = from - p.file_offset;
     let len = to - from;
-    let data = match &p.data {
-        OverlayPatchData::Bytes(b) => {
-            OverlayPatchData::Bytes(b[skip as usize..(skip + len) as usize].to_vec())
-        }
-        OverlayPatchData::Extent {
+    let data = match p.data {
+        PatchDataRef::Bytes(b) => PatchDataRef::Bytes(&b[skip as usize..(skip + len) as usize]),
+        PatchDataRef::Extent {
             blob_id,
             blob_offset,
             ..
-        } => OverlayPatchData::Extent {
-            blob_id: *blob_id,
+        } => PatchDataRef::Extent {
+            blob_id,
             blob_offset: blob_offset + skip as u32,
             len: len as u32,
         },
-        OverlayPatchData::Zero(_) => OverlayPatchData::Zero(len),
+        PatchDataRef::Zero(_) => PatchDataRef::Zero(len),
     };
-    OverlayExtentPatch {
+    PatchEntry {
         file_offset: from,
         data,
     }
 }
 
 /// A file's patches, sorted and non-overlapping, keyed by `file_offset`. Each `pwrite` is one
-/// insert that splits only the patches it overlaps, so overwritten bytes are never stored.
-type PatchSet = BTreeMap<u64, OverlayExtentPatch>;
+/// insert that splits only the patches it overlaps in O(1) without copying buffered bytes, so
+/// overwritten bytes are never stored.
+type PatchSet<'a> = BTreeMap<u64, PatchEntry<'a>>;
 
-fn insert_patch(set: &mut PatchSet, p: OverlayExtentPatch) {
+fn insert_patch<'a>(set: &mut PatchSet<'a>, p: PatchEntry<'a>) {
     if p.is_empty() {
         return;
     }
@@ -584,10 +648,10 @@ fn insert_patch(set: &mut PatchSet, p: OverlayExtentPatch) {
         let q = set.remove(&k).expect("key from range");
         let q_end = q.file_offset + q.len();
         if q.file_offset < start {
-            set.insert(q.file_offset, slice_patch(&q, q.file_offset, start));
+            set.insert(q.file_offset, slice_patch(q, q.file_offset, start));
         }
         if q_end > end {
-            set.insert(end, slice_patch(&q, end, q_end));
+            set.insert(end, slice_patch(q, end, q_end));
         }
     }
     set.insert(start, p);
@@ -595,16 +659,13 @@ fn insert_patch(set: &mut PatchSet, p: OverlayExtentPatch) {
 
 /// `ftruncate` from `prev_size` to `new_size`: drop or clip patches past a shrink, zero-fill
 /// a growth so nothing beneath shows through.
-fn resize_patches(set: &mut PatchSet, prev_size: u64, new_size: u64) {
+fn resize_patches<'a>(set: &mut PatchSet<'a>, prev_size: u64, new_size: u64) {
     if new_size > prev_size {
-        insert_patch(
-            set,
-            OverlayExtentPatch::zero(prev_size, new_size - prev_size),
-        );
+        insert_patch(set, PatchEntry::zero(prev_size, new_size - prev_size));
         return;
     }
     set.split_off(&new_size);
-    if let Some((_, last)) = set.last_key_value()
+    if let Some((_, &last)) = set.last_key_value()
         && last.file_offset + last.len() > new_size
     {
         let clipped = slice_patch(last, last.file_offset, new_size);
@@ -660,7 +721,7 @@ pub fn apply_overlay_to_image<S: BlobStore + ?Sized>(
                 patches,
             } => {
                 validate_patches(*new_size, patches, &mut external_extents)?;
-                tree.patch(path, *meta, *new_size, patches.clone())?;
+                tree.patch(path, *meta, *new_size, patches)?;
             }
             OverlayOp::Link { link, target } => tree.link(link, target)?,
             OverlayOp::Metadata(path, patch) => tree.patch_metadata(path, patch)?,
@@ -713,26 +774,26 @@ struct TaggedExtent {
     from_base: bool,
 }
 
-enum OverlayFileBody {
+enum OverlayFileBody<'a> {
     Resolved {
         size: u64,
         extents: Vec<TaggedExtent>,
     },
-    NewBytes(Vec<u8>),
+    NewBytes(&'a [u8]),
     Patched {
         base_extents: Vec<TaggedExtent>,
         new_size: u64,
-        patches: PatchSet,
+        patches: PatchSet<'a>,
     },
 }
 
-impl OverlayFileBody {
+impl<'a> OverlayFileBody<'a> {
     const EMPTY: Self = Self::Resolved {
         size: 0,
         extents: Vec::new(),
     };
 
-    fn patched(self, new_size: u64, patches: Vec<OverlayExtentPatch>) -> Self {
+    fn patched(self, new_size: u64, patches: &'a [OverlayExtentPatch]) -> Self {
         let (base_extents, prev_size, mut set) = match self {
             Self::Resolved { extents, size } => (extents, size, PatchSet::new()),
             Self::Patched {
@@ -743,13 +804,13 @@ impl OverlayFileBody {
             Self::NewBytes(b) => {
                 let mut set = PatchSet::new();
                 let size = b.len() as u64;
-                insert_patch(&mut set, OverlayExtentPatch::bytes(0, b));
+                insert_patch(&mut set, PatchEntry::bytes(0, b));
                 (Vec::new(), size, set)
             }
         };
         resize_patches(&mut set, prev_size, new_size);
         for p in patches {
-            insert_patch(&mut set, p);
+            insert_patch(&mut set, PatchEntry::from_patch(p));
         }
         Self::Patched {
             base_extents,
@@ -759,14 +820,14 @@ impl OverlayFileBody {
     }
 }
 
-enum OverlayBody {
+enum OverlayBody<'a> {
     Directory(BTreeMap<Vec<u8>, usize>),
-    Regular(OverlayFileBody),
+    Regular(OverlayFileBody<'a>),
     Symlink(Vec<u8>),
     Special,
 }
 
-struct OverlayNode {
+struct OverlayNode<'a> {
     kind: InodeKind,
     mode: u32,
     uid: u32,
@@ -775,11 +836,16 @@ struct OverlayNode {
     mtime_nsec: u32,
     rdev_major: u32,
     rdev_minor: u32,
-    body: OverlayBody,
+    body: OverlayBody<'a>,
 }
 
-impl OverlayNode {
-    fn new(kind: InodeKind, meta: OverlayNodeMeta, rdev: (u32, u32), body: OverlayBody) -> Self {
+impl<'a> OverlayNode<'a> {
+    fn new(
+        kind: InodeKind,
+        meta: OverlayNodeMeta,
+        rdev: (u32, u32),
+        body: OverlayBody<'a>,
+    ) -> Self {
         Self {
             kind,
             mode: meta.mode & MODE_PERM_MASK,
@@ -804,7 +870,7 @@ impl OverlayNode {
     }
 }
 
-fn apply_meta(node: &mut OverlayNode, meta: OverlayNodeMeta) {
+fn apply_meta(node: &mut OverlayNode<'_>, meta: OverlayNodeMeta) {
     node.mode = meta.mode & MODE_PERM_MASK;
     node.uid = meta.uid;
     node.gid = meta.gid;
@@ -812,11 +878,11 @@ fn apply_meta(node: &mut OverlayNode, meta: OverlayNodeMeta) {
     node.mtime_nsec = meta.mtime_nsec;
 }
 
-struct OverlayTree {
-    nodes: Vec<OverlayNode>,
+struct OverlayTree<'a> {
+    nodes: Vec<OverlayNode<'a>>,
 }
 
-impl OverlayTree {
+impl<'a> OverlayTree<'a> {
     fn empty_scratch() -> Self {
         Self {
             nodes: vec![OverlayNode::default_dir()],
@@ -889,7 +955,7 @@ impl OverlayTree {
         Ok(Self { nodes })
     }
 
-    fn alloc_node(&mut self, node: OverlayNode) -> usize {
+    fn alloc_node(&mut self, node: OverlayNode<'a>) -> usize {
         let idx = self.nodes.len();
         self.nodes.push(node);
         idx
@@ -949,7 +1015,7 @@ impl OverlayTree {
         &mut self,
         path: &str,
         meta: OverlayNodeMeta,
-        spec: &NodeSpec,
+        spec: &'a NodeSpec,
         external_extents: &mut HashMap<BlobId, u64>,
     ) -> Result<(), ImageError> {
         let comps = split_components(path);
@@ -984,7 +1050,7 @@ impl OverlayTree {
                 (InodeKind::Directory, (0, 0), body)
             }
             NodeSpec::Bytes(bytes) => {
-                let body = OverlayBody::Regular(OverlayFileBody::NewBytes(bytes.clone()));
+                let body = OverlayBody::Regular(OverlayFileBody::NewBytes(bytes.as_slice()));
                 (InodeKind::Regular, (0, 0), body)
             }
             NodeSpec::Extents { size, extents } => {
@@ -1029,7 +1095,7 @@ impl OverlayTree {
         path: &str,
         meta: Option<OverlayNodeMeta>,
         new_size: u64,
-        patches: Vec<OverlayExtentPatch>,
+        patches: &'a [OverlayExtentPatch],
     ) -> Result<(), ImageError> {
         let comps = split_components(path);
         let (name, parents) = comps.split_last().expect("non-root path");
@@ -1310,7 +1376,7 @@ impl OverlayTree {
                     }
                     let src = stage_new_bytes(
                         &store_ref,
-                        bytes.as_slice(),
+                        bytes,
                         opts,
                         effective_pack_limit,
                         &mut packer,
@@ -1325,12 +1391,12 @@ impl OverlayTree {
                 } => {
                     resolved_file_extents[ino_idx].0 = *new_size;
                     for (patch_idx, patch) in patches.values().enumerate() {
-                        if let OverlayPatchData::Bytes(bytes) = &patch.data
+                        if let PatchDataRef::Bytes(bytes) = patch.data
                             && !bytes.is_empty()
                         {
                             let src = stage_new_bytes(
                                 &store_ref,
-                                bytes.as_slice(),
+                                bytes,
                                 opts,
                                 effective_pack_limit,
                                 &mut packer,
@@ -1380,8 +1446,8 @@ impl OverlayTree {
                 }
                 let start = patch.file_offset;
                 let end = start + len;
-                let replacement = match &patch.data {
-                    OverlayPatchData::Bytes(_) => {
+                let replacement = match patch.data {
+                    PatchDataRef::Bytes(_) => {
                         let src = patch_byte_sources
                             .get(&(ino_idx, patch_idx))
                             .expect("non-empty byte patch must be staged");
@@ -1391,20 +1457,20 @@ impl OverlayTree {
                         };
                         slices_to_tagged_extents(start, slices)
                     }
-                    OverlayPatchData::Extent {
+                    PatchDataRef::Extent {
                         blob_id,
                         blob_offset,
                         len,
                     } => vec![TaggedExtent {
                         ext: ResolvedExtent {
                             file_offset: start,
-                            blob_id: *blob_id,
-                            blob_offset: *blob_offset,
-                            len: *len,
+                            blob_id,
+                            blob_offset,
+                            len,
                         },
                         from_base: false,
                     }],
-                    OverlayPatchData::Zero(_) => Vec::new(),
+                    PatchDataRef::Zero(_) => Vec::new(),
                 };
                 resolved_patches.push((start, end, replacement));
             }
@@ -1585,105 +1651,132 @@ fn slices_to_tagged_extents(base_file_offset: u64, slices: &[BlobSlice]) -> Vec<
     out
 }
 
-/// Splice `(start, end, replacement)` ranges onto `base_extents` clipped to `new_size`;
-/// untouched extents are kept as they are.
+fn push_coalesced(out: &mut Vec<TaggedExtent>, te: TaggedExtent) {
+    if te.ext.len == 0 {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.from_base == te.from_base
+        && last.ext.blob_id == te.ext.blob_id
+        && last.ext.file_offset.checked_add(u64::from(last.ext.len)) == Some(te.ext.file_offset)
+        && last.ext.blob_offset.checked_add(last.ext.len) == Some(te.ext.blob_offset)
+        && let Some(sum_len) = last.ext.len.checked_add(te.ext.len)
+    {
+        last.ext.len = sum_len;
+        return;
+    }
+    out.push(te);
+}
+
+/// Splice sorted, non-overlapping `(start, end, replacement)` ranges onto `base_extents` clipped
+/// to `new_size` in a single O(N + M) pass; untouched extents are kept as they are.
 fn splice_extents(
     base_extents: &[TaggedExtent],
     new_size: u64,
     patches: &[(u64, u64, Vec<TaggedExtent>)],
 ) -> Vec<TaggedExtent> {
-    // 1. Clip base extents to `[0, new_size)`.
-    let mut current: Vec<TaggedExtent> = Vec::with_capacity(base_extents.len());
-    for te in base_extents {
+    let mut out = Vec::with_capacity(base_extents.len() + patches.len());
+    let mut base_iter = base_extents.iter().filter_map(|te| {
         if te.ext.file_offset >= new_size || te.ext.len == 0 {
-            continue;
+            return None;
         }
         let ext_end = te.ext.file_offset + u64::from(te.ext.len);
         let clipped_len = (ext_end.min(new_size) - te.ext.file_offset) as u32;
-        if clipped_len > 0 {
-            current.push(TaggedExtent {
-                ext: ResolvedExtent {
-                    file_offset: te.ext.file_offset,
-                    blob_id: te.ext.blob_id,
-                    blob_offset: te.ext.blob_offset,
-                    len: clipped_len,
-                },
-                from_base: te.from_base,
-            });
-        }
-    }
+        (clipped_len > 0).then_some(TaggedExtent {
+            ext: ResolvedExtent {
+                file_offset: te.ext.file_offset,
+                blob_id: te.ext.blob_id,
+                blob_offset: te.ext.blob_offset,
+                len: clipped_len,
+            },
+            from_base: te.from_base,
+        })
+    });
 
-    // 2. Apply each patch sequentially (later patches win on overlap, matching POSIX `pwrite`).
+    let mut cur = base_iter.next();
+    let mut prev_patch_end = 0u64;
     for (patch_start, patch_end, replacement) in patches {
         let patch_start = *patch_start;
         let patch_end = *patch_end;
         if patch_start >= patch_end {
             continue;
         }
+        debug_assert!(
+            patch_start >= prev_patch_end,
+            "splice_extents requires sorted, non-overlapping patches"
+        );
+        prev_patch_end = patch_end;
 
-        // `lo`: first extent whose end > patch_start.
-        let lo =
-            current.partition_point(|te| te.ext.file_offset + u64::from(te.ext.len) <= patch_start);
-        // `hi`: first extent whose start >= patch_end.
-        let hi = current.partition_point(|te| te.ext.file_offset < patch_end);
-
-        let mut spliced: Vec<TaggedExtent> = Vec::with_capacity(replacement.len() + 2);
-
-        if lo < hi {
-            let first = current[lo];
-            if first.ext.file_offset < patch_start {
-                let left_len = (patch_start - first.ext.file_offset) as u32;
-                spliced.push(TaggedExtent {
-                    ext: ResolvedExtent {
-                        file_offset: first.ext.file_offset,
-                        blob_id: first.ext.blob_id,
-                        blob_offset: first.ext.blob_offset,
-                        len: left_len,
+        // Emit base extents (or left prefix) strictly before `patch_start`.
+        while let Some(te) = cur {
+            let te_end = te.ext.file_offset + u64::from(te.ext.len);
+            if te_end <= patch_start {
+                push_coalesced(&mut out, te);
+                cur = base_iter.next();
+            } else if te.ext.file_offset < patch_start {
+                let left_len = (patch_start - te.ext.file_offset) as u32;
+                push_coalesced(
+                    &mut out,
+                    TaggedExtent {
+                        ext: ResolvedExtent {
+                            file_offset: te.ext.file_offset,
+                            blob_id: te.ext.blob_id,
+                            blob_offset: te.ext.blob_offset,
+                            len: left_len,
+                        },
+                        from_base: te.from_base,
                     },
-                    from_base: first.from_base,
+                );
+                cur = Some(TaggedExtent {
+                    ext: ResolvedExtent {
+                        file_offset: patch_start,
+                        blob_id: te.ext.blob_id,
+                        blob_offset: te.ext.blob_offset + left_len,
+                        len: te.ext.len - left_len,
+                    },
+                    from_base: te.from_base,
                 });
+                break;
+            } else {
+                break;
             }
         }
 
-        spliced.extend_from_slice(replacement);
+        // Emit replacement extents for `[patch_start, patch_end)`.
+        for te in replacement {
+            push_coalesced(&mut out, *te);
+        }
 
-        if lo < hi {
-            let last = current[hi - 1];
-            let last_end = last.ext.file_offset + u64::from(last.ext.len);
-            if last_end > patch_end {
-                let delta = (patch_end - last.ext.file_offset) as u32;
-                let right_len = (last_end - patch_end) as u32;
-                spliced.push(TaggedExtent {
+        // Discard base extents (or prefix) covered by `[patch_start, patch_end)`.
+        while let Some(te) = cur {
+            let te_end = te.ext.file_offset + u64::from(te.ext.len);
+            if te_end <= patch_end {
+                cur = base_iter.next();
+            } else if te.ext.file_offset < patch_end {
+                let skip = (patch_end - te.ext.file_offset) as u32;
+                cur = Some(TaggedExtent {
                     ext: ResolvedExtent {
                         file_offset: patch_end,
-                        blob_id: last.ext.blob_id,
-                        blob_offset: last.ext.blob_offset + delta,
-                        len: right_len,
+                        blob_id: te.ext.blob_id,
+                        blob_offset: te.ext.blob_offset + skip,
+                        len: te.ext.len - skip,
                     },
-                    from_base: last.from_base,
+                    from_base: te.from_base,
                 });
+                break;
+            } else {
+                break;
             }
         }
-
-        current.splice(lo..hi, spliced);
     }
 
-    // 3. Coalesce adjacent contiguous extents sharing the same `(blob_id, from_base)`.
-    let mut coalesced: Vec<TaggedExtent> = Vec::with_capacity(current.len());
-    for te in current {
-        if let Some(last) = coalesced.last_mut()
-            && last.from_base == te.from_base
-            && last.ext.blob_id == te.ext.blob_id
-            && last.ext.file_offset.checked_add(u64::from(last.ext.len)) == Some(te.ext.file_offset)
-            && last.ext.blob_offset.checked_add(last.ext.len) == Some(te.ext.blob_offset)
-            && let Some(sum_len) = last.ext.len.checked_add(te.ext.len)
-        {
-            last.ext.len = sum_len;
-            continue;
-        }
-        coalesced.push(te);
+    // Emit any remaining base extents after the last patch.
+    while let Some(te) = cur {
+        push_coalesced(&mut out, te);
+        cur = base_iter.next();
     }
-    coalesced
+
+    out
 }
 
 fn validate_data_blob_id(id: &BlobId, label: &str) -> Result<(), ImageError> {
@@ -1872,4 +1965,59 @@ fn intern_bytes<'a>(
     pool.extend_from_slice(bytes);
     intern.insert(bytes, offset);
     Ok((offset, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_set_splits_buffered_bytes_without_copying_and_clips_on_resize() {
+        let base_buf = vec![0xA5u8; 64 * 1024];
+        let base_range = base_buf.as_ptr() as usize..(base_buf.as_ptr() as usize + base_buf.len());
+        let patch_a = vec![0x11u8; 4096];
+        let patch_b = vec![0x22u8; 4096];
+
+        let mut set = PatchSet::new();
+        insert_patch(&mut set, PatchEntry::bytes(0, &base_buf));
+        insert_patch(&mut set, PatchEntry::bytes(8192, &patch_a));
+        insert_patch(&mut set, PatchEntry::bytes(24576, &patch_b));
+
+        // Every remaining slice of `base_buf` must point directly inside `base_buf` (zero copy).
+        assert_eq!(set.len(), 5);
+        for (&off, entry) in &set {
+            let PatchDataRef::Bytes(slice) = entry.data else {
+                panic!("expected bytes entry at {off}");
+            };
+            if off == 8192 {
+                assert_eq!(slice.as_ptr(), patch_a.as_ptr());
+            } else if off == 24576 {
+                assert_eq!(slice.as_ptr(), patch_b.as_ptr());
+            } else {
+                let ptr = slice.as_ptr() as usize;
+                assert!(
+                    base_range.contains(&ptr) && ptr + slice.len() <= base_range.end,
+                    "split slice at {off} must borrow directly from base_buf"
+                );
+            }
+        }
+
+        // Truncate inside `patch_b`: trailing base slice must be dropped and `patch_b` clipped.
+        resize_patches(&mut set, 64 * 1024, 26000);
+        let last = set.last_key_value().unwrap().1;
+        assert_eq!(last.file_offset, 24576);
+        assert_eq!(last.len(), 26000 - 24576);
+        assert!(set.values().all(|e| e.file_offset + e.len() <= 26000));
+
+        // Completely overwrite `[0, 26000)`: no slice of `base_buf` remains in `set`.
+        let full_override = vec![0x33u8; 26000];
+        insert_patch(&mut set, PatchEntry::bytes(0, &full_override));
+        assert_eq!(set.len(), 1);
+        let only = set.get(&0).unwrap();
+        assert_eq!(only.data, PatchDataRef::Bytes(full_override.as_slice()));
+
+        // Truncate to zero: patch set must become completely empty.
+        resize_patches(&mut set, 26000, 0);
+        assert!(set.is_empty());
+    }
 }

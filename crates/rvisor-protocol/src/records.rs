@@ -77,7 +77,8 @@ pub enum JobRuntime {
     /// A plain process the worker supervises directly, with no isolation: for the fleet
     /// operator's own services only. The API admits it for the admin key alone. Its spec blob
     /// is a cold-boot spec whose image is a data blob holding the executable. It has no
-    /// snapshot, so it never names a manifest and is never resumed.
+    /// snapshot, so it never names a manifest, is never resumed, and its preemption outcome
+    /// must be [`PreemptionOutcome::Terminate`].
     Bare = 1,
 }
 
@@ -357,7 +358,12 @@ impl JobCreateRequest {
             }
             _ => {}
         }
-        validate_runtime(self.runtime, self.flags.mode(), &self.manifest_digest)?;
+        validate_runtime(
+            self.runtime,
+            self.flags.mode(),
+            self.flags.preemption_outcome()?,
+            &self.manifest_digest,
+        )?;
 
         let mut buf = [0u8; Self::WIRE_LEN];
         buf[0..2].copy_from_slice(&self.record_version.to_le_bytes());
@@ -426,7 +432,12 @@ impl JobCreateRequest {
             }
             _ => {}
         }
-        validate_runtime(runtime, flags.mode(), &manifest_digest)?;
+        validate_runtime(
+            runtime,
+            flags.mode(),
+            flags.preemption_outcome()?,
+            &manifest_digest,
+        )?;
 
         Ok(Self {
             record_version,
@@ -483,17 +494,32 @@ fn validate_create_blob_tag(
 fn validate_runtime(
     runtime: JobRuntime,
     mode: CreateMode,
+    preemption_outcome: PreemptionOutcome,
     manifest_digest: &Digest,
 ) -> Result<(), WireError> {
     match runtime {
         JobRuntime::Rvisor => Ok(()),
-        JobRuntime::Bare if mode == CreateMode::Resume => Err(WireError::InvalidField(
-            "a bare job has no snapshot and cannot be resumed",
-        )),
-        JobRuntime::Bare if *manifest_digest != [0u8; 32] => Err(WireError::InvalidField(
-            "a bare job starts from a spec blob, never a manifest",
-        )),
-        JobRuntime::Bare => Ok(()),
+        JobRuntime::Bare => {
+            match mode {
+                CreateMode::Create => {}
+                CreateMode::Resume => {
+                    return Err(WireError::InvalidField(
+                        "a bare job has no snapshot and cannot be resumed",
+                    ));
+                }
+            }
+            if *manifest_digest != [0u8; 32] {
+                return Err(WireError::InvalidField(
+                    "a bare job starts from a spec blob, never a manifest",
+                ));
+            }
+            match preemption_outcome {
+                PreemptionOutcome::Terminate => Ok(()),
+                PreemptionOutcome::Move | PreemptionOutcome::Stop => Err(WireError::InvalidField(
+                    "a bare job cannot be checkpointed; preemption_outcome must be terminate",
+                )),
+            }
+        }
     }
 }
 
