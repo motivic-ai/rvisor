@@ -27,13 +27,13 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-8vcpu-ubuntu-2404-arm
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: useblacksmith/checkout@v1 # v4.4.0
         with:
           fetch-depth: 2
 
@@ -112,9 +112,13 @@ jobs:
         timeout-minutes: 10
         run: cargo test ${{ steps.plan.outputs.tests }}
 
-      - name: Run join scoreboard
-        if: steps.plan.outputs.stack != 'false'
+      - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
+        if: github.event_name == 'push' && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
+
+      - name: Build local stack binaries once (debug profile)
+        if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
+        run: cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
 
       - name: Run Python SDK unit tests and e2e self-test
         if: steps.plan.outputs.stack != 'false'
@@ -125,7 +129,6 @@ jobs:
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
         if: steps.plan.outputs.stack != 'false'
         run: |
-          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data
           target/debug/rvisor local smoke --mode sim
           target/debug/rvisor local smoke --mode sim --strict-g1
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
@@ -140,9 +143,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo xtask fixtures --arch ${{ matrix.arch }}
-          cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
+          RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
@@ -150,8 +153,8 @@ jobs:
         timeout-minutes: 5
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
-      - name: Run 3-column runtime scoreboard with live rvisor-warden
-        if: steps.plan.outputs.warden != 'false'
+      - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
+        if: github.event_name == 'push' && steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail

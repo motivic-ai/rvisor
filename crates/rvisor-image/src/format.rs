@@ -70,6 +70,14 @@ pub const ROOT_INODE_ID: ImageInodeId = ImageInodeId(1);
 
 const MAX_NSEC: u32 = 999_999_999;
 
+/// Longest entry name an image may hold, in bytes (Linux `NAME_MAX`).
+pub const MAX_NAME_LEN: usize = 255;
+
+/// Longest absolute path or symlink target an archive entry may name at ingest, in bytes (Linux
+/// `PATH_MAX` less its NUL). A stored image may be deeper: a guest can build such a tree with
+/// relative operations, so [`ImageIndex::validate`] does not bound depth.
+pub const MAX_PATH_LEN: usize = 4095;
+
 /// Image-local inode identifier (`1..=N`, with `ImageInodeId(1)` always the root directory).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
@@ -544,7 +552,12 @@ impl ImageIndex {
                 )));
             }
             let name = &self.string_pool[start..end];
-            if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
+            if name == b"."
+                || name == b".."
+                || name.len() > MAX_NAME_LEN
+                || name.contains(&b'/')
+                || name.contains(&0)
+            {
                 return Err(ImageError::InvalidFormat(format!(
                     "dirents[{idx}] contains invalid entry name"
                 )));
@@ -648,7 +661,39 @@ impl ImageIndex {
             }
         }
 
-        Ok(())
+        self.validate_tree()
+    }
+
+    /// Every directory is reached from the root by exactly one dirent and every inode by at least
+    /// one, so a walk from the root ends. Linear time; the depth of the tree is not bounded.
+    fn validate_tree(&self) -> Result<(), ImageError> {
+        let mut reached = vec![false; self.inodes.len()];
+        reached[0] = true;
+        let mut dirs = vec![0usize];
+        while let Some(dir) = dirs.pop() {
+            let inode = &self.inodes[dir];
+            let start = inode.data_start as usize;
+            for d in &self.dirents[start..start + inode.data_len as usize] {
+                let child = (d.child.0 - 1) as usize;
+                if d.kind == InodeKind::Directory {
+                    if reached[child] {
+                        return Err(ImageError::InvalidFormat(format!(
+                            "directory inode {} is reached more than once (a cycle or an alias)",
+                            d.child
+                        )));
+                    }
+                    dirs.push(child);
+                }
+                reached[child] = true;
+            }
+        }
+        match reached.iter().position(|r| !r) {
+            Some(idx) => Err(ImageError::InvalidFormat(format!(
+                "inode {} is not reachable from the root",
+                idx + 1
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Encode this image index into its binary `RVIM` payload (excluding the `RVIX` envelope).

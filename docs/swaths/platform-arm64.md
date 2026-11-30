@@ -1,6 +1,6 @@
 # Platform (arm64) swath handbook
 
-For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`9726fcb3`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` with their command, commit, machine and raw output (the #526 and #537 native Neoverse-V1 records cited below are being added to `BENCHMARKS.md` in PR #607).
+For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`d35ee270`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` with their command, commit, machine and raw output (the #526 and #537 native Neoverse-V1 records cited below are being added to `BENCHMARKS.md` in PR #607).
 
 Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7. Hardware this swath lacks is tracked on issue #14.
 
@@ -18,7 +18,7 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | `caps().vcpu_thread_movable` | `true` | `true` |
 | FP state carried | FPSIMD, 528 bytes (`DEFAULT_FP_LAYOUT`) | the same |
 | Several vCPUs of one address space at once | **yes** (#322, fixes #298): one stub thread per vCPU slot concurrently | yes |
-| Needs | `seccomp`, `pidfd_open`, memfd sealing (pre-6.13 sealed stub code memfd fix in flight in #620 / #597); works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
+| Needs | `seccomp`, `pidfd_open`, memfd sealing (works on Linux < 6.13 after #620 / #597); works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
 Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap backend also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose arm64 knob is `spin_ns` — how long both sides spin before sleeping on a futex (default 50 µs; `SeccompTrapConfig::pure_futex()` for none; adaptive hand-off spin is in flight in #565). Arm64 ignores `patch_threshold`.
 
@@ -26,9 +26,8 @@ There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the proj
 
 ### CPU features, PAC, and SVE
 
-- **Host probing, guest allowlist, and PAC (#453, #454):** `rvisor_kernel_arch::arm64` provides `hwcap::GUEST`, `hwcap2::GUEST`, and `CpuFeatures::guest_view()`. `rvisor-kernel-platform` provides `host_cpu_features()` and `guest_pac_keys_disabled()`, and disables guest pointer-authentication address keys (`PR_PAC_SET_ENABLED_KEYS`) in every stub so snapshots stay portable across host processes (a clean native Neoverse-V1 A/B in #537 confirmed zero measurable cost outside run-to-run spread).
-- **Warden `AT_HWCAP` / `AT_HWCAP2` wiring:** on `main` (`9726fcb3`), `rvisor-warden` still leaves `AT_HWCAP` and `AT_HWCAP2` at 0 (so glibc and libgcc take baseline code without LSE atomics or crypto instructions); wiring `CpuFeatures::guest_view()` into the guest auxv is in flight in kernel PR #590 (#457).
-- **SVE state is not carried.** Only the 528-byte FPSIMD image is saved and restored, and `hwcap::GUEST` / `hwcap2::GUEST` hide all SVE and SME bits. Native Neoverse-V1 runs (#526, 256-bit SVE) verified that when a guest obeys its auxv (and even after writing `z0-z31`, since the arm64 syscall ABI discards SVE state above 128 bits on syscall entry), the Linux kernel puts only a 16-byte header-only `sve` record (no SVE register payload; 544 bytes total with `fpsimd`) in the `SIGSYS` frame.
+- **Host probing, guest allowlist, and `AT_HWCAP` / `AT_HWCAP2` (#453, #454, #590):** `rvisor_kernel_arch::arm64` provides `hwcap::GUEST`, `hwcap2::GUEST`, and `CpuFeatures::guest_view()`, exposing only stateless ISA features (LSE atomics, CRC32 56x, SHA-256 7.9x on Neoverse-V1) and never SVE, SME, PAC, BTI, MTE, or `HWCAP_CPUID` (`docs/designs/arm64-cpu-baseline.md`). `rvisor-kernel-platform` provides `host_cpu_features()` and `guest_pac_keys_disabled()`, and disables guest pointer-authentication address keys (`PR_PAC_SET_ENABLED_KEYS`) in every stub so snapshots stay portable across host processes (a clean native Neoverse-V1 A/B in #537 confirmed zero measurable cost outside run-to-run spread; on a PAC host with a kernel before 5.13 it cannot be done and `guest_pac_keys_disabled()` returns `false`). Kernel PR #590 wired `CpuFeatures::guest_view()` into guest `AT_HWCAP`/`AT_HWCAP2` and `/proc/cpuinfo` on `main`; `mrs` of ID registers still returns the host's values.
+- **SVE state is not carried.** Only the 528-byte FPSIMD image is saved and restored, and `hwcap::GUEST` / `hwcap2::GUEST` hide all SVE and SME bits. A guest that runs SVE anyway keeps `z`, `p`, and `FFR` on `SeccompTrapPlatform` until the next FP reload and loses them at every resume on `PtracePlatform` (`tests/arm64_cpu_state.rs`, run at 128 and 256 bits). Native Neoverse-V1 runs (#526, 256-bit SVE) verified that when a guest obeys its auxv (and even after writing `z0-z31`, since the arm64 syscall ABI discards SVE state above 128 bits on syscall entry), the Linux kernel puts only a 16-byte header-only `sve` record (no SVE register payload; 544 bytes total with `fpsimd`) in the `SIGSYS` frame.
 - **48-bit host user address space required.** `ARM64_LAYOUT` puts the stub at `0x7f00_0000_0000` and above. Constructors check only the page size, so a 39-bit host fails later when the first address space is created. Read from the layout; not run on such a host.
 
 ### Host (`LinuxHost`, `PortableHost`, `BackingRegistry`)
@@ -51,9 +50,9 @@ There is no arm64 `KvmPlatform`. It cannot be developed on the hardware the proj
 - `MapSource::Device` on arm64 `SeccompTrapPlatform` (#532)
 - Adaptive hand-off spin on arm64 `SeccompTrapPlatform` (#565)
 - `LinuxHost` vDSO clock reads (#571)
-- Arm64 `fork_cost` improvements: eager slot 0 and single-thread `StubKeeper` (#578)
-- Pre-6.13 sealed stub code memfd fix (#620 / #597)
-- Warden guest vDSO wiring (#297) and `AT_HWCAP`/`AT_HWCAP2` wiring (kernel PR #590, #457)
+- Arm64 `fork_cost` improvements: eager slot 0, single-thread `StubKeeper`, pipelined slot 0, and parallel stub boot (#578, #669, #696)
+- Arm64 `Platform::run` hot-path trim (#718)
+- Warden guest vDSO wiring (#297)
 
 ## What it costs
 
