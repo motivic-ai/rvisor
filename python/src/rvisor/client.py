@@ -40,9 +40,13 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    IssuedServiceToken,
     JobTier,
     PreemptionOutcome,
+    RevokedServiceToken,
     SandboxInfo,
+    ServiceAuthMode,
+    ServiceTokenList,
     Snapshot,
     SnapshotMode,
     StoreCertificateRequest,
@@ -600,8 +604,11 @@ class Client:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Poll `GET /v1/sandboxes/<id>` until the sandbox reports an exit."""
+        """Poll `GET /v1/sandboxes/<id>` until the sandbox reaches a terminal state
+        (`exited`, `failed`, `missing`), or enters `region_blackout` when
+        `wait_through_blackout` is `False`."""
         jid = validate_job_id(job_id)
         if timeout is not None and timeout < 0:
             raise ValueError(f"timeout must be non-negative, got {timeout!r}")
@@ -609,7 +616,7 @@ class Client:
         sleep_s = max(0.005, float(poll_interval))
         while True:
             info = self.get_sandbox(jid)
-            if info.is_exited:
+            if info.is_terminal or (info.is_region_blackout and not wait_through_blackout):
                 return info
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -908,6 +915,7 @@ class Client:
         network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
+        auth_mode: str | ServiceAuthMode | None = None,
         cert_id: int | None = None,
         tenant_id: int | None = None,
     ) -> IngressRouteRecord:
@@ -923,6 +931,8 @@ class Client:
         }
         if network_id is not None:
             target["network_id"] = self._validate_u64(network_id, "network_id")
+        if auth_mode is not None:
+            target["auth_mode"] = ServiceAuthMode.coerce(auth_mode).value
         payload: dict[str, Any] = {
             "hostname": host,
             "exposure_mode": str(exposure_mode),
@@ -995,6 +1005,114 @@ class Client:
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/ingress/domains/<host>/revoke")
         return CustomDomainRecord.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # M6 Service Bearer Tokens
+    # ------------------------------------------------------------------
+
+    def _with_optional_tenant_query(self, path: str, tenant_id: int | None) -> str:
+        if tenant_id is None:
+            return path
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        return f"{path}?tenant_id={tid}"
+
+    def issue_service_token(
+        self,
+        service_id: str,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+    ) -> IssuedServiceToken:
+        """Mint a service-scoped bearer token (`POST /v1/services/<service_id>/tokens`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens", tenant_id)
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = str(label)
+        resp = self._request("POST", path, json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/services/<service_id>/tokens")
+        return IssuedServiceToken.from_dict(parsed)
+
+    def list_service_tokens(
+        self,
+        service_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> ServiceTokenList:
+        """List service-scoped bearer tokens (`GET /v1/services/<service_id>/tokens`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/services/<service_id>/tokens")
+        return ServiceTokenList.from_dict(parsed)
+
+    def revoke_service_token(
+        self,
+        service_id: str,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> RevokedServiceToken:
+        """Revoke one service-scoped bearer token (`DELETE /v1/services/<service_id>/tokens/<token_id>`)."""
+        sid = validate_path_segment(service_id, "service_id")
+        tid = validate_path_segment(token_id, "token_id")
+        path = self._with_optional_tenant_query(f"/v1/services/{sid}/tokens/{tid}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from DELETE /v1/services/<service_id>/tokens/<token_id>"
+            )
+        return RevokedServiceToken.from_dict(parsed)
+
+    def issue_workspace_service_token(
+        self,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+    ) -> IssuedServiceToken:
+        """Mint a workspace-scoped bearer token (`POST /v1/service-tokens`)."""
+        path = self._with_optional_tenant_query("/v1/service-tokens", tenant_id)
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = str(label)
+        resp = self._request("POST", path, json_body=payload)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/service-tokens")
+        return IssuedServiceToken.from_dict(parsed)
+
+    def list_workspace_service_tokens(
+        self,
+        *,
+        tenant_id: int | None = None,
+    ) -> ServiceTokenList:
+        """List workspace-scoped bearer tokens (`GET /v1/service-tokens`)."""
+        path = self._with_optional_tenant_query("/v1/service-tokens", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/service-tokens")
+        return ServiceTokenList.from_dict(parsed)
+
+    def revoke_workspace_service_token(
+        self,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+    ) -> RevokedServiceToken:
+        """Revoke one workspace-scoped bearer token (`DELETE /v1/service-tokens/<token_id>`)."""
+        tid = validate_path_segment(token_id, "token_id")
+        path = self._with_optional_tenant_query(f"/v1/service-tokens/{tid}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from DELETE /v1/service-tokens/<token_id>")
+        return RevokedServiceToken.from_dict(parsed)
 
     # ------------------------------------------------------------------
     # M6 Ingress TLS Certificates & ACME HTTP-01 Challenges

@@ -368,7 +368,7 @@ fn systrap_arm64_syscall_trap_regs_tls_and_thread_movability() {
         assert!(!caps.cpu_feature_masking);
         assert!(!caps.native_dirty_tracking);
         assert!(caps.precise_fault_access);
-        assert!(!caps.device_mapping);
+        assert!(caps.device_mapping);
         assert!(caps.vcpu_thread_movable);
         assert_eq!(caps.fp_state, DEFAULT_FP_LAYOUT);
         assert_eq!(dyn_plat.layout(), ARM64_LAYOUT);
@@ -1378,7 +1378,7 @@ fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
         Err(PlatformError::InvalidArgument)
     );
 
-    // 2. Reject Device mappings.
+    // 2. Reject an unregistered device id.
     assert_eq!(
         plat.map(
             space,
@@ -1391,7 +1391,7 @@ fn systrap_arm64_rule_h2_layout_sigreturn_trampoline_and_k5_vdso() {
             }),
             Prot::READ,
         ),
-        Err(PlatformError::Unsupported)
+        Err(PlatformError::InvalidArgument)
     );
 
     // 3. Reject Rule H2 reserved holes (low_reserved, vdso guard Page 1, stub_reserved, unaligned).
@@ -2226,6 +2226,7 @@ fn systrap_arm64_security_sealed_code_ro_mmreq_tbi0_bpf_gadgets_and_hostile_shm(
         (212, "SYS_RECVMSG", None, 7),
         (57, "SYS_CLOSE", None, 7),
         (68, "SYS_PWRITE64(reply fd 4)", Some((4, 0)), 1),
+        (29, "SYS_IOCTL", None, 7),
         (24, "SYS_DUP3(fd 3 -> cache fd 16)", Some((3, 16)), 0),
         (167, "SYS_PRCTL", None, 7),
         (56, "SYS_OPENAT", None, 7),
@@ -3930,6 +3931,107 @@ fn systrap_arm64_low_nofile_limit_falls_back_to_uncached_map() {
     for p in pages {
         host.release_region(p.id).expect("release");
     }
+}
+
+/// Review nit of #532: sibling vCPUs keep zeroing `msg_controllen` in the MM thread's
+/// `recvmsg` frame (which makes the kernel drop the descriptor) while the warden maps a
+/// device. The device descriptor never stays in the stub, every successful map is the device
+/// at offset == address, and a failed one leaves nothing at its address.
+#[test]
+fn systrap_arm64_raced_device_maps_never_leave_the_descriptor_in_the_stub() {
+    let _fds = fd_shared();
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let host = LinuxHost::new();
+    let plat = Arc::new(SeccompTrapPlatform::new().expect("platform"));
+    let (space, stack_host, _) = hostile_space(&plat, &host);
+    let lay = plat.debug_stub_layout(space).expect("layout");
+    let pid = plat.stub_pid(space).expect("pid");
+    let worker = plat.new_vcpu(&VcpuConfig::default()).expect("worker");
+    let base = 0x1000_0000u64;
+    let n = 500u64;
+    let dir = TempDir::new("raced-device");
+    let dev = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.0.join("device"))
+        .expect("device file");
+    dev.set_len(base + 2 * n * PAGE_SIZE).expect("size device");
+    let ino = dev.metadata().expect("metadata").ino();
+    let id = plat
+        .registry()
+        .register_device_for_test(dev.try_clone().expect("dup").into());
+    let device_in_stub = || {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("stub fds")
+            .filter_map(|e| fs::metadata(e.ok()?.path()).ok())
+            .any(|m| m.ino() == ino && m.dev() == dev.metadata().expect("metadata").dev())
+    };
+
+    // `msg_controllen` sits at `sp + 40` of the MM thread's 128-byte `recvmsg` frame.
+    write_region_bytes(stack_host, 0x800, &0u64.to_le_bytes());
+    let sprayers: Vec<_> = (0..3)
+        .map(|_| {
+            let v = plat.new_vcpu(&VcpuConfig::default()).expect("sprayer");
+            let h = start_vcpu(
+                &plat,
+                v,
+                space,
+                H_CODE + H_OFF_SPRAY,
+                [lay.mm_stack_top - 128 + 40, 0, H_STACK + 0x800],
+            );
+            (v, h)
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let (mut ok, mut failed) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let va = base + 2 * i * PAGE_SIZE;
+        let res = plat.map(
+            space,
+            GuestRange::new(va, PAGE_SIZE),
+            MapSource::Device(DeviceRange {
+                device_id: id,
+                offset: va,
+                len: PAGE_SIZE,
+                cache_mode: CacheMode::Uncached,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        );
+        assert!(
+            !device_in_stub(),
+            "map {i} ({res:?}) left the device in the stub"
+        );
+        match res {
+            Ok(()) => ok.push(va),
+            Err(PlatformError::Backend(e)) if e == Errno::ESRCH.raw() || e == Errno::EIO.raw() => {
+                panic!("map {i} killed the stub: {res:?}")
+            }
+            Err(_) => failed.push(va),
+        }
+    }
+    for (v, h) in sprayers {
+        let _ = plat.kick(v);
+        assert_eq!(join_within(h, 10, "sprayer"), Ok(Exit::Kicked));
+    }
+    for &va in &ok {
+        dev.write_all_at(&(va ^ 0x5a5a).to_le_bytes(), va)
+            .expect("pwrite device");
+        assert_eq!(
+            run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [va, 0]),
+            (Ok(Exit::Syscall), va ^ 0x5a5a),
+            "Ok map at {va:#x} is not the device at offset == address"
+        );
+    }
+    for &va in &failed {
+        assert!(
+            matches!(run_at(&plat, worker, space, H_CODE + H_OFF_LOAD, [va, 0]).0, Ok(Exit::Fault { addr, .. }) if addr == va),
+            "failed map at {va:#x} left a mapping"
+        );
+    }
+    plat.destroy_address_space(space).expect("destroy");
 }
 
 /// `DyingStubs` sweeps killed stubs without blocking on subsequent space creations and

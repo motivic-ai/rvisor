@@ -28,10 +28,10 @@ use crate::types::{
     ENV_RPC_SERVER_NAME, ENV_RPC_URL, ExecRequest, ExecResponse, ForkRequest,
     FrontendQuotasResponse, FrontendSandboxResponse, FrontendSandboxesResponse,
     FrontendWorkersResponse, HealthResponse, IngressLookupResponse, IngressRouteRecord,
-    IssuedApiKey, SandboxInfo, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot,
-    TenantRecord, TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions,
-    WorkerInfo, encode_hex, format_job_id, generate_request_id, parse_kv_lines,
-    validate_path_segment,
+    IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxInfo, ServiceTokenList,
+    SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord, TerminateOutcome,
+    TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo, encode_hex,
+    format_job_id, generate_request_id, parse_kv_lines, validate_path_segment,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -588,8 +588,9 @@ impl Client {
         })
     }
 
-    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal exit state
-    /// or `options.timeout` expires.
+    /// Poll `GET /v1/sandboxes/<id>` until the sandbox reports a terminal state
+    /// (`exited`, `failed`, `missing`), enters `region_blackout` (unless
+    /// `options.wait_through_blackout` is `true`), or `options.timeout` expires.
     pub fn wait_for_exit(&self, id: JobId, options: WaitOptions) -> Result<SandboxInfo> {
         let deadline = options.timeout.map(|d| Instant::now() + d);
         let poll_interval = if options.poll_interval.is_zero() {
@@ -600,7 +601,7 @@ impl Client {
 
         loop {
             let info = self.get_sandbox(id)?;
-            if info.is_exited() {
+            if info.is_terminal() || (info.is_region_blackout() && !options.wait_through_blackout) {
                 return Ok(info);
             }
             if let Some(dl) = deadline {
@@ -961,6 +962,110 @@ impl Client {
         CustomDomainRecord::from_json_value(&val)
     }
 
+    // ------------------------------------------------------------------
+    // M6 Service Bearer Tokens
+    // ------------------------------------------------------------------
+
+    /// `POST /v1/services/<service_id>/tokens[?tenant_id=...]` — mint a service-scoped bearer token.
+    pub fn issue_service_token(
+        &self,
+        service_id: &str,
+        label: Option<&str>,
+        tenant_id: Option<u64>,
+    ) -> Result<IssuedServiceToken> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens"), tenant_id)?;
+        let mut obj = JsonObject::new();
+        if let Some(l) = label {
+            obj.insert("label".into(), JsonValue::from(l));
+        }
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        IssuedServiceToken::from_json_value(&val)
+    }
+
+    /// `GET /v1/services/<service_id>/tokens[?tenant_id=...]` — list service-scoped bearer tokens.
+    pub fn list_service_tokens(
+        &self,
+        service_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<ServiceTokenList> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens"), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        ServiceTokenList::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/services/<service_id>/tokens/<token_id>[?tenant_id=...]` — revoke one service token.
+    pub fn revoke_service_token(
+        &self,
+        service_id: &str,
+        token_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<RevokedServiceToken> {
+        let sid = validate_path_segment(service_id, "service_id")?;
+        let tid = validate_path_segment(token_id, "token_id")?;
+        let path = append_tenant_query(format!("/v1/services/{sid}/tokens/{tid}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        RevokedServiceToken::from_json_value(&val)
+    }
+
+    /// `POST /v1/service-tokens[?tenant_id=...]` — mint a workspace-scoped bearer token.
+    pub fn issue_workspace_service_token(
+        &self,
+        label: Option<&str>,
+        tenant_id: Option<u64>,
+    ) -> Result<IssuedServiceToken> {
+        let path = append_tenant_query("/v1/service-tokens".to_owned(), tenant_id)?;
+        let mut obj = JsonObject::new();
+        if let Some(l) = label {
+            obj.insert("label".into(), JsonValue::from(l));
+        }
+        let payload = JsonValue::Object(obj).to_json_string();
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        ensure_success(&path, &resp, &[201])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        IssuedServiceToken::from_json_value(&val)
+    }
+
+    /// `GET /v1/service-tokens[?tenant_id=...]` — list workspace-scoped bearer tokens.
+    pub fn list_workspace_service_tokens(
+        &self,
+        tenant_id: Option<u64>,
+    ) -> Result<ServiceTokenList> {
+        let path = append_tenant_query("/v1/service-tokens".to_owned(), tenant_id)?;
+        let resp = self.http()?.request("GET", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        ServiceTokenList::from_json_value(&val)
+    }
+
+    /// `DELETE /v1/service-tokens/<token_id>[?tenant_id=...]` — revoke one workspace token.
+    pub fn revoke_workspace_service_token(
+        &self,
+        token_id: &str,
+        tenant_id: Option<u64>,
+    ) -> Result<RevokedServiceToken> {
+        let tid = validate_path_segment(token_id, "token_id")?;
+        let path = append_tenant_query(format!("/v1/service-tokens/{tid}"), tenant_id)?;
+        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        RevokedServiceToken::from_json_value(&val)
+    }
+
     // -----------------------------------------------------------------------
     // M6 Ingress TLS Certificates & ACME HTTP-01 Challenges
     // -----------------------------------------------------------------------
@@ -1056,6 +1161,16 @@ impl Client {
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         CertificateMetadata::from_json_value(&val)
+    }
+}
+
+fn append_tenant_query(path: String, tenant_id: Option<u64>) -> Result<String> {
+    match tenant_id {
+        None => Ok(path),
+        Some(0) => Err(Error::InvalidInput(
+            "tenant_id must be a non-zero unsigned integer".into(),
+        )),
+        Some(tid) => Ok(format!("{path}?tenant_id={tid}")),
     }
 }
 

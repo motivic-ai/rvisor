@@ -18,6 +18,7 @@ pub mod ratelimit;
 pub mod shm_nic;
 pub mod switch;
 pub mod tunnel;
+pub mod upgrade;
 pub mod uplink;
 
 pub use address::{
@@ -65,12 +66,14 @@ pub use policy::{
 };
 pub use ratelimit::{RateLimits, SandboxRateLimiter};
 pub use shm_nic::{
-    SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SharedMemNicPort, SharedMemNicStats,
-    ShmNicError, StandbyWardenShmNic, WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats,
-    WardenShmHandoverFds, WardenShmNicHandle, WardenShmNicPump, WardenShmRx, WardenShmTx,
-    decode_shm_frame, decode_shm_frame_ref, default_shm_nic_pair_config,
-    default_shm_nic_ring_config, encode_shm_frame, encode_shm_frame_into, nic_frame_from_meta,
-    nic_frame_meta_from_header, nic_frame_to_meta,
+    SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SWITCH_SHM_HANDOVER_MAGIC,
+    SWITCH_SHM_HANDOVER_VERSION, SharedMemNicPort, SharedMemNicStats, ShmNicError,
+    StandbySwitchShmNicPort, StandbyWardenShmNic, SwitchShmHandoverFds, SwitchShmHandoverMeta,
+    WardenNicDriver, WardenNicPumpConfig, WardenNicPumpStats, WardenShmHandoverFds,
+    WardenShmNicHandle, WardenShmNicPump, WardenShmRx, WardenShmTx, decode_shm_frame,
+    decode_shm_frame_ref, default_shm_nic_pair_config, default_shm_nic_ring_config,
+    encode_shm_frame, encode_shm_frame_into, nic_frame_from_meta, nic_frame_meta_from_header,
+    nic_frame_to_meta,
 };
 pub use switch::{
     CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
@@ -85,5 +88,10 @@ pub use tunnel::{
     TunnelMessageType, TunnelTransport, UdpTunnelTransport, configure_udp_socket_buffers,
     decode_tunnel_datagram, encode_moved_frame, encode_tunnel_datagram,
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
+};
+pub use upgrade::{
+    SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch, SwitchUpgradeError,
+    UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
+    encode_egress_policy,
 };
 pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

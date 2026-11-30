@@ -1009,6 +1009,7 @@ name = "rvisor-blob"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "ring",
  "rotary-sha256",
  "rustls",
  "rvisor-protocol",
@@ -1021,8 +1022,12 @@ name = "rvisor-conformance"
 version = "0.1.0"
 dependencies = [
  "rvisor-blob",
+ "rvisor-kernel-core",
  "rvisor-kernel-sys",
+ "rvisor-kernel-table",
+ "rvisor-kernel-task",
  "rvisor-protocol",
+ "rvisor-warden-snapshot",
 ]
 
 [[package]]
@@ -1342,16 +1347,19 @@ dependencies = [
  "rvisor-kernel-frames",
  "rvisor-kernel-fs",
  "rvisor-kernel-mm",
+ "rvisor-kernel-net",
  "rvisor-kernel-platform",
  "rvisor-kernel-sys",
  "rvisor-kernel-table",
  "rvisor-kernel-task",
  "rvisor-protocol",
+ "rvisor-ring",
  "rvisor-warden-control",
  "rvisor-warden-guestfs",
  "rvisor-warden-snapshot",
  "rvisor-worker",
  "rvisor-worker-pager",
+ "rvisor-worker-switch",
  "signal-hook",
 ]
 

@@ -636,6 +636,7 @@ fn worker_and_warden_messages_roundtrip() {
                 page_size_bytes: 4096,
                 user_va_bits: 48,
                 warden_build_digest: [0x44; 32],
+                gpu_classes: Vec::new(),
             },
         }),
         WorkerMessage::JoinResponse(JoinResponse {
@@ -897,7 +898,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(
-        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 1, &[]),
+        WorkerMessage::decode_payload(PROTOCOL_VERSION + 1, 2, &[]),
         Err(WireError::UnsupportedVersion(PROTOCOL_VERSION + 1))
     );
     assert_eq!(

@@ -332,6 +332,7 @@ impl<'a> Cursor<'a> {
             page_size_bytes,
             user_va_bits,
             warden_build_digest,
+            gpu_classes: Vec::new(),
         })
     }
 

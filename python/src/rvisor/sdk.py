@@ -130,11 +130,16 @@ from .types import (
     IngressLookupResponse,
     IngressRouteRecord,
     IssuedApiKey,
+    IssuedServiceToken,
     JobRuntime,
     JobTier,
     PreemptionOutcome,
+    RevokedServiceToken,
     SandboxExit,
     SandboxInfo,
+    ServiceAuthMode,
+    ServiceTokenList,
+    ServiceTokenMetadata,
     ShardQuotaUsage,
     Snapshot,
     SnapshotMode,
@@ -865,12 +870,15 @@ class Sandbox:
         *,
         timeout: float | None = 30.0,
         poll_interval: float = 0.05,
+        wait_through_blackout: bool = False,
     ) -> SandboxInfo:
-        """Wait for the sandbox to exit and return the final `SandboxInfo`."""
+        """Wait for the sandbox to reach a terminal state (or `region_blackout`
+        unless `wait_through_blackout=True`) and return the latest `SandboxInfo`."""
         self._info = self._client.wait_for_exit(
             self._info.job_id,
             timeout=timeout,
             poll_interval=poll_interval,
+            wait_through_blackout=wait_through_blackout,
         )
         return self._info
 
@@ -878,13 +886,16 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._info.is_missing:
+            return
         try:
             self.terminate()
         except NotFoundError:
             pass
         except RvisorError:
-            # Never mask an active exception raised inside the `with` block.
-            if exc_type is None:
+            # Never mask an active exception raised inside the `with` block,
+            # and do not fail cleanup when the sandbox is in region_blackout.
+            if exc_type is None and not self._info.is_region_blackout:
                 raise
 
     def __repr__(self) -> str:
@@ -1001,7 +1012,7 @@ class App:
             frame.run_cleanups()
             if self._cleanup_on_exit:
                 for sb in reversed(frame.snapshot_tracked()):
-                    if sb._terminated_locally or sb.info.is_exited:
+                    if sb._terminated_locally or sb.info.is_terminal:
                         continue
                     try:
                         sb.terminate()
@@ -1293,6 +1304,7 @@ class _IngressNamespace:
         network_id: int | None = None,
         exposure_mode: str = "shared_proxy",
         tls_mode: str = "terminate",
+        auth_mode: str | ServiceAuthMode | None = None,
         cert_id: int | None = None,
         tenant_id: int | None = None,
         client: Client | None = None,
@@ -1304,6 +1316,7 @@ class _IngressNamespace:
             network_id=network_id,
             exposure_mode=exposure_mode,
             tls_mode=tls_mode,
+            auth_mode=auth_mode,
             cert_id=cert_id,
             tenant_id=tenant_id,
         )
@@ -1395,6 +1408,77 @@ class _IngressNamespace:
         return _get_default_client(client=client).get_cert(cert_id, tenant_id=tenant_id)
 
 
+class _TokensNamespace:
+    """Service and workspace bearer token management (`rvisor.tokens.*`)."""
+
+    @staticmethod
+    def issue_service_token(
+        service_id: str,
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_service_token(
+            service_id, label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_service_tokens(
+        service_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_service_tokens(
+            service_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_service_token(
+        service_id: str,
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_service_token(
+            service_id, token_id, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def issue_workspace_service_token(
+        *,
+        label: str | None = None,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> IssuedServiceToken:
+        return _get_default_client(client=client).issue_workspace_service_token(
+            label=label, tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def list_workspace_service_tokens(
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> ServiceTokenList:
+        return _get_default_client(client=client).list_workspace_service_tokens(
+            tenant_id=tenant_id
+        )
+
+    @staticmethod
+    def revoke_workspace_service_token(
+        token_id: str,
+        *,
+        tenant_id: int | None = None,
+        client: Client | None = None,
+    ) -> RevokedServiceToken:
+        return _get_default_client(client=client).revoke_workspace_service_token(
+            token_id, tenant_id=tenant_id
+        )
+
+
 class _RvisorNamespace:
     """Namespace exposed via `from rvisor import rvisor`."""
 
@@ -1402,6 +1486,7 @@ class _RvisorNamespace:
     aliases = _AliasesNamespace()
     tenants = _TenantsNamespace()
     ingress = _IngressNamespace()
+    tokens = _TokensNamespace()
 
     App = App
     Sandbox = Sandbox
@@ -1442,6 +1527,11 @@ class _RvisorNamespace:
     DeleteIngressRouteResponse = DeleteIngressRouteResponse
     IngressLookupResponse = IngressLookupResponse
     CustomDomainRecord = CustomDomainRecord
+    ServiceAuthMode = ServiceAuthMode
+    ServiceTokenMetadata = ServiceTokenMetadata
+    IssuedServiceToken = IssuedServiceToken
+    ServiceTokenList = ServiceTokenList
+    RevokedServiceToken = RevokedServiceToken
     AcmeChallenge = AcmeChallenge
     StoreCertificateRequest = StoreCertificateRequest
     CertificateMetadata = CertificateMetadata
