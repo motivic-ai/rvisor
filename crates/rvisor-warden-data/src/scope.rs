@@ -144,6 +144,38 @@ impl ScopeState {
             set.insert(id);
         }
     }
+
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Clear all granted object and session IDs (used on snapshot/clone so a clone cannot
+    /// inherit parent `object_id` or `session_id` access).
+    pub(crate) fn clear_grants(&self) {
+        self.allowed_objects
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.allowed_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Current `(allowed_objects, allowed_sessions)` counts.
+    pub(crate) fn grant_counts(&self) -> (usize, usize) {
+        let objs = self
+            .allowed_objects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let sess = self
+            .allowed_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        (objs, sess)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
