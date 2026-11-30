@@ -109,7 +109,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests != 'none' || steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
+        if: steps.plan.outputs.tests != 'none'
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -249,11 +249,6 @@ jobs:
             cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor) & binary(local_stack_sigterm) & test(sigterm_reaps_real_control_plane_daemons_when_built)'
             cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor) & binary(local_remote_listen)'
             cargo nextest run --workspace --no-tests=fail --status-level pass -E 'package(rvisor-sdk) & binary(rpc_client)'
-          else
-            cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
-            cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
-            cargo test -p rvisor --test local_remote_listen
-            cargo test -p rvisor-sdk --test rpc_client
           fi
           PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
@@ -267,15 +262,13 @@ jobs:
           if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ]; then
             # Reuse Step 14's unified --workspace test binaries instead of triggering
             # per-crate `-p` feature-unification rebuilds (including wasmtime) (#1054).
+            # When tests == 'none' (Python/E2E-only PRs), zero Rust crates changed:
+            # skip these pure-Rust integration targets (avoiding uncached `-p` rebuilds
+            # that OOM-kill runners) and run local smoke + live real-guest Python E2E.
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor) & binary(local_real_worker)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-scheduler) & binary(real_worker_lease)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-api) & binary(create_inline_spec_real_worker)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-data) & binary(bare_supervised_raft)'
-          else
-            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
-            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
-            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-api --test create_inline_spec_real_worker -- --nocapture
-            RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-data --test bare_supervised_raft -- --nocapture
           fi
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
@@ -287,16 +280,11 @@ jobs:
           df -h /
           # Reuse the fixtures built in step 11 and sibling binaries built in step 17
           # and Step 14's unified --workspace test binary instead of triggering a
-          # second mismatched `-p` cargo link (#905, #1054).
-          if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ]; then
-            RVISOR_FIXTURES_DIR="$PWD/target/fixtures/aarch64-linux-musl" \
-            RVISOR_X86_64_FIXTURES_DIR="$PWD/target/fixtures/x86_64-linux-musl" \
-            cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass --run-ignored all -E 'package(rvisor-conformance) & binary(acceptance_i1)'
-          else
-            RVISOR_FIXTURES_DIR="$PWD/target/fixtures/aarch64-linux-musl" \
-            RVISOR_X86_64_FIXTURES_DIR="$PWD/target/fixtures/x86_64-linux-musl" \
-            cargo test -p rvisor-conformance --test acceptance_i1 -- --include-ignored --nocapture
-          fi
+          # second mismatched `-p` cargo link (#905, #1054). `warden != 'false'`
+          # strictly implies `tests == '--workspace'` in ci-plan.py.
+          RVISOR_FIXTURES_DIR="$PWD/target/fixtures/aarch64-linux-musl" \
+          RVISOR_X86_64_FIXTURES_DIR="$PWD/target/fixtures/x86_64-linux-musl" \
+          cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass --run-ignored all -E 'package(rvisor-conformance) & binary(acceptance_i1)'
 
       - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
         if: github.ref == 'refs/heads/main' && steps.plan.outputs.warden != 'false'
