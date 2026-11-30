@@ -25,5 +25,6 @@ pub mod nvidia;
 pub mod object_tree;
 pub mod passthrough;
 pub mod pinned;
+pub mod sandbox;
 pub mod scrub;
 pub mod snapshot;

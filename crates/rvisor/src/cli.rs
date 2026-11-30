@@ -3508,6 +3508,14 @@ fn parse_local_opts(
                 opts.fixtures_dir =
                     Some(PathBuf::from(next_value(args, &mut i, "--fixtures-dir")?));
             }
+            "--shell" => {
+                opts.shell = true;
+            }
+            "--ubuntu-tarball" => {
+                opts.ubuntu_tarball =
+                    Some(PathBuf::from(next_value(args, &mut i, "--ubuntu-tarball")?));
+                opts.shell = true;
+            }
             "--strict-g1" => {
                 opts.strict_g1 = true;
             }
@@ -3930,6 +3938,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --state-dir <DIR>            Persistent state directory (default: fresh temp dir)\n\
              \x20 --bin-dir <DIR>              Directory containing real rvisor binaries\n\
              \x20 --fixtures-dir <DIR>         Musl guest fixtures seeded for --worker real (default: target/fixtures/<arch>-linux-musl)\n\
+             \x20 --shell                      Import the pinned Ubuntu 24.04 tarball into the worker blob dir and print RVISOR_SHELL_SPEC_DIGEST / RVISOR_UBUNTU_IMAGE_ID\n\
+             \x20 --ubuntu-tarball <PATH>      Explicit Ubuntu rootfs tarball for --shell (default: $RVISOR_UBUNTU_FIXTURE_DIR/ubuntu-base.tar.gz)\n\
              \x20 --strict-g1                  Return HTTP 501 for M2/M3 endpoints in sim mode\n\
              \x20 --api-key <KEY>              Require Bearer auth key (API, sim, smoke client)\n\
              \x20 --api-key-file <PATH>        Read that key from PATH, written with a fresh random key (mode 0600) if missing;\n\

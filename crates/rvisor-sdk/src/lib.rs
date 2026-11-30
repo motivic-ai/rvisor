@@ -25,6 +25,7 @@ pub mod functions;
 mod http;
 pub mod ingress_certs;
 pub mod json;
+pub mod registry;
 mod rpc;
 pub mod types;
 
@@ -50,6 +51,7 @@ pub use ingress_certs::{
     AcmeChallengeRecord, CertificateList, CertificateMetadata, StoreCertificateRequest,
 };
 pub use json::{JsonNumber, JsonObject, JsonValue, parse_json, write_escaped_string};
+pub use registry::RegistryClient;
 pub use rpc::is_rpc_url;
 pub use rvisor_protocol::{
     Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
