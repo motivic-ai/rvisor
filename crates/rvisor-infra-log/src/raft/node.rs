@@ -20,8 +20,8 @@ use rvisor_protocol::LeaderTerm;
 
 use crate::raft::core::{
     CommittedEntry, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, PersistAck, RaftCore, RaftCoreConfig, RaftEffect, RaftError,
-    RecoveredState, Role,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_MARGIN_MS, MIN_LEASE_MARGIN_MS, PersistAck,
+    RaftCore, RaftCoreConfig, RaftEffect, RaftError, RecoveredState, Role,
 };
 use crate::raft::transport::{PartitionControl, TcpTransport};
 use crate::raft::wal::{RaftWal, WalDurability, WalWriter};
@@ -79,6 +79,9 @@ pub struct CommitReceipt {
 
 /// Generic replicated log interface shared across C1 request-log shards,
 /// C0 membership, and M9 volume metadata.
+///
+/// A failed `propose` is either a clean rejection or an unknown outcome; [`RaftError`] says
+/// which, and only the first is safe to resend blindly.
 pub trait ReplicatedLog: Send + Sync {
     fn propose(&self, payload: Vec<u8>) -> Result<CommitReceipt, RaftError>;
     fn propose_batch(&self, payloads: Vec<Vec<u8>>) -> Result<Vec<CommitReceipt>, RaftError>;
@@ -99,6 +102,13 @@ pub trait ReplicatedLog: Send + Sync {
     fn promote_learner(&self, node_id: NodeId) -> Result<u64, RaftError>;
     fn remove_voter(&self, node_id: NodeId) -> Result<u64, RaftError>;
     fn is_leader(&self) -> bool;
+    /// `true` while a read of this leader's applied state is linearizable without a ReadIndex
+    /// round. Read right after asking; `false` means use [`ReplicatedLog::read_index`].
+    /// Always `false` unless [`RaftConfig::lease_reads`] is on; see
+    /// [`RaftCore::lease_until_ms`] for when that is safe.
+    fn has_lease(&self) -> bool {
+        false
+    }
     fn leader_id(&self) -> Option<NodeId>;
     fn node_id(&self) -> NodeId;
     fn local_addr(&self) -> SocketAddr;
@@ -120,6 +130,12 @@ pub struct RaftConfig {
     pub pre_vote: bool,
     pub check_quorum: bool,
     pub check_quorum_timeout_ms: u64,
+    /// Off by default. See [`RaftCoreConfig::lease_reads`] and [`RaftCore::lease_until_ms`]:
+    /// only once every voter runs a build with the start-up vote refusal and the same timeouts.
+    pub lease_reads: bool,
+    /// See [`RaftCoreConfig::lease_margin_ms`]; must be the same on every voter and at least
+    /// [`MIN_LEASE_MARGIN_MS`] when `lease_reads` is on.
+    pub lease_margin_ms: u64,
     pub default_timeout: Duration,
     pub rng_seed: Option<u64>,
 }
@@ -142,6 +158,8 @@ impl RaftConfig {
             pre_vote: true,
             check_quorum: true,
             check_quorum_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS * 2,
+            lease_reads: false,
+            lease_margin_ms: DEFAULT_LEASE_MARGIN_MS,
             default_timeout: DEFAULT_OP_TIMEOUT,
             rng_seed: None,
         }
@@ -239,6 +257,8 @@ pub struct RaftNode<S: StateMachine> {
     applied_index: Arc<AtomicU64>,
     snapshot_index: Arc<AtomicU64>,
     wal_sync_count: Arc<AtomicU64>,
+    lease_until_ms: Arc<AtomicU64>,
+    epoch: Instant,
     stopped: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -252,6 +272,11 @@ impl<S: StateMachine> RaftNode<S> {
     ) -> Result<Self, RaftError> {
         if config.node_id == 0 {
             return Err(RaftError::InvalidConfig("node_id must be >= 1".into()));
+        }
+        if config.lease_reads && config.lease_margin_ms < MIN_LEASE_MARGIN_MS {
+            return Err(RaftError::InvalidConfig(format!(
+                "lease_margin_ms must be >= {MIN_LEASE_MARGIN_MS} with lease_reads"
+            )));
         }
         config
             .initial_config
@@ -307,6 +332,8 @@ impl<S: StateMachine> RaftNode<S> {
             pre_vote: config.pre_vote,
             check_quorum: config.check_quorum,
             check_quorum_timeout_ms: config.check_quorum_timeout_ms,
+            lease_reads: config.lease_reads,
+            lease_margin_ms: config.lease_margin_ms,
             rng_seed,
         };
 
@@ -325,7 +352,9 @@ impl<S: StateMachine> RaftNode<S> {
         let commit_index = Arc::new(AtomicU64::new(core.commit_index()));
         let applied_index = Arc::new(AtomicU64::new(core.applied_index()));
         let snapshot_index = Arc::new(AtomicU64::new(core.snapshot_index()));
+        let lease_until_ms = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
+        let epoch = Instant::now();
 
         let actor = RaftActor {
             core,
@@ -333,7 +362,7 @@ impl<S: StateMachine> RaftNode<S> {
             transport,
             wal_writer,
             event_rx,
-            epoch: Instant::now(),
+            epoch,
             next_read_req_id: 1,
             batch_waiters: HashMap::new(),
             conf_waiters: HashMap::new(),
@@ -348,6 +377,7 @@ impl<S: StateMachine> RaftNode<S> {
             applied_index: Arc::clone(&applied_index),
             snapshot_index: Arc::clone(&snapshot_index),
             wal_sync_count: Arc::clone(&wal_sync_count),
+            lease_until_ms: Arc::clone(&lease_until_ms),
             stopped: Arc::clone(&stopped),
         };
 
@@ -365,6 +395,8 @@ impl<S: StateMachine> RaftNode<S> {
             applied_index,
             snapshot_index,
             wal_sync_count,
+            lease_until_ms,
+            epoch,
             stopped,
             thread: Mutex::new(Some(handle)),
         })
@@ -400,6 +432,12 @@ impl<S: StateMachine> RaftNode<S> {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    /// See [`ReplicatedLog::has_lease`].
+    pub fn has_lease(&self) -> bool {
+        let until = self.lease_until_ms.load(Ordering::Acquire);
+        !self.is_stopped() && (self.epoch.elapsed().as_millis() as u64) < until
     }
 
     /// Isolate or heal this node's TCP transport (for network partition testing).
@@ -445,7 +483,14 @@ impl<S: StateMachine> RaftNode<S> {
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.outcome_unknown()),
+        }
+    }
+
+    fn outcome_unknown(&self) -> RaftError {
+        RaftError::OutcomeUnknown {
+            leader_hint: None,
+            current_term: LeaderTerm(self.current_term.load(Ordering::Acquire)),
         }
     }
 
@@ -482,7 +527,7 @@ impl<S: StateMachine> RaftNode<S> {
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RaftError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RaftError::NodeStopped),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.outcome_unknown()),
         }
     }
 
@@ -658,6 +703,10 @@ impl<S: StateMachine> ReplicatedLog for RaftNode<S> {
         !self.stopped.load(Ordering::Acquire) && self.role_bits.load(Ordering::Acquire) == 3
     }
 
+    fn has_lease(&self) -> bool {
+        RaftNode::has_lease(self)
+    }
+
     fn leader_id(&self) -> Option<NodeId> {
         let v = self.leader_id.load(Ordering::Acquire);
         if v == 0 { None } else { Some(v) }
@@ -762,6 +811,7 @@ struct RaftActor<S: StateMachine> {
     applied_index: Arc<AtomicU64>,
     snapshot_index: Arc<AtomicU64>,
     wal_sync_count: Arc<AtomicU64>,
+    lease_until_ms: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -788,6 +838,11 @@ impl<S: StateMachine> RaftActor<S> {
             .store(self.core.applied_index(), Ordering::Release);
         self.snapshot_index
             .store(self.core.snapshot_index(), Ordering::Release);
+        let lease = match role {
+            Role::Leader => self.core.lease_until_ms().unwrap_or(0),
+            _ => 0,
+        };
+        self.lease_until_ms.store(lease, Ordering::Release);
         if let Some(w) = &self.wal_writer {
             self.wal_sync_count.store(w.sync_count(), Ordering::Relaxed);
         }
@@ -918,6 +973,10 @@ impl<S: StateMachine> RaftActor<S> {
         // on the final loop iteration when halting on a fatal WAL/snapshot error).
         let fatal = self.fatal_error.take();
         let exit_err = fatal.clone().unwrap_or(RaftError::NodeStopped);
+        self.fail_proposal_waiters(RaftError::OutcomeUnknown {
+            leader_hint: None,
+            current_term: self.core.current_term(),
+        });
         for p in queued_proposes.drain(..) {
             let _ = p.reply.send(Err(exit_err.clone()));
         }
@@ -1334,13 +1393,20 @@ impl<S: StateMachine> RaftActor<S> {
                                                 ready_batch_replies.push((tx, Ok(out)));
                                             }
                                         } else if let Some(tx) = guard.reply.take() {
-                                            ready_batch_replies.push((
-                                                tx,
-                                                Err(RaftError::NotLeader {
-                                                    leader_hint: self.core.leader_id(),
-                                                    current_term: self.core.current_term(),
-                                                }),
-                                            ));
+                                            let leader_hint = self.core.leader_id();
+                                            let current_term = self.core.current_term();
+                                            let err = if guard.remaining < guard.receipts.len() {
+                                                RaftError::OutcomeUnknown {
+                                                    leader_hint,
+                                                    current_term,
+                                                }
+                                            } else {
+                                                RaftError::NotLeader {
+                                                    leader_hint,
+                                                    current_term,
+                                                }
+                                            };
+                                            ready_batch_replies.push((tx, Err(err)));
                                         }
                                     }
                                 }
@@ -1398,11 +1464,12 @@ impl<S: StateMachine> RaftActor<S> {
                         leader_hint,
                         current_term,
                     } => {
-                        let err = RaftError::NotLeader {
+                        // Before the Persist that carries any vote this step-down allows.
+                        self.lease_until_ms.store(0, Ordering::Release);
+                        self.fail_proposal_waiters(RaftError::OutcomeUnknown {
                             leader_hint,
                             current_term,
-                        };
-                        self.fail_proposal_waiters(err);
+                        });
                     }
                 }
             }
@@ -1436,7 +1503,7 @@ impl<S: StateMachine> RaftActor<S> {
     }
 
     fn fail_waiters_up_to(&mut self, max_index: u64) {
-        let err = RaftError::NotLeader {
+        let err = RaftError::OutcomeUnknown {
             leader_hint: self.core.leader_id(),
             current_term: self.core.current_term(),
         };

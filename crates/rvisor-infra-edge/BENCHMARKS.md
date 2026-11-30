@@ -4140,6 +4140,157 @@ trial is in the next block, so the goodput columns can be re-derived from the re
 
 </details>
 
+#### 6a.5 A 4 MiB `SO_SNDBUF` sender: no ring overflow to recover from (`GUEST_TCP_3COL_SNDBUF`)
+
+Network roadmap step 4, item B. With PR `#501` (send-buffer autotuning to 4 MiB) slow start
+overshot the 512 KiB shared-memory NIC ring, and recovery from that one overflow collapsed: some
+trials fell to 1.9-17 Mbps. The collapse is reproduced and fixed in `rvisor-kernel-net`
+(`tests/burst_recovery.rs`, `t2_tcp_bench -- burst`; details in that crate's `BENCHMARKS.md`,
+"Recovery From a Burst of Drops at a Bounded Queue"). This run asks whether `main` reaches it
+without autotuning, when an application sets `SO_SNDBUF`: `GUEST_TCP_3COL_SNDBUF=2097152` makes
+the guest's client socket and the peer's accepted socket of every rvisor Workload 2 row request
+`SO_SNDBUF` 2 MiB (4 MiB after the kernel doubles it). The trial lines now also print
+`fr=<guest>/<peer>` and `rto=<guest>/<peer>` (`TcpEngine::recovery_stats`: fast recoveries
+entered, RTOs fired).
+
+- **Command**: `GUEST_TCP_3COL_SNDBUF=2097152 timeout 1200 <binary> --bench` from
+  `crates/rvisor-infra-edge`, the binary being `cargo bench -p rvisor-infra-edge --bench
+  guest_tcp_3col` copied out of `target/` (3 trials per invocation).
+- **Binaries**: built back to back on base `2a77576`. "Before": this PR's first commit (counters
+  and harness, TCP as on `main`) with its `guest_tcp_3col` change. "After": the branch before its
+  last rework, which differs from the PR head only in two Eifel time-stamp conditions, dropped
+  because they changed no measurement; they sit on fast-recovery entry and on the RTO, which ran 0
+  times in these trials. 30 interleaved pairs (before, after, before, ...): 60 invocations.
+- **Toolchain / machine**: `rustc 1.100.0`, `bench` profile, x86-64 AMD Ryzen 9 9950X3D (16 cores
+  / 32 threads), 78 GiB, Ubuntu 24.04 under WSL2, Linux 6.18.58, nested `/dev/kvm`. Shared host,
+  1-minute load average 16.9-36.9.
+- One "after" invocation (pair 23) exited 101: its native Linux (veth) trial 3 failed with guest
+  rc 57 before the rvisor rows of trial 3 ran, so "after" has 89 trials per row.
+
+| Row | variant | trials | trials with retransmits | retransmits guest/peer | fast recoveries guest/peer | RTOs guest/peer | shm_drops (trials) | goodput median [min-max] Mbps | trials below half the median |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| rvisor L1 (SeccompTrap) | before | 90 | 0 | 0/0 | 0/0 | 0/0 | - | 2923.8 [284.0-4848.6] | 10 |
+| rvisor L1 (SeccompTrap) | after | 89 | 0 | 0/0 | 0/0 | 0/0 | - | 2850.9 [210.7-5148.6] | 10 |
+| rvisor L2 (SeccompTrap) | before | 90 | 0 | 0/0 | 0/0 | 0/0 | 0 (0) | 2059.7 [109.0-3177.2] | 17 |
+| rvisor L2 (SeccompTrap) | after | 89 | 0 | 0/0 | 0/0 | 0/0 | 0 (0) | 2096.3 [241.9-3002.3] | 7 |
+| rvisor L3 (SeccompTrap) | before | 90 | 2 | 0/2 | 0/0 | 0/0 | 0 (0) | 900.2 [114.9-1310.1] | 12 |
+| rvisor L3 (SeccompTrap) | after | 89 | 4 | 1/3 | 0/0 | 0/0 | 0 (0) | 915.3 [34.4-1385.1] | 8 |
+| rvisor L4 (SeccompTrap) | before | 90 | 3 | 0/3 | 0/0 | 0/0 | 0 (0) | 868.8 [102.4-1194.0] | 17 |
+| rvisor L4 (SeccompTrap) | after | 89 | 2 | 0/2 | 0/0 | 0/0 | 0 (0) | 882.5 [100.2-1176.0] | 8 |
+| rvisor L1 (KvmPlatform) | before | 90 | 0 | 0/0 | 0/0 | 0/0 | - | 3173.6 [887.5-4659.2] | 9 |
+| rvisor L1 (KvmPlatform) | after | 89 | 0 | 0/0 | 0/0 | 0/0 | - | 3075.6 [501.3-4586.6] | 6 |
+| rvisor L4 (KvmPlatform) | before | 90 | 0 | 0/0 | 0/0 | 0/0 | 0 (0) | 862.5 [203.6-1208.2] | 16 |
+| rvisor L4 (KvmPlatform) | after | 89 | 1 | 1/0 | 0/0 | 0/0 | 0 (0) | 886.1 [142.6-1140.9] | 8 |
+
+**What this decides**: with `SO_SNDBUF` alone, `main` does not overflow the ring here: 0
+`shm_drops`, 0 fast recoveries and 0 RTOs in all 1,074 rvisor trials (540 before, 534 after). Why `#501`'s
+runs overflowed and these do not is not measured (the flight each side reaches is not
+recorded). This row does not exercise the fix, and the before/after columns differ only by noise.
+The trials below half their row's median have no retransmits and come from host load (both
+binaries, every row). **Found on the way**: the 12 retransmits left are all tail-loss probes. A
+trial with retransmits has `fr=0/0 rto=0/0`, and the only other path that retransmits without
+entering recovery is the probe; these are the 1-2 retransmits "still unexplained" in 6a.4.
+**Not shown here**: the effect of the fix on `guest_tcp_3col`. That needs the ring to overflow,
+as with `#501`; rerun this with `#501` merged on top of this branch (roadmap step 4, item C).
+
+<details>
+<summary>Raw output: invocation headers, every rvisor trial line with a nonzero retransmit, recovery or drop count, and every rvisor trial's goodput (6a.5)</summary>
+
+```text
+# pair=1 variant=before start=2026-11-29T22:26:59Z load=16.85 25.74 36.83
+# pair=1 variant=after start=2026-11-29T22:27:06Z load=19.11 25.94 36.78
+# pair=2 variant=before start=2026-11-29T22:27:12Z load=18.62 25.73 36.65
+# pair=2 variant=after start=2026-11-29T22:27:16Z load=17.85 25.45 36.50
+# pair=3 variant=before start=2026-11-29T22:27:22Z load=17.22 25.19 36.36
+# pair=3 variant=after start=2026-11-29T22:27:28Z load=18.96 25.42 36.37
+# pair=4 variant=before start=2026-11-29T22:27:34Z load=20.81 25.70 36.40
+# pair=4 variant=after start=2026-11-29T22:27:41Z load=28.90 27.23 36.78
+# pair=5 variant=before start=2026-11-29T22:27:47Z load=32.75 28.06 37.00
+# pair=5 variant=after start=2026-11-29T22:27:54Z load=32.77 28.14 36.98
+# pair=6 variant=before start=2026-11-29T22:27:59Z load=31.43 27.94 36.87
+# pair=6 variant=after start=2026-11-29T22:28:05Z load=36.92 29.14 37.20
+# pair=7 variant=before start=2026-11-29T22:28:09Z load=34.76 28.82 37.06
+# pair=7 variant=after start=2026-11-29T22:28:14Z load=34.14 28.79 37.00
+# pair=8 variant=before start=2026-11-29T22:28:19Z load=31.81 28.39 36.83
+# pair=8 variant=after start=2026-11-29T22:28:24Z load=29.82 28.04 36.67
+# pair=9 variant=before start=2026-11-29T22:28:29Z load=27.91 27.67 36.51
+# pair=9 variant=after start=2026-11-29T22:28:33Z load=25.92 27.26 36.33
+# pair=10 variant=before start=2026-11-29T22:28:38Z load=24.32 26.91 36.16
+# pair=10 variant=after start=2026-11-29T22:28:43Z load=23.09 26.61 36.02
+# pair=11 variant=before start=2026-11-29T22:28:48Z load=24.53 26.85 36.04
+# pair=11 variant=after start=2026-11-29T22:28:53Z load=23.12 26.52 35.89
+# pair=12 variant=before start=2026-11-29T22:28:58Z load=22.63 26.36 35.79
+# pair=12 variant=after start=2026-11-29T22:29:04Z load=23.14 26.41 35.75
+# pair=13 variant=before start=2026-11-29T22:29:10Z load=23.93 26.52 35.73
+# pair=13 variant=after start=2026-11-29T22:29:16Z load=22.66 26.15 35.52
+# pair=14 variant=before start=2026-11-29T22:29:22Z load=23.17 26.20 35.48
+# pair=14 variant=after start=2026-11-29T22:29:29Z load=22.60 26.03 35.38
+# pair=15 variant=before start=2026-11-29T22:29:35Z load=25.99 26.68 35.54
+# pair=15 variant=after start=2026-11-29T22:29:41Z load=24.28 26.28 35.31
+  trial 3 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  609.91 us p99= 1016.76 us avg=  626.63 us | bulk=   190.6 Mbps (  22.7 MiB/s,   88.03 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=16 variant=before start=2026-11-29T22:29:47Z load=23.70 26.13 35.21
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  608.92 us p99= 1849.76 us avg=  667.33 us | bulk=   125.2 Mbps (  14.9 MiB/s,  134.04 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=16 variant=after start=2026-11-29T22:29:58Z load=29.50 27.29 35.49
+# pair=17 variant=before start=2026-11-29T22:30:05Z load=29.70 27.37 35.47
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  506.71 us p99=  761.80 us avg=  513.64 us | bulk=   223.6 Mbps (  26.7 MiB/s,   75.04 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=17 variant=after start=2026-11-29T22:30:10Z load=27.72 27.00 35.31
+# pair=18 variant=before start=2026-11-29T22:30:16Z load=27.28 26.93 35.20
+# pair=18 variant=after start=2026-11-29T22:30:20Z load=27.28 26.93 35.20
+# pair=19 variant=before start=2026-11-29T22:30:25Z load=25.58 26.58 35.04
+# pair=19 variant=after start=2026-11-29T22:30:30Z load=25.21 26.49 34.97
+# pair=20 variant=before start=2026-11-29T22:30:37Z load=24.37 26.27 34.81
+# pair=20 variant=after start=2026-11-29T22:30:42Z load=23.30 26.02 34.68
+# pair=21 variant=before start=2026-11-29T22:30:47Z load=22.16 25.74 34.54
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  528.26 us p99= 1159.78 us avg=  580.93 us | bulk=   114.9 Mbps (  13.7 MiB/s,  145.97 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=21 variant=after start=2026-11-29T22:30:54Z load=23.83 26.02 34.59
+# pair=22 variant=before start=2026-11-29T22:31:01Z load=23.22 25.83 34.43
+# pair=22 variant=after start=2026-11-29T22:31:07Z load=24.01 25.94 34.42
+# pair=23 variant=before start=2026-11-29T22:31:14Z load=23.61 25.83 34.34
+# pair=23 variant=after start=2026-11-29T22:31:20Z load=23.16 25.70 34.25
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  608.61 us p99= 1769.76 us avg=  690.35 us | bulk=    34.4 Mbps (   4.1 MiB/s,  487.10 ms) | mss= 1448 retrans=1/0 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# exit=101 (native Linux veth trial 3 failed rc=57; the rest of that invocation did not run)
+# pair=24 variant=before start=2026-11-29T22:31:32Z load=31.08 27.30 34.64
+  trial 1 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  620.63 us p99= 5113.91 us avg=  917.62 us | bulk=   102.4 Mbps (  12.2 MiB/s,  163.88 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  597.59 us p99= 2380.34 us avg=  646.35 us | bulk=   119.0 Mbps (  14.2 MiB/s,  140.96 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=24 variant=after start=2026-11-29T22:31:41Z load=32.59 27.75 34.71
+# pair=25 variant=before start=2026-11-29T22:31:48Z load=31.34 27.58 34.61
+# pair=25 variant=after start=2026-11-29T22:31:53Z load=29.71 27.30 34.48
+# pair=26 variant=before start=2026-11-29T22:31:58Z load=28.13 27.01 34.35
+# pair=26 variant=after start=2026-11-29T22:32:03Z load=27.24 26.85 34.26
+# pair=27 variant=before start=2026-11-29T22:32:09Z load=25.86 26.57 34.13
+# pair=27 variant=after start=2026-11-29T22:32:14Z load=24.75 26.32 34.01
+# pair=28 variant=before start=2026-11-29T22:32:21Z load=24.76 26.28 33.91
+# pair=28 variant=after start=2026-11-29T22:32:27Z load=25.18 26.34 33.89
+# pair=29 variant=before start=2026-11-29T22:32:34Z load=25.33 26.35 33.85
+# pair=29 variant=after start=2026-11-29T22:32:40Z load=25.86 26.45 33.84
+  trial 1 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  685.53 us p99= 4278.01 us avg=  872.54 us | bulk=   167.2 Mbps (  19.9 MiB/s,  100.33 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+  trial 1 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  313.66 us p99=  718.32 us avg=  351.56 us | bulk=   249.1 Mbps (  29.7 MiB/s,   67.36 ms) | mss= 1448 retrans=1/0 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L3 (SeccompTrap, + NAT + RVTN plain UDP + Edge)   | rtt p50=  637.66 us p99= 2713.01 us avg=  703.55 us | bulk=    83.1 Mbps (   9.9 MiB/s,  201.86 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+  trial 2 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  645.61 us p99= 1071.80 us avg=  677.40 us | bulk=   115.9 Mbps (  13.8 MiB/s,  144.74 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+  trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  599.98 us p99= 1405.47 us avg=  623.14 us | bulk=   100.2 Mbps (  11.9 MiB/s,  167.49 ms) | mss= 1448 retrans=0/1 paws=0/0 fr=0/0 rto=0/0 shm_drops=0 udp_drops=0
+# pair=30 variant=before start=2026-11-29T22:32:51Z load=29.89 27.26 34.03
+# pair=30 variant=after start=2026-11-29T22:32:59Z load=30.43 27.48 34.03
+```
+
+Goodput of every rvisor trial (Mbps, invocation order):
+
+```text
+rvisor L1 (SeccompTrap) before: 1909.1 4211.4 2147.2 2752.3 2980.5 3459.7 2930.1 2977.0 4059.4 721.9 1357.1 2585.3 2044.9 2714.4 3556.5 3199.6 4402.6 3940.3 3426.2 4233.5 4357.9 2199.1 3570.6 4771.0 3085.1 3665.5 4302.8 2986.7 3322.5 2924.4 2644.2 2942.4 3365.9 2047.3 2889.5 3045.8 2460.8 698.9 3477.2 3151.4 2955.6 2822.2 2457.1 3102.3 1898.0 363.6 3770.8 787.2 2067.8 670.8 3625.2 3352.2 3533.5 4848.6 3246.4 3829.4 4375.0 3090.2 3927.8 3240.0 1532.9 2413.7 2622.5 1870.0 606.3 475.3 1930.6 2923.1 2165.3 284.0 517.1 1851.0 2413.1 3418.3 3882.4 2779.6 2980.5 3264.6 1584.7 3139.0 2825.9 2731.3 3211.3 2792.6 2414.0 2285.0 2822.1 2191.8 2224.5 2129.0
+rvisor L2 (SeccompTrap) before: 311.5 2094.0 1894.9 2279.9 2206.4 2361.8 1849.7 1931.7 1947.9 308.3 590.4 1719.9 1747.9 2614.7 686.3 2334.4 2441.3 2873.0 2027.4 2614.7 2496.0 1534.1 2892.2 2864.8 2443.1 2394.2 2900.6 2305.5 3012.1 2242.0 1972.9 2305.6 2331.1 1883.3 2191.8 2237.7 750.5 350.9 2306.8 2204.5 2766.7 1702.7 1738.7 1353.5 874.1 773.8 2017.5 294.6 1947.4 787.2 2285.8 2383.6 2514.8 2621.5 2305.9 3177.2 2970.6 2323.5 2261.5 2092.0 989.5 1712.8 1837.4 1397.5 1433.9 572.0 1083.4 1260.8 1081.4 109.0 460.1 522.9 1959.1 2545.4 2446.0 2217.1 2188.1 2125.0 2133.5 1761.6 2450.1 2136.8 2478.8 1759.8 744.5 2162.2 1643.9 1484.5 389.1 1979.4
+rvisor L3 (SeccompTrap) before: 729.5 656.6 1030.2 957.5 950.2 1020.0 980.9 756.6 928.9 192.4 208.3 1144.3 757.6 782.4 450.8 1125.2 1031.0 1122.0 1171.2 1118.4 1175.4 770.0 1124.1 991.7 945.6 1134.9 1078.1 1098.9 1042.0 571.8 1000.7 1287.3 874.4 866.0 1163.2 902.0 375.8 522.3 930.9 1171.9 1040.2 862.9 759.8 590.4 613.5 125.2 920.2 374.0 879.7 785.2 1071.0 957.1 1146.8 1153.3 1026.4 1191.2 1244.5 949.5 1310.1 1234.2 114.9 758.2 857.9 750.6 757.0 265.1 585.4 899.5 419.1 145.5 498.8 177.1 1068.6 1021.0 1066.3 843.6 901.0 1125.3 818.4 761.9 716.1 1035.0 1205.5 554.1 612.8 885.5 622.8 283.9 205.5 692.6
+rvisor L4 (SeccompTrap) before: 315.7 225.8 981.5 960.0 1143.3 1017.8 831.9 1194.0 550.2 237.9 224.0 980.9 869.9 726.6 321.9 1018.1 972.6 1058.9 1020.9 1033.9 1121.6 993.0 981.4 1103.1 932.5 1069.3 998.4 1097.9 1002.4 269.6 973.6 923.4 941.9 192.6 1060.7 974.3 605.5 749.5 877.5 1017.4 980.2 829.6 731.8 511.8 498.6 135.3 523.1 294.4 836.7 794.0 223.6 1013.5 1097.0 1088.8 1098.3 1022.6 1023.7 1044.3 874.6 1118.1 624.1 763.6 1019.1 229.1 654.4 691.2 445.2 359.3 586.8 102.4 621.8 119.0 978.1 922.6 965.1 1024.6 755.9 939.1 867.7 709.8 841.4 734.2 904.6 769.6 432.6 541.0 830.5 236.6 572.9 291.5
+rvisor L1 (KvmPlatform) before: 1558.8 1562.7 2826.3 3300.6 3912.9 3141.0 2274.0 3761.2 4221.3 1847.2 2072.0 3668.7 2445.6 1970.7 2111.6 3496.1 3391.8 4233.9 3750.2 3708.7 4481.3 3567.7 3730.0 3982.9 3198.1 3784.6 4314.7 3496.3 4399.5 1733.3 3120.8 4318.2 3484.4 2873.2 3472.7 3927.5 2661.3 3472.1 3563.3 3147.6 3760.9 3381.1 2236.0 3290.1 1934.5 947.1 2875.5 894.8 3705.7 3896.8 2279.5 3302.8 4588.8 4284.9 3499.0 3712.6 4659.2 3609.5 3697.9 3742.6 2962.7 2570.2 3149.1 2567.9 1182.6 2787.5 1812.4 1768.3 2028.9 887.5 2673.3 1547.7 3283.7 3637.0 4209.0 2691.7 3542.3 3561.8 2400.7 2903.8 2966.7 3061.9 3264.5 2492.8 1234.8 2155.2 2985.5 1836.7 1029.3 1741.7
+rvisor L4 (KvmPlatform) before: 474.7 441.2 1003.9 568.0 1011.1 1148.6 1077.9 746.7 762.2 258.3 255.1 882.9 538.5 266.3 758.8 1198.6 1090.8 1170.4 1004.6 1036.9 1101.4 826.9 957.9 969.1 1064.0 1208.2 1103.0 1071.8 1038.4 246.4 1016.2 1005.3 1054.9 233.8 899.3 1003.2 444.5 821.7 742.7 928.1 853.1 853.6 991.9 857.8 545.9 203.6 631.6 273.0 867.1 946.7 582.5 1015.2 1030.0 1193.5 1168.7 1016.4 983.9 1094.8 995.0 1001.8 868.4 870.4 227.5 364.8 707.9 729.7 279.1 463.4 654.7 315.1 728.6 240.8 1092.2 944.9 840.4 1000.6 922.6 949.1 1014.6 982.7 747.2 821.3 374.2 787.0 382.0 222.4 552.0 517.8 514.0 330.4
+rvisor L1 (SeccompTrap) after: 3179.0 3523.0 2045.3 2377.0 2850.9 3044.2 2566.9 2892.4 445.0 2301.7 2007.4 2700.4 2894.5 2568.8 3149.6 3322.4 3439.5 4768.6 2778.9 3567.3 3860.0 3468.1 3877.2 5148.6 3073.6 2585.3 573.7 3436.6 4021.3 4620.4 3056.7 3500.2 4287.6 503.3 2728.8 3458.9 1078.4 3071.5 3074.6 2698.6 2679.8 3515.2 1252.4 2583.8 402.0 2606.3 3017.7 4005.3 2624.5 3414.6 3958.6 3071.0 2963.7 2494.2 2292.5 1811.4 4484.6 3235.5 3812.3 4472.5 2322.6 1852.1 3063.0 2761.1 627.9 2106.1 2367.8 674.1 2150.0 2240.8 3634.2 2707.0 3322.1 3649.0 2893.1 2871.9 3135.9 1832.3 2108.2 2651.6 2005.6 3267.8 1675.0 1883.6 210.7 407.9 2322.8 2788.7 3243.4
+rvisor L2 (SeccompTrap) after: 1922.0 2247.8 1768.8 1969.7 1841.8 1905.1 1968.9 2180.6 518.0 2167.8 1726.2 2302.8 2021.7 1868.8 2322.1 2406.2 2202.1 2686.8 2307.5 2580.5 2252.3 2298.4 2797.8 2540.5 2113.0 2425.2 2414.4 2459.3 2714.7 3002.3 1982.3 2313.9 2629.3 1889.9 2187.4 2372.6 1203.3 2167.1 1277.5 1768.0 2185.4 2291.6 1762.9 1868.3 793.5 1928.1 2448.6 2220.9 1983.9 2175.6 2079.8 2303.8 2220.6 1750.2 1053.2 1144.6 2589.1 1747.4 2374.2 2455.3 2044.4 1500.4 2432.0 1889.1 491.4 2096.3 1675.8 309.8 2120.7 2091.8 2329.7 2033.3 2098.4 2105.7 1789.1 2489.5 2321.4 1642.4 1902.9 1954.1 1648.3 2485.8 1926.1 252.8 275.4 241.9 1835.1 2185.0 2011.1
+rvisor L3 (SeccompTrap) after: 951.1 990.8 928.7 613.1 966.7 977.3 838.9 827.7 237.2 651.1 665.6 1104.3 1061.7 916.8 1088.3 879.0 1298.0 1084.7 977.3 1155.1 1137.0 1244.6 1209.5 1237.5 947.5 561.7 1316.9 965.1 1385.1 1231.8 1080.7 1279.3 1003.4 921.8 1075.4 851.0 722.9 902.4 763.6 818.5 840.5 990.9 608.8 909.9 190.6 896.2 1141.9 1003.5 919.5 1068.0 903.4 913.4 950.5 707.6 310.6 483.1 997.3 952.6 911.3 1048.8 674.4 915.3 924.9 794.8 495.3 622.4 784.1 34.4 585.7 971.8 1138.5 796.2 1108.5 1219.7 817.2 933.7 1041.8 691.0 670.4 832.2 738.3 976.5 815.8 167.2 83.1 165.3 613.5 378.8 664.1
+rvisor L4 (SeccompTrap) after: 951.8 885.1 662.9 841.3 1043.6 495.5 651.0 1014.3 697.9 700.1 439.0 861.7 673.1 891.3 937.9 983.1 1083.5 1011.8 1006.6 1015.7 619.8 1089.5 1023.2 1095.6 1038.3 739.5 754.0 1075.0 1156.1 1049.3 888.2 1037.0 847.7 1045.2 993.3 733.5 832.2 882.5 833.8 715.0 1029.4 920.6 783.5 811.7 190.0 965.1 885.3 993.0 811.5 965.5 769.9 1176.0 788.6 749.7 526.5 980.3 970.6 981.1 1143.5 1040.9 913.3 880.3 840.1 866.6 796.3 747.3 411.1 116.7 904.5 1018.8 974.5 1062.0 935.1 1132.8 1078.3 957.8 927.3 715.8 694.3 747.1 263.5 785.1 814.8 186.7 115.9 100.2 731.7 534.4 805.6
+rvisor L1 (KvmPlatform) after: 3256.9 3759.7 2740.2 2947.3 3075.6 2803.0 2162.0 1856.3 2712.9 1421.1 1694.8 2977.5 2892.8 2898.7 3717.6 4262.2 3767.3 3911.4 3506.1 4295.4 2593.5 3686.1 4168.0 4557.1 2396.1 2825.5 2812.7 3417.7 4537.7 4586.6 3020.4 3989.2 2834.2 3283.4 3675.3 4164.9 2981.4 3971.3 3153.2 2570.8 3301.3 3895.0 1892.8 2443.5 1784.7 3439.9 4060.9 3768.1 3277.9 3168.4 2733.1 3334.8 3471.0 3233.2 2972.9 2724.9 3905.2 3311.7 3899.4 4189.7 3410.6 2767.3 3046.0 2598.6 2792.2 3358.6 2089.1 823.1 2508.0 3297.0 3471.1 3253.0 3842.7 3890.2 4139.8 3437.8 3654.0 1839.0 1057.9 982.5 1877.9 2875.6 2841.1 1953.5 1330.5 501.3 2746.2 2041.1 2620.3
+rvisor L4 (KvmPlatform) after: 1024.3 1006.2 888.7 918.7 962.5 441.3 753.2 730.0 806.6 587.5 186.4 737.1 694.6 1047.2 1018.0 1034.7 1013.8 1057.0 1099.5 901.7 876.1 997.8 1009.2 1044.8 958.8 789.3 966.9 1049.7 1074.1 1009.4 865.0 912.4 856.4 1140.9 1029.1 921.7 803.9 1048.0 618.1 868.3 1039.3 934.2 625.0 685.5 216.5 908.7 849.5 985.3 1027.3 930.2 791.1 1119.1 809.9 752.3 739.3 824.1 794.1 1116.9 898.8 1105.0 792.1 782.8 854.1 719.2 951.3 888.8 600.5 205.9 886.1 989.9 1054.4 953.3 929.2 1065.8 941.2 1097.7 844.0 617.0 642.8 586.8 319.5 552.4 595.5 249.1 142.6 337.4 664.7 780.4 622.7
+```
+
+</details>
+
 ## 7. Production `ServiceRouter` Benchmark (Pass 3: First-Party Per-Service Tenant-Boundary L7 Router)
 
 ### Environment & Reproduction
@@ -7254,4 +7405,81 @@ from one binary.
   trial 3 | rvisor L4 (SeccompTrap, + RVTN HMAC-SHA256 Full)         | rtt p50=  312.99 us p99=  402.68 us avg=  314.03 us | bulk=  1124.5 Mbps ( 134.0 MiB/s,   14.92 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
   trial 3 | rvisor L1 (KvmPlatform, direct NIC -> peer NetStack)     | rtt p50=  137.85 us p99=  215.63 us avg=  135.42 us | bulk=  2560.7 Mbps ( 305.3 MiB/s,    6.55 ms) | mss= 1448 retrans=0/0
   trial 3 | rvisor L4 (KvmPlatform, + RVTN HMAC-SHA256 Full)         | rtt p50=  313.77 us p99=  426.74 us avg=  315.82 us | bulk=  1105.8 Mbps ( 131.8 MiB/s,   15.17 ms) | mss= 1448 retrans=0/0 shm_drops=0 udp_drops=0
+```
+
+
+## 13. Per-Request Cost of the API-Fed Hashed-Token Check (`ServiceAuthConfig::HashedTokens`, Issue 278)
+
+### Environment & Reproduction
+
+- **Command**: `cargo bench -p rvisor-infra-edge --bench service_auth_bench`, run 3 times back to back.
+- **Commit**: `1a22c16` (bench code as of `5704bda`, unchanged since).
+- **Toolchain / profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized).
+- **Machine**: AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, x86-64. Shared host: load average 21–24 during the runs, from other agents' builds.
+
+### What is measured
+
+`ServiceAuthConfig::allows(&HeaderMap)`, the call `ServiceRouter` makes on every request before it touches the pool or scale-from-zero. One process times every case, interleaved round by round (15 rounds x 200,000 calls per case); each line is the median and min–max over the rounds in ns per call. `hashed_*` include `Instant::now()` for the staleness check, the `RwLock` read, `Authorization` parsing, the `token_id` lookup and, on a known id, `SHA-256(domain || salt || token)` with a constant-time compare. `bearer_plain_1_hit` is the existing plaintext `BearerTokens` mode with one token.
+
+### Summary (medians of the 3 invocations, ns per call)
+
+| case | inv 1 | inv 2 | inv 3 |
+|---|---|---|---|
+| `public` | 1.1 | 1.1 | 1.2 |
+| `bearer_plain_1_hit` | 13.4 | 13.5 | 13.6 |
+| `hashed_1_hit` | 182.3 | 187.5 | 185.9 |
+| `hashed_1024_hit` | 182.7 | 187.4 | 185.3 |
+| `hashed_1024_wrong_secret` | 182.6 | 187.6 | 186.5 |
+| `hashed_1024_unknown_id` | 43.7 | 44.1 | 44.4 |
+| `hashed_1_no_header` | 28.7 | 28.9 | 28.9 |
+| `hashed_1_stale` | 32.6 | 32.8 | 32.8 |
+
+### Decision Guided by These Numbers
+
+- A presented token with a known id costs 182–188 ns, about 170 ns over the plaintext compare; that is the SHA-256. 1 and 1,024 tokens per snapshot are within each other's spread (the id is a hash-map key), and a wrong secret costs the same as a hit.
+- Kept as is: one SHA-256 per request, no cache of verified tokens. The warm-H2 refusal measured for issue 210 (PR 288, `auth_wake_bench`) costs 0.05–0.08 ms of router CPU, so the hash is under 0.4% of the cheapest request the router serves; a cache would hold plaintext-equivalent state to save it.
+- The API's copy of this check (`rvisor_infra_api::ServiceAuthSnapshot::verify`, 139–155 ns in `crates/rvisor-infra-api/BENCHMARKS.md`) ran in another run, so the two are not compared here.
+
+### What Was Not Measured Here
+
+- The check inside a running router under load (it is one call on the request path; Section 7 and PR 288 cover the router itself).
+- The feed's poll cost on the API (one `GET /v1/internal/ingress/service-auth` per router per second by default).
+- arm64.
+
+### Raw Output (3 Invocations at `1a22c16`)
+
+```
+=== Invocation 1
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.1 [1.1-1.2]
+bearer_plain_1_hit             13.4 [13.2-14.1]
+hashed_1_hit                  182.3 [177.7-184.6]
+hashed_1024_hit               182.7 [177.2-185.0]
+hashed_1024_wrong_secret      182.6 [177.5-184.7]
+hashed_1024_unknown_id         43.7 [42.8-44.4]
+hashed_1_no_header             28.7 [28.1-29.5]
+hashed_1_stale                 32.6 [31.5-34.3]
+=== Invocation 2
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.1 [1.1-1.3]
+bearer_plain_1_hit             13.5 [13.2-13.9]
+hashed_1_hit                  187.5 [182.8-188.6]
+hashed_1024_hit               187.4 [183.9-188.1]
+hashed_1024_wrong_secret      187.6 [181.1-188.0]
+hashed_1024_unknown_id         44.1 [43.0-44.6]
+hashed_1_no_header             28.9 [28.5-29.0]
+hashed_1_stale                 32.8 [31.7-32.9]
+=== Invocation 3
+# ServiceRouter auth gate: ns per ServiceAuthConfig::allows call
+# 15 interleaved rounds x 200000 calls per case; median [min-max]
+public                          1.2 [1.1-2.0]
+bearer_plain_1_hit             13.6 [13.3-20.9]
+hashed_1_hit                  185.9 [184.2-222.6]
+hashed_1024_hit               185.3 [184.5-221.9]
+hashed_1024_wrong_secret      186.5 [184.4-223.8]
+hashed_1024_unknown_id         44.4 [43.6-69.2]
+hashed_1_no_header             28.9 [28.6-31.4]
+hashed_1_stale                 32.8 [32.2-37.0]
 ```

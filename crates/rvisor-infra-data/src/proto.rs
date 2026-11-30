@@ -6,6 +6,8 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::Duration;
 
+use rvisor_blob::BlobId;
+
 use crate::error::{DataError, StatusCode};
 
 /// Binary wire protocol magic bytes (`"RVDT"`).
@@ -27,6 +29,12 @@ pub const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Leaves enough headroom for response framing headers so every accepted item is guaranteed to
 /// fit inside a single `MAX_DATA_FRAME_LEN` response frame.
 pub const MAX_SINGLE_ITEM_PAYLOAD_LEN: usize = (MAX_DATA_FRAME_LEN as usize) - 64;
+
+/// Most blob ids one `BlobRoots` response carries (33 bytes each, about 2 MiB).
+pub const MAX_BLOB_ROOTS_PAGE: usize = 65_536;
+
+/// Default cap on the ids one [`crate::DataClient::blob_roots`] walk accepts (about 550 MiB of ids).
+pub const DEFAULT_MAX_BLOB_ROOTS_TOTAL: usize = 1 << 24;
 
 /// Header flag: `0` = request, `1` = response.
 pub const FLAG_RESPONSE: u16 = 0x0001;
@@ -159,6 +167,7 @@ pub enum Opcode {
     DeleteObject = 0x0007,
     ListObjects = 0x0008,
     CancelStream = 0x0009,
+    BlobRoots = 0x000A,
 
     // Ring (0x01xx)
     RingAppend = 0x0101,
@@ -219,6 +228,7 @@ impl Opcode {
             0x0007 => Some(Self::DeleteObject),
             0x0008 => Some(Self::ListObjects),
             0x0009 => Some(Self::CancelStream),
+            0x000A => Some(Self::BlobRoots),
 
             0x0101 => Some(Self::RingAppend),
             0x0102 => Some(Self::RingFetch),
@@ -829,6 +839,12 @@ impl<'a> BinReader<'a> {
             )));
         }
         Ok(count)
+    }
+
+    #[inline]
+    pub fn read_blob_id(&mut self) -> Result<BlobId, DataError> {
+        let b = self.take(BlobId::WIRE_LEN)?;
+        Ok(BlobId::from_bytes(b.try_into().unwrap()))
     }
 
     /// Ensure all payload bytes were consumed; reject trailing bytes with [`DataError::InvalidFrame`].

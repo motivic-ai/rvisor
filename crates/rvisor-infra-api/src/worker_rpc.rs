@@ -1,4 +1,4 @@
-//! Direct worker TCP RPC (`RVSP` frames): `TerminateRequest` delivery and the console
+//! Direct worker TCP RPC (`RVSP` frames): `TerminateRequest`, `SnapshotRequest`, and the console
 //! attach and read requests.
 //!
 //! On `POST /v1/sandboxes/<shard>:<sequence>/terminate`, `rvisor-infra-api`
@@ -15,8 +15,8 @@ use std::time::Duration;
 use ring::hmac;
 use rvisor_protocol::{
     CONSOLE_PROTOCOL_VERSION, ConsoleAttachRequest, ConsoleReadRequest, ConsoleReadResponse,
-    ConsoleStatus, DEFAULT_FRAME_VERSION, FrameHeader, MAX_FRAME_PAYLOAD_LEN, TerminateRequest,
-    TerminateResponse, WorkerMessage,
+    ConsoleStatus, DEFAULT_FRAME_VERSION, FrameHeader, JobId, MAX_FRAME_PAYLOAD_LEN,
+    SnapshotRequest, SnapshotResponse, TerminateRequest, TerminateResponse, WorkerMessage,
 };
 
 const INITIAL_FRAME_CAPACITY: usize = 256;
@@ -77,19 +77,41 @@ pub(crate) fn send_terminate_request(
     )?
     .1
     {
-        WorkerMessage::TerminateResponse(resp) => {
-            if resp.job_id != req.job_id {
-                return Err(WorkerRpcError::Protocol(format!(
-                    "TerminateResponse job_id mismatch: expected {}:{}, got {}:{}",
-                    req.job_id.shard, req.job_id.sequence, resp.job_id.shard, resp.job_id.sequence
-                )));
-            }
+        WorkerMessage::TerminateResponse(resp) if resp.job_id == req.job_id => Ok(resp),
+        other => Err(unexpected_reply("TerminateRequest", req.job_id, &other)),
+    }
+}
+
+/// Deliver a single [`SnapshotRequest`] to `listen_addr` and read the correlated
+/// [`SnapshotResponse`]; the worker answers after the snapshot commits (and, for a stop,
+/// after the sandbox exited), so `timeout` has to cover the whole snapshot.
+pub(crate) fn send_snapshot_request(
+    listen_addr: &str,
+    req: SnapshotRequest,
+    timeout: Duration,
+) -> Result<SnapshotResponse, WorkerRpcError> {
+    match call(
+        listen_addr,
+        WorkerMessage::SnapshotRequest(req),
+        timeout,
+        None,
+    )?
+    .1
+    {
+        WorkerMessage::SnapshotResponse(resp)
+            if resp.job_id == req.job_id && resp.epoch == req.epoch =>
+        {
             Ok(resp)
         }
-        other => Err(WorkerRpcError::Protocol(format!(
-            "unexpected worker reply to TerminateRequest: {other:?}"
-        ))),
+        other => Err(unexpected_reply("SnapshotRequest", req.job_id, &other)),
     }
+}
+
+fn unexpected_reply(what: &str, job_id: JobId, reply: &WorkerMessage) -> WorkerRpcError {
+    WorkerRpcError::Protocol(format!(
+        "unexpected worker reply to {what} for {}:{}: {reply:?}",
+        job_id.shard, job_id.sequence
+    ))
 }
 
 /// Ask the worker at `listen_addr` for a job's console stream. On

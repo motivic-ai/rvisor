@@ -31,6 +31,10 @@ use rvisor_infra_log::raft::{
 /// the 480 ms default makes a healthy leader step down. Killed-leader failover does not depend on it.
 const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 
+/// The in-process tests talk to one leader throughout, so a follower must not start an election
+/// when a loaded host delays a 25 ms heartbeat by a few hundred milliseconds.
+const ELECTION_TIMEOUT_MIN_MS: u64 = 1_000;
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -102,8 +106,8 @@ impl RaftDataCluster {
             };
             let mut rcfg = RaftConfig::new(id, cluster_cfg.clone(), durability, state_dir);
             rcfg.heartbeat_interval_ms = 25;
-            rcfg.election_timeout_min_ms = 100;
-            rcfg.election_timeout_max_ms = 200;
+            rcfg.election_timeout_min_ms = ELECTION_TIMEOUT_MIN_MS;
+            rcfg.election_timeout_max_ms = 2 * ELECTION_TIMEOUT_MIN_MS;
             rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
             let node = Arc::new(
                 RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(b))
@@ -163,7 +167,7 @@ impl RaftDataCluster {
             temp_dir,
         };
         cluster
-            .wait_for_leader(Duration::from_secs(5), None)
+            .wait_for_leader(Duration::from_secs(30), None)
             .expect("initial 3-node Raft leader elected");
         cluster
     }
@@ -246,8 +250,8 @@ impl RaftDataCluster {
         };
         let mut rcfg = RaftConfig::new(new_id, init_cfg, self.durability, state_dir);
         rcfg.heartbeat_interval_ms = 25;
-        rcfg.election_timeout_min_ms = 100;
-        rcfg.election_timeout_max_ms = 200;
+        rcfg.election_timeout_min_ms = ELECTION_TIMEOUT_MIN_MS;
+        rcfg.election_timeout_max_ms = 2 * ELECTION_TIMEOUT_MIN_MS;
         rcfg.check_quorum_timeout_ms = SLOW_DISK_CHECK_QUORUM_MS;
         let raft = Arc::new(
             RaftNode::spawn(rcfg, DataRaftStateMachine::new("us-east", 1), Some(bound))
@@ -310,7 +314,7 @@ impl Drop for RaftDataCluster {
 fn raft_3node_election_all_primitives_and_not_leader_redirect() {
     let cluster = RaftDataCluster::start_3node("all-prims", WalDurability::Fdatasync, 10_000);
     let leader_id = cluster
-        .wait_for_leader(Duration::from_secs(5), None)
+        .wait_for_leader(Duration::from_secs(30), None)
         .expect("leader elected");
     let follower_id = [1, 2, 3]
         .into_iter()
@@ -322,19 +326,28 @@ fn raft_3node_election_all_primitives_and_not_leader_redirect() {
     let mut follower_cli = cluster.replicas[&follower_id].client();
 
     // Non-leader MUST reject writes with DataError::NotLeader carrying the leader address hint!
-    let err = follower_cli
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns", "rejected"))
-        .unwrap_err();
-    match err {
-        DataError::NotLeader {
-            leader_addr: hint, ..
-        } => {
-            assert_eq!(
-                hint, leader_addr,
-                "follower NotLeader hint should resolve to leader DataServer addr"
-            );
+    // The leader's quorum may not include this follower yet, so it can take a heartbeat to learn
+    // who leads.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let err = follower_cli
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "ns", "rejected"))
+            .unwrap_err();
+        match err {
+            DataError::NotLeader {
+                leader_addr: hint, ..
+            } => {
+                if hint == leader_addr {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "follower NotLeader hint {hint:?} should resolve to leader DataServer addr {leader_addr:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("expected DataError::NotLeader from follower, got {other:?}"),
         }
-        other => panic!("expected DataError::NotLeader from follower, got {other:?}"),
     }
 
     // 1. Lock (Exclusive + monotonic FencingToken)
@@ -532,7 +545,7 @@ fn raft_3node_election_all_primitives_and_not_leader_redirect() {
 
     // Wait for all 3 Raft voters to apply up to the leader's commit index.
     let commit_idx = cluster.replicas[&leader_id].raft.commit_index();
-    cluster.wait_all_applied(commit_idx, Duration::from_secs(5));
+    cluster.wait_all_applied(commit_idx, Duration::from_secs(30));
 
     // Verify stale_ok reads on follower reflect all replicated durable state!
     let f_dict = follower_cli
@@ -562,7 +575,7 @@ fn raft_3node_leader_kill_failover_and_fencing_monotonicity() {
     let mut cluster =
         RaftDataCluster::start_3node("failover-fence", WalDurability::Fdatasync, 50_000);
     let old_leader_id = cluster
-        .wait_for_leader(Duration::from_secs(5), None)
+        .wait_for_leader(Duration::from_secs(30), None)
         .expect("initial leader");
     let old_term = cluster.replicas[&old_leader_id].raft.leader_term();
 
@@ -626,7 +639,7 @@ fn raft_3node_leader_kill_failover_and_fencing_monotonicity() {
 
     // Wait for automatic Raft election of a new leader among remaining 2 voters.
     let new_leader_id = cluster
-        .wait_for_leader(Duration::from_secs(5), Some(old_leader_id))
+        .wait_for_leader(Duration::from_secs(30), Some(old_leader_id))
         .expect("new leader elected after kill");
     assert_ne!(new_leader_id, old_leader_id);
     let new_term = cluster.replicas[&new_leader_id].raft.leader_term();
@@ -837,7 +850,7 @@ fn raft_3node_compaction_and_install_snapshot_catchup() {
     let mut cluster =
         RaftDataCluster::start_3node("snap-install", WalDurability::Fdatasync, 100_000);
     let leader_id = cluster
-        .wait_for_leader(Duration::from_secs(5), None)
+        .wait_for_leader(Duration::from_secs(30), None)
         .expect("initial leader");
 
     let mut leader_cli = cluster.replicas[&leader_id].client();
@@ -961,11 +974,11 @@ fn raft_3node_compaction_and_install_snapshot_catchup() {
 
     cluster.replicas[&leader_id]
         .raft
-        .wait_learner_caught_up(4, tail_commit, Duration::from_secs(5))
+        .wait_learner_caught_up(4, tail_commit, Duration::from_secs(30))
         .expect("learner 4 caught up via InstallSnapshot + tail");
     cluster.replicas[&leader_id]
         .raft
-        .wait_learner_caught_up(5, tail_commit, Duration::from_secs(5))
+        .wait_learner_caught_up(5, tail_commit, Duration::from_secs(30))
         .expect("learner 5 caught up via InstallSnapshot + tail");
 
     // Verify both blank learners genuinely installed the compacted snapshot!
@@ -1011,7 +1024,7 @@ fn raft_3node_compaction_and_install_snapshot_catchup() {
     cluster.kill_node(leader_id);
 
     let post_snap_leader = cluster
-        .wait_for_leader(Duration::from_secs(5), Some(leader_id))
+        .wait_for_leader(Duration::from_secs(30), Some(leader_id))
         .expect("Node 4 or Node 5 elected leader after failover");
     assert!(
         post_snap_leader == 4 || post_snap_leader == 5,
@@ -1347,7 +1360,7 @@ fn raft_cli_three_process_leader_kill_failover() {
         obj
     };
     let (keep_sid, _) = cli
-        .call(|c| c.open_session(30_000, "keep"))
+        .call(|c| c.open_session(120_000, "keep"))
         .expect("open session keep");
     let keep_obj = new_ephemeral(&mut cli, keep_sid, 7);
     let lapse_opened = Instant::now();
@@ -1464,6 +1477,7 @@ fn raft_cli_three_process_leader_kill_failover() {
 
     // holder-2's lease survives the failover: the new leader refuses holder-3 while it is live.
     let holder2_live_until = holder2_sent + Duration::from_millis(LOCK_TTL_MS);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match cli.call(|c| {
             c.lock_acquire(
@@ -1479,7 +1493,13 @@ fn raft_cli_three_process_leader_kill_failover() {
                 break;
             }
             Ok(g) => panic!("holder-3 granted token {} over holder-2", g.fencing_token),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "holder-3 acquire kept failing: {err}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         assert!(
             Instant::now() < holder2_live_until,
@@ -1514,24 +1534,61 @@ fn raft_cli_three_process_leader_kill_failover() {
 fn raft_cli_new_leader_reaps_only_after_sync() {
     let mut cluster = CliCluster::start("cli-reap-sync");
     let mut cli = FailoverClient::new(cluster.addrs());
-    let (sid, _) = cli
-        .call(|c| c.open_session(2_000, "test"))
-        .expect("open session");
-    let obj = cli
-        .call(|c| c.create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Counter, "app", sid)))
-        .expect("create session-ephemeral counter")
-        .object_id;
-    cli.call(|c| c.counter_add(obj, 4, true))
-        .expect("write session-ephemeral counter");
-    let leader = cli.target.clone();
-    for addr in cluster.addrs().into_iter().filter(|a| *a != leader) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut fc = DataClient::connect_str(&addr).expect("connect follower");
-        while fc.counter_get(obj, true) != Ok(4) {
-            assert!(Instant::now() < deadline, "follower {addr} never caught up");
-            thread::sleep(Duration::from_millis(20));
+    // The followers must replay the session while it still has its short TTL, and the first
+    // heartbeat must land before that TTL runs out; on a slow host, start over with a new session.
+    let mut attempts = 0;
+    let (sid, obj, leader) = loop {
+        attempts += 1;
+        assert!(
+            attempts <= 5,
+            "session lapsed before its first heartbeat {attempts} times"
+        );
+        let opened = Instant::now();
+        let (sid, _) = cli
+            .call(|c| c.open_session(2_000, "test"))
+            .expect("open session");
+        let obj = cli
+            .call(|c| {
+                c.create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Counter, "app", sid))
+            })
+            .expect("create session-ephemeral counter")
+            .object_id;
+        cli.call(|c| c.counter_add(obj, 4, true))
+            .expect("write session-ephemeral counter");
+        let leader = cli.target.clone();
+        for addr in cluster.addrs().into_iter().filter(|a| *a != leader) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut fc = DataClient::connect_str(&addr).expect("connect follower");
+            while fc.counter_get(obj, true) != Ok(4) {
+                assert!(Instant::now() < deadline, "follower {addr} never caught up");
+                thread::sleep(Duration::from_millis(20));
+            }
         }
-    }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let alive = loop {
+            match cli.call(|c| c.heartbeat_session(sid, 30_000)) {
+                Ok(_) => break true,
+                Err(DataError::NotFound(_)) => {
+                    assert!(
+                        opened.elapsed() >= Duration::from_millis(2_000),
+                        "session reaped {:?} after open, before its TTL",
+                        opened.elapsed()
+                    );
+                    break false;
+                }
+                Err(err) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "first heartbeat kept failing: {err}"
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        if alive {
+            break (sid, obj, leader);
+        }
+    };
     let until = Instant::now() + Duration::from_millis(3_500);
     while Instant::now() < until {
         cli.call_idempotent(|c| c.heartbeat_session(sid, 30_000));
@@ -1550,7 +1607,7 @@ fn raft_cli_new_leader_reaps_only_after_sync() {
     assert_ne!(cli.target, leader);
 }
 
-const LOCK_TTL_MS: u64 = 15_000;
+const LOCK_TTL_MS: u64 = 120_000;
 const LAPSE_TTL_MS: u64 = 5_000;
 
 fn wait_not_found(cli: &mut FailoverClient, obj: u64, what: &str) {

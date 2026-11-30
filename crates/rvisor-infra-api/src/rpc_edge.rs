@@ -7,14 +7,16 @@
 //! `StreamExec`.
 //!
 //! ## Dispatch Model (`RvrpServer` per-method inline vs streaming)
-//! - `METHOD_CREATE_SANDBOX`, `METHOD_GET_SANDBOX`, and `METHOD_LIST_SANDBOXES` run inline
+//! - `METHOD_CREATE_SANDBOX`, `METHOD_RESTORE_SANDBOX`, `METHOD_GET_SANDBOX`, and
+//!   `METHOD_LIST_SANDBOXES` run inline
 //!   on the connection's `mio` event loop (`handle_unary`, zero thread spawn) for minimal
 //!   steady-state unary latency. Note that `CreateSandbox` with `wait_ready: true` blocks
 //!   while waiting for placement/readiness up to `min(call_deadline, default_wait_timeout_ms)`;
 //!   multiplexed callers expecting long readiness waits on a shared `ClientConn` should set
 //!   a tight `CallOptions::deadline` or use a dedicated connection to avoid head-of-line
 //!   blocking sibling streams on that connection.
-//! - `METHOD_TERMINATE_SANDBOX` and `METHOD_STREAM_EXEC` return `true` from `is_streaming`
+//! - `METHOD_TERMINATE_SANDBOX`, `METHOD_SNAPSHOT_SANDBOX` and `METHOD_STREAM_EXEC` return
+//!   `true` from `is_streaming`
 //!   so `RvrpServer` dispatches them on dedicated per-stream handler threads (`handle_stream`).
 //!   Moving `METHOD_TERMINATE_SANDBOX` off the event loop prevents placement-wait or direct
 //!   worker TCP RPCs from head-of-line blocking sibling `GetSandbox`, `CreateSandbox`, or
@@ -29,13 +31,15 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::{JobQueryStatus, JobState};
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobCreateRequest,
-    JobId, JobKind, RECORD_VERSION,
+    JobId, JobKind, RECORD_VERSION, SnapshotMode, SnapshotStatus,
 };
 use rvisor_rpc::edge::{
     self, CreateSandboxRequest, CreateSandboxResponse, ExecStreamChunk, ExecStreamRequest,
     GetSandboxRequest, ListSandboxesRequest, ListSandboxesResponse, METHOD_CREATE_SANDBOX,
-    METHOD_GET_SANDBOX, METHOD_LIST_SANDBOXES, METHOD_STREAM_EXEC, METHOD_TERMINATE_SANDBOX,
-    SandboxRecord, SandboxState, TerminateSandboxRequest, TerminateSandboxResponse,
+    METHOD_GET_SANDBOX, METHOD_LIST_SANDBOXES, METHOD_RESTORE_SANDBOX, METHOD_SNAPSHOT_SANDBOX,
+    METHOD_STREAM_EXEC, METHOD_TERMINATE_SANDBOX, RestoreMode, RestoreSandboxRequest,
+    SandboxRecord, SandboxState, SnapshotSandboxRequest, SnapshotSandboxResponse,
+    TerminateSandboxRequest, TerminateSandboxResponse,
 };
 use rvisor_rpc::{RequestContext, RpcError, RpcHandler, ServerStream, StatusCode};
 
@@ -43,14 +47,33 @@ use crate::directory::{DirectoryError, normalize_dns_label};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, TerminateOpError, execute_terminate, extract_placement_ids, format_job_id,
-    generate_request_id, job_tier_str, now_unix_ms,
+    DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, execute_snapshot, execute_terminate,
+    extract_placement_ids, format_job_id, generate_request_id, job_tier_str, manifest_allowed,
+    manifest_not_found, now_unix_ms, resume_target,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
+type UnaryHandler =
+    fn(&ApiRpcHandler, &RequestContext, AuthIdentity, &[u8]) -> Result<Vec<u8>, RpcError>;
+
+/// One create or restore, decoded from either edge method.
+struct EdgeCreate {
+    request_id: [u8; 16],
+    spec_digest: [u8; 32],
+    manifest_digest: [u8; 32],
+    mode: CreateMode,
+    job_id: JobId,
+    tier: edge::JobTier,
+    preemption: edge::PreemptionOutcome,
+    wait_ready: bool,
+    cpu_millis: u32,
+    memory_mib: u32,
+    name: String,
+}
+
 const MAX_LIST_SANDBOXES: usize = 10_000;
 const LIST_ENRICH_QUERY_CAP: usize = 256;
-const MAX_TERMINATE_REQ_BYTES: usize = 4096;
+const MAX_THREADED_UNARY_REQ_BYTES: usize = 4096;
 
 const MAX_EXEC_CHUNK_COUNT: u32 = 4096;
 const MAX_EXEC_CHUNK_BYTES: u32 = 256 * 1024;
@@ -77,7 +100,80 @@ impl ApiRpcHandler {
     ) -> Result<Vec<u8>, RpcError> {
         check_deadline(ctx.deadline_at)?;
         let req = CreateSandboxRequest::decode(req_body)?;
+        // Match HTTP create semantics while allowing image_digest fallback when spec_digest is zero.
+        let spec_digest = if req.spec_digest != [0u8; 32] {
+            req.spec_digest
+        } else {
+            req.image_digest
+        };
+        self.create(
+            ctx,
+            auth,
+            EdgeCreate {
+                request_id: req.request_id,
+                spec_digest,
+                manifest_digest: [0u8; 32],
+                mode: CreateMode::Create,
+                job_id: JobId::ZERO,
+                tier: req.tier,
+                preemption: req.preemption,
+                wait_ready: req.wait_ready,
+                cpu_millis: req.cpu_millis,
+                memory_mib: req.memory_mib,
+                name: req.name,
+            },
+        )
+    }
 
+    fn handle_restore_sandbox(
+        &self,
+        ctx: &RequestContext,
+        auth: AuthIdentity,
+        req_body: &[u8],
+    ) -> Result<Vec<u8>, RpcError> {
+        check_deadline(ctx.deadline_at)?;
+        let req = RestoreSandboxRequest::decode(req_body)?;
+        if req.manifest_digest == [0u8; 32] {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "RestoreSandbox needs a manifest_digest",
+            ));
+        }
+        let (mode, job_id) = match req.mode {
+            RestoreMode::Resume => (CreateMode::Resume, JobId::new(req.job_shard, req.job_seq)),
+            RestoreMode::Clone => (CreateMode::Create, JobId::ZERO),
+        };
+        if mode == CreateMode::Resume && job_id.is_zero() {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "resume needs the job id to resume",
+            ));
+        }
+        self.create(
+            ctx,
+            auth,
+            EdgeCreate {
+                request_id: req.request_id,
+                spec_digest: [0u8; 32],
+                manifest_digest: req.manifest_digest,
+                mode,
+                job_id,
+                tier: req.tier,
+                preemption: req.preemption,
+                wait_ready: req.wait_ready,
+                cpu_millis: req.cpu_millis,
+                memory_mib: req.memory_mib,
+                name: req.name,
+            },
+        )
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        auth: AuthIdentity,
+        req: EdgeCreate,
+    ) -> Result<Vec<u8>, RpcError> {
         let normalized_name = if req.name.is_empty() {
             None
         } else {
@@ -107,13 +203,6 @@ impl ApiRpcHandler {
             req.memory_mib
         };
 
-        // Match HTTP create semantics while allowing image_digest fallback when spec_digest is zero.
-        let spec_digest = if req.spec_digest != [0u8; 32] {
-            req.spec_digest
-        } else {
-            req.image_digest
-        };
-
         let now_ms = now_unix_ms();
         let raw_request_id = if req.request_id == [0u8; 16] {
             generate_request_id()
@@ -130,16 +219,50 @@ impl ApiRpcHandler {
             shape_class: 0,
             tenant_id: effective_tenant_id,
             request_id: raw_request_id,
-            manifest_digest: [0u8; 32],
-            spec_digest,
+            manifest_digest: req.manifest_digest,
+            spec_digest: req.spec_digest,
             cpu_millis,
             memory_mib,
             deadline_unix_ms,
-            flags: CreateFlags::new(CreateMode::Create, tier, preemption, false),
+            flags: CreateFlags::new(req.mode, tier, preemption, false),
             policy_id: 0,
             affinity_hint: AffinityHint::default(),
-            job_id: JobId::ZERO,
+            job_id: req.job_id,
             batch_start_deadline_unix_ms: 0,
+        };
+        if req.mode == CreateMode::Resume {
+            let target = resume_target(&self.state, auth, req.job_id)
+                .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        StatusCode::NotFound,
+                        format!("sandbox {} not found", format_job_id(req.job_id)),
+                    )
+                })?;
+            target
+                .resumable()
+                .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
+            job_req = target.apply(job_req);
+        }
+        if !manifest_allowed(&self.state, &job_req)
+            .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
+        {
+            return Err(RpcError::new(
+                StatusCode::NotFound,
+                manifest_not_found(&job_req.manifest_digest),
+            ));
+        }
+        let effective_tenant_id = job_req.tenant_id;
+        let memory_mib = job_req.memory_mib;
+        let (
+            Ok(tier @ (rvisor_protocol::JobTier::OnDemand | rvisor_protocol::JobTier::Spot)),
+            Ok(_),
+        ) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
+        else {
+            return Err(RpcError::new(
+                StatusCode::Unimplemented,
+                "the resumed job's tier or preemption outcome is not served by this API",
+            ));
         };
 
         let quota_mode = self.state.tenants.quota_mode_for(effective_tenant_id);
@@ -511,25 +634,79 @@ impl ApiRpcHandler {
         }
     }
 
-    fn handle_stream_terminate(
+    fn handle_snapshot_sandbox(
+        &self,
+        ctx: &RequestContext,
+        auth: AuthIdentity,
+        req_body: &[u8],
+    ) -> Result<Vec<u8>, RpcError> {
+        check_deadline(ctx.deadline_at)?;
+        let req = SnapshotSandboxRequest::decode(req_body)?;
+        let job_id = JobId::new(req.job_shard, req.job_seq);
+        let mode = match req.mode {
+            edge::SnapshotMode::Fork => SnapshotMode::Fork,
+            edge::SnapshotMode::Stop => SnapshotMode::Stop,
+        };
+        let not_found = || {
+            RpcError::new(
+                StatusCode::NotFound,
+                format!("sandbox {} not found", format_job_id(job_id)),
+            )
+        };
+        let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
+            SnapshotOpError::NotFound => not_found(),
+            SnapshotOpError::NotRunning(st) => RpcError::new(
+                StatusCode::FailedPrecondition,
+                format!("sandbox {} is {st}", format_job_id(job_id)),
+            ),
+            SnapshotOpError::Refused(status, msg) => {
+                let code = match status {
+                    SnapshotStatus::Committed | SnapshotStatus::Failed => StatusCode::Internal,
+                    SnapshotStatus::NotFound | SnapshotStatus::AlreadyExited => {
+                        StatusCode::FailedPrecondition
+                    }
+                    SnapshotStatus::StaleTerm => StatusCode::Aborted,
+                };
+                RpcError::new(code, msg)
+            }
+            SnapshotOpError::StopNotRecorded(msg) => RpcError::new(StatusCode::Aborted, msg),
+            SnapshotOpError::WorkerNotFound(msg) | SnapshotOpError::WorkerUnreachable(msg) => {
+                RpcError::new(StatusCode::Unavailable, msg)
+            }
+            SnapshotOpError::BackendUnavailable(e) => {
+                RpcError::new(StatusCode::Unavailable, e.message)
+            }
+        })?;
+        Ok(SnapshotSandboxResponse {
+            job_shard: job_id.shard,
+            job_seq: job_id.sequence,
+            manifest_digest: ok.manifest.digest,
+            captured_parts: ok.captured_parts.0,
+        }
+        .encode())
+    }
+
+    /// Unary method run on its own handler thread so a slow worker call cannot block the loop.
+    fn handle_stream_unary(
         &self,
         ctx: &RequestContext,
         auth: AuthIdentity,
         stream: &mut ServerStream,
+        handler: UnaryHandler,
     ) -> Result<(), RpcError> {
         check_deadline(ctx.deadline_at)?;
         let mut req_buf = Vec::with_capacity(64);
         while let Some(chunk) = stream.recv_next()? {
-            if req_buf.len().saturating_add(chunk.len()) > MAX_TERMINATE_REQ_BYTES {
+            if req_buf.len().saturating_add(chunk.len()) > MAX_THREADED_UNARY_REQ_BYTES {
                 return Err(RpcError::new(
                     StatusCode::ResourceExhausted,
-                    format!("TerminateSandbox request exceeds max {MAX_TERMINATE_REQ_BYTES} bytes"),
+                    format!("request exceeds max {MAX_THREADED_UNARY_REQ_BYTES} bytes"),
                 ));
             }
             req_buf.extend_from_slice(&chunk);
         }
         check_stream_active(stream, &self.state)?;
-        let resp = self.handle_terminate_sandbox(ctx, auth, &req_buf)?;
+        let resp = handler(self, ctx, auth, &req_buf)?;
         check_stream_active(stream, &self.state)?;
         stream.send_data(&resp)?;
         Ok(())
@@ -628,7 +805,10 @@ impl ApiRpcHandler {
 
 impl RpcHandler for ApiRpcHandler {
     fn is_streaming(&self, method_id: u16) -> bool {
-        matches!(method_id, METHOD_STREAM_EXEC | METHOD_TERMINATE_SANDBOX)
+        matches!(
+            method_id,
+            METHOD_STREAM_EXEC | METHOD_TERMINATE_SANDBOX | METHOD_SNAPSHOT_SANDBOX
+        )
     }
 
     fn handle_unary(&self, ctx: &RequestContext, req_body: &[u8]) -> Result<Vec<u8>, RpcError> {
@@ -640,6 +820,8 @@ impl RpcHandler for ApiRpcHandler {
             METHOD_GET_SANDBOX => self.handle_get_sandbox(ctx, auth, req_body),
             METHOD_LIST_SANDBOXES => self.handle_list_sandboxes(ctx, auth, req_body),
             METHOD_TERMINATE_SANDBOX => self.handle_terminate_sandbox(ctx, auth, req_body),
+            METHOD_RESTORE_SANDBOX => self.handle_restore_sandbox(ctx, auth, req_body),
+            METHOD_SNAPSHOT_SANDBOX => self.handle_snapshot_sandbox(ctx, auth, req_body),
             other => Err(RpcError::new(
                 StatusCode::Unimplemented,
                 format!("unknown RPC method {other}"),
@@ -657,7 +839,12 @@ impl RpcHandler for ApiRpcHandler {
 
         match ctx.method_id {
             METHOD_STREAM_EXEC => self.handle_stream_exec(ctx, auth, stream),
-            METHOD_TERMINATE_SANDBOX => self.handle_stream_terminate(ctx, auth, stream),
+            METHOD_TERMINATE_SANDBOX => {
+                self.handle_stream_unary(ctx, auth, stream, Self::handle_terminate_sandbox)
+            }
+            METHOD_SNAPSHOT_SANDBOX => {
+                self.handle_stream_unary(ctx, auth, stream, Self::handle_snapshot_sandbox)
+            }
             other => Err(RpcError::new(
                 StatusCode::Unimplemented,
                 format!("unknown streaming RPC method {other}"),
@@ -871,6 +1058,39 @@ fn any_channel_matches_signer_key(ctx: &RequestContext, state: &ApiState) -> boo
     false
 }
 
+fn any_channel_matches_router_token(ctx: &RequestContext, state: &ApiState) -> bool {
+    if state.router_tokens.is_empty() {
+        return false;
+    }
+    if let Some(ref raw) = ctx.auth_token
+        && state
+            .router_tokens
+            .authenticate(trim_ascii_ows(raw))
+            .is_some()
+    {
+        return true;
+    }
+    for (k, v) in &ctx.metadata {
+        if !k.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let trimmed = trim_ascii_ows(v);
+        if state.router_tokens.authenticate(trimmed).is_some() {
+            return true;
+        }
+        if let Some((scheme, rest)) = trimmed.split_once([' ', '\t'])
+            && scheme.eq_ignore_ascii_case("bearer")
+            && state
+                .router_tokens
+                .authenticate(trim_ascii_ows(rest))
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_rpc_token(ctx: &RequestContext) -> Result<Option<&str>, RpcError> {
     let mut auth_meta = ctx
         .metadata
@@ -917,6 +1137,12 @@ fn authenticate_rpc(ctx: &RequestContext, state: &ApiState) -> Result<AuthIdenti
         return Err(RpcError::new(
             StatusCode::Unauthenticated,
             "ingress signer token is not accepted on SDK RPC edge",
+        ));
+    }
+    if any_channel_matches_router_token(ctx, state) {
+        return Err(RpcError::new(
+            StatusCode::PermissionDenied,
+            "scoped router credential is not accepted on SDK RPC edge",
         ));
     }
 
@@ -1143,6 +1369,7 @@ mod tests {
             ingress: IngressDirectory::default(),
             certs: CertificateKeySource::new(),
             service_tokens: crate::service_auth::ServiceTokenStore::new(),
+            router_tokens: crate::router_tokens::RouterTokenStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
@@ -1268,6 +1495,32 @@ mod tests {
                 StatusCode::Unauthenticated,
                 "expected rejection for metadata={bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn rpc_auth_rejects_scoped_router_tokens_in_open_and_authenticated_modes() {
+        for admin in [None, Some("admin-secret")] {
+            let state = make_state(admin, None);
+            let issued = state
+                .router_tokens
+                .issue(10, "svc-a", "router-1", 1_700_000_000_000)
+                .expect("issue router token");
+            let tok = issued.token.as_str();
+            let bearer = format!("Bearer {tok}");
+
+            for ctx in [
+                make_ctx(Some(tok), vec![]),
+                make_ctx(None, vec![("authorization", &bearer)]),
+                make_ctx(None, vec![("authorization", tok)]),
+                make_ctx(Some("other"), vec![("authorization", &bearer)]),
+            ] {
+                assert_eq!(
+                    authenticate_rpc(&ctx, &state).unwrap_err().code,
+                    StatusCode::PermissionDenied,
+                    "router token must be rejected on RVRP (admin={admin:?})"
+                );
+            }
         }
     }
 }
