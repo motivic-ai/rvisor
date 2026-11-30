@@ -516,6 +516,7 @@ where
     let tty = false;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
+        data_socket: args.data_socket.clone(),
         ..SandboxFsConfig::for_job(req.job_id).with_tty(tty)
     };
     launcher(boot, fs)
