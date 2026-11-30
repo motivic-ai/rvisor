@@ -764,7 +764,8 @@ fn nonblocking_stdout_loses_no_output() {
         if tty {
             args.insert(0, "--tty");
         }
-        let mut warden = Warden::spawn(&dir, &args, Stdio::null(), Stdio::from(writer));
+        let (stdin_r, _stdin_w) = std::io::pipe().unwrap();
+        let mut warden = Warden::spawn(&dir, &args, Stdio::from(stdin_r), Stdio::from(writer));
         let slow = thread::spawn(move || {
             let mut out = Vec::new();
             let mut chunk = [0u8; 512];
@@ -788,6 +789,7 @@ fn nonblocking_stdout_loses_no_output() {
 fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
     let Some(elf) = busybox() else { return };
     let dir = TempDir::with_busybox(&elf);
+    let (stdin_r, _stdin_w) = std::io::pipe().unwrap();
     let (reader, writer) = std::io::pipe().unwrap();
     let mut warden = Warden::spawn(
         &dir,
@@ -799,7 +801,7 @@ fn tty_teardown_does_not_wait_for_a_stalled_stdout() {
             "-c",
             "while :; do echo spam spam spam; done",
         ],
-        Stdio::null(),
+        Stdio::from(stdin_r),
         Stdio::from(writer),
     );
     let deadline = Instant::now() + WAIT;
