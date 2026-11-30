@@ -1520,6 +1520,26 @@ impl RunningSandbox {
             .map_or(0, |g| g.tracked_gpu_bytes())
     }
 
+    /// Pre-lock check for whether the sandbox's current GPU state is eligible for
+    /// GPU checkpointing, returning a human-readable refusal reason if not.
+    ///
+    /// Returns `Ok(())` when no GPUs are attached (or after teardown).
+    pub fn check_gpu_checkpointable(&self) -> Result<(), String> {
+        self.installed_gpus
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(Ok(()), |g| g.is_checkpointable())
+    }
+
+    /// Weak handle to the sandbox's installed GPU proxies, if any.
+    ///
+    /// Kept weak so callers such as the control-socket snapshot runner can inspect
+    /// pre-lock GPU checkpointability without extending [`InstalledSandboxGpus`]
+    /// lifetime past `SandboxFs::teardown()`.
+    pub fn installed_gpus_weak(&self) -> Option<Weak<InstalledSandboxGpus>> {
+        self.installed_gpus.clone()
+    }
+
     /// Guest-visible `/run/rvisor/data` backend, if configured on this sandbox.
     pub fn data_file(&self) -> Option<&WardenDataFile> {
         self.data_file.as_ref()
