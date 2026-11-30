@@ -188,6 +188,7 @@ pub struct WorkerSummary {
 
 /// All log client/server RPC messages framed with [`ControlFrameHeader`] (`"RVSC"`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ControlMessage {
     Ping,
     Pong {
@@ -271,6 +272,7 @@ pub enum ControlMessage {
         exit: Option<ExitRecord>,
         exit_count: u64,
         last_snapshot: Option<Digest>,
+        incarnation: u64,
     },
     ListJobs,
     ListJobsReply {
@@ -577,6 +579,7 @@ impl ControlMessage {
                 exit,
                 exit_count,
                 last_snapshot,
+                incarnation,
             } => {
                 payload.push(u8::from(*found));
                 payload.extend_from_slice(&job_id.to_le_bytes());
@@ -607,8 +610,17 @@ impl ControlMessage {
                     }
                 }
                 put_u64(&mut payload, *exit_count);
-                // Optional trailing field: omitted when `None` so older clients decode cleanly.
-                if let Some(digest) = last_snapshot {
+                // Optional trailing fields: omitted when `None`/`0` so older decoders accept them.
+                if *incarnation != 0 {
+                    match last_snapshot {
+                        None => payload.push(0),
+                        Some(digest) => {
+                            payload.push(1);
+                            payload.extend_from_slice(digest);
+                        }
+                    }
+                    put_u64(&mut payload, *incarnation);
+                } else if let Some(digest) = last_snapshot {
                     payload.push(1);
                     payload.extend_from_slice(digest);
                 }
@@ -1060,6 +1072,11 @@ impl ControlMessage {
                         }
                     }
                 };
+                let incarnation = if cur.remaining() == 0 {
+                    0
+                } else {
+                    cur.get_u64()?
+                };
                 Self::QueryJobReply {
                     found,
                     job_id,
@@ -1073,6 +1090,7 @@ impl ControlMessage {
                     exit,
                     exit_count,
                     last_snapshot,
+                    incarnation,
                 }
             }
             Self::MSG_LIST_JOBS => Self::ListJobs,

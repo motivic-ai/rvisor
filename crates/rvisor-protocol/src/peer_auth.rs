@@ -14,8 +14,9 @@
 //! header's version and correlation id are not covered; neither changes what is asked. This
 //! crate defines the bytes; the API and the worker compute and check the MAC.
 //!
-//! Carried today by [`crate::ConsoleAttachRequest`] and [`crate::ConsoleReadRequest`] (the last
-//! 32 bytes of their payload). A sender without a key sends zeros.
+//! Carried by [`crate::ConsoleAttachRequest`], [`crate::ConsoleReadRequest`],
+//! [`crate::AuthenticatedTerminateRequest`], and [`crate::AuthenticatedSnapshotRequest`]
+//! (the last 32 bytes of their payload). A sender without a key sends zeros.
 
 use crate::WorkerMessage;
 
@@ -40,6 +41,8 @@ impl WorkerMessage {
         match self {
             Self::ConsoleAttachRequest(m) => Some(m.auth),
             Self::ConsoleReadRequest(m) => Some(m.auth),
+            Self::AuthenticatedTerminateRequest(m) => Some(m.auth),
+            Self::AuthenticatedSnapshotRequest(m) => Some(m.auth),
             _ => None,
         }
     }
@@ -49,6 +52,8 @@ impl WorkerMessage {
         match self {
             Self::ConsoleAttachRequest(m) => m.auth = auth,
             Self::ConsoleReadRequest(m) => m.auth = auth,
+            Self::AuthenticatedTerminateRequest(m) => m.auth = auth,
+            Self::AuthenticatedSnapshotRequest(m) => m.auth = auth,
             _ => return false,
         }
         true

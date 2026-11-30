@@ -2584,6 +2584,21 @@ impl Vfs {
         })
     }
 
+    /// The PTY behind `fd` as `(pty_id, is_master)`; `ENOTTY` for any other file.
+    pub fn pty_of_fd(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        fd: u32,
+    ) -> Result<(u64, bool), Errno> {
+        self.with_file_ops(thread, fd_table, fd, |_ops, ctx| match ctx.kind {
+            _ if ctx.flags.contains(OpenFlags::PATH) => Err(Errno::EBADF),
+            FileKind::PTY_MASTER => Ok((ctx.backend_id, true)),
+            FileKind::PTY_SLAVE => Ok((ctx.backend_id, false)),
+            _ => Err(Errno::ENOTTY),
+        })
+    }
+
     /// Task-aware blocking read across all file kinds (blocks in `WaitKind::Interruptible`
     /// for pipes, PTYs, and eventfds when `O_NONBLOCK` is not set; falls back to `FileOps::read`
     /// for immediately-ready file kinds).
