@@ -48,6 +48,7 @@ mod linux_x86_64 {
     use rvisor_protocol::{HostArch, JobId};
     use rvisor_warden::guestfs_bridge::parse_blob_id_hex;
     use rvisor_warden::image::ResolvedColdBoot;
+    use rvisor_warden::pass_driver::BackgroundPassConfig;
     use rvisor_warden::runtime::{
         PlatformBackend, RunningSandbox, monotonic_nanos, set_console_sink,
     };
@@ -70,6 +71,7 @@ mod linux_x86_64 {
     const AT_FDCWD: u64 = (-100i64) as u64;
     const O_RDONLY: u64 = 0;
     const O_RDWR: u64 = 2;
+    const O_CREAT: u64 = 0o100;
     const CLOCK_MONOTONIC: u64 = 1;
 
     struct TempDirGuard(PathBuf);
@@ -456,9 +458,10 @@ mod linux_x86_64 {
     ///    `read()` (sleeping 5ms on `-EAGAIN`).
     /// 3. If `read()` succeeds (> 0, parent): prints `"SNAP_RESP:"` + response + `"PARENT_DONE\n"`,
     ///    closes the FD, and exits 0.
-    /// 4. If `read()` returns another negative error (e.g. `-EBADF` on restore): opens
+    /// 4. If `read()` returns exact `-EBADF` (`-9`, expected on restore because open
+    ///    `/run/rvisor/*` FDs are not yet serialized across restore, tracked in #659): opens
     ///    `/run/rvisor/events`, reads it, prints `"RESTORED_EVENTS:"` + bytes + `"RESTORED_DONE\n"`,
-    ///    and exits 0.
+    ///    and exits 0. Any other negative errno exits 42.
     fn build_guestfs_snapshot_tx_elf() -> Vec<u8> {
         let mut a = X86Asm::new();
         let path_fork = a.add_rodata(b"/run/rvisor/fork\0");
@@ -532,7 +535,8 @@ mod linux_x86_64 {
         a.cmp_rax_imm32(0);
         a.jl(lbl_fail);
 
-        // Poll read(snap_fd) until ready (> 0) or non-EAGAIN error (restored sandbox).
+        // Poll read(snap_fd) until ready (> 0) or exact -EBADF (-9, restored sandbox).
+        // Any other negative errno (e.g. -EIO, -ESRCH) fails with exit 42.
         a.bind(lbl_retry);
         a.mov_imm64(0, SYS_READ);
         a.mov_rr(7, 12);
@@ -542,8 +546,10 @@ mod linux_x86_64 {
         a.cmp_rax_imm32(-11); // -EAGAIN
         let lbl_check_err = a.label();
         a.je(lbl_check_err);
+        a.cmp_rax_imm32(-9); // -EBADF
+        a.je(lbl_restored);
         a.cmp_rax_imm32(0);
-        a.jl(lbl_restored);
+        a.jl(lbl_fail);
         a.mov_rr(13, 0); // r13 = bytes read
 
         // Parent path: print response, close FD, exit 0.
@@ -1271,6 +1277,221 @@ mod linux_x86_64 {
                 core_dump: false,
             }
         );
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+
+    // ========================================================================
+    // Test 6: Permanent TmpFs mutation stops background pass driver (no 50 Hz STW)
+    // ========================================================================
+
+    fn build_tmpfs_mutation_elf() -> Vec<u8> {
+        let mut a = X86Asm::new();
+        let path_tmp = a.add_rodata(b"/tmp/dirty\0");
+        let payload = a.add_rodata(b"mutated\n");
+        let lbl_fail = a.label();
+
+        // openat(AT_FDCWD, "/tmp/dirty", O_RDWR | O_CREAT, 0o600)
+        a.mov_imm64(0, SYS_OPENAT);
+        a.mov_imm64(7, AT_FDCWD);
+        a.lea_rodata(6, path_tmp);
+        a.mov_imm64(2, O_RDWR | O_CREAT);
+        a.mov_imm64(10, 0o600);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+        a.mov_rr(12, 0);
+
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_rr(7, 12);
+        a.lea_rodata(6, payload);
+        a.mov_imm64(2, b"mutated\n".len() as u64);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
+
+        a.emit_write_rodata(b"TMPFS_MUTATED\n");
+        a.emit_nanosleep_ms(5_000);
+        a.emit_exit(0);
+
+        a.bind(lbl_fail);
+        a.emit_exit(47);
+        a.build_elf()
+    }
+
+    #[test]
+    fn background_pass_driver_stops_on_permanent_tmpfs_mutation_error() {
+        let console = ConsoleTestGuard::install();
+        let tmp = TempDirGuard::new("rvisor-step8-tmpfs-err");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
+        let job_id = JobId::new(9, 4001);
+
+        let elf = build_tmpfs_mutation_elf();
+        let mut sandbox = RunningSandbox::launch_on_backend(
+            PlatformBackend::Auto,
+            cold_boot(elf, "tmpfs-mutator"),
+        )
+        .expect("launch tmpfs-mutator");
+
+        assert!(
+            console
+                .capture
+                .wait_for("TMPFS_MUTATED\n", Duration::from_secs(5)),
+            "guest should mutate /tmp; console:\n{}",
+            console.capture.text()
+        );
+
+        let policy = PassPolicy::spot_default(25, 0);
+        let observer = sandbox
+            .start_background_passes(Arc::clone(&store), policy, HostArch::X86_64, job_id)
+            .expect("start background passes");
+
+        assert!(
+            observer.wait_for_error(Duration::from_secs(3)),
+            "driver should observe FsSnapshotGuard refusal"
+        );
+        // Let the guest keep running for 160ms; a broken 50 Hz loop would trigger ~8 STW retries.
+        std::thread::sleep(Duration::from_millis(160));
+
+        assert!(
+            observer.stopped_on_unsupported(),
+            "driver must exit immediately on permanent FsSnapshotGuard refusal"
+        );
+        assert_eq!(
+            observer.error_count(),
+            1,
+            "error_count must stay bounded at 1 (no 50 Hz STW loop)"
+        );
+        assert_eq!(observer.pass_count(), 0);
+        assert!(
+            observer
+                .last_error()
+                .as_deref()
+                .unwrap_or("")
+                .contains("live snapshot refused"),
+            "unexpected last_error: {:?}",
+            observer.last_error()
+        );
+
+        sandbox.stop_background_passes();
+        let _ = sandbox.send_sigkill();
+        let comp = sandbox
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("sandbox should exit after SIGKILL");
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+
+    // ========================================================================
+    // Test 7: Warden hold deferral cap overrides unbounded guest max_ms
+    // ========================================================================
+
+    fn build_unbounded_hold_elf() -> Vec<u8> {
+        let mut a = X86Asm::new();
+        let path_hold = a.add_rodata(b"/run/rvisor/hold\0");
+        let req_hold = a.add_rodata(b"pause 18446744073709551615\n");
+        let lbl_fail = a.label();
+
+        a.mov_imm64(0, SYS_OPENAT);
+        a.mov_imm64(7, AT_FDCWD);
+        a.lea_rodata(6, path_hold);
+        a.mov_imm64(2, O_RDWR);
+        a.mov_imm64(10, 0);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+        a.mov_rr(12, 0);
+
+        a.mov_imm64(0, SYS_WRITE);
+        a.mov_rr(7, 12);
+        a.lea_rodata(6, req_hold);
+        a.mov_imm64(2, b"pause 18446744073709551615\n".len() as u64);
+        a.syscall();
+        a.cmp_rax_imm32(0);
+        a.jl(lbl_fail);
+
+        a.emit_write_rodata(b"HUGE_HOLD_ACQUIRED\n");
+        // Keep the hold FD open for 5s while the warden's deferral cap overrides it.
+        a.emit_nanosleep_ms(5_000);
+        a.mov_imm64(0, SYS_CLOSE);
+        a.mov_rr(7, 12);
+        a.syscall();
+        a.emit_exit(0);
+
+        a.bind(lbl_fail);
+        a.emit_exit(48);
+        a.build_elf()
+    }
+
+    #[test]
+    fn background_pass_driver_caps_unbounded_guest_hold_deferral() {
+        let console = ConsoleTestGuard::install();
+        let tmp = TempDirGuard::new("rvisor-step8-hold-cap");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
+        let job_id = JobId::new(9, 4002);
+
+        let elf = build_unbounded_hold_elf();
+        let mut sandbox = RunningSandbox::launch_on_backend(
+            PlatformBackend::Auto,
+            cold_boot(elf, "huge-hold-guest"),
+        )
+        .expect("launch huge-hold-guest");
+
+        assert!(
+            console
+                .capture
+                .wait_for("HUGE_HOLD_ACQUIRED\n", Duration::from_secs(5)),
+            "guest should acquire unbounded hold; console:\n{}",
+            console.capture.text()
+        );
+        assert_eq!(sandbox.guestfs().active_hold_count(), 1);
+
+        let policy = PassPolicy::spot_default(30, 0);
+        let config = BackgroundPassConfig::from_policy(policy)
+            .with_max_hold_deferral(Duration::from_millis(120));
+        let t0 = Instant::now();
+        let observer = sandbox
+            .start_background_passes_with_config(
+                Arc::clone(&store),
+                config,
+                HostArch::X86_64,
+                job_id,
+            )
+            .expect("start background passes with cap");
+
+        assert!(
+            observer.wait_for_hold_deferrals(1, Duration::from_secs(3)),
+            "first pass trigger should initially be deferred by active hold"
+        );
+        // Even though the guest still holds `/run/rvisor/hold` with u64::MAX, the warden
+        // deferral cap (120ms) must override it and commit the pass.
+        assert!(
+            observer.wait_for_passes(1, Duration::from_secs(3)),
+            "warden hold cap must override u64::MAX guest hold and commit pass (deferrals={}, err={:?})",
+            observer.deferred_by_hold_count(),
+            observer.last_error()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "pass should commit promptly once 120ms cap elapses (elapsed={:?})",
+            t0.elapsed()
+        );
+        assert_eq!(
+            sandbox.guestfs().active_hold_count(),
+            1,
+            "guest hold FD is still open while warden cap enforced the pass"
+        );
+        let history = observer.history();
+        assert!(!history.is_empty());
+        assert_eq!(history[0].mode, SnapshotMode::Full);
+
+        sandbox.stop_background_passes();
+        let _ = sandbox.send_sigkill();
+        let comp = sandbox
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("sandbox should exit after SIGKILL");
         assert_eq!(comp.live_frames_after_teardown, 0);
     }
 }

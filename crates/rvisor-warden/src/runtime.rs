@@ -19,16 +19,14 @@ use rvisor_kernel_mm::{MmConfig, MmManager};
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats, TaskControl,
-    TaskExit, TaskSpawner, VcpuRegistry, load_static_elf64, run_guest_task,
+    TaskExit, TaskSpawner, load_static_elf64, run_guest_task,
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     ClockRebase, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables,
 };
 use rvisor_protocol::{HostArch, JobId, JobTier};
-use rvisor_warden_guestfs::{
-    EventKey, GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group,
-};
+use rvisor_warden_guestfs::{GuestFs, GuestFsConfig, MaintenanceKind, with_calling_thread_group};
 use rvisor_warden_snapshot::{
     BackingStatsSnapshot, BlobProfile, CaptureOptions, CommittedSnapshot, PassPolicy, RestoreInput,
     RestoreMode, RestoreOptions, SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage,
@@ -40,7 +38,7 @@ use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
 };
 use crate::image::ResolvedColdBoot;
-use crate::pass_driver::{BackgroundPassHandle, BackgroundPassObserver};
+use crate::pass_driver::{BackgroundPassConfig, BackgroundPassHandle, BackgroundPassObserver};
 use crate::snapshot::{LiveRestoreInfo, LiveSnapshotOps, LiveSnapshotState};
 use crate::tasks::WardenSpawner;
 
@@ -234,6 +232,11 @@ impl LiveSnapshotter {
     }
 }
 
+enum RestoreGuestfsEvent {
+    Resume,
+    Clone { job_id: JobId, epoch: u64 },
+}
+
 /// Handle to a live guest sandbox running `run_task_loop` on a dedicated OS thread.
 ///
 /// Supports live stop-the-world snapshots ([`Self::snapshot_live`]), lazy restore
@@ -242,8 +245,6 @@ impl LiveSnapshotter {
 /// exit, termination, lease fence expiry, or unexpected drop.
 pub struct RunningSandbox {
     quiescence: Arc<QuiescenceDomain>,
-    tasks: Arc<TaskTables>,
-    vcpus: Arc<VcpuRegistry>,
     guestfs: Arc<GuestFs>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
@@ -660,6 +661,7 @@ impl RunningSandbox {
             ClockRebase::new(),
             None,
             Vec::new(),
+            None,
         )
     }
 
@@ -724,6 +726,9 @@ impl RunningSandbox {
             )));
         };
 
+        // Note: `template`, `region`, `tier`, and `lifetime` currently use placeholder
+        // defaults matching cold-boot launch (`SandboxFsConfig::default()`) until real
+        // sandbox metadata is carried in the snapshot manifest.
         let fs_cfg = SandboxFsConfig {
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
@@ -748,16 +753,14 @@ impl RunningSandbox {
                 return Err(err);
             }
         };
-        if is_clone {
-            let _ = fs.guestfs().on_clone_restore(
-                restored.effective_job_id,
-                restored.sandbox_epoch,
-                None,
-                None,
-            );
+        let restore_event = if is_clone {
+            RestoreGuestfsEvent::Clone {
+                job_id: restored.effective_job_id,
+                epoch: restored.sandbox_epoch,
+            }
         } else {
-            let _ = fs.guestfs().record_resume();
-        }
+            RestoreGuestfsEvent::Resume
+        };
 
         let task_state = match restored.manifest.live_tasks.as_slice() {
             [one] => Some(one.clone()),
@@ -884,6 +887,7 @@ impl RunningSandbox {
             clock_rebase,
             restored.profile_recorder,
             restored.backings,
+            Some(restore_event),
         )?;
 
         Ok((sandbox, info))
@@ -908,6 +912,7 @@ impl RunningSandbox {
         clock_rebase: ClockRebase,
         profile_recorder: Option<Arc<rvisor_warden_snapshot::BlobProfileRecorder>>,
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
+        restore_event: Option<RestoreGuestfsEvent>,
     ) -> Result<Self, WardenError> {
         if let Err(err) = mm.platform_space(as_handle) {
             teardown_task_and_mm(
@@ -951,6 +956,19 @@ impl RunningSandbox {
             Arc::clone(&quiescence),
             Arc::clone(&vcpus),
         )));
+        // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
+        // (and before spawning the vCPU runner thread). Note: persisting `/run/rvisor/signal`
+        // registrations across snapshot/restore is tracked in #659.
+        if let Some(ev) = restore_event {
+            match ev {
+                RestoreGuestfsEvent::Resume => {
+                    let _ = guestfs.record_resume();
+                }
+                RestoreGuestfsEvent::Clone { job_id, epoch } => {
+                    let _ = guestfs.on_clone_restore(job_id, epoch, None, None);
+                }
+            }
+        }
         let exited = Arc::new(AtomicBool::new(false));
         let teardown_gate = Arc::new(RwLock::new(true));
         let commit_gate = Arc::new(RwLock::new(()));
@@ -1057,6 +1075,9 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
+                    // Bind calling thread-group context for `/run/rvisor/signal` writes.
+                    // Note: only the init task's runner is wrapped here; non-init tasks
+                    // spawned via `WardenSpawner` currently receive `ESRCH` on `/run/rvisor/signal`.
                     let run_res = with_calling_thread_group(thread_group, || {
                         run_guest_task(&kernel, init, vcpu, &mut thread)
                     });
@@ -1150,8 +1171,6 @@ impl RunningSandbox {
         });
         Ok(Self {
             quiescence,
-            tasks,
-            vcpus,
             guestfs,
             exited,
             control,
@@ -1291,8 +1310,9 @@ impl RunningSandbox {
     }
 
     /// Publish a maintenance notice into `/run/rvisor/maintenance`, bump
-    /// `/run/rvisor/events`, and dispatch any catchable signals registered via
-    /// `/run/rvisor/signal` for [`EventKey::Maintenance`].
+    /// `/run/rvisor/events`, and automatically dispatch any catchable signals
+    /// registered via `/run/rvisor/signal` for `EventKey::Maintenance` through
+    /// the installed [`WardenGuestSignalSink`].
     pub fn publish_maintenance_notice(
         &self,
         id: impl Into<String>,
@@ -1302,31 +1322,32 @@ impl RunningSandbox {
         self.guestfs.publish_maintenance(id, kind, deadline_ns)
     }
 
-    /// Explicitly queue all catchable signals registered via `/run/rvisor/signal`
-    /// for `event` into the sandbox's [`TaskTables`] and kick affected vCPUs.
-    pub fn deliver_guestfs_event_signals(&self, event: EventKey) -> usize {
-        let targets = self.guestfs.signals_to_raise_for(event);
-        let thread = self.quiescence.register();
-        let delivered = self
-            .guestfs
-            .deliver_event_signals(&self.tasks, &thread, event);
-        if delivered > 0 {
-            for (tg, _) in targets {
-                if tg.is_valid() {
-                    self.vcpus.kick_thread_group(&self.tasks, tg);
-                }
-            }
-        }
-        delivered
-    }
-
     /// Start the background [`rvisor_warden_snapshot::PassScheduler`] driver thread
     /// enforcing `policy` (timed & dirty-threshold `Full` -> `Delta` passes) while
-    /// honoring `/run/rvisor/hold`. Stops and joins cleanly on sandbox exit or drop.
+    /// honoring `/run/rvisor/hold` up to [`BackgroundPassConfig::from_policy`]'s
+    /// warden-side cap. Stops and joins cleanly on sandbox exit or drop.
     pub fn start_background_passes(
         &mut self,
         store: Arc<dyn BlobStore>,
         policy: PassPolicy,
+        arch: HostArch,
+        job_id: JobId,
+    ) -> Result<BackgroundPassObserver, WardenError> {
+        self.start_background_passes_with_config(
+            store,
+            BackgroundPassConfig::from_policy(policy),
+            arch,
+            job_id,
+        )
+    }
+
+    /// Start the background [`rvisor_warden_snapshot::PassScheduler`] driver thread
+    /// with an explicit [`BackgroundPassConfig`] (including a custom warden-side
+    /// `/run/rvisor/hold` deferral cap). Stops and joins cleanly on sandbox exit or drop.
+    pub fn start_background_passes_with_config(
+        &mut self,
+        store: Arc<dyn BlobStore>,
+        config: BackgroundPassConfig,
         arch: HostArch,
         job_id: JobId,
     ) -> Result<BackgroundPassObserver, WardenError> {
@@ -1337,7 +1358,7 @@ impl RunningSandbox {
             self.live_snapshotter(),
             Arc::downgrade(&self.guestfs),
             store,
-            policy,
+            config,
             arch,
             job_id,
             Arc::clone(&self.exited),

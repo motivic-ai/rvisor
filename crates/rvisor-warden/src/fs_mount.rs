@@ -591,7 +591,15 @@ impl Drop for SandboxFs {
 /// description and fd flags each fd has), its cwd, root, umask and controlling
 /// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
 /// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
-/// Not caught: a tmpfs overwrite that keeps its size, status flags set on the
+///
+/// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
+/// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
+/// `/run/rvisor/*` FDs, `/run/rvisor/signal` registrations, and `/run/rvisor/hold`
+/// registrations are **not** yet serialized across snapshot/restore (tracked in
+/// issue #659): restored guests start with a fresh `GuestFs` and observe `EBADF`
+/// on pre-snapshot guestfs FD numbers.
+///
+/// Also not caught: a tmpfs overwrite that keeps its size, status flags set on the
 /// console fds, and writes under `/run/rvisor`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
@@ -625,6 +633,10 @@ impl FsSnapshotGuard {
         };
         let cur_fds = fd_state(&fds);
         if cur_fds != self.base_fds {
+            // Exempt open FDs mounted on `/run/rvisor` so guest-initiated `/run/rvisor/snapshot`
+            // transactions can proceed. These FDs (along with `/run/rvisor/signal` and
+            // `/run/rvisor/hold` state) are not yet serialized across restore (tracked in #659);
+            // restored guests receive `EBADF` on pre-snapshot guestfs FD numbers.
             let allowed = self.guestfs_mount.is_valid() && {
                 let thread = vfs.quiescence().register();
                 let pin = thread.pin();

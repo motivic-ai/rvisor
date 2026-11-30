@@ -5,12 +5,17 @@
 //! - [`WardenGuestTxBackend`] handles guest writes to `/run/rvisor/snapshot` and
 //!   `/run/rvisor/fork` without ever invoking stop-the-world on the calling guest vCPU thread
 //!   (avoiding STW self-deadlock). Snapshot requests are dispatched over a bounded channel to
-//!   a dedicated non-registered worker thread (`warden-guestfs-tx`), which runs
-//!   [`LiveSnapshotter::snapshot_live`] and resolves the pending transaction with the
-//!   committed manifest `BlobId` (or structured error).
-//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so `/run/rvisor/events`
-//!   transitions (`cloned`, `resumed`, `maintenance`) automatically queue catchable signals
-//!   via [`TaskTables::queue_group_signal`] and kick the target thread group's vCPUs.
+//!   a dedicated non-registered worker thread (`warden-guestfs-tx`), which skips already-closed
+//!   transactions, coalesces concurrently queued snapshot requests into a single
+//!   [`LiveSnapshotter::snapshot_live`] call, and resolves each still-pending transaction with
+//!   the committed manifest `BlobId` (or structured error).
+//! - [`WardenGuestSignalSink`] implements [`GuestSignalSink`] so live `maintenance` notices
+//!   automatically queue catchable signals registered via `/run/rvisor/signal` using
+//!   [`TaskTables::queue_group_signal`] and kick the target thread group's vCPUs.
+//!   The sink is also installed before `record_resume()` / `on_clone_restore()` on restore;
+//!   persisting `/run/rvisor/signal` registrations (along with open `/run/rvisor/*` FDs and
+//!   holds) across snapshot/restore so `resumed`/`cloned` transitions auto-deliver them is
+//!   tracked in issue #659.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
@@ -21,12 +26,12 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{SI_KERNEL, SigInfo};
 use rvisor_kernel_core::kind::ThreadGroup;
 use rvisor_kernel_sys::VcpuRegistry;
-use rvisor_kernel_table::{Handle, QuiescenceDomain};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, held_lock_count};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_guestfs::{
-    EventKey, GuestFs, GuestSignalSink, GuestTxBackend, PendingTxBackend, SnapshotTxRequest,
-    TxOutcome, TxRequest, TxResponse, TxSubmission,
+    EventKey, FnTxBackend, GuestFs, GuestSignalSink, GuestTxBackend, SnapshotTxRequest, TxOutcome,
+    TxRequest, TxResponse, TxSubmission,
 };
 use rvisor_warden_snapshot::{CaptureOptions, SnapshotError, SnapshotMode};
 
@@ -37,6 +42,11 @@ use crate::runtime::LiveSnapshotter;
 const TX_QUEUE_CAPACITY: usize = 16;
 
 /// Optional callback invoked when a guest writes to `/run/rvisor/fork`.
+///
+/// **Safety / concurrency contract:** This callback runs synchronously on the calling
+/// guest vCPU thread while that thread holds an `OnlinePin` in `QuiescenceDomain`.
+/// Implementations **MUST NOT** block indefinitely or initiate stop-the-world (STW),
+/// which would self-deadlock the calling vCPU.
 pub type ForkTxHandler = Arc<dyn Fn(TxSubmission) -> Result<TxOutcome, Errno> + Send + Sync>;
 
 /// Encode a 33-byte [`BlobId`] (`[tag, digest[0..32]]`) as 66 lowercase hex characters.
@@ -84,6 +94,14 @@ struct SnapshotTxJob {
 
 /// Non-blocking [`GuestTxBackend`] bridging `/run/rvisor/snapshot` and `/run/rvisor/fork`
 /// onto a dedicated worker thread outside guest vCPU quiescence registration.
+///
+/// # Snapshot / Restore Limitation (tracked in #659)
+///
+/// Open `/run/rvisor/*` FDs (including in-flight `/run/rvisor/snapshot` transaction FDs),
+/// `/run/rvisor/signal` registrations, and `/run/rvisor/hold` registrations are not yet
+/// serialized across snapshot/restore. A restored sandbox starts with a fresh `GuestFs`
+/// and only its base console FDs (0/1/2), so pre-snapshot guestfs FD numbers return
+/// `EBADF` in the restored guest until #659 lands.
 pub struct WardenGuestTxBackend {
     tx: Mutex<Option<mpsc::SyncSender<SnapshotTxJob>>>,
     shutdown: Arc<AtomicBool>,
@@ -218,9 +236,12 @@ impl WardenGuestTxHandle {
 
     /// Signal the worker thread to exit without blocking (safe to call before joining
     /// the guest runner thread).
+    ///
+    /// Replaces the `GuestFs` transaction backend with a failing backend (`Err(Errno::ESRCH)`)
+    /// so any subsequent guest writes fail cleanly instead of lingering `Pending` forever.
     pub fn signal_stop(&self) {
         if let Some(guestfs) = self.guestfs.upgrade() {
-            guestfs.set_tx_backend(Arc::new(PendingTxBackend));
+            guestfs.set_tx_backend(FnTxBackend::new(|_| Err(Errno::ESRCH)));
         }
         self.backend.begin_shutdown();
     }
@@ -270,23 +291,51 @@ fn run_tx_worker(
     exited: Arc<AtomicBool>,
     last_manifest_id: Arc<Mutex<Option<BlobId>>>,
 ) {
-    while let Ok(job) = rx.recv() {
+    while let Ok(first) = rx.recv() {
+        // Coalesce all currently queued snapshot requests into one batch so concurrent
+        // guest writes are served by a single durable `snapshot_live` call (and on
+        // shutdown, every queued transaction is failed cleanly).
+        let mut batch = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            batch.push(next);
+        }
+
         if shutdown.load(Ordering::Acquire) || exited.load(Ordering::Acquire) {
             if let Some(g) = guestfs.upgrade() {
-                g.fail_transaction(job.tx_gen, Errno::ESRCH);
+                for job in batch {
+                    g.fail_transaction(job.tx_gen, Errno::ESRCH);
+                }
             }
             break;
         }
 
-        let options = match job.mode {
+        let Some(g) = guestfs.upgrade() else {
+            break;
+        };
+
+        // Filter out any transactions whose FD was already closed/cancelled before
+        // we start a stop-the-world snapshot.
+        let pending = g.pending_transactions();
+        let live_batch: Vec<SnapshotTxJob> = batch
+            .into_iter()
+            .filter(|job| pending.iter().any(|p| p.tx_gen == job.tx_gen))
+            .collect();
+        if live_batch.is_empty() {
+            continue;
+        }
+
+        // Upgrade the coalesced batch to `Full` if any live request asked for `Full`.
+        let mode = if live_batch.iter().any(|job| job.mode == SnapshotMode::Full) {
+            SnapshotMode::Full
+        } else {
+            SnapshotMode::Delta
+        };
+        let options = match mode {
             SnapshotMode::Full => CaptureOptions::durable_full(job_id, arch),
             SnapshotMode::Delta => CaptureOptions::durable_delta(job_id, arch),
         };
 
         let result = snapshotter.snapshot_live(&store, options);
-        let Some(g) = guestfs.upgrade() else {
-            break;
-        };
         match result {
             Ok(committed) => {
                 let hex = format_blob_id_hex(&committed.manifest_id);
@@ -296,10 +345,15 @@ fn run_tx_worker(
                     .with_snapshot_id(hex.clone())
                     .with_manifest_digest(hex)
                     .with_job_id(job_id);
-                g.complete_transaction(job.tx_gen, resp);
+                for job in live_batch {
+                    g.complete_transaction(job.tx_gen, resp.clone());
+                }
             }
             Err(err) => {
-                g.fail_transaction(job.tx_gen, map_warden_error_to_errno(&err));
+                let errno = map_warden_error_to_errno(&err);
+                for job in live_batch {
+                    g.fail_transaction(job.tx_gen, errno);
+                }
             }
         }
     }
@@ -307,9 +361,16 @@ fn run_tx_worker(
 
 /// [`GuestSignalSink`] wired to a live sandbox's [`TaskTables`] and [`VcpuRegistry`].
 ///
-/// Installed on [`GuestFs::set_signal_sink`] so every `/run/rvisor/events` transition
-/// (`cloned`, `resumed`, `maintenance`) automatically queues catchable signals via
-/// [`TaskTables::queue_group_signal`] and kicks the target thread group's vCPUs.
+/// Installed on [`GuestFs::set_signal_sink`] so live `maintenance` notices automatically
+/// queue catchable signals registered via `/run/rvisor/signal` using
+/// [`TaskTables::queue_group_signal`] and kick the target thread group's vCPUs.
+///
+/// The sink is installed before `record_resume()` / `on_clone_restore()` on restore;
+/// persisting `/run/rvisor/signal` registrations across snapshot/restore so `resumed` and
+/// `cloned` transitions auto-deliver them is tracked in issue #659.
+///
+/// **Locking contract:** Callers must invoke [`GuestSignalSink::raise_group_signal`]
+/// with zero kernel locks held (`held_lock_count() == 0`).
 pub struct WardenGuestSignalSink {
     tasks: Weak<TaskTables>,
     quiescence: Arc<QuiescenceDomain>,
@@ -333,6 +394,11 @@ impl WardenGuestSignalSink {
 
 impl GuestSignalSink for WardenGuestSignalSink {
     fn raise_group_signal(&self, tg: Handle<ThreadGroup>, _event: EventKey, signo: i32) {
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "WardenGuestSignalSink::raise_group_signal must be called with no kernel locks held"
+        );
         if !tg.is_valid() {
             return;
         }
