@@ -29,9 +29,9 @@ use crate::policy::{
 };
 use crate::ratelimit::{RateLimits, SandboxRateLimiter};
 use crate::tunnel::{
-    MovedPayload, NonceGenerator, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags,
-    TunnelHeader, TunnelMessageType, TunnelTransport, decode_tunnel_datagram,
-    encode_tunnel_datagram,
+    MAX_GSO_BYTES, MAX_GSO_SEGMENTS, MovedPayload, NonceGenerator, TUNNEL_PROTOCOL_VERSION,
+    TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader, TunnelMessageType, TunnelTransport,
+    decode_tunnel_datagram, encode_tunnel_datagram,
 };
 
 // ============================================================================
@@ -179,6 +179,12 @@ pub struct SwitchConfig {
     pub default_edge_addr: Option<SocketAddr>,
     /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT` frames.
     pub authenticated_edges: HashSet<SocketAddr>,
+    /// Hand consecutive tunnel `Data` datagrams to one destination to the transport together
+    /// ([`TunnelTransport::send_segments`]: one `UDP_SEGMENT` send on `UdpTunnelTransport`).
+    /// They are queued only within one TX batch, tunnel RX batch or move-out, and sent at its
+    /// end, so nothing waits for later traffic. Default on (`rvisor-infra-edge`
+    /// `BENCHMARKS.md` section 14).
+    pub tunnel_tx_gso: bool,
     /// Destinations refused to every sandbox before its policy is consulted, whatever its rules
     /// or learned DNS allowances say: the worker's own listen address, the control-plane
     /// addresses it dials, an operator's management ranges. See [`Self::deny_egress`].
@@ -262,6 +268,7 @@ impl SwitchConfig {
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
             authenticated_edges: HashSet::new(),
+            tunnel_tx_gso: true,
             egress_denied: Vec::new(),
             special_egress_allow: Vec::new(),
         }
@@ -378,6 +385,8 @@ pub struct MoveInSummary {
 pub struct SwitchStats {
     pub local_forwarded_frames: u64,
     pub tunnel_tx_datagrams: u64,
+    /// Sends that handed the transport more than one tunnel datagram ([`SwitchConfig::tunnel_tx_gso`]).
+    pub tunnel_tx_batched_sends: u64,
     pub tunnel_rx_datagrams: u64,
     pub gso_segments_emitted: u64,
     pub gro_frames_delivered: u64,
@@ -469,6 +478,38 @@ const WAKER_TOKEN: Token = Token(0);
 const TUNNEL_TOKEN: Token = Token(1);
 const FIRST_SANDBOX_TOKEN: usize = 2;
 
+/// Tunnel datagrams queued for one [`TunnelTransport::send_segments`]: consecutive datagrams
+/// to `dst`, each `seg` bytes except a shorter last one, which closes the run.
+#[derive(Default)]
+struct TunnelTxRun {
+    dst: Option<SocketAddr>,
+    seg: usize,
+    count: usize,
+    closed: bool,
+    buf: Vec<u8>,
+}
+
+impl TunnelTxRun {
+    fn fits(&self, dst: SocketAddr, len: usize) -> bool {
+        self.dst == Some(dst)
+            && !self.closed
+            && len <= self.seg
+            && self.count < MAX_GSO_SEGMENTS
+            && self.buf.len() + len <= MAX_GSO_BYTES
+    }
+
+    fn push(&mut self, dst: SocketAddr, datagram: &[u8]) {
+        if self.count == 0 {
+            self.dst = Some(dst);
+            self.seg = datagram.len();
+        } else if datagram.len() < self.seg {
+            self.closed = true;
+        }
+        self.buf.extend_from_slice(datagram);
+        self.count += 1;
+    }
+}
+
 /// Idle wait of [`Switch::run`] while any port or the transport has no wake fd.
 const POLLED_PORT_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -493,6 +534,8 @@ pub struct Switch {
     stop: AtomicBool,
     next_token: AtomicUsize,
     tunnel_polled: bool,
+    tunnel_tx: Mutex<TunnelTxRun>,
+    tunnel_rx_buf: Mutex<Vec<u8>>,
 }
 
 impl Switch {
@@ -548,6 +591,8 @@ impl Switch {
             stop: AtomicBool::new(false),
             next_token: AtomicUsize::new(FIRST_SANDBOX_TOKEN),
             tunnel_polled: tunnel_fd.is_none(),
+            tunnel_tx: Mutex::new(TunnelTxRun::default()),
+            tunnel_rx_buf: Mutex::new(vec![0u8; 65_536]),
         })
     }
 
@@ -911,7 +956,7 @@ impl Switch {
             };
 
             for seg in segments {
-                self.send_tunnel_packet(
+                if let Err(e) = self.send_tunnel_packet(
                     target_addr,
                     TunnelMessageType::Data,
                     tunnel_flags,
@@ -920,9 +965,13 @@ impl Switch {
                     target_region_id,
                     new_epoch,
                     &seg,
-                )?;
+                ) {
+                    self.flush_tunnel_tx();
+                    return Err(e);
+                }
             }
         }
+        self.flush_tunnel_tx();
 
         let sealed_state_token = seal_sandbox_state(&exported_state, &self.config.policy_token_key);
 
@@ -1219,6 +1268,7 @@ impl Switch {
                 self.process_sandbox_tx_frame(src_id, frame, now);
             }
         }
+        self.flush_tunnel_tx();
         processed
     }
 
@@ -1708,7 +1758,7 @@ impl Switch {
     /// [`Self::poll_tunnel_rx`], also returning whether the socket reported it would block.
     fn drain_tunnel_rx(&self) -> (usize, bool) {
         let now = self.clock.now_ms();
-        let mut buf = vec![0u8; 65_536];
+        let mut buf = self.tunnel_rx_buf.lock().unwrap();
         let mut received = 0usize;
         let mut gro_touched: Vec<JobId> = Vec::new();
         let mut drained = false;
@@ -1754,6 +1804,7 @@ impl Switch {
                 }
             }
         }
+        self.flush_tunnel_tx();
 
         (received, drained)
     }
@@ -2036,11 +2087,47 @@ impl Switch {
         let wire =
             encode_tunnel_datagram(hdr, payload, &self.config.tunnel_crypto, &self.nonce_gen)
                 .map_err(SwitchError::Tunnel)?;
+        if self.config.tunnel_tx_gso && msg_type == TunnelMessageType::Data {
+            let mut run = self.tunnel_tx.lock().unwrap();
+            if run.count > 0 && !run.fits(dst_addr, wire.len()) {
+                self.send_run(run);
+                run = self.tunnel_tx.lock().unwrap();
+            }
+            run.push(dst_addr, &wire);
+            return Ok(());
+        }
+        self.flush_tunnel_tx();
         self.transport
             .send_to(dst_addr, &wire)
             .map_err(SwitchError::Tunnel)?;
         self.state.lock().unwrap().stats.tunnel_tx_datagrams += 1;
         Ok(())
+    }
+
+    /// Send the queued tunnel datagrams ([`SwitchConfig::tunnel_tx_gso`]).
+    fn flush_tunnel_tx(&self) {
+        if self.config.tunnel_tx_gso {
+            self.send_run(self.tunnel_tx.lock().unwrap());
+        }
+    }
+
+    fn send_run(&self, mut run: std::sync::MutexGuard<'_, TunnelTxRun>) {
+        let Some(dst) = run.dst.take() else {
+            return;
+        };
+        let batched = run.count > 1;
+        let sent = if batched {
+            self.transport.send_segments(dst, &run.buf, run.seg)
+        } else {
+            usize::from(self.transport.send_to(dst, &run.buf).is_ok())
+        };
+        run.buf.clear();
+        run.count = 0;
+        run.closed = false;
+        drop(run);
+        let mut st = self.state.lock().unwrap();
+        st.stats.tunnel_tx_datagrams += sent as u64;
+        st.stats.tunnel_tx_batched_sends += u64::from(batched);
     }
 }
 

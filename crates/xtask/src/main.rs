@@ -352,6 +352,21 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "rvisor-warden",
         ]);
         run_checked(&mut build, "build create-bench binaries (--release)")?;
+    } else if args[0] == "drain"
+        && !args[1..].iter().any(|a| a == "-h" || a == "--help")
+        && flag_value(&args[1..], "--worker").is_some_and(|w| w.eq_ignore_ascii_case("real"))
+        && flag_value(&args[1..], "--bin-dir").is_none()
+    {
+        let mut build = Command::new("cargo");
+        build.current_dir(root).args([
+            "build",
+            "--release",
+            "-p",
+            "rvisor-worker",
+            "-p",
+            "rvisor-warden",
+        ]);
+        run_checked(&mut build, "build drain-bench binaries (--release)")?;
     }
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root);
