@@ -1887,3 +1887,154 @@ exit=0
 ```
 
 </details>
+
+## Live Spot Worker Drain Scoreboard (`--live --worker null|real`) — 2026-11-29
+
+- **Commands (3 back-to-back `--release` runs each):**
+  - `cargo xtask bench drain --live --worker null --jobs 100`
+  - `cargo xtask bench drain --live --worker real --jobs 8`
+- **Commit / branch:** `devex-bench-drain-live` (parent `9726fcb3`)
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`optimized`)
+- **Machine:** Linux `6.18.58.1-microsoft-standard-WSL2` `x86_64`, AMD Ryzen 9 9950X3D 16-Core Processor (32 logical CPUs), 78 GiB RAM, shared host load average `24.39, 15.39, 18.49`
+- **Protocol / guest setup:**
+  - `live-null`: live loopback `rvisor-bench null-worker` process (`--reclaimable --reclaim-notice-ms 30000`), 100 active jobs, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every job.
+  - `live-real`: live loopback `rvisor-worker` + `rvisor-warden` (`RVISOR_PLATFORM=systrap`), 8 concurrent parked freestanding static `probe sleep` sandboxes, `DrainRequest` cordon + post-cordon `SpawnBatch` verified refused with `RefusalReason::Draining`, `TerminateRequest(grace_ms=5000)` + `ExitReport`/`ExitAck` for every sandbox.
+
+### Summary (3 trials: median `[min .. max]`)
+
+| Mode | Jobs | Unaccounted | Completeness | `drain_p50_ms` | `drain_p99_ms` | `total_drain_ms` | Within 30 s notice |
+|---|---:|---:|---|---:|---:|---:|---|
+| `live-null` (`null-worker`) | 100 | 0 | PASS (3/3) | 2.513 ms `[2.280 .. 2.883]` | 14.765 ms `[11.479 .. 15.804]` | 14.785 ms `[11.506 .. 15.811]` | true (3/3) |
+| `live-real` (`rvisor-worker` + `rvisor-warden`, `systrap`) | 8 | 0 | PASS (3/3) | 33.496 ms `[33.038 .. 40.881]` | 33.529 ms `[33.053 .. 40.897]` | 33.529 ms `[33.053 .. 40.897]` | true (3/3) |
+
+### Decision
+
+- Both `live-null` (100 active jobs) and `live-real` (8 live `rvisor-warden` sandboxes) achieve 100% drain completeness (`unaccounted_jobs = 0`), enforce live cordon refusal (`RefusalReason::Draining`), and finish in ~15 ms (`live-null`) and ~34 ms (`live-real`) — ~880x under the 30,000 ms spot reclaim notice budget.
+- Default `--jobs` is kept at `100` for `--sim` / `--live --worker null` and `8` for `--live --worker real` so real-warden drain finishes comfortably in seconds.
+
+<details>
+<summary>Raw output (3 back-to-back trials each)</summary>
+
+```text
+--- live-null trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.883 ms
+  drain_p95_ms        : 11.307 ms
+  drain_p99_ms        : 11.479 ms
+  drain_max_ms        : 11.505 ms
+  total_drain_ms      : 11.506 ms  (within 30000 ms notice: true)
+
+--- live-null trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.280 ms
+  drain_p95_ms        : 14.585 ms
+  drain_p99_ms        : 14.765 ms
+  drain_max_ms        : 14.784 ms
+  total_drain_ms      : 14.785 ms  (within 30000 ms notice: true)
+
+--- live-null trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-null | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 100
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 100
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 2.513 ms
+  drain_p95_ms        : 15.641 ms
+  drain_p99_ms        : 15.804 ms
+  drain_max_ms        : 15.810 ms
+  total_drain_ms      : 15.811 ms  (within 30000 ms notice: true)
+
+--- live-real trial 1 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 40.881 ms
+  drain_p95_ms        : 40.897 ms
+  drain_p99_ms        : 40.897 ms
+  drain_max_ms        : 40.897 ms
+  total_drain_ms      : 40.897 ms  (within 30000 ms notice: true)
+
+--- live-real trial 2 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.496 ms
+  drain_p95_ms        : 33.529 ms
+  drain_p99_ms        : 33.529 ms
+  drain_max_ms        : 33.529 ms
+  total_drain_ms      : 33.529 ms  (within 30000 ms notice: true)
+
+--- live-real trial 3 ---
+=== rvisor drain scoreboard (completeness first, speed second) ===
+mode: live-real | host: linux/x86_64 (32 CPUs) | notice_window: 30000 ms
+
+Completeness (primary invariant):
+  total_jobs          : 8
+  unaccounted_jobs    : 0  (target: 0)
+  graceful_moves      : 0
+  graceful_stops      : 0
+  graceful_terminates : 8
+  hard_kills          : 0
+  completeness        : PASS
+
+Speed (secondary):
+  drain_p50_ms        : 33.038 ms
+  drain_p95_ms        : 33.053 ms
+  drain_p99_ms        : 33.053 ms
+  drain_max_ms        : 33.053 ms
+  total_drain_ms      : 33.053 ms  (within 30000 ms notice: true)
+```
+
+</details>

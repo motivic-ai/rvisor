@@ -715,6 +715,19 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "sleep")) {
+        uint64_t ms = (argc >= 3) ? parse_u64(argv[2], 60000ULL) : 60000ULL;
+        uint64_t slices = (ms + 49ULL) / 50ULL;
+        struct timespec_k req;
+        req.tv_sec = 0;
+        req.tv_nsec = 50000000L;
+        for (uint64_t i = 0; i < slices; i++) {
+            int64_t sr = raw_syscall2(SYS_NANOSLEEP, (int64_t)&req, 0);
+            if (sr < 0) break;
+        }
+        return 0;
+    }
+
     if (str_eq(argv[1], "snapshot")) {
         uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
         if (pages > (1ULL << 40)) return 3;
