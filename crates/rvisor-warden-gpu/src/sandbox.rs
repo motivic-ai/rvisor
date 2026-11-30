@@ -253,12 +253,14 @@ fn nvidia_devices(
         {
             return twice("a guest-uuid");
         }
-        let visible_uuid = gpu.guest_uuid.unwrap_or(gpu.uuid);
-        if earlier
-            .iter()
-            .any(|g| g.guest_uuid.unwrap_or(g.uuid) == visible_uuid)
-        {
-            return Err("`--nvidia-gpu`: guest-uuid collides with another GPU".into());
+        let visible_uuid = |g: &HostGpuConfig| {
+            g.mig_slice
+                .as_ref()
+                .map_or_else(|| g.guest_uuid.unwrap_or(g.uuid), |m| m.mig_uuid)
+        };
+        let this_visible = visible_uuid(gpu);
+        if earlier.iter().any(|g| visible_uuid(g) == this_visible) {
+            return Err("`--nvidia-gpu`: guest-visible UUID collides with another GPU".into());
         }
         if let Some(gp) = gpu.guest_pci
             && earlier.iter().any(|g| g.guest_pci == Some(gp))
@@ -943,7 +945,7 @@ mod tests {
                 ("--nvidia-gpu", &g0),
                 ("--nvidia-gpu", &format!("{g1},guest-uuid={UUID}")),
             ]),
-            "guest-uuid collides",
+            "guest-visible UUID collides",
         );
         // Duplicate guest-pci across entries.
         refused(
@@ -970,6 +972,26 @@ mod tests {
         refused(
             nv(&[("--nvidia-gpu", &format!("{g0},mig=1:2:{MIG_UUID}:extra"))]),
             "bad mig",
+        );
+        // Duplicate MIG UUID across two GPUs must be rejected.
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},mig=1:0:{MIG_UUID}")),
+                ("--nvidia-gpu", &format!("{g1},mig=2:0:{MIG_UUID}")),
+            ]),
+            "guest-visible UUID collides",
+        );
+        // MIG UUID colliding with another GPU's guest-uuid must be rejected.
+        let mig_as_gpu_uuid = MIG_UUID.replacen("MIG-", "GPU-", 1);
+        refused(
+            nv(&[
+                ("--nvidia-gpu", &format!("{g0},mig=1:0:{MIG_UUID}")),
+                (
+                    "--nvidia-gpu",
+                    &format!("{g1},guest-uuid={mig_as_gpu_uuid}"),
+                ),
+            ]),
+            "guest-visible UUID collides",
         );
         refused(
             nv(&[("--nvidia-gpu", &format!("{g0},minor=7"))]),

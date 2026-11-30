@@ -534,3 +534,58 @@ fn mig_slice_makes_installed_sandbox_non_checkpointable() {
         "expected MIG reason, got: {reason}"
     );
 }
+
+#[test]
+fn partial_devfs_conflict_rolls_back_nodes_and_vfs_file_ops() {
+    let broker = ScriptedBroker::start(Some(matching_card()));
+    let sandbox = parse_sandbox(&broker, "");
+    let tvfs = TestVfs::new();
+    let registry: Arc<dyn DeviceRegistry> = Arc::new(MockDeviceRegistry::new());
+
+    // Pre-create /dev/nvidia0 so install_mappable succeeds on /dev/nvidiactl
+    // and /dev/nvidia-uvm and then fails on /dev/nvidia0.
+    let spec = rvisor_kernel_fs::CreateInodeSpec::char_dev(
+        0o666,
+        0,
+        rvisor_warden_gpu::chardev::NVIDIA_FILE_KIND,
+        0,
+    );
+    tvfs.devfs
+        .create_entry(
+            &tvfs.thread,
+            tvfs.devfs.root_dentry(),
+            b"nvidia0",
+            &spec,
+            false,
+        )
+        .expect("seed conflicting /dev/nvidia0");
+
+    let err = sandbox
+        .install_mappable(&tvfs.vfs, &tvfs.thread, &tvfs.devfs, Arc::clone(&registry))
+        .err()
+        .expect("conflicting /dev/nvidia0 must fail install_mappable");
+    assert!(
+        err.contains("cannot create NVIDIA device files") && err.contains("17"),
+        "expected EEXIST (Errno(17)) error on pre-existing /dev/nvidia0, got: {err}"
+    );
+
+    // Earlier nodes must have been rolled back; the pre-existing /dev/nvidia0 remains.
+    assert!(tvfs.stat_dev(b"/dev/nvidiactl").is_err());
+    assert!(tvfs.stat_dev(b"/dev/nvidia-uvm").is_err());
+    assert!(tvfs.stat_dev(b"/dev/nvidia0").is_ok());
+
+    // Removing the conflicting node and retrying on the SAME Vfs must succeed
+    // (proving NVIDIA_FILE_KIND was not left registered on the failed install).
+    tvfs.devfs
+        .unlink(&tvfs.thread, tvfs.devfs.root_dentry(), b"nvidia0")
+        .expect("remove conflicting /dev/nvidia0");
+    let broker2 = ScriptedBroker::start(Some(matching_card()));
+    let sandbox2 = parse_sandbox(&broker2, "");
+    let installed = sandbox2
+        .install_mappable(&tvfs.vfs, &tvfs.thread, &tvfs.devfs, registry)
+        .expect("retry install_mappable after removing conflict must succeed");
+    assert!(tvfs.stat_dev(b"/dev/nvidiactl").is_ok());
+    assert!(tvfs.stat_dev(b"/dev/nvidia-uvm").is_ok());
+    assert!(tvfs.stat_dev(b"/dev/nvidia0").is_ok());
+    drop(installed);
+}
