@@ -643,6 +643,10 @@ class _MockControlPlane:
                             "image_digest": payload.get("image_digest"),
                             "manifest_digest": payload.get("manifest_digest"),
                         }
+                        if payload.get("tier") == "batch" and payload.get("within_ms") is not None:
+                            sb["batch_start_deadline_unix_ms"] = int(time.time() * 1000) + int(
+                                payload["within_ms"]
+                            )
                         parent.sandboxes[jid] = sb
                         parent.sandbox_resources[jid] = (
                             int(payload.get("cpu_millis") or 1000),
@@ -1069,6 +1073,24 @@ class TestTypesAndConfig(unittest.TestCase):
         self.assertEqual(sb_kv.exit.exit_count, 1)
         self.assertEqual(sb_kv.exit.reason, ExitReason.EXITED)
 
+        # Batch tier deadline parsing (JSON + KV) and to_dict roundtrip.
+        deadline = 1_700_000_060_000
+        sb_batch = SandboxInfo.from_dict(
+            {
+                "job_id": "0:9",
+                "state": "pending",
+                "tier": "batch",
+                "batch_start_deadline_unix_ms": deadline,
+            }
+        )
+        self.assertEqual(sb_batch.tier, JobTier.BATCH)
+        self.assertEqual(sb_batch.batch_start_deadline_unix_ms, deadline)
+        self.assertEqual(sb_batch.to_dict()["batch_start_deadline_unix_ms"], deadline)
+        sb_batch_kv = SandboxInfo.from_kv_text(
+            f"job_id=0:9\nstate=pending\ntier=batch\nbatch_start_deadline_unix_ms={deadline}\n"
+        )
+        self.assertEqual(sb_batch_kv, sb_batch)
+
     def test_image_builders_and_validation(self) -> None:
         img = rvisor.Image.ubuntu_slim()
         self.assertEqual(img.name, "ubuntu-slim:latest")
@@ -1175,6 +1197,58 @@ class TestSdkModalSurfaceAndTransport(unittest.TestCase):
 
             # All sequential operations reused a single keep-alive TCP connection!
             self.assertEqual(srv.accepted_connections, 1)
+        finally:
+            srv.close()
+
+    def test_batch_tier_within_ms_and_deadline(self) -> None:
+        srv = _MockControlPlane()
+        try:
+            os.environ["RVISOR_API_URL"] = srv.url
+
+            with rvisor.Client(srv.url) as client:
+                before_ms = int(time.time() * 1000)
+                info = client.create_sandbox(tier="batch", within_ms=60_000)
+                after_ms = int(time.time() * 1000)
+                self.assertEqual(info.tier, JobTier.BATCH)
+                self.assertIsNotNone(info.batch_start_deadline_unix_ms)
+                assert info.batch_start_deadline_unix_ms is not None
+                self.assertGreaterEqual(info.batch_start_deadline_unix_ms, before_ms + 60_000)
+                self.assertLessEqual(info.batch_start_deadline_unix_ms, after_ms + 60_000)
+
+                last_body = json.loads(srv.requests[-1]["body"])
+                self.assertEqual(last_body["tier"], "batch")
+                self.assertEqual(last_body["within_ms"], 60_000)
+
+                # Validation errors on non-batch tiers and invalid within_ms values.
+                for bad_kwargs in (
+                    {"tier": "spot", "within_ms": 60_000},
+                    {"tier": "on-demand", "within_ms": 60_000},
+                    {"tier": "batch", "within_ms": 0},
+                    {"tier": "batch", "within_ms": -5},
+                    {"tier": "batch", "within_ms": True},
+                    {"tier": "batch", "within_ms": 1.5},
+                ):
+                    with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_kwargs}"):
+                        client.create_sandbox(**bad_kwargs)  # type: ignore[arg-type]
+
+                # Even with an RVRP transport attached, batch + within_ms stays on HTTP.
+                class _FailRpc:
+                    def create_sandbox(self, **_kwargs: Any) -> SandboxInfo:
+                        raise AssertionError("batch create must bypass RVRP")
+
+                client._rpc = _FailRpc()  # type: ignore[assignment]
+                info_via_http = client.create_sandbox(tier=JobTier.BATCH, within_ms=60_000)
+                self.assertEqual(info_via_http.tier, JobTier.BATCH)
+                self.assertIsNotNone(info_via_http.batch_start_deadline_unix_ms)
+                client._rpc = None
+
+            sb1 = rvisor.Sandbox(tier="batch", within_ms=60_000)
+            self.assertEqual(sb1.info.tier, JobTier.BATCH)
+            self.assertIsNotNone(sb1.info.batch_start_deadline_unix_ms)
+
+            sb2 = rvisor.Sandbox.create(tier=JobTier.BATCH, within_ms=60_000)
+            self.assertEqual(sb2.info.tier, JobTier.BATCH)
+            self.assertIsNotNone(sb2.info.batch_start_deadline_unix_ms)
         finally:
             srv.close()
 
