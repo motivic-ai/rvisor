@@ -322,6 +322,14 @@ mod x86_64_live_tests {
     };
     use rvisor_kernel_platform::{LinuxHost, PtracePlatform};
 
+    /// Bytes enough for any platform's `get_fp_state`.
+    const FP_BUF: usize = 4096;
+
+    /// `fp` as an image of `plat`'s FP layout: x87 and SSE from `fp`, the rest initial.
+    fn fx_image<P: Platform + ?Sized>(plat: &P, fp: &FpState) -> Vec<u8> {
+        rvisor_kernel_arch::x86_64::xsave_image(fp, None, plat.caps().fp_state.size as usize)
+    }
+
     // Verified x86-64 guest harness sequences (assembled with GNU `as --64` + `objdump -d -r`, 0 relocs).
 
     // `mov rdx, rax; mov eax, 39 (SYS_getpid); syscall` — preserves all callee-saved regs and captures rax in rdx.
@@ -1017,14 +1025,15 @@ mod x86_64_live_tests {
                 ];
             }
             platform
-                .set_fp_state(vcpu, &fp_in.to_le_bytes())
+                .set_fp_state(vcpu, &fx_image(&platform, &fp_in))
                 .expect("set_fp_state");
             // Read back normalized host FXSAVE image (e.g. host mxcsr_mask) before run.
-            let mut before_fp_bytes = [0u8; FpState::FXSAVE_SIZE];
+            let mut before_fp_bytes = vec![0u8; FP_BUF];
             platform
                 .get_fp_state(vcpu, &mut before_fp_bytes)
                 .expect("get_fp_state before");
-            let before_fp = FpState::from_le_bytes(&before_fp_bytes);
+            let before_fp =
+                FpState::from_le_bytes(before_fp_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap());
             assert_eq!(before_fp.xmm_space, fp_in.xmm_space);
 
             let exit = platform
@@ -1045,11 +1054,12 @@ mod x86_64_live_tests {
             assert_eq!(regs.r14, 0x1414_1414_1414_1414, "r14 clobbered");
             assert_eq!(regs.r15, 0x1515_1515_1515_1515, "r15 clobbered");
 
-            let mut after_fp_bytes = [0u8; FpState::FXSAVE_SIZE];
+            let mut after_fp_bytes = vec![0u8; FP_BUF];
             platform
                 .get_fp_state(vcpu, &mut after_fp_bytes)
                 .expect("get_fp_state after");
-            let mut after_fp = FpState::from_le_bytes(&after_fp_bytes);
+            let mut after_fp =
+                FpState::from_le_bytes(after_fp_bytes[..FpState::FXSAVE_SIZE].try_into().unwrap());
             // `mxcsr_mask` is a read-only hardware capability field populated by `FXSAVE`
             // (e.g. `0x0002_ffff` on AMD CPUs vs `FpState::DEFAULT_MXCSR_MASK` `0xffff`).
             assert_ne!(after_fp.mxcsr_mask, 0);

@@ -342,6 +342,10 @@ fn cmd_create(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
                 let raw = next_value(args, &mut i, "--tier")?;
                 req.tier = parse_job_tier(&raw).map_err(CliExit::from_sdk)?;
             }
+            "--within-ms" => {
+                let raw = next_value(args, &mut i, "--within-ms")?;
+                req.within_ms = Some(parse_u64(&raw, "--within-ms")?);
+            }
             "--preemption-outcome" => {
                 let raw = next_value(args, &mut i, "--preemption-outcome")?;
                 req.preemption_outcome =
@@ -2127,6 +2131,9 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
     if let Some(t) = info.tier {
         println!("tier: {}", job_tier_str(t));
     }
+    if let Some(ms) = info.batch_start_deadline_unix_ms {
+        println!("batch_start_deadline_unix_ms: {ms}");
+    }
     if let Some(p) = info.preemption_outcome {
         println!("preemption_outcome: {}", preemption_outcome_str(p));
     }
@@ -2238,7 +2245,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
              \x20 --spec-digest <64-HEX>                  Content digest of spec\n\
              \x20 --manifest-digest <64-HEX>              Content digest of manifest\n\
-             \x20 --tier <on-demand|spot>                 Scheduling tier (default: on-demand)\n\
+             \x20 --tier <on-demand|spot|batch>           Scheduling tier (default: on-demand)\n\
+             \x20 --within-ms <MS>                        Batch start deadline window in ms (required for --tier batch)\n\
              \x20 --preemption-outcome <move|stop|terminate>\n\
              \x20 --cpu-millis <N>                        CPU allocation in millicores\n\
              \x20 --memory-mib <N>                        Memory allocation in MiB\n\
