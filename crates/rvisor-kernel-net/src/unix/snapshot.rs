@@ -538,6 +538,8 @@ fn decode_options(cur: &mut Cursor<'_>) -> Result<SocketOptions, SnapshotError> 
         passcred: cur.read_bool()?,
         sndbuf: cur.read_u32()?,
         rcvbuf: cur.read_u32()?,
+        sndbuf_locked: false,
+        rcvbuf_locked: false,
         linger: Linger {
             onoff: cur.read_bool()?,
             linger_secs: cur.read_i32()?,

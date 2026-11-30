@@ -55,6 +55,8 @@ fn make_host_gpu(minor: u32, host_gpu_id: u32, uuid_tag: u8) -> HostGpuConfig {
         uuid: GpuUuid(uuid),
         total_vram_bytes: 80 * 1024 * 1024 * 1024,
         mig_slice: None,
+        guest_uuid: None,
+        guest_pci: None,
     }
 }
 

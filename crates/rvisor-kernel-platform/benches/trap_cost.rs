@@ -34,6 +34,117 @@ fn main() {
     arm64_bench::run();
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod host_clocks {
+    use core::arch::asm;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use rvisor_kernel_abi::time::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, Timespec};
+    use rvisor_kernel_core::Host;
+    use rvisor_kernel_platform::LinuxHost;
+
+    const CLOCK_WARMUP: usize = 10_000;
+    const CLOCK_ITERS: usize = 500_000;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_CLOCK_GETTIME: usize = 228;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_CLOCK_GETTIME: usize = 113;
+
+    #[inline(always)]
+    fn raw_clock_gettime_nanos(clock_id: i32) -> u64 {
+        let mut ts = Timespec::default();
+        let ret: isize;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `SYS_clock_gettime` writes a valid `Timespec` into `&mut ts`.
+        unsafe {
+            asm!(
+                "syscall",
+                inlateout("rax") SYS_CLOCK_GETTIME as isize => ret,
+                in("rdi") clock_id as isize,
+                in("rsi") &mut ts as *mut Timespec,
+                out("rcx") _,
+                out("r11") _,
+                options(nostack)
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `SYS_clock_gettime` writes a valid `Timespec` into `&mut ts`.
+        unsafe {
+            asm!(
+                "svc #0",
+                in("x8") SYS_CLOCK_GETTIME,
+                inlateout("x0") clock_id as isize => ret,
+                in("x1") &mut ts as *mut Timespec,
+                options(nostack)
+            );
+        }
+        debug_assert_eq!(ret, 0);
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    }
+
+    fn measure_ns(mut f: impl FnMut() -> u64) -> f64 {
+        for _ in 0..CLOCK_WARMUP {
+            black_box(f());
+        }
+        let t0 = Instant::now();
+        for _ in 0..CLOCK_ITERS {
+            black_box(f());
+        }
+        t0.elapsed().as_nanos() as f64 / (CLOCK_ITERS as f64)
+    }
+
+    pub fn run(host: &LinuxHost) {
+        println!();
+        println!(
+            "=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup={CLOCK_WARMUP}, n={CLOCK_ITERS}) ==="
+        );
+        let rows: [(&str, f64); 7] = [
+            (
+                "LinuxHost::monotonic_nanos (vDSO)",
+                measure_ns(|| host.monotonic_nanos()),
+            ),
+            (
+                "raw SYS_clock_gettime(MONOTONIC)",
+                measure_ns(|| raw_clock_gettime_nanos(CLOCK_MONOTONIC)),
+            ),
+            (
+                "LinuxHost::boottime_nanos (vDSO)",
+                measure_ns(|| host.boottime_nanos()),
+            ),
+            (
+                "raw SYS_clock_gettime(BOOTTIME)",
+                measure_ns(|| raw_clock_gettime_nanos(CLOCK_BOOTTIME)),
+            ),
+            (
+                "LinuxHost::realtime_nanos (vDSO)",
+                measure_ns(|| host.realtime_nanos()),
+            ),
+            (
+                "raw SYS_clock_gettime(REALTIME)",
+                measure_ns(|| raw_clock_gettime_nanos(CLOCK_REALTIME)),
+            ),
+            (
+                "std::time::Instant::now() (ref)",
+                measure_ns(|| {
+                    let t = Instant::now();
+                    black_box(t);
+                    0
+                }),
+            ),
+        ];
+        for (label, ns) in rows {
+            println!("{label:<36} | mean={:8.1} ns/call", ns);
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_bench {
     use core::arch::asm;
@@ -529,6 +640,8 @@ mod x86_64_bench {
         } else {
             println!("{:<36} | skipped (/dev/kvm unavailable)", "KvmPlatform");
         }
+
+        crate::host_clocks::run(&host);
     }
 
     fn bench_kvm_bulk_mm(host: &LinuxHost, kvm: &KvmPlatform, label: &str, size_bytes: usize) {
@@ -1058,5 +1171,7 @@ mod arm64_bench {
 
         let (ssm, ssp, ssu) = bench_platform_mm(&host, &systrap_spin);
         print_mm_row("SeccompTrapPlatform (spin_ns=50us)", &ssm, &ssp, &ssu);
+
+        crate::host_clocks::run(&host);
     }
 }

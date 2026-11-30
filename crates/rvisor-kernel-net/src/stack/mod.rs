@@ -46,8 +46,8 @@ use crate::wire::tcp::parse_tcp_from_ip;
 use crate::wire::udp::parse_udp_from_ip;
 
 pub use harness::{
-    LinkFault, PeerConnState, TEST_PEER_IPV4, TEST_PEER_IPV6, TcpHeaderSnapshot, TestNet,
-    TwoNodeLink,
+    BulkRun, EmulatedPath, LinkFault, PathSpec, PeerConnState, TEST_PEER_IPV4, TEST_PEER_IPV6,
+    TcpHeaderSnapshot, TestNet, TwoNodeLink,
 };
 pub use snapshot::{NetStackSnapshot, SnapshotMode};
 
@@ -238,6 +238,11 @@ impl NetStack {
 
     pub fn tcp_listen(&self, sock: TcpSocketId, backlog: u32) -> Result<(), Errno> {
         self.tcp.listen(sock, backlog)
+    }
+
+    /// [`TcpEngine::listen_any_destination`]. Not reachable from guest syscalls.
+    pub fn tcp_listen_any_destination(&self, sock: TcpSocketId, backlog: u32) -> Result<(), Errno> {
+        self.tcp.listen_any_destination(sock, backlog)
     }
 
     pub fn tcp_accept(&self, sock: TcpSocketId) -> Result<(TcpSocketId, SocketAddr), Errno> {

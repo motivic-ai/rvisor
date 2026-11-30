@@ -262,6 +262,9 @@ pub const OPT_FLAG_LINGER_ON: u16 = 1 << 6;
 pub const OPT_FLAG_V6ONLY: u16 = 1 << 7;
 pub const OPT_FLAG_BOUND: u16 = 1 << 8;
 pub const OPT_FLAG_SYN_COOKIES_FORCED: u16 = 1 << 9;
+/// `SO_SNDBUF` / `SO_RCVBUF` set by the application: autotuning leaves that buffer alone.
+pub const OPT_FLAG_SNDBUF_LOCK: u16 = 1 << 10;
+pub const OPT_FLAG_RCVBUF_LOCK: u16 = 1 << 11;
 
 // ============================================================================
 // Column 1 (64 B, frozen after handshake): Tuple & Negotiated Options
