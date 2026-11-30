@@ -1,7 +1,7 @@
 # Kernel Swath Roadmap (Phase 2)
 
 Owns: `rvisor-kernel-table`, `rvisor-kernel-frames`, `rvisor-kernel-task`, `rvisor-kernel-mm`, `rvisor-kernel-fs`, `rvisor-kernel-sys`, `rvisor-warden`, `rvisor-warden-control`, `rvisor-warden-guestfs`, `rvisor-warden-snapshot`.
-Baseline `origin/main` for this refresh: `a5f2e658` (2026-11-30; aligned with `#792` and the 2026-11-30 architecture updates in `design-notes/{contracts,milestones,README}.md`).
+Baseline `origin/main` for this refresh: `51e7ec9b` (2026-11-30; aligned with `#792` and the 2026-11-30 architecture updates in `design-notes/{contracts,milestones,README}.md`).
 
 ---
 
@@ -53,7 +53,7 @@ Per `#792` (owner direction), all open kernel PRs drain oldest-first through CI,
    - **Storage M9 (`#719`):** Add optional fallible lock-free `FsBacking` mutation hooks (`rvisor-kernel-fs`) so RPC-backed `VolumeFs` (`#717`) can issue volume namespace RPCs outside `LockLevel::DentryRow` write guards without violating lock-order or dropping errors.
    - **Network M8 (`#800`):** `#265` and `#722` are now on `main`; integrate `StandbyWardenShmNic` and `Tls13RecordLayer` standby guards + TCP table schema snapshots into `RVHO` blue-green handover (`rvisor-warden-snapshot/src/handover.rs`), and wire the `/etc/resolv.conf` copy-up seam cleanly with `ExtentFs`.
    - **GPU M10 (`#448`, `#478`, `#636`):** Complete kernel review/sign-off and merge coordination for GPU's `#477` (device `mmap`), `#489` (warden GPU device nodes), `#594` (`DeviceIo` copy_in/copy_out), and `#627` (`pin_backing` + `fork_cow`).
-   - **Data (`#300`):** Expose a clean registration seam on `GuestFs` for serving `/run/rvisor/data` attributes.
+   - **Data (`#300`):** Review/land open data PR `#596` (`GuestFs::add_custom_node`) so the data swath can serve `/run/rvisor/data` attributes.
    - Done when: `#809`, `#719`, `#800`, `#636`, `#448`, `#478`, and `#300` are closed with passing integration tests on `main`.
 
 3. **2026-11-30 Warden lifecycle & worker-upgrade seams (`design-notes/contracts.md` §§5, 9; `milestones.md` M5/M8).**
@@ -136,10 +136,9 @@ Per `#792` (owner direction), all open kernel PRs drain oldest-first through CI,
 
 ### Waiting on Other Swaths / Orchestrator
 - **control:** `ColdBootSpec::tty` (`#409`) and `WardenControlMessage::ConsoleResize` `[contract]` PR for `#694`/`#356`; worker-side cgroup v2 (`job-<id>/warden` vs `job-<id>/guest`) and hardcoded `/run/rvisor/jobs/<job_id>/` contract alignment for Phase 2 Step 3.
-- **network:** `#265` and `#722` landing on `main` to unblock `#800` (M8 network handover + `/etc/resolv.conf`).
 - **platform:** `#297` (vDSO) landing on `main` to unblock `#440`/`#441`/`#446`/`#447`, plus `#417` (`[contract]` + vCPU-stopped STW proof).
 - **storage:** `#583` (ExtentFs overlay export, part of `#619`; `#582` already merged).
-- **devex:** `#371` (conformance runner parity) and `#353` (lifting `shell_runsc_bench` rows into `rvisor-bench`).
+- **data:** `#596` (`GuestFs::add_custom_node` for `#300`, ready for kernel review/coordination).
 
 ### Hardware Requests (`#229`, closed fleet runs `#526`, `#533`, `#537`, `#550`, `#710`)
 - **Done:** Native arm64 Linux 7.0 (`#252`, Neoverse-V1 4-vCPU: `UFFD_FEATURE_WP_ASYNC`/`PAGEMAP_SCAN`, `spike1`, `signal_lock`). Fleet hardware runs `#526` (S3/NVMe storage), `#533` (arm64 bare-metal platform), `#537` (x86-64 bare-metal platform), `#550` (multi-node control/network), and `#710` (GPU) have completed for peer swaths.
