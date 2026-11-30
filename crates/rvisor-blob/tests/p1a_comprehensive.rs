@@ -666,6 +666,15 @@ fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
         store.get_range_into(&range_id, 11, &mut into),
         Err(BlobError::OutOfBounds { .. })
     ));
+    // Huge `len` must return `OutOfBounds` before allocating.
+    assert!(matches!(
+        store.get_range(&range_id, 0, usize::MAX),
+        Err(BlobError::OutOfBounds { .. })
+    ));
+    assert!(matches!(
+        store.get_range(&range_id, 0, 1 << 40),
+        Err(BlobError::OutOfBounds { .. })
+    ));
     store.put(&range_id, b"ABCDEFGHIJKLMNOPQRST").unwrap();
     store.get_range_into(&range_id, 16, &mut into[..4]).unwrap();
     assert_eq!(&into[..4], b"QRST");

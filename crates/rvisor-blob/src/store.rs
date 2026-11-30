@@ -54,7 +54,18 @@ pub trait BlobStore: Send + Sync {
 
     /// [`Self::get_range`] of `dst.len()` bytes straight into `dst`.
     fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
-        dst.copy_from_slice(&self.get_range(id, offset, dst.len())?);
+        let bytes = self.get_range(id, offset, dst.len())?;
+        if bytes.len() != dst.len() {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                format!(
+                    "short range read: expected {} bytes, got {}",
+                    dst.len(),
+                    bytes.len()
+                ),
+            )));
+        }
+        dst.copy_from_slice(&bytes);
         Ok(())
     }
 
@@ -264,6 +275,9 @@ pub struct LocalDirStore {
     root: PathBuf,
     locks: Box<[Mutex<()>; LOCK_STRIPES]>,
     open_files: RwLock<HashMap<BlobId, Arc<(File, u64)>>>,
+    /// Bumped under `open_files.write()` after every `put`/`delete` so a concurrent
+    /// `range_file` miss that opened an older inode never inserts a stale entry.
+    open_files_gen: AtomicU64,
 }
 
 impl fmt::Debug for LocalDirStore {
@@ -286,6 +300,7 @@ impl LocalDirStore {
             root,
             locks,
             open_files: RwLock::default(),
+            open_files_gen: AtomicU64::new(0),
         })
     }
 
@@ -372,15 +387,18 @@ impl LocalDirStore {
         {
             return Ok(Arc::clone(f));
         }
+        let epoch = self.open_files_gen.load(Ordering::Acquire);
         let file = self.open_file(id)?;
         let len = file.metadata()?.len();
         let entry = Arc::new((file, len));
         if cfg!(unix) {
             let mut files = self.open_files.write().unwrap_or_else(|e| e.into_inner());
-            if files.len() >= OPEN_FILES_CAP {
-                files.clear();
+            if self.open_files_gen.load(Ordering::Acquire) == epoch {
+                if files.len() >= OPEN_FILES_CAP {
+                    files.clear();
+                }
+                files.insert(*id, Arc::clone(&entry));
             }
-            files.insert(*id, Arc::clone(&entry));
         }
         Ok(entry)
     }
@@ -390,10 +408,9 @@ impl LocalDirStore {
     }
 
     fn forget_open_file(&self, id: &BlobId) {
-        self.open_files
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        let mut files = self.open_files.write().unwrap_or_else(|e| e.into_inner());
+        self.open_files_gen.fetch_add(1, Ordering::AcqRel);
+        files.remove(id);
     }
 
     fn stripe_lock(&self, id: &BlobId) -> &Mutex<()> {
@@ -420,8 +437,21 @@ impl BlobStore for LocalDirStore {
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let file = self.range_file(id)?;
+        let (file, total) = (&file.0, file.1);
+        let len_u64 = len as u64;
+        if offset.checked_add(len_u64).is_none_or(|end| end > total) {
+            return Err(BlobError::OutOfBounds {
+                offset,
+                len: len_u64,
+                total,
+            });
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut buf = vec![0u8; len];
-        self.get_range_into(id, offset, &mut buf)?;
+        read_exact_at_offset(file, &mut buf, offset)?;
         Ok(buf)
     }
 
@@ -475,13 +505,16 @@ impl BlobStore for LocalDirStore {
             }
         }
 
-        self.forget_open_file(id);
         match fs::remove_file(&final_path) {
             Ok(()) => {
+                self.forget_open_file(id);
                 let _ = fs::remove_file(&lm_path);
                 Ok(true)
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.forget_open_file(id);
+                Ok(false)
+            }
             Err(err) => Err(BlobError::Io(err)),
         }
     }
