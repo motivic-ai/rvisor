@@ -105,6 +105,8 @@ fn print_create_usage() {
          \x20 --runsc-bin <path>        Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>   runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc              Skip runsc column\n\
+         \x20 --restores <n>            runsc checkpoint+restore cycles per trial beside the clone/resume rows (default: 100, the same n as --creates)\n\
+         \x20 --skip-snapshot           Skip the clone, stop, resume and runsc checkpoint/restore rows\n\
          \x20 --bin-dir <dir>           Directory with scheduler/api/worker/warden binaries (default: own dir)"
     );
 }
@@ -370,6 +372,10 @@ fn cmd_create(args: &[String]) {
                 cfg.runsc_platform = next_arg(args, &mut i, "--runsc-platform").to_owned();
             }
             "--skip-runsc" => cfg.skip_runsc = true,
+            "--restores" => {
+                cfg.restores = parse_usize(next_arg(args, &mut i, "--restores"), "--restores");
+            }
+            "--skip-snapshot" => cfg.skip_snapshot = true,
             "--bin-dir" => cfg.bin_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bin-dir"))),
             other => {
                 eprintln!("error: unknown `create` option: {other}");

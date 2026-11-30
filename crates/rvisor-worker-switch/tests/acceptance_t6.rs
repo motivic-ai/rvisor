@@ -2323,9 +2323,20 @@ fn bench_switch_dataplane_and_policy_numbers() {
         &[0x11u8; 1400],
     );
     let steady_parsed = parse_ip_packet(&steady_pkt).unwrap();
+    // The switch refuses its denied destinations before the policy: a worker's listen address
+    // and three control-plane addresses, as the worker will configure it.
+    let mut deny_cfg = SwitchConfig::new(16, 1, [0u8; 32], [0u8; 32]);
+    for port in [7000, 7001, 7002, 7003] {
+        deny_cfg.deny_egress(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 5), port)));
+    }
     const STEADY_ITERS: usize = 50_000;
     let t4 = Instant::now();
     for _ in 0..STEADY_ITERS {
+        assert!(
+            std::hint::black_box(&deny_cfg)
+                .refused_egress(&steady_parsed)
+                .is_none()
+        );
         let _ = engine.evaluate_egress(&steady_parsed, steady_pkt.clone(), 1_000);
     }
     let steady_ns_per_pkt = t4.elapsed().as_nanos() as f64 / STEADY_ITERS as f64;
