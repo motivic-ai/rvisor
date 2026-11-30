@@ -63,8 +63,10 @@ pub struct SandboxFsConfig {
     /// the warden's diagnostics and nothing a tenant wrote.
     pub stderr_passthrough: bool,
     pub root: RootSource,
-    /// Identity served under `/run/rvisor/meta/*`.
+    /// Identity served under `/run/rvisor/meta/*`; `eth0` derives from its job id.
     pub guest: GuestFsConfig,
+    /// Unix socket to receive the switch's shared-memory NIC from (`eth0`).
+    pub nic_socket: Option<PathBuf>,
     /// Guest-visible arm64 `AT_HWCAP` bits rendered into `/proc/cpuinfo`.
     pub arm64_hwcap: u64,
     /// Guest-visible arm64 `AT_HWCAP2` bits rendered into `/proc/cpuinfo`.
@@ -80,6 +82,7 @@ impl Default for SandboxFsConfig {
             stderr_passthrough: false,
             root: RootSource::Empty,
             guest: GuestFsConfig::new(JobId::new(0, 0), "", "", JobTier::OnDemand),
+            nic_socket: None,
             arm64_hwcap: 0,
             arm64_hwcap2: 0,
             data_socket: None,
