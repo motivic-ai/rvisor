@@ -8,8 +8,10 @@
 //! wants started into the shape-class signals the machine scaler reads.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::time::{Duration, Instant};
 
+use rvisor_infra_data::{DataClient, DataError, QueueStatsResp};
 use rvisor_protocol::ShapeClassId;
 
 use crate::error::AutoscalerError;
@@ -34,6 +36,15 @@ pub enum PoolLoad {
 }
 
 impl PoolLoad {
+    /// Convert a [`QueueStatsResp`] from `rvisor-infra-data` into [`PoolLoad::Function`].
+    pub fn from_queue_stats(stats: &QueueStatsResp) -> Self {
+        Self::Function {
+            queued: stats.queued,
+            in_flight: stats.in_flight,
+            oldest_queued_age: stats.oldest_queued_age,
+        }
+    }
+
     /// Units of work a replica's concurrency target is measured against.
     pub fn demand(&self) -> u64 {
         match *self {
@@ -372,5 +383,223 @@ impl PoolAutoscaler {
             decisions.insert(pool_id.clone(), decision);
         }
         decisions
+    }
+}
+
+/// Default read/write timeout for queue stats polls against `rvisor-infra-data`.
+pub const DEFAULT_QUEUE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Queue object binding and current replica counts for one function pool on an autoscaler tick.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FunctionPoolTarget {
+    pub queue_object_id: u64,
+    pub ready_replicas: u32,
+    pub starting_replicas: u32,
+    pub draining_replicas: u32,
+}
+
+/// Result of polling a batch of function pools in one autoscaler tick.
+#[derive(Clone, Debug, Default)]
+pub struct QueuePollBatch {
+    /// Fresh [`PoolSignals`] for every pool whose queue poll succeeded.
+    pub signals: BTreeMap<String, PoolSignals>,
+    /// Per-pool errors for any queue that could not be polled in this tick.
+    pub errors: BTreeMap<String, DataError>,
+}
+
+/// Source of live queue statistics for function pools.
+pub trait FunctionQueueSource {
+    /// Poll `queue_object_id` once via leader-only `QueueStatsV2` and stamp `sampled_at` on the
+    /// local monotonic clock upon receipt.
+    fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError>;
+}
+
+/// Polls `rvisor-infra-data` (`Opcode::QueueStatsV2`, flags `0` — leader-only) to produce
+/// [`PoolLoad::Function`] / [`PoolSignals`] samples for [`PoolAutoscaler`].
+///
+/// Reuses a single [`DataClient`] connection across pools and ticks, follows `NotLeader`
+/// redirects (at most one redirect retry per poll), and reconnects once on transport disconnect
+/// or server drain.
+pub struct QueueSignalPoller {
+    seed_endpoint: String,
+    current_endpoint: String,
+    timeout: Option<Duration>,
+    client: Option<DataClient>,
+}
+
+impl fmt::Debug for QueueSignalPoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueSignalPoller")
+            .field("seed_endpoint", &self.seed_endpoint)
+            .field("current_endpoint", &self.current_endpoint)
+            .field("timeout", &self.timeout)
+            .field("connected", &self.client.is_some())
+            .finish()
+    }
+}
+
+impl QueueSignalPoller {
+    /// Create a poller targeting `endpoint` (`host:port` or `unix:///path`) that connects lazily
+    /// on the first poll.
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        Self {
+            seed_endpoint: endpoint.clone(),
+            current_endpoint: endpoint,
+            timeout: Some(DEFAULT_QUEUE_POLL_TIMEOUT),
+            client: None,
+        }
+    }
+
+    /// Connect eagerly to `endpoint` (`host:port` or `unix:///path`).
+    pub fn connect(endpoint: impl Into<String>) -> Result<Self, DataError> {
+        let mut poller = Self::new(endpoint);
+        poller.ensure_connected()?;
+        Ok(poller)
+    }
+
+    /// Override the per-RPC read/write socket timeout (or `None` to disable).
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        if let Some(client) = &self.client {
+            let _ = client.set_timeouts(timeout, timeout);
+        }
+        self
+    }
+
+    /// Endpoint currently targeted by this poller (updated after `NotLeader` redirects).
+    pub fn endpoint(&self) -> &str {
+        &self.current_endpoint
+    }
+
+    fn dial(endpoint: &str, timeout: Option<Duration>) -> Result<DataClient, DataError> {
+        let client = DataClient::connect_str(endpoint)?;
+        client.set_timeouts(timeout, timeout)?;
+        Ok(client)
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut DataClient, DataError> {
+        if self.client.is_none() {
+            let client = match Self::dial(&self.current_endpoint, self.timeout) {
+                Ok(c) => c,
+                Err(err) if self.current_endpoint != self.seed_endpoint => {
+                    let c = Self::dial(&self.seed_endpoint, self.timeout).map_err(|_| err)?;
+                    self.current_endpoint = self.seed_endpoint.clone();
+                    c
+                }
+                Err(err) => return Err(err),
+            };
+            self.client = Some(client);
+        }
+        Ok(self.client.as_mut().expect("client just connected"))
+    }
+
+    fn reconnect_once(&mut self) -> Result<&mut DataClient, DataError> {
+        self.client = None;
+        self.ensure_connected()
+    }
+
+    /// Poll one queue's live stats (`QueueStatsV2`, flags `0`) and stamp `Instant::now()` on
+    /// receipt. Performs at most one `NotLeader` redirect or transport reconnect retry per call.
+    pub fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError> {
+        let first = {
+            let client = self.ensure_connected()?;
+            client.queue_stats(queue_object_id)
+        };
+        match first {
+            Ok(stats) => Ok((PoolLoad::from_queue_stats(&stats), Instant::now())),
+            Err(DataError::NotLeader { leader_addr, msg }) => {
+                if leader_addr.is_empty() {
+                    return Err(DataError::NotLeader { leader_addr, msg });
+                }
+                let redirected = Self::dial(&leader_addr, self.timeout)?;
+                self.current_endpoint = leader_addr;
+                self.client = Some(redirected);
+                let retry = self
+                    .client
+                    .as_mut()
+                    .expect("redirected client installed")
+                    .queue_stats(queue_object_id);
+                match retry {
+                    Ok(stats) => Ok((PoolLoad::from_queue_stats(&stats), Instant::now())),
+                    Err(err) => {
+                        if matches!(err, DataError::Io(_) | DataError::Draining(_)) {
+                            self.client = None;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(DataError::Io(_) | DataError::Draining(_)) => {
+                let retry = self.reconnect_once()?.queue_stats(queue_object_id);
+                match retry {
+                    Ok(stats) => Ok((PoolLoad::from_queue_stats(&stats), Instant::now())),
+                    Err(err) => {
+                        if matches!(err, DataError::Io(_) | DataError::Draining(_)) {
+                            self.client = None;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Poll one function pool and assemble a [`PoolSignals`] sample stamped on receipt.
+    pub fn poll_pool(&mut self, target: FunctionPoolTarget) -> Result<PoolSignals, DataError> {
+        let (load, sampled_at) = self.poll_queue(target.queue_object_id)?;
+        Ok(PoolSignals {
+            load,
+            ready_replicas: target.ready_replicas,
+            starting_replicas: target.starting_replicas,
+            draining_replicas: target.draining_replicas,
+            sampled_at,
+        })
+    }
+
+    /// Poll every function pool once, returning fresh signals for succeeding pools and the error
+    /// map for any failing pools. A failure on one pool never blocks or panics the remaining pools.
+    pub fn poll_batch(&mut self, targets: &BTreeMap<String, FunctionPoolTarget>) -> QueuePollBatch {
+        let mut batch = QueuePollBatch::default();
+        for (pool_id, &target) in targets {
+            match self.poll_pool(target) {
+                Ok(signals) => {
+                    batch.signals.insert(pool_id.clone(), signals);
+                }
+                Err(err) => {
+                    batch.errors.insert(pool_id.clone(), err);
+                }
+            }
+        }
+        batch
+    }
+
+    /// Poll every function pool once, updating `signals` in-place for pools that succeed and
+    /// leaving failing pools' previous samples untouched so [`PoolAutoscaler`] naturally falls
+    /// back to [`PoolReason::StaleSignals`] once `stale_after` elapses.
+    pub fn poll_into(
+        &mut self,
+        targets: &BTreeMap<String, FunctionPoolTarget>,
+        signals: &mut BTreeMap<String, PoolSignals>,
+    ) -> BTreeMap<String, DataError> {
+        let mut errors = BTreeMap::new();
+        for (pool_id, &target) in targets {
+            match self.poll_pool(target) {
+                Ok(sample) => {
+                    signals.insert(pool_id.clone(), sample);
+                }
+                Err(err) => {
+                    errors.insert(pool_id.clone(), err);
+                }
+            }
+        }
+        errors
+    }
+}
+
+impl FunctionQueueSource for QueueSignalPoller {
+    fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError> {
+        Self::poll_queue(self, queue_object_id)
     }
 }

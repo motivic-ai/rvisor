@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use rvisor_kernel_arch::arm64::CpuFeatures;
 use rvisor_protocol::{Digest, HostArch, HostProbe};
 
 /// CLI-supplied parameters folded into the host capability probe.
@@ -274,6 +275,20 @@ fn detect_gpu_count() -> u16 {
     }
 }
 
+/// On Linux arm64: the fingerprint of what a guest on this host is shown
+/// ([`CpuFeatures::guest_view`] of the host probe), so hosts that differ only in features hidden
+/// from guests (SVE, PAC, BTI, RNG, ...) match, and hosts whose `DCZID_EL0` / `CTR_EL0` differ
+/// (which glibc and libgcc cache, and `/proc/cpuinfo` does not show) do not. Issue #519.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
+    debug_assert_eq!(arch, HostArch::Arm64);
+    fingerprint_arm64_guest_view(&rvisor_kernel_platform::host_cpu_features())
+}
+
+/// Everywhere else: the first `flags` / `Features` line of `/proc/cpuinfo`. x86-64 has no guest
+/// view of its CPU on `main` yet (no `guest_view()` for `rvisor_kernel_arch::x86_64::CpuFeatures`);
+/// when it gets one, its fingerprint should hash that instead, as arm64 does (issue #519).
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
     let mut input = Vec::with_capacity(512);
     input.push(arch as u8);
@@ -306,6 +321,51 @@ fn detect_cpu_feature_fingerprint(arch: HostArch) -> Digest {
     if input.len() == 1 {
         input.extend_from_slice(std::env::consts::ARCH.as_bytes());
     }
+    sha256(&input)
+}
+
+/// Domain tag of [`fingerprint_arm64_guest_view`]'s input; bump the version if the encoding
+/// changes. It also keeps these digests apart from the `/proc/cpuinfo` ones older workers send.
+const ARM64_GUEST_VIEW_TAG: &[u8] = b"rvisor-worker/cpu-fingerprint/arm64-guest-view/v1\0";
+
+/// The arm64 CPU fingerprint a worker reports in [`HostProbe::cpu_feature_fingerprint`]: SHA-256
+/// over `features.guest_view()`, each field little-endian in declaration order after a domain
+/// tag. Takes host features or a guest view alike (`guest_view` is idempotent), so only what a
+/// guest is shown counts: the [`hwcap::GUEST`](rvisor_kernel_arch::arm64::hwcap::GUEST) /
+/// [`hwcap2::GUEST`](rvisor_kernel_arch::arm64::hwcap2::GUEST) bits and `DCZID_EL0` / `CTR_EL0`.
+/// Pure and portable, so it is tested on every host architecture.
+pub fn fingerprint_arm64_guest_view(features: &CpuFeatures) -> Digest {
+    // Destructured in full so a field added to `CpuFeatures` fails to compile here instead of
+    // silently staying out of the fingerprint.
+    let CpuFeatures {
+        hwcap,
+        hwcap2,
+        id_aa64isar0,
+        id_aa64isar1,
+        id_aa64pfr0,
+        id_aa64pfr1,
+        id_aa64mmfr0,
+        id_aa64mmfr1,
+        dczid_el0,
+        ctr_el0,
+    } = features.guest_view();
+    let mut input = Vec::with_capacity(1 + ARM64_GUEST_VIEW_TAG.len() + 8 * 8 + 2 * 4);
+    input.push(HostArch::Arm64 as u8);
+    input.extend_from_slice(ARM64_GUEST_VIEW_TAG);
+    for reg in [
+        hwcap,
+        hwcap2,
+        id_aa64isar0,
+        id_aa64isar1,
+        id_aa64pfr0,
+        id_aa64pfr1,
+        id_aa64mmfr0,
+        id_aa64mmfr1,
+    ] {
+        input.extend_from_slice(&reg.to_le_bytes());
+    }
+    input.extend_from_slice(&dczid_el0.to_le_bytes());
+    input.extend_from_slice(&ctr_el0.to_le_bytes());
     sha256(&input)
 }
 
@@ -554,5 +614,166 @@ mod tests {
         assert_eq!(probe.reclaim_notice_ms, 120_000);
         assert_ne!(probe.cpu_feature_fingerprint, [0u8; 32]);
         assert_ne!(probe.warden_build_digest, [0u8; 32]);
+    }
+
+    use rvisor_kernel_arch::arm64::{hwcap, hwcap2};
+
+    /// A Neoverse-N1-like host as `host_cpu_features()` would describe it (ID registers read
+    /// through `HWCAP_CPUID`), with `DCZID_EL0` = 64-byte blocks and a typical `CTR_EL0`.
+    fn n1_like_host() -> CpuFeatures {
+        CpuFeatures {
+            hwcap: hwcap::FP
+                | hwcap::ASIMD
+                | hwcap::EVTSTRM
+                | hwcap::AES
+                | hwcap::PMULL
+                | hwcap::SHA1
+                | hwcap::SHA2
+                | hwcap::CRC32
+                | hwcap::ATOMICS
+                | hwcap::FPHP
+                | hwcap::ASIMDHP
+                | hwcap::CPUID
+                | hwcap::ASIMDRDM
+                | hwcap::LRCPC
+                | hwcap::DCPOP
+                | hwcap::ASIMDDP
+                | hwcap::SSBS,
+            hwcap2: 0,
+            id_aa64isar0: 0x0000_1000_1021_1120,
+            id_aa64isar1: 0x0000_0000_0010_0001,
+            id_aa64pfr0: 0x1100_0000_1011_1111,
+            id_aa64pfr1: 0x0000_0000_0000_0010,
+            id_aa64mmfr0: 0x0000_0000_0010_1125,
+            id_aa64mmfr1: 0x0000_0000_1012_1122,
+            dczid_el0: 0x4,
+            ctr_el0: 0x8444_c004,
+        }
+    }
+
+    #[test]
+    fn arm64_fingerprint_ignores_features_hidden_from_guests() {
+        let base = n1_like_host();
+        let want = fingerprint_arm64_guest_view(&base);
+        let hidden_hwcap = [
+            hwcap::SVE,
+            hwcap::PACA,
+            hwcap::PACG,
+            hwcap::CPUID,
+            hwcap::SSBS,
+            hwcap::SB,
+        ];
+        let hidden_hwcap2 = [
+            hwcap2::SVE2,
+            hwcap2::RNG,
+            hwcap2::BTI,
+            hwcap2::MTE,
+            hwcap2::SME,
+            hwcap2::MOPS,
+        ];
+        for bit in hidden_hwcap {
+            let host = CpuFeatures {
+                hwcap: base.hwcap ^ bit,
+                ..base
+            };
+            assert_eq!(fingerprint_arm64_guest_view(&host), want, "hwcap {bit:#x}");
+        }
+        for bit in hidden_hwcap2 {
+            let host = CpuFeatures {
+                hwcap2: base.hwcap2 ^ bit,
+                ..base
+            };
+            assert_eq!(fingerprint_arm64_guest_view(&host), want, "hwcap2 {bit:#x}");
+        }
+        // Every hidden feature at once (a Neoverse-V1-like host with SVE, PAC, BTI, RNG), and ID
+        // registers that differ (a guest is never told it may read them).
+        let v1_like = CpuFeatures {
+            hwcap: base.hwcap | !hwcap::GUEST,
+            hwcap2: base.hwcap2 | !hwcap2::GUEST,
+            id_aa64isar0: 0x0221_1000_1021_1120,
+            id_aa64isar1: 0x0000_0011_0021_1111,
+            id_aa64pfr0: 0x1101_0001_1011_1111,
+            id_aa64pfr1: 0x0000_0000_0000_0021,
+            id_aa64mmfr0: 0x0000_0000_0010_1125,
+            id_aa64mmfr1: 0x0000_0000_1031_2122,
+            ..base
+        };
+        assert_eq!(fingerprint_arm64_guest_view(&v1_like), want);
+        // Host features and the guest view of them fingerprint the same.
+        assert_eq!(fingerprint_arm64_guest_view(&base.guest_view()), want);
+    }
+
+    #[test]
+    fn arm64_fingerprint_tracks_everything_a_guest_is_shown() {
+        let base = n1_like_host();
+        let variants = [
+            base,
+            // `dc zva` block size 128 bytes instead of 64 (glibc caches it for `memset`).
+            CpuFeatures {
+                dczid_el0: 0x5,
+                ..base
+            },
+            // `dc zva` prohibited.
+            CpuFeatures {
+                dczid_el0: 0x14,
+                ..base
+            },
+            // Different cache-line sizes (libgcc caches them).
+            CpuFeatures {
+                ctr_el0: 0x8444_8004,
+                ..base
+            },
+            // A shown hwcap bit missing (LSE atomics).
+            CpuFeatures {
+                hwcap: base.hwcap & !hwcap::ATOMICS,
+                ..base
+            },
+            // A shown hwcap bit added (SHA-512).
+            CpuFeatures {
+                hwcap: base.hwcap | hwcap::SHA512,
+                ..base
+            },
+            // A shown hwcap2 bit added (BF16).
+            CpuFeatures {
+                hwcap2: base.hwcap2 | hwcap2::BF16,
+                ..base
+            },
+        ];
+        let digests: Vec<Digest> = variants.iter().map(fingerprint_arm64_guest_view).collect();
+        for i in 0..digests.len() {
+            for j in i + 1..digests.len() {
+                assert_ne!(digests[i], digests[j], "variants {i} and {j} collide");
+            }
+        }
+    }
+
+    /// Pins the byte encoding (tag, little-endian fields in declaration order): the digest is
+    /// the same on every host, whatever its endianness. Expected value computed independently
+    /// (Python `hashlib.sha256`).
+    #[test]
+    fn arm64_fingerprint_encoding_is_pinned() {
+        let digest = fingerprint_arm64_guest_view(&n1_like_host());
+        assert_eq!(digest, ARM64_N1_LIKE_DIGEST);
+    }
+
+    const ARM64_N1_LIKE_DIGEST: Digest = [
+        0x00, 0xf7, 0xec, 0xbb, 0xf4, 0x89, 0x5e, 0xbc, 0x1e, 0x9b, 0xf7, 0x0a, 0x62, 0x8e, 0x63,
+        0xa1, 0x6f, 0x3b, 0x91, 0x7f, 0xbd, 0xf8, 0x51, 0xcd, 0xf9, 0x06, 0x9e, 0x84, 0x31, 0x62,
+        0xa2, 0x15,
+    ];
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn arm64_probe_reports_the_guest_view_fingerprint() {
+        let host = rvisor_kernel_platform::host_cpu_features();
+        let probe = probe_host(&ProbeOptions {
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            warden_bin: PathBuf::from("/nonexistent/rvisor-warden"),
+        });
+        assert_eq!(
+            probe.cpu_feature_fingerprint,
+            fingerprint_arm64_guest_view(&host)
+        );
     }
 }

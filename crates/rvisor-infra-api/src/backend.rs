@@ -316,6 +316,18 @@ impl LogBackend {
         }
     }
 
+    /// Query `shard_id`'s supported and effective state-machine versions.
+    pub(crate) fn shard_capabilities(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<rvisor_infra_log::ShardCapabilities, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(LogClient::get_shard_capabilities),
+            LogBackendInner::Embedded(shared) => Ok(shared.capabilities()),
+            LogBackendInner::Multi(ms) => ms.shard_capabilities(shard_id),
+        }
+    }
+
     pub(crate) fn wait_ready_once(
         &self,
         job_id: JobId,

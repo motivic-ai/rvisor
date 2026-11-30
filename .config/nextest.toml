@@ -1,0 +1,6 @@
+[profile.default]
+# Live-kernel ptrace/systrap/KVM integration tests spawn multi-threaded guests;
+# cap their concurrency so 4-vCPU CI runners do not oversubscribe guest timing loops.
+[[profile.default.overrides]]
+filter = 'package(rvisor-kernel-platform) & kind(test)'
+threads-required = 2
