@@ -2,6 +2,81 @@
 
 This file records reproducible harness measurements and three-column (`native` | `runsc` | `rvisor`) pass rates for `rvisor-conformance` per the repository's `Benchmarks` rule.
 
+## Tier 3 (`net-sockets`) baseline on x86-64 (`main` `a0036747`)
+
+First 3-column baseline for the curated networking preset `tier3` (`net-sockets`, 17 binaries; Issue #875 / network Phase 2 Step 8), measured on `main` `a0036747` (after PR #265 `NetSubsystem` with loopback `lo` up by default, PR #334, and PR #534). Raw output in [`benchmarks/x86_64-a0036747/`](benchmarks/x86_64-a0036747/) (`net-sockets.out` run 2, `repeat-net-sockets.out` run 1).
+
+### Environment
+
+- **Tree:** `main` `a0036747` with this PR's `Preset::NetSockets` (`tier3` / `net-sockets`) on top; `rvisor-warden` and `rvisor-conformance` built in `--release` from that tree.
+- **gVisor test source commit:** `bed29d1` (17 static `tier3` binaries built and verified zero `PT_INTERP` / zero `PT_DYNAMIC` in 39.06s).
+- **Machine:** AMD Ryzen 9 9950X3D (16 cores / 32 threads, x86-64, ~78 GiB RAM), Linux `6.18.58.1-microsoft-standard-WSL2` (WSL2 VM).
+- **Host load** (1-minute average, start and end of each run, 32 threads): run 1 `8.10` → `4.07`; run 2 `4.07` → `3.80`.
+- **Rust toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release`.
+- **C++ toolchain (static test build):** `g++ 13.3.0`, `cmake 3.28.3`, `ninja 1.11.1`. Pinned `abseil-cpp 20260817.0`, `googletest 1.18.0`.
+- **`runsc`:** `release-20261123.2`, `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet`).
+- **`rvisor`:** `target/release/rvisor-warden` (direct mode, staged guest root with `busybox` fixture, `systrap`, no `--nic-socket` — `NetSubsystem` boots with loopback `lo` up).
+
+### Commands
+
+```sh
+cargo build --release --bin rvisor-warden -p rvisor-warden
+cargo build --release -p rvisor-conformance
+cargo xtask fixtures --arch x86_64
+target/release/rvisor-conformance build --gvisor-dir <gvisor-checkout> --arch x86_64 --preset tier3 --jobs 16
+target/release/rvisor-conformance run \
+  --bins-dir target/conformance-bins/x86_64 \
+  --compare-runners all \
+  --runsc-platform systrap \
+  --warden-bin target/release/rvisor-warden \
+  --preset tier3 \
+  --jobs 8 \
+  --timeout 25 \
+  --matrix-json <out>/net-sockets.json \
+  --matrix-md <out>/net-sockets.md
+```
+
+Both runs exited `0`.
+
+### Three-column summary
+
+Passing binaries, passing cases of the listed total (4,323), `not_run`, wall time. Run 1 / run 2.
+
+| Suite / Preset | Timeout | Load (start, end) | native (`platform=host`) | runsc (`release-20261123.2`, `systrap`) | rvisor (`systrap`, direct, guest root) |
+|---|---:|---|---|---|---|
+| Tier 3 (`net-sockets`, 17 bins) | 25s | 8.10, 4.07 / 4.07, 3.80 | 14/17, 3,628/4,323, not_run 434, 37.22s / same (37.23s) | 8/17, 2,801/4,323, not_run 1,355, 39.26s / 8/17, 2,804/4,323, not_run 1,352, 39.26s | **0/17, 1,002/4,323**, not_run 2,526, 33.26s / same (33.27s) |
+
+Of the 3,628 cases that pass natively in the same run:
+
+- **`runsc`:** 2,762/3,628 (76.1%) / 2,765/3,628 (76.2%)
+- **`rvisor`:** **1,002/3,628 (27.6%)** / **1,002/3,628 (27.6%)**
+
+### Per-binary breakdown (run 2)
+
+| Binary | Tier | native | runsc (`systrap`) | rvisor (`systrap`, direct) |
+|---|---|---|---|---|
+| `socket_blocking_local_test` | `threaded` | `passed` (18/18) | `passed` (18/18) | `failed` (12/18, 6 fail) |
+| `socket_capability_test` | `single-thread` | `passed` (1/2, 1 skip) | `passed` (2/2) | `failed` (0/2, 2 fail) |
+| `socket_domain_test` | `single-thread` | `passed` (612/636, 24 skip) | `failed` (588/636, 24 fail) | `crashed` (160/636, 68 fail, 12 skip, 1 crash, 395 not_run) |
+| `socket_ip_tcp_loopback_test` | `single-thread` | `passed` (306/318, 12 skip) | `failed` (294/318, 12 fail) | `crashed` (66/318, 48 fail, 6 skip, 1 crash, 197 not_run) |
+| `socket_ip_udp_loopback_test` | `single-thread` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail) | `crashed` (64/552, 50 fail, 6 skip, 1 crash, 431 not_run) |
+| `socket_ipv4_udp_unbound_loopback_test` | `single-thread` | `timed_out` (48/92, 4 skip, 39 not_run) | `timed_out` (48/92, 4 skip, 39 not_run) | `timed_out` (4/92, 44 fail, 4 skip, 39 not_run) |
+| `socket_ipv6_udp_unbound_loopback_test` | `single-thread` | `passed` (4/4) | `passed` (4/4) | `failed` (0/4, 4 fail) |
+| `socket_netlink_route_test` | `single-thread` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 2 fail, 1 skip, 48 not_run) | `timed_out` (6/120, 10 fail, 103 not_run) |
+| `socket_netlink_uevent_test` | `single-thread` | `passed` (3/3) | `passed` (3/3) | `failed` (0/3, 3 fail) |
+| `socket_non_stream_blocking_local_test` | `threaded` | `passed` (25/25) | `passed` (25/25) | `failed` (17/25, 8 fail) |
+| `socket_test` | `single-thread` | `passed` (10/10) | `passed` (10/10) | `timed_out` (2/10, 4 fail, 3 not_run) |
+| `socket_unix_dgram_local_test` | `threaded` | `timed_out` (362/672, 309 not_run) | `timed_out` (298/672, 24 fail, 349 not_run) | `timed_out` (16/672, 128 fail, 527 not_run) |
+| `socket_unix_pair_test` | `threaded` | `passed` (824/949, 125 skip) | `timed_out` (165/949, 24 skip, 759 not_run) | `crashed` (334/949, 149 fail, 22 skip, 1 crash, 443 not_run) |
+| `socket_unix_seqpacket_local_test` | `threaded` | `passed` (348/348) | `passed` (348/348) | `timed_out` (120/348, 108 fail, 119 not_run) |
+| `socket_unix_stream_test` | `threaded` | `passed` (216/216) | `passed` (216/216) | `timed_out` (108/216, 83 fail, 24 not_run) |
+| `tcp_socket_test` | `threaded` | `timed_out` (107/194, 86 not_run) | `timed_out` (36/194, 157 not_run) | `timed_out` (26/194, 6 fail, 161 not_run) |
+| `udp_socket_test` | `threaded` | `passed` (164/164) | `failed` (157/164, 7 fail) | `timed_out` (67/164, 12 fail, 84 not_run) |
+
+### Not run or not verified
+
+- arm64 (this host is x86-64 only); `--warden-mode control-socket`; the `kvm` and `ptrace` warden backends; Tier 0 / Tier 1 / Tier 2 / full suite at `a0036747`.
+
 ## x86-64 with a staged guest root (`main` `1b8be57`)
 
 The current table. Same counting rule, binaries, machine and toolchains as the section below; what changed is the `rvisor` runner (issue 371). Raw output in [`benchmarks/x86_64-1b8be57/`](benchmarks/x86_64-1b8be57/), laid out as below (`<name>.out` run 2, `repeat-<name>.out` run 1, `triage.out`, run 2's `g1.json`).

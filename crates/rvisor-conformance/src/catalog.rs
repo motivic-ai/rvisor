@@ -55,7 +55,7 @@ impl fmt::Display for Tier {
     }
 }
 
-/// Curated kernel work-queue presets agreed on Issue #6 (`[to:kernel]`).
+/// Curated work-queue presets agreed on Issue #6 (`[to:kernel]`) and Issue #875 (`[to:devex]`).
 ///
 /// Unlike [`Tier`] (which classifies every target automatically from gVisor's
 /// `BUILD` rules and sources), a [`Preset`] selects an explicit milestone smoke
@@ -72,16 +72,25 @@ pub enum Preset {
     /// Tier 2 (`threads-readiness-pty`): `futex`, `tgkill`, `poll`, `ppoll`,
     /// `epoll`, `eventfd`, `pty`.
     ThreadsReadinessPty,
+    /// Tier 3 (`net-sockets`): curated socket/TCP/UDP/AF_UNIX/netlink targets
+    /// (Issue #875, network Phase 2 Step 8).
+    NetSockets,
 }
 
 impl Preset {
-    pub const ALL: [Self; 3] = [Self::G1Adjacent, Self::VfsProc, Self::ThreadsReadinessPty];
+    pub const ALL: [Self; 4] = [
+        Self::G1Adjacent,
+        Self::VfsProc,
+        Self::ThreadsReadinessPty,
+        Self::NetSockets,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::G1Adjacent => "g1-adjacent",
             Self::VfsProc => "vfs-proc",
             Self::ThreadsReadinessPty => "threads-readiness-pty",
+            Self::NetSockets => "net-sockets",
         }
     }
 
@@ -90,6 +99,7 @@ impl Preset {
             Self::G1Adjacent => "tier0",
             Self::VfsProc => "tier1",
             Self::ThreadsReadinessPty => "tier2",
+            Self::NetSockets => "tier3",
         }
     }
 
@@ -100,13 +110,14 @@ impl Preset {
             "tier2" | "tier-2" | "threads-readiness-pty" | "tier2:threads-readiness-pty" => {
                 Ok(Self::ThreadsReadinessPty)
             }
+            "tier3" | "tier-3" | "net-sockets" | "tier3:net-sockets" => Ok(Self::NetSockets),
             other => Err(format!(
-                "unknown preset `{other}` (expected `tier0`/`g1-adjacent`, `tier1`/`vfs-proc`, or `tier2`/`threads-readiness-pty`)"
+                "unknown preset `{other}` (expected `tier0`/`g1-adjacent`, `tier1`/`vfs-proc`, `tier2`/`threads-readiness-pty`, or `tier3`/`net-sockets`)"
             )),
         }
     }
 
-    /// Syscall names requested for this preset in Issue #6.
+    /// Syscall/subsystem names requested for this preset (Issue #6 / Issue #875).
     pub const fn requested_syscalls(self) -> &'static [&'static str] {
         match self {
             Self::G1Adjacent => &[
@@ -129,6 +140,25 @@ impl Preset {
             Self::ThreadsReadinessPty => &[
                 "futex", "tgkill", "poll", "ppoll", "epoll", "eventfd", "pty",
             ],
+            Self::NetSockets => &[
+                "socket",
+                "tcp_socket",
+                "udp_socket",
+                "socket_unix_stream",
+                "socket_unix_dgram",
+                "socket_unix_seqpacket",
+                "socket_unix_pair",
+                "socket_ip_tcp_loopback",
+                "socket_ip_udp_loopback",
+                "socket_ipv4_udp_unbound_loopback",
+                "socket_ipv6_udp_unbound_loopback",
+                "socket_netlink_route",
+                "socket_netlink_uevent",
+                "socket_domain",
+                "socket_capability",
+                "socket_blocking_local",
+                "socket_non_stream_blocking_local",
+            ],
         }
     }
 
@@ -139,6 +169,10 @@ impl Preset {
     /// - `nanosleep` subtests live inside `clock_nanosleep_test` (`nanosleep_test` is also matched if present).
     /// - gVisor has no standalone `getpid_test` (`getpid_test` is matched if present; `getpid(2)` is
     ///   exercised across `sigaction_test`, `sigprocmask_test`, `write_test`, and `processes_test`).
+    ///
+    /// Note on Tier 3 (`net-sockets`) mapping to gVisor's repository layout:
+    /// - `socket_unix_dgram` lives in `socket_unix_dgram_local_test`.
+    /// - `socket_unix_seqpacket` lives in `socket_unix_seqpacket_local_test`.
     pub const fn binary_names(self) -> &'static [&'static str] {
         match self {
             Self::G1Adjacent => &[
@@ -177,6 +211,25 @@ impl Preset {
                 "eventfd_test",
                 "pty_test",
             ],
+            Self::NetSockets => &[
+                "socket_test",
+                "tcp_socket_test",
+                "udp_socket_test",
+                "socket_unix_stream_test",
+                "socket_unix_dgram_local_test",
+                "socket_unix_seqpacket_local_test",
+                "socket_unix_pair_test",
+                "socket_ip_tcp_loopback_test",
+                "socket_ip_udp_loopback_test",
+                "socket_ipv4_udp_unbound_loopback_test",
+                "socket_ipv6_udp_unbound_loopback_test",
+                "socket_netlink_route_test",
+                "socket_netlink_uevent_test",
+                "socket_domain_test",
+                "socket_capability_test",
+                "socket_blocking_local_test",
+                "socket_non_stream_blocking_local_test",
+            ],
         }
     }
 
@@ -194,7 +247,7 @@ impl Preset {
 
     /// Human-readable description of all curated presets.
     pub fn format_all() -> String {
-        let mut out = String::from("Curated kernel work-queue presets (Issue #6):\n\n");
+        let mut out = String::from("Curated conformance presets (Issue #6, Issue #875):\n\n");
         for preset in Self::ALL {
             out.push_str(&format!(
                 "  {} ({})\n    Syscalls: {}\n    Targets:  {}\n\n",
@@ -912,4 +965,105 @@ fn classify_target(
 
 fn has_any_prefix(name: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| name.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_all_and_parsing_cover_tier0_through_tier3() {
+        assert_eq!(Preset::ALL.len(), 4);
+        assert_eq!(
+            Preset::ALL,
+            [
+                Preset::G1Adjacent,
+                Preset::VfsProc,
+                Preset::ThreadsReadinessPty,
+                Preset::NetSockets,
+            ]
+        );
+
+        for alias in ["tier0", "tier-0", "g1-adjacent", "tier0:g1-adjacent"] {
+            assert_eq!(Preset::parse(alias).unwrap(), Preset::G1Adjacent);
+        }
+        for alias in ["tier1", "tier-1", "vfs-proc", "tier1:vfs-proc"] {
+            assert_eq!(Preset::parse(alias).unwrap(), Preset::VfsProc);
+        }
+        for alias in [
+            "tier2",
+            "tier-2",
+            "threads-readiness-pty",
+            "tier2:threads-readiness-pty",
+        ] {
+            assert_eq!(Preset::parse(alias).unwrap(), Preset::ThreadsReadinessPty);
+        }
+        for alias in ["tier3", "tier-3", "net-sockets", "tier3:net-sockets"] {
+            assert_eq!(Preset::parse(alias).unwrap(), Preset::NetSockets);
+        }
+
+        assert_eq!(Preset::NetSockets.as_str(), "net-sockets");
+        assert_eq!(Preset::NetSockets.tier_label(), "tier3");
+        assert_eq!(Preset::NetSockets.to_string(), "net-sockets");
+
+        let err = Preset::parse("tier99").unwrap_err();
+        assert!(err.contains("tier3"));
+        assert!(err.contains("net-sockets"));
+    }
+
+    #[test]
+    fn preset_net_sockets_targets_are_disjoint_and_well_formed() {
+        let mut seen = BTreeSet::new();
+        for preset in Preset::ALL {
+            assert!(
+                !preset.requested_syscalls().is_empty(),
+                "{preset} requested_syscalls should not be empty"
+            );
+            assert!(
+                !preset.binary_names().is_empty(),
+                "{preset} binary_names should not be empty"
+            );
+            for &bin in preset.binary_names() {
+                assert!(
+                    bin.ends_with("_test"),
+                    "binary name `{bin}` must end with _test"
+                );
+                assert!(
+                    seen.insert(bin),
+                    "binary `{bin}` appears in multiple presets"
+                );
+                assert_eq!(Preset::for_binary(bin), Some(preset));
+            }
+        }
+
+        let expected_tier3 = [
+            "socket_test",
+            "tcp_socket_test",
+            "udp_socket_test",
+            "socket_unix_stream_test",
+            "socket_unix_dgram_local_test",
+            "socket_unix_seqpacket_local_test",
+            "socket_unix_pair_test",
+            "socket_ip_tcp_loopback_test",
+            "socket_ip_udp_loopback_test",
+            "socket_ipv4_udp_unbound_loopback_test",
+            "socket_ipv6_udp_unbound_loopback_test",
+            "socket_netlink_route_test",
+            "socket_netlink_uevent_test",
+            "socket_domain_test",
+            "socket_capability_test",
+            "socket_blocking_local_test",
+            "socket_non_stream_blocking_local_test",
+        ];
+        assert_eq!(Preset::NetSockets.binary_names(), &expected_tier3);
+        assert_eq!(
+            Preset::NetSockets.requested_syscalls().len(),
+            expected_tier3.len()
+        );
+
+        let formatted = Preset::format_all();
+        assert!(formatted.contains("tier3 (net-sockets)"));
+        assert!(formatted.contains("socket_unix_dgram_local_test"));
+        assert!(formatted.contains("socket_netlink_route_test"));
+    }
 }

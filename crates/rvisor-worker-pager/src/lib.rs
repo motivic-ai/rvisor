@@ -3,6 +3,7 @@
 //! Per-machine blob cache daemon, private-copy uploader, working-set prefetch engine,
 //! external bucket range cache, live-migration peer relay, and shared-volume call relay.
 
+pub mod build_fetch;
 pub mod cache;
 pub mod client;
 pub mod daemon;
@@ -17,6 +18,10 @@ pub mod store_adapter;
 pub mod upload;
 pub mod workingset;
 
+pub use build_fetch::{
+    BuildFetchPolicy, DEFAULT_MAX_WARDEN_BINARY_BYTES, VerifiedWardenBuild, WardenBuildFetcher,
+    parse_build_version,
+};
 pub use cache::{
     CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
     PagerCache, PlainBlobStore, ResolvedBlobRange, VerifyMode, file_charge,

@@ -31,6 +31,12 @@ impl DomainPattern {
         Self { raw: lower, suffix }
     }
 
+    /// Return the normalized lowercase pattern string.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
     /// Case-insensitive hostname match (`*.example.com` matches `a.example.com` and `a.b.example.com`,
     /// not bare `example.com`).
     pub fn matches(&self, host: &str) -> bool {

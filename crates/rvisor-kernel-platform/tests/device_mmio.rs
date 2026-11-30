@@ -228,22 +228,6 @@ impl Backend for PtracePlatform {
         // x86-64 stubs have their own table: the control socket and nothing else.
         (cfg!(target_arch = "x86_64")).then(|| fds.len() == 1 && fds[0].starts_with("socket:"))
     }
-
-    fn bus_error(addr: u64) -> Exit {
-        // The arm64 `ptrace` backend still folds it into a fault with unknown access.
-        if cfg!(target_arch = "aarch64") {
-            return Exit::Fault {
-                addr,
-                access: rvisor_kernel_core::Access::UNKNOWN,
-            };
-        }
-        use rvisor_kernel_abi::signal::{BUS_ADRERR, SIGBUS};
-        Exit::Signal(rvisor_kernel_core::SignalInfo {
-            signo: SIGBUS,
-            code: BUS_ADRERR,
-            addr,
-        })
-    }
 }
 
 impl Backend for rvisor_kernel_platform::SeccompTrapPlatform {
@@ -671,7 +655,7 @@ fn device_mmio_mapping_past_the_end_of_the_device_is_a_bus_error<P: Backend>() {
 /// The `SIGBUS` split leaves extents alone: a `memfd` extent cannot be mapped
 /// past its backing, and a protection fault in one is still `Exit::Fault`.
 /// Only a backing shrunk under its mapping (a read-only file truncated by the
-/// host) raises a host `SIGBUS`, reported as one except by arm64 `ptrace`.
+/// host) raises a host `SIGBUS`, reported uniformly as `Exit::Signal(SIGBUS)`.
 fn device_mmio_extent_faults_stay_faults<P: Backend>() {
     let sb = Sandbox::<P>::new();
     let at = GuestRange::new(DEV_ADDR, 2 * PAGE);
