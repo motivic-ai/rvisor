@@ -14,6 +14,9 @@ rvisor-ring = { workspace = true }
 mio = { workspace = true, features = ["os-ext"] }
 socket2 = { workspace = true }
 
+[dev-dependencies]
+rvisor-kernel-net = { workspace = true }
+
 [lints]
 workspace = true
 

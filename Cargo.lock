@@ -1405,6 +1405,7 @@ version = "0.1.0"
 dependencies = [
  "mio",
  "ring",
+ "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",
  "socket2",
