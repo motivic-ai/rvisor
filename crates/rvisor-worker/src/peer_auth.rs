@@ -2,8 +2,8 @@
 
 //! Who may make a request on the worker's `--listen` port that carries a peer MAC
 //! (`rvisor_protocol::peer_auth`): with a key, a request whose MAC verifies; without one, a
-//! loopback peer only. Today the console requests; `TerminateRequest` and `SnapshotRequest`
-//! can take the same check once they carry the field (issue #419).
+//! loopback peer only. Covers the console requests, `AuthenticatedTerminateRequest`, and
+//! `AuthenticatedSnapshotRequest` (issue #419).
 
 use std::fs;
 use std::io;
@@ -59,7 +59,9 @@ pub fn peer_authorized(key: Option<&PeerKey>, peer: IpAddr, msg: &WorkerMessage)
 mod tests {
     use super::*;
     use rvisor_protocol::{
-        ConsoleAttachRequest, JobId, LeaderTerm, LeaseTerm, PlacementEpoch, TerminateRequest,
+        AuthenticatedSnapshotRequest, AuthenticatedTerminateRequest, ConsoleAttachRequest, JobId,
+        LeaderTerm, LeaseTerm, PlacementEpoch, SnapshotMode, SnapshotParts, SnapshotRequest,
+        TerminateRequest,
     };
 
     fn attach(seq: u64) -> WorkerMessage {
@@ -106,6 +108,100 @@ mod tests {
             grace_ms: 1,
         });
         assert!(!peer_authorized(Some(&key), local, &terminate));
+    }
+
+    #[test]
+    fn authenticated_terminate_and_snapshot_verify_under_peer_key() {
+        let key = PeerKey::new(b"test-peer-key");
+        let remote: IpAddr = "10.1.2.3".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let term_req = TerminateRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id: JobId::new(3, 77),
+            epoch: PlacementEpoch(2),
+            grace_ms: 500,
+        };
+        let unsigned_term =
+            WorkerMessage::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest {
+                req: term_req,
+                auth: [0; 32],
+            });
+        let signed_term = signed(b"test-peer-key", unsigned_term.clone());
+        assert!(peer_authorized(Some(&key), remote, &signed_term));
+        assert!(peer_authorized(Some(&key), local, &signed_term));
+        assert!(!peer_authorized(Some(&key), local, &unsigned_term));
+        assert!(!peer_authorized(
+            Some(&key),
+            local,
+            &signed(b"other-key", unsigned_term.clone())
+        ));
+        assert!(!peer_authorized(
+            Some(&key),
+            local,
+            &WorkerMessage::TerminateRequest(term_req)
+        ));
+        let mut tampered_term = signed_term.clone();
+        if let WorkerMessage::AuthenticatedTerminateRequest(m) = &mut tampered_term {
+            m.req.grace_ms = 0;
+        }
+        assert!(!peer_authorized(Some(&key), remote, &tampered_term));
+
+        let snap_req = SnapshotRequest {
+            leader_term: LeaderTerm(4),
+            lease_term: LeaseTerm(9),
+            job_id: JobId::new(3, 77),
+            epoch: PlacementEpoch(2),
+            mode: SnapshotMode::Stop,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        };
+        let unsigned_snap =
+            WorkerMessage::AuthenticatedSnapshotRequest(AuthenticatedSnapshotRequest {
+                req: snap_req,
+                auth: [0; 32],
+            });
+        let signed_snap = signed(b"test-peer-key", unsigned_snap.clone());
+        assert!(peer_authorized(Some(&key), remote, &signed_snap));
+        assert!(peer_authorized(Some(&key), local, &signed_snap));
+        assert!(!peer_authorized(Some(&key), local, &unsigned_snap));
+        assert!(!peer_authorized(
+            Some(&key),
+            local,
+            &signed(b"other-key", unsigned_snap.clone())
+        ));
+        assert!(!peer_authorized(
+            Some(&key),
+            local,
+            &WorkerMessage::SnapshotRequest(snap_req)
+        ));
+        let mut tampered_snap = signed_snap.clone();
+        if let WorkerMessage::AuthenticatedSnapshotRequest(m) = &mut tampered_snap {
+            m.req.job_id = JobId::new(3, 78);
+        }
+        assert!(!peer_authorized(Some(&key), remote, &tampered_snap));
+
+        // Without a key, plain and authenticated requests are admitted on loopback only.
+        assert!(peer_authorized(
+            None,
+            local,
+            &WorkerMessage::TerminateRequest(term_req)
+        ));
+        assert!(!peer_authorized(
+            None,
+            remote,
+            &WorkerMessage::TerminateRequest(term_req)
+        ));
+        assert!(peer_authorized(
+            None,
+            local,
+            &WorkerMessage::SnapshotRequest(snap_req)
+        ));
+        assert!(!peer_authorized(
+            None,
+            remote,
+            &WorkerMessage::SnapshotRequest(snap_req)
+        ));
     }
 
     #[test]

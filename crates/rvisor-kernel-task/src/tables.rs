@@ -9,7 +9,8 @@ use std::time::Duration;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD,
-    SIGKILL, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
+    SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet,
+    SignalStack,
 };
 use rvisor_kernel_arch::arm64::{FpState, GeneralRegs, Regs};
 use rvisor_kernel_core::kind::{
@@ -35,10 +36,10 @@ use crate::regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 use crate::resources::{GroupResources, TaskIdentity};
 use crate::restart::{RESTART_FLAG_ACTIVE, RestartKind, RestartRecord};
 use crate::signal::{
-    DEFAULT_MAX_RT_PENDING, DeliveredSignal, MINSIGSTKSZ_ARM64, PendingSignalQueue, QueuedSigInfo,
-    SignalActionTable, SignalDisposition, SignalQueueItem, default_signal_action,
-    is_default_siginfo, is_disposition_ignored, is_rt_signal, is_std_signal, is_uncatchable,
-    is_valid_signal,
+    DEFAULT_MAX_RT_PENDING, DefaultSignalAction, DeliveredSignal, MINSIGSTKSZ_ARM64,
+    PendingSignalQueue, QueuedSigInfo, SignalActionTable, SignalDisposition, SignalQueueItem,
+    default_signal_action, is_default_siginfo, is_disposition_ignored, is_job_control_signal,
+    is_rt_signal, is_std_signal, is_uncatchable, is_valid_signal,
 };
 use crate::wait::{SleepResult, TaskWaiterTable, WaitKind, WaitResult, WaitTicket};
 use crate::wait_queue::{DeferredAction, DeferredItem, NotifyResult, WaitTable, WakeKind};
@@ -213,6 +214,15 @@ define_plain! {
 const _: () = {
     assert!(core::mem::size_of::<GroupSignalState>() == 72);
 };
+
+/// [`GroupSignalState::stopped`]: the group is in a job-control stop.
+pub const GROUP_STOPPED: u32 = 1;
+/// [`GroupSignalState::stopped`]: a thread dequeued a stop signal and has not yet
+/// stopped; generating `SIGCONT` clears it, cancelling that stop.
+pub const GROUP_STOP_DEQUEUED: u32 = 2;
+/// [`GroupSignalState::stopped`] above this shift: threads of a stopped group that
+/// have not stopped yet; the parent is told when it reaches zero.
+pub const GROUP_STOP_COUNT_SHIFT: u32 = 8;
 
 define_atomic_row! {
     /// Hot per-thread-group atomic summary state (stored cache-line-padded).
@@ -2265,6 +2275,9 @@ impl TaskTables {
             return Err(Errno::ESRCH);
         };
         let tg = meta.thread_group;
+        if !force && is_job_control_signal(signo) {
+            self.prepare_job_control_signal(tg, signo, thread);
+        }
 
         // Pre-allocate SignalQueueItem draft outside locks ONLY for RT signals or
         // standard signals carrying non-default SigInfo (avoids slot alloc/free on
@@ -2428,6 +2441,9 @@ impl TaskTables {
             return Err(Errno::EINVAL);
         }
         info.signo = signo;
+        if is_job_control_signal(signo) {
+            self.prepare_job_control_signal(tg, signo, thread);
+        }
 
         let needs_item = is_rt_signal(signo) || !is_default_siginfo(&info);
         let item_draft = if needs_item {
@@ -2573,6 +2589,158 @@ impl TaskTables {
         }
 
         Ok(true)
+    }
+
+    /// Linux `prepare_signal` for job-control signals. Generating a stop signal
+    /// discards pending `SIGCONT`; generating `SIGCONT` discards pending stop
+    /// signals of the group and of each thread, ends a group stop, wakes every
+    /// thread and reports the continue to the parent.
+    fn prepare_job_control_signal(
+        &self,
+        tg: Handle<ThreadGroup>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) {
+        let cancels: &[i32] = if signo == SIGCONT {
+            &[SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU]
+        } else {
+            &[SIGCONT]
+        };
+        let mut freed = Vec::new();
+        let mut threads = Vec::new();
+        let was_stopped = {
+            let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+                return;
+            };
+            let state = *tg_guard.read(&self.tg_sig_state);
+            let mut pending = state.pending;
+            for &s in cancels {
+                if pending.pending_std & SigSet::of(s).0 != 0 {
+                    let (_, item) = self.dequeue_signo_from_queue_locked(
+                        &mut tg_guard,
+                        &mut pending,
+                        s,
+                        thread,
+                    );
+                    freed.extend(item);
+                }
+            }
+            if pending != state.pending {
+                tg_guard.write(&self.tg_sig_state).pending = pending;
+                if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+                    a.pending_summary
+                        .store(pending.pending_mask().0, Ordering::Release);
+                }
+            }
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                let next = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+                if let Ok(&before) = self.task_pending.try_read_from_write(
+                    &tg_guard,
+                    &self.task_tg_owner,
+                    &self.tasks,
+                    cur,
+                ) {
+                    let mut queue = before;
+                    for &s in cancels {
+                        if queue.pending_std & SigSet::of(s).0 != 0 {
+                            let (_, item) = self.dequeue_signo_from_queue_locked(
+                                &mut tg_guard,
+                                &mut queue,
+                                s,
+                                thread,
+                            );
+                            freed.extend(item);
+                        }
+                    }
+                    if queue != before {
+                        *self.task_pending.write(
+                            &mut tg_guard,
+                            &self.task_tg_owner,
+                            &self.tasks,
+                            cur,
+                        ) = queue;
+                        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                            a.pending_summary
+                                .store(queue.pending_mask().0, Ordering::Release);
+                        }
+                    }
+                }
+                threads.push(cur);
+                cur = next;
+            }
+            if signo == SIGCONT && state.stopped != 0 {
+                let st = tg_guard.write(&self.tg_sig_state);
+                st.stopped = 0;
+                st.stop_signal = 0;
+            }
+            signo == SIGCONT && (state.stopped & GROUP_STOPPED) != 0
+        };
+        for item in freed {
+            let _ = self.signal_items.free(thread, item);
+        }
+        if was_stopped {
+            for task in threads {
+                let _ = self.waiters.wake_event(task);
+            }
+            self.report_group_continued(tg, thread);
+        }
+    }
+
+    /// `true` while `tg` is in a job-control stop.
+    pub fn is_group_stopped(&self, tg: Handle<ThreadGroup>) -> bool {
+        self.tg_signal_lock
+            .read(&self.thread_groups, tg)
+            .is_some_and(|g| (g.read(&self.tg_sig_state).stopped & GROUP_STOPPED) != 0)
+    }
+
+    /// The group stop of `tg` has begun: every thread but `except` gets a
+    /// task-directed `SIGSTOP` so it stops too (Linux `do_signal_stop`).
+    pub fn stop_other_threads(&self, tg: Handle<ThreadGroup>, except: Handle<Task>) {
+        let bit = SigSet::of(SIGSTOP).0;
+        let mut woken = Vec::new();
+        {
+            let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+                return;
+            };
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                let next = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+                if cur != except
+                    && let Ok(&before) = self.task_pending.try_read_from_write(
+                        &tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        cur,
+                    )
+                    && before.pending_std & bit == 0
+                {
+                    let mut queue = before;
+                    queue.pending_std |= bit;
+                    *self.task_pending.write(
+                        &mut tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        cur,
+                    ) = queue;
+                    if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                        a.pending_summary
+                            .store(queue.pending_mask().0, Ordering::Release);
+                    }
+                    woken.push(cur);
+                }
+                cur = next;
+            }
+        }
+        for task in woken {
+            let _ = self.waiters.wake_signal(task);
+        }
     }
 
     /// Lock-free fast check: returns `true` if `task` currently has any
@@ -2729,6 +2897,9 @@ impl TaskTables {
                 } else {
                     SignalDisposition::Caught
                 };
+                if disposition == SignalDisposition::Default(DefaultSignalAction::Stop) {
+                    tg_guard.write(&self.tg_sig_state).stopped |= GROUP_STOP_DEQUEUED;
+                }
 
                 break Some(DeliveredSignal {
                     signo,

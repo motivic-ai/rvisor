@@ -168,6 +168,7 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> Job
             JobTier::Batch => now + 3_600_000,
             JobTier::OnDemand | JobTier::Spot => 0,
         },
+        expected_incarnation: 0,
     }
 }
 
