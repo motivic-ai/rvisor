@@ -2260,6 +2260,9 @@ impl<'a> JsonParser<'a> {
         let n = slice
             .parse::<f64>()
             .map_err(|e| format!("invalid JSON number `{slice}`: {e}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite JSON number `{slice}`"));
+        }
         Ok(JsonVal::Num(n))
     }
 }

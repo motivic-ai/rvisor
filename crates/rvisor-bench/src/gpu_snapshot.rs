@@ -157,6 +157,9 @@ impl PercentileSummary {
     }
 }
 
+/// Default virtual guest PCI bus address exposed inside a GPU sandbox.
+pub const DEFAULT_GUEST_PCI: &str = "0000:00:00.0";
+
 /// Scenario 1: Live GPU snapshot & resume (`source_kept_running == true`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveSnapshotResumeRow {
@@ -165,6 +168,7 @@ pub struct LiveSnapshotResumeRow {
     pub source_kept_running: bool,
     pub checkpoint_count: u64,
     pub unavailable_reason: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Scenario 2: Cross-GPU UUID-remapped clone start & serve (`uuid_remapped == true`).
@@ -176,6 +180,7 @@ pub struct UuidRemapCloneRow {
     pub target_gpu_uuid: Option<String>,
     pub uuid_remapped: bool,
     pub unavailable_reason: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Scenario 3: UVM sandbox refused before any `cuCheckpointProcessLock` (`lock_call_count == 0`).
@@ -187,6 +192,7 @@ pub struct UvmPreLockRefusalResult {
     pub sandbox_unaffected: bool,
     pub refusal_reason: String,
     pub unavailable_reason: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Scenario 4: Zero-checkpoint blue-green warden handover under a running CUDA + UVM program.
@@ -199,6 +205,7 @@ pub struct ZeroCheckpointHandoverResult {
     pub uvm_active: bool,
     pub guest_kept_running: bool,
     pub unavailable_reason: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Single NVIDIA GPU parsed from `nvidia-smi`.
@@ -207,6 +214,7 @@ pub struct ProbedNvidiaGpu {
     pub index: u32,
     pub name: String,
     pub uuid: String,
+    pub pci_bus_id: String,
     pub memory_total_mib: u64,
     pub driver_version: String,
 }
@@ -249,6 +257,30 @@ impl HostGpuProbe {
         self.gpus.first().map(|g| g.uuid.clone())
     }
 
+    /// Look up a probed GPU by UUID.
+    pub fn find_gpu_by_uuid(&self, uuid: &str) -> Option<&ProbedNvidiaGpu> {
+        self.gpus.iter().find(|g| g.uuid == uuid)
+    }
+
+    /// Return the primary probed GPU (matching the first override UUID if provided).
+    pub fn primary_gpu(&self, override_uuids: &[String]) -> Option<&ProbedNvidiaGpu> {
+        if let Some(first) = override_uuids.first() {
+            return self.find_gpu_by_uuid(first);
+        }
+        self.gpus.first()
+    }
+
+    /// Return a pair of probed GPUs for cross-GPU UUID-remap clone.
+    pub fn identical_gpu_pair_probed(
+        &self,
+        override_uuids: &[String],
+    ) -> Option<(&ProbedNvidiaGpu, &ProbedNvidiaGpu)> {
+        let (src_uuid, dst_uuid) = self.identical_gpu_pair(override_uuids)?;
+        let src = self.find_gpu_by_uuid(&src_uuid)?;
+        let dst = self.find_gpu_by_uuid(&dst_uuid)?;
+        Some((src, dst))
+    }
+
     /// True if driver is R550+ and either `libcuda.so.1` or `cuda-checkpoint` is present.
     pub fn supports_cuda_checkpoint(&self) -> bool {
         self.driver_major
@@ -277,14 +309,21 @@ pub struct GpuSnapshotReport {
 
 impl GpuSnapshotReport {
     /// Check all Step 13 invariants across every measured (available) scenario.
+    ///
+    /// Any scenario with a runtime `error` ALWAYS fails invariants, even if
+    /// `--allow-unavailable` is set.
     pub fn validate_invariants(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         for row in &self.live_snapshot_resume {
+            let sz = format_byte_size(row.vram_bytes);
+            if let Some(ref err) = row.error {
+                errors.push(format!("live_snapshot_resume ({sz}): runtime error: {err}"));
+                continue;
+            }
             if row.unavailable_reason.is_some() {
                 continue;
             }
-            let sz = format_byte_size(row.vram_bytes);
             if row.snapshot_pause_ms.is_none() {
                 errors.push(format!(
                     "live_snapshot_resume ({sz}): missing snapshot_pause_ms samples"
@@ -303,10 +342,14 @@ impl GpuSnapshotReport {
         }
 
         for row in &self.uuid_remap_clone {
+            let sz = format_byte_size(row.vram_bytes);
+            if let Some(ref err) = row.error {
+                errors.push(format!("uuid_remap_clone ({sz}): runtime error: {err}"));
+                continue;
+            }
             if row.unavailable_reason.is_some() {
                 continue;
             }
-            let sz = format_byte_size(row.vram_bytes);
             if row.clone_start_and_serve_ms.is_none() {
                 errors.push(format!(
                     "uuid_remap_clone ({sz}): missing clone_start_and_serve_ms samples"
@@ -327,7 +370,9 @@ impl GpuSnapshotReport {
             }
         }
 
-        if self.uvm_pre_lock_refusal.unavailable_reason.is_none() {
+        if let Some(ref err) = self.uvm_pre_lock_refusal.error {
+            errors.push(format!("uvm_pre_lock_refusal: runtime error: {err}"));
+        } else if self.uvm_pre_lock_refusal.unavailable_reason.is_none() {
             if !self.uvm_pre_lock_refusal.refused {
                 errors.push("uvm_pre_lock_refusal: refused must be true".to_owned());
             }
@@ -345,7 +390,9 @@ impl GpuSnapshotReport {
             }
         }
 
-        if self.zero_checkpoint_handover.unavailable_reason.is_none() {
+        if let Some(ref err) = self.zero_checkpoint_handover.error {
+            errors.push(format!("zero_checkpoint_handover: runtime error: {err}"));
+        } else if self.zero_checkpoint_handover.unavailable_reason.is_none() {
             if self.zero_checkpoint_handover.handover_pause_ms.is_none() {
                 errors
                     .push("zero_checkpoint_handover: missing handover_pause_ms samples".to_owned());
@@ -380,6 +427,14 @@ impl GpuSnapshotReport {
         }
     }
 
+    /// True if any scenario row or single-run scenario encountered a runtime error.
+    pub fn has_errors(&self) -> bool {
+        self.live_snapshot_resume.iter().any(|r| r.error.is_some())
+            || self.uuid_remap_clone.iter().any(|r| r.error.is_some())
+            || self.uvm_pre_lock_refusal.error.is_some()
+            || self.zero_checkpoint_handover.error.is_some()
+    }
+
     /// True if any scenario row or single-run scenario was unavailable on this host.
     pub fn has_unavailable(&self) -> bool {
         self.live_snapshot_resume
@@ -410,8 +465,16 @@ impl GpuSnapshotReport {
         out.push_str("|---|---|---|---|---|\n");
         for row in &self.live_snapshot_resume {
             let sz = format_byte_size(row.vram_bytes);
-            if let Some(ref reason) = row.unavailable_reason {
-                out.push_str(&format!("| {sz} | N/A | N/A | N/A | N/A ({reason}) |\n"));
+            if let Some(ref err) = row.error {
+                let lat = format_percentile_cell(row.snapshot_pause_ms.as_ref());
+                out.push_str(&format!(
+                    "| {sz} | {lat} | {} | {} | ERROR: {err} |\n",
+                    row.source_kept_running, row.checkpoint_count
+                ));
+            } else if let Some(ref reason) = row.unavailable_reason {
+                out.push_str(&format!(
+                    "| {sz} | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
+                ));
             } else {
                 let lat = format_percentile_cell(row.snapshot_pause_ms.as_ref());
                 let status = if row.source_kept_running && row.checkpoint_count >= 1 {
@@ -431,8 +494,21 @@ impl GpuSnapshotReport {
         out.push_str("|---|---|---|---|---|\n");
         for row in &self.uuid_remap_clone {
             let sz = format_byte_size(row.vram_bytes);
-            if let Some(ref reason) = row.unavailable_reason {
-                out.push_str(&format!("| {sz} | N/A | N/A | N/A | N/A ({reason}) |\n"));
+            if let Some(ref err) = row.error {
+                let lat = format_percentile_cell(row.clone_start_and_serve_ms.as_ref());
+                let pair = format!(
+                    "{} -> {}",
+                    row.source_gpu_uuid.as_deref().unwrap_or("none"),
+                    row.target_gpu_uuid.as_deref().unwrap_or("none")
+                );
+                out.push_str(&format!(
+                    "| {sz} | {lat} | {pair} | {} | ERROR: {err} |\n",
+                    row.uuid_remapped
+                ));
+            } else if let Some(ref reason) = row.unavailable_reason {
+                out.push_str(&format!(
+                    "| {sz} | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
+                ));
             } else {
                 let lat = format_percentile_cell(row.clone_start_and_serve_ms.as_ref());
                 let pair = format!(
@@ -452,9 +528,18 @@ impl GpuSnapshotReport {
         out.push_str("| refused | refusal_latency_ms | lock_call_count | sandbox_unaffected | refusal_reason | Status |\n");
         out.push_str("|---|---|---|---|---|---|\n");
         let uvm = &self.uvm_pre_lock_refusal;
-        if let Some(ref reason) = uvm.unavailable_reason {
+        if let Some(ref err) = uvm.error {
+            let lat = uvm
+                .refusal_latency_ms
+                .map(|v| format!("{v:.3} ms"))
+                .unwrap_or_else(|| "N/A".to_owned());
             out.push_str(&format!(
-                "| N/A | N/A | N/A | N/A | N/A | N/A ({reason}) |\n"
+                "| {} | {lat} | {} | {} | {} | ERROR: {err} |\n",
+                uvm.refused, uvm.lock_call_count, uvm.sandbox_unaffected, uvm.refusal_reason
+            ));
+        } else if let Some(ref reason) = uvm.unavailable_reason {
+            out.push_str(&format!(
+                "| N/A | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
             ));
         } else {
             let lat = uvm
@@ -476,9 +561,19 @@ impl GpuSnapshotReport {
         out.push_str("| handover_pause_ms (p50 / p95 / max) | checkpoint_count | broker_epoch (before -> after) | uvm_active | guest_kept_running | Status |\n");
         out.push_str("|---|---|---|---|---|---|\n");
         let ho = &self.zero_checkpoint_handover;
-        if let Some(ref reason) = ho.unavailable_reason {
+        if let Some(ref err) = ho.error {
+            let lat = format_percentile_cell(ho.handover_pause_ms.as_ref());
             out.push_str(&format!(
-                "| N/A | N/A | N/A | N/A | N/A | N/A ({reason}) |\n"
+                "| {lat} | {} | {} -> {} | {} | {} | ERROR: {err} |\n",
+                ho.checkpoint_count,
+                ho.broker_epoch_before,
+                ho.broker_epoch_after,
+                ho.uvm_active,
+                ho.guest_kept_running
+            ));
+        } else if let Some(ref reason) = ho.unavailable_reason {
+            out.push_str(&format!(
+                "| N/A | N/A | N/A | N/A | N/A | N/A (unavailable): {reason} |\n"
             ));
         } else {
             let lat = format_percentile_cell(ho.handover_pause_ms.as_ref());
@@ -526,12 +621,13 @@ impl GpuSnapshotReport {
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"vram_bytes\":{},\"snapshot_pause_ms\":{},\"source_kept_running\":{},\"checkpoint_count\":{},\"unavailable_reason\":{}}}",
+                    "{{\"vram_bytes\":{},\"snapshot_pause_ms\":{},\"source_kept_running\":{},\"checkpoint_count\":{},\"unavailable_reason\":{},\"error\":{}}}",
                     r.vram_bytes,
                     opt_percentile_to_json(r.snapshot_pause_ms.as_ref()),
                     r.source_kept_running,
                     r.checkpoint_count,
                     json_opt_str(r.unavailable_reason.as_deref()),
+                    json_opt_str(r.error.as_deref()),
                 )
             })
             .collect();
@@ -541,13 +637,14 @@ impl GpuSnapshotReport {
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"vram_bytes\":{},\"clone_start_and_serve_ms\":{},\"source_gpu_uuid\":{},\"target_gpu_uuid\":{},\"uuid_remapped\":{},\"unavailable_reason\":{}}}",
+                    "{{\"vram_bytes\":{},\"clone_start_and_serve_ms\":{},\"source_gpu_uuid\":{},\"target_gpu_uuid\":{},\"uuid_remapped\":{},\"unavailable_reason\":{},\"error\":{}}}",
                     r.vram_bytes,
                     opt_percentile_to_json(r.clone_start_and_serve_ms.as_ref()),
                     json_opt_str(r.source_gpu_uuid.as_deref()),
                     json_opt_str(r.target_gpu_uuid.as_deref()),
                     r.uuid_remapped,
                     json_opt_str(r.unavailable_reason.as_deref()),
+                    json_opt_str(r.error.as_deref()),
                 )
             })
             .collect();
@@ -558,17 +655,18 @@ impl GpuSnapshotReport {
             .map(|v| format!("{v:.3}"))
             .unwrap_or_else(|| "null".to_owned());
         let uvm_json = format!(
-            "{{\"refused\":{},\"refusal_latency_ms\":{uvm_lat},\"lock_call_count\":{},\"sandbox_unaffected\":{},\"refusal_reason\":\"{}\",\"unavailable_reason\":{}}}",
+            "{{\"refused\":{},\"refusal_latency_ms\":{uvm_lat},\"lock_call_count\":{},\"sandbox_unaffected\":{},\"refusal_reason\":\"{}\",\"unavailable_reason\":{},\"error\":{}}}",
             uvm.refused,
             uvm.lock_call_count,
             uvm.sandbox_unaffected,
             escape_json(&uvm.refusal_reason),
             json_opt_str(uvm.unavailable_reason.as_deref()),
+            json_opt_str(uvm.error.as_deref()),
         );
 
         let ho = &self.zero_checkpoint_handover;
         let ho_json = format!(
-            "{{\"handover_pause_ms\":{},\"checkpoint_count\":{},\"broker_epoch_before\":{},\"broker_epoch_after\":{},\"uvm_active\":{},\"guest_kept_running\":{},\"unavailable_reason\":{}}}",
+            "{{\"handover_pause_ms\":{},\"checkpoint_count\":{},\"broker_epoch_before\":{},\"broker_epoch_after\":{},\"uvm_active\":{},\"guest_kept_running\":{},\"unavailable_reason\":{},\"error\":{}}}",
             opt_percentile_to_json(ho.handover_pause_ms.as_ref()),
             ho.checkpoint_count,
             ho.broker_epoch_before,
@@ -576,6 +674,7 @@ impl GpuSnapshotReport {
             ho.uvm_active,
             ho.guest_kept_running,
             json_opt_str(ho.unavailable_reason.as_deref()),
+            json_opt_str(ho.error.as_deref()),
         );
 
         let missing_json: Vec<String> = self
@@ -636,6 +735,7 @@ impl GpuSnapshotReport {
                 source_kept_running: row.req_bool("source_kept_running")?,
                 checkpoint_count: row.req_u64("checkpoint_count")?,
                 unavailable_reason: row.opt_string("unavailable_reason")?,
+                error: row.opt_string("error")?,
             });
         }
 
@@ -651,6 +751,7 @@ impl GpuSnapshotReport {
                 target_gpu_uuid: row.opt_string("target_gpu_uuid")?,
                 uuid_remapped: row.req_bool("uuid_remapped")?,
                 unavailable_reason: row.opt_string("unavailable_reason")?,
+                error: row.opt_string("error")?,
             });
         }
 
@@ -664,6 +765,7 @@ impl GpuSnapshotReport {
             sandbox_unaffected: uvm_obj.req_bool("sandbox_unaffected")?,
             refusal_reason: uvm_obj.req_string("refusal_reason")?,
             unavailable_reason: uvm_obj.opt_string("unavailable_reason")?,
+            error: uvm_obj.opt_string("error")?,
         };
 
         let ho_obj = obj
@@ -677,6 +779,7 @@ impl GpuSnapshotReport {
             uvm_active: ho_obj.req_bool("uvm_active")?,
             guest_kept_running: ho_obj.req_bool("guest_kept_running")?,
             unavailable_reason: ho_obj.opt_string("unavailable_reason")?,
+            error: ho_obj.opt_string("error")?,
         };
 
         Ok(Self {
@@ -717,7 +820,7 @@ impl GpuSnapshotComparison {
 }
 
 /// Compare `current` against `baseline`, flagging any p50 pause/clone-start regression
-/// exceeding `max_regression_pct`.
+/// exceeding `max_regression_pct`, non-finite measurements, or regressions from a 0 ms baseline.
 pub fn compare_gpu_snapshot_reports(
     current: &GpuSnapshotReport,
     baseline: &GpuSnapshotReport,
@@ -729,15 +832,57 @@ pub fn compare_gpu_snapshot_reports(
     let mut compared_metrics = 0usize;
     let mut regressions = Vec::new();
 
+    if !max_regression_pct.is_finite() || max_regression_pct < 0.0 {
+        let msg = format!(
+            "invalid max_regression_pct ({max_regression_pct}): must be a finite number >= 0"
+        );
+        out.push_str(&format!("  [REGRESSION] {msg}\n"));
+        regressions.push(msg);
+        return GpuSnapshotComparison {
+            compared_metrics,
+            regressions,
+            summary: out,
+        };
+    }
+
     let mut check_metric = |label: &str, cur_ms: f64, base_ms: f64| {
         compared_metrics += 1;
+        if !cur_ms.is_finite() || !base_ms.is_finite() {
+            out.push_str(&format!(
+                "  {label:<38} : {cur_ms} vs {base_ms} ms (non-finite) [REGRESSION]\n"
+            ));
+            regressions.push(format!(
+                "{label}: non-finite latency measurement (current={cur_ms}, baseline={base_ms})"
+            ));
+            return;
+        }
+        if cur_ms < 0.0 || base_ms < 0.0 {
+            out.push_str(&format!(
+                "  {label:<38} : {cur_ms:.3} vs {base_ms:.3} ms (negative) [REGRESSION]\n"
+            ));
+            regressions.push(format!(
+                "{label}: negative latency measurement (current={cur_ms:.3} ms, baseline={base_ms:.3} ms)"
+            ));
+            return;
+        }
         let delta = cur_ms - base_ms;
-        let pct = if base_ms > 0.0 {
-            (delta / base_ms) * 100.0
-        } else {
-            0.0
-        };
-        let regressed = pct > max_regression_pct;
+        if base_ms == 0.0 {
+            if cur_ms > 0.0 {
+                out.push_str(&format!(
+                    "  {label:<38} : {cur_ms:.3} vs {base_ms:.3} ms ({delta:+.3} ms / +inf%) [REGRESSION]\n"
+                ));
+                regressions.push(format!(
+                    "{label}: {cur_ms:.3} ms vs baseline 0.000 ms (+inf% > +{max_regression_pct:.1}%)"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  {label:<38} : {cur_ms:.3} vs {base_ms:.3} ms (+0.000 ms / +0.0%)\n"
+                ));
+            }
+            return;
+        }
+        let pct = (delta / base_ms) * 100.0;
+        let regressed = !pct.is_finite() || pct > max_regression_pct;
         let tag = if regressed { " [REGRESSION]" } else { "" };
         out.push_str(&format!(
             "  {label:<38} : {cur_ms:.3} vs {base_ms:.3} ms ({delta:+.3} ms / {pct:+.1}%){tag}\n"
@@ -865,6 +1010,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             source_kept_running: true,
             checkpoint_count: config.runs as u64,
             unavailable_reason: None,
+            error: None,
         });
         clone_rows.push(UuidRemapCloneRow {
             vram_bytes,
@@ -873,6 +1019,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             target_gpu_uuid: Some(dst_uuid.clone()),
             uuid_remapped: true,
             unavailable_reason: None,
+            error: None,
         });
     }
 
@@ -895,6 +1042,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             sandbox_unaffected: true,
             refusal_reason: "UVM memory active: refused before cuCheckpointProcessLock".to_owned(),
             unavailable_reason: None,
+            error: None,
         },
         zero_checkpoint_handover: ZeroCheckpointHandoverResult {
             handover_pause_ms: PercentileSummary::from_samples(&handover_samples),
@@ -904,6 +1052,7 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
             uvm_active: true,
             guest_kept_running: true,
             unavailable_reason: None,
+            error: None,
         },
         missing_prerequisites: Vec::new(),
         invariants_passed: false,
@@ -992,8 +1141,89 @@ fn run_self_test(config: &GpuSnapshotConfig) -> Result<GpuSnapshotReport, String
 // Host probing & native execution
 // ---------------------------------------------------------------------------
 
+/// Normalize a PCI bus ID from `nvidia-smi` (e.g. `00000000:00:04.0` or `0000:00:04.0`)
+/// into canonical `dddd:bb:ss.f` lowercase hex matching `rvisor-warden-gpu`.
+pub fn normalize_pci_bus_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (domain_s, rest) = trimmed.split_once(':')?;
+    let (bus_s, rest) = rest.split_once(':')?;
+    let (slot_s, func_s) = rest.split_once('.')?;
+    let domain = u32::from_str_radix(domain_s, 16).ok()?;
+    let bus = u8::from_str_radix(bus_s, 16).ok()?;
+    let slot = u8::from_str_radix(slot_s, 16).ok()?;
+    let func = u8::from_str_radix(func_s, 16).ok()?;
+    if domain > 0xffff || slot > 0x1f || func > 0x7 {
+        return None;
+    }
+    Some(format!("{domain:04x}:{bus:02x}:{slot:02x}.{func:x}"))
+}
+
+/// Derive NVIDIA RM `gpu_id` from a PCI bus address `dddd:bb:ss.f`, matching
+/// `rvisor-warden-gpuio` and `crates/rvisor-bench/src/gpu.rs`.
+pub fn parse_pci_rm_id(pci: &str) -> Option<u32> {
+    let (domain_s, rest) = pci.trim().split_once(':')?;
+    let (bus_s, rest) = rest.split_once(':')?;
+    let (slot_s, func_s) = rest.split_once('.')?;
+    let domain = u32::from_str_radix(domain_s, 16).ok()?;
+    let bus = u32::from_str_radix(bus_s, 16).ok()?;
+    let slot = u32::from_str_radix(slot_s, 16).ok()?;
+    let func = u32::from_str_radix(func_s, 16).ok()?;
+    if domain > 0xffff || bus > 0xff || slot > 0x1f || func > 0x7 {
+        return None;
+    }
+    Some(((domain & 0xffff) << 16) | ((bus & 0xff) << 8) | (slot & 0xff))
+}
+
+/// Format a `--nvidia-gpu` specification matching `crates/rvisor-warden-gpu/src/sandbox.rs`:
+/// `minor=<index>,id=<rm_id>,uuid=<host_uuid>,pci=<pci_bus_id>,guest-uuid=<guest_uuid>,guest-pci=<guest_pci>`.
+pub fn format_nvidia_gpu_spec(
+    gpu: &ProbedNvidiaGpu,
+    guest_uuid: &str,
+    guest_pci: &str,
+) -> Result<String, String> {
+    let pci = normalize_pci_bus_id(&gpu.pci_bus_id).ok_or_else(|| {
+        format!(
+            "invalid or missing PCI bus ID `{}` for GPU {}",
+            gpu.pci_bus_id, gpu.uuid
+        )
+    })?;
+    let rm_id = parse_pci_rm_id(&pci)
+        .ok_or_else(|| format!("cannot derive RM GPU ID from PCI bus ID `{pci}`"))?;
+    Ok(format!(
+        "minor={},id={rm_id:#x},uuid={},pci={},guest-uuid={},guest-pci={}",
+        gpu.index, gpu.uuid, pci, guest_uuid, guest_pci
+    ))
+}
+
+/// Build the exact `rvisor-warden` CLI argument list for direct GPU probe execution,
+/// conforming to `crates/rvisor-warden/src/cli.rs` and `crates/rvisor-warden-gpu/src/sandbox.rs`.
+///
+/// Never passes `--snapshot-roundtrip` alongside `--gpu-broker`, which `rvisor-warden`
+/// explicitly rejects.
+pub fn build_warden_gpu_run_args(
+    broker_sock: &Path,
+    driver_version: &str,
+    gpu_spec: &str,
+    probe_bin: &Path,
+    probe_args: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "--gpu-broker".to_owned(),
+        broker_sock.display().to_string(),
+        "--nvidia-driver".to_owned(),
+        driver_version.to_owned(),
+        "--nvidia-gpu".to_owned(),
+        gpu_spec.to_owned(),
+        "--run".to_owned(),
+        probe_bin.display().to_string(),
+        "--".to_owned(),
+    ];
+    args.extend(probe_args.iter().cloned());
+    args
+}
+
 /// Parse CSV output from:
-/// `nvidia-smi --query-gpu=index,name,uuid,memory.total,driver_version --format=csv,noheader,nounits`
+/// `nvidia-smi --query-gpu=index,name,uuid,pci.bus_id,memory.total,driver_version --format=csv,noheader,nounits`
 pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<ProbedNvidiaGpu> {
     let mut gpus = Vec::new();
     for line in stdout.lines() {
@@ -1002,7 +1232,7 @@ pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<ProbedNvidiaGpu> {
             continue;
         }
         let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if parts.len() < 5 {
+        if parts.len() < 6 {
             continue;
         }
         let Ok(index) = parts[0].parse::<u32>() else {
@@ -1010,8 +1240,9 @@ pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<ProbedNvidiaGpu> {
         };
         let name = parts[1].to_owned();
         let uuid = parts[2].to_owned();
-        let memory_total_mib = parts[3].parse::<u64>().unwrap_or(0);
-        let driver_version = parts[4].to_owned();
+        let pci_bus_id = normalize_pci_bus_id(parts[3]).unwrap_or_else(|| parts[3].to_owned());
+        let memory_total_mib = parts[4].parse::<u64>().unwrap_or(0);
+        let driver_version = parts[5].to_owned();
         if uuid.is_empty() {
             continue;
         }
@@ -1019,6 +1250,7 @@ pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<ProbedNvidiaGpu> {
             index,
             name,
             uuid,
+            pci_bus_id,
             memory_total_mib,
             driver_version,
         });
@@ -1041,7 +1273,7 @@ pub fn probe_host_gpu_prerequisites(config: &GpuSnapshotConfig) -> HostGpuProbe 
     if let Some(smi) = find_in_path("nvidia-smi")
         && let Ok(out) = Command::new(smi)
             .args([
-                "--query-gpu=index,name,uuid,memory.total,driver_version",
+                "--query-gpu=index,name,uuid,pci.bus_id,memory.total,driver_version",
                 "--format=csv,noheader,nounits",
             ])
             .stdin(Stdio::null())
@@ -1119,18 +1351,31 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
     let probe = probe_host_gpu_prerequisites(config);
     let kernel = read_kernel_release();
 
-    let primary_uuid = probe.primary_gpu_uuid(&config.gpu_uuids);
-    let clone_pair = probe.identical_gpu_pair(&config.gpu_uuids);
+    let primary_gpu = probe.primary_gpu(&config.gpu_uuids);
+    let clone_pair = probe.identical_gpu_pair_probed(&config.gpu_uuids);
+    let driver_version = probe.driver_version.as_deref();
 
-    // Determine per-scenario readiness truthfully.
-    let base_gpu_err = if primary_uuid.is_none() {
+    // Determine per-scenario pre-flight readiness truthfully (`unavailable_reason` ONLY).
+    let base_gpu_err = if primary_gpu.is_none() {
         Some("no NVIDIA GPU detected on host".to_owned())
+    } else if driver_version.is_none() {
+        Some("NVIDIA driver version not detected on host".to_owned())
     } else if probe.warden_bin.is_none() {
         Some("rvisor-warden binary not found (pass --warden)".to_owned())
     } else if probe.gpuio_broker_bin.is_none() {
         Some("rvisor-warden-gpuio binary not found (pass --gpuio-broker)".to_owned())
     } else {
         None
+    };
+
+    let primary_gpu_spec = match (&base_gpu_err, primary_gpu) {
+        (None, Some(gpu)) => Some(format_nvidia_gpu_spec(gpu, &gpu.uuid, DEFAULT_GUEST_PCI)),
+        _ => None,
+    };
+    let base_gpu_err = match (base_gpu_err, &primary_gpu_spec) {
+        (Some(e), _) => Some(e),
+        (None, Some(Err(e))) => Some(format!("host GPU metadata incomplete: {e}")),
+        _ => None,
     };
 
     let checkpoint_err = if let Some(ref e) = base_gpu_err {
@@ -1143,6 +1388,10 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
         None
     };
 
+    let clone_gpu_spec = match (&checkpoint_err, clone_pair) {
+        (None, Some((src, dst))) => Some(format_nvidia_gpu_spec(dst, &src.uuid, DEFAULT_GUEST_PCI)),
+        _ => None,
+    };
     let clone_err = if let Some(ref e) = checkpoint_err {
         Some(e.clone())
     } else if clone_pair.is_none() {
@@ -1150,6 +1399,8 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             "cross-GPU UUID-remap clone requires >= 2 identical GPUs on this host (found {})",
             probe.gpus.len()
         ))
+    } else if let Some(Err(ref e)) = clone_gpu_spec {
+        Some(format!("target GPU metadata incomplete: {e}"))
     } else {
         None
     };
@@ -1174,19 +1425,26 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
                 source_kept_running: false,
                 checkpoint_count: 0,
                 unavailable_reason: Some(reason.clone()),
+                error: None,
             });
         }
     } else {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
         let cuda_probe = config.cuda_probe.as_deref().expect("checked above");
-        let src_uuid = primary_uuid.as_deref().expect("checked above");
+        let driver = driver_version.expect("checked above");
+        let gpu_spec = primary_gpu_spec
+            .as_ref()
+            .expect("checked above")
+            .as_ref()
+            .expect("checked above");
         for &vram_bytes in &config.vram_sizes {
             let row = run_native_live_snapshot_row(
                 warden,
                 broker,
                 cuda_probe,
-                src_uuid,
+                driver,
+                gpu_spec,
                 vram_bytes,
                 config.runs,
             );
@@ -1200,24 +1458,33 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             uuid_remap_clone.push(UuidRemapCloneRow {
                 vram_bytes,
                 clone_start_and_serve_ms: None,
-                source_gpu_uuid: clone_pair.as_ref().map(|(s, _)| s.clone()),
-                target_gpu_uuid: clone_pair.as_ref().map(|(_, d)| d.clone()),
+                source_gpu_uuid: clone_pair.map(|(s, _)| s.uuid.clone()),
+                target_gpu_uuid: clone_pair.map(|(_, d)| d.uuid.clone()),
                 uuid_remapped: false,
                 unavailable_reason: Some(reason.clone()),
+                error: None,
             });
         }
     } else {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
         let cuda_probe = config.cuda_probe.as_deref().expect("checked above");
-        let (src_uuid, dst_uuid) = clone_pair.as_ref().expect("checked above");
+        let driver = driver_version.expect("checked above");
+        let (src_gpu, dst_gpu) = clone_pair.expect("checked above");
+        let gpu_spec = clone_gpu_spec
+            .as_ref()
+            .expect("checked above")
+            .as_ref()
+            .expect("checked above");
         for &vram_bytes in &config.vram_sizes {
             let row = run_native_uuid_remap_clone_row(
                 warden,
                 broker,
                 cuda_probe,
-                src_uuid,
-                dst_uuid,
+                driver,
+                gpu_spec,
+                &src_gpu.uuid,
+                &dst_gpu.uuid,
                 vram_bytes,
                 config.runs,
             );
@@ -1234,13 +1501,19 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             sandbox_unaffected: false,
             refusal_reason: String::new(),
             unavailable_reason: Some(reason.clone()),
+            error: None,
         }
     } else {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
         let uvm_probe = config.uvm_probe.as_deref().expect("checked above");
-        let src_uuid = primary_uuid.as_deref().expect("checked above");
-        run_native_uvm_refusal(warden, broker, uvm_probe, src_uuid)
+        let driver = driver_version.expect("checked above");
+        let gpu_spec = primary_gpu_spec
+            .as_ref()
+            .expect("checked above")
+            .as_ref()
+            .expect("checked above");
+        run_native_uvm_refusal(warden, broker, uvm_probe, driver, gpu_spec)
     };
 
     // 4. zero_checkpoint_handover
@@ -1253,13 +1526,26 @@ fn run_native_gpu_snapshot(config: &GpuSnapshotConfig) -> Result<GpuSnapshotRepo
             uvm_active: false,
             guest_kept_running: false,
             unavailable_reason: Some(reason.clone()),
+            error: None,
         }
     } else {
         let warden = probe.warden_bin.as_deref().expect("checked above");
         let broker = probe.gpuio_broker_bin.as_deref().expect("checked above");
         let uvm_probe = config.uvm_probe.as_deref().expect("checked above");
-        let src_uuid = primary_uuid.as_deref().expect("checked above");
-        run_native_zero_checkpoint_handover(warden, broker, uvm_probe, src_uuid, config.runs)
+        let driver = driver_version.expect("checked above");
+        let gpu_spec = primary_gpu_spec
+            .as_ref()
+            .expect("checked above")
+            .as_ref()
+            .expect("checked above");
+        run_native_zero_checkpoint_handover(
+            warden,
+            broker,
+            uvm_probe,
+            driver,
+            gpu_spec,
+            config.runs,
+        )
     };
 
     let mut report = GpuSnapshotReport {
@@ -1399,11 +1685,126 @@ fn run_command_with_timeout(
     Ok((stdout, stderr, elapsed))
 }
 
+/// Parsed telemetry emitted by the `live_snapshot_resume` probe.
+#[derive(Clone, Debug, PartialEq)]
+struct LiveSnapshotTelemetry {
+    snapshot_pause_ms: f64,
+    source_kept_running: bool,
+    checkpoint_count: u64,
+}
+
+/// Parsed telemetry emitted by the `uuid_remap_clone` probe.
+#[derive(Clone, Debug, PartialEq)]
+struct UuidRemapCloneTelemetry {
+    clone_start_and_serve_ms: f64,
+    uuid_remapped: bool,
+}
+
+/// Parsed telemetry emitted by the `uvm_pre_lock_refusal` probe.
+#[derive(Clone, Debug, PartialEq)]
+struct UvmRefusalTelemetry {
+    refused: bool,
+    refusal_latency_ms: f64,
+    lock_call_count: u64,
+    sandbox_unaffected: bool,
+    refusal_reason: String,
+}
+
+/// Parsed telemetry emitted by the `zero_checkpoint_handover` probe.
+#[derive(Clone, Debug, PartialEq)]
+struct HandoverTelemetry {
+    handover_pause_ms: f64,
+    checkpoint_count: u64,
+    broker_epoch_before: u64,
+    broker_epoch_after: u64,
+    uvm_active: bool,
+    guest_kept_running: bool,
+}
+
+fn parse_live_snapshot_telemetry(
+    text: &str,
+    fallback_elapsed_ms: f64,
+) -> Result<LiveSnapshotTelemetry, String> {
+    let snapshot_pause_ms = match opt_kv_f64_strict(text, "snapshot_pause_ms")? {
+        Some(v) => v,
+        None => match opt_kv_f64_strict(text, "snapshot_ms")? {
+            Some(v) => v,
+            None => fallback_elapsed_ms,
+        },
+    };
+    let source_kept_running = req_kv_bool(text, "source_kept_running")?;
+    let checkpoint_count = req_kv_u64(text, "checkpoint_count")?;
+    Ok(LiveSnapshotTelemetry {
+        snapshot_pause_ms,
+        source_kept_running,
+        checkpoint_count,
+    })
+}
+
+fn parse_uuid_remap_clone_telemetry(
+    text: &str,
+    fallback_elapsed_ms: f64,
+) -> Result<UuidRemapCloneTelemetry, String> {
+    let clone_start_and_serve_ms = match opt_kv_f64_strict(text, "clone_start_and_serve_ms")? {
+        Some(v) => v,
+        None => match opt_kv_f64_strict(text, "restore_ms")? {
+            Some(v) => v,
+            None => fallback_elapsed_ms,
+        },
+    };
+    let uuid_remapped = req_kv_bool(text, "uuid_remapped")?;
+    Ok(UuidRemapCloneTelemetry {
+        clone_start_and_serve_ms,
+        uuid_remapped,
+    })
+}
+
+fn parse_uvm_refusal_telemetry(
+    text: &str,
+    fallback_elapsed_ms: f64,
+) -> Result<UvmRefusalTelemetry, String> {
+    let refused = req_kv_bool(text, "refused")?;
+    let refusal_latency_ms =
+        opt_kv_f64_strict(text, "refusal_latency_ms")?.unwrap_or(fallback_elapsed_ms);
+    let lock_call_count = req_kv_u64(text, "lock_call_count")?;
+    let sandbox_unaffected = req_kv_bool(text, "sandbox_unaffected")?;
+    let refusal_reason = req_kv_str(text, "refusal_reason")?;
+    Ok(UvmRefusalTelemetry {
+        refused,
+        refusal_latency_ms,
+        lock_call_count,
+        sandbox_unaffected,
+        refusal_reason,
+    })
+}
+
+fn parse_handover_telemetry(
+    text: &str,
+    fallback_elapsed_ms: f64,
+) -> Result<HandoverTelemetry, String> {
+    let handover_pause_ms =
+        opt_kv_f64_strict(text, "handover_pause_ms")?.unwrap_or(fallback_elapsed_ms);
+    let checkpoint_count = req_kv_u64(text, "checkpoint_count")?;
+    let broker_epoch_before = req_kv_u64(text, "broker_epoch_before")?;
+    let broker_epoch_after = req_kv_u64(text, "broker_epoch_after")?;
+    let uvm_active = req_kv_bool(text, "uvm_active")?;
+    let guest_kept_running = req_kv_bool(text, "guest_kept_running")?;
+    Ok(HandoverTelemetry {
+        handover_pause_ms,
+        checkpoint_count,
+        broker_epoch_before,
+        broker_epoch_after,
+        uvm_active,
+        guest_kept_running,
+    })
+}
+
 fn run_native_live_snapshot_row(
     warden: &Path,
     broker: &Path,
     cuda_probe: &Path,
-    gpu_uuid: &str,
+    driver_version: &str,
+    gpu_spec: &str,
     vram_bytes: u64,
     runs: usize,
 ) -> LiveSnapshotResumeRow {
@@ -1415,7 +1816,8 @@ fn run_native_live_snapshot_row(
                 snapshot_pause_ms: None,
                 source_kept_running: false,
                 checkpoint_count: 0,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1428,7 +1830,8 @@ fn run_native_live_snapshot_row(
                 snapshot_pause_ms: None,
                 source_kept_running: false,
                 checkpoint_count: 0,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1437,32 +1840,36 @@ fn run_native_live_snapshot_row(
     let mut source_kept_running = true;
     let mut checkpoint_count = 0u64;
 
-    for run_idx in 0..runs {
-        let blob_dir = tmp.path().join(format!("blobs-{run_idx}"));
-        let _ = fs::create_dir_all(&blob_dir);
+    for _run_idx in 0..runs {
+        let probe_args = vec![
+            "--vram-bytes".to_owned(),
+            vram_bytes.to_string(),
+            "--live-snapshot".to_owned(),
+        ];
+        let argv =
+            build_warden_gpu_run_args(&sock, driver_version, gpu_spec, cuda_probe, &probe_args);
         let mut cmd = Command::new(warden);
-        cmd.arg("--gpu-broker")
-            .arg(&sock)
-            .arg("--nvidia-gpu")
-            .arg(format!("uuid={gpu_uuid}"))
-            .arg("--snapshot-roundtrip")
-            .arg(&blob_dir)
-            .arg("--run")
-            .arg(cuda_probe)
-            .arg("--")
-            .arg("--vram-bytes")
-            .arg(vram_bytes.to_string());
+        cmd.args(&argv);
         match run_command_with_timeout(cmd, SCENARIO_TIMEOUT) {
             Ok((stdout, stderr, elapsed)) => {
                 let combined = format!("{stdout}\n{stderr}");
-                let pause_ms = parse_kv_f64(&combined, "snapshot_pause_ms=")
-                    .or_else(|| parse_kv_f64(&combined, "snapshot_ms="))
-                    .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-                samples.push(pause_ms);
-                let kept = parse_kv_bool(&combined, "source_kept_running=").unwrap_or(true);
-                source_kept_running = source_kept_running && kept;
-                checkpoint_count = checkpoint_count
-                    .saturating_add(parse_kv_u64(&combined, "checkpoint_count=").unwrap_or(1));
+                match parse_live_snapshot_telemetry(&combined, elapsed.as_secs_f64() * 1000.0) {
+                    Ok(t) => {
+                        samples.push(t.snapshot_pause_ms);
+                        source_kept_running = source_kept_running && t.source_kept_running;
+                        checkpoint_count = checkpoint_count.saturating_add(t.checkpoint_count);
+                    }
+                    Err(e) => {
+                        return LiveSnapshotResumeRow {
+                            vram_bytes,
+                            snapshot_pause_ms: PercentileSummary::from_samples(&samples),
+                            source_kept_running: false,
+                            checkpoint_count,
+                            unavailable_reason: None,
+                            error: Some(e),
+                        };
+                    }
+                }
             }
             Err(e) => {
                 return LiveSnapshotResumeRow {
@@ -1470,7 +1877,8 @@ fn run_native_live_snapshot_row(
                     snapshot_pause_ms: PercentileSummary::from_samples(&samples),
                     source_kept_running: false,
                     checkpoint_count,
-                    unavailable_reason: Some(format!("native live_snapshot_resume failed: {e}")),
+                    unavailable_reason: None,
+                    error: Some(format!("native live_snapshot_resume failed: {e}")),
                 };
             }
         }
@@ -1482,13 +1890,17 @@ fn run_native_live_snapshot_row(
         source_kept_running,
         checkpoint_count,
         unavailable_reason: None,
+        error: None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_uuid_remap_clone_row(
     warden: &Path,
     broker: &Path,
     cuda_probe: &Path,
+    driver_version: &str,
+    gpu_spec: &str,
     src_uuid: &str,
     dst_uuid: &str,
     vram_bytes: u64,
@@ -1503,7 +1915,8 @@ fn run_native_uuid_remap_clone_row(
                 source_gpu_uuid: Some(src_uuid.to_owned()),
                 target_gpu_uuid: Some(dst_uuid.to_owned()),
                 uuid_remapped: false,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1517,7 +1930,8 @@ fn run_native_uuid_remap_clone_row(
                 source_gpu_uuid: Some(src_uuid.to_owned()),
                 target_gpu_uuid: Some(dst_uuid.to_owned()),
                 uuid_remapped: false,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1525,31 +1939,36 @@ fn run_native_uuid_remap_clone_row(
     let mut samples = Vec::with_capacity(runs);
     let mut uuid_remapped = true;
 
-    for run_idx in 0..runs {
-        let blob_dir = tmp.path().join(format!("clone-blobs-{run_idx}"));
-        let _ = fs::create_dir_all(&blob_dir);
+    for _run_idx in 0..runs {
+        let probe_args = vec![
+            "--vram-bytes".to_owned(),
+            vram_bytes.to_string(),
+            "--clone-serve".to_owned(),
+        ];
+        let argv =
+            build_warden_gpu_run_args(&sock, driver_version, gpu_spec, cuda_probe, &probe_args);
         let mut cmd = Command::new(warden);
-        cmd.arg("--gpu-broker")
-            .arg(&sock)
-            .arg("--nvidia-gpu")
-            .arg(format!("uuid={dst_uuid},guest-uuid={src_uuid}"))
-            .arg("--snapshot-roundtrip")
-            .arg(&blob_dir)
-            .arg("--run")
-            .arg(cuda_probe)
-            .arg("--")
-            .arg("--vram-bytes")
-            .arg(vram_bytes.to_string())
-            .arg("--clone-serve");
+        cmd.args(&argv);
         match run_command_with_timeout(cmd, SCENARIO_TIMEOUT) {
             Ok((stdout, stderr, elapsed)) => {
                 let combined = format!("{stdout}\n{stderr}");
-                let clone_ms = parse_kv_f64(&combined, "clone_start_and_serve_ms=")
-                    .or_else(|| parse_kv_f64(&combined, "restore_ms="))
-                    .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-                samples.push(clone_ms);
-                let remapped = parse_kv_bool(&combined, "uuid_remapped=").unwrap_or(true);
-                uuid_remapped = uuid_remapped && remapped;
+                match parse_uuid_remap_clone_telemetry(&combined, elapsed.as_secs_f64() * 1000.0) {
+                    Ok(t) => {
+                        samples.push(t.clone_start_and_serve_ms);
+                        uuid_remapped = uuid_remapped && t.uuid_remapped;
+                    }
+                    Err(e) => {
+                        return UuidRemapCloneRow {
+                            vram_bytes,
+                            clone_start_and_serve_ms: PercentileSummary::from_samples(&samples),
+                            source_gpu_uuid: Some(src_uuid.to_owned()),
+                            target_gpu_uuid: Some(dst_uuid.to_owned()),
+                            uuid_remapped: false,
+                            unavailable_reason: None,
+                            error: Some(e),
+                        };
+                    }
+                }
             }
             Err(e) => {
                 return UuidRemapCloneRow {
@@ -1558,7 +1977,8 @@ fn run_native_uuid_remap_clone_row(
                     source_gpu_uuid: Some(src_uuid.to_owned()),
                     target_gpu_uuid: Some(dst_uuid.to_owned()),
                     uuid_remapped: false,
-                    unavailable_reason: Some(format!("native uuid_remap_clone failed: {e}")),
+                    unavailable_reason: None,
+                    error: Some(format!("native uuid_remap_clone failed: {e}")),
                 };
             }
         }
@@ -1571,6 +1991,7 @@ fn run_native_uuid_remap_clone_row(
         target_gpu_uuid: Some(dst_uuid.to_owned()),
         uuid_remapped,
         unavailable_reason: None,
+        error: None,
     }
 }
 
@@ -1578,7 +1999,8 @@ fn run_native_uvm_refusal(
     warden: &Path,
     broker: &Path,
     uvm_probe: &Path,
-    gpu_uuid: &str,
+    driver_version: &str,
+    gpu_spec: &str,
 ) -> UvmPreLockRefusalResult {
     let tmp = match TempDirGuard::new("rvisor-gpu-snap-uvm") {
         Ok(t) => t,
@@ -1589,7 +2011,8 @@ fn run_native_uvm_refusal(
                 lock_call_count: 0,
                 sandbox_unaffected: false,
                 refusal_reason: String::new(),
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1603,43 +2026,39 @@ fn run_native_uvm_refusal(
                 lock_call_count: 0,
                 sandbox_unaffected: false,
                 refusal_reason: String::new(),
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
 
-    let blob_dir = tmp.path().join("uvm-blobs");
-    let _ = fs::create_dir_all(&blob_dir);
+    let probe_args = vec!["--expect-pre-lock-refusal".to_owned()];
+    let argv = build_warden_gpu_run_args(&sock, driver_version, gpu_spec, uvm_probe, &probe_args);
     let mut cmd = Command::new(warden);
-    cmd.arg("--gpu-broker")
-        .arg(&sock)
-        .arg("--nvidia-gpu")
-        .arg(format!("uuid={gpu_uuid}"))
-        .arg("--snapshot-roundtrip")
-        .arg(&blob_dir)
-        .arg("--run")
-        .arg(uvm_probe)
-        .arg("--")
-        .arg("--expect-pre-lock-refusal");
+    cmd.args(&argv);
 
     match run_command_with_timeout(cmd, SCENARIO_TIMEOUT) {
         Ok((stdout, stderr, elapsed)) => {
             let combined = format!("{stdout}\n{stderr}");
-            let refused = parse_kv_bool(&combined, "refused=").unwrap_or(false);
-            let refusal_latency_ms = parse_kv_f64(&combined, "refusal_latency_ms=")
-                .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-            let lock_call_count = parse_kv_u64(&combined, "lock_call_count=").unwrap_or(0);
-            let sandbox_unaffected =
-                parse_kv_bool(&combined, "sandbox_unaffected=").unwrap_or(false);
-            let refusal_reason = parse_kv_str(&combined, "refusal_reason=")
-                .unwrap_or_else(|| "UVM memory active".to_owned());
-            UvmPreLockRefusalResult {
-                refused,
-                refusal_latency_ms: Some(refusal_latency_ms),
-                lock_call_count,
-                sandbox_unaffected,
-                refusal_reason,
-                unavailable_reason: None,
+            match parse_uvm_refusal_telemetry(&combined, elapsed.as_secs_f64() * 1000.0) {
+                Ok(t) => UvmPreLockRefusalResult {
+                    refused: t.refused,
+                    refusal_latency_ms: Some(t.refusal_latency_ms),
+                    lock_call_count: t.lock_call_count,
+                    sandbox_unaffected: t.sandbox_unaffected,
+                    refusal_reason: t.refusal_reason,
+                    unavailable_reason: None,
+                    error: None,
+                },
+                Err(e) => UvmPreLockRefusalResult {
+                    refused: false,
+                    refusal_latency_ms: None,
+                    lock_call_count: 0,
+                    sandbox_unaffected: false,
+                    refusal_reason: String::new(),
+                    unavailable_reason: None,
+                    error: Some(e),
+                },
             }
         }
         Err(e) => UvmPreLockRefusalResult {
@@ -1648,7 +2067,8 @@ fn run_native_uvm_refusal(
             lock_call_count: 0,
             sandbox_unaffected: false,
             refusal_reason: String::new(),
-            unavailable_reason: Some(format!("native uvm_pre_lock_refusal failed: {e}")),
+            unavailable_reason: None,
+            error: Some(format!("native uvm_pre_lock_refusal failed: {e}")),
         },
     }
 }
@@ -1657,7 +2077,8 @@ fn run_native_zero_checkpoint_handover(
     warden: &Path,
     broker: &Path,
     uvm_probe: &Path,
-    gpu_uuid: &str,
+    driver_version: &str,
+    gpu_spec: &str,
     runs: usize,
 ) -> ZeroCheckpointHandoverResult {
     let tmp = match TempDirGuard::new("rvisor-gpu-snap-handover") {
@@ -1670,7 +2091,8 @@ fn run_native_zero_checkpoint_handover(
                 broker_epoch_after: 0,
                 uvm_active: false,
                 guest_kept_running: false,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1685,7 +2107,8 @@ fn run_native_zero_checkpoint_handover(
                 broker_epoch_after: 0,
                 uvm_active: false,
                 guest_kept_running: false,
-                unavailable_reason: Some(e),
+                unavailable_reason: None,
+                error: Some(e),
             };
         }
     };
@@ -1698,32 +2121,38 @@ fn run_native_zero_checkpoint_handover(
     let mut guest_kept_running = true;
 
     for run_idx in 0..runs {
+        let probe_args = vec!["--handover-zero-checkpoint".to_owned()];
+        let argv =
+            build_warden_gpu_run_args(&sock, driver_version, gpu_spec, uvm_probe, &probe_args);
         let mut cmd = Command::new(warden);
-        cmd.arg("--gpu-broker")
-            .arg(&sock)
-            .arg("--nvidia-gpu")
-            .arg(format!("uuid={gpu_uuid}"))
-            .arg("--run")
-            .arg(uvm_probe)
-            .arg("--")
-            .arg("--handover-zero-checkpoint");
+        cmd.args(&argv);
         match run_command_with_timeout(cmd, SCENARIO_TIMEOUT) {
             Ok((stdout, stderr, elapsed)) => {
                 let combined = format!("{stdout}\n{stderr}");
-                let pause_ms = parse_kv_f64(&combined, "handover_pause_ms=")
-                    .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-                samples.push(pause_ms);
-                checkpoint_count = checkpoint_count
-                    .saturating_add(parse_kv_u64(&combined, "checkpoint_count=").unwrap_or(0));
-                if run_idx == 0 {
-                    broker_epoch_before =
-                        parse_kv_u64(&combined, "broker_epoch_before=").unwrap_or(1);
+                match parse_handover_telemetry(&combined, elapsed.as_secs_f64() * 1000.0) {
+                    Ok(t) => {
+                        samples.push(t.handover_pause_ms);
+                        checkpoint_count = checkpoint_count.saturating_add(t.checkpoint_count);
+                        if run_idx == 0 {
+                            broker_epoch_before = t.broker_epoch_before;
+                        }
+                        broker_epoch_after = t.broker_epoch_after;
+                        uvm_active = uvm_active && t.uvm_active;
+                        guest_kept_running = guest_kept_running && t.guest_kept_running;
+                    }
+                    Err(e) => {
+                        return ZeroCheckpointHandoverResult {
+                            handover_pause_ms: PercentileSummary::from_samples(&samples),
+                            checkpoint_count,
+                            broker_epoch_before,
+                            broker_epoch_after,
+                            uvm_active: false,
+                            guest_kept_running: false,
+                            unavailable_reason: None,
+                            error: Some(e),
+                        };
+                    }
                 }
-                broker_epoch_after = parse_kv_u64(&combined, "broker_epoch_after=")
-                    .unwrap_or(broker_epoch_before + 1 + run_idx as u64);
-                uvm_active = uvm_active && parse_kv_bool(&combined, "uvm_active=").unwrap_or(true);
-                guest_kept_running = guest_kept_running
-                    && parse_kv_bool(&combined, "guest_kept_running=").unwrap_or(true);
             }
             Err(e) => {
                 return ZeroCheckpointHandoverResult {
@@ -1733,9 +2162,8 @@ fn run_native_zero_checkpoint_handover(
                     broker_epoch_after,
                     uvm_active: false,
                     guest_kept_running: false,
-                    unavailable_reason: Some(format!(
-                        "native zero_checkpoint_handover failed: {e}"
-                    )),
+                    unavailable_reason: None,
+                    error: Some(format!("native zero_checkpoint_handover failed: {e}")),
                 };
             }
         }
@@ -1749,6 +2177,7 @@ fn run_native_zero_checkpoint_handover(
         uvm_active,
         guest_kept_running,
         unavailable_reason: None,
+        error: None,
     }
 }
 
@@ -1855,7 +2284,6 @@ fn detect_libcuda_so_1() -> bool {
         "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
         "/usr/lib64/libcuda.so.1",
         "/usr/lib/libcuda.so.1",
-        "/usr/local/cuda/lib64/stubs/libcuda.so.1",
     ];
     if CANDIDATES.iter().any(|p| Path::new(p).is_file()) {
         return true;
@@ -1873,57 +2301,60 @@ fn detect_libcuda_so_1() -> bool {
     false
 }
 
-fn parse_kv_f64(text: &str, key: &str) -> Option<f64> {
+fn opt_kv_f64_strict(text: &str, key: &str) -> Result<Option<f64>, String> {
+    let prefix = format!("{key}=");
     for tok in text.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix(key) {
-            let num = rest
-                .trim_end_matches(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E'));
-            if let Ok(v) = num.parse::<f64>()
-                && v.is_finite()
-            {
-                return Some(v);
-            }
+        if let Some(rest) = tok.strip_prefix(&prefix) {
+            let num = rest.trim_end_matches([',', ';']);
+            return match num.parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+                _ => Err(format!("missing/invalid probe telemetry key `{key}`")),
+            };
         }
     }
-    None
+    Ok(None)
 }
 
-fn parse_kv_u64(text: &str, key: &str) -> Option<u64> {
+fn req_kv_u64(text: &str, key: &str) -> Result<u64, String> {
+    let prefix = format!("{key}=");
     for tok in text.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix(key) {
-            let digits = rest.trim_end_matches(|c: char| !c.is_ascii_digit());
-            if let Ok(v) = digits.parse::<u64>() {
-                return Some(v);
-            }
+        if let Some(rest) = tok.strip_prefix(&prefix) {
+            let digits = rest.trim_end_matches([',', ';']);
+            return digits
+                .parse::<u64>()
+                .map_err(|_| format!("missing/invalid probe telemetry key `{key}`"));
         }
     }
-    None
+    Err(format!("missing/invalid probe telemetry key `{key}`"))
 }
 
-fn parse_kv_bool(text: &str, key: &str) -> Option<bool> {
+fn req_kv_bool(text: &str, key: &str) -> Result<bool, String> {
+    let prefix = format!("{key}=");
     for tok in text.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix(key) {
-            let val = rest.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            match val.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" => return Some(true),
-                "false" | "0" | "no" => return Some(false),
-                _ => {}
-            }
+        if let Some(rest) = tok.strip_prefix(&prefix) {
+            let val = rest.trim_end_matches([',', ';']);
+            return match val.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Ok(true),
+                "false" | "0" | "no" => Ok(false),
+                _ => Err(format!("missing/invalid probe telemetry key `{key}`")),
+            };
         }
     }
-    None
+    Err(format!("missing/invalid probe telemetry key `{key}`"))
 }
 
-fn parse_kv_str(text: &str, key: &str) -> Option<String> {
+fn req_kv_str(text: &str, key: &str) -> Result<String, String> {
+    let prefix = format!("{key}=");
     for line in text.lines() {
-        if let Some(idx) = line.find(key) {
-            let val = line[idx + key.len()..].trim();
+        if let Some(idx) = line.find(&prefix) {
+            let val = line[idx + prefix.len()..].trim();
             if !val.is_empty() {
-                return Some(val.to_owned());
+                return Ok(val.to_owned());
             }
+            return Err(format!("missing/invalid probe telemetry key `{key}`"));
         }
     }
-    None
+    Err(format!("missing/invalid probe telemetry key `{key}`"))
 }
 
 #[cfg(test)]
@@ -1953,15 +2384,17 @@ mod tests {
     #[test]
     fn parse_nvidia_smi_csv_and_identical_pair_detection() {
         let csv = "\
-0, NVIDIA H100 80GB HBM3, GPU-11111111-2222-3333-4444-555555555555, 81559, 580.95.05
-1, NVIDIA H100 80GB HBM3, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, 81559, 580.95.05
+0, NVIDIA H100 80GB HBM3, GPU-11111111-2222-3333-4444-555555555555, 00000000:00:04.0, 81559, 580.95.05
+1, NVIDIA H100 80GB HBM3, GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee, 00000000:00:05.0, 81559, 580.95.05
 ";
         let gpus = parse_nvidia_smi_csv(csv);
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].index, 0);
         assert_eq!(gpus[0].name, "NVIDIA H100 80GB HBM3");
+        assert_eq!(gpus[0].pci_bus_id, "0000:00:04.0");
         assert_eq!(gpus[0].memory_total_mib, 81559);
         assert_eq!(parse_driver_major(&gpus[0].driver_version), Some(580));
+        assert_eq!(gpus[1].pci_bus_id, "0000:00:05.0");
 
         let probe = HostGpuProbe {
             gpus,
@@ -1977,6 +2410,235 @@ mod tests {
         let pair = probe.identical_gpu_pair(&[]).unwrap();
         assert_eq!(pair.0, "GPU-11111111-2222-3333-4444-555555555555");
         assert_eq!(pair.1, "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    }
+
+    #[test]
+    fn warden_cli_argv_matches_warden_contract_and_never_combines_snapshot_roundtrip() {
+        let gpu0 = ProbedNvidiaGpu {
+            index: 0,
+            name: "NVIDIA H100 80GB HBM3".to_owned(),
+            uuid: "GPU-11111111-2222-3333-4444-555555555555".to_owned(),
+            pci_bus_id: "00000000:01:04.0".to_owned(),
+            memory_total_mib: 81559,
+            driver_version: "580.95.05".to_owned(),
+        };
+        let gpu1 = ProbedNvidiaGpu {
+            index: 1,
+            name: "NVIDIA H100 80GB HBM3".to_owned(),
+            uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+            pci_bus_id: "0000:02:05.0".to_owned(),
+            memory_total_mib: 81559,
+            driver_version: "580.95.05".to_owned(),
+        };
+
+        let live_spec =
+            format_nvidia_gpu_spec(&gpu0, &gpu0.uuid, DEFAULT_GUEST_PCI).expect("live spec");
+        assert_eq!(
+            live_spec,
+            "minor=0,id=0x104,uuid=GPU-11111111-2222-3333-4444-555555555555,pci=0000:01:04.0,guest-uuid=GPU-11111111-2222-3333-4444-555555555555,guest-pci=0000:00:00.0"
+        );
+
+        let clone_spec =
+            format_nvidia_gpu_spec(&gpu1, &gpu0.uuid, DEFAULT_GUEST_PCI).expect("clone spec");
+        assert_eq!(
+            clone_spec,
+            "minor=1,id=0x205,uuid=GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,pci=0000:02:05.0,guest-uuid=GPU-11111111-2222-3333-4444-555555555555,guest-pci=0000:00:00.0"
+        );
+
+        let argv = build_warden_gpu_run_args(
+            Path::new("/tmp/gpuio.sock"),
+            "580.95.05",
+            &clone_spec,
+            Path::new("/opt/cuda_probe"),
+            &[
+                "--vram-bytes".to_owned(),
+                "67108864".to_owned(),
+                "--clone-serve".to_owned(),
+            ],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "--gpu-broker",
+                "/tmp/gpuio.sock",
+                "--nvidia-driver",
+                "580.95.05",
+                "--nvidia-gpu",
+                clone_spec.as_str(),
+                "--run",
+                "/opt/cuda_probe",
+                "--",
+                "--vram-bytes",
+                "67108864",
+                "--clone-serve",
+            ]
+        );
+        assert!(!argv.iter().any(|a| a.starts_with("--snapshot-roundtrip")));
+    }
+
+    #[test]
+    fn missing_or_invalid_probe_telemetry_keys_error_and_fail_invariants() {
+        // Scenario 1: live_snapshot_resume
+        assert!(
+            parse_live_snapshot_telemetry("snapshot_pause_ms=12.5 checkpoint_count=1", 10.0)
+                .unwrap_err()
+                .contains("source_kept_running")
+        );
+        assert!(
+            parse_live_snapshot_telemetry("source_kept_running=true", 10.0)
+                .unwrap_err()
+                .contains("checkpoint_count")
+        );
+        assert!(
+            parse_live_snapshot_telemetry("source_kept_running=maybe checkpoint_count=1", 10.0)
+                .unwrap_err()
+                .contains("source_kept_running")
+        );
+        let ok_live = parse_live_snapshot_telemetry(
+            "snapshot_pause_ms=14.2 source_kept_running=true checkpoint_count=1",
+            10.0,
+        )
+        .expect("valid live telemetry");
+        assert!(ok_live.source_kept_running);
+        assert_eq!(ok_live.checkpoint_count, 1);
+
+        // Scenario 2: uuid_remap_clone
+        assert!(
+            parse_uuid_remap_clone_telemetry("clone_start_and_serve_ms=20.0", 10.0)
+                .unwrap_err()
+                .contains("uuid_remapped")
+        );
+        assert!(
+            parse_uuid_remap_clone_telemetry("uuid_remapped=notabool", 10.0)
+                .unwrap_err()
+                .contains("uuid_remapped")
+        );
+        let ok_clone = parse_uuid_remap_clone_telemetry(
+            "clone_start_and_serve_ms=18.5 uuid_remapped=true",
+            10.0,
+        )
+        .expect("valid clone telemetry");
+        assert!(ok_clone.uuid_remapped);
+
+        // Scenario 3: uvm_pre_lock_refusal
+        assert!(
+            parse_uvm_refusal_telemetry(
+                "refused=true sandbox_unaffected=true refusal_reason=UVM active",
+                1.0
+            )
+            .unwrap_err()
+            .contains("lock_call_count")
+        );
+        assert!(
+            parse_uvm_refusal_telemetry(
+                "refused=true lock_call_count=0 sandbox_unaffected=true",
+                1.0
+            )
+            .unwrap_err()
+            .contains("refusal_reason")
+        );
+        let ok_uvm = parse_uvm_refusal_telemetry(
+            "refused=true refusal_latency_ms=0.12 lock_call_count=0 sandbox_unaffected=true\nrefusal_reason=UVM memory active",
+            1.0,
+        )
+        .expect("valid uvm telemetry");
+        assert!(ok_uvm.refused);
+        assert_eq!(ok_uvm.lock_call_count, 0);
+
+        // Scenario 4: zero_checkpoint_handover
+        for (missing_key, sample) in [
+            (
+                "checkpoint_count",
+                "broker_epoch_before=1 broker_epoch_after=2 uvm_active=true guest_kept_running=true",
+            ),
+            (
+                "broker_epoch_before",
+                "checkpoint_count=0 broker_epoch_after=2 uvm_active=true guest_kept_running=true",
+            ),
+            (
+                "broker_epoch_after",
+                "checkpoint_count=0 broker_epoch_before=1 uvm_active=true guest_kept_running=true",
+            ),
+            (
+                "uvm_active",
+                "checkpoint_count=0 broker_epoch_before=1 broker_epoch_after=2 guest_kept_running=true",
+            ),
+            (
+                "guest_kept_running",
+                "checkpoint_count=0 broker_epoch_before=1 broker_epoch_after=2 uvm_active=true",
+            ),
+        ] {
+            let err = parse_handover_telemetry(sample, 1.0).unwrap_err();
+            assert!(
+                err.contains(missing_key),
+                "expected error mentioning `{missing_key}`, got `{err}`"
+            );
+        }
+
+        // Verify a report carrying a telemetry error fails `validate_invariants()`.
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            ..GpuSnapshotConfig::default()
+        };
+        let mut report = run_gpu_snapshot_scoreboard(&cfg).expect("self-test");
+        report.live_snapshot_resume[0].error =
+            Some("missing/invalid probe telemetry key `source_kept_running`".to_owned());
+        assert!(report.has_errors());
+        let errs = report.validate_invariants().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("runtime error")));
+        let table = report.render_table();
+        assert!(table.contains("ERROR: missing/invalid probe telemetry key `source_kept_running`"));
+        let roundtrip = GpuSnapshotReport::from_json(&report.to_json()).expect("roundtrip error");
+        assert_eq!(
+            roundtrip.live_snapshot_resume[0].error.as_deref(),
+            Some("missing/invalid probe telemetry key `source_kept_running`")
+        );
+    }
+
+    #[test]
+    fn compare_handles_zero_baseline_and_non_finite_floats() {
+        let cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 2,
+            ..GpuSnapshotConfig::default()
+        };
+        let mut baseline = run_gpu_snapshot_scoreboard(&cfg).expect("baseline");
+        let mut current = baseline.clone();
+
+        // base_ms == 0.0 -> cur_ms > 0.0 must be flagged as a regression.
+        baseline.live_snapshot_resume[0]
+            .snapshot_pause_ms
+            .as_mut()
+            .unwrap()
+            .p50 = 0.0;
+        current.live_snapshot_resume[0]
+            .snapshot_pause_ms
+            .as_mut()
+            .unwrap()
+            .p50 = 5.0;
+        let cmp = compare_gpu_snapshot_reports(&current, &baseline, 15.0);
+        assert!(!cmp.passed());
+        assert!(cmp.regressions.iter().any(|r| r.contains("+inf%")));
+
+        // Non-finite latency must be rejected as a regression.
+        let mut nan_cur = baseline.clone();
+        nan_cur
+            .zero_checkpoint_handover
+            .handover_pause_ms
+            .as_mut()
+            .unwrap()
+            .p50 = f64::NAN;
+        let cmp_nan = compare_gpu_snapshot_reports(&nan_cur, &baseline, 15.0);
+        assert!(!cmp_nan.passed());
+        assert!(cmp_nan.regressions.iter().any(|r| r.contains("non-finite")));
+
+        // Non-finite JSON literal (1e400 -> f64::INFINITY) must fail parsing.
+        let bad_json = baseline.to_json().replace("0.085", "1e400");
+        let parse_err = GpuSnapshotReport::from_json(&bad_json).unwrap_err();
+        assert!(parse_err.contains("non-finite"), "got: {parse_err}");
     }
 
     #[test]

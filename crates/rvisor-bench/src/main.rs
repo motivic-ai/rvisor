@@ -1371,7 +1371,7 @@ fn cmd_gpu_snapshot(args: &[String]) {
         print!("{}", report.render_table());
     }
 
-    let mut exit_code = 0;
+    let mut compare_passed = true;
     if let Some(ref path) = compare {
         let raw = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -1404,25 +1404,43 @@ fn cmd_gpu_snapshot(args: &[String]) {
                 "gpu-snapshot baseline regression detected: {}",
                 cmp.regressions.join("; ")
             );
-            exit_code = 1;
+            compare_passed = false;
         }
     }
 
+    let (exit_code, messages) = evaluate_gpu_snapshot_exit_code(&report, &cfg, compare_passed);
+    for msg in messages {
+        eprintln!("{msg}");
+    }
+    if exit_code != 0 {
+        process::exit(exit_code);
+    }
+}
+
+fn evaluate_gpu_snapshot_exit_code(
+    report: &GpuSnapshotReport,
+    cfg: &GpuSnapshotConfig,
+    compare_passed: bool,
+) -> (i32, Vec<String>) {
+    let mut exit_code = if compare_passed { 0 } else { 1 };
+    let mut messages = Vec::new();
+
     if let Err(errs) = report.validate_invariants() {
-        eprintln!("gpu-snapshot invariant check failed: {}", errs.join("; "));
+        messages.push(format!(
+            "gpu-snapshot invariant check failed: {}",
+            errs.join("; ")
+        ));
         exit_code = 1;
     }
 
     if !cfg.self_test && !cfg.allow_unavailable && report.has_unavailable() {
-        eprintln!(
-            "gpu-snapshot native prerequisites unavailable (pass --allow-unavailable for truthful N/A report or --self-test for offline verification)"
+        messages.push(
+            "gpu-snapshot native prerequisites unavailable (pass --allow-unavailable for truthful N/A report or --self-test for offline verification)".to_owned(),
         );
         exit_code = 1;
     }
 
-    if exit_code != 0 {
-        process::exit(exit_code);
-    }
+    (exit_code, messages)
 }
 
 fn main() {
@@ -1700,5 +1718,30 @@ mod tests {
             parse_gpu_snapshot_args(&s(&["gpu-snapshot", "-h"])).unwrap(),
             GpuSnapshotCliAction::Help
         );
+    }
+
+    #[test]
+    fn gpu_snapshot_runtime_error_exits_nonzero_even_with_allow_unavailable() {
+        let mut cfg = GpuSnapshotConfig {
+            self_test: true,
+            vram_sizes: vec![64 * 1024 * 1024],
+            runs: 1,
+            allow_unavailable: true,
+            ..GpuSnapshotConfig::default()
+        };
+        let mut report = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+        cfg.self_test = false;
+
+        // Pure unavailable (no runtime error) is excused by `--allow-unavailable`.
+        report.live_snapshot_resume[0].unavailable_reason =
+            Some("no NVIDIA GPU detected".to_owned());
+        let (code_unavail, _) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
+        assert_eq!(code_unavail, 0);
+
+        // A runtime error MUST fail invariants and exit non-zero even under `--allow-unavailable`.
+        report.uvm_pre_lock_refusal.error = Some("broker exited early with status 1".to_owned());
+        let (code_err, msgs) = evaluate_gpu_snapshot_exit_code(&report, &cfg, true);
+        assert_eq!(code_err, 1);
+        assert!(msgs.iter().any(|m| m.contains("invariant check failed")));
     }
 }

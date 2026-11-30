@@ -176,6 +176,7 @@ pub struct GpuDrainSummary {
     pub checkpointable_hard_killed: usize,
     pub non_checkpointable_jobs: usize,
     pub non_checkpointable_terminated: usize,
+    pub non_checkpointable_hard_killed: usize,
     pub pre_lock_refusals: usize,
     pub gpu_vram_mib_per_job: u64,
     pub checkpointable_p50_ms: f64,
@@ -311,9 +312,10 @@ impl DrainReport {
                 gpu.checkpointable_max_ms,
             ));
             out.push_str(&format!(
-                "  gpu_non_ckpt        : {} jobs (terminated={}, pre_lock_refusals={}, p50={:.2} ms, max={:.2} ms)\n",
+                "  gpu_non_ckpt        : {} jobs (terminated={}, hard_killed={}, pre_lock_refusals={}, p50={:.2} ms, max={:.2} ms)\n",
                 gpu.non_checkpointable_jobs,
                 gpu.non_checkpointable_terminated,
+                gpu.non_checkpointable_hard_killed,
                 gpu.pre_lock_refusals,
                 gpu.non_checkpointable_p50_ms,
                 gpu.non_checkpointable_max_ms,
@@ -338,12 +340,13 @@ impl DrainReport {
         let gpu_json = match &self.gpu_drain {
             None => String::new(),
             Some(gpu) => format!(
-                ",\"gpu_drain\":{{\"checkpointable_jobs\":{},\"checkpointable_moved\":{},\"checkpointable_hard_killed\":{},\"non_checkpointable_jobs\":{},\"non_checkpointable_terminated\":{},\"pre_lock_refusals\":{},\"gpu_vram_mib_per_job\":{},\"checkpointable_p50_ms\":{:.3},\"checkpointable_p95_ms\":{:.3},\"checkpointable_max_ms\":{:.3},\"non_checkpointable_p50_ms\":{:.3},\"non_checkpointable_max_ms\":{:.3}}}",
+                ",\"gpu_drain\":{{\"checkpointable_jobs\":{},\"checkpointable_moved\":{},\"checkpointable_hard_killed\":{},\"non_checkpointable_jobs\":{},\"non_checkpointable_terminated\":{},\"non_checkpointable_hard_killed\":{},\"pre_lock_refusals\":{},\"gpu_vram_mib_per_job\":{},\"checkpointable_p50_ms\":{:.3},\"checkpointable_p95_ms\":{:.3},\"checkpointable_max_ms\":{:.3},\"non_checkpointable_p50_ms\":{:.3},\"non_checkpointable_max_ms\":{:.3}}}",
                 gpu.checkpointable_jobs,
                 gpu.checkpointable_moved,
                 gpu.checkpointable_hard_killed,
                 gpu.non_checkpointable_jobs,
                 gpu.non_checkpointable_terminated,
+                gpu.non_checkpointable_hard_killed,
                 gpu.pre_lock_refusals,
                 gpu.gpu_vram_mib_per_job,
                 gpu.checkpointable_p50_ms,
@@ -440,7 +443,8 @@ pub fn run_drain_scoreboard(cfg: &DrainConfig) -> Result<DrainReport, String> {
     }
     let total_gpu_jobs = cfg
         .gpu_checkpointable_jobs
-        .saturating_add(cfg.gpu_non_checkpointable_jobs);
+        .checked_add(cfg.gpu_non_checkpointable_jobs)
+        .ok_or_else(|| "total GPU drain job count overflows usize".to_owned())?;
     if cfg.jobs == 0 && total_gpu_jobs == 0 {
         return Err("drain --jobs must be at least 1".to_owned());
     }
@@ -470,7 +474,8 @@ enum SimJobKind {
 fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
     let total_gpu_jobs = cfg
         .gpu_checkpointable_jobs
-        .saturating_add(cfg.gpu_non_checkpointable_jobs);
+        .checked_add(cfg.gpu_non_checkpointable_jobs)
+        .ok_or_else(|| "total GPU drain job count overflows usize".to_owned())?;
     let total_jobs = cfg
         .jobs
         .checked_add(total_gpu_jobs)
@@ -587,6 +592,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
     let mut checkpointable_moved = 0usize;
     let mut checkpointable_hard_killed = 0usize;
     let mut non_checkpointable_terminated = 0usize;
+    let mut non_checkpointable_hard_killed = 0usize;
     let mut pre_lock_refusals = 0usize;
     let mut max_sim_gpu_ms: f64 = 0.0;
 
@@ -677,6 +683,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
                     if matches!(reason, ExitReason::Killed) || sim_ms > cfg.notice_window_ms as f64
                     {
                         hard_kills += 1;
+                        non_checkpointable_hard_killed += 1;
                     } else {
                         graceful_terminates += 1;
                         non_checkpointable_terminated += 1;
@@ -703,6 +710,7 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
             checkpointable_hard_killed,
             non_checkpointable_jobs: cfg.gpu_non_checkpointable_jobs,
             non_checkpointable_terminated,
+            non_checkpointable_hard_killed,
             pre_lock_refusals,
             gpu_vram_mib_per_job: cfg.gpu_vram_mib,
             checkpointable_p50_ms: percentile(&gpu_ckpt_ms, 50.0),

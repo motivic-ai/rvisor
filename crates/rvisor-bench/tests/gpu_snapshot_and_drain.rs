@@ -323,3 +323,74 @@ fn drain_cli_with_gpu_flag_prints_gpu_row() {
     assert!(stdout.contains("GPU Sandbox Drain"));
     assert!(stdout.contains("pre_lock_refusals=2"));
 }
+
+#[test]
+fn drain_sim_zero_notice_window_accounts_non_checkpointable_hard_kills_and_overflow_errors() {
+    let cfg = DrainConfig {
+        sim: true,
+        jobs: 2,
+        gpu_checkpointable_jobs: 1,
+        gpu_non_checkpointable_jobs: 2,
+        gpu_vram_mib: 64,
+        gpu_checkpoint_bw_mib_s: 2048,
+        notice_window_ms: 0,
+        ..DrainConfig::default()
+    };
+    let report = run_drain_scoreboard(&cfg).expect("zero notice window drain");
+    assert!(report.is_complete());
+    assert!(!report.within_notice_budget());
+    assert_eq!(report.hard_kills, 3);
+
+    let gpu = report.gpu_drain.as_ref().expect("gpu_drain present");
+    assert_eq!(gpu.checkpointable_moved, 0);
+    assert_eq!(gpu.checkpointable_hard_killed, 1);
+    assert_eq!(gpu.non_checkpointable_terminated, 0);
+    assert_eq!(gpu.non_checkpointable_hard_killed, 2);
+    assert_eq!(gpu.pre_lock_refusals, 2);
+
+    let table = report.format_table();
+    assert!(table.contains("hard_killed=2, pre_lock_refusals=2"));
+    let json = report.format_json();
+    assert!(json.contains("\"non_checkpointable_hard_killed\":2"));
+
+    let overflow_cfg = DrainConfig {
+        sim: true,
+        jobs: 1,
+        gpu_checkpointable_jobs: usize::MAX,
+        gpu_non_checkpointable_jobs: 1,
+        ..DrainConfig::default()
+    };
+    let err = run_drain_scoreboard(&overflow_cfg).unwrap_err();
+    assert!(err.contains("overflows"), "got: {err}");
+}
+
+#[test]
+fn gpu_snapshot_runtime_error_fails_invariants_and_renders_distinct_from_unavailable() {
+    let cfg = GpuSnapshotConfig {
+        self_test: true,
+        vram_sizes: vec![64 * 1024 * 1024],
+        runs: 1,
+        allow_unavailable: true,
+        ..GpuSnapshotConfig::default()
+    };
+    let mut report = run_gpu_snapshot_scoreboard(&cfg).expect("self-test report");
+    report.live_snapshot_resume[0].unavailable_reason = Some("no NVIDIA GPU detected".to_owned());
+    report.zero_checkpoint_handover.error =
+        Some("missing/invalid probe telemetry key `broker_epoch_after`".to_owned());
+
+    assert!(report.has_unavailable());
+    assert!(report.has_errors());
+    let errs = report.validate_invariants().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("zero_checkpoint_handover: runtime error"))
+    );
+
+    let table = report.render_table();
+    assert!(table.contains("N/A (unavailable): no NVIDIA GPU detected"));
+    assert!(table.contains("ERROR: missing/invalid probe telemetry key `broker_epoch_after`"));
+
+    let roundtrip = GpuSnapshotReport::from_json(&report.to_json()).expect("roundtrip json");
+    assert!(roundtrip.has_errors());
+    assert!(roundtrip.validate_invariants().is_err());
+}
