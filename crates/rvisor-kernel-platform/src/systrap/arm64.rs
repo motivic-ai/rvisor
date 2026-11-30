@@ -120,7 +120,8 @@ use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS, SIGTRAP,
+    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS,
+    SIGTRAP,
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, Timespec};
 use rvisor_kernel_arch::arm64::{
@@ -400,6 +401,9 @@ const _: () = {
     assert!(SIGFPE > SIGBUS);
     assert!(SIGBUS > SIGTRAP);
     assert!(SIGTRAP > SIGILL);
+    // Stub SIGSEGV handler checks `(si_code - 1) as u32 <= 1` to accept only SEGV_MAPERR|SEGV_ACCERR.
+    assert!(SEGV_MAPERR == 1);
+    assert!(SEGV_ACCERR == 2);
     assert!(
         GUEST_MASK_H0 | (GUEST_MASK_H1 << 16) | (GUEST_MASK_H2 << 32) | (GUEST_MASK_H3 << 48)
             == GUEST_BLOCKED_SIGMASK
@@ -1638,16 +1642,19 @@ global_asm!(
     "str w13, [x20, #{OFF_SIG_EXIT_KIND}]",
     "b .Lst_arm64_sig_publish_exit",
 
-    // 2. SIGSEGV (11): user-sent / non-kernel SIGSEGV (`si_code <= 0`, e.g. SI_USER / SI_TKILL)
-    //    is ALWAYS `EXIT_SIGNAL` — ignore any stale `thread.fault_code` ESR record left behind
-    //    by Linux arm64 `setup_sigframe` from an earlier trap.
-    //    Hardware faults (`si_code > 0`, e.g. SEGV_MAPERR / SEGV_ACCERR) extract `ESR_MAGIC`
-    //    (0x4553_5201) from `ucontext.__reserved` and report `EXIT_FAULT`.
+    // 2. SIGSEGV (11): only address/protection page faults (`SEGV_MAPERR` = 1 or
+    //    `SEGV_ACCERR` = 2) extract `ESR_MAGIC` (0x4553_5201) from `ucontext.__reserved`
+    //    and report `EXIT_FAULT`. Every other `si_code` — user-sent (`SI_USER <= 0`,
+    //    `SI_TKILL`) as well as non-page-fault kernel SIGSEGV (`SI_KERNEL` = 0x80,
+    //    `SEGV_PKUERR`, `SEGV_MTEAERR`, `SEGV_MTESERR`) — is ALWAYS `EXIT_SIGNAL`,
+    //    ignoring any stale `thread.fault_code` ESR record left behind by Linux arm64
+    //    `setup_sigframe` from an earlier trap.
     ".Lst_arm64_sig_not_sys:",
     "cmp w24, #11",
     "b.ne .Lst_arm64_sig_not_segv",
-    "cmp w9, #0",                           // w9 still holds si_code
-    "b.le .Lst_arm64_sig_other",
+    "sub w10, w9, #1",                      // w9 holds si_code; SEGV_MAPERR(1)->0, SEGV_ACCERR(2)->1
+    "cmp w10, #1",                          // unsigned > 1 rejects <= 0 and >= 3
+    "b.hi .Lst_arm64_sig_other",
     "add x10, x22, #{UC_RESERVED}",
     "mov x11, #0",
     "movz w12, #0x5201",
@@ -2549,15 +2556,24 @@ fn monotonic_nanos() -> u64 {
 }
 
 /// Decode arm64 `ESR_EL1` (`ESR_MAGIC` signal context) into precise [`Access`].
+///
+/// Matches Linux `arch/arm64/mm/fault.c::is_write_abort`: Data Abort (`EC = 0x24`)
+/// reports [`Access::WRITE`] only when `WnR` (bit 6) is set and `CM` (bit 8, cache
+/// maintenance) is clear. On ARMv8, EL0 cache-maintenance instructions (`DC CVAU`,
+/// `DC CVAC`, `DC CIVAC`, `DC CVAP`) set both `WnR = 1` and `CM = 1` even though
+/// they only require read permission, whereas `DC ZVA` sets `WnR = 1, CM = 0` and
+/// remains [`Access::WRITE`].
 #[inline]
 fn decode_arm64_esr(esr: u64) -> Access {
+    const ESR_ELX_WNR: u64 = 1 << 6;
+    const ESR_ELX_CM: u64 = 1 << 8;
     let ec = (esr >> 26) & 0x3f;
     match ec {
         // Instruction Abort from a lower Exception level (EL0).
         0x20 => Access::EXEC,
-        // Data Abort from a lower Exception level (EL0); bit 6 = WnR.
+        // Data Abort from a lower Exception level (EL0).
         0x24 => {
-            if ((esr >> 6) & 1) != 0 {
+            if (esr & ESR_ELX_WNR) != 0 && (esr & ESR_ELX_CM) == 0 {
                 Access::WRITE
             } else {
                 Access::READ
@@ -6763,6 +6779,10 @@ mod tests {
         assert_eq!(decode_arm64_esr(0x20u64 << 26), Access::EXEC);
         assert_eq!(decode_arm64_esr(0x9200_0007), Access::READ);
         assert_eq!(decode_arm64_esr(0x9200_0047), Access::WRITE);
+        // Cache maintenance (`CM = 1` bit 8) with `WnR = 1` bit 6 (e.g. `DC CVAU`,
+        // `DC CVAC`, `DC CIVAC`) is a read abort per Linux `is_write_abort`.
+        assert_eq!(decode_arm64_esr(0x9200_0147), Access::READ);
+        assert_eq!(decode_arm64_esr(0x9200_0107), Access::READ);
         assert_eq!(decode_arm64_esr(0), Access::UNKNOWN);
         assert_eq!(decode_arm64_esr(0x22u64 << 26), Access::UNKNOWN);
     }
