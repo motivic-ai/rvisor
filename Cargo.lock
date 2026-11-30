@@ -1512,6 +1512,7 @@ dependencies = [
  "rustix",
  "rvisor-blob",
  "rvisor-image",
+ "rvisor-infra-ami",
  "rvisor-infra-api",
  "rvisor-infra-log",
  "rvisor-infra-registry",
