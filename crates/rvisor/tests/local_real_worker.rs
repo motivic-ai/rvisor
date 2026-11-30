@@ -200,17 +200,15 @@ fn local_smoke_real_worker_boots_guest_and_sigterm_exits_zero() {
     );
 }
 
-#[test]
-fn local_up_real_worker_sigterm_reaps_running_wardens() {
-    let Some(bin_dir) = real_bin_dir() else {
-        return;
-    };
-    let tmp = TempDir::new("up");
+type StackEnv = std::collections::BTreeMap<String, String>;
+
+/// `rvisor local up --worker real` in `tmp`, with the `KEY=value` lines of its banner.
+fn local_up_real(bin_dir: &Path, tmp: &TempDir) -> (ChildGuard, StackEnv) {
     let env_file = tmp.0.join("stack.env");
     let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .args(["local", "up", "--mode", "real", "--worker", "real"])
         .arg("--bin-dir")
-        .arg(&bin_dir)
+        .arg(bin_dir)
         .arg("--state-dir")
         .arg(tmp.0.join("state"))
         .arg("--env-file")
@@ -222,10 +220,9 @@ fn local_up_real_worker_sigterm_reaps_running_wardens() {
         .spawn()
         .expect("spawn rvisor local up");
     let stdout = child.stdout.take().expect("stdout");
-    let mut guard = ChildGuard(Some(child));
-    let rvisor_pid = guard.0.as_ref().unwrap().id();
+    let guard = ChildGuard(Some(child));
 
-    let mut env = std::collections::BTreeMap::new();
+    let mut env = StackEnv::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.expect("read banner");
         if let Some((k, v)) = line.split_once('=') {
@@ -246,7 +243,10 @@ fn local_up_real_worker_sigterm_reaps_running_wardens() {
             "{key} missing from env file: {env_text}"
         );
     }
+    (guard, env)
+}
 
+fn create_running_guest(env: &StackEnv) {
     let created = Command::new(env!("CARGO_BIN_EXE_rvisor"))
         .env("RVISOR_API_URL", &env["RVISOR_API_URL"])
         .args(["--json", "create", "--wait"])
@@ -260,6 +260,35 @@ fn local_up_real_worker_sigterm_reaps_running_wardens() {
         .ok()
         .and_then(|v| v.as_object()?.get("state")?.as_str().map(str::to_owned));
     assert_eq!(state.as_deref(), Some("running"), "{created_text}");
+}
+
+/// Issue 393: the scheduler never renews the worker's lease, so a stack on the default 30 s lease
+/// stops placing creates 25 s after it starts.
+#[test]
+fn local_up_real_worker_places_a_create_after_the_default_lease() {
+    if std::env::var_os("RVISOR_REQUIRE_REAL_WORKER").is_none() {
+        eprintln!("skipping: takes 31 s; runs with RVISOR_REQUIRE_REAL_WORKER=1");
+        return;
+    }
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let tmp = TempDir::new("lease");
+    let (_guard, env) = local_up_real(&bin_dir, &tmp);
+    create_running_guest(&env);
+    thread::sleep(Duration::from_secs(31));
+    create_running_guest(&env);
+}
+
+#[test]
+fn local_up_real_worker_sigterm_reaps_running_wardens() {
+    let Some(bin_dir) = real_bin_dir() else {
+        return;
+    };
+    let tmp = TempDir::new("up");
+    let (mut guard, env) = local_up_real(&bin_dir, &tmp);
+    let rvisor_pid = guard.0.as_ref().unwrap().id();
+    create_running_guest(&env);
 
     let tree = descendants(rvisor_pid);
     let wardens = tree

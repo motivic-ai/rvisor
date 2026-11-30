@@ -1442,6 +1442,24 @@ fn argv0_dispatch_addr_file_boot_error_and_hard_kill_fallback() {
         WorkerMessage::SpawnReadyEvent(ev)
             if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
     ));
+    // The failed spawn also ends in a durable exit record.
+    let (exit_hdr, exit) = read_worker_frame(&mut conn);
+    let WorkerMessage::ExitReport(exit) = exit else {
+        panic!("expected the failed spawn's ExitReport, got {exit:?}");
+    };
+    assert_eq!(
+        (exit.record.reason, exit.record.exit_code),
+        (ExitReason::Failed, 77)
+    );
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::ExitAck {
+            job_id: exit.record.job_id,
+            attempt: exit.record.attempt,
+            epoch: exit.record.epoch,
+        },
+        exit_hdr.correlation_id,
+    );
 
     // Capacity must have been released after startup failure.
     write_worker_msg(
@@ -1832,17 +1850,39 @@ fn restart_idempotency_for_exited_and_failed_requests_before_deadline() {
             }),
             811,
         );
-        let (_, retry_admit) = read_worker_frame(&mut conn2);
-        assert!(matches!(
-            retry_admit,
-            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
-        ));
-        let (_, retry_failed) = read_worker_frame(&mut conn2);
-        assert!(matches!(
-            retry_failed,
-            WorkerMessage::SpawnReadyEvent(ev)
-                if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. })
-        ));
+        // The first session never acked the failed spawn's exit: the restarted worker
+        // redelivers it from its journal, in any order with the replay.
+        let (mut admitted, mut replayed, mut redelivered) = (false, false, false);
+        while !admitted || !replayed || !redelivered {
+            let (hdr, msg) = read_worker_frame(&mut conn2);
+            match msg {
+                WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted => {
+                    admitted = true;
+                }
+                WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(ev.outcome, ReadyOutcome::Failed { code: 77, .. }) =>
+                {
+                    replayed = true;
+                }
+                WorkerMessage::ExitReport(rep) => {
+                    assert_eq!(
+                        (rep.record.reason, rep.record.exit_code),
+                        (ExitReason::Failed, 77)
+                    );
+                    write_worker_msg(
+                        &mut conn2,
+                        &WorkerMessage::ExitAck {
+                            job_id: rep.record.job_id,
+                            attempt: rep.record.attempt,
+                            epoch: rep.record.epoch,
+                        },
+                        hdr.correlation_id,
+                    );
+                    redelivered = true;
+                }
+                other => panic!("unexpected frame after restart: {other:?}"),
+            }
+        }
         assert_eq!(
             launch_count(&blob_dir, 2),
             1,

@@ -44,6 +44,7 @@ RUNS = {
     "rvisor-infra-edge": {"rvisor-infra-api"},
     "rvisor-infra-scheduler": {"rvisor-warden", "rvisor-worker"},
     "rvisor-sdk": {"rvisor-infra-api"},
+    "rvisor-worker": {"rvisor-infra-api", "rvisor-infra-scheduler"},
     "rvisor-worker-data": {"rvisor-warden-data"},
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
