@@ -13,6 +13,7 @@
 
 pub mod admission_policy;
 pub mod batch;
+pub mod blackout;
 pub mod bursting;
 pub mod filter;
 pub mod hook_chain;
@@ -38,6 +39,10 @@ pub use batch::{
     DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
     MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
     effective_batch_room_shards,
+};
+pub use blackout::{
+    BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,
+    BlackoutStats, RegionBlackoutCoordinator, RegionPeerConfig, ReplicationGroup,
 };
 pub use bursting::{
     BPS_SCALE, ConstraintError, DEFAULT_DISK_MIB, DEFAULT_MAX_OBSERVATIONS, EqPeakHoldEstimator,
