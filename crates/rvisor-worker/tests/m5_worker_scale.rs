@@ -135,11 +135,17 @@ fn m5_warden_helper_mode() {
         return;
     }
     let helper_start = Instant::now();
-    let server = WardenControlServer::bind(&sock_path).expect("bind WardenControlServer");
 
-    // Record pid on start so pool zero-leak tests can inspect process survival.
-    let pid_log = blob_dir.join(format!("pid-{}.txt", std::process::id()));
-    let _ = fs::write(&pid_log, format!("{}\n", std::process::id()));
+    // Record pid atomically before binding the control socket so pool readiness waits
+    // (`WardenPool::wait_until_ready`) never race with pid file discovery.
+    let pid = std::process::id();
+    let pid_tmp = blob_dir.join(format!(".pid-{pid}.tmp"));
+    let pid_log = blob_dir.join(format!("pid-{pid}.txt"));
+    if fs::write(&pid_tmp, format!("{pid}\n")).is_ok() {
+        let _ = fs::rename(&pid_tmp, &pid_log);
+    }
+
+    let server = WardenControlServer::bind(&sock_path).expect("bind WardenControlServer");
 
     let start = match server.recv_command_timeout(Duration::from_secs(20)) {
         Ok(Some(ControlCommand::StartColdBoot(s))) => s,
