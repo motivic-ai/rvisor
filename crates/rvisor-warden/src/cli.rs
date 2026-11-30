@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use rvisor_protocol::{
     BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION,
 };
+use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
@@ -148,6 +149,7 @@ where
 {
     let mut iter = args.into_iter().map(Into::into).peekable();
 
+    let mut job_dir: Option<PathBuf> = None;
     let mut control_socket: Option<PathBuf> = None;
     let mut blob_dir: Option<PathBuf> = None;
     let mut exit_journal: Option<PathBuf> = None;
@@ -180,6 +182,11 @@ where
                 "-h" | "--help" => return Ok(WardenCommand::Help),
                 "-V" | "--version" => return Ok(WardenCommand::Version),
                 "--wire-version" => return Ok(WardenCommand::WireVersion),
+                "--job-dir" => {
+                    let val = take_path_value("--job-dir", iter.next())?;
+                    set_once(&mut job_dir, "--job-dir", val)?;
+                    continue;
+                }
                 "--control-socket" => {
                     let val = take_path_value("--control-socket", iter.next())?;
                     set_once(&mut control_socket, "--control-socket", val)?;
@@ -273,7 +280,9 @@ where
             }
         }
 
-        if let Some(val) = split_flag_equals(&arg, "--control-socket=") {
+        if let Some(val) = split_flag_equals(&arg, "--job-dir=") {
+            set_once(&mut job_dir, "--job-dir", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--control-socket=") {
             set_once(&mut control_socket, "--control-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--blob-dir=") {
             set_once(&mut blob_dir, "--blob-dir", val)?;
@@ -329,8 +338,10 @@ where
         );
     }
 
-    let has_control_flags =
-        control_socket.is_some() || blob_dir.is_some() || exit_journal.is_some();
+    let has_control_flags = job_dir.is_some()
+        || control_socket.is_some()
+        || blob_dir.is_some()
+        || exit_journal.is_some();
     let platform = match platform {
         None => PlatformBackend::Auto,
         Some(name) => PlatformBackend::parse(&name.to_string_lossy())
@@ -347,6 +358,7 @@ where
 
     if let Some(image) = image {
         if run_elf.is_some()
+            || job_dir.is_some()
             || control_socket.is_some()
             || exit_journal.is_some()
             || rootfs.is_some()
@@ -354,7 +366,7 @@ where
             || tty.is_some()
         {
             return Err(
-                "`--image` cannot be combined with `--run`, `--rootfs`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
                     .into(),
             );
         }
@@ -396,7 +408,7 @@ where
     if let Some(elf_path) = run_elf {
         if has_control_flags || pager_socket.is_some() {
             return Err(
-                "`--run` cannot be combined with `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
+                "`--run` cannot be combined with `--job-dir`, `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
                     .into(),
             );
         }
@@ -465,9 +477,19 @@ where
 
     if !has_control_flags {
         return Err(
-            "missing required mode: pass `--control-socket <path> --blob-dir <dir> --exit-journal <path>` or `--run <elf-path>`"
+            "missing required mode: pass `--job-dir <dir> --blob-dir <dir>` (or `--control-socket <path> --blob-dir <dir> --exit-journal <path>`) or `--run <elf-path>`"
                 .into(),
         );
+    }
+
+    if let Some(dir) = job_dir {
+        let layout = WardenJobDir::new(dir);
+        if control_socket.is_none() {
+            control_socket = Some(layout.control_socket_path());
+        }
+        if exit_journal.is_none() {
+            exit_journal = Some(layout.exit_journal_path());
+        }
     }
 
     let mut missing = Vec::new();
@@ -594,11 +616,12 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
      rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
+     --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -610,7 +633,7 @@ pub fn usage_text() -> &'static str {
 
 /// Version banner printed for `--version`.
 pub fn version_text() -> String {
-    format!("rvisor-warden {}", env!("CARGO_PKG_VERSION"))
+    format!("rvisor-warden {WARDEN_BINARY_VERSION_TAG}")
 }
 
 /// Wire protocol version line printed for `--wire-version`.
@@ -1142,6 +1165,55 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_job_dir_defaults_and_overrides() {
+        let cmd = parse_args([
+            "--job-dir",
+            "/run/rvisor/jobs/0001-000000000000002a",
+            "--blob-dir",
+            "/var/lib/rvisor/blobs",
+        ])
+        .unwrap();
+        assert_eq!(
+            cmd,
+            WardenCommand::ControlSocket(ControlSocketArgs {
+                control_socket: PathBuf::from("/run/rvisor/jobs/0001-000000000000002a/warden.sock"),
+                blob_dir: PathBuf::from("/var/lib/rvisor/blobs"),
+                exit_journal: PathBuf::from("/run/rvisor/jobs/0001-000000000000002a/exit.journal"),
+                pager_socket: None,
+                platform: PlatformBackend::Auto,
+                nic_socket: None,
+                data_socket: None,
+                data_worker_socket: None,
+                data_namespace: None,
+                gpus: None,
+            })
+        );
+
+        let overridden = parse_args([
+            "--job-dir=/run/rvisor/jobs/0001-000000000000002a",
+            "--control-socket=/custom/ctrl.sock",
+            "--exit-journal=/custom/exit.journal",
+            "--blob-dir=/var/lib/rvisor/blobs",
+        ])
+        .unwrap();
+        let WardenCommand::ControlSocket(args) = overridden else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(args.control_socket, PathBuf::from("/custom/ctrl.sock"));
+        assert_eq!(args.exit_journal, PathBuf::from("/custom/exit.journal"));
+
+        // --job-dir without --blob-dir fails; combining with --run or --image fails.
+        assert!(parse_args(["--job-dir", "/tmp/job"]).is_err());
+        assert!(parse_args(["--job-dir", "/tmp/job", "--run", "/bin/a"]).is_err());
+        assert!(parse_args(["--job-dir", "/tmp/a", "--job-dir", "/tmp/b"]).is_err());
+    }
+
+    #[test]
+    fn version_text_uses_monotonic_vn_tag() {
+        assert_eq!(version_text(), "rvisor-warden v1");
     }
 
     #[test]
