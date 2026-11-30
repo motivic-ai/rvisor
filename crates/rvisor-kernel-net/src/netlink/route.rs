@@ -1,19 +1,25 @@
-//! `NETLINK_ROUTE` message handlers (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`).
+//! `NETLINK_ROUTE` message handlers (`RTM_*LINK`, `RTM_*ADDR`, `RTM_*ROUTE`, `RTM_*RULE`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, net_errno};
-use crate::iface::{Interface, InterfaceAddr, InterfaceTable, RouteEntry};
+use crate::iface::{
+    FibRuleEntry, IFA_F_PERMANENT, Interface, InterfaceAddr, InterfaceTable, RT_SCOPE_UNIVERSE,
+    RT_TABLE_MAIN, RTPROT_BOOT, RouteEntry, mask_ip_prefix,
+};
 use crate::netlink::wire::{
-    FR_ACT_TO_TBL, FRA_PRIORITY, FRA_TABLE, IFA_ADDRESS, IFA_FLAGS, IFA_LABEL, IFA_LOCAL,
-    IFLA_ADDRESS, IFLA_BROADCAST, IFLA_IFNAME, IFLA_MTU, IFLA_OPERSTATE, IFLA_TXQLEN, IfAddrMsg,
-    IfInfoMsg, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_ROOT, NLMSG_DONE, NLMSG_ERROR,
-    NLMSG_MIN_TYPE, NetlinkMsgBuilder, NlMsgErr, NlMsgHeader, ParsedNetlinkMsg, RTA_DST,
-    RTA_GATEWAY, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_TABLE, RTM_DELLINK, RTM_F_CLONED,
+    FR_ACT_TO_TBL, FRA_DST, FRA_PRIORITY, FRA_SRC, FRA_TABLE, IFA_ADDRESS, IFA_FLAGS, IFA_LABEL,
+    IFA_LOCAL, IFLA_ADDRESS, IFLA_BROADCAST, IFLA_IFNAME, IFLA_MTU, IFLA_OPERSTATE, IFLA_TXQLEN,
+    IfAddrMsg, IfInfoMsg, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_MULTI,
+    NLM_F_REPLACE, NLM_F_ROOT, NLMSG_DONE, NLMSG_ERROR, NLMSG_MIN_TYPE, NetlinkMsgBuilder,
+    NlMsgErr, NlMsgHeader, ParsedNetlinkMsg, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PREFSRC,
+    RTA_PRIORITY, RTA_TABLE, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_DELRULE, RTM_F_CLONED,
     RTM_GETADDR, RTM_GETLINK, RTM_GETROUTE, RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
-    RTM_NEWRULE, RTM_SETLINK, RTMGRP_LINK, RtMsg, parse_rtattrs,
+    RTM_NEWRULE, RTM_SETLINK, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR,
+    RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTN_BLACKHOLE, RTN_MAX, RTN_NAT, RTN_PROHIBIT, RTN_THROW,
+    RTN_UNICAST, RTN_UNREACHABLE, RTN_UNSPEC, RTN_XRESOLVE, RTNH_F_ONLINK, RtMsg, parse_rtattrs,
 };
 
 /// Maximum bytes packed into a single multi-part response datagram before splitting.
@@ -71,6 +77,12 @@ pub fn dispatch_route_message_with_broadcasts(
                 responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
             }
         }
+        RTM_NEWADDR => {
+            handle_newaddr(hdr, req.payload, port_id, ifaces, responses, broadcasts);
+        }
+        RTM_DELADDR => {
+            handle_deladdr(hdr, req.payload, port_id, ifaces, responses, broadcasts);
+        }
         RTM_GETROUTE => {
             if is_dump {
                 handle_getroute_dump(hdr, req.payload, port_id, ifaces, responses);
@@ -78,8 +90,20 @@ pub fn dispatch_route_message_with_broadcasts(
                 handle_getroute_single(hdr, req.payload, port_id, ifaces, responses);
             }
         }
+        RTM_NEWROUTE => {
+            handle_newroute(hdr, req.payload, port_id, ifaces, responses, broadcasts);
+        }
+        RTM_DELROUTE => {
+            handle_delroute(hdr, req.payload, port_id, ifaces, responses, broadcasts);
+        }
         RTM_GETRULE if is_dump => {
-            handle_getrule_dump(hdr, req.payload, port_id, responses);
+            handle_getrule_dump(hdr, req.payload, port_id, ifaces, responses);
+        }
+        RTM_NEWRULE => {
+            handle_newrule(hdr, req.payload, port_id, ifaces, responses);
+        }
+        RTM_DELRULE => {
+            handle_delrule(hdr, req.payload, port_id, ifaces, responses);
         }
         _ => {
             responses.push(build_error_msg(hdr, port_id, -net_errno::EOPNOTSUPP.raw()));
@@ -94,8 +118,8 @@ fn handle_getlink_dump(
     responses: &mut Vec<Vec<u8>>,
 ) {
     let mut batch = Vec::new();
-    for iface in ifaces.interfaces() {
-        let msg = encode_newlink(iface, NLM_F_MULTI, req.nlmsg_seq, port_id);
+    for iface in ifaces.nl_interfaces() {
+        let msg = encode_newlink(&iface, NLM_F_MULTI, req.nlmsg_seq, port_id);
         push_or_flush_batch(&mut batch, &msg, responses);
     }
     if !batch.is_empty() {
@@ -117,7 +141,7 @@ fn handle_getlink_single(
     };
 
     let target = if info.ifi_index > 0 {
-        ifaces.get_by_index(info.ifi_index as u32)
+        ifaces.nl_get_by_index(info.ifi_index as u32)
     } else if payload.len() > IfInfoMsg::LEN {
         let Ok(attrs) = parse_rtattrs(&payload[IfInfoMsg::LEN..]) else {
             responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
@@ -128,7 +152,7 @@ fn handle_getlink_single(
             if attr.rta_type == IFLA_IFNAME {
                 let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
                 if let Ok(name) = core::str::from_utf8(raw) {
-                    found = ifaces.get_by_name(name);
+                    found = ifaces.nl_get_by_name(name);
                 }
                 break;
             }
@@ -140,7 +164,7 @@ fn handle_getlink_single(
 
     match target {
         Some(iface) => {
-            responses.push(encode_newlink(iface, 0, req.nlmsg_seq, port_id));
+            responses.push(encode_newlink(&iface, 0, req.nlmsg_seq, port_id));
             if (req.nlmsg_flags & NLM_F_ACK) != 0 {
                 responses.push(build_error_msg(req, port_id, 0));
             }
@@ -151,13 +175,13 @@ fn handle_getlink_single(
     }
 }
 
-fn resolve_link_target<'a>(
+fn resolve_link_target(
     payload: &[u8],
-    ifaces: &'a InterfaceTable,
-) -> Result<Option<&'a Interface>, Errno> {
+    ifaces: &InterfaceTable,
+) -> Result<Option<Interface>, Errno> {
     let info = IfInfoMsg::from_bytes(payload)?;
     if info.ifi_index > 0 {
-        return Ok(ifaces.get_by_index(info.ifi_index as u32));
+        return Ok(ifaces.nl_get_by_index(info.ifi_index as u32));
     }
     if payload.len() > IfInfoMsg::LEN {
         let attrs = parse_rtattrs(&payload[IfInfoMsg::LEN..])?;
@@ -165,7 +189,7 @@ fn resolve_link_target<'a>(
             if attr.rta_type == IFLA_IFNAME {
                 let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
                 if let Ok(name) = core::str::from_utf8(raw) {
-                    return Ok(ifaces.get_by_name(name));
+                    return Ok(ifaces.nl_get_by_name(name));
                 }
                 break;
             }
@@ -182,15 +206,91 @@ fn handle_setlink(
     responses: &mut Vec<Vec<u8>>,
     broadcasts: &mut Vec<(u32, Vec<u8>)>,
 ) {
-    match resolve_link_target(payload, ifaces) {
-        Ok(Some(iface)) => {
-            broadcasts.push((RTMGRP_LINK, encode_newlink(iface, 0, 0, 0)));
+    let Ok(info) = IfInfoMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let attrs = if payload.len() > IfInfoMsg::LEN {
+        match parse_rtattrs(&payload[IfInfoMsg::LEN..]) {
+            Ok(a) => a,
+            Err(err) => {
+                responses.push(build_error_msg(req, port_id, -err.raw()));
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let ifindex = (info.ifi_index > 0).then_some(info.ifi_index as u32);
+    let mut attr_name: Option<&str> = None;
+    let mut new_mtu: Option<u32> = None;
+    let mut new_mac: Option<[u8; 6]> = None;
+
+    for attr in attrs {
+        match attr.rta_type {
+            IFLA_IFNAME => {
+                let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
+                match core::str::from_utf8(raw) {
+                    Ok(s) => attr_name = Some(s),
+                    Err(_) => {
+                        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                        return;
+                    }
+                }
+            }
+            IFLA_MTU => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
+                new_mtu = Some(u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]));
+            }
+            IFLA_ADDRESS => {
+                if attr.value.len() != 6 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
+                let mut mac = [0u8; 6];
+                mac.copy_from_slice(attr.value);
+                new_mac = Some(mac);
+            }
+            _ => {}
+        }
+    }
+
+    // When `ifi_index > 0`, `IFLA_IFNAME` is a rename request; otherwise it selects the target link.
+    let (lookup_name, new_name) = if ifindex.is_some() {
+        (None, attr_name)
+    } else {
+        (attr_name, None)
+    };
+
+    let has_change_request =
+        info.ifi_change != 0 || new_name.is_some() || new_mtu.is_some() || new_mac.is_some();
+
+    match ifaces.nl_set_link(
+        ifindex,
+        lookup_name,
+        new_name,
+        new_mtu,
+        new_mac,
+        info.ifi_flags,
+        info.ifi_change,
+    ) {
+        Ok((iface, changed)) => {
+            if changed || !has_change_request {
+                broadcasts.push((RTMGRP_LINK, encode_newlink(&iface, 0, 0, 0)));
+            }
             if (req.nlmsg_flags & NLM_F_ACK) != 0 {
                 responses.push(build_error_msg(req, port_id, 0));
             }
-        }
-        Ok(None) => {
-            responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
         }
         Err(err) => {
             responses.push(build_error_msg(req, port_id, -err.raw()));
@@ -237,17 +337,241 @@ fn handle_getaddr_dump(
     };
 
     let mut batch = Vec::new();
-    for (ifindex, addr) in ifaces.iter_addrs(family_filter) {
+    for (ifindex, addr) in ifaces.nl_addrs(family_filter) {
         if ifindex_filter != 0 && ifindex != ifindex_filter {
             continue;
         }
-        let msg = encode_newaddr(ifindex, addr, NLM_F_MULTI, req.nlmsg_seq, port_id);
+        let msg = encode_addr_msg(
+            RTM_NEWADDR,
+            ifindex,
+            &addr,
+            NLM_F_MULTI,
+            req.nlmsg_seq,
+            port_id,
+        );
         push_or_flush_batch(&mut batch, &msg, responses);
     }
     if !batch.is_empty() {
         responses.push(batch);
     }
     responses.push(build_done_msg(req.nlmsg_seq, port_id));
+}
+
+fn handle_newaddr(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+    broadcasts: &mut Vec<(u32, Vec<u8>)>,
+) {
+    let Ok(ifa) = IfAddrMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    if ifa.ifa_family != AF_INET as u8 && ifa.ifa_family != AF_INET6 as u8 {
+        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        return;
+    }
+    let Ok(attrs) = parse_rtattrs(&payload[IfAddrMsg::LEN..]) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let mut addr_attr: Option<IpAddr> = None;
+    let mut local_attr: Option<IpAddr> = None;
+    let mut label_attr: Option<String> = None;
+    let mut flags: u32 = u32::from(ifa.ifa_flags) | IFA_F_PERMANENT;
+
+    for attr in attrs {
+        match attr.rta_type {
+            IFA_ADDRESS => match parse_ip_exact(ifa.ifa_family, attr.value) {
+                Ok(ip) => addr_attr = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            IFA_LOCAL => match parse_ip_exact(ifa.ifa_family, attr.value) {
+                Ok(ip) => local_attr = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            IFA_LABEL => {
+                let raw = attr.value.split(|&b| b == 0).next().unwrap_or(&[]);
+                if let Ok(s) = core::str::from_utf8(raw) {
+                    label_attr = Some(s.to_string());
+                }
+            }
+            IFA_FLAGS if attr.value.len() >= 4 => {
+                flags = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(primary_ip) = local_attr.or(addr_attr) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    let is_v4 = ifa.ifa_family == AF_INET as u8;
+    let new_addr = InterfaceAddr {
+        addr: addr_attr.unwrap_or(primary_ip),
+        local: if is_v4 {
+            Some(local_attr.unwrap_or(primary_ip))
+        } else {
+            local_attr
+        },
+        prefix_len: ifa.ifa_prefixlen,
+        scope: ifa.ifa_scope,
+        flags,
+        label: label_attr,
+    };
+
+    let replace = (req.nlmsg_flags & NLM_F_REPLACE) != 0;
+    let excl = (req.nlmsg_flags & NLM_F_EXCL) != 0;
+
+    match ifaces.nl_add_addr(ifa.ifa_index, new_addr, replace, excl) {
+        Ok(change) => {
+            let (grp, notif_pid, notif_seq) = if is_v4 {
+                (RTMGRP_IPV4_IFADDR, port_id, req.nlmsg_seq)
+            } else {
+                (RTMGRP_IPV6_IFADDR, 0, 0)
+            };
+            broadcasts.push((
+                grp,
+                encode_addr_msg(
+                    RTM_NEWADDR,
+                    change.ifindex,
+                    &change.addr,
+                    0,
+                    notif_seq,
+                    notif_pid,
+                ),
+            ));
+
+            if let Some((prefix_route, had_other)) = change.prefix_route {
+                let route_grp = if is_v4 {
+                    RTMGRP_IPV4_ROUTE
+                } else {
+                    RTMGRP_IPV6_ROUTE
+                };
+                let route_flags = if had_other {
+                    NLM_F_CREATE
+                } else {
+                    NLM_F_EXCL | NLM_F_CREATE
+                };
+                broadcasts.push((
+                    route_grp,
+                    encode_route_msg(RTM_NEWROUTE, &prefix_route, route_flags, 0, 0),
+                ));
+            }
+
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
+}
+
+fn handle_deladdr(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+    broadcasts: &mut Vec<(u32, Vec<u8>)>,
+) {
+    let Ok(ifa) = IfAddrMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    if ifa.ifa_family != AF_INET as u8 && ifa.ifa_family != AF_INET6 as u8 {
+        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        return;
+    }
+    let Ok(attrs) = parse_rtattrs(&payload[IfAddrMsg::LEN..]) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let mut addr_attr: Option<IpAddr> = None;
+    let mut local_attr: Option<IpAddr> = None;
+    for attr in attrs {
+        match attr.rta_type {
+            IFA_ADDRESS => match parse_ip_exact(ifa.ifa_family, attr.value) {
+                Ok(ip) => addr_attr = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            IFA_LOCAL => match parse_ip_exact(ifa.ifa_family, attr.value) {
+                Ok(ip) => local_attr = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let Some(target_ip) = local_attr.or(addr_attr) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    let is_v4 = ifa.ifa_family == AF_INET as u8;
+
+    match ifaces.nl_del_addr(ifa.ifa_index, target_ip, ifa.ifa_prefixlen) {
+        Ok(change) => {
+            let (grp, notif_pid, notif_seq) = if is_v4 {
+                (RTMGRP_IPV4_IFADDR, port_id, req.nlmsg_seq)
+            } else {
+                (RTMGRP_IPV6_IFADDR, 0, 0)
+            };
+            broadcasts.push((
+                grp,
+                encode_addr_msg(
+                    RTM_DELADDR,
+                    change.ifindex,
+                    &change.addr,
+                    0,
+                    notif_seq,
+                    notif_pid,
+                ),
+            ));
+
+            if let Some((prefix_route, _)) = change.prefix_route {
+                let route_grp = if is_v4 {
+                    RTMGRP_IPV4_ROUTE
+                } else {
+                    RTMGRP_IPV6_ROUTE
+                };
+                broadcasts.push((
+                    route_grp,
+                    encode_route_msg(RTM_DELROUTE, &prefix_route, 0, 0, 0),
+                ));
+            }
+
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
 }
 
 fn handle_getroute_dump(
@@ -261,41 +585,339 @@ fn handle_getroute_dump(
     let family_filter = payload.first().copied().unwrap_or(AF_UNSPEC as u8);
 
     let mut batch = Vec::new();
-    for route in ifaces.iter_routes(family_filter) {
-        let msg = encode_newroute(route, NLM_F_MULTI, req.nlmsg_seq, port_id);
+    for route in ifaces.nl_routes(family_filter) {
+        let msg = encode_route_msg(RTM_NEWROUTE, &route, NLM_F_MULTI, req.nlmsg_seq, port_id);
         push_or_flush_batch(&mut batch, &msg, responses);
     }
     if !batch.is_empty() {
         responses.push(batch);
     }
     responses.push(build_done_msg(req.nlmsg_seq, port_id));
+}
+
+fn handle_newroute(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+    broadcasts: &mut Vec<(u32, Vec<u8>)>,
+) {
+    let Ok(rtm) = RtMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    if rtm.rtm_family != AF_INET as u8 && rtm.rtm_family != AF_INET6 as u8 {
+        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        return;
+    }
+    if rtm.rtm_type == RTN_UNSPEC || rtm.rtm_type > RTN_MAX {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    }
+
+    let max_prefix = if rtm.rtm_family == AF_INET as u8 {
+        32
+    } else {
+        128
+    };
+    if rtm.rtm_dst_len > max_prefix {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    }
+
+    let Ok(attrs) = parse_rtattrs(&payload[RtMsg::LEN..]) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let mut dst: Option<IpAddr> = None;
+    let mut gateway: Option<IpAddr> = None;
+    let mut prefsrc: Option<IpAddr> = None;
+    let mut oif: u32 = 0;
+    let mut priority: u32 = 0;
+    let mut table: u32 = if rtm.rtm_table != 0 {
+        u32::from(rtm.rtm_table)
+    } else {
+        RT_TABLE_MAIN
+    };
+
+    for attr in attrs {
+        match attr.rta_type {
+            RTA_DST => match parse_route_ip_attr(rtm.rtm_family, attr.value) {
+                Ok(ip) => dst = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            RTA_GATEWAY => match parse_route_ip_attr(rtm.rtm_family, attr.value) {
+                Ok(ip) => gateway = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            RTA_PREFSRC => match parse_route_ip_attr(rtm.rtm_family, attr.value) {
+                Ok(ip) => prefsrc = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            RTA_OIF => {
+                if attr.value.len() < 4 {
+                    responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+                    return;
+                }
+                let raw = i32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+                if raw <= 0 {
+                    responses.push(build_error_msg(req, port_id, -Errno::ENODEV.raw()));
+                    return;
+                }
+                oif = raw as u32;
+            }
+            RTA_PRIORITY if attr.value.len() >= 4 => {
+                priority = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            RTA_TABLE if attr.value.len() >= 4 => {
+                table = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    // Reject unsupported route types (and reject types combined with nexthop attrs).
+    if matches!(
+        rtm.rtm_type,
+        RTN_BLACKHOLE | RTN_UNREACHABLE | RTN_PROHIBIT | RTN_THROW | RTN_NAT | RTN_XRESOLVE
+    ) {
+        let err = if oif != 0 || gateway.is_some() {
+            Errno::EINVAL
+        } else {
+            net_errno::EOPNOTSUPP
+        };
+        responses.push(build_error_msg(req, port_id, -err.raw()));
+        return;
+    }
+
+    if rtm.rtm_dst_len > 0 && dst.is_none() {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    }
+
+    let normalized_dst = if rtm.rtm_dst_len == 0 {
+        None
+    } else {
+        dst.map(|ip| mask_ip_prefix(ip, rtm.rtm_dst_len))
+    };
+
+    let route = RouteEntry {
+        family: rtm.rtm_family,
+        dst: normalized_dst,
+        dst_len: rtm.rtm_dst_len,
+        gateway,
+        prefsrc,
+        oif,
+        table,
+        protocol: if rtm.rtm_protocol != 0 {
+            rtm.rtm_protocol
+        } else {
+            RTPROT_BOOT
+        },
+        scope: if rtm.rtm_scope != 0 {
+            rtm.rtm_scope
+        } else {
+            RT_SCOPE_UNIVERSE
+        },
+        route_type: if rtm.rtm_type != 0 {
+            rtm.rtm_type
+        } else {
+            RTN_UNICAST
+        },
+        priority,
+        flags: rtm.rtm_flags,
+    };
+
+    let replace = (req.nlmsg_flags & NLM_F_REPLACE) != 0;
+    let onlink = (rtm.rtm_flags & RTNH_F_ONLINK) != 0;
+
+    match ifaces.nl_add_route(route, replace, onlink) {
+        Ok((installed, replaced, had_same_dst)) => {
+            let grp = if installed.family == AF_INET as u8 {
+                RTMGRP_IPV4_ROUTE
+            } else {
+                RTMGRP_IPV6_ROUTE
+            };
+            let notif_flags = if replaced {
+                NLM_F_REPLACE
+            } else if had_same_dst {
+                NLM_F_CREATE
+            } else {
+                NLM_F_EXCL | NLM_F_CREATE
+            };
+            broadcasts.push((
+                grp,
+                encode_route_msg(
+                    RTM_NEWROUTE,
+                    &installed,
+                    notif_flags,
+                    req.nlmsg_seq,
+                    port_id,
+                ),
+            ));
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
+}
+
+fn handle_delroute(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+    broadcasts: &mut Vec<(u32, Vec<u8>)>,
+) {
+    let Ok(rtm) = RtMsg::from_bytes(payload) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+    if rtm.rtm_family != AF_INET as u8 && rtm.rtm_family != AF_INET6 as u8 {
+        responses.push(build_error_msg(req, port_id, -net_errno::EOPNOTSUPP.raw()));
+        return;
+    }
+    let Ok(attrs) = parse_rtattrs(&payload[RtMsg::LEN..]) else {
+        responses.push(build_error_msg(req, port_id, -Errno::EINVAL.raw()));
+        return;
+    };
+
+    let mut dst: Option<IpAddr> = None;
+    let mut gateway: Option<IpAddr> = None;
+    let mut oif: Option<u32> = None;
+    let mut priority: Option<u32> = None;
+    let mut table: u32 = if rtm.rtm_table != 0 {
+        u32::from(rtm.rtm_table)
+    } else {
+        RT_TABLE_MAIN
+    };
+
+    for attr in attrs {
+        match attr.rta_type {
+            RTA_DST => match parse_route_ip_attr(rtm.rtm_family, attr.value) {
+                Ok(ip) => dst = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            RTA_GATEWAY => match parse_route_ip_attr(rtm.rtm_family, attr.value) {
+                Ok(ip) => gateway = Some(ip),
+                Err(err) => {
+                    responses.push(build_error_msg(req, port_id, -err.raw()));
+                    return;
+                }
+            },
+            RTA_OIF if attr.value.len() >= 4 => {
+                let raw = i32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+                if raw > 0 {
+                    oif = Some(raw as u32);
+                }
+            }
+            RTA_PRIORITY if attr.value.len() >= 4 => {
+                priority = Some(u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]));
+            }
+            RTA_TABLE if attr.value.len() >= 4 => {
+                table = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    let normalized_dst = if rtm.rtm_dst_len == 0 {
+        None
+    } else {
+        dst.map(|ip| mask_ip_prefix(ip, rtm.rtm_dst_len))
+    };
+
+    match ifaces.nl_del_route(
+        rtm.rtm_family,
+        normalized_dst,
+        rtm.rtm_dst_len,
+        table,
+        oif,
+        gateway,
+        priority,
+        rtm.rtm_type,
+    ) {
+        Ok(removed) => {
+            let grp = if removed.family == AF_INET as u8 {
+                RTMGRP_IPV4_ROUTE
+            } else {
+                RTMGRP_IPV6_ROUTE
+            };
+            broadcasts.push((
+                grp,
+                encode_route_msg(RTM_DELROUTE, &removed, 0, req.nlmsg_seq, port_id),
+            ));
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
 }
 
 fn handle_getrule_dump(
     req: NlMsgHeader,
     payload: &[u8],
     port_id: u32,
+    ifaces: &InterfaceTable,
     responses: &mut Vec<Vec<u8>>,
 ) {
     // Support both 1-byte `rtgenmsg` and full 12-byte `fib_rule_hdr` / `rtmsg`.
     let family_filter = payload.first().copied().unwrap_or(AF_UNSPEC as u8);
 
-    // Standard Linux default FIB rules: local (0 -> table 255), main (32766 -> table 254),
-    // and default (32767 -> table 253 for IPv4).
-    const DEFAULT_RULES: &[(u8, u8, u32)] = &[
-        (AF_INET as u8, 255, 0),
-        (AF_INET as u8, 254, 32766),
-        (AF_INET as u8, 253, 32767),
-        (AF_INET6 as u8, 255, 0),
-        (AF_INET6 as u8, 254, 32766),
-    ];
-
     let mut batch = Vec::new();
-    for &(family, table, priority) in DEFAULT_RULES {
-        if family_filter != AF_UNSPEC as u8 && family_filter != family {
-            continue;
-        }
-        let msg = encode_newrule(family, table, priority, NLM_F_MULTI, req.nlmsg_seq, port_id);
+    for rule in ifaces.nl_rules(family_filter) {
+        let msg = encode_newrule(&rule, NLM_F_MULTI, req.nlmsg_seq, port_id);
         push_or_flush_batch(&mut batch, &msg, responses);
     }
     if !batch.is_empty() {
@@ -304,24 +926,142 @@ fn handle_getrule_dump(
     responses.push(build_done_msg(req.nlmsg_seq, port_id));
 }
 
-fn encode_newrule(family: u8, table: u8, priority: u32, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+fn parse_fib_rule(payload: &[u8]) -> Result<FibRuleEntry, Errno> {
+    let hdr = RtMsg::from_bytes(payload)?;
+    if hdr.rtm_family != AF_INET as u8 && hdr.rtm_family != AF_INET6 as u8 {
+        return Err(net_errno::EOPNOTSUPP);
+    }
+    let attrs = parse_rtattrs(&payload[RtMsg::LEN..])?;
+    let mut table = u32::from(hdr.rtm_table);
+    let mut priority: u32 = 0;
+    let mut dst: Option<IpAddr> = None;
+    let mut src: Option<IpAddr> = None;
+
+    for attr in attrs {
+        match attr.rta_type {
+            FRA_TABLE if attr.value.len() >= 4 => {
+                table = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            FRA_PRIORITY if attr.value.len() >= 4 => {
+                priority = u32::from_ne_bytes([
+                    attr.value[0],
+                    attr.value[1],
+                    attr.value[2],
+                    attr.value[3],
+                ]);
+            }
+            FRA_DST => {
+                dst = Some(parse_ip_exact(hdr.rtm_family, attr.value)?);
+            }
+            FRA_SRC => {
+                src = Some(parse_ip_exact(hdr.rtm_family, attr.value)?);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(FibRuleEntry {
+        family: hdr.rtm_family,
+        dst_len: hdr.rtm_dst_len,
+        src_len: hdr.rtm_src_len,
+        table,
+        action: if hdr.rtm_type != 0 {
+            hdr.rtm_type
+        } else {
+            FR_ACT_TO_TBL
+        },
+        priority,
+        dst,
+        src,
+    })
+}
+
+fn handle_newrule(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let rule = match parse_fib_rule(payload) {
+        Ok(r) => r,
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+            return;
+        }
+    };
+    let excl = (req.nlmsg_flags & NLM_F_EXCL) != 0;
+    match ifaces.nl_add_rule(rule, excl) {
+        Ok(()) => {
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
+}
+
+fn handle_delrule(
+    req: NlMsgHeader,
+    payload: &[u8],
+    port_id: u32,
+    ifaces: &InterfaceTable,
+    responses: &mut Vec<Vec<u8>>,
+) {
+    let rule = match parse_fib_rule(payload) {
+        Ok(r) => r,
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+            return;
+        }
+    };
+    match ifaces.nl_del_rule(&rule) {
+        Ok(()) => {
+            if (req.nlmsg_flags & NLM_F_ACK) != 0 {
+                responses.push(build_error_msg(req, port_id, 0));
+            }
+        }
+        Err(err) => {
+            responses.push(build_error_msg(req, port_id, -err.raw()));
+        }
+    }
+}
+
+fn encode_newrule(rule: &FibRuleEntry, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
     let mut b = NetlinkMsgBuilder::new(RTM_NEWRULE, flags, seq, pid);
     // `struct fib_rule_hdr` has the exact same 12-byte layout as `struct rtmsg`.
     let hdr = RtMsg {
-        rtm_family: family,
-        rtm_dst_len: 0,
-        rtm_src_len: 0,
+        rtm_family: rule.family,
+        rtm_dst_len: rule.dst_len,
+        rtm_src_len: rule.src_len,
         rtm_tos: 0,
-        rtm_table: table,
+        rtm_table: if rule.table <= 255 {
+            rule.table as u8
+        } else {
+            0
+        },
         rtm_protocol: 0,
         rtm_scope: 0,
-        rtm_type: FR_ACT_TO_TBL,
+        rtm_type: rule.action,
         rtm_flags: 0,
     };
     b.push_payload(&hdr.to_bytes());
-    b.push_attr_u32(FRA_TABLE, u32::from(table));
-    if priority != 0 {
-        b.push_attr_u32(FRA_PRIORITY, priority);
+    b.push_attr_u32(FRA_TABLE, rule.table);
+    if rule.priority != 0 {
+        b.push_attr_u32(FRA_PRIORITY, rule.priority);
+    }
+    if let Some(dst) = rule.dst {
+        push_ip_attr(&mut b, FRA_DST, dst);
+    }
+    if let Some(src) = rule.src {
+        push_ip_attr(&mut b, FRA_SRC, src);
     }
     b.finish()
 }
@@ -375,16 +1115,21 @@ fn handle_getroute_single(
         return;
     };
 
-    match ifaces.lookup_route(target) {
-        Some(route) => {
-            let mut resolved = route.clone();
+    match ifaces.nl_lookup_route(target) {
+        Some(mut resolved) => {
             resolved.dst = Some(target);
             resolved.dst_len = match target {
                 IpAddr::V4(_) => 32,
                 IpAddr::V6(_) => 128,
             };
             resolved.flags |= RTM_F_CLONED;
-            responses.push(encode_newroute(&resolved, 0, req.nlmsg_seq, port_id));
+            responses.push(encode_route_msg(
+                RTM_NEWROUTE,
+                &resolved,
+                0,
+                req.nlmsg_seq,
+                port_id,
+            ));
             if (req.nlmsg_flags & NLM_F_ACK) != 0 {
                 responses.push(build_error_msg(req, port_id, 0));
             }
@@ -392,6 +1137,39 @@ fn handle_getroute_single(
         None => {
             responses.push(build_error_msg(req, port_id, -net_errno::ENETUNREACH.raw()));
         }
+    }
+}
+
+fn parse_ip_exact(family: u8, bytes: &[u8]) -> Result<IpAddr, Errno> {
+    match u16::from(family) {
+        AF_INET if bytes.len() == 4 => Ok(IpAddr::V4(Ipv4Addr::new(
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ))),
+        AF_INET6 if bytes.len() == 16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(bytes);
+            Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Parse `RTA_DST` / `RTA_GATEWAY` / `RTA_PREFSRC` in route mutations.
+///
+/// Linux's nla policy returns `ERANGE` when an address attribute's length does not match
+/// the `rtm_family` address length.
+fn parse_route_ip_attr(family: u8, bytes: &[u8]) -> Result<IpAddr, Errno> {
+    match u16::from(family) {
+        AF_INET if bytes.len() == 4 => Ok(IpAddr::V4(Ipv4Addr::new(
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ))),
+        AF_INET6 if bytes.len() == 16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(bytes);
+            Ok(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        AF_INET | AF_INET6 => Err(Errno::ERANGE),
+        _ => Err(net_errno::EOPNOTSUPP),
     }
 }
 
@@ -422,8 +1200,15 @@ fn encode_newlink(iface: &Interface, flags: u16, seq: u32, pid: u32) -> Vec<u8> 
     b.finish()
 }
 
-fn encode_newaddr(ifindex: u32, addr: &InterfaceAddr, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
-    let mut b = NetlinkMsgBuilder::new(RTM_NEWADDR, flags, seq, pid);
+fn encode_addr_msg(
+    msg_type: u16,
+    ifindex: u32,
+    addr: &InterfaceAddr,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(msg_type, flags, seq, pid);
     let hdr = IfAddrMsg {
         ifa_family: addr.family(),
         ifa_prefixlen: addr.prefix_len,
@@ -444,8 +1229,8 @@ fn encode_newaddr(ifindex: u32, addr: &InterfaceAddr, flags: u16, seq: u32, pid:
     b.finish()
 }
 
-fn encode_newroute(route: &RouteEntry, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
-    let mut b = NetlinkMsgBuilder::new(RTM_NEWROUTE, flags, seq, pid);
+fn encode_route_msg(msg_type: u16, route: &RouteEntry, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    let mut b = NetlinkMsgBuilder::new(msg_type, flags, seq, pid);
     let rtm = RtMsg {
         rtm_family: route.family,
         rtm_dst_len: route.dst_len,
