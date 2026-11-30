@@ -12,11 +12,20 @@ the current tip of its base_ref (main, fetched) with its head_sha: everything th
 to main, every pull request batched in it or queued ahead of it and not yet merged, whatever the
 event's base_sha means. Any other event (a push to main) runs everything.
 
-Prints four lines in $GITHUB_OUTPUT form:
-  check   true unless the run changes only Markdown and docs/: the toolchain checks run
-  tests   arguments for `cargo test`: `--workspace`, `-p <crate> ...`, or `none`
-  stack   true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
-  warden  true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
+Prints five lines in $GITHUB_OUTPUT form:
+  check        true unless the run changes only Markdown and docs/: the toolchain checks run
+  tests        arguments for `cargo nextest` / `cargo test`: `--workspace` or `none`
+  test_filter  `cargo nextest -E` filter expression (`package(a) | package(b) | ...`) when a
+               proper subset of workspace crates is selected, or empty when all crates run or
+               `tests=none`
+  stack        true when the control-plane steps run (join scoreboard, Python SDK, local stack smoke)
+  warden       true when the sandbox steps run (gate fixtures, Gate G1 suite, runtime scoreboard)
+
+Whenever any workspace crate is selected, `tests` stays `--workspace` and `test_filter` narrows
+which tests nextest executes via `-E`. Keeping `--workspace` preserves Cargo's unified workspace
+feature resolution so PR and merge-queue builds always reuse `main`'s Swatinem/rust-cache artifacts
+instead of triggering full rebuilds and parallel linking OOMs from `-p ...` feature-unification
+mismatches (Issue #1023).
 
 A changed crate selects itself and every workspace crate that depends on it, directly or through
 others, dev- and build-dependencies included. Cargo does not know about a test that builds or
@@ -42,6 +51,7 @@ RUNS = {
     "rvisor-bench": {"rvisor-infra-scheduler"},
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-autoscaler": {"rvisor-infra-api"},
+    "rvisor-infra-data": {"rvisor-worker"},
     "rvisor-infra-edge": {"rvisor-infra-api"},
     "rvisor-infra-scheduler": {"rvisor-warden", "rvisor-worker"},
     "rvisor-sdk": {"rvisor-infra-api", "rvisor-infra-registry"},
@@ -50,7 +60,7 @@ RUNS = {
 }
 STACK = {"rvisor", "rvisor-bench", "rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-infra-data"}
 WARDEN = {"rvisor-warden", "rvisor-conformance", "rvisor-bench", "rvisor-worker", "rvisor-infra-api", "rvisor-infra-scheduler"}
-ALL = (True, "--workspace", True, True)
+ALL = (True, "--workspace", "", True, True)
 
 
 def workspace():
@@ -68,7 +78,7 @@ def workspace():
 def plan(files):
     files = [f for f in files if not (f.endswith(".md") or f.startswith(NOTHING))]
     if not files:
-        return False, "none", False, False
+        return False, "none", "", False, False
     dirs, users = workspace()
     python, todo = False, []
     for f in files:
@@ -86,8 +96,15 @@ def plan(files):
             selected.add(crate)
             todo.extend(users[crate])
     selected |= {crate for crate, runs in RUNS.items() if runs & selected}
-    tests = "--workspace" if len(selected) == len(users) else " ".join(f"-p {c}" for c in sorted(selected))
-    return True, tests or "none", python or bool(selected & STACK), bool(selected & WARDEN)
+    # Always build with --workspace whenever any crate is selected so Cargo's
+    # feature unification matches main's Swatinem/rust-cache (#1023), and use
+    # nextest's -E filter expression to run only the affected crates' tests.
+    if not selected:
+        tests, test_filter = "none", ""
+    else:
+        tests = "--workspace"
+        test_filter = "" if len(selected) == len(users) else " | ".join(f"package({c})" for c in sorted(selected))
+    return True, tests, test_filter, python or bool(selected & STACK), bool(selected & WARDEN)
 
 
 def revs(event, payload):
@@ -125,8 +142,14 @@ def main(argv):
         result = plan(argv[1:])
     else:
         result = plan(changed(argv[0], argv[1]))
-    check, tests, stack, warden = result
-    print(f"check={str(check).lower()}\ntests={tests}\nstack={str(stack).lower()}\nwarden={str(warden).lower()}")
+    check, tests, test_filter, stack, warden = result
+    print(
+        f"check={str(check).lower()}\n"
+        f"tests={tests}\n"
+        f"test_filter={test_filter}\n"
+        f"stack={str(stack).lower()}\n"
+        f"warden={str(warden).lower()}"
+    )
 
 
 if __name__ == "__main__":

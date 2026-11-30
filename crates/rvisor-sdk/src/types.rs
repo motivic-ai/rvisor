@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitReason, JobId, JobTier, PlacementEpoch, PreemptionOutcome, RequestId,
-    ShapeClassId, WorkerId,
+    Attempt, Digest, ExitReason, JobId, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
+    RequestId, ShapeClassId, WorkerId,
 };
 
 use crate::error::{Error, Result};
@@ -192,6 +192,22 @@ pub fn parse_create_mode(s: &str) -> Result<CreateMode> {
     }
 }
 
+/// Convert [`JobRuntime`] to its wire string.
+pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
+    runtime.as_str()
+}
+
+/// Parse [`JobRuntime`] from its wire string.
+pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rvisor" => Ok(JobRuntime::Rvisor),
+        "bare" => Ok(JobRuntime::Bare),
+        other => Err(Error::InvalidInput(format!(
+            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+        ))),
+    }
+}
+
 /// Convert [`JobTier`] to its wire string.
 pub const fn job_tier_str(tier: JobTier) -> &'static str {
     match tier {
@@ -280,6 +296,7 @@ impl HealthResponse {
 pub struct CreateSandboxRequest {
     pub request_id: Option<RequestId>,
     pub mode: CreateMode,
+    pub runtime: Option<JobRuntime>,
     pub job_id: Option<JobId>,
     pub manifest_digest: Option<Digest>,
     pub spec_digest: Option<Digest>,
@@ -293,7 +310,7 @@ pub struct CreateSandboxRequest {
     pub tty: Option<bool>,
     pub tier: JobTier,
     pub within_ms: Option<u64>,
-    pub preemption_outcome: PreemptionOutcome,
+    pub preemption_outcome: Option<PreemptionOutcome>,
     pub cpu_millis: Option<u32>,
     pub memory_mib: Option<u32>,
     pub shape_class: Option<ShapeClassId>,
@@ -339,6 +356,11 @@ impl CreateSandboxRequest {
 
     pub fn with_mode(mut self, mode: CreateMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
+        self.runtime = Some(runtime);
         self
     }
 
@@ -404,7 +426,7 @@ impl CreateSandboxRequest {
     }
 
     pub fn with_preemption_outcome(mut self, outcome: PreemptionOutcome) -> Self {
-        self.preemption_outcome = outcome;
+        self.preemption_outcome = Some(outcome);
         self
     }
 
@@ -482,6 +504,9 @@ impl CreateSandboxRequest {
             JsonValue::from(encode_hex(&request_id)),
         );
         obj.insert("mode".into(), JsonValue::from(create_mode_str(self.mode)));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(id) = self.job_id {
             obj.insert("job_id".into(), JsonValue::from(format_job_id(id)));
         }
@@ -517,10 +542,12 @@ impl CreateSandboxRequest {
         if let Some(v) = self.within_ms {
             obj.insert("within_ms".into(), JsonValue::from(v));
         }
-        obj.insert(
-            "preemption_outcome".into(),
-            JsonValue::from(preemption_outcome_str(self.preemption_outcome)),
-        );
+        if let Some(p) = self.preemption_outcome {
+            obj.insert(
+                "preemption_outcome".into(),
+                JsonValue::from(preemption_outcome_str(p)),
+            );
+        }
         if let Some(v) = self.cpu_millis {
             obj.insert("cpu_millis".into(), JsonValue::from(v));
         }
@@ -603,6 +630,7 @@ impl SandboxExit {
 pub struct SandboxInfo {
     pub job_id: JobId,
     pub state: String,
+    pub runtime: Option<JobRuntime>,
     pub worker_id: Option<WorkerId>,
     pub attempt: Option<Attempt>,
     pub epoch: Option<PlacementEpoch>,
@@ -658,6 +686,9 @@ impl SandboxInfo {
         let mut obj = JsonObject::new();
         obj.insert("job_id".into(), JsonValue::from(self.id_string()));
         obj.insert("state".into(), JsonValue::from(self.state.as_str()));
+        if let Some(rt) = self.runtime {
+            obj.insert("runtime".into(), JsonValue::from(job_runtime_str(rt)));
+        }
         if let Some(w) = self.worker_id {
             obj.insert("worker_id".into(), JsonValue::from(w));
         }
@@ -713,6 +744,17 @@ impl SandboxInfo {
             .and_then(JsonValue::as_str)
             .unwrap_or("unknown")
             .to_owned();
+        let runtime = match obj.get("runtime") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?)
+            }
+            Some(_) => {
+                return Err(Error::Protocol(
+                    "invalid `runtime` in sandbox response: expected string".into(),
+                ));
+            }
+        };
         let worker_id = obj.get("worker_id").and_then(JsonValue::as_u64);
         let attempt = obj
             .get("attempt")
@@ -761,6 +803,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -790,6 +833,10 @@ impl SandboxInfo {
             .get("state")
             .cloned()
             .unwrap_or_else(|| "unknown".to_owned());
+        let runtime = match map.get("runtime") {
+            Some(s) => Some(parse_job_runtime(s).map_err(|e| Error::Protocol(e.to_string()))?),
+            None => None,
+        };
         let worker_id = map.get("worker_id").and_then(|s| s.parse::<u64>().ok());
         let attempt = map
             .get("attempt")
@@ -853,6 +900,7 @@ impl SandboxInfo {
         Ok(Self {
             job_id,
             state,
+            runtime,
             worker_id,
             attempt,
             epoch,
@@ -873,6 +921,9 @@ impl SandboxInfo {
         let mut out = String::new();
         let _ = writeln!(out, "job_id={}", self.id_string());
         let _ = writeln!(out, "state={}", self.state);
+        if let Some(rt) = self.runtime {
+            let _ = writeln!(out, "runtime={}", job_runtime_str(rt));
+        }
         if let Some(w) = self.worker_id {
             let _ = writeln!(out, "worker_id={w}");
         }
@@ -983,6 +1034,11 @@ pub struct WorkerInfo {
     pub arch: Option<String>,
     pub reclaimable: Option<bool>,
     pub draining: Option<bool>,
+    pub region_id: Option<String>,
+    pub az_id: Option<String>,
+    pub vpc_id: Option<String>,
+    pub cpus: Option<u32>,
+    pub mem_mb: Option<u64>,
     pub cpu_millis_total: Option<u32>,
     pub cpu_millis_available: Option<u32>,
     pub memory_mib_total: Option<u32>,
@@ -1009,6 +1065,21 @@ impl WorkerInfo {
         }
         if let Some(v) = self.draining {
             obj.insert("draining".into(), JsonValue::from(v));
+        }
+        if let Some(ref v) = self.region_id {
+            obj.insert("region_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.az_id {
+            obj.insert("az_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(ref v) = self.vpc_id {
+            obj.insert("vpc_id".into(), JsonValue::from(v.as_str()));
+        }
+        if let Some(v) = self.cpus {
+            obj.insert("cpus".into(), JsonValue::from(v));
+        }
+        if let Some(v) = self.mem_mb {
+            obj.insert("mem_mb".into(), JsonValue::from(v));
         }
         if let Some(v) = self.cpu_millis_total {
             obj.insert("cpu_millis_total".into(), JsonValue::from(v));
@@ -1063,6 +1134,26 @@ impl WorkerInfo {
             .map(ToOwned::to_owned);
         let reclaimable = obj.get("reclaimable").and_then(JsonValue::as_bool);
         let draining = obj.get("draining").and_then(JsonValue::as_bool);
+        let region_id = obj
+            .get("region_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let az_id = obj
+            .get("az_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let vpc_id = obj
+            .get("vpc_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cpus = obj
+            .get("cpus")
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let mem_mb = obj.get("mem_mb").and_then(JsonValue::as_u64);
         let cpu_millis_total = obj
             .get("cpu_millis_total")
             .or_else(|| obj.get("cpu_millis"))
@@ -1103,6 +1194,11 @@ impl WorkerInfo {
             arch,
             reclaimable,
             draining,
+            region_id,
+            az_id,
+            vpc_id,
+            cpus,
+            mem_mb,
             cpu_millis_total,
             cpu_millis_available,
             memory_mib_total,

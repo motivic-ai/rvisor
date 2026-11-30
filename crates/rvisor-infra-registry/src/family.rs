@@ -45,6 +45,7 @@ use rvisor_protocol::TenantId;
 use crate::clock::Clock;
 use crate::error::RegistryError;
 use crate::gc::{ClosureScope, trace_roots, trace_roots_with_skip};
+use crate::region::SweepGate;
 use crate::roots::{LiveRootSource, VolumeRootSource};
 use crate::staging::{CondemnOutcome, StagingTier};
 use crate::state::{validate_blob_id, write_atomic_synced};
@@ -1889,6 +1890,7 @@ pub struct FamilyCollector {
     live_roots: Option<Arc<dyn LiveRootSource>>,
     volume_roots: Option<Arc<dyn VolumeRootSource>>,
     extra_shared_store: Option<Arc<dyn BlobStore>>,
+    sweep_gate: Option<Arc<SweepGate>>,
     grace_period_ms: u64,
     dead_share_threshold: f64,
 }
@@ -1917,9 +1919,17 @@ impl FamilyCollector {
             live_roots: None,
             volume_roots: None,
             extra_shared_store: None,
+            sweep_gate: None,
             grace_period_ms,
             dead_share_threshold,
         })
+    }
+
+    /// Attach a [`SweepGate`] so family sweeps fail closed while a planned region evacuation
+    /// holds a sweep pause.
+    pub fn with_sweep_gate(mut self, gate: Arc<SweepGate>) -> Self {
+        self.sweep_gate = Some(gate);
+        self
     }
 
     /// Attach an active-job [`LiveRootSource`] so running jobs protect their family arenas and
@@ -2004,6 +2014,11 @@ impl FamilyCollector {
     /// `dead_share_threshold` using direct grace-period deletion. A family whose sweep fails is
     /// listed in [`FamilyGcReport::failed_families`] and the rest are still swept.
     pub fn collect_direct(&self) -> Result<FamilyGcReport, RegistryError> {
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+
         let now = self.clock.now_unix_ms();
         let active_job_roots = self.gather_active_job_roots()?;
         let volume_protected = self.gather_volume_protected_blobs()?;
@@ -2165,6 +2180,11 @@ impl FamilyCollector {
         tier: &T,
         staging_grace_ms: u64,
     ) -> Result<FamilyGcReport, RegistryError> {
+        let _sweep_guard = match &self.sweep_gate {
+            Some(gate) => Some(gate.try_enter_sweep()?),
+            None => None,
+        };
+
         let mark_start = self.clock.now_unix_ms();
         let active_job_roots = self.gather_active_job_roots()?;
         let volume_protected = self.gather_volume_protected_blobs()?;

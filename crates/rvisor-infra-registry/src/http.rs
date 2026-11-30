@@ -25,6 +25,9 @@
 //! - `DELETE /v1/profiles?target_blob=<hex>&workload_key=<str>&tenant_id=<u64>`
 //! - `POST /v1/gc/run`
 //! - `POST /v1/gc/families/run`
+//! - `GET /v1/replication/status`
+//! - `POST /v1/regions/<id>/state`
+//! - `POST /v1/regions/<id>/evacuate`
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,7 +38,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{BlobClass, BlobId, FamilyId, format_key, hex_decode_32, parse_key};
+use rvisor_blob::split::WardenBuildTrustStore;
+use rvisor_blob::{
+    BlobClass, BlobId, BlobStore, EvacuationConfig, EvacuationReport, FamilyId, format_key,
+    hex_decode_32, parse_key,
+};
 
 use crate::error::RegistryError;
 use crate::family::{
@@ -43,6 +50,9 @@ use crate::family::{
     ProfileHintKey, SnapshotLease, validate_workload_key,
 };
 use crate::gc::{GarbageCollector, GcReport};
+use crate::region::{
+    RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
+};
 use crate::registry::ManifestRegistry;
 use crate::state::{
     BuildEntry, ManifestMetadata, SnapshotEntry, TemplateEntry, validate_blob_id,
@@ -115,6 +125,7 @@ pub struct RegistryHttpHandler {
     gc: Arc<GarbageCollector>,
     families: Option<Arc<FamilyRegistry>>,
     family_collector: Option<Arc<FamilyCollector>>,
+    replication: Option<Arc<RegionReplicationController>>,
 }
 
 impl RegistryHttpHandler {
@@ -125,6 +136,7 @@ impl RegistryHttpHandler {
             gc,
             families: None,
             family_collector: None,
+            replication: None,
         }
     }
 
@@ -137,6 +149,24 @@ impl RegistryHttpHandler {
     ) -> Self {
         self.families = Some(families);
         self.family_collector = Some(collector);
+        self
+    }
+
+    /// Attach a [`RegionReplicationController`] to serve `/v1/replication/status`,
+    /// `/v1/regions/<id>/state`, and `/v1/regions/<id>/evacuate`.
+    pub fn with_replication(mut self, replication: Arc<RegionReplicationController>) -> Self {
+        self.replication = Some(replication);
+        self
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.registry.set_build_trust_store(trust_store, blob_store);
         self
     }
 
@@ -156,6 +186,15 @@ impl RegistryHttpHandler {
                 "Method Not Allowed",
                 "unsupported method for /v1/gc/families/run",
             ),
+            ("GET", "/v1/replication/status") => self.handle_get_replication_status(),
+            (_, "/v1/replication/status") => HttpResponse::json_error(
+                405,
+                "Method Not Allowed",
+                "unsupported method for /v1/replication/status",
+            ),
+            (method, path) if path.starts_with("/v1/regions/") => {
+                self.handle_region_subpath(method, &path["/v1/regions/".len()..], &req.body)
+            }
             ("POST", "/v1/families") => self.handle_post_family(&req.body),
             ("GET", "/v1/families") => self.handle_get_families(),
             (_, "/v1/families") => HttpResponse::json_error(
@@ -1212,6 +1251,216 @@ impl RegistryHttpHandler {
             Err(err) => map_registry_error(err),
         }
     }
+
+    fn require_replication(&self) -> Result<&Arc<RegionReplicationController>, HttpResponse> {
+        self.replication.as_ref().ok_or_else(|| {
+            HttpResponse::json_error(
+                501,
+                "Not Implemented",
+                "region replication controller not configured",
+            )
+        })
+    }
+
+    fn handle_get_replication_status(&self) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let status = replication.status();
+        HttpResponse::json(200, "OK", format_replication_status_json(&status))
+    }
+
+    fn handle_region_subpath(&self, method: &str, rest: &str, body: &[u8]) -> HttpResponse {
+        let Some((region_id, action)) = rest.split_once('/') else {
+            return HttpResponse::json_error(404, "Not Found", "unknown /v1/regions endpoint");
+        };
+        if !is_valid_segment(region_id) {
+            return HttpResponse::json_error(400, "Bad Request", "invalid region id");
+        }
+        match action {
+            "state" => match method {
+                "POST" => self.handle_post_region_state(region_id, body),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/regions/<id>/state",
+                ),
+            },
+            "evacuate" => match method {
+                "POST" => self.handle_post_region_evacuate(region_id, body),
+                _ => HttpResponse::json_error(
+                    405,
+                    "Method Not Allowed",
+                    "unsupported method for /v1/regions/<id>/evacuate",
+                ),
+            },
+            _ => HttpResponse::json_error(404, "Not Found", "unknown /v1/regions endpoint"),
+        }
+    }
+
+    fn handle_post_region_state(&self, region_id: &str, body: &[u8]) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(&obj, &["state"]) {
+            return resp;
+        }
+        let state_str = match obj.get("state") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'state' must be a string",
+                );
+            }
+            None => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required field 'state'",
+                );
+            }
+        };
+        let state = match RegionHealthState::parse(state_str) {
+            Ok(s) => s,
+            Err(err) => return map_registry_error(err),
+        };
+        match replication.set_region_state(region_id, state) {
+            Ok(transition) => {
+                HttpResponse::json(200, "OK", format_region_state_transition_json(&transition))
+            }
+            Err(err) => map_registry_error(err),
+        }
+    }
+
+    fn handle_post_region_evacuate(&self, region_id: &str, body: &[u8]) -> HttpResponse {
+        let replication = match self.require_replication() {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let obj = match parse_json_object(body) {
+            Ok(map) => map,
+            Err(msg) => return HttpResponse::json_error(400, "Bad Request", &msg),
+        };
+        if let Err(resp) = reject_unknown_json_keys(
+            &obj,
+            &[
+                "target_region",
+                "max_passes",
+                "max_blobs",
+                "max_closure_depth",
+            ],
+        ) {
+            return resp;
+        }
+        let target_region = match obj.get("target_region") {
+            Some(JsonVal::Str(s)) => s.as_str(),
+            Some(_) => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "field 'target_region' must be a string",
+                );
+            }
+            None => {
+                return HttpResponse::json_error(
+                    400,
+                    "Bad Request",
+                    "missing required field 'target_region'",
+                );
+            }
+        };
+
+        let mut cfg = EvacuationConfig::default();
+        if let Some(val) = obj.get("max_passes") {
+            match val {
+                JsonVal::Num(n) => {
+                    let passes = match u32::try_from(*n).ok().and_then(|v| usize::try_from(v).ok())
+                    {
+                        Some(v) => v,
+                        None => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_passes' exceeds u32",
+                            );
+                        }
+                    };
+                    cfg.max_passes = passes;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_passes' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+        if let Some(val) = obj.get("max_blobs") {
+            match val {
+                JsonVal::Num(n) => {
+                    let blobs = match usize::try_from(*n) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_blobs' exceeds usize",
+                            );
+                        }
+                    };
+                    cfg.max_closure_blobs = blobs;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_blobs' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+        if let Some(val) = obj.get("max_closure_depth") {
+            match val {
+                JsonVal::Num(n) => {
+                    let depth = match usize::try_from(*n) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json_error(
+                                400,
+                                "Bad Request",
+                                "field 'max_closure_depth' exceeds usize",
+                            );
+                        }
+                    };
+                    cfg.max_closure_depth = depth;
+                }
+                JsonVal::Null => {}
+                _ => {
+                    return HttpResponse::json_error(
+                        400,
+                        "Bad Request",
+                        "field 'max_closure_depth' must be an unsigned integer",
+                    );
+                }
+            }
+        }
+
+        match replication.evacuate_region(region_id, target_region, &cfg) {
+            Ok(report) => HttpResponse::json(200, "OK", format_evacuation_report_json(&report)),
+            Err(err) => map_registry_error(err),
+        }
+    }
 }
 
 /// Listening HTTP/1.1 server for `rvisor-infra-registry`.
@@ -1240,6 +1489,24 @@ impl RegistryHttpServer {
         collector: Arc<FamilyCollector>,
     ) -> Self {
         self.handler = self.handler.with_families(families, collector);
+        self
+    }
+
+    /// Attach a [`RegionReplicationController`] to serve `/v1/replication/status`,
+    /// `/v1/regions/<id>/state`, and `/v1/regions/<id>/evacuate`.
+    pub fn with_replication(mut self, replication: Arc<RegionReplicationController>) -> Self {
+        self.handler = self.handler.with_replication(replication);
+        self
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] on the underlying registry so
+    /// `POST /v1/builds/<version>` cryptographically verifies signed `RVWB` build manifests.
+    pub fn with_build_trust_store(
+        mut self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.handler = self.handler.with_build_trust_store(trust_store, blob_store);
         self
     }
 
@@ -1750,14 +2017,19 @@ fn parse_decimal_u64(raw: &str) -> Option<u64> {
 
 fn map_registry_error(err: RegistryError) -> HttpResponse {
     match err {
-        RegistryError::InvalidInput(msg) | RegistryError::InvalidGcConfig(msg) => {
+        RegistryError::InvalidInput(msg)
+        | RegistryError::InvalidGcConfig(msg)
+        | RegistryError::BuildVerificationFailed(msg) => {
             HttpResponse::json_error(400, "Bad Request", &msg)
         }
+        RegistryError::UnauthorizedBuild(msg) => HttpResponse::json_error(403, "Forbidden", &msg),
         RegistryError::NotFound(msg) => HttpResponse::json_error(404, "Not Found", &msg),
         RegistryError::MarkAborted { .. }
         | RegistryError::BlobNotUploaded(_)
         | RegistryError::LeaseLapsed(_)
-        | RegistryError::BaseImageInUse(_) => {
+        | RegistryError::BaseImageInUse(_)
+        | RegistryError::SweepPaused { .. }
+        | RegistryError::RegionBlackout { .. } => {
             HttpResponse::json_error(409, "Conflict", &err.to_string())
         }
         other => HttpResponse::json_error(500, "Internal Server Error", &other.to_string()),
@@ -1970,6 +2242,97 @@ fn format_gc_report_json(report: &GcReport) -> String {
         report.skipped_reserved_count,
         report.skipped_version_race_count,
         report.dangling_refs.len(),
+    )
+}
+
+fn format_string_array_json(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&json_escape(item));
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn format_replication_status_json(status: &ReplicationStatus) -> String {
+    let mut groups_json = String::from("{");
+    for (idx, (group, members)) in status.groups.iter().enumerate() {
+        if idx > 0 {
+            groups_json.push(',');
+        }
+        groups_json.push('"');
+        groups_json.push_str(&json_escape(group));
+        groups_json.push_str("\":");
+        groups_json.push_str(&format_string_array_json(members));
+    }
+    groups_json.push('}');
+
+    let mut states_json = String::from("{");
+    for (idx, (region, state)) in status.region_states.iter().enumerate() {
+        if idx > 0 {
+            states_json.push(',');
+        }
+        states_json.push('"');
+        states_json.push_str(&json_escape(region));
+        states_json.push_str("\":\"");
+        states_json.push_str(state.as_str());
+        states_json.push('"');
+    }
+    states_json.push('}');
+
+    let pause_reason = match &status.sweep_pause_reason {
+        Some(reason) => format!("\"{}\"", json_escape(reason)),
+        None => "null".to_owned(),
+    };
+
+    let s = &status.stats;
+    format!(
+        "{{\"local_region\":\"{}\",\"groups\":{},\"same_group_peers\":{},\"region_states\":{},\"blackout_regions\":{},\"sweep_paused\":{},\"sweep_pause_reason\":{},\"stats\":{{\"enqueued\":{},\"replicated\":{},\"skipped_existing\":{},\"retried\":{},\"failed\":{},\"dropped_queue_full\":{},\"pending\":{},\"eager_fetches\":{},\"eager_fetch_hits\":{},\"blackout_skips\":{}}}}}\n",
+        json_escape(&status.local_region),
+        groups_json,
+        format_string_array_json(&status.same_group_peers),
+        states_json,
+        format_string_array_json(&status.blackout_regions),
+        status.sweep_paused,
+        pause_reason,
+        s.enqueued,
+        s.replicated,
+        s.skipped_existing,
+        s.retried,
+        s.failed,
+        s.dropped_queue_full,
+        s.pending,
+        s.eager_fetches,
+        s.eager_fetch_hits,
+        s.blackout_skips,
+    )
+}
+
+fn format_region_state_transition_json(transition: &RegionStateTransition) -> String {
+    format!(
+        "{{\"region\":\"{}\",\"previous_state\":\"{}\",\"state\":\"{}\",\"blackout\":{}}}\n",
+        json_escape(&transition.region),
+        transition.previous_state.as_str(),
+        transition.state.as_str(),
+        transition.blackout,
+    )
+}
+
+fn format_evacuation_report_json(report: &EvacuationReport) -> String {
+    format!(
+        "{{\"passes\":{},\"roots_inspected\":{},\"blobs_inspected\":{},\"blobs_copied\":{},\"blobs_already_present\":{},\"bytes_copied\":{},\"converged\":{}}}\n",
+        report.passes,
+        report.roots_inspected,
+        report.blobs_inspected,
+        report.blobs_copied,
+        report.blobs_already_present,
+        report.bytes_copied,
+        report.converged,
     )
 }
 
