@@ -39,6 +39,7 @@ use crate::runtime::{
 };
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
+use crate::tty::TtySize;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -511,12 +512,9 @@ where
         None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
-    // Seam: `ColdBootSpec::tty` (PR 409) goes here; the terminal is pumped to the
-    // warden's stdin/stdout, 24x80 until resized.
-    let tty = false;
     let fs = SandboxFsConfig {
         nic: nic.clone(),
-        ..SandboxFsConfig::for_job(req.job_id).with_tty(tty)
+        ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)
 }
@@ -567,9 +565,8 @@ fn on_running_command(
             client_id,
             correlation_id,
         } => snapshots.start(request, client_id, correlation_id),
-        ControlCommand::ConsoleResize { rows, cols } => {
-            // Forward to `RunningSandbox::resize_tty` once kernel #422 lands (#391).
-            let _ = (rows, cols);
+        ControlCommand::ConsoleResize { rows, cols } if rows > 0 && cols > 0 => {
+            sandbox.resize_tty(TtySize { rows, cols });
         }
         _ => {}
     }

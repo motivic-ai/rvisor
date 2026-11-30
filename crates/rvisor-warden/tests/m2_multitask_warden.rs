@@ -97,6 +97,7 @@ fn boot(elf: Vec<u8>, mode: &str) -> ResolvedColdBoot {
         argv: vec![b"/bin/proc-model".to_vec(), mode.as_bytes().to_vec()],
         envp: Vec::new(),
         execfn: b"/bin/proc-model".to_vec(),
+        tty: false,
     }
 }
 

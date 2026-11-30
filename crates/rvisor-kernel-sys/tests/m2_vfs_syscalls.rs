@@ -3574,3 +3574,278 @@ fn procfs_task_comm_libcuda_syscalls() {
         assert!(env.tasks.exit_task(other.owner, 0, &env.thread));
     });
 }
+
+/// Issue #554: `TIOCGPTPEER`, `TIOCSTI`, `TIOCMGET`, and `TIOCVHANGUP` on both
+/// `Arm64` and `X86_64` syscall dispatch tables.
+#[test]
+fn tty_followups_pty_ioctls() {
+    use rvisor_kernel_abi::signal::{SIGCONT, SIGHUP, SIGTSTP};
+    use rvisor_kernel_fs::{
+        PTY_MODEM_BITS, TIOCGPGRP, TIOCGPTPEER, TIOCMGET, TIOCSCTTY, TIOCSPTLCK, TIOCSTI,
+        TIOCVHANGUP,
+    };
+    use rvisor_kernel_task::{CAP_SYS_ADMIN, CapSets};
+
+    const F_GETFL: u64 = 3;
+    const FD_CLOEXEC: u64 = 1;
+
+    each_arch(|env| {
+        // Bind `fs_ctx` into init task handles so `session_clear_tty` can find it.
+        let _ = env.tasks.swap_fs_context(env._task, env.fs_ctx);
+
+        // Open `/dev/ptmx` -> master fd.
+        let ptmx = env.cstr("/dev/ptmx");
+        let master = env.ok("openat", &[AT_FDCWD, ptmx, O_RDWR | O_NONBLOCK, 0]);
+
+        // Locked PTY: `TIOCGPTPEER` returns `EIO`.
+        assert_eq!(
+            env.err(
+                "ioctl",
+                &[master, TIOCGPTPEER, O_RDWR | O_CLOEXEC | O_NONBLOCK]
+            ),
+            Errno::EIO
+        );
+
+        // Unlock PTY via `TIOCSPTLCK(0)`.
+        let zero_ptr = env.put(&0i32.to_le_bytes());
+        env.ok("ioctl", &[master, TIOCSPTLCK, zero_ptr]);
+
+        // `TIOCGPTPEER` opens a slave fd directly with `O_CLOEXEC | O_NONBLOCK`.
+        let peer = env.ok(
+            "ioctl",
+            &[master, TIOCGPTPEER, O_RDWR | O_CLOEXEC | O_NONBLOCK],
+        );
+        assert_eq!(env.ok("fcntl", &[peer, F_GETFD, 0]), FD_CLOEXEC);
+        assert_ne!(env.ok("fcntl", &[peer, F_GETFL, 0]) & O_NONBLOCK, 0);
+
+        // Calling `TIOCGPTPEER` on a slave fd returns `ENOTTY`.
+        assert_eq!(
+            env.err("ioctl", &[peer, TIOCGPTPEER, O_RDWR]),
+            Errno::ENOTTY
+        );
+
+        // Data flows master -> peer slave.
+        let hi = env.put(b"hi\n");
+        assert_eq!(env.ok("write", &[master, hi, 3]), 3);
+        let rbuf = env.alloc(16);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"hi\n");
+
+        // `TIOCMGET` writes `PTY_MODEM_BITS` (`0x166`) on both master and slave.
+        for fd in [master, peer] {
+            let mptr = env.alloc(4);
+            env.ok("ioctl", &[fd, TIOCMGET, mptr]);
+            let bits = i32::from_le_bytes(env.read(mptr, 4).try_into().unwrap());
+            assert_eq!(bits, PTY_MODEM_BITS);
+        }
+
+        // `TIOCSTI`: without ctty AND without `CAP_SYS_ADMIN`, returns `EPERM`.
+        // First clear ctty (it was acquired by `TIOCGPTPEER` without `O_NOCTTY` since init is session leader).
+        assert!(env.vfs.controlling_tty(env.fs_ctx).unwrap().is_some());
+        let z_ptr = env.put(b"Z");
+        let nl_ptr = env.put(b"\n");
+        // With ctty (even after dropping `CAP_SYS_ADMIN`), `TIOCSTI` succeeds.
+        let orig_caps = env.tasks.caps(env._task);
+        let no_admin = CapSets {
+            effective: orig_caps.effective & !(1u64 << CAP_SYS_ADMIN),
+            ..orig_caps
+        };
+        env.tasks.set_caps(env._task, no_admin).unwrap();
+        env.ok("ioctl", &[peer, TIOCSTI, z_ptr]);
+        env.ok("ioctl", &[peer, TIOCSTI, nl_ptr]);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"Z\n");
+
+        // `TIOCVHANGUP` without `CAP_SYS_ADMIN` returns `EPERM`.
+        assert_eq!(env.err("ioctl", &[peer, TIOCVHANGUP, 0]), Errno::EPERM);
+
+        // Detach ctty temporarily: without ctty and without `CAP_SYS_ADMIN`, `TIOCSTI` returns `EPERM`.
+        env.vfs.set_controlling_tty(env.fs_ctx, None).unwrap();
+        assert_eq!(env.err("ioctl", &[peer, TIOCSTI, z_ptr]), Errno::EPERM);
+
+        // Restore `CAP_SYS_ADMIN`: `TIOCSTI` succeeds even without ctty.
+        env.tasks.set_caps(env._task, orig_caps).unwrap();
+        env.ok("ioctl", &[peer, TIOCSTI, z_ptr]);
+        env.ok("ioctl", &[peer, TIOCSTI, nl_ptr]);
+        let n = env.ok("read", &[peer, rbuf, 16]) as usize;
+        assert_eq!(&env.read(rbuf, n), b"Z\n");
+
+        // Re-attach as ctty, stop group, then `TIOCVHANGUP`: hangs up PTY, clears ctty,
+        // sends `SIGHUP` + `SIGCONT`, and causes slave read=0 / write=EIO.
+        env.ok("ioctl", &[peer, TIOCSCTTY, 1]);
+        env.tasks
+            .notify_group_stopped(env.thread_group, SIGTSTP, &env.thread);
+        assert!(env.tasks.is_group_stopped(env.thread_group));
+        env.ok("ioctl", &[peer, TIOCVHANGUP, 0]);
+        assert!(env.vfs.controlling_tty(env.fs_ctx).unwrap().is_none());
+        assert!(!env.tasks.is_group_stopped(env.thread_group));
+        let pending = env
+            .tasks
+            .pending_signals(env.owner.as_ref().unwrap(), &env.thread);
+        assert!(pending.contains(SIGHUP));
+        // `SIGCONT` cleared the stop (not left pending when already handled).
+        let _ = SIGCONT;
+
+        // `TIOCGPGRP` on hung-up/disassociated slave returns `ENOTTY`.
+        let pgrp_ptr = env.alloc(4);
+        assert_eq!(
+            env.err("ioctl", &[peer, TIOCGPGRP, pgrp_ptr]),
+            Errno::ENOTTY
+        );
+        // Slave read returns EOF (0) and write returns EIO.
+        assert_eq!(env.ok("read", &[peer, rbuf, 16]), 0);
+        assert_eq!(env.err("write", &[peer, z_ptr, 1]), Errno::EIO);
+
+        env.ok("close", &[peer]);
+        env.ok("close", &[master]);
+    });
+}
+
+/// Issue #554: `session_clear_tty` clears `ctty` across all sibling processes in a
+/// session when `TIOCSCTTY(1)` steals the terminal from another session or when
+/// the session leader exits (which also delivers `SIGHUP` + `SIGCONT` to the
+/// foreground process group).
+#[test]
+fn tty_followups_session_clear_tty_on_steal_and_exit() {
+    use rvisor_kernel_abi::signal::{SIGHUP, SIGTSTP};
+    use rvisor_kernel_fs::{TIOCGPGRP, TIOCGPTPEER, TIOCSCTTY, TIOCSPTLCK};
+    use rvisor_kernel_task::ForkOptions;
+
+    each_arch(|env| {
+        let _ = env.tasks.swap_fs_context(env._task, env.fs_ctx);
+
+        // Open and unlock a PTY master + slave peer.
+        let ptmx = env.cstr("/dev/ptmx");
+        let master = env.ok("openat", &[AT_FDCWD, ptmx, O_RDWR | O_NONBLOCK, 0]);
+        let zero_ptr = env.put(&0i32.to_le_bytes());
+        env.ok("ioctl", &[master, TIOCSPTLCK, zero_ptr]);
+        let slave = env.ok("ioctl", &[master, TIOCGPTPEER, O_RDWR | O_NONBLOCK]);
+        let (pty_id, _) = env
+            .vfs
+            .pty_of_fd(&env.thread, &env.fds, slave as u32)
+            .unwrap();
+
+        // Fork session 1 leader (`s1_leader`) and sibling (`s1_sibling`), both in session 1
+        // with cloned `FsContext`s attached to `pty_id`.
+        let s1_leader_fc = env
+            .vfs
+            .fs_contexts()
+            .clone_context(&env.thread, env.vfs.mounts(), env.fs_ctx)
+            .unwrap();
+        let s1_leader = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        fs_context: s1_leader_fc,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let s1_sid = env.tasks.set_sid(s1_leader.thread_group).unwrap();
+        env.vfs
+            .pty_registry()
+            .set_session(pty_id, s1_sid, s1_sid as i32)
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_leader_fc, Some(pty_id))
+            .unwrap();
+
+        let s1_sibling_fc = env
+            .vfs
+            .fs_contexts()
+            .clone_context(&env.thread, env.vfs.mounts(), s1_leader_fc)
+            .unwrap();
+        let s1_sibling = env
+            .tasks
+            .fork_process(
+                &s1_leader.owner,
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        fs_context: s1_sibling_fc,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        assert_eq!(
+            env.vfs.controlling_tty(s1_sibling_fc).unwrap(),
+            Some(pty_id)
+        );
+
+        // 1. Steal via `TIOCSCTTY(1)` from `init` (different session, root with `CAP_SYS_ADMIN`).
+        //    First clear `init`'s ctty so `TIOCSCTTY(1)` is allowed to acquire `pty_id`.
+        env.vfs.set_controlling_tty(env.fs_ctx, None).unwrap();
+        env.ok("ioctl", &[slave, TIOCSCTTY, 1]);
+
+        // Sibling in old session 1 must have its `ctty` cleared!
+        assert_eq!(env.vfs.controlling_tty(s1_leader_fc).unwrap(), None);
+        assert_eq!(env.vfs.controlling_tty(s1_sibling_fc).unwrap(), None);
+        // Opening `/dev/tty` with `s1_sibling_fc` now fails with `ENXIO`.
+        assert_eq!(
+            env.vfs.open(
+                &env.thread,
+                s1_sibling_fc,
+                &env.fds,
+                b"/dev/tty",
+                rvisor_kernel_fs::OpenFlags::RDWR,
+                0
+            ),
+            Err(Errno::ENXIO)
+        );
+        // `TIOCGPGRP` on `slave` from a task without ctty fails with `ENOTTY`.
+        let saved_fc = env.fs_ctx;
+        env.fs_ctx = s1_sibling_fc;
+        let pgrp_ptr = env.alloc(4);
+        assert_eq!(
+            env.err("ioctl", &[slave, TIOCGPGRP, pgrp_ptr]),
+            Errno::ENOTTY
+        );
+        env.fs_ctx = saved_fc;
+
+        // 2. Re-attach `pty_id` to session 1, put `s1_sibling` in a job-control stop,
+        //    and simulate session leader exit (`disassociate` + `session_clear_tty`):
+        //    `s1_sibling` must receive `SIGHUP` + `SIGCONT` AND lose its ctty!
+        env.vfs
+            .pty_registry()
+            .set_session(pty_id, s1_sid, s1_sid as i32)
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_leader_fc, Some(pty_id))
+            .unwrap();
+        env.vfs
+            .set_controlling_tty(s1_sibling_fc, Some(pty_id))
+            .unwrap();
+        env.tasks
+            .notify_group_stopped(s1_sibling.thread_group, SIGTSTP, &env.thread);
+        assert!(env.tasks.is_group_stopped(s1_sibling.thread_group));
+
+        env.vfs
+            .pty_registry()
+            .disassociate(pty_id, true, &env.thread);
+        env.vfs.session_clear_tty(s1_sid, Some(pty_id), &env.thread);
+
+        assert_eq!(env.vfs.controlling_tty(s1_sibling_fc).unwrap(), None);
+        assert!(!env.tasks.is_group_stopped(s1_sibling.thread_group));
+        assert!(
+            env.tasks
+                .pending_signals(&s1_sibling.owner, &env.thread)
+                .contains(SIGHUP)
+        );
+
+        env.tasks.exit_task(s1_sibling.owner, 0, &env.thread);
+        env.tasks.exit_task(s1_leader.owner, 0, &env.thread);
+        env.vfs.unpin_fs_context(&env.thread, s1_sibling_fc);
+        env.vfs.unpin_fs_context(&env.thread, s1_leader_fc);
+        env.ok("close", &[slave]);
+        env.ok("close", &[master]);
+    });
+}
