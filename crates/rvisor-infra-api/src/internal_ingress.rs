@@ -642,6 +642,10 @@ pub(crate) fn dispatch_internal_admin(
         return dispatch_internal_router_tokens(req, auth, state);
     }
 
+    if req.path == "/v1/internal/functions" {
+        return crate::functions::handle_internal_list_functions(req, state);
+    }
+
     HttpResponse::error(
         true,
         404,
