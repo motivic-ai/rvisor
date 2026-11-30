@@ -123,7 +123,7 @@ pub use mount::{MountInfo, MountMeta, MountTable, PathHandle, PinnedPath};
 pub use name::{FROZEN_CHUNK_INLINE, FrozenStrChunk, FrozenStrTable, hash_name, hash_parent_name};
 pub use ops::{
     CallerFile, FileKind, FileOpContext, FileOps, FileOpsRegistry, GuestMemoryIo, IoctlFileContext,
-    MAX_FILE_KINDS, ReadinessListener,
+    MAX_FILE_KINDS, MmapRequest, ReadinessListener,
 };
 pub use pipe::{
     DEFAULT_PIPE_CAPACITY, F_GETPIPE_SZ, F_SETPIPE_SZ, MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY,
@@ -146,6 +146,7 @@ pub use pty::{
     VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART,
     VSTOP, VSUSP, VSWTC, VTIME, VWERASE, Winsize,
 };
+pub use rvisor_kernel_mm::{DeviceIo, DeviceMapping};
 pub use snapshot::{
     DirChildSnapshot, EpollInterestEntry, EpollSnapshot, EventFdSnapshot, FdEntrySnapshot,
     FdTableSnapshot, FsContextSnapshot, InodePayload, InodeSnapshot, MountFsKind, MountSnapshot,

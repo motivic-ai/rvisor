@@ -21,6 +21,7 @@ use rvisor_kernel_table::{
 };
 
 use crate::active::{ActiveRun, ActiveState};
+use crate::device::{DeviceInstall, DeviceRun, DeviceRuns};
 use crate::error::{FaultError, FaultResolution, MmError};
 use crate::file_content::{FileContentSlot, PendingRmapUnpin, RmapEntry};
 use crate::platform_ops::PlatformOps;
@@ -94,6 +95,8 @@ pub(crate) struct SpaceSlot {
     pub(crate) platform_space: SpaceId,
     pub(crate) vma_index: RwLock<VmaIndex>,
     pub(crate) active: RwLock<ActiveState>,
+    /// Installed device mappings; accessed ONLY under `active_lock`, like `active`.
+    pub(crate) devices: RwLock<DeviceRuns>,
 }
 
 /// Manager owning the columnar `AddressSpace`, `Mapping`, and `FileContent` tables,
@@ -506,6 +509,7 @@ impl<P: Platform> MmManager<P> {
             platform_space,
             vma_index: RwLock::new(VmaIndex::new()),
             active: RwLock::new(active_state),
+            devices: RwLock::new(DeviceRuns::default()),
         });
         self.install_slot(as_handle, Arc::clone(&slot));
 
@@ -544,7 +548,7 @@ impl<P: Platform> MmManager<P> {
     ) -> Result<(), MmError> {
         let slot = self.get_slot(as_handle)?;
 
-        let (removed_runs, platform_space, pending_unpins) = {
+        let (removed_runs, platform_space, pending_unpins, devices) = {
             let mut map_w = self
                 .mapping_lock
                 .write(&self.as_table, as_handle)
@@ -609,8 +613,16 @@ impl<P: Platform> MmManager<P> {
                 meta.installed_pages = 0;
                 meta.active_seq = meta.active_seq.wrapping_add(1);
             }
+            let devices = slot
+                .devices
+                .try_write()
+                .expect("active_lock guarantees exclusivity")
+                .drain();
+            for dev in &devices {
+                let _ = self.platform.unmap(slot.platform_space, dev.range());
+            }
             drop(active_w);
-            (runs, slot.platform_space, pending_unpins)
+            (runs, slot.platform_space, pending_unpins, devices)
         };
 
         // Tear down the platform address space in one shot (revoking all guest mappings,
@@ -624,6 +636,7 @@ impl<P: Platform> MmManager<P> {
 
         self.remove_slot(as_handle);
         self.as_table.free(thread, as_handle);
+        drop(devices);
         for run in removed_runs {
             let _ = self.pool.release_range(run.slice);
         }
@@ -838,7 +851,26 @@ impl<P: Platform> MmManager<P> {
         prot: Prot,
         flags: u32,
     ) -> Result<u64, MmError> {
-        let kind = MappingKind::Anonymous;
+        self.mmap_placed(thread, as_handle, addr, len, prot, flags, None)
+    }
+
+    /// Anonymous placement of a new VMA; with `device`, a [`MappingKind::Device`] VMA whose
+    /// mapping is installed before the address space can change again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mmap_placed(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        device: Option<DeviceInstall>,
+    ) -> Result<u64, MmError> {
+        let (kind, extra) = match &device {
+            Some(d) => (MappingKind::Device, d.flags),
+            None => (MappingKind::Anonymous, MappingFlags::ANONYMOUS),
+        };
         let aligned_len = validate_and_align_len(&self.layout, len)?;
 
         // Validate sharing mode: exactly one of MAP_PRIVATE or MAP_SHARED.
@@ -859,7 +891,7 @@ impl<P: Platform> MmManager<P> {
         let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
         let is_fixed = (flags & MAP_FIXED) != 0;
 
-        let mut vma_flags = MappingFlags::ANONYMOUS;
+        let mut vma_flags = extra;
         if is_private {
             vma_flags = vma_flags.union(MappingFlags::PRIVATE);
         } else {
@@ -894,7 +926,9 @@ impl<P: Platform> MmManager<P> {
                 )?;
                 map_w.write(&self.mapping_meta).mapping_seq =
                     map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
-                return Ok(start);
+                let res = self
+                    .finish_placement(thread, as_handle, &slot, map_w, start, end, prot, device);
+                return res.map(|()| start);
             }
 
             // MAP_FIXED: atomically replace any overlapping user VMAs, never touching immutable ones.
@@ -936,12 +970,20 @@ impl<P: Platform> MmManager<P> {
                     return Err(MmError::InvalidAddressSpace);
                 };
                 drop(map_w);
-                let unmap_res = self.unmap_active_range_locked(active_w, &slot, start, end);
+                let is_device = device.is_some();
+                let install = device.map(|d| DeviceRun::new(start, end, prot, d.map));
+                let ranges = [(start, end)];
+                let unmap_res = self.unmap_and_install_locked(active_w, &slot, &ranges, install);
                 self.release_pending_rmap_unpins(thread, &pending_unpins);
-                let released = unmap_res?;
+                let released = unmap_res.map_err(|e| {
+                    self.undo_device_vma(thread, as_handle, is_device, start, end, e)
+                })?;
                 self.release_slices(released);
+                return Ok(start);
             }
-            return Ok(start);
+            let res =
+                self.finish_placement(thread, as_handle, &slot, map_w, start, end, prot, device);
+            return res.map(|()| start);
         }
 
         // Non-fixed anonymous mmap: try page-aligned hint first if valid & free, else top-down.
@@ -995,7 +1037,94 @@ impl<P: Platform> MmManager<P> {
             meta.mmap_cursor = chosen_start;
         }
         meta.mapping_seq = meta.mapping_seq.wrapping_add(1);
+        let (start, end) = (chosen_start, chosen_end);
+        self.finish_placement(thread, as_handle, &slot, map_w, start, end, prot, device)?;
         Ok(chosen_start)
+    }
+
+    /// Install `device` over `[start, end)` under `AddressSpaceActive`, taken before `map_w`
+    /// (which placed its VMA) is released, so no other mapping change comes in between.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_placement(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        slot: &SpaceSlot,
+        map_w: RowWriteGuard<'_, AddressSpace>,
+        start: u64,
+        end: u64,
+        prot: Prot,
+        device: Option<DeviceInstall>,
+    ) -> Result<(), MmError> {
+        let Some(device) = device else {
+            return Ok(());
+        };
+        let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
+            // The space is being freed: its hold must not drop under the mapping lock.
+            drop(map_w);
+            return Err(MmError::InvalidAddressSpace);
+        };
+        drop(map_w);
+        let install = Some(DeviceRun::new(start, end, prot, device.map));
+        let released = self
+            .unmap_and_install_locked(active_w, slot, &[], install)
+            .map_err(|e| self.undo_device_vma(thread, as_handle, true, start, end, e))?;
+        self.release_slices(released);
+        Ok(())
+    }
+
+    /// A device VMA whose mapping the platform refused is taken out again, but only if it
+    /// is still there and uninstalled: another thread may have mapped the range since.
+    fn undo_device_vma(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        is_device: bool,
+        start: u64,
+        end: u64,
+        err: MmError,
+    ) -> MmError {
+        if !is_device {
+            return err;
+        }
+        let Ok(slot) = self.get_slot(as_handle) else {
+            return err;
+        };
+        let Some(mut map_w) = self.mapping_lock.write(&self.as_table, as_handle) else {
+            return err;
+        };
+        let ours = slot
+            .vma_index
+            .try_read()
+            .expect("mapping_lock guarantees exclusivity")
+            .lookup(start)
+            .is_some_and(|v| v.kind == MappingKind::Device && v.start == start && v.end == end);
+        let Some(active_w) = self.active_lock.write(&self.as_table, as_handle) else {
+            return err;
+        };
+        let installed = !slot
+            .devices
+            .try_read()
+            .expect("active_lock guarantees exclusivity")
+            .overlapping(start, end)
+            .is_empty();
+        if !ours || installed {
+            return err;
+        }
+        // A device VMA has no extents or rmap entries: only the row and the platform range go.
+        if let Ok((true, _)) =
+            self.unmap_vmas_locked(thread, as_handle, &mut map_w, &slot, start, end)
+        {
+            map_w.write(&self.mapping_meta).mapping_seq =
+                map_w.read(&self.mapping_meta).mapping_seq.wrapping_add(1);
+        }
+        drop(map_w);
+        // The driver may have replaced the range before refusing (platform `AGENTS.md` (3)).
+        let _ = self
+            .platform
+            .unmap(slot.platform_space, GuestRange::new(start, end - start));
+        drop(active_w);
+        err
     }
 
     /// Convenience wrapper over [`Self::mmap_anonymous`] accepting raw Linux `PROT_*` bits.
@@ -1127,6 +1256,22 @@ impl<P: Platform> MmManager<P> {
             }
             self.platform
                 .protect(slot.platform_space, guest_range, safe_prot)?;
+        }
+        let device_ranges = slot
+            .devices
+            .try_read()
+            .expect("active_lock guarantees exclusivity")
+            .overlapping(start, end);
+        let has_device_updates = !device_ranges.is_empty();
+        for range in device_ranges {
+            self.platform
+                .protect(slot.platform_space, range, new_prot)?;
+        }
+        if has_device_updates {
+            slot.devices
+                .try_write()
+                .expect("active_lock guarantees exclusivity")
+                .set_prot(start, end, new_prot);
         }
 
         // Commit updated vma_prot and installed_prot into ActiveState.
@@ -1493,7 +1638,11 @@ impl<P: Platform> MmManager<P> {
             .expect("mapping_lock guarantees reader safety")
             .lookup(start)
             .ok_or(MmError::NotMapped)?;
-        if vma.is_file_backed() || !vma.flags.is_shared() || vma.end < end {
+        if vma.is_file_backed()
+            || !vma.flags.is_anonymous()
+            || !vma.flags.is_shared()
+            || vma.end < end
+        {
             return Err(MmError::InvalidArgument);
         }
         let mut active_w = self
@@ -1569,8 +1718,9 @@ impl<P: Platform> MmManager<P> {
                     .vma_index
                     .try_read()
                     .expect("mapping_lock guarantees reader safety");
+                // Device mappings are not inherited (as `MADV_DONTFORK`): the child has a hole.
                 for &e in idx.entries() {
-                    if !e.flags.is_immutable() {
+                    if !e.flags.is_immutable() && e.kind != MappingKind::Device {
                         user_vmas.push(e);
                         // Only anonymous MAP_SHARED VMAs need eager zero-frame materialization;
                         // file-backed MAP_SHARED VMAs share backing directly through FileContent.
@@ -2047,6 +2197,17 @@ impl<P: Platform> MmManager<P> {
             if vma.is_file_backed() {
                 return self.handle_file_fault(as_handle, &slot, addr, page_va, access, map_r, vma);
             }
+            // Installed whole at mmap: a fault there is the device backing nothing (or a
+            // warden copy, which never reads device memory as guest RAM).
+            if vma.kind == MappingKind::Device {
+                // An imprecise fault on a read-only device page is taken to be a write, so a
+                // driver-side bus error there reaches the guest as SIGSEGV, not Linux's SIGBUS,
+                // until the backend reports the host signal (asked of the platform on #365).
+                if access.is_imprecise() && !vma.prot.write() {
+                    return Err(FaultError::access_error(addr));
+                }
+                return Err(FaultError::bus_error(addr));
+            }
 
             // Step 2: Acquire AddressSpaceActive (exclusive, Level 100) strictly AFTER Level 40.
             let active_w = self
@@ -2372,6 +2533,43 @@ impl<P: Platform> MmManager<P> {
                             }
                         }
                         None => {
+                            let devices = slot
+                                .devices
+                                .try_read()
+                                .expect("active_lock guarantees reader safety");
+                            if let Some(dev_run) = devices.find(cur_va) {
+                                if !dev_run.prot.read() {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                }
+                                let Some(io) = dev_run.map.io.as_ref() else {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                };
+                                let chunk_len = remaining.min((dev_run.end - cur_va) as usize);
+                                let off = dev_run.io_offset + (cur_va - dev_run.start);
+                                match io.read(off, &mut dst[copied..copied + chunk_len]) {
+                                    Ok(n) if n == chunk_len => copied += chunk_len,
+                                    Ok(n) => {
+                                        let n = n.min(chunk_len);
+                                        return Err(MmError::Fault {
+                                            addr: cur_va + n as u64,
+                                            copied: copied + n,
+                                        });
+                                    }
+                                    Err(_) => {
+                                        return Err(MmError::Fault {
+                                            addr: cur_va,
+                                            copied,
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
                             fault_page = Some(align_down(cur_va, self.layout.page_size));
                             break;
                         }
@@ -2453,6 +2651,43 @@ impl<P: Platform> MmManager<P> {
                     let cur_va = guest_addr + (copied as u64);
                     let remaining = src.len() - copied;
                     let Some(first_run) = active.find(cur_va) else {
+                        let devices = slot
+                            .devices
+                            .try_read()
+                            .expect("active_lock guarantees reader safety");
+                        if let Some(dev_run) = devices.find(cur_va) {
+                            if !dev_run.prot.write() {
+                                return Err(MmError::Fault {
+                                    addr: cur_va,
+                                    copied,
+                                });
+                            }
+                            let Some(io) = dev_run.map.io.as_ref() else {
+                                return Err(MmError::Fault {
+                                    addr: cur_va,
+                                    copied,
+                                });
+                            };
+                            let chunk_len = remaining.min((dev_run.end - cur_va) as usize);
+                            let off = dev_run.io_offset + (cur_va - dev_run.start);
+                            match io.write(off, &src[copied..copied + chunk_len]) {
+                                Ok(n) if n == chunk_len => copied += chunk_len,
+                                Ok(n) => {
+                                    let n = n.min(chunk_len);
+                                    return Err(MmError::Fault {
+                                        addr: cur_va + n as u64,
+                                        copied: copied + n,
+                                    });
+                                }
+                                Err(_) => {
+                                    return Err(MmError::Fault {
+                                        addr: cur_va,
+                                        copied,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
                         outcome = Step::NeedFault(align_down(cur_va, self.layout.page_size));
                         break;
                     };
@@ -3197,9 +3432,21 @@ impl<P: Platform> MmManager<P> {
     /// [`Self::unmap_active_range_locked`] over several disjoint `[start, end)` ranges.
     pub(crate) fn unmap_active_ranges_locked(
         &self,
+        active_w: RowWriteGuard<'_, AddressSpace>,
+        slot: &SpaceSlot,
+        ranges: &[(u64, u64)],
+    ) -> Result<Vec<ExtentSlice>, MmError> {
+        self.unmap_and_install_locked(active_w, slot, ranges, None)
+    }
+
+    /// [`Self::unmap_active_ranges_locked`], then install `device` (inside the ranges)
+    /// under the same `active_w`.
+    pub(crate) fn unmap_and_install_locked(
+        &self,
         mut active_w: RowWriteGuard<'_, AddressSpace>,
         slot: &SpaceSlot,
         ranges: &[(u64, u64)],
+        device: Option<DeviceRun>,
     ) -> Result<Vec<ExtentSlice>, MmError> {
         let removed = {
             let mut active = slot
@@ -3215,6 +3462,16 @@ impl<P: Platform> MmManager<P> {
             drop(active);
             self.bump_active_meta(&mut active_w, backed, installed);
             extracted
+        };
+        let devices: Vec<_> = {
+            let mut devs = slot
+                .devices
+                .try_write()
+                .expect("active_lock guarantees exclusivity");
+            ranges
+                .iter()
+                .flat_map(|&(start, end)| devs.extract(start, end))
+                .collect()
         };
 
         // One `Platform::unmap` per contiguous installed span, not per run.
@@ -3239,7 +3496,41 @@ impl<P: Platform> MmManager<P> {
                 first_err = Some(MmError::from(err));
             }
         }
+        let mut unmapped_devices = Vec::with_capacity(devices.len());
+        for dev in devices {
+            match self.platform.unmap(slot.platform_space, dev.range()) {
+                Ok(()) => unmapped_devices.push(dev),
+                Err(err) => {
+                    first_err.get_or_insert(MmError::from(err));
+                    // The platform may still map it: never release what keeps it valid.
+                    core::mem::forget(dev);
+                }
+            }
+        }
+        // On error the new mapping's hold drops after the unlock with the others.
+        let mut refused = None;
+        if let Some(run) = device {
+            let dev = run.device_range();
+            let prot = run.prot;
+            if first_err.is_some() {
+                refused = Some(run);
+            } else if let Err(err) =
+                self.platform
+                    .map_device(slot.platform_space, run.range(), dev, prot)
+            {
+                first_err = Some(MmError::from(err));
+                refused = Some(run);
+            } else {
+                slot.devices
+                    .try_write()
+                    .expect("active_lock guarantees exclusivity")
+                    .insert(run);
+            }
+        }
         drop(active_w);
+        drop(refused);
+        // A device's hold goes only after the platform no longer maps it, with no lock held.
+        drop(unmapped_devices);
 
         if let Some(err) = first_err {
             self.release_slices(slices);
@@ -3693,10 +3984,13 @@ impl<P: Platform> MmManager<P> {
             if !idx.is_fully_covered(start, end) {
                 return Err(MmError::NotMapped);
             }
-            if new_prot.write()
-                && idx.entries()[idx.overlapping_range(start, end)]
-                    .iter()
-                    .any(|v| v.flags.contains(MappingFlags::NO_MAYWRITE))
+            let denied = |v: &VmaEntry| {
+                (new_prot.write() && v.flags.contains(MappingFlags::NO_MAYWRITE))
+                    || (new_prot.exec() && v.flags.contains(MappingFlags::DEVICE))
+            };
+            if idx.entries()[idx.overlapping_range(start, end)]
+                .iter()
+                .any(denied)
             {
                 return Err(MmError::PermissionDenied);
             }

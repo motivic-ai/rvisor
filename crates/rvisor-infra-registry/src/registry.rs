@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
-use rvisor_blob::BlobId;
+use rvisor_blob::split::{WardenBuildTrustStore, verify_warden_build_manifest};
+use rvisor_blob::{BlobError, BlobId, BlobStore};
 use rvisor_protocol::ShapeClassId;
 
 use crate::clock::{Clock, SystemClock};
@@ -80,6 +81,12 @@ impl Drop for MarkLease {
     }
 }
 
+#[derive(Clone)]
+struct BuildVerifier {
+    trust_store: Arc<WardenBuildTrustStore>,
+    blob_store: Arc<dyn BlobStore>,
+}
+
 /// Thread-safe, durably persisted manifest registry.
 ///
 /// Tracks all GC-rooted registry metadata:
@@ -96,12 +103,14 @@ pub struct ManifestRegistry {
     clock: Arc<dyn Clock>,
     stripes: Box<[Mutex<()>; LOCK_STRIPES]>,
     inner: Arc<Mutex<RegistryInner>>,
+    build_verifier: RwLock<Option<BuildVerifier>>,
 }
 
 impl std::fmt::Debug for ManifestRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManifestRegistry")
             .field("state_dir", &self.state_dir)
+            .field("has_build_trust_store", &self.has_build_trust_store())
             .finish()
     }
 }
@@ -125,6 +134,7 @@ impl ManifestRegistry {
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             inner: Arc::new(Mutex::new(RegistryInner::new(loaded))),
+            build_verifier: RwLock::new(None),
         })
     }
 
@@ -135,7 +145,54 @@ impl ManifestRegistry {
             clock,
             stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             inner: Arc::new(Mutex::new(RegistryInner::new(RegistryState::default()))),
+            build_verifier: RwLock::new(None),
         }
+    }
+
+    /// Configure a [`WardenBuildTrustStore`] and [`BlobStore`] so every [`Self::register_build`]
+    /// call cryptographically verifies the `RVWB` build manifest, canonical chunk refs, metadata,
+    /// and monotonic build ordering before mutating registry state.
+    pub fn with_build_trust_store(
+        self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Self {
+        self.set_build_trust_store(trust_store, blob_store);
+        self
+    }
+
+    /// Install or replace the active [`WardenBuildTrustStore`] and [`BlobStore`] used to verify
+    /// signed warden builds (supports live key rotation on a running registry).
+    pub fn set_build_trust_store(
+        &self,
+        trust_store: Arc<WardenBuildTrustStore>,
+        blob_store: Arc<dyn BlobStore>,
+    ) {
+        let mut guard = self
+            .build_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(BuildVerifier {
+            trust_store,
+            blob_store,
+        });
+    }
+
+    /// Clear any configured [`WardenBuildTrustStore`], returning to unverified build registration.
+    pub fn clear_build_trust_store(&self) {
+        let mut guard = self
+            .build_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Return `true` if signed warden build verification is currently enabled.
+    pub fn has_build_trust_store(&self) -> bool {
+        self.build_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Return the configured persistence directory, if any.
@@ -399,6 +456,12 @@ impl ManifestRegistry {
     // -------------------------------------------------------------------------
 
     /// Register or update a warden build entry.
+    ///
+    /// When a [`WardenBuildTrustStore`] is configured via [`Self::with_build_trust_store`] or
+    /// [`Self::set_build_trust_store`], fetches and verifies the signed `RVWB` manifest blob
+    /// (Ed25519 signature, canonical `IndexEnvelope::refs`, matching `build_version` and schema
+    /// epoch window, immutable `build_index` for an already-registered version, and monotonic
+    /// active version ordering) before mutating state.
     pub fn register_build(&self, entry: BuildEntry) -> Result<(), RegistryError> {
         validate_non_empty(&entry.build_version, "build_version")?;
         validate_blob_id(&entry.build_index)?;
@@ -409,7 +472,73 @@ impl ManifestRegistry {
             )));
         }
 
+        let verifier = self
+            .build_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if let Some(ref v) = verifier {
+            let manifest = verify_warden_build_manifest(
+                v.blob_store.as_ref(),
+                &entry.build_index,
+                &v.trust_store,
+            )
+            .map_err(|err| match err {
+                BlobError::Unauthorized(msg) => RegistryError::UnauthorizedBuild(msg),
+                other => RegistryError::BuildVerificationFailed(other.to_string()),
+            })?;
+
+            if manifest.build_version != entry.build_version {
+                return Err(RegistryError::BuildVerificationFailed(format!(
+                    "manifest build_version '{}' does not match requested version '{}'",
+                    manifest.build_version, entry.build_version
+                )));
+            }
+            if manifest.min_schema_epoch != entry.min_schema_epoch
+                || manifest.max_schema_epoch != entry.max_schema_epoch
+            {
+                return Err(RegistryError::BuildVerificationFailed(format!(
+                    "manifest schema epoch range [{}..={}] does not match requested [{}..={}]",
+                    manifest.min_schema_epoch,
+                    manifest.max_schema_epoch,
+                    entry.min_schema_epoch,
+                    entry.max_schema_epoch
+                )));
+            }
+        }
+
+        let enforce_signed_policy = verifier.is_some();
+
         self.mutate_and_persist(|state| {
+            if enforce_signed_policy {
+                let candidate_ver = parse_build_version(&entry.build_version).ok_or_else(|| {
+                    RegistryError::BuildVerificationFailed(format!(
+                        "signed build_version '{}' is not a valid canonical version (expected v<major>[.<minor>[.<patch>]])",
+                        entry.build_version
+                    ))
+                })?;
+
+                if let Some(existing) = state.builds.get(&entry.build_version) {
+                    if existing.build_index != entry.build_index {
+                        return Err(RegistryError::BuildVerificationFailed(format!(
+                            "signed build '{}' is already registered with a different build_index",
+                            entry.build_version
+                        )));
+                    }
+                } else if let Some(conflict) = state.builds.values().find(|other| {
+                    parse_build_version(&other.build_version) == Some(candidate_ver)
+                }) {
+                    return Err(RegistryError::BuildVerificationFailed(format!(
+                        "signed build '{}' conflicts with already-registered version alias '{}'",
+                        entry.build_version, conflict.build_version
+                    )));
+                }
+
+                if entry.active {
+                    check_monotonic_activation(state, &entry.build_version, candidate_ver)?;
+                }
+            }
             state.builds.insert(entry.build_version.clone(), entry);
             Ok(())
         })
@@ -423,8 +552,24 @@ impl ManifestRegistry {
     }
 
     /// Mark a registered warden build as active or inactive (inactive builds drop out of GC roots).
+    ///
+    /// When a [`WardenBuildTrustStore`] is configured, activating a build (`active == true`)
+    /// enforces canonical version parsing and monotonic anti-downgrade ordering against all
+    /// currently active builds.
     pub fn set_build_active(&self, build_version: &str, active: bool) -> Result<(), RegistryError> {
+        let enforce_signed_policy = self.has_build_trust_store();
         self.mutate_and_persist(|state| {
+            if !state.builds.contains_key(build_version) {
+                return Err(RegistryError::NotFound(format!("build '{build_version}'")));
+            }
+            if active && enforce_signed_policy {
+                let candidate_ver = parse_build_version(build_version).ok_or_else(|| {
+                    RegistryError::BuildVerificationFailed(format!(
+                        "signed build_version '{build_version}' is not a valid canonical version (expected v<major>[.<minor>[.<patch>]])"
+                    ))
+                })?;
+                check_monotonic_activation(state, build_version, candidate_ver)?;
+            }
             let build = state
                 .builds
                 .get_mut(build_version)
@@ -847,4 +992,54 @@ fn is_blob_protected_locked(
             .released_protection
             .get(id)
             .is_some_and(|&rel_epoch| rel_epoch >= mark_epoch)
+}
+
+fn check_monotonic_activation(
+    state: &RegistryState,
+    build_version: &str,
+    candidate_ver: (u64, u64, u64),
+) -> Result<(), RegistryError> {
+    if let Some((highest_ver, highest_name)) = state
+        .builds
+        .values()
+        .filter(|b| b.active)
+        .filter_map(|b| {
+            parse_build_version(&b.build_version).map(|parsed| (parsed, b.build_version.as_str()))
+        })
+        .max_by_key(|(parsed, _)| *parsed)
+        && candidate_ver < highest_ver
+    {
+        return Err(RegistryError::BuildVerificationFailed(format!(
+            "build version '{build_version}' regresses below active build '{highest_name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_build_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.strip_prefix('v')?;
+    let mut parts = trimmed.split('.');
+    let major = parse_u64_digits(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(p) => parse_u64_digits(p)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => parse_u64_digits(p)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
 }

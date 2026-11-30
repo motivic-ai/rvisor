@@ -1744,3 +1744,112 @@ fn live_x86_64_snapshot_racing_exiting_guest_never_returns_invalid_address_space
         );
     }
 }
+
+// ============================================================================
+// Test 8: Restored / Cloned Guests Read Effective JobId at /run/rvisor/meta/job_id
+// ============================================================================
+
+/// Guest that prints `READY\n`, sleeps 300 ms so the host can snapshot it while
+/// the VFS is clean, then reads `/run/rvisor/meta/job_id` and prints `JOB=<id>`.
+fn build_job_id_reader_guest_elf() -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let fail = a.new_label();
+    a.emit_write_stdout(b"READY\n");
+    a.emit_nanosleep_ms(300);
+
+    // openat(AT_FDCWD, "/run/rvisor/meta/job_id\0", O_RDONLY, 0)
+    let path_off = a.add_rodata_bytes(b"/run/rvisor/meta/job_id\0");
+    a.mov_r64_imm64(0, 257); // rax = SYS_openat
+    a.mov_r64_imm64(7, -100i64 as u64); // rdi = AT_FDCWD
+    a.lea_rsi_rodata(path_off); // rsi = pathname
+    a.mov_r64_imm64(2, 0); // rdx = O_RDONLY
+    a.mov_r64_imm64(10, 0); // r10 = mode
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x88, fail); // js fail
+    a.emit(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+    // read(r12, rsp, 64)
+    a.emit(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+    a.mov_r64_imm64(0, 0); // rax = SYS_read
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.mov_r64_imm64(2, 64); // rdx = 64
+    a.syscall();
+    a.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc_rel32(0x8E, fail); // jle fail
+    a.emit(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+    a.emit_write_stdout(b"JOB=");
+    // write(1, rsp, r13)
+    a.mov_r64_imm64(0, 1); // rax = SYS_write
+    a.mov_r64_imm64(7, 1); // rdi = stdout
+    a.emit(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.emit(&[0x4C, 0x89, 0xEA]); // mov rdx, r13
+    a.syscall();
+
+    // close(r12)
+    a.mov_r64_imm64(0, 3); // rax = SYS_close
+    a.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.syscall();
+    a.emit(&[0x48, 0x83, 0xC4, 0x40]); // add rsp, 64
+    a.emit_exit_group(0);
+
+    a.bind_label(fail);
+    a.emit_exit_group(1);
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_restored_and_cloned_guests_read_effective_job_id() {
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-live-restore-job-id");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let orig_job = JobId::new(7, 42);
+    let mut sb = RunningSandbox::launch_native(boot_from_elf(build_job_id_reader_guest_elf()))
+        .expect("launch");
+    assert!(console.capture.wait_for("READY\n", Duration::from_secs(5)));
+    let snap = sb
+        .snapshot_live(
+            &store,
+            CaptureOptions::durable_full(orig_job, HostArch::X86_64),
+        )
+        .expect("snapshot_live");
+    let _ = sb.send_sigkill();
+    let comp = sb
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original exits");
+    assert_eq!(comp.live_frames_after_teardown, 0);
+    drop(sb);
+
+    // Resume preserves the captured job_id (7:42), and Clone exposes the new job_id (9:99).
+    let clone_job = JobId::new(9, 99);
+    for (options, expected_line) in [
+        (RestoreOptions::resume(1), "JOB=7:42\n"),
+        (
+            RestoreOptions::clone_sandbox(1, clone_job, None),
+            "JOB=9:99\n",
+        ),
+    ] {
+        console.capture.clear();
+        let (mut restored, info) =
+            RunningSandbox::restore_native(&store, &snap.manifest_id, options).expect("restore");
+        let comp = restored
+            .recv_completion_timeout(Duration::from_secs(10))
+            .expect("restored guest exits");
+        let out = console.capture.text();
+        assert_eq!(
+            comp.result,
+            Ok(TaskExit::GroupExited(0)),
+            "expected exit 0, console={out:?}, effective_job_id={:?}",
+            info.effective_job_id
+        );
+        assert!(
+            out.contains(expected_line),
+            "expected {expected_line:?} in console={out:?}"
+        );
+        assert_eq!(comp.live_frames_after_teardown, 0);
+    }
+}
