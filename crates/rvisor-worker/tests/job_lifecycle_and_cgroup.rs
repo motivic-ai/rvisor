@@ -246,10 +246,16 @@ fn make_worker_config(
         peer_key_file: None,
         cgroup_root: None,
         pager_admin_sock: None,
+        gpu_broker_cgroup_parent: None,
+        gpu_broker_uid: None,
+        gpu_broker_gid: None,
+        nvidia_driver_layer: None,
         net: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
+        gpu_broker_manager: None,
+        gpu_scrub_adapter: None,
     }
 }
 

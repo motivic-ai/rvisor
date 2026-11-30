@@ -21,13 +21,13 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, CancelRequest, CancelResponse,
     CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, JobId, JobLimits, JobRuntime, JoinRequest, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, RequestId,
-    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotResponse,
-    SnapshotStatus, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnReadyEvent, SpawnSource, TenantId,
-    TerminateRequest, TerminateResponse, TerminateStatus, WorkerId, WorkerMessage,
-    is_supported_version,
+    ExitReason, ExitRecord, ExitReport, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId, JobLimits,
+    JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
+    SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
+    TerminateStatus, WorkerId, WorkerMessage, is_supported_version,
 };
 
 use crate::bare;
@@ -37,9 +37,12 @@ use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
 };
+use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
-    GpuCleanupReason, JobLifecycleHook, JobSpawnContext, ReadOnlyLocalDirSpecValidator,
-    SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook, WorkerHooks,
+    DefaultGpuCleanupAdapter, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber,
+    GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, JobLifecycleHook, JobSpawnContext,
+    PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent,
+    SnapshotCommittedHook, SpecValidatorHook, TlsSignerHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::journal::{
@@ -108,6 +111,20 @@ const STOP_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// `exit_outbox` waits for the scheduler's `ExitAck` before replying.
 const REWRITTEN_EXIT_ACK_WAIT: Duration = Duration::from_secs(2);
 
+/// Wire protocol version used to frame `JoinRequest` for `probe`.
+///
+/// Uses `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `probe.gpu_classes` is empty so
+/// N-1 control planes accept non-GPU joins cleanly, and [`JOIN_GPU_CLASSES_VERSION`]
+/// (v4) when `probe.gpu_classes` is non-empty so control-plane decoders read the
+/// trailing `gpu_classes` section.
+pub const fn join_request_frame_version(probe: &HostProbe) -> u16 {
+    if probe.gpu_classes.is_empty() {
+        MIN_SUPPORTED_PROTOCOL_VERSION
+    } else {
+        JOIN_GPU_CLASSES_VERSION
+    }
+}
+
 /// Measured phase timings for the one-round-trip worker `join` path.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct JoinTrace {
@@ -149,6 +166,9 @@ struct ActiveSandboxEntry {
     /// Tenant that owns this job, used for fair eviction of exited console rings.
     /// Zero for jobs re-attached after a worker restart (which have `console: None`).
     tenant_id: u64,
+    /// Whether this sandbox's current runtime/GPU configuration is eligible for
+    /// checkpointing on spot reclaim (`false` for bare jobs, MIG slices, or `/dev/dxg`).
+    is_checkpointable: bool,
 }
 
 type ExitOutboxKey = (JobId, Attempt, PlacementEpoch);
@@ -612,6 +632,7 @@ pub struct WorkerShared {
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    gpu_broker: Option<Arc<GpuBrokerManager>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
     outbox_cv: Condvar,
@@ -691,6 +712,57 @@ impl WorkerShared {
     /// Access the cross-swath TLS signer and GPU cleanup hooks owned by this worker.
     pub fn hooks(&self) -> &WorkerHooks {
         &self.hooks
+    }
+
+    /// Access the confined `gpuio` broker manager if configured for this worker.
+    pub fn gpu_broker(&self) -> Option<&Arc<GpuBrokerManager>> {
+        self.gpu_broker.as_ref()
+    }
+
+    /// Feed live tracked GPU VRAM bytes (`tracked_gpu_bytes`) into `exposure.gpu_bytes`
+    /// for `job_id` so spot reclaim exposure accounting and pass triggers include GPU VRAM.
+    pub fn update_job_gpu_bytes(&self, job_id: JobId, tracked_gpu_bytes: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.exposure.set_job_gpu_bytes(job_id, tracked_gpu_bytes);
+    }
+
+    /// Current total unshipped exposure bytes across all tracked non-`Terminate` jobs
+    /// (including live GPU VRAM exposure).
+    pub fn total_exposure_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exposure
+            .total_exposure_bytes()
+    }
+
+    /// Returns `true` when this reclaimable worker has reached its pass-trigger
+    /// exposure threshold.
+    pub fn should_trigger_pass(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exposure
+            .should_trigger_pass()
+    }
+
+    /// Return whether `job_id` is currently marked checkpointable for spot reclaim.
+    pub fn is_job_checkpointable(&self, job_id: JobId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sandboxes
+            .get(&job_id)
+            .is_some_and(|e| e.is_checkpointable)
+    }
+
+    /// Update whether `job_id` is checkpointable (e.g. `false` for MIG slices,
+    /// `/dev/dxg`, or dynamic runtime disqualification).
+    pub fn set_job_checkpointable(&self, job_id: JobId, checkpointable: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.sandboxes.get_mut(&job_id) {
+            entry.is_checkpointable = checkpointable;
+        }
     }
 
     pub(crate) fn net(&self) -> Option<&WorkerNet> {
@@ -1260,6 +1332,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control_endpoint: endpoint,
                     },
                 );
+                let is_checkpointable = !matches!(active.runtime, JobRuntime::Bare);
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
@@ -1267,6 +1340,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control: Arc::clone(&reattached.control),
                         console: None,
                         tenant_id: 0,
+                        is_checkpointable,
                     },
                 );
                 reattached_wardens.push(reattached);
@@ -1351,10 +1425,12 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         listen_addr: bound_addr.to_string(),
         probe: probe.clone(),
     });
-    // Always frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) so
-    // real v1 (`N - 1`) control planes accept it cleanly while v2 control
-    // planes negotiate v2 from `JoinRequest::max_protocol_version`.
-    write_worker_frame_with_version(&mut cp_stream, MIN_SUPPORTED_PROTOCOL_VERSION, &join_req, 1)?;
+    // Frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `gpu_classes`
+    // is empty so N-1 control planes accept non-GPU joins cleanly, and at
+    // `JOIN_GPU_CLASSES_VERSION` (v4) when `gpu_classes` is non-empty so control-plane
+    // decoders (`FrameHeader::decode_worker`) read the trailing `gpu_classes` section.
+    let join_frame_version = join_request_frame_version(&probe);
+    write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
 
     let join_resp = match read_worker_frame(&mut cp_stream)? {
         Some((_, WorkerMessage::JoinResponse(resp))) => resp,
@@ -1521,6 +1597,115 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         }));
     let snapshot_committed_hook = config.snapshot_committed_hook;
 
+    // Wire confined `gpuio` broker manager and crash-safe GPU scrub adapter strictly
+    // off the join critical path.
+    let gpu_broker: Option<Arc<GpuBrokerManager>> = if let Some(mgr) =
+        config.gpu_broker_manager.take()
+    {
+        Some(mgr)
+    } else if let (Some(cgroup_parent), Some(uid), Some(gid)) = (
+        config.gpu_broker_cgroup_parent.clone(),
+        config.gpu_broker_uid,
+        config.gpu_broker_gid,
+    ) {
+        if uid == 0 {
+            eprintln!(
+                "rvisor-worker: refusing --gpu-broker-uid 0 (root); confined gpuio broker disabled"
+            );
+            None
+        } else {
+            let broker_binary =
+                env::current_exe().unwrap_or_else(|_| PathBuf::from("rvisor-worker"));
+            let mut broker_cfg = GpuBrokerConfig::new(
+                cgroup_parent,
+                journal.dir().join("gpu-brokers"),
+                broker_binary,
+                uid,
+                gid,
+            );
+            broker_cfg.nvidia_driver_layer = config.nvidia_driver_layer.clone();
+            Some(Arc::new(GpuBrokerManager::new(broker_cfg)))
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref broker_mgr) = gpu_broker {
+        let reattached_job_ids: HashSet<JobId> =
+            reattached_wardens.iter().map(|r| r.record.job_id).collect();
+        let orphan_outcomes = broker_mgr.reconcile_orphaned_brokers(&reattached_job_ids);
+        if !orphan_outcomes.is_empty() {
+            eprintln!(
+                "rvisor-worker: reconciled {} orphaned gpuio broker(s) on startup",
+                orphan_outcomes.len()
+            );
+        }
+    }
+
+    let broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>> = gpu_broker
+        .as_ref()
+        .map(|mgr| Arc::clone(mgr) as Arc<dyn GpuBrokerCleaner>);
+
+    let gpu_cleanup = if let Some(adapter) = config.gpu_scrub_adapter.take() {
+        let hook = GpuCleanupHook::new(adapter);
+        if let Some(cleaner) = broker_cleaner {
+            hook.with_broker_cleaner(cleaner)
+        } else {
+            hook
+        }
+    } else if probe.gpu_count > 0 || gpu_broker.is_some() {
+        let sysfs_root = gpu_broker
+            .as_ref()
+            .map_or_else(|| PathBuf::from("/"), |m| m.config().sysfs_root.clone());
+        let slots = rvisor_warden_gpu::inventory::host_gpu_inventory(&sysfs_root)
+            .ok()
+            .and_then(|inv| inv.nvidia)
+            .map(|nv| nv.assignable_slots())
+            .unwrap_or_default();
+        if !slots.is_empty() {
+            let mark_dir = journal.dir().join("gpu-clean-marks");
+            let boot_id = PersistedGpuScrubAdapter::host_boot_id();
+            match GpuCleanupHook::persisted(
+                slots,
+                boot_id,
+                mark_dir,
+                Box::new(DefaultHostGpuScrubber),
+                Box::new(DefaultHostGpuHealthChecker),
+                broker_cleaner.clone(),
+            ) {
+                Ok((hook, _adapter)) => hook,
+                Err(err) => {
+                    eprintln!(
+                        "rvisor-worker: failed to open persisted GPU clean-mark store ({err}); \
+                         falling back to in-memory scrub adapter"
+                    );
+                    let hook = GpuCleanupHook::new(Arc::new(
+                        DefaultGpuCleanupAdapter::with_dirty_inventory(probe.gpu_count),
+                    ));
+                    if let Some(cleaner) = broker_cleaner {
+                        hook.with_broker_cleaner(cleaner)
+                    } else {
+                        hook
+                    }
+                }
+            }
+        } else {
+            let hook = GpuCleanupHook::default_for_gpu_count(probe.gpu_count);
+            if let Some(cleaner) = broker_cleaner {
+                hook.with_broker_cleaner(cleaner)
+            } else {
+                hook
+            }
+        }
+    } else {
+        GpuCleanupHook::default_for_gpu_count(probe.gpu_count)
+    };
+
+    let hooks = WorkerHooks {
+        tls_signer: Arc::new(TlsSignerHook::default()),
+        gpu_cleanup,
+    };
+
     let shared = Arc::new(WorkerShared {
         blob_dir: config.blob_dir,
         warden_bin,
@@ -1536,7 +1721,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         spec_validator,
         snapshot_committed_hook,
         job_lifecycle_hooks,
-        hooks: WorkerHooks::default_for_gpu_count(probe.gpu_count),
+        gpu_broker,
+        hooks,
         state: Mutex::new(worker_state),
         outbox_cv: Condvar::new(),
         outbox_ack_cv: Condvar::new(),
@@ -2438,7 +2624,13 @@ fn admit_fresh_item(
         return Ok(ItemAdmission::Refuse(reason));
     }
 
-    let prestarted = if bare {
+    // GPU jobs and bare jobs must never consume an idle pre-started non-GPU warden.
+    let gpu_count: u16 = if !bare && shared.gpu_broker.is_some() {
+        1
+    } else {
+        0
+    };
+    let prestarted = if bare || gpu_count > 0 {
         None
     } else {
         shared.pool.try_acquire()
@@ -2505,6 +2697,7 @@ fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
+            is_checkpointable: !bare,
         },
     );
     state.request_index.insert(key, RequestOutcome::Starting);
@@ -2544,6 +2737,7 @@ fn admit_fresh_item(
         control,
         prestarted,
         console,
+        gpu_count,
     })))
 }
 
@@ -4177,6 +4371,7 @@ mod tests {
             spec_validator: None,
             snapshot_committed_hook,
             job_lifecycle_hooks: Vec::new(),
+            gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
             outbox_cv: Condvar::new(),
@@ -4261,6 +4456,7 @@ mod tests {
                 control: Arc::new(SandboxControl::new()),
                 console: None,
                 tenant_id: 0,
+                is_checkpointable: true,
             },
         );
         let shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
@@ -4336,6 +4532,7 @@ mod tests {
                 control: Arc::clone(&control),
                 console: None,
                 tenant_id: 0,
+                is_checkpointable: true,
             },
         );
         let initial_dirty = 64 * 1024 * 1024;
@@ -4445,6 +4642,7 @@ mod tests {
                 control: Arc::clone(&control),
                 console: None,
                 tenant_id: 0,
+                is_checkpointable: true,
             },
         );
         let hook = Arc::new(CountingHook(AtomicUsize::new(0)));
@@ -4536,6 +4734,7 @@ mod tests {
                     control: Arc::clone(&control),
                     console: None,
                     tenant_id: 0,
+                    is_checkpointable: true,
                 },
             );
             st.exposure
@@ -4723,6 +4922,7 @@ mod tests {
                     control: Arc::clone(&control),
                     console: None,
                     tenant_id: 0,
+                    is_checkpointable: true,
                 },
             );
             st.exposure.register_job(
@@ -4862,6 +5062,7 @@ mod tests {
             tenant_id: 1,
             control: Arc::new(SandboxControl::new()),
             console: None,
+            is_checkpointable: true,
         }
     }
 
@@ -5313,6 +5514,7 @@ mod tests {
             control,
             prestarted: None,
             console: None,
+            gpu_count: 0,
         };
 
         let handle = crate::supervisor::spawn_fresh_supervisor(Arc::clone(&shared), spec).unwrap();
