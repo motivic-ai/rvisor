@@ -443,6 +443,11 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     let insn_len = syscall_insn_len(guest_arch);
     let mut stats = RunLoopStats::default();
 
+    // Bind `/proc/self` to this task's TGID for the lifetime of its run loop.
+    let _proc_tgid_guard = tasks
+        .task_meta(thread, owner.handle())
+        .map(|m| rvisor_kernel_fs::enter_proc_tgid(m.tgid));
+
     // Load any initial or restored FP/SIMD state from the task's `TaskFpState`
     // column into the vCPU once before entering the execution loop.
     sync_fp_to_platform(platform, vcpu, tasks, &owner, None)?;

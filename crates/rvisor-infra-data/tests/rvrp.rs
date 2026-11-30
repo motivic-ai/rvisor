@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
-use rvisor_infra_data::rpc::{from_rpc_error, method_id, rpc_flags};
+use rvisor_infra_data::rpc::{from_rpc_error, method_id, rpc_flags, to_rpc_error};
 use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError, DataLog,
     DataLogEntry, DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode,
@@ -170,6 +170,19 @@ fn inline_dict_roundtrip_and_structured_errors() {
     kind.write_u32(0);
     let err = call(&mut c, Opcode::DictGet, kind.as_slice(), false).unwrap_err();
     assert!(matches!(err, DataError::KindMismatch(_)), "{err:?}");
+}
+
+#[test]
+fn outcome_unknown_survives_the_rvrp_mapping_and_not_applied_stays_definite() {
+    let unknown = DataError::Timeout("WAL fdatasync failed, outcome unknown".into());
+    let back = from_rpc_error(to_rpc_error(&unknown));
+    assert_eq!(back, unknown);
+    assert!(back.outcome_unknown());
+
+    let refused = DataError::Io("WAL poisoned, not applied".into());
+    let back = from_rpc_error(to_rpc_error(&refused));
+    assert!(matches!(back, DataError::InternalError(_)), "{back:?}");
+    assert!(!back.outcome_unknown());
 }
 
 #[test]

@@ -29,7 +29,7 @@ jobs:
           - arch: x86_64
             runner: blacksmith-4vcpu-ubuntu-2404
           - arch: arm64
-            runner: blacksmith-8vcpu-ubuntu-2404-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
 
     steps:
       - name: Checkout repository
@@ -109,11 +109,11 @@ jobs:
 
       - name: Run default workspace tests (main stays green)
         if: steps.plan.outputs.tests != 'none'
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: cargo test ${{ steps.plan.outputs.tests }}
 
       - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
-        if: github.event_name == 'push' && steps.plan.outputs.stack != 'false'
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
 
       - name: Build local stack binaries once (debug profile)
@@ -134,6 +134,7 @@ jobs:
           target/debug/rvisor local smoke --mode real --worker null --strict-g1 --bin-dir target/debug
           cargo test -p rvisor --test cli_and_local_stack -- cli_and_sdk_m5_aliases_tenants_and_ingress_against_real_stack local_up_exports_rvisor_rpc_url_and_cli_lifecycle_runs_over_rvrp local_smoke_real_reports_rvrp_endpoint
           cargo test -p rvisor --test local_stack_sigterm sigterm_reaps_real_control_plane_daemons_when_built
+          cargo test -p rvisor --test local_remote_listen
           cargo test -p rvisor-sdk --test rpc_client
           PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
@@ -146,7 +147,7 @@ jobs:
           timeout 120 target/debug/rvisor local smoke --mode real --worker real --bin-dir target/debug
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor --test local_real_worker -- --nocapture
           RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo test -p rvisor-infra-scheduler --test real_worker_lease -- --nocapture
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.plan.outputs.warden != 'false'
@@ -154,7 +155,7 @@ jobs:
         run: cargo xtask linux-test rvisor-conformance acceptance_i1 --nocapture
 
       - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
-        if: github.event_name == 'push' && steps.plan.outputs.warden != 'false'
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail
