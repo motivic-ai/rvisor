@@ -1142,6 +1142,17 @@ impl GuestVfsEnv {
         }
     }
 
+    /// Simulate guest `fsync(2)` on an open file descriptor via `VolumeFs::sync_file`
+    /// (pending `FileOps::fsync` in `rvisor-kernel-sys`, tracked in #884).
+    fn sync_vfs_ino(&self, vfs_ino: u64) {
+        if let Some(MountedTarget::Volume { handle, .. }) = self.target.as_ref() {
+            let vol_ino = handle
+                .resolve_vol_ino(vfs_ino)
+                .expect("resolve volume inode for fsync");
+            handle.sync_file(vol_ino).expect("VolumeFs::sync_file");
+        }
+    }
+
     fn assert_no_volume_errors(&self) {
         if let Some(MountedTarget::Volume { handle, .. }) = self.target.as_ref() {
             let err = handle.take_last_error();
@@ -1295,7 +1306,7 @@ fn run_sqlite_rollback_journal(env: &GuestVfsEnv, tx_count: usize) -> SqliteTria
         let prev_tx = u64::from_le_bytes(hdr_read[24..32].try_into().unwrap());
         assert_eq!(prev_tx, (tx - 1) as u64, "DB header tx counter mismatch");
 
-        // 2. Create rollback journal, write header + original page, close (flush/publish).
+        // 2. Create rollback journal, write header + original page, fsync(journal), close.
         let j_fd = env
             .vfs
             .open(
@@ -1312,11 +1323,16 @@ fn run_sqlite_rollback_journal(env: &GuestVfsEnv, tx_count: usize) -> SqliteTria
         journal_buf[16..24].copy_from_slice(&(page_idx as u64).to_le_bytes());
         journal_buf[JOURNAL_HDR_LEN..].copy_from_slice(&orig_page);
         env.write_all(j_fd, &journal_buf);
+        let j_st = env
+            .vfs
+            .fstat(&env.thread, &env.fds, j_fd)
+            .expect("fstat app.db-journal");
+        env.sync_vfs_ino(j_st.ino);
         env.vfs
             .close(&env.thread, &env.fds, j_fd)
             .expect("close app.db-journal");
 
-        // 3. pwrite modified page + updated header into DB, verify fstat, close (flush/publish).
+        // 3. pwrite modified page + updated header into DB, verify fstat, fsync(db), close.
         fill_db_page(&mut new_page, page_idx, tx as u64);
         fill_db_header(&mut new_hdr, tx as u64);
         env.pwrite_all(db_fd, page_off, &new_page);
@@ -1326,6 +1342,7 @@ fn run_sqlite_rollback_journal(env: &GuestVfsEnv, tx_count: usize) -> SqliteTria
             .fstat(&env.thread, &env.fds, db_fd)
             .expect("fstat app.db");
         assert_eq!(st.size, DB_SIZE);
+        env.sync_vfs_ino(st.ino);
         env.vfs
             .close(&env.thread, &env.fds, db_fd)
             .expect("close app.db");
