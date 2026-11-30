@@ -607,8 +607,9 @@ impl Drop for SandboxFs {
 /// empty root with the console on fds 0/1/2. A live snapshot is therefore refused
 /// unless the root is [`RootSource::Empty`] and the init task's fd table (which
 /// description and fd flags each fd has), its cwd, root, umask and controlling
-/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, and
-/// no tmpfs file has been mapped (its pages live in a `FileContent` capture skips).
+/// tty, and every tmpfs (`/`, `/tmp`, `/dev/shm`) are as they were at boot, no
+/// tmpfs file has been mapped (its pages live in a `FileContent` capture skips),
+/// and no advisory file locks (POSIX, OFD, or `flock`) are held.
 ///
 /// Open FDs on `/run/rvisor` (`guestfs_mount`) are exempted so a guest can hold
 /// `/run/rvisor/snapshot` open while triggering a snapshot. Note that open
@@ -682,6 +683,9 @@ impl FsSnapshotGuard {
         }
         if vfs.mem_store().ever_paged() {
             return Some("guest mapped a tmpfs file");
+        }
+        if vfs.locks().any() {
+            return Some("guest holds advisory file locks");
         }
         None
     }
@@ -1041,5 +1045,174 @@ impl StdinPump {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_kernel_fs::{
+        F_OFD_SETLK, F_SETLK, F_UNLCK, F_WRLCK, Flock, LOCK_EX, LOCK_NB, LOCK_UN, SEEK_SET,
+    };
+    use rvisor_kernel_table::QuiescenceDomain;
+
+    struct NoopContentHost;
+
+    impl FileContentHost for NoopContentHost {
+        fn create_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _size: u64,
+            _backing: Option<Arc<dyn FileBacking>>,
+        ) -> Result<Handle<FileContent>, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn read_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _dst: &mut [u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn write_file(
+            &self,
+            _fc: Handle<FileContent>,
+            _offset: u64,
+            _src: &[u8],
+        ) -> Result<usize, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn truncate_file(&self, _fc: Handle<FileContent>, _new_size: u64) -> Result<(), Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn file_size(&self, _fc: Handle<FileContent>) -> Result<u64, Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn is_page_dirty_writable(&self, _fc: Handle<FileContent>, _file_page: u64) -> bool {
+            false
+        }
+        fn has_dirty_pages(&self, _fc: Handle<FileContent>) -> bool {
+            false
+        }
+        fn destroy_file_content(
+            &self,
+            _thread: &RegisteredThread,
+            _fc: Handle<FileContent>,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn release_file_content(&self, _thread: &RegisteredThread, _fc: Handle<FileContent>) {}
+    }
+
+    #[test]
+    fn snapshot_guard_refuses_held_file_locks_and_allows_after_unlock() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let mut thread = quiescence.register();
+        let spawned = tasks
+            .spawn_init_process(&thread, rvisor_kernel_task::TaskHandleSet::default())
+            .unwrap();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let guard = fs.snapshot_guard();
+        assert!(guard.check().is_ok(), "clean boot state allows snapshot");
+
+        // 1. POSIX record lock on console stdout (fd 1): no fd-table or tmpfs change.
+        let mut wr = Flock {
+            l_type: F_WRLCK,
+            l_whence: SEEK_SET as i16,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let mut un = Flock {
+            l_type: F_UNLCK,
+            ..wr
+        };
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_SETLK,
+                &mut wr,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected lock refusal, got: {err}"
+        );
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_SETLK,
+                &mut un,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        assert!(guard.check().is_ok(), "POSIX unlock restores eligibility");
+
+        // 2. OFD record lock on fd 1.
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_OFD_SETLK,
+                &mut wr,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected OFD lock refusal, got: {err}"
+        );
+        fs.vfs()
+            .fcntl_lock(
+                fs.fd_table(),
+                1,
+                F_OFD_SETLK,
+                &mut un,
+                1,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        assert!(guard.check().is_ok(), "OFD unlock restores eligibility");
+
+        // 3. flock(2) on fd 1.
+        fs.vfs()
+            .flock(
+                fs.fd_table(),
+                1,
+                LOCK_EX | LOCK_NB,
+                &spawned.owner,
+                &mut thread,
+            )
+            .unwrap();
+        let err = guard.check().unwrap_err().to_string();
+        assert!(
+            err.contains("advisory file locks"),
+            "expected flock refusal, got: {err}"
+        );
+        fs.vfs()
+            .flock(fs.fd_table(), 1, LOCK_UN, &spawned.owner, &mut thread)
+            .unwrap();
+        assert!(guard.check().is_ok(), "flock unlock restores eligibility");
     }
 }
