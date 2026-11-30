@@ -325,6 +325,19 @@ pub trait AttrOps: Send + Sync {
         Err(Errno::EACCES)
     }
 
+    /// Thread-aware variant of [`Self::store`] (default: delegates to [`Self::store`]).
+    ///
+    /// Used by virtual filesystems that inspect lock-free columnar tables (`TaskTables`)
+    /// during attribute writes (for example `/proc/<pid>/task/<tid>/comm`).
+    fn store_with_thread(
+        &self,
+        _thread: &RegisteredThread,
+        ctx: &AttrContext,
+        data: &[u8],
+    ) -> Result<usize, Errno> {
+        self.store(ctx, data)
+    }
+
     /// Optional hook invoked when a new open file description is created for this
     /// attribute node (strictly outside `AttrFileStore` and `FdTable` locks).
     ///
@@ -968,7 +981,7 @@ impl FileOps for AttrFileStore {
             return Ok(data.len());
         }
 
-        node.store(&attr_ctx, data)
+        node.store_with_thread(ctx.thread, &attr_ctx, data)
     }
 
     fn lseek(&self, ctx: &FileOpContext<'_>, whence: SeekFrom) -> Result<u64, Errno> {
