@@ -192,3 +192,115 @@ Benchmark source: [`benches/extent_compaction.rs`](benches/extent_compaction.rs)
 - **12.15x sequential read speedup (median):** Full 4.0 MiB sequential read latency dropped from `5.756 ms` (`694.9 MiB/s`, spread `5.634..7.623 ms`) to `0.474 ms` (`8,441.9 MiB/s`, spread `0.348..0.527 ms`) because `LocalDirStore` executes 16 contiguous file reads instead of 1,024 per-page `open+read+close` syscalls.
 - **Low compaction overhead:** A full pass over 4.0 MiB (reading 1,024 blobs, writing 16 packed blobs, and committing 16 conditional `CompactInode` WAL entries) completed in `30.198 ms` median (`29.034..70.767 ms` across 3 trials; trial 3 reflects WSL2 fsync jitter).
 - **Not verified on this machine:** Cold-cache NVMe/S3 object-store latency and multi-node Raft replication latency during compaction (WSL2 single-host `LocalDirStore` + `LocalWalVolumeLog`).
+
+---
+
+# `rvisor-infra-volume` Local NVMe Durability & 3-Node Raft Failover Benchmarks (Issue `#828` / `#139`)
+
+Reproducible rented-hardware runs measuring real AWS Nitro NVMe durability primitives (`LocalWalVolumeLog::append`, `LocalDirStore::put_data` unsync vs durable `sync_all` + parent dir sync, raw `fsync+rename+dir_sync` floor) and 3-node `RaftVolumeLog` (`Fdatasync`) commit throughput & leader failover vs single-node `LocalWalVolumeLog` on local NVMe.
+
+## Commands
+
+```sh
+RVISOR_NVME_BENCH_DIR=/mnt/nvme \
+  cargo test --release -p rvisor-infra-volume --test nvme_durability_bench \
+  -- --ignored --nocapture --test-threads=1
+
+RVISOR_NVME_BENCH_DIR=/mnt/nvme \
+  cargo test --release -p rvisor-infra-volume --test raft_volume_failover \
+  bench_raft_3node_volume_commit_and_failover \
+  -- --ignored --nocapture --test-threads=1
+```
+
+Benchmark sources: [`tests/nvme_durability_bench.rs`](tests/nvme_durability_bench.rs) and [`tests/raft_volume_failover.rs`](tests/raft_volume_failover.rs).
+
+## Authoritative Hardware Run (AWS EC2 `i4i.large` Nitro NVMe)
+
+- **Commit:** `d1fab8803db079cb9582b9eaa87ab93c24058399` (`main`)
+- **Build profile:** `--release` (optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** AWS EC2 `i4i.large` spot (`x86_64`, 2 vCPU `Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz`, 16 GiB RAM), 468 GB AWS Nitro NVMe Instance Storage (`/dev/nvme1n1`, `ext4` formatted with `-E lazy_itable_init=0,lazy_journal_init=0`, mounted `rw,noatime` at `/mnt/nvme`)
+- **OS / Kernel:** Ubuntu 24.04.5 LTS, Linux `7.0.0-1018-aws x86_64`
+- **Source run:** Issue `#828` (both steps exited `0`)
+
+### Verbatim Raw Output — `nvme_durability_bench`
+
+```text
+running 1 test
+test nvme_durability_bench ... === rvisor-infra-volume NVMe Durability Microbench ===
+CONFIG bench_dir=/mnt/nvme/rvisor-nvme-bench-3678-0 source=RVISOR_NVME_BENCH_DIR trials=3 warmup_ops=10 wal_ops=200 blob_ops=100 raw_ops=200
+
+RAW case=wal_append_512B trial=1 ops=200 bytes=512 p50_us=103.6 p95_us=138.5 p99_us=149.2 mean_us=109.5 min_us=98.3 max_us=156.0 ops_per_sec=9126.0 wall_ms=21.92
+RAW case=wal_append_512B trial=2 ops=200 bytes=512 p50_us=103.0 p95_us=145.7 p99_us=149.3 mean_us=109.9 min_us=97.4 max_us=180.0 ops_per_sec=9093.9 wall_ms=21.99
+RAW case=wal_append_512B trial=3 ops=200 bytes=512 p50_us=102.4 p95_us=136.8 p99_us=149.2 mean_us=108.8 min_us=98.6 max_us=158.4 ops_per_sec=9188.4 wall_ms=21.77
+RAW case=wal_append_4KiB trial=1 ops=200 bytes=4096 p50_us=146.9 p95_us=165.7 p99_us=178.1 mean_us=149.7 min_us=140.4 max_us=184.3 ops_per_sec=6678.6 wall_ms=29.95
+RAW case=wal_append_4KiB trial=2 ops=200 bytes=4096 p50_us=153.9 p95_us=174.4 p99_us=185.1 mean_us=155.5 min_us=139.6 max_us=244.8 ops_per_sec=6426.2 wall_ms=31.12
+RAW case=wal_append_4KiB trial=3 ops=200 bytes=4096 p50_us=153.7 p95_us=173.5 p99_us=182.3 mean_us=154.8 min_us=139.6 max_us=214.4 ops_per_sec=6457.0 wall_ms=30.97
+RAW case=local_dir_store_put_4KiB trial=1 ops=100 bytes=4096 p50_us=30.3 p95_us=44.6 p99_us=52.7 mean_us=30.9 min_us=22.3 max_us=56.0 ops_per_sec=32254.7 mib_per_sec=125.99 wall_ms=3.10
+RAW case=durable_put_sync_4KiB trial=1 ops=100 bytes=4096 p50_us=256.4 p95_us=285.4 p99_us=350.8 mean_us=261.8 min_us=244.7 max_us=362.3 ops_per_sec=3818.3 mib_per_sec=14.92 wall_ms=26.19
+RAW case=local_dir_store_put_4KiB trial=2 ops=100 bytes=4096 p50_us=31.0 p95_us=50.5 p99_us=67.6 mean_us=32.0 min_us=23.6 max_us=72.5 ops_per_sec=31207.5 mib_per_sec=121.90 wall_ms=3.20
+RAW case=durable_put_sync_4KiB trial=2 ops=100 bytes=4096 p50_us=253.7 p95_us=286.0 p99_us=299.4 mean_us=259.2 min_us=247.4 max_us=302.2 ops_per_sec=3856.6 mib_per_sec=15.06 wall_ms=25.93
+RAW case=local_dir_store_put_4KiB trial=3 ops=100 bytes=4096 p50_us=30.1 p95_us=35.7 p99_us=55.0 mean_us=30.3 min_us=22.5 max_us=57.7 ops_per_sec=32918.7 mib_per_sec=128.59 wall_ms=3.04
+RAW case=durable_put_sync_4KiB trial=3 ops=100 bytes=4096 p50_us=256.0 p95_us=292.2 p99_us=315.7 mean_us=261.6 min_us=245.4 max_us=356.5 ops_per_sec=3821.6 mib_per_sec=14.93 wall_ms=26.17
+RAW case=local_dir_store_put_64KiB trial=1 ops=100 bytes=65536 p50_us=89.2 p95_us=114.5 p99_us=124.7 mean_us=91.2 min_us=79.9 max_us=125.4 ops_per_sec=10958.9 mib_per_sec=684.93 wall_ms=9.12
+RAW case=durable_put_sync_64KiB trial=1 ops=100 bytes=65536 p50_us=347.8 p95_us=379.7 p99_us=396.3 mean_us=353.8 min_us=331.7 max_us=630.0 ops_per_sec=2825.6 mib_per_sec=176.60 wall_ms=35.39
+RAW case=local_dir_store_put_64KiB trial=2 ops=100 bytes=65536 p50_us=88.3 p95_us=116.5 p99_us=125.8 mean_us=91.1 min_us=80.6 max_us=128.6 ops_per_sec=10964.9 mib_per_sec=685.31 wall_ms=9.12
+RAW case=durable_put_sync_64KiB trial=2 ops=100 bytes=65536 p50_us=347.1 p95_us=376.2 p99_us=378.4 mean_us=351.4 min_us=332.0 max_us=458.0 ops_per_sec=2845.1 mib_per_sec=177.82 wall_ms=35.15
+RAW case=local_dir_store_put_64KiB trial=3 ops=100 bytes=65536 p50_us=89.5 p95_us=113.1 p99_us=128.8 mean_us=92.0 min_us=82.6 max_us=142.1 ops_per_sec=10862.2 mib_per_sec=678.89 wall_ms=9.21
+RAW case=durable_put_sync_64KiB trial=3 ops=100 bytes=65536 p50_us=347.6 p95_us=375.4 p99_us=390.2 mean_us=351.0 min_us=332.1 max_us=426.2 ops_per_sec=2848.1 mib_per_sec=178.01 wall_ms=35.11
+RAW case=local_dir_store_put_256KiB trial=1 ops=100 bytes=262144 p50_us=292.8 p95_us=320.6 p99_us=331.9 mean_us=299.3 min_us=283.6 max_us=337.4 ops_per_sec=3340.7 mib_per_sec=835.17 wall_ms=29.93
+RAW case=durable_put_sync_256KiB trial=1 ops=100 bytes=262144 p50_us=626.3 p95_us=698.1 p99_us=832.2 mean_us=638.6 min_us=599.1 max_us=974.5 ops_per_sec=1565.5 mib_per_sec=391.37 wall_ms=63.88
+RAW case=local_dir_store_put_256KiB trial=2 ops=100 bytes=262144 p50_us=292.0 p95_us=323.6 p99_us=328.8 mean_us=298.9 min_us=282.3 max_us=335.2 ops_per_sec=3344.4 mib_per_sec=836.10 wall_ms=29.90
+RAW case=durable_put_sync_256KiB trial=2 ops=100 bytes=262144 p50_us=625.5 p95_us=660.8 p99_us=905.7 mean_us=636.0 min_us=596.1 max_us=958.3 ops_per_sec=1571.9 mib_per_sec=392.99 wall_ms=63.62
+RAW case=local_dir_store_put_256KiB trial=3 ops=100 bytes=262144 p50_us=294.7 p95_us=327.5 p99_us=355.2 mean_us=301.0 min_us=282.6 max_us=356.4 ops_per_sec=3320.9 mib_per_sec=830.23 wall_ms=30.11
+RAW case=durable_put_sync_256KiB trial=3 ops=100 bytes=262144 p50_us=624.6 p95_us=657.1 p99_us=874.4 mean_us=635.2 min_us=596.9 max_us=1013.1 ops_per_sec=1574.1 mib_per_sec=393.52 wall_ms=63.53
+RAW case=raw_fsync_rename_dirsync_4KiB trial=1 ops=200 bytes=4096 p50_us=257.9 p95_us=282.0 p99_us=289.7 mean_us=261.6 min_us=248.4 max_us=342.0 ops_per_sec=3822.5 wall_ms=52.32
+RAW case=raw_fsync_rename_dirsync_4KiB trial=2 ops=200 bytes=4096 p50_us=255.9 p95_us=281.9 p99_us=288.2 mean_us=259.6 min_us=244.5 max_us=368.6 ops_per_sec=3851.3 wall_ms=51.93
+RAW case=raw_fsync_rename_dirsync_4KiB trial=3 ops=200 bytes=4096 p50_us=252.5 p95_us=277.4 p99_us=292.0 mean_us=256.7 min_us=244.1 max_us=304.2 ops_per_sec=3895.5 wall_ms=51.34
+
+=== Summary (3-trial median [min..max] spread) ===
+| Benchmark                                  |         p50 (us) |         p95 (us) |         p99 (us) |        ops/sec |        MiB/s |
+|--------------------------------------------|------------------|------------------|------------------|----------------|--------------|
+| LocalWalVolumeLog::append (512 B)          |  103.0 [102..104] |  138.5 [137..146] |  149.2 [149..149] |         9126.0 |            - |
+| LocalWalVolumeLog::append (4096 B)         |  153.7 [147..154] |  173.5 [166..174] |  182.3 [178..185] |         6457.0 |            - |
+| LocalDirStore::put_data (4KiB, unsync)     |   30.3 [30..31] |   44.6 [36..50] |   55.0 [53..68] |        32254.7 |       125.99 |
+| Durable put_data (4KiB, sync+dir)          |  256.0 [254..256] |  286.0 [285..292] |  315.7 [299..351] |         3821.6 |        14.93 |
+| LocalDirStore::put_data (64KiB, unsync)    |   89.2 [88..89] |  114.5 [113..116] |  125.8 [125..129] |        10958.9 |       684.93 |
+| Durable put_data (64KiB, sync+dir)         |  347.6 [347..348] |  376.2 [375..380] |  390.2 [378..396] |         2845.1 |       177.82 |
+| LocalDirStore::put_data (256KiB, unsync)   |  292.8 [292..295] |  323.6 [321..327] |  331.9 [329..355] |         3340.7 |       835.17 |
+| Durable put_data (256KiB, sync+dir)        |  625.5 [625..626] |  660.8 [657..698] |  874.4 [832..906] |         1571.9 |       392.99 |
+| Raw fsync+rename+dir_sync (4 KiB floor)    |  255.9 [252..258] |  281.9 [277..282] |  289.7 [288..292] |         3851.3 |            - |
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.92s
+```
+
+### Verbatim Raw Output — `raft_volume_failover` (Single-VM Local NVMe Baseline)
+
+```text
+running 1 test
+test bench_raft_3node_volume_commit_and_failover ... === Local Loopback VolumeLog Benchmark (trials=3, n=200 files/trial x 4 WAL commits/file = 800 commits/trial, 4 KiB extent/file) ===
+trial 1 LocalWalVolumeLog (1-node fsync)   : wall=130.2ms files/s=1536.6 commits/s=6146.3 p50=0.638ms p95=0.835ms p99=1.031ms
+trial 1 RaftVolumeLog (3-node Fdatasync)   : wall=245.8ms files/s=813.7 commits/s=3254.8 p50=1.209ms p95=1.422ms p99=1.737ms | failover=163.8ms
+trial 2 LocalWalVolumeLog (1-node fsync)   : wall=124.9ms files/s=1601.6 commits/s=6406.3 p50=0.619ms p95=0.732ms p99=0.908ms
+trial 2 RaftVolumeLog (3-node Fdatasync)   : wall=247.0ms files/s=809.8 commits/s=3239.1 p50=1.225ms p95=1.434ms p99=1.737ms | failover=194.2ms
+trial 3 LocalWalVolumeLog (1-node fsync)   : wall=125.4ms files/s=1595.2 commits/s=6380.8 p50=0.624ms p95=0.733ms p99=0.935ms
+trial 3 RaftVolumeLog (3-node Fdatasync)   : wall=245.0ms files/s=816.5 commits/s=3265.9 p50=1.205ms p95=1.419ms p99=1.756ms | failover=128.3ms
+
+Backend                      | commits/s med [min..max]      | files/s med [min..max]    | file p50 ms [min..max] | file p95 ms [min..max] | file p99 ms [min..max]
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+LocalWalVolumeLog (1-node)   |     6380.8 [ 6146.3.. 6406.3] |   1595.2 [1536.6..1601.6] |  0.624 [0.619..0.638] |  0.733 [0.732..0.835] |  0.935 [0.908..1.031]
+RaftVolumeLog (3-node)       |     3254.8 [ 3239.1.. 3265.9] |    813.7 [ 809.8.. 816.5] |  1.209 [1.205..1.225] |  1.422 [1.419..1.434] |  1.737 [1.737..1.756]
+
+3-Node Leader Failover (kill -> elect -> read_index -> VolumeService::open): median=163.8ms [min=128.3ms .. max=194.2ms] (raw=["163.8ms", "194.2ms", "128.3ms"])
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.03s
+```
+
+### Decisions & Findings Settled
+
+1. **Local NVMe WAL durability is ~103–154 µs p50 (`6.5k–9.1k commits/s`):** `LocalWalVolumeLog::append` achieves `103.0 µs` p50 (`149.2 µs` p99, `9,126 ops/s`) for 512 B metadata commits and `153.7 µs` p50 (`182.3 µs` p99, `6,457 ops/s`) for 4 KiB commits with tight `[102..104 µs]` / `[147..154 µs]` 3-trial spread — orders of magnitude below remote object-store commit RTT (~5–20 ms), confirming the local-WAL / Raft metadata plane architecture.
+2. **Zero overhead over the raw OS durability floor on `put_data`:** Durable `4 KiB` blob write (`256.0 µs` p50, `3,821.6 ops/s`) matches the raw `fsync + rename + dir_sync` floor (`255.9 µs` p50, `3,851.3 ops/s`), while unsynced `LocalDirStore::put_data` runs at `30.3 µs` (4 KiB), `89.2 µs` (64 KiB, `684.9 MiB/s`), and `292.8 µs` (256 KiB, `835.2 MiB/s`), confirming why extent writes batch into larger blobs before syncing or uploading.
+3. **3-node `RaftVolumeLog` (`Fdatasync`) costs ~1.96× single-node `LocalWalVolumeLog` on local NVMe:** End-to-end 4-WAL-commit file creation runs at `3,254.8 commits/s` (`1.209 ms` file p50, `1.737 ms` p99) vs `6,380.8 commits/s` (`0.624 ms` p50) for single-node WAL, with full leader kill -> election -> `read_index` -> `VolumeService::open` failover in **`163.8 ms` median** (`[128.3..194.2 ms]`).
+4. **Not measured in this run:** Cross-AZ / multi-VM VPC network RTT for 3-node `RaftVolumeLog` (this run placed all 3 Raft peers on loopback over one EC2 Nitro NVMe volume).
