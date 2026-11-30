@@ -19,6 +19,7 @@ pub mod shm_nic;
 pub mod switch;
 pub mod tunnel;
 pub mod upgrade;
+pub mod uplink;
 
 pub use address::{
     AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
@@ -75,15 +76,15 @@ pub use shm_nic::{
     nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressRefusal, EgressSink, ImportedSandboxState, ManualClock,
-    MonotonicClock, MoveInSummary, MoveOutSummary, SandboxRegistration, Switch, SwitchConfig,
-    SwitchError, SwitchStats, SystemMonotonicClock,
+    CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
+    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
+    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
-    DEFAULT_UDP_SOCKET_BUF_BYTES, HMAC_TRAILER_LEN, MAX_TUNNEL_PAYLOAD_LEN,
-    MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator, TUNNEL_MAGIC,
-    TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
+    DEFAULT_UDP_SOCKET_BUF_BYTES, HMAC_TRAILER_LEN, MAX_GSO_BYTES, MAX_GSO_SEGMENTS,
+    MAX_TUNNEL_PAYLOAD_LEN, MIN_TUNNEL_PROTOCOL_VERSION, MovedPayload, NonceGenerator,
+    TUNNEL_MAGIC, TUNNEL_PROTOCOL_VERSION, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
     TunnelMessageType, TunnelTransport, UdpTunnelTransport, configure_udp_socket_buffers,
     decode_tunnel_datagram, encode_moved_frame, encode_tunnel_datagram,
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
@@ -93,3 +94,4 @@ pub use upgrade::{
     UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
     encode_egress_policy,
 };
+pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

@@ -9,6 +9,7 @@ readme.workspace = true
 
 [dependencies]
 rvisor-kernel-abi = { workspace = true }
+rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-table = { workspace = true }
 rvisor-kernel-frames = { workspace = true }
@@ -16,7 +17,6 @@ rvisor-kernel-task = { workspace = true }
 rvisor-kernel-mm = { workspace = true }
 
 [dev-dependencies]
-rvisor-kernel-arch = { workspace = true }
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -31,4 +31,8 @@ harness = false
 
 [[bench]]
 name = "tmpfs_io"
+harness = false
+
+[[bench]]
+name = "epoll_clone_reset"
 harness = false

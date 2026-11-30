@@ -16,8 +16,9 @@ use rvisor_kernel_arch::x86_64::{
     FP_SW_FRAME_OFFSET, FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2_SIZE, FpState as X86_64FpState,
     FpxSwBytes, SYSCALL_INSN_LEN as X86_64_SYSCALL_INSN_LEN, UContext as X86_64UContext,
     XSTATE_MIN_SIZE, build_rt_sigframe as build_x86_64_sigframe,
+    build_rt_sigframe_xsave as build_x86_64_sigframe_xsave,
     is_guest_user_addr as is_x86_64_guest_user_addr,
-    parse_rt_sigframe_split as parse_x86_64_sigframe_split,
+    parse_rt_sigframe_split as parse_x86_64_sigframe_split, xsave_image_from_sigframe,
 };
 use rvisor_kernel_arch::{ArchKind, SignalFrameLayout};
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
@@ -133,12 +134,16 @@ pub fn deliver_pending_signals(
         thread,
         pending_restart,
         &|| false,
+        None,
     )
 }
 
 /// [`deliver_pending_signals`], except that a dequeued `SIGKILL` for which
 /// `spare_kill()` is true is consumed without killing the group (the wake-up
 /// `SIGKILL` of a thread killed by a sibling's `execve`).
+///
+/// `x86_64_xstate` is the task's whole XSAVE image when the platform carries one
+/// (`TaskFpState` holds only its FXSAVE part); the frame of a caught signal then saves it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn deliver_pending_signals_sparing(
     mm: &dyn GuestMm,
@@ -149,6 +154,7 @@ pub(crate) fn deliver_pending_signals_sparing(
     thread: &RegisteredThread,
     pending_restart: Option<RestartKind>,
     spare_kill: &dyn Fn() -> bool,
+    x86_64_xstate: Option<&[u8]>,
 ) -> SignalDeliveryResult {
     let arch = mm.arch();
 
@@ -235,6 +241,7 @@ pub(crate) fn deliver_pending_signals_sparing(
                         thread,
                         &sig,
                         &mut restart,
+                        x86_64_xstate,
                     ),
                 };
                 if let Some(done) = res {
@@ -356,6 +363,7 @@ fn deliver_caught_x86_64(
     thread: &RegisteredThread,
     sig: &rvisor_kernel_task::DeliveredSignal,
     restart: &mut Option<RestartKind>,
+    xstate: Option<&[u8]>,
 ) -> Option<SignalDeliveryResult> {
     let (mut interrupted, interrupted_fp) = load_x86_64_regs(tasks, owner);
     let restart_commit = if let Some(kind) = *restart {
@@ -392,14 +400,26 @@ fn deliver_caught_x86_64(
         altstack.flags |= SS_ONSTACK;
     }
 
-    let built = match build_x86_64_sigframe(
-        &interrupted,
-        &interrupted_fp,
-        &sig.action,
-        &sig.info,
-        old_mask_for_frame,
-        altstack,
-    ) {
+    let built = match xstate {
+        Some(xstate) => build_x86_64_sigframe_xsave(
+            &interrupted,
+            xstate,
+            mm.fp_layout().feature_mask,
+            &sig.action,
+            &sig.info,
+            old_mask_for_frame,
+            altstack,
+        ),
+        None => build_x86_64_sigframe(
+            &interrupted,
+            &interrupted_fp,
+            &sig.action,
+            &sig.info,
+            old_mask_for_frame,
+            altstack,
+        ),
+    };
+    let built = match built {
         Ok(res) => res,
         Err(err) => {
             let fault_addr = match err {
@@ -829,6 +849,14 @@ fn handle_rt_sigreturn_x86_64(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
 
     store_x86_64_regs(ctx.tasks, ctx.owner, restored.regs, restored.fp);
     ctx.fp_restored = true;
+    let fp_layout = ctx.mm.fp_layout();
+    if fp_layout.size as usize > X86_64FpState::FXSAVE_SIZE {
+        ctx.fp_xstate = Some(xsave_image_from_sigframe(
+            fp_buf.as_deref(),
+            &restored.fp,
+            fp_layout,
+        ));
+    }
     ctx.tasks.set_blocked_mask(ctx.owner, restored.sigmask);
 
     // Best-effort altstack restoration (masking runtime-only SS_ONSTACK flag).

@@ -154,6 +154,67 @@ pub fn resolve_rvisor_platform(explicit: Option<&str>) -> Result<&'static str, S
     }
 }
 
+/// Parse a comma-separated `--rvisor-platforms` list (`systrap|kvm|ptrace|auto`),
+/// deduplicating while preserving user order. Rejects empty lists, empty segments,
+/// and unknown or architecture-unsupported platform names.
+pub fn parse_rvisor_platforms(spec: &str) -> Result<Vec<String>, String> {
+    if spec.trim().is_empty() {
+        return Err(
+            "`--rvisor-platforms` requires at least one platform (expected comma-separated `systrap`, `kvm`, `ptrace`, or `auto`)"
+                .into(),
+        );
+    }
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Err("empty platform segment in `--rvisor-platforms`".into());
+        }
+        match norm.as_str() {
+            "systrap" | "kvm" | "ptrace" | "auto" => {
+                resolve_rvisor_platform(Some(&norm))?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown rvisor platform `{other}` in `--rvisor-platforms` (expected `systrap`, `kvm`, `ptrace`, or `auto`)"
+                ));
+            }
+        }
+        if !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Check host prerequisites for a resolved rvisor platform backend before running tests.
+pub fn check_rvisor_platform_prereqs(resolved_platform: &str) -> Result<(), String> {
+    if resolved_platform == "kvm" {
+        check_dev_kvm(Path::new("/dev/kvm"))?;
+    }
+    Ok(())
+}
+
+fn check_dev_kvm(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!(
+            "rvisor kvm platform unavailable: {} does not exist",
+            path.display()
+        ));
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "rvisor kvm platform unavailable: cannot open {} read-write: {e}",
+                path.display()
+            )
+        })
+}
+
 /// Configuration for executing a suite of static test binaries.
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -691,7 +752,7 @@ pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
             mode,
             busybox,
         } => {
-            resolve_rvisor_platform(platform.as_deref())?;
+            let resolved = resolve_rvisor_platform(platform.as_deref())?;
             if !warden_bin.is_file() {
                 return Err(format!(
                     "rvisor runner: warden binary not found at {}",
@@ -706,6 +767,7 @@ pub fn validate_runner(runner: &RunnerKind) -> Result<(), String> {
                         .map_or("<none>".into(), |p| p.display().to_string())
                 ));
             }
+            check_rvisor_platform_prereqs(resolved)?;
             Ok(())
         }
         RunnerKind::Runsc { runsc_bin, .. } => {
