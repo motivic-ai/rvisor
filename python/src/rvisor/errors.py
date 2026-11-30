@@ -93,6 +93,22 @@ class NotLeaderError(DataError):
         super().__init__(status_code, detail, status_name="NotLeader")
 
 
+class DrainingError(DataError):
+    """Server is shutting down and did not apply the request (`RVDT` status 20).
+
+    The request was not executed and is safe to retry against another node,
+    including non-idempotent mutations.
+    """
+
+    def __init__(
+        self,
+        message: str = "server is shutting down",
+        *,
+        status_code: int = 20,
+    ) -> None:
+        super().__init__(status_code, message, status_name="Draining")
+
+
 class RingLaggedError(DataError):
     """Ring reader cursor fell behind `earliest_seq` (`RVDT` status 6)."""
 

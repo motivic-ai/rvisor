@@ -1,11 +1,13 @@
 //! A sandbox's console over `GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`.
 //!
 //! After the `101` both directions carry frames `[type: u8][len: u32 LE][payload]`,
-//! `len <= 65536`. Either side ignores a type it does not know.
+//! `len <= 65536`. Either side ignores a type it does not know. A server sends an empty
+//! `Output` frame on a stream that carried nothing for a while (a heartbeat).
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rvisor_protocol::ExitReason;
 
@@ -30,6 +32,9 @@ pub struct AttachOptions {
     pub offset: u64,
     /// Ask the server to terminate the sandbox when the stream ends without an exit.
     pub kill_on_close: bool,
+    /// Declare the connection dead when no frame arrives for this long. Armed by the first
+    /// heartbeat, so a server that sends none is never declared dead for being quiet.
+    pub heartbeat_timeout: Option<Duration>,
 }
 
 /// How the sandbox's main process ended, as in its exit record.
@@ -78,10 +83,15 @@ pub struct ConsoleSession {
     reader: BufReader<TcpStream>,
     writer: ConsoleWriter,
     payload: Vec<u8>,
+    heartbeat_timeout: Option<Duration>,
+    armed: bool,
 }
 
 impl ConsoleSession {
-    pub(crate) fn new(reader: BufReader<TcpStream>) -> Result<Self> {
+    pub(crate) fn new(
+        reader: BufReader<TcpStream>,
+        heartbeat_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let stream = reader.get_ref();
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
@@ -93,6 +103,8 @@ impl ConsoleSession {
             reader,
             writer,
             payload: Vec::new(),
+            heartbeat_timeout: heartbeat_timeout.filter(|t| !t.is_zero()),
+            armed: false,
         })
     }
 
@@ -100,21 +112,15 @@ impl ConsoleSession {
         self.writer.clone()
     }
 
-    /// Block for the next event. A stream that ends without an exit frame is an
-    /// `UnexpectedEof` transport error.
+    /// Block for the next event; heartbeats are not events. A stream that ends without an
+    /// exit frame is an `UnexpectedEof` transport error, and one silent past the armed
+    /// heartbeat timeout a `TimedOut` one.
     pub fn recv(&mut self) -> Result<ConsoleEvent<'_>> {
         loop {
             let mut header = [0u8; FRAME_HEADER_LEN];
-            self.reader.read_exact(&mut header).map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "console stream ended without an exit frame",
-                    )
-                } else {
-                    e
-                }
-            })?;
+            self.reader
+                .read_exact(&mut header)
+                .map_err(|e| self.read_error(e))?;
             let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
             if len > MAX_FRAME_PAYLOAD {
                 return Err(Error::Protocol(format!(
@@ -122,7 +128,9 @@ impl ConsoleSession {
                 )));
             }
             self.payload.resize(len, 0);
-            self.reader.read_exact(&mut self.payload)?;
+            if let Err(e) = self.reader.read_exact(&mut self.payload) {
+                return Err(self.read_error(e));
+            }
             match header[0] {
                 FRAME_START if len >= 8 => {
                     let mut raw = [0u8; 8];
@@ -145,10 +153,43 @@ impl ConsoleSession {
                     )));
                 }
                 FRAME_OUTPUT if len > 0 => break,
+                FRAME_OUTPUT => self.arm()?,
                 _ => {}
             }
         }
         Ok(ConsoleEvent::Output(&self.payload))
+    }
+
+    /// Whether a heartbeat has been seen, so silence now counts against the server.
+    pub fn heartbeat_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn arm(&mut self) -> Result<()> {
+        if let Some(timeout) = self.heartbeat_timeout.filter(|_| !self.armed) {
+            self.reader.get_ref().set_read_timeout(Some(timeout))?;
+            self.armed = true;
+        }
+        Ok(())
+    }
+
+    fn read_error(&self, e: io::Error) -> Error {
+        match e.kind() {
+            io::ErrorKind::UnexpectedEof => Error::Transport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "console stream ended without an exit frame",
+            )),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut if self.armed => {
+                Error::Transport(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "no frame from the server for {:.1} s although it sends heartbeats: the connection is dead",
+                        self.heartbeat_timeout.unwrap_or_default().as_secs_f64()
+                    ),
+                ))
+            }
+            _ => Error::Transport(e),
+        }
     }
 }
 
