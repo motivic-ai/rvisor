@@ -4,18 +4,24 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_blob::{BlobStore, LocalDirStore};
 use rvisor_infra_autoscaler::daemon::{
     AutoscalerCliConfig, AutoscalerDaemonHandle, CliAction, DriverKind, MAX_HTTP_BODY_BYTES,
     parse_args_from,
 };
 use rvisor_infra_autoscaler::json::{JsonValue, parse_json};
+use rvisor_infra_data::{
+    CreateOrOpenReq, DataClient, DataServer, DataServerHandle, DataService, DataServiceConfig,
+    DurabilityMode, ListenEndpoint, LocalWalDataLog, ObjectKind, SystemClock as DataSystemClock,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -188,6 +194,14 @@ fn parse_args_all_drivers_and_full_flags() {
         "127.0.0.1:9001,127.0.0.1:9002",
         "--membership-addr",
         "127.0.0.1:9003",
+        "--api-addr",
+        "127.0.0.1:8080",
+        "--api-key-file",
+        "/tmp/admin.key",
+        "--data-addr",
+        "127.0.0.1:7001",
+        "--function-interval-ms",
+        "200",
         "--max-ticks",
         "10",
     ])
@@ -209,12 +223,17 @@ fn parse_args_all_drivers_and_full_flags() {
     assert_eq!(cfg.tick_interval_ms, 50);
     assert_eq!(cfg.reconcile_interval_ms, 250);
     assert_eq!(cfg.membership_addrs.len(), 3);
+    assert_eq!(cfg.api_addr, Some("127.0.0.1:8080".parse().unwrap()));
+    assert_eq!(cfg.api_key_file, Some(PathBuf::from("/tmp/admin.key")));
+    assert_eq!(cfg.data_addr.as_deref(), Some("127.0.0.1:7001"));
+    assert_eq!(cfg.function_interval_ms, 200);
     assert_eq!(cfg.max_ticks, Some(10));
 
     let CliAction::Run(once_cfg) = parse_args_from(["--once"]).unwrap() else {
         panic!("expected CliAction::Run");
     };
     assert_eq!(once_cfg.max_ticks, Some(1));
+    assert_eq!(once_cfg.function_interval_ms, 1_000);
 }
 
 #[test]
@@ -225,6 +244,8 @@ fn parse_args_rejects_invalid_inputs() {
         &["--tick-interval-ms", "0"],
         &["--tick-interval-ms", "not-a-num"],
         &["--reconcile-interval-ms", "0"],
+        &["--function-interval-ms", "0"],
+        &["--function-interval-ms", "bad"],
         &["--max-ticks", "0"],
         &["--status-listen", "not-an-addr"],
         &["--spot-notice-listen", "127.0.0.1:99999"],
@@ -232,6 +253,11 @@ fn parse_args_rejects_invalid_inputs() {
         &["--spot-notice-addr-file", "/tmp/b.addr"],
         &["--membership-addr", "bad-addr"],
         &["--membership-addr", ","],
+        &["--api-addr", "not-an-addr"],
+        &["--api-addr", "127.0.0.1:8080"],
+        &["--data-addr", "127.0.0.1:7001"],
+        &["--api-key-file", "/tmp/admin.key"],
+        &["--api-addr", "127.0.0.1:8080", "--data-addr", "   "],
         &["--unknown-flag"],
         &["--shadow=true"],
         &["--once=1"],
@@ -487,6 +513,7 @@ fn in_process_daemon_handle_tolerates_unreachable_membership_and_shuts_down() {
         // Port 1 on loopback is guaranteed unreachable (or refused), verifying no panic.
         membership_addrs: vec!["127.0.0.1:1".parse().unwrap()],
         max_ticks: Some(2),
+        ..AutoscalerCliConfig::default()
     };
 
     let handle = AutoscalerDaemonHandle::start(cfg).expect("start daemon handle");
@@ -499,4 +526,316 @@ fn in_process_daemon_handle_tolerates_unreachable_membership_and_shuts_down() {
     assert!(final_snap.shadow);
     assert_eq!(final_snap.ticks, 2);
     assert!(final_snap.reconcile_runs >= 1);
+    assert!(final_snap.function_pools.is_none());
+    assert!(!final_snap.to_status_json().contains("function_pools"));
+}
+
+struct StubFunctionApi {
+    addr: SocketAddr,
+    scale_posts: Arc<Mutex<Vec<String>>>,
+    seen_auth: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StubFunctionApi {
+    fn start(queue_id: u64, expected_key: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub api");
+        let addr = listener.local_addr().unwrap();
+        let scale_posts = Arc::new(Mutex::new(Vec::new()));
+        let seen_auth = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let desired_state = Arc::new(AtomicU64::new(0));
+
+        let posts_c = Arc::clone(&scale_posts);
+        let auth_c = Arc::clone(&seen_auth);
+        let stop_c = Arc::clone(&stop);
+        let desired_c = Arc::clone(&desired_state);
+
+        let handle = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(pos) = header_end
+                                && buf.len() >= pos + 4 + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some(pos) = header_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let body =
+                    String::from_utf8_lossy(&buf[pos + 4..pos + 4 + content_len]).into_owned();
+                let req_line = head.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("authorization")
+                    {
+                        auth_c.lock().unwrap().push(v.trim().to_owned());
+                    }
+                }
+                let expected_hdr = format!("Bearer {expected_key}");
+                let authorized = head.lines().skip(1).any(|l| {
+                    l.split_once(':').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("authorization") && v.trim() == expected_hdr
+                    })
+                });
+                let (status, reason, resp_body) = if !authorized {
+                    (
+                        401,
+                        "Unauthorized",
+                        r#"{"error":"unauthorized"}"#.to_owned(),
+                    )
+                } else if method == "GET" && target == "/v1/internal/functions" {
+                    (
+                        200,
+                        "OK",
+                        format!(
+                            r#"{{"functions":[{{"name":"infer","tenant_id":1,"revision":1,"current":true,"spec_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queue_object_id":{queue_id},"shape_class":1,"cpu_millis":1000,"memory_mib":512,"tier":"spot","runtime":"rvisor","target_concurrency":1,"max_concurrency":2,"min_replicas":0,"max_replicas":8,"buffer_replicas":0,"scaleup_window_ms":0,"scaledown_window_ms":0,"stale_after_ms":30000,"created_at_unix_ms":1700000000000,"updated_at_unix_ms":1700000000000}}]}}"#
+                        ),
+                    )
+                } else if method == "GET" && target == "/v1/functions/infer/status?tenant_id=1" {
+                    let cur = desired_c.load(Ordering::Acquire);
+                    (
+                        200,
+                        "OK",
+                        format!(
+                            r#"{{"name":"infer","revisions":[{{"revision":1,"current":true,"desired":{cur},"starting":{cur},"ready":0,"stopping":0,"queued":null,"in_flight":null,"oldest_queued_age_ms":null,"sampled_at_unix_ms":null}}]}}"#
+                        ),
+                    )
+                } else if method == "POST" && target == "/v1/internal/functions/scale" {
+                    posts_c.lock().unwrap().push(body.clone());
+                    let desired = parse_json(&body)
+                        .ok()
+                        .and_then(|v| v.get("desired_replicas").and_then(JsonValue::as_u64))
+                        .unwrap_or(0);
+                    desired_c.store(desired, Ordering::Release);
+                    (
+                        200,
+                        "OK",
+                        format!(
+                            r#"{{"revision":1,"desired":{desired},"starting":{desired},"ready":0,"stopping":0}}"#
+                        ),
+                    )
+                } else {
+                    (404, "Not Found", r#"{"error":"not_found"}"#.to_owned())
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            addr,
+            scale_posts,
+            seen_auth,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StubFunctionApi {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct LocalDataServer {
+    _tmp: TempDirGuard,
+    handle: DataServerHandle,
+}
+
+impl LocalDataServer {
+    fn start(tag: &str) -> Self {
+        let tmp = TempDirGuard::new(tag);
+        let log = Arc::new(
+            LocalWalDataLog::open(tmp.path().join("wal"), DurabilityMode::WalBuffered)
+                .expect("open wal"),
+        );
+        let blob_store =
+            Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("open blob store"));
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                log,
+                blob_store as Arc<dyn BlobStore>,
+                Arc::new(DataSystemClock::new()),
+            )
+            .expect("open data service"),
+        );
+        let handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+            .expect("bind data server")
+            .spawn();
+        Self { _tmp: tmp, handle }
+    }
+}
+
+#[test]
+fn daemon_function_loop_reports_status_honours_shadow_key_file_and_max_ticks() {
+    let data = LocalDataServer::start("fn-loop");
+    let mut data_client = DataClient::connect(data.handle.bound_addr()).expect("connect data");
+    let queue_id = data_client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "fn-app",
+            "infer",
+        ))
+        .expect("create queue")
+        .object_id;
+    data_client
+        .queue_put_batch(queue_id, &[b"a".as_slice(), b"b".as_slice()], false)
+        .expect("enqueue 2 items");
+
+    let tmp = TempDirGuard::new("fn-keys");
+    let key_file = tmp.path().join("admin.key");
+    fs::write(&key_file, "secret-admin-token\n").expect("write key file");
+
+    // Empty / whitespace / missing key files fail closed at startup.
+    let empty_key = tmp.path().join("empty.key");
+    fs::write(&empty_key, "   \n").unwrap();
+    let bad_cfg = AutoscalerCliConfig {
+        api_addr: Some("127.0.0.1:1".parse().unwrap()),
+        api_key_file: Some(empty_key),
+        data_addr: Some(data.handle.bound_addr().to_string()),
+        max_ticks: Some(1),
+        ..AutoscalerCliConfig::default()
+    };
+    assert!(AutoscalerDaemonHandle::start(bad_cfg).is_err());
+
+    // 1. Live mode: posts scale(2), authenticates via key file, reports /status, exits on /v1/shutdown.
+    let api = StubFunctionApi::start(queue_id, "secret-admin-token");
+    let cfg = AutoscalerCliConfig {
+        status_listen: Some("127.0.0.1:0".parse().unwrap()),
+        tick_interval_ms: 25,
+        reconcile_interval_ms: 100,
+        api_addr: Some(api.addr),
+        api_key_file: Some(key_file.clone()),
+        data_addr: Some(data.handle.bound_addr().to_string()),
+        function_interval_ms: 25,
+        ..AutoscalerCliConfig::default()
+    };
+    let handle = AutoscalerDaemonHandle::start(cfg).expect("start live daemon");
+    let status_addr = handle.status_addr().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status_doc = None;
+    while Instant::now() < deadline {
+        let (code, body) = send_http(status_addr, "GET", "/status", "");
+        assert_eq!(code, 200);
+        let doc = parse_json(&body).expect("valid status json");
+        let posts_sent = doc
+            .get("function_pools")
+            .and_then(|fp| fp.get("posts_sent"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        if posts_sent >= 1 {
+            status_doc = Some(doc);
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let doc = status_doc.expect("function loop did not post scale decision");
+    let fp = doc
+        .get("function_pools")
+        .expect("function_pools present in /status");
+    assert_eq!(fp.get("pools_known").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(fp.get("posts_sent").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(fp.get("posts_failed").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(fp.get("posts_refused").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        fp.get("samples_skipped").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        fp.get("revisions_retired").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert!(fp.get("last_round_duration_ms").is_some());
+    let pools = fp
+        .get("pools")
+        .and_then(JsonValue::as_array)
+        .expect("pools array");
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].get_str("pool_id"), Some("fn:1:infer:r1"));
+    assert_eq!(
+        pools[0].get("last_desired").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(pools[0].get_str("last_api_status"), Some("200"));
+    assert!(
+        api.seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h == "Bearer secret-admin-token")
+    );
+
+    let (code, _) = send_http(status_addr, "POST", "/v1/shutdown", "");
+    assert_eq!(code, 200);
+    let _ = handle.join().expect("clean shutdown");
+
+    // 2. Shadow mode + --max-ticks 2: computes decisions, posts nothing, exits cleanly.
+    let shadow_api = StubFunctionApi::start(queue_id, "secret-admin-token");
+    let shadow_cfg = AutoscalerCliConfig {
+        shadow: true,
+        tick_interval_ms: 15,
+        reconcile_interval_ms: 50,
+        api_addr: Some(shadow_api.addr),
+        api_key_file: Some(key_file),
+        data_addr: Some(data.handle.bound_addr().to_string()),
+        function_interval_ms: 15,
+        max_ticks: Some(2),
+        ..AutoscalerCliConfig::default()
+    };
+    let shadow_handle = AutoscalerDaemonHandle::start(shadow_cfg).expect("start shadow daemon");
+    let shadow_snap = shadow_handle.join().expect("join shadow daemon");
+    let shadow_fp = shadow_snap
+        .function_pools
+        .expect("function_pools snapshot present");
+    assert_eq!(shadow_fp.pools_known, 1);
+    assert_eq!(shadow_fp.posts_sent, 0);
+    assert_eq!(shadow_fp.pools[0].last_desired, Some(2));
+    assert_eq!(shadow_fp.pools[0].last_api_status, None);
+    assert!(shadow_api.scale_posts.lock().unwrap().is_empty());
 }
