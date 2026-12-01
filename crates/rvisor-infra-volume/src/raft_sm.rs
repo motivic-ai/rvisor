@@ -135,14 +135,16 @@ impl VolumeRaftFatalHandle {
             node.set_partitioned(true);
             // Spawn a dedicated thread to call `node.shutdown()`, since `StateMachine::apply`
             // runs on the Raft actor thread and `RaftNode::shutdown()` joins that thread.
+            // The slot is locked before the thread exists, so `join_shutdown` cannot find it
+            // empty while the halt thread is already running.
             let node_id = node.node_id();
+            let mut guard = join_slot.lock().unwrap_or_else(|e| e.into_inner());
             let spawned = thread::Builder::new()
                 .name(format!("rvisor-vol-raft-halt-{node_id}"))
                 .spawn(move || {
                     node.shutdown();
                 });
             if let Ok(handle) = spawned {
-                let mut guard = join_slot.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(handle);
             }
         });

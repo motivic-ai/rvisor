@@ -2074,8 +2074,8 @@ impl VolumeService {
             }
         };
 
+        self.check_not_fatal()?;
         if result.is_ok() {
-            self.check_not_fatal()?;
             self.condvar.notify_all();
         }
         result

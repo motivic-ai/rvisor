@@ -1984,10 +1984,17 @@ fn raft_3node_poisoned_leader_and_follower_leave_consensus_and_refuse_restart() 
             .unwrap()
             .1;
         let restart_dir = tmp.path().join(format!("node-{follower_noop_id}"));
+        let rebind_deadline = Instant::now() + Duration::from_secs(10);
         let bound_restart = loop {
             match BoundRaftNode::<NoopStateMachine>::bind(restart_addr) {
                 Ok(b) => break b,
-                Err(_) => thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    assert!(
+                        Instant::now() < rebind_deadline,
+                        "could not rebind {restart_addr}: {err}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         };
         let restarted = Arc::new(
