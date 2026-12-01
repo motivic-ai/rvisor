@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use rvisor_kernel_abi::signal::{KernelSigAction, SIGSET_SIZE, SIGUSR1, SigSet};
 use rvisor_kernel_core::PlatformError;
 
+use super::super::dirty_ring::VcpuDirtyRing;
 use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
 use super::super::sys::{
     EINVAL, ENODEV, KVM_CAP_IMMEDIATE_EXIT, KVM_SET_DEVICE_ATTR, KvmDeviceAttr,
@@ -217,6 +218,7 @@ impl MachineArch for Arm64 {
         }
 
         let vm = kvm.create_vm(c_long::from(vm_cfg.ipa_bits))?;
+        let dirty_ring_bytes = vm.enable_dirty_ring().ok_or(PlatformError::Unsupported)?;
         ensure_kick_signal_handler()?;
 
         let mmap_size = kvm.vcpu_mmap_size()?;
@@ -233,6 +235,8 @@ impl MachineArch for Arm64 {
             let vcpu_fd = vm.create_vcpu(i).map_err(errno_to_platform_error)?;
             let run =
                 RunPage::map(vcpu_fd.as_raw_fd(), mmap_size).map_err(errno_to_platform_error)?;
+            let dirty_ring = VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), dirty_ring_bytes)
+                .map_err(errno_to_platform_error)?;
             let mut init = preferred;
             init.features[0] |= 1u32 << KVM_ARM_VCPU_PSCI_0_2;
             if i != 0 {
@@ -244,7 +248,13 @@ impl MachineArch for Arm64 {
                 (&raw const init) as c_long,
             )
             .map_err(errno_to_platform_error)?;
-            vcpu_fds.push(VcpuFd::new(vcpu_fd, i, run, vm.ram_slots_handle()));
+            vcpu_fds.push(VcpuFd::new(
+                vcpu_fd,
+                i,
+                run,
+                dirty_ring,
+                vm.ram_slots_handle(),
+            ));
         }
 
         let mut create_dev = KvmCreateDevice {
