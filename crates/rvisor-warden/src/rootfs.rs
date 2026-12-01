@@ -5,10 +5,14 @@
 //! [`export_image_root`] turns what the guest wrote there back into an image.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobId, BlobStore};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore};
 use rvisor_image::{
     DeltaContent, DeltaInode, DeltaNode, ImageDelta, ImageError, ImageInodeId, ImageReader,
     IngestOptions, InodeKind, OverlayCommitResult, OverlayExtentPatch, OverlayNodeMeta,
@@ -51,6 +55,10 @@ impl RvimExtentImageSource {
 
     pub fn reader(&self) -> &ImageReader {
         &self.reader
+    }
+
+    pub fn store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
     }
 
     /// Resolve an `ImageBlobId` handed out by [`ExtentImageSource::file_extents`].
@@ -477,4 +485,153 @@ fn overlay_patches(
         patches.push(OverlayExtentPatch::bytes(start, buf));
     }
     Ok(patches)
+}
+
+/// Layered `BlobStore`: reads try `upper` then `lower` without promotion; writes go only to `upper`.
+pub struct LayeredBlobStore {
+    upper: Arc<dyn BlobStore>,
+    lower: Arc<dyn BlobStore>,
+}
+
+impl LayeredBlobStore {
+    /// Wrap `upper` (writes and first read lookup) over `lower` (read-only fallback).
+    pub fn new(upper: Arc<dyn BlobStore>, lower: Arc<dyn BlobStore>) -> Self {
+        Self { upper, lower }
+    }
+}
+
+impl BlobStore for LayeredBlobStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.upper.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get(id) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get(id),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get_range(id, offset, len) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get_range(id, offset, len),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        match self.upper.get_range_into(id, offset, dst) {
+            Ok(()) => Ok(()),
+            Err(BlobError::NotFound(_)) => self.lower.get_range_into(id, offset, dst),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        self.upper.ranges_are_local() && self.lower.ranges_are_local()
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        if let Some(meta) = self.upper.head(id)? {
+            return Ok(Some(meta));
+        }
+        self.lower.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.upper.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let mut merged: BTreeMap<BlobId, BlobMeta> = BTreeMap::new();
+        for (id, meta) in self.lower.list(class)? {
+            merged.insert(id, meta);
+        }
+        for (id, meta) in self.upper.list(class)? {
+            merged.insert(id, meta);
+        }
+        Ok(merged.into_iter().collect())
+    }
+}
+
+/// Layer `export_dir` over `base` when set, otherwise return `base` unchanged.
+pub(crate) fn layer_export_store(
+    base: Arc<dyn BlobStore>,
+    export_dir: Option<&Path>,
+) -> Result<Arc<dyn BlobStore>, WardenError> {
+    match export_dir {
+        Some(dir) => {
+            let upper: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(dir)?);
+            Ok(Arc::new(LayeredBlobStore::new(upper, base)))
+        }
+        None => Ok(base),
+    }
+}
+
+/// Remove a stale `--export-root <file>` before launch and require its directory to exist.
+pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
+    match fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(WardenError::Io {
+                context: "remove stale root export file",
+                source,
+            });
+        }
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent.is_dir() {
+        Ok(())
+    } else {
+        Err(WardenError::Cli(format!(
+            "`--export-root` directory `{}` does not exist",
+            parent.display()
+        )))
+    }
+}
+
+/// Atomically write `id` as `<66-hex>\n` to `path` via a same-directory temp file and rename.
+pub(crate) fn write_export_id_atomic(path: &Path, id: &BlobId) -> Result<(), WardenError> {
+    let file_name = path.file_name().ok_or_else(|| WardenError::Io {
+        context: "write root export file",
+        source: io::Error::new(io::ErrorKind::InvalidInput, "export path has no file name"),
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+    let line = format!("{}\n", crate::guestfs_bridge::format_blob_id_hex(id));
+    let res = (|| -> io::Result<()> {
+        let mut tmp = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(line.as_bytes())?;
+        tmp.sync_all()?;
+        drop(tmp);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(source) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WardenError::Io {
+            context: "write root export file",
+            source,
+        });
+    }
+    Ok(())
 }
