@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rvisor_blob::BlobStore;
 
@@ -376,7 +377,7 @@ pub fn ingest_gpu_userspace_layer<S: BlobStore + ?Sized>(
                         }
                         budget.charge(len)?;
                         layer_bytes += len;
-                        FileContent::InMemory(bytes.clone())
+                        FileContent::InMemory(Arc::from(bytes.as_slice()))
                     }
                     GpuLayerFileSource::HostPath(host_path) => {
                         let meta = fs::symlink_metadata(host_path)?;

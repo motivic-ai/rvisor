@@ -10,7 +10,8 @@
 //!
 //! - Every entry is owned by `0:0` (`uid = 0, gid = 0`) with permission bits masked to
 //!   [`MODE_PERM_MASK`] (`0o7777`) and `mtime_nsec = 0` (whole-second mtimes; fractional PAX
-//!   `mtime` values in a tar archive are truncated to whole seconds).
+//!   `mtime` values in a tar archive are floored toward negative infinity to whole seconds, so
+//!   e.g. `-10.25` becomes `-11`, matching POSIX `tv_sec`).
 //! - Neither [`commit`] nor [`ingest_tar`] overrides the root directory: root (`ImageInodeId(1)`)
 //!   always has `mode = 0o755`, `uid = 0`, `gid = 0`, `mtime_sec = 0`, `mtime_nsec = 0`. A `.`
 //!   directory entry in a tar archive is ignored; a non-directory at `.` is refused.
@@ -38,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
@@ -53,7 +55,7 @@ use crate::format::{
 };
 use crate::ingest::{
     FileContent, IngestOptions, IngestResult, IngestStats, Node, NodeBody, ROOT_NODE_IDX,
-    TreeState, check_image_path, check_symlink_target, parse_pax_timestamp, read_full_chunk,
+    TreeState, check_image_path, check_symlink_target, parse_pax_timestamp_strict, read_full_chunk,
 };
 use crate::reader::ImageReader;
 
@@ -535,7 +537,7 @@ pub fn commit<S: BlobStore + ?Sized>(
             }
             Some(actual_size) if actual_size != *size => {
                 return Err(ContextUploadError::InvalidInput(format!(
-                    "size mismatch for {path:?}: manifest declares {size} bytes, stored blob has {actual_size} bytes"
+                    "size mismatch for {path:?}: manifest declares {size} bytes, which does not match stored blob"
                 )));
             }
             Some(_) => {}
@@ -593,6 +595,7 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
 
     let mut prepared: BTreeMap<String, PreparedEntry> = BTreeMap::new();
     let mut entry_count = 0u64;
+    let mut total_file_bytes = 0u64;
     let mut archive = Archive::new(bounded);
 
     for entry_res in archive.entries().map_err(&map_tar_io)? {
@@ -615,6 +618,7 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
             continue;
         };
 
+        // Bound entry and inode counts before reading file bytes or expanding hard links.
         entry_count += 1;
         if entry_count > opts.max_entries as u64 {
             return Err(ContextUploadError::LimitExceeded(format!(
@@ -628,8 +632,19 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
                 opts.ingest.max_layer_entries
             )));
         }
+        if prepared.contains_key(&path) {
+            return Err(ContextUploadError::InvalidInput(format!(
+                "duplicate path {path:?} in tar archive"
+            )));
+        }
+        if 1u64.saturating_add(entry_count) > u64::from(opts.ingest.max_total_inodes) {
+            return Err(ContextUploadError::LimitExceeded(format!(
+                "tar archive exceeds max_total_inodes budget of {}",
+                opts.ingest.max_total_inodes
+            )));
+        }
 
-        let (mode, mtime_sec) = extract_context_tar_meta(&mut entry)?;
+        let (mode, mtime_sec) = extract_context_tar_meta(&mut entry, &path)?;
 
         let prep = match entry_type {
             EntryType::Directory => PreparedEntry {
@@ -642,6 +657,17 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
                 if declared_size > i64::MAX as u64 {
                     return Err(ContextUploadError::InvalidInput(format!(
                         "tar entry {path:?} size {declared_size} exceeds i64::MAX"
+                    )));
+                }
+                total_file_bytes =
+                    total_file_bytes.checked_add(declared_size).ok_or_else(|| {
+                        ContextUploadError::LimitExceeded(
+                            "total context file bytes overflow".into(),
+                        )
+                    })?;
+                if total_file_bytes > max_bytes {
+                    return Err(ContextUploadError::LimitExceeded(format!(
+                        "context file bytes ({total_file_bytes}) exceed budget of {max_bytes} bytes"
                     )));
                 }
                 let content = read_context_tar_file(
@@ -707,6 +733,19 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
                         "tar hardlink entry {path:?} target {target_path:?} is not a regular file"
                     )));
                 };
+                total_file_bytes =
+                    total_file_bytes
+                        .checked_add(content.size())
+                        .ok_or_else(|| {
+                            ContextUploadError::LimitExceeded(
+                                "total context file bytes overflow".into(),
+                            )
+                        })?;
+                if total_file_bytes > max_bytes {
+                    return Err(ContextUploadError::LimitExceeded(format!(
+                        "context file bytes ({total_file_bytes}) exceed budget of {max_bytes} bytes"
+                    )));
+                }
                 PreparedEntry {
                     mode: target.mode,
                     mtime_sec: target.mtime_sec,
@@ -758,21 +797,47 @@ pub fn ingest_tar<S: BlobStore + ?Sized>(
 
 /// Return all non-root entries of a committed context `RVIM` image, sorted lexicographically by
 /// path, with each regular file's `Sha256Leaf` digest computed from its bytes as stored.
+///
+/// Refuses non-context / non-`ImageIndex` blobs with [`ContextUploadError::NotFound`] and
+/// enforces the entry-count, path-length (`MAX_PATH_LEN`), and cumulative file-byte limits in
+/// `opts` with [`ContextUploadError::LimitExceeded`].
 pub fn listing<S: BlobStore + ?Sized>(
     store: &S,
     context_id: &BlobId,
+    opts: &ContextUploadOptions,
 ) -> Result<Vec<ContextEntry>, ContextUploadError> {
+    opts.ingest.validate()?;
+    let max_entries = usize::try_from(opts.ingest.max_layer_entries)
+        .unwrap_or(usize::MAX)
+        .min(opts.max_entries);
+    let max_bytes = opts
+        .ingest
+        .max_layer_uncompressed_bytes
+        .min(opts.ingest.max_total_uncompressed_bytes);
+
     let reader = match ImageReader::load(store, context_id) {
         Ok(r) => r,
-        Err(ImageError::Blob(BlobError::NotFound(id))) => {
-            return Err(ContextUploadError::NotFound(id));
+        Err(
+            ImageError::Blob(
+                BlobError::NotFound(_)
+                | BlobError::InvalidBlobClass { .. }
+                | BlobError::InvalidMagic { .. }
+                | BlobError::BufferTooShort { .. }
+                | BlobError::InvalidDiscriminant { .. }
+                | BlobError::InvalidFormat(_),
+            )
+            | ImageError::UnexpectedIndexKind(_)
+            | ImageError::InvalidMagic { .. },
+        ) => {
+            return Err(ContextUploadError::NotFound(*context_id));
         }
         Err(e) => return Err(e.into()),
     };
 
     let mut entries = Vec::new();
     let mut stack = Vec::new();
-    push_listing_children(&reader, ROOT_INODE_ID, "", &mut stack)?;
+    let mut total_hashed_bytes = 0u64;
+    push_listing_children(&reader, ROOT_INODE_ID, "", 0, max_entries, &mut stack)?;
 
     while let Some((ino, path)) = stack.pop() {
         let inode = reader.getattr(ino)?;
@@ -780,11 +845,25 @@ pub fn listing<S: BlobStore + ?Sized>(
         let mtime = inode.mtime_sec;
         let kind = match inode.kind {
             InodeKind::Directory => {
-                push_listing_children(&reader, ino, &path, &mut stack)?;
+                // `entries.len() + 1` accounts for this directory itself before pushing its kids.
+                push_listing_children(
+                    &reader,
+                    ino,
+                    &path,
+                    entries.len() + 1,
+                    max_entries,
+                    &mut stack,
+                )?;
                 ContextEntryKind::Directory
             }
             InodeKind::Symlink => {
                 let raw = reader.readlink(ino)?;
+                if raw.len() > MAX_PATH_LEN {
+                    return Err(ContextUploadError::LimitExceeded(format!(
+                        "context symlink {path:?} target length {} exceeds MAX_PATH_LEN ({MAX_PATH_LEN})",
+                        raw.len()
+                    )));
+                }
                 let target = std::str::from_utf8(raw)
                     .map_err(|_| {
                         ContextUploadError::InvalidInput(format!(
@@ -795,6 +874,17 @@ pub fn listing<S: BlobStore + ?Sized>(
                 ContextEntryKind::Symlink { target }
             }
             InodeKind::Regular => {
+                // Charge full logical file size (including any sparse / extent-less ranges)
+                // against the byte budget before hashing so huge extent-less files cannot spin CPU.
+                let next_bytes = total_hashed_bytes.checked_add(inode.size).ok_or_else(|| {
+                    ContextUploadError::LimitExceeded("context listing file bytes overflow".into())
+                })?;
+                if next_bytes > max_bytes {
+                    return Err(ContextUploadError::LimitExceeded(format!(
+                        "context listing file bytes ({next_bytes}) exceed budget of {max_bytes} bytes"
+                    )));
+                }
+                total_hashed_bytes = next_bytes;
                 let digest = hash_stored_file_data(store, &reader, ino, inode.size)?;
                 ContextEntryKind::File {
                     size: inode.size,
@@ -855,6 +945,14 @@ fn collect_and_validate_parents(
     prepared: &BTreeMap<String, PreparedEntry>,
     max_inodes: u32,
 ) -> Result<BTreeSet<String>, ContextUploadError> {
+    let max_inodes_usize = max_inodes as usize;
+    let base_inodes = 1usize.saturating_add(prepared.len());
+    if base_inodes > max_inodes_usize {
+        return Err(ContextUploadError::LimitExceeded(format!(
+            "context tree requires at least {base_inodes} inodes (including root), exceeding max_total_inodes budget of {max_inodes}"
+        )));
+    }
+
     let mut implicit_dirs: BTreeSet<String> = BTreeSet::new();
 
     for path in prepared.keys() {
@@ -874,17 +972,14 @@ fn collect_and_validate_parents(
                 // Already inserted along with its ancestors.
                 break;
             }
+            let total_inodes = base_inodes.saturating_add(implicit_dirs.len());
+            if total_inodes > max_inodes_usize {
+                return Err(ContextUploadError::LimitExceeded(format!(
+                    "context tree requires at least {total_inodes} inodes (including root and parent directories), exceeding max_total_inodes budget of {max_inodes}"
+                )));
+            }
             cursor = parent;
         }
-    }
-
-    let total_inodes = 1usize
-        .saturating_add(prepared.len())
-        .saturating_add(implicit_dirs.len());
-    if total_inodes > max_inodes as usize {
-        return Err(ContextUploadError::LimitExceeded(format!(
-            "context tree requires {total_inodes} inodes (including root and parent directories), exceeding max_total_inodes budget of {max_inodes}"
-        )));
     }
 
     Ok(implicit_dirs)
@@ -1078,6 +1173,11 @@ fn normalize_tar_path(raw: &[u8], is_dir: bool) -> Result<Option<String>, Contex
 }
 
 fn validate_symlink_target(target: &str) -> Result<(), ContextUploadError> {
+    if target.is_empty() {
+        return Err(ContextUploadError::InvalidInput(
+            "symlink target must not be empty".into(),
+        ));
+    }
     if target.as_bytes().contains(&0) {
         return Err(ContextUploadError::InvalidInput(
             "symlink target must not contain NUL bytes".into(),
@@ -1089,20 +1189,38 @@ fn validate_symlink_target(target: &str) -> Result<(), ContextUploadError> {
 
 fn extract_context_tar_meta<R: Read>(
     entry: &mut tar::Entry<'_, R>,
+    path: &str,
 ) -> Result<(u32, i64), ContextUploadError> {
     let header = entry.header();
-    let mode = header.mode().unwrap_or(0o644) & MODE_PERM_MASK;
-    let mut mtime_sec = header.mtime().unwrap_or(0) as i64;
+    let mode = header.mode().map_err(|e| {
+        ContextUploadError::InvalidInput(format!("tar entry {path:?} has invalid mode field: {e}"))
+    })? & MODE_PERM_MASK;
+    let mut mtime_sec = header.mtime().map_err(|e| {
+        ContextUploadError::InvalidInput(format!("tar entry {path:?} has invalid mtime field: {e}"))
+    })? as i64;
 
-    if let Ok(Some(exts)) = entry.pax_extensions() {
+    if let Some(exts) = entry.pax_extensions().map_err(|e| {
+        ContextUploadError::InvalidInput(format!(
+            "tar entry {path:?} has invalid PAX extensions: {e}"
+        ))
+    })? {
         for ext_res in exts {
-            let Ok(ext) = ext_res else {
-                continue;
-            };
-            if ext.key() == Ok("mtime")
-                && let Ok(val) = ext.value()
-                && let Some((sec, _nsec)) = parse_pax_timestamp(val)
-            {
+            let ext = ext_res.map_err(|e| {
+                ContextUploadError::InvalidInput(format!(
+                    "tar entry {path:?} has malformed PAX extension: {e}"
+                ))
+            })?;
+            if ext.key_bytes() == b"mtime" {
+                let val = ext.value().map_err(|_| {
+                    ContextUploadError::InvalidInput(format!(
+                        "tar entry {path:?} has non-UTF-8 PAX mtime"
+                    ))
+                })?;
+                let (sec, _nsec) = parse_pax_timestamp_strict(val).ok_or_else(|| {
+                    ContextUploadError::InvalidInput(format!(
+                        "tar entry {path:?} has invalid PAX mtime {val:?}"
+                    ))
+                })?;
                 mtime_sec = sec;
             }
         }
@@ -1120,7 +1238,7 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
     blob_cap: usize,
 ) -> Result<FileContent, ContextUploadError> {
     if declared_size == 0 {
-        return Ok(FileContent::InMemory(Vec::new()));
+        return Ok(FileContent::InMemory(Arc::from([])));
     }
     if pack_small_files && declared_size <= effective_pack_limit as u64 {
         let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
@@ -1133,7 +1251,7 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
                 bytes.len()
             )));
         }
-        return Ok(FileContent::InMemory(bytes));
+        return Ok(FileContent::InMemory(Arc::from(bytes)));
     }
 
     let mut slices = Vec::new();
@@ -1203,15 +1321,40 @@ fn push_listing_children(
     reader: &ImageReader,
     dir_ino: crate::format::ImageInodeId,
     prefix: &str,
+    entries_so_far: usize,
+    max_entries: usize,
     stack: &mut Vec<(crate::format::ImageInodeId, String)>,
 ) -> Result<(), ContextUploadError> {
     let start = stack.len();
     for entry in reader.readdir(dir_ino)? {
+        let discovered = entries_so_far.saturating_add(stack.len()).saturating_add(1);
+        if discovered > max_entries {
+            return Err(ContextUploadError::LimitExceeded(format!(
+                "context listing exceeds maximum entry count of {max_entries}"
+            )));
+        }
         let name = entry.name_str().ok_or_else(|| {
             ContextUploadError::InvalidInput(format!(
                 "context directory entry under {prefix:?} is not valid UTF-8"
             ))
         })?;
+        if name.len() > MAX_NAME_LEN {
+            return Err(ContextUploadError::LimitExceeded(format!(
+                "context entry name length {} exceeds MAX_NAME_LEN ({MAX_NAME_LEN})",
+                name.len()
+            )));
+        }
+        let rel_len = if prefix.is_empty() {
+            name.len()
+        } else {
+            prefix.len().saturating_add(1).saturating_add(name.len())
+        };
+        if 1usize.saturating_add(rel_len) > MAX_PATH_LEN {
+            return Err(ContextUploadError::LimitExceeded(format!(
+                "context path length {} exceeds MAX_PATH_LEN ({MAX_PATH_LEN})",
+                1usize.saturating_add(rel_len)
+            )));
+        }
         let rel = if prefix.is_empty() {
             name.to_owned()
         } else {
@@ -1254,4 +1397,79 @@ fn hash_stored_file_data<S: BlobStore + ?Sized>(
     }
 
     Ok(root.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_pax_timestamp_edge_cases() {
+        assert_eq!(parse_pax_timestamp_strict("0"), Some((0, 0)));
+        assert_eq!(parse_pax_timestamp_strict("-0"), Some((0, 0)));
+        assert_eq!(parse_pax_timestamp_strict("-0.0"), Some((0, 0)));
+        assert_eq!(parse_pax_timestamp_strict("-0.25"), Some((-1, 750_000_000)));
+        assert_eq!(
+            parse_pax_timestamp_strict("-10.25"),
+            Some((-11, 750_000_000))
+        );
+        assert_eq!(parse_pax_timestamp_strict("-10.000"), Some((-10, 0)));
+        assert_eq!(
+            parse_pax_timestamp_strict("-10.0000000001"),
+            Some((-11, 999_999_999))
+        );
+        assert_eq!(
+            parse_pax_timestamp_strict("-9223372036854775808"),
+            Some((i64::MIN, 0))
+        );
+        assert_eq!(
+            parse_pax_timestamp_strict("-9223372036854775808.000"),
+            Some((i64::MIN, 0))
+        );
+        assert_eq!(
+            parse_pax_timestamp_strict("-9223372036854775807.5"),
+            Some((i64::MIN, 500_000_000))
+        );
+        assert_eq!(
+            parse_pax_timestamp_strict("9223372036854775807"),
+            Some((i64::MAX, 0))
+        );
+        assert_eq!(
+            parse_pax_timestamp_strict("+1700000042.987654321"),
+            Some((1_700_000_042, 987_654_321))
+        );
+
+        for bad in [
+            "",
+            " 10",
+            "10 ",
+            "not-a-timestamp",
+            "10.",
+            ".5",
+            "--1",
+            "-+1",
+            "10.1.2",
+            "9223372036854775808",
+            "-9223372036854775808.1",
+            "-9223372036854775809",
+        ] {
+            assert_eq!(
+                parse_pax_timestamp_strict(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_content_in_memory_clone_shares_allocation() {
+        let content = FileContent::InMemory(Arc::from(vec![0x5a; 4096]));
+        let cloned = content.clone();
+        match (&content, &cloned) {
+            (FileContent::InMemory(a), FileContent::InMemory(b)) => {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            _ => panic!("expected InMemory"),
+        }
+    }
 }

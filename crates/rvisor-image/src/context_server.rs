@@ -329,7 +329,7 @@ fn dispatch_request(
         Route::Missing => handle_missing(&mut body, store, opts),
         Route::Files => handle_files(&mut body, store, opts),
         Route::Commit => handle_commit(&mut body, store, opts),
-        Route::Listing(hex) => handle_listing(hex, store),
+        Route::Listing(hex) => handle_listing(hex, store, opts),
     };
 
     let body_clean = body.is_eof() && body.error().is_none() && !resp.force_close;
@@ -597,13 +597,13 @@ fn handle_commit(
     }
 }
 
-fn handle_listing(hex: &str, store: &LocalDirStore) -> Response {
+fn handle_listing(hex: &str, store: &LocalDirStore, opts: &ContextUploadOptions) -> Response {
     let digest = match hex_decode_32(hex) {
         Ok(d) => d,
         Err(e) => return Response::error(400, &format!("invalid context digest: {e}"), 0, false),
     };
     let context_id = index_blob_id(digest);
-    match listing(store, &context_id) {
+    match listing(store, &context_id, opts) {
         Ok(entries) => {
             let json = encode_entries_json(&entries);
             Response::ok(json, 0)

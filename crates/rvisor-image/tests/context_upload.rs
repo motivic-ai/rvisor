@@ -9,13 +9,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use rvisor_blob::{BlobStore, LocalDirStore, hash_data, hex_decode_32, hex_encode};
+use rvisor_blob::{
+    BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, hash_data,
+    hex_decode_32, hex_encode,
+};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions, commit,
     data_blob_id, ingest_tar, listing, missing, put_files,
 };
-use rvisor_image::format::{MAX_NAME_LEN, MAX_PATH_LEN};
-use rvisor_image::{ImageReader, IngestOptions, ingest_build_context};
+use rvisor_image::format::{
+    ImageConfig, ImageDirent, ImageIndex, ImageInode, ImageInodeId, InodeKind, MAX_NAME_LEN,
+    MAX_PATH_LEN,
+};
+use rvisor_image::{ImageReader, IngestOptions, ingest_build_context, ingest_rootfs_tar};
 
 struct TempDir(PathBuf);
 
@@ -284,7 +290,7 @@ fn digest_vectors_match_rvisor_blob_hash_data_and_listing() {
     else {
         panic!("expected committed");
     };
-    let listed = listing(&store, &context_id).unwrap();
+    let listed = listing(&store, &context_id, &opts).unwrap();
     assert_eq!(listed, entries);
     if let ContextEntryKind::File { digest, .. } = &listed[3].kind {
         assert_eq!(hex_encode(digest), multi_hex);
@@ -499,8 +505,11 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
     let tar_res = ingest_tar(&store_tar, Cursor::new(&tar_bytes), &opts).unwrap();
 
     assert_eq!(digest_id, tar_res.context_id);
-    assert_eq!(listing(&store_digest, &digest_id).unwrap(), manifest);
-    assert_eq!(listing(&store_tar, &tar_res.context_id).unwrap(), manifest);
+    assert_eq!(listing(&store_digest, &digest_id, &opts).unwrap(), manifest);
+    assert_eq!(
+        listing(&store_tar, &tar_res.context_id, &opts).unwrap(),
+        manifest
+    );
 
     // Per-file blobs stay in store after commit:
     // - `put_files` writes all file bytes (512 + 3000 + 10000 + 40000 + 17 = 53529 bytes)
@@ -739,7 +748,7 @@ fn tar_omitted_dirs_reordered_entries_pax_fractional_mtimes_and_hardlinks() {
     assert_eq!(tar_res.context_id, expected_id);
 
     // Listing includes the synthesized implicit parent directories `a` and `a/b` with 0o755, mtime 0.
-    let listed = listing(&store, &tar_res.context_id).unwrap();
+    let listed = listing(&store, &tar_res.context_id, &opts).unwrap();
     assert_eq!(listed.len(), 6);
     assert_eq!(
         listed[0],
@@ -1520,6 +1529,748 @@ fn limits_accepted_at_exact_boundary_and_refused_at_limit_plus_one() {
     ));
     assert!(matches!(
         commit(&store, &[sym_bad], &default_opts),
+        Err(ContextUploadError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn repro_decision1_deep_distinct_parents_refused_at_inode_budget_early() {
+    let tmp = TempDir::new("deep-parents");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+    let d_empty = hash_data(b"").digest;
+    put_files(
+        &store,
+        Cursor::new(frame_files(&[b""])),
+        &ContextUploadOptions::default(),
+    )
+    .unwrap();
+
+    // 50 distinct parent directories under `a/`, plus a lexicographically-later file-under-file
+    // (`z` and `z/child`). With `max_total_inodes = 20`, checking inside the parent-collection
+    // loop refuses with `LimitExceeded` before scanning `z/child` (whereas checking only after
+    // building the whole set hits `InvalidInput` on `z/child`).
+    let deep_path = format!(
+        "a/{}/f",
+        (0..50)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    let opts = ContextUploadOptions {
+        ingest: IngestOptions::default().with_max_total_inodes(20),
+        ..ContextUploadOptions::default()
+    };
+
+    let manifest = vec![
+        ContextEntry {
+            path: deep_path.clone(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File {
+                size: 0,
+                digest: d_empty,
+            },
+        },
+        ContextEntry {
+            path: "z".into(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File {
+                size: 0,
+                digest: d_empty,
+            },
+        },
+        ContextEntry {
+            path: "z/child".into(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File {
+                size: 0,
+                digest: d_empty,
+            },
+        },
+    ];
+    let err = commit(&store, &manifest, &opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::LimitExceeded(_)),
+        "expected early LimitExceeded from commit, got {err:?}"
+    );
+
+    let tar_bytes = build_tar(&[
+        TarSpec::File {
+            path: &deep_path,
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: None,
+            data: b"",
+        },
+        TarSpec::File {
+            path: "z",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: None,
+            data: b"",
+        },
+        TarSpec::File {
+            path: "z/child",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: None,
+            data: b"",
+        },
+    ]);
+    let err = ingest_tar(&store, Cursor::new(&tar_bytes), &opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::LimitExceeded(_)),
+        "expected early LimitExceeded from ingest_tar, got {err:?}"
+    );
+}
+
+#[test]
+fn repro_decision2_tar_hardlinks_match_commit_byte_budget_and_id() {
+    let tmp = TempDir::new("hardlink-budget");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+
+    // One 4 KiB file + 5 hardlinks = 6 * 4096 = 24,576 logical bytes, while the raw tar is only
+    // ~9 KiB. Both transports must accept at budget = 24,576 with identical context id and refuse
+    // at budget = 24,575.
+    let file_data = deterministic_bytes(4096, 42);
+    let digest = hash_data(&file_data).digest;
+    put_files(
+        &store,
+        Cursor::new(frame_files(&[&file_data])),
+        &ContextUploadOptions::default(),
+    )
+    .unwrap();
+
+    let mut manifest = vec![ContextEntry {
+        path: "orig.bin".into(),
+        mode: 0o644,
+        mtime: 1_700_000_000,
+        kind: ContextEntryKind::File {
+            size: file_data.len() as u64,
+            digest,
+        },
+    }];
+    let mut tar_specs = vec![TarSpec::File {
+        path: "orig.bin",
+        mode: 0o644,
+        mtime: 1_700_000_000,
+        pax_mtime: None,
+        data: &file_data,
+    }];
+    let link_names: Vec<String> = (0..5).map(|i| format!("link_{i}.bin")).collect();
+    for name in &link_names {
+        manifest.push(ContextEntry {
+            path: name.clone(),
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            kind: ContextEntryKind::File {
+                size: file_data.len() as u64,
+                digest,
+            },
+        });
+        tar_specs.push(TarSpec::Hardlink {
+            path: name.as_str(),
+            target: "orig.bin",
+        });
+    }
+    let tar_bytes = build_tar(&tar_specs);
+    let logical_total = 6 * file_data.len() as u64;
+    assert!((tar_bytes.len() as u64) < logical_total);
+
+    let opts_exact = ContextUploadOptions {
+        ingest: IngestOptions::default().with_max_layer_uncompressed_bytes(logical_total),
+        ..ContextUploadOptions::default()
+    };
+    let opts_under = ContextUploadOptions {
+        ingest: IngestOptions::default().with_max_layer_uncompressed_bytes(logical_total - 1),
+        ..ContextUploadOptions::default()
+    };
+
+    let CommitResult::Committed {
+        context_id: commit_id,
+        ..
+    } = commit(&store, &manifest, &opts_exact).unwrap()
+    else {
+        panic!("expected committed at exact budget");
+    };
+    let tar_res = ingest_tar(&store, Cursor::new(&tar_bytes), &opts_exact).unwrap();
+    assert_eq!(tar_res.context_id, commit_id);
+
+    assert!(matches!(
+        commit(&store, &manifest, &opts_under),
+        Err(ContextUploadError::LimitExceeded(_))
+    ));
+    let tar_under = ingest_tar(&store, Cursor::new(&tar_bytes), &opts_under);
+    assert!(
+        matches!(tar_under, Err(ContextUploadError::LimitExceeded(_))),
+        "expected LimitExceeded for tar hardlink logical bytes over budget, got {tar_under:?}"
+    );
+}
+
+#[test]
+fn repro_decision3_listing_limits_non_context_and_huge_sparse_file() {
+    let tmp = TempDir::new("listing-repro");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+    let default_opts = ContextUploadOptions::default();
+
+    // 1. Non-context index blobs (`Manifest`, `ColdBootSpec`) and `Data` blobs -> NotFound.
+    let manifest_env = IndexEnvelope::new(IndexKind::Manifest, vec![], b"not-an-image".to_vec());
+    let (manifest_id, _) = store.put_index(&manifest_env).unwrap();
+    assert!(matches!(
+        listing(&store, &manifest_id, &default_opts),
+        Err(ContextUploadError::NotFound(_))
+    ));
+
+    let (data_id, _) = store.put_data(b"plain data blob").unwrap();
+    assert!(matches!(
+        listing(&store, &data_id, &default_opts),
+        Err(ContextUploadError::NotFound(_))
+    ));
+
+    let spec = ColdBootSpec {
+        image: manifest_id,
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        tty: false,
+    };
+    let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+    assert!(matches!(
+        listing(&store, &spec_id, &default_opts),
+        Err(ContextUploadError::NotFound(_))
+    ));
+
+    // 2. Valid ImageIndex whose directory chain exceeds MAX_PATH_LEN (4095) -> LimitExceeded.
+    // 25 nested directories of 200-byte names = 5025-byte path.
+    let mut pool = Vec::new();
+    let seg_name = "d".repeat(200);
+    pool.extend_from_slice(seg_name.as_bytes());
+    let name_len = seg_name.len() as u32;
+    let depth = 25u32;
+    let mut inodes = Vec::with_capacity((depth + 1) as usize);
+    let mut dirents = Vec::with_capacity(depth as usize);
+    for i in 0..=depth {
+        let is_leaf = i == depth;
+        inodes.push(ImageInode {
+            id: ImageInodeId(i + 1),
+            kind: InodeKind::Directory,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            nlink: if is_leaf { 2 } else { 3 },
+            rdev_major: 0,
+            rdev_minor: 0,
+            data_start: if is_leaf { depth } else { i },
+            data_len: if is_leaf { 0 } else { 1 },
+        });
+        if !is_leaf {
+            dirents.push(ImageDirent {
+                name_offset: 0,
+                name_len,
+                child: ImageInodeId(i + 2),
+                kind: InodeKind::Directory,
+            });
+        }
+    }
+    let deep_index = ImageIndex {
+        config: ImageConfig::default(),
+        refs: vec![],
+        inodes,
+        dirents,
+        extents: vec![],
+        string_pool: pool,
+        xattrs: Default::default(),
+    };
+    let (deep_id, _) = store.put_index(&deep_index.to_envelope().unwrap()).unwrap();
+    let err = listing(&store, &deep_id, &default_opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::LimitExceeded(_)),
+        "expected LimitExceeded for over-long path in listing, got {err:?}"
+    );
+
+    // 3. Context over entry limit and cumulative byte limit -> LimitExceeded (accepted at exact).
+    let payload = deterministic_bytes(100, 9);
+    let digest = hash_data(&payload).digest;
+    put_files(&store, Cursor::new(frame_files(&[&payload])), &default_opts).unwrap();
+    let entries = vec![
+        ContextEntry {
+            path: "f1".into(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File { size: 100, digest },
+        },
+        ContextEntry {
+            path: "f2".into(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File { size: 100, digest },
+        },
+        ContextEntry {
+            path: "f3".into(),
+            mode: 0o644,
+            mtime: 0,
+            kind: ContextEntryKind::File { size: 100, digest },
+        },
+    ];
+    let CommitResult::Committed { context_id, .. } =
+        commit(&store, &entries, &default_opts).unwrap()
+    else {
+        panic!("expected committed");
+    };
+
+    let opts_entries_ok = ContextUploadOptions {
+        max_entries: 3,
+        ..ContextUploadOptions::default()
+    };
+    let opts_entries_bad = ContextUploadOptions {
+        max_entries: 2,
+        ..ContextUploadOptions::default()
+    };
+    assert_eq!(
+        listing(&store, &context_id, &opts_entries_ok)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(matches!(
+        listing(&store, &context_id, &opts_entries_bad),
+        Err(ContextUploadError::LimitExceeded(_))
+    ));
+
+    let opts_bytes_ok = ContextUploadOptions {
+        ingest: IngestOptions::default().with_max_layer_uncompressed_bytes(300),
+        ..ContextUploadOptions::default()
+    };
+    let opts_bytes_bad = ContextUploadOptions {
+        ingest: IngestOptions::default().with_max_layer_uncompressed_bytes(299),
+        ..ContextUploadOptions::default()
+    };
+    assert_eq!(
+        listing(&store, &context_id, &opts_bytes_ok).unwrap().len(),
+        3
+    );
+    assert!(matches!(
+        listing(&store, &context_id, &opts_bytes_bad),
+        Err(ContextUploadError::LimitExceeded(_))
+    ));
+
+    // 4. ImageIndex with a huge extent-less (sparse) regular file (100 GiB, 0 extents):
+    // must be refused immediately with LimitExceeded without hashing sparse zeros.
+    let sparse_index = ImageIndex {
+        config: ImageConfig::default(),
+        refs: vec![],
+        inodes: vec![
+            ImageInode {
+                id: ImageInodeId(1),
+                kind: InodeKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                nlink: 2,
+                rdev_major: 0,
+                rdev_minor: 0,
+                data_start: 0,
+                data_len: 1,
+            },
+            ImageInode {
+                id: ImageInodeId(2),
+                kind: InodeKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size: 100 * 1024 * 1024 * 1024, // 100 GiB sparse hole, 0 extents
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                nlink: 1,
+                rdev_major: 0,
+                rdev_minor: 0,
+                data_start: 0,
+                data_len: 0,
+            },
+        ],
+        dirents: vec![ImageDirent {
+            name_offset: 0,
+            name_len: 10,
+            child: ImageInodeId(2),
+            kind: InodeKind::Regular,
+        }],
+        extents: vec![],
+        string_pool: b"sparse.bin".to_vec(),
+        xattrs: Default::default(),
+    };
+    let (sparse_id, _) = store
+        .put_index(&sparse_index.to_envelope().unwrap())
+        .unwrap();
+    let err = listing(&store, &sparse_id, &default_opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::LimitExceeded(_)),
+        "expected immediate LimitExceeded for 100 GiB extent-less file, got {err:?}"
+    );
+}
+
+#[test]
+fn repro_decision5_empty_symlink_mtimes_and_corrupt_tar_meta() {
+    let tmp = TempDir::new("edge-values");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+    let opts = ContextUploadOptions::default();
+
+    // 1. Empty symlink target refused in commit.
+    let empty_sym = vec![ContextEntry {
+        path: "s".into(),
+        mode: 0o777,
+        mtime: 0,
+        kind: ContextEntryKind::Symlink {
+            target: String::new(),
+        },
+    }];
+    let err = commit(&store, &empty_sym, &opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::InvalidInput(_)),
+        "expected InvalidInput for empty symlink target in commit, got {err:?}"
+    );
+
+    // 2. i64::MIN and -10.25 (floored to -11) mtimes give identical context IDs across transports.
+    let data = b"edge-mtime-data";
+    let digest = hash_data(data).digest;
+    put_files(&store, Cursor::new(frame_files(&[data])), &opts).unwrap();
+
+    let manifest = vec![
+        ContextEntry {
+            path: "min_mtime.txt".into(),
+            mode: 0o644,
+            mtime: i64::MIN,
+            kind: ContextEntryKind::File {
+                size: data.len() as u64,
+                digest,
+            },
+        },
+        ContextEntry {
+            path: "neg_frac.txt".into(),
+            mode: 0o644,
+            mtime: -11,
+            kind: ContextEntryKind::File {
+                size: data.len() as u64,
+                digest,
+            },
+        },
+    ];
+    let CommitResult::Committed {
+        context_id: commit_id,
+        ..
+    } = commit(&store, &manifest, &opts).unwrap()
+    else {
+        panic!("expected committed");
+    };
+
+    let tar_bytes = build_tar(&[
+        TarSpec::File {
+            path: "min_mtime.txt",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: Some("-9223372036854775808"),
+            data,
+        },
+        TarSpec::File {
+            path: "neg_frac.txt",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: Some("-10.25"),
+            data,
+        },
+    ]);
+    let tar_res = ingest_tar(&store, Cursor::new(&tar_bytes), &opts).unwrap();
+    assert_eq!(tar_res.context_id, commit_id);
+
+    // 3. Corrupt tar mode field -> InvalidInput naming the entry.
+    let mut bad_mode_tar = Vec::new();
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_size(0);
+    hdr.set_mtime(0);
+    hdr.as_mut_bytes()[0..12].copy_from_slice(b"bad_mode.txt");
+    hdr.as_mut_bytes()[100..108].copy_from_slice(b"zzzzzzz\0");
+    hdr.set_cksum();
+    bad_mode_tar.extend_from_slice(hdr.as_bytes());
+    bad_mode_tar.extend_from_slice(&[0u8; 1024]);
+    let err = ingest_tar(&store, Cursor::new(&bad_mode_tar), &opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::InvalidInput(_))
+            && err.to_string().contains("bad_mode.txt"),
+        "expected InvalidInput naming bad_mode.txt, got {err:?}"
+    );
+
+    // 4. Corrupt tar mtime header field -> InvalidInput naming the entry.
+    let mut bad_mtime_tar = Vec::new();
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_mode(0o644);
+    hdr.set_size(0);
+    hdr.as_mut_bytes()[0..13].copy_from_slice(b"bad_mtime.txt");
+    hdr.as_mut_bytes()[136..148].copy_from_slice(b"zzzzzzzzzzz\0");
+    hdr.set_cksum();
+    bad_mtime_tar.extend_from_slice(hdr.as_bytes());
+    bad_mtime_tar.extend_from_slice(&[0u8; 1024]);
+    let err = ingest_tar(&store, Cursor::new(&bad_mtime_tar), &opts).unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::InvalidInput(_))
+            && err.to_string().contains("bad_mtime.txt"),
+        "expected InvalidInput naming bad_mtime.txt, got {err:?}"
+    );
+
+    // 5. Unparseable PAX mtime -> InvalidInput naming the entry.
+    for bad_pax in [
+        "not-a-timestamp",
+        "-9223372036854775808.5",
+        "9223372036854775808",
+        "10.",
+        ".5",
+    ] {
+        let bad_pax_tar = build_tar(&[TarSpec::File {
+            path: "bad_pax.txt",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: Some(bad_pax),
+            data: b"x",
+        }]);
+        let err = ingest_tar(&store, Cursor::new(&bad_pax_tar), &opts).unwrap_err();
+        assert!(
+            matches!(err, ContextUploadError::InvalidInput(_))
+                && err.to_string().contains("bad_pax.txt"),
+            "expected InvalidInput naming bad_pax.txt for {bad_pax:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn repro_decision8_commit_size_mismatch_omits_stored_blob_length() {
+    let tmp = TempDir::new("size-mismatch-redact");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+    let opts = ContextUploadOptions::default();
+
+    let payload = vec![0xab; 12345];
+    let digest = hash_data(&payload).digest;
+    put_files(&store, Cursor::new(frame_files(&[&payload])), &opts).unwrap();
+
+    let entry = ContextEntry {
+        path: "secret.bin".into(),
+        mode: 0o644,
+        mtime: 0,
+        kind: ContextEntryKind::File { size: 999, digest },
+    };
+    let err = commit(&store, &[entry], &opts).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ContextUploadError::InvalidInput(_)));
+    assert!(
+        !msg.contains("12345"),
+        "size-mismatch error must not leak stored blob length: {msg}"
+    );
+}
+
+#[test]
+fn pin_ingest_rootfs_tar_pax_mtime_regression() {
+    let tmp = TempDir::new("rootfs-pax-pin");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+
+    let tar_bytes = build_tar(&[
+        TarSpec::File {
+            path: "pos_frac.txt",
+            mode: 0o644,
+            mtime: 100,
+            pax_mtime: Some("1700000042.987654321"),
+            data: b"pos",
+        },
+        TarSpec::File {
+            path: "neg_frac.txt",
+            mode: 0o644,
+            mtime: 200,
+            pax_mtime: Some("-10.25"),
+            data: b"neg",
+        },
+        TarSpec::File {
+            path: "malformed_pax.txt",
+            mode: 0o644,
+            mtime: 300,
+            pax_mtime: Some("not-a-timestamp"),
+            data: b"bad",
+        },
+        TarSpec::File {
+            path: "min_pax.txt",
+            mode: 0o644,
+            mtime: 400,
+            pax_mtime: Some("-9223372036854775808"),
+            data: b"min",
+        },
+    ]);
+
+    let res = ingest_rootfs_tar(
+        &store,
+        Cursor::new(&tar_bytes),
+        ImageConfig::default(),
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    // Pinned against commit e65f7e3c before strict context-upload PAX mtime parsing was added:
+    // existing `ingest_rootfs_tar` image IDs must remain unchanged.
+    const EXPECTED_ID: &str = "81c0376e74a4ea033dbf8fc08c81fa788f0173d32c314111d9159361f1ce13fbc8";
+    assert_eq!(hex_encode(&res.image_id.to_bytes()), EXPECTED_ID);
+    let _ = BlobId::from_bytes(res.image_id.to_bytes());
+}
+
+#[test]
+fn size_boundaries_duplicate_contents_sorting_and_u32_max_put_files() {
+    let tmp = TempDir::new("coverage");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
+
+    // Exact boundaries around small_file_threshold (4 KiB) and blob_cap (16 KiB), plus duplicate
+    // contents and tricky path sorting (`a-b`, `a.b`, `a/b` where ASCII `-` (45) < `.` (46) < `/` (47)).
+    let small_thresh = 4 * 1024;
+    let blob_cap = 16 * 1024;
+    let opts = ContextUploadOptions {
+        ingest: IngestOptions::default()
+            .with_small_file_threshold(small_thresh)
+            .with_blob_cap(blob_cap),
+        ..ContextUploadOptions::default()
+    };
+
+    let at_small = deterministic_bytes(small_thresh, 10);
+    let over_small = deterministic_bytes(small_thresh + 1, 11);
+    let at_cap = deterministic_bytes(blob_cap, 12);
+    let over_cap = deterministic_bytes(blob_cap + 1, 13);
+
+    let files: &[(&str, &[u8])] = &[
+        ("a-b", &at_small),
+        ("a.b", &over_small),
+        ("a/b", &at_cap),
+        ("dup_small_1", &at_small),
+        ("dup_small_2", &at_small),
+        ("dup_medium", &over_small),
+        ("dup_cap", &at_cap),
+        ("over_cap_1", &over_cap),
+        ("over_cap_2", &over_cap),
+    ];
+
+    let framed = frame_files(&[&at_small, &over_small, &at_cap, &over_cap]);
+    put_files(&store, Cursor::new(framed), &opts).unwrap();
+
+    let manifest: Vec<ContextEntry> = files
+        .iter()
+        .map(|&(path, data)| ContextEntry {
+            path: path.into(),
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            kind: ContextEntryKind::File {
+                size: data.len() as u64,
+                digest: hash_data(data).digest,
+            },
+        })
+        .collect();
+
+    let CommitResult::Committed {
+        context_id: commit_id,
+        ..
+    } = commit(&store, &manifest, &opts).unwrap()
+    else {
+        panic!("expected committed");
+    };
+
+    let tar_specs: Vec<TarSpec<'_>> = files
+        .iter()
+        .map(|&(path, data)| TarSpec::File {
+            path,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            pax_mtime: None,
+            data,
+        })
+        .collect();
+    let tar_bytes = build_tar(&tar_specs);
+    let tar_res = ingest_tar(&store, Cursor::new(&tar_bytes), &opts).unwrap();
+    assert_eq!(tar_res.context_id, commit_id);
+
+    let listed = listing(&store, &commit_id, &opts).unwrap();
+    let listed_paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        listed_paths,
+        vec![
+            "a",
+            "a-b",
+            "a.b",
+            "a/b",
+            "dup_cap",
+            "dup_medium",
+            "dup_small_1",
+            "dup_small_2",
+            "over_cap_1",
+            "over_cap_2",
+        ]
+    );
+
+    // `put_files` frame of length u32::MAX must fail immediately with LimitExceeded (no 4 GiB alloc).
+    let huge_prefix = u32::MAX.to_le_bytes();
+    let err = put_files(
+        &store,
+        Cursor::new(huge_prefix),
+        &ContextUploadOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ContextUploadError::LimitExceeded(_)),
+        "expected LimitExceeded for u32::MAX put_files frame, got {err:?}"
+    );
+
+    // Hardlink entry count bounded before expanding, and forward/missing hardlink refused.
+    let hardlink_tar = build_tar(&[
+        TarSpec::File {
+            path: "orig",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: None,
+            data: b"abc",
+        },
+        TarSpec::Hardlink {
+            path: "h1",
+            target: "orig",
+        },
+        TarSpec::Hardlink {
+            path: "h2",
+            target: "orig",
+        },
+    ]);
+    let opts_two = ContextUploadOptions {
+        max_entries: 2,
+        ..ContextUploadOptions::default()
+    };
+    assert!(matches!(
+        ingest_tar(&store, Cursor::new(&hardlink_tar), &opts_two),
+        Err(ContextUploadError::LimitExceeded(_))
+    ));
+
+    let forward_link_tar = build_tar(&[
+        TarSpec::Hardlink {
+            path: "h1",
+            target: "later",
+        },
+        TarSpec::File {
+            path: "later",
+            mode: 0o644,
+            mtime: 0,
+            pax_mtime: None,
+            data: b"abc",
+        },
+    ]);
+    assert!(matches!(
+        ingest_tar(
+            &store,
+            Cursor::new(&forward_link_tar),
+            &ContextUploadOptions::default()
+        ),
         Err(ContextUploadError::InvalidInput(_))
     ));
 }
