@@ -1224,6 +1224,7 @@ fn try_launch_warden_until_ready(
             lease,
             &nic_socket,
             child.id(),
+            None,
         ) {
             return LaunchAttemptOutcome::TerminalFailure {
                 child: Some(child),
