@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, LocalDirStore};
 use rvisor_image::{
-    BaseImageResolver, ImageBuildExecutor, ImageBuildSpec, ImageError, IngestOptions,
-    RejectRunStepRunner, RunStepContext, RunStepOutput, StepRunner,
+    BaseImageResolver, CommandForm, ImageBuildExecutor, ImageBuildReceipt, ImageBuildSpec,
+    ImageError, IngestOptions, RejectRunStepRunner, RunStepContext, RunStepOutput, StepRunner,
 };
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION, WorkerId,
@@ -175,6 +175,9 @@ pub struct ImageBuildOutcome {
     /// Content-addressed `RVBI` [`BuildIndex`](rvisor_image::BuildIndex)
     /// [`BlobId`] persisted in the shared store.
     pub updated_cache_index: BlobId,
+    /// Content-addressed `RVBR` [`ImageBuildReceipt`] [`BlobId`] persisted in
+    /// the shared store, pinning `final_image_id` and `updated_cache_index`.
+    pub receipt_id: BlobId,
     /// Total number of Dockerfile steps served from cache.
     pub cache_hits: usize,
     /// Total number of Dockerfile steps executed (cache misses).
@@ -344,6 +347,154 @@ impl StepRunner for CancellableStepRunner {
     }
 }
 
+/// One guest run for an uncached `RUN` step.
+#[derive(Debug)]
+pub struct StepSandboxRequest<'a> {
+    /// Image mounted as the guest's `/`.
+    pub image: BlobId,
+    pub argv: Vec<String>,
+    /// `KEY=VALUE`, sorted by key.
+    pub env: Vec<String>,
+    pub cwd: &'a str,
+    /// The run must stop soon after this is set.
+    pub cancel: &'a AtomicBool,
+    pub deadline: Option<Instant>,
+}
+
+/// Outcome of one guest run for an uncached `RUN` step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StepSandboxExit {
+    /// The guest init's exit status.
+    pub status: i32,
+    /// The guest's root filesystem exported as an `RVIM` image readable from the build's store;
+    /// `None` when the guest did not exit 0.
+    pub image: Option<BlobId>,
+    /// The end of the guest's combined output, for error messages.
+    pub output_tail: String,
+}
+
+/// Sandbox runner backend for uncached Dockerfile `RUN` steps.
+pub trait StepSandbox: Send + Sync {
+    fn run(&self, request: &StepSandboxRequest<'_>) -> Result<StepSandboxExit, String>;
+}
+
+struct SandboxStepRunner {
+    sandbox: Arc<dyn StepSandbox>,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+fn is_root_user(user: &str) -> bool {
+    if user.is_empty() {
+        return true;
+    }
+    match user.split_once(':') {
+        None => matches!(user, "root" | "0"),
+        Some((u, g)) => matches!(u, "root" | "0") && matches!(g, "root" | "0"),
+    }
+}
+
+impl StepRunner for SandboxStepRunner {
+    fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
+        if !ctx.mounts.is_empty() {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN --mount` is not supported yet",
+                ctx.stage_index, ctx.step_index
+            )));
+        }
+        if ctx.network == Some("host") {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN --network=host` is not supported",
+                ctx.stage_index, ctx.step_index
+            )));
+        }
+        if ctx.security == Some("insecure") {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN --security=insecure` is not supported",
+                ctx.stage_index, ctx.step_index
+            )));
+        }
+        if !ctx.heredocs.is_empty() {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` heredocs are not supported yet",
+                ctx.stage_index, ctx.step_index
+            )));
+        }
+        if !is_root_user(ctx.user) {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` with non-root USER {:?} is not supported",
+                ctx.stage_index, ctx.step_index, ctx.user
+            )));
+        }
+        if matches!(ctx.command, CommandForm::Exec(args) if args.is_empty()) {
+            return Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` has an empty exec-form command",
+                ctx.stage_index, ctx.step_index
+            )));
+        }
+
+        let argv = match ctx.command {
+            CommandForm::Exec(args) => args.clone(),
+            CommandForm::Shell(script) => {
+                let mut argv = if ctx.shell.is_empty() {
+                    vec!["/bin/sh".to_owned(), "-c".to_owned()]
+                } else {
+                    ctx.shell.to_vec()
+                };
+                argv.push(script.clone());
+                argv
+            }
+        };
+        let env = ctx.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let request = StepSandboxRequest {
+            image: ctx.base_image_id,
+            argv,
+            env,
+            cwd: ctx.workdir,
+            cancel: self.cancel.as_ref(),
+            deadline: self.deadline,
+        };
+
+        match self.sandbox.run(&request) {
+            Ok(StepSandboxExit {
+                status: 0,
+                image: Some(image_id),
+                ..
+            }) => Ok(RunStepOutput::CommittedImage {
+                image_id,
+                snapshot_manifest: None,
+            }),
+            Ok(StepSandboxExit {
+                status: 0,
+                image: None,
+                output_tail,
+            }) => {
+                let detail = if output_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {output_tail}")
+                };
+                Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` exited 0 without exporting an image{detail}",
+                    ctx.stage_index, ctx.step_index
+                )))
+            }
+            Ok(StepSandboxExit {
+                status,
+                output_tail,
+                ..
+            }) => Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` exited with status {status}: {output_tail}",
+                ctx.stage_index, ctx.step_index
+            ))),
+            Err(message) => Err(ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` sandbox failed: {message}",
+                ctx.stage_index, ctx.step_index
+            ))),
+        }
+    }
+}
+
 /// RAII-managed per-build isolated [`LocalDirStore`] directory.
 struct IsolatedStepStore {
     store: LocalDirStore,
@@ -394,6 +545,7 @@ pub struct ImageBuildJobRunner {
     shared_store: Arc<dyn BlobStore>,
     config: ImageBuildConfig,
     step_runner: Option<Arc<dyn StepRunner + Send + Sync>>,
+    step_sandbox: Option<Arc<dyn StepSandbox>>,
     base_resolver: Option<Arc<dyn BaseImageResolver + Send + Sync>>,
     stats: AtomicImageBuildStats,
 }
@@ -405,6 +557,7 @@ impl ImageBuildJobRunner {
             shared_store,
             config,
             step_runner: None,
+            step_sandbox: None,
             base_resolver: None,
             stats: AtomicImageBuildStats::default(),
         }
@@ -416,6 +569,15 @@ impl ImageBuildJobRunner {
     /// builds still succeed, and uncached `RUN` steps fail cleanly).
     pub fn with_step_runner(mut self, step_runner: Arc<dyn StepRunner + Send + Sync>) -> Self {
         self.step_runner = Some(step_runner);
+        self
+    }
+
+    /// Attach a [`StepSandbox`] for executing uncached Dockerfile `RUN` steps.
+    ///
+    /// If [`Self::with_step_runner`] is also set, the explicit [`StepRunner`]
+    /// takes precedence.
+    pub fn with_step_sandbox(mut self, step_sandbox: Arc<dyn StepSandbox>) -> Self {
+        self.step_sandbox = Some(step_sandbox);
         self
     }
 
@@ -533,9 +695,17 @@ impl ImageBuildJobRunner {
             None => None,
         };
 
-        let mut cancellable_runner = match &self.step_runner {
-            Some(inner) => CancellableStepRunner::new(Arc::clone(inner), Arc::clone(&cancel)),
-            None => CancellableStepRunner::reject_run(Arc::clone(&cancel)),
+        let mut cancellable_runner = match (&self.step_runner, &self.step_sandbox) {
+            (Some(inner), _) => CancellableStepRunner::new(Arc::clone(inner), Arc::clone(&cancel)),
+            (None, Some(sandbox)) => CancellableStepRunner::new(
+                Arc::new(SandboxStepRunner {
+                    sandbox: Arc::clone(sandbox),
+                    cancel: Arc::clone(&cancel),
+                    deadline,
+                }),
+                Arc::clone(&cancel),
+            ),
+            (None, None) => CancellableStepRunner::reject_run(Arc::clone(&cancel)),
         };
         if let Some(d) = deadline {
             cancellable_runner = cancellable_runner.with_deadline(d);
@@ -559,6 +729,21 @@ impl ImageBuildJobRunner {
 
         match result {
             Ok(build_res) => {
+                let receipt = ImageBuildReceipt {
+                    image: build_res.final_image_id,
+                    build_index: build_res.build_index_id,
+                    cache_hits: u32::try_from(build_res.cache_hits).unwrap_or(u32::MAX),
+                    cache_misses: u32::try_from(build_res.cache_misses).unwrap_or(u32::MAX),
+                    step_snapshots_written: u32::try_from(build_res.step_snapshots_written)
+                        .unwrap_or(u32::MAX),
+                };
+                let receipt_id = match receipt.store(self.shared_store.as_ref()) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                        return Err(ImageBuildError::Execution(err));
+                    }
+                };
                 self.stats.succeeded.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .total_cache_hits
@@ -570,6 +755,7 @@ impl ImageBuildJobRunner {
                     job_id,
                     final_image_id: build_res.final_image_id,
                     updated_cache_index: build_res.build_index_id,
+                    receipt_id,
                     cache_hits: build_res.cache_hits,
                     cache_misses: build_res.cache_misses,
                     step_snapshots_written: build_res.step_snapshots_written,
@@ -582,7 +768,9 @@ impl ImageBuildJobRunner {
                 if cancellable_runner.was_aborted_by_cancel() || cancel.load(Ordering::Acquire) {
                     self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                     Err(ImageBuildError::Cancelled)
-                } else if cancellable_runner.was_aborted_by_timeout() {
+                } else if cancellable_runner.was_aborted_by_timeout()
+                    || deadline.is_some_and(|d| Instant::now() >= d)
+                {
                     self.stats.failed.fetch_add(1, Ordering::Relaxed);
                     Err(ImageBuildError::TimedOut {
                         elapsed: started.elapsed(),
