@@ -89,6 +89,11 @@ enum OpenTarget {
     Reopened(PinnedFile),
 }
 
+/// `lookup_parent` reports the root itself as `EBUSY`; creating that name is `EEXIST`.
+fn root_exists(e: Errno) -> Errno {
+    if e == Errno::EBUSY { Errno::EEXIST } else { e }
+}
+
 impl Vfs {
     /// Construct a new [`Vfs`] sharing `quiescence`, with a dedicated [`TaskTables`]
     /// and all built-in [`FileOps`] registered (`REGULAR`, `EXTENT_FILE`, `DIRECTORY`,
@@ -830,7 +835,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             let fs = self
@@ -995,7 +1000,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             let fs = self
@@ -1072,7 +1077,7 @@ impl Vfs {
         );
         self.mounts.unpin_path(thread, root);
         self.mounts.unpin_path(thread, cwd);
-        let rp = rp?;
+        let rp = rp.map_err(root_exists)?;
 
         let res = (|| {
             if rp.trailing_slash {
@@ -1174,7 +1179,7 @@ impl Vfs {
             Ok(r) => r,
             Err(e) => {
                 self.unpin_path(thread, target);
-                return Err(e);
+                return Err(root_exists(e));
             }
         };
 

@@ -3603,3 +3603,48 @@ fn vfs_drop_breaks_task_tables_signalfd_cycle() {
         "dropping Vfs must release all strong references to TaskTables (no SignalFdStore cycle)"
     );
 }
+
+#[test]
+fn naming_the_root_fails_with_the_errno_linux_gives() {
+    let (_domain, vfs, _root_mem, thread, ctx) = setup_vfs();
+    let fds = FdTable::with_default_limit();
+    let fd = vfs
+        .open(
+            &thread,
+            ctx,
+            &fds,
+            b"/f",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    vfs.close(&thread, &fds, fd).unwrap();
+
+    for root in [&b"/"[..], b"///"] {
+        assert_eq!(
+            vfs.mkdir(&thread, ctx, root, 0o755).unwrap_err(),
+            Errno::EEXIST
+        );
+        assert_eq!(
+            vfs.mknod(&thread, ctx, root, S_IFREG | 0o644, 0)
+                .unwrap_err(),
+            Errno::EEXIST
+        );
+        assert_eq!(
+            vfs.symlink(&thread, ctx, b"/f", root).unwrap_err(),
+            Errno::EEXIST
+        );
+        assert_eq!(
+            vfs.link(&thread, ctx, b"/f", root).unwrap_err(),
+            Errno::EEXIST
+        );
+        assert_eq!(vfs.rmdir(&thread, ctx, root).unwrap_err(), Errno::EBUSY);
+        assert_eq!(vfs.unlink(&thread, ctx, root).unwrap_err(), Errno::EISDIR);
+        assert_eq!(
+            vfs.rename(&thread, ctx, b"/f", root, 0).unwrap_err(),
+            Errno::EBUSY
+        );
+    }
+
+    vfs.unpin_fs_context(&thread, ctx);
+}
