@@ -7,11 +7,13 @@ mark and then ends the way the test asks.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -102,7 +104,9 @@ class CrossHostRunExitStatusTests(unittest.TestCase):
                 path.write_text("#!/bin/sh\n" + text)
                 path.chmod(0o755)
 
-            def run(case: tuple[int, tuple[int, int] | None, str, int, str]) -> None:
+            def run(numbered: tuple[int, tuple[int, tuple[int, int] | None, str, int, str]]) -> None:
+                # The directory must not hold any text the case looks for: the script prints it.
+                number, case = numbered
                 status, marks, workloads, want, shown = case
                 summary = "" if marks is None else json.dumps(
                     {"workloads": {"w": {"ok_before_mark": marks[0], "ok_after_mark": marks[1]}}}
@@ -110,13 +114,12 @@ class CrossHostRunExitStatusTests(unittest.TestCase):
                 proc = _run(
                     ["--node", "a=127.0.0.1", "--node", "b=127.0.0.2", "--node", "c=127.0.0.3",
                      "--client", "c", "--node-bin", str(root / "node"), "--src", str(root / "src"),
-                     "--work-dir", str(root / f"work {case}"),
+                     "--work-dir", str(root / f"work ({number}, 'it''s')"),
                      "--kill-after", "0.2", "--after-kill", "0.2", "--workloads", workloads],
                     PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_EXIT=str(status), FAKE_SUMMARY=summary,
                 )
-                output = proc.stdout + proc.stderr
-                self.assertEqual(proc.returncode, want, msg=f"{case}\n{output}")
-                self.assertIn(shown, output, msg=str(case))
+                self.assertEqual(proc.returncode, want, msg=f"{case}\n{proc.stdout}\n{proc.stderr}")
+                self.assertIn(shown, proc.stdout if shown == result else proc.stderr, msg=str(case))
 
             result = "RESULT workload=w"
             cases = [
@@ -133,7 +136,40 @@ class CrossHostRunExitStatusTests(unittest.TestCase):
                 (0, (5, 5), "w,nope", 2, "unknown workloads: nope"),
             ]
             with ThreadPoolExecutor(len(cases)) as pool:
-                list(pool.map(run, cases))
+                list(pool.map(run, enumerate(cases)))
+
+    def test_a_zombie_counts_as_not_running(self) -> None:
+        remote = next(
+            ast.literal_eval(node.value)
+            for node in ast.parse(_SCRIPT.read_text()).body
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_REMOTE"
+        )
+
+        def stat(pid: int) -> list[str]:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+
+        with tempfile.TemporaryDirectory(prefix="cross-host-run-") as tmp:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                Path(tmp, "pid").write_text(f"{child.pid} {stat(child.pid)[19]}")
+
+                def alive() -> bool:
+                    proc = subprocess.run(
+                        [sys.executable, "-", json.dumps({"op": "state", "dir": tmp})],
+                        input=remote, capture_output=True, text=True, timeout=30, check=True,
+                    )
+                    return bool(json.loads(proc.stdout)["alive"])
+
+                self.assertTrue(alive())
+                child.kill()
+                deadline = time.monotonic() + 10.0
+                while stat(child.pid)[0] != "Z":
+                    self.assertLess(time.monotonic(), deadline, msg="the child did not become a zombie")
+                    time.sleep(0.01)
+                self.assertFalse(alive())
+            finally:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

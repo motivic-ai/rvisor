@@ -323,7 +323,8 @@ parity driver in `crates/rvisor-bench/parity`.
   `--release` build made at `61f5f3e9`, an earlier commit of the same branch, with
   `rustc 1.100.0 (0ef1bc386 2026-11-09)`, one checksum on the three node hosts; nothing the
   binary is built from differs between the two commits (they differ in this directory and in
-  `tests/python_workloads.rs`). Later commits of the pull request change this file only.
+  `tests/python_workloads.rs`). Later commits of the pull request change this file and
+  `tests/test_cross_host_run.py` only.
 - **Machines:** the script ran on an arm64 macOS laptop (Python 3.14). The four hosts are x86-64
   virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3, reaching each other over
   an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with 743 GiB, and two with
