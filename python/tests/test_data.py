@@ -2045,32 +2045,42 @@ class TestDataPrimitives(unittest.TestCase):
                 return now
 
             def sleep(self, seconds: float) -> None:
+                assert seconds > 0.0, seconds
                 self.now += seconds
 
         class _Held:
-            def __init__(self, clock: _Clock) -> None:
-                self.clock, self.calls = clock, 0
+            """A held lock: answers after `wait_ms`, or after 1 ms when it does not honour the wait."""
 
-            def lock_acquire(self, *args: Any, **kwargs: Any) -> Any:
-                self.calls += 1
-                self.clock.now += 0.001
+            def __init__(self, clock: _Clock, honours_wait: bool) -> None:
+                self.clock, self.honours_wait = clock, honours_wait
+                self.calls: list[tuple[float, int]] = []
+
+            def lock_acquire(self, *args: Any, wait_ms: int, **kwargs: Any) -> Any:
+                self.calls.append((round(self.clock.now, 6), wait_ms))
+                self.clock.now += wait_ms / 1000.0 if self.honours_wait else 0.001
                 raise rvisor.LockContendedError(7, 0, "held")
 
-        # jump: how far the clock moves between setting the deadline and the first attempt.
-        for jump, calls in ((0.0, (3,)), (1.0, (1,))):
+        # timeout, how far the clock jumps between setting the deadline and the first attempt,
+        # whether the service honours the wait, and the attempts expected as (start, wait_ms).
+        for timeout, jump, honours_wait, calls in (
+            (0.010, 0.0, False, [(0.0, 10), (0.006, 4)]),
+            (0.010, 1.0, False, [(1.0, 0)]),
+            (60.002, 0.0, True, [(0.0, 60_000)]),
+            (120.0, 0.0, True, [(0.0, 60_000), (60.005, 59_995)]),
+        ):
             clock = _Clock(jump)
-            client = _Held(clock)
+            client = _Held(clock, honours_wait)
             fake = types.SimpleNamespace(
                 **{**vars(time), "monotonic": clock.monotonic, "sleep": clock.sleep}
             )
             with mock.patch.object(data_mod, "time", fake):
                 with self.assertRaises(rvisor.LockContendedError):
                     data_mod._acquire_with_timeout(
-                        client, 1, "h", LockMode.EXCLUSIVE, 1_000, 0.010  # type: ignore[arg-type]
+                        client, 1, "h", LockMode.EXCLUSIVE, 1_000, timeout  # type: ignore[arg-type]
                     )
-            self.assertIn(client.calls, calls)
+            self.assertEqual(client.calls, calls, msg=f"timeout={timeout} jump={jump}")
             if not jump:
-                self.assertLessEqual(clock.now, 0.010 + 0.001 + 1e-9)
+                self.assertLessEqual(clock.now, timeout + 1e-9)
 
     def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
         handle, control = rvisor.Future()
