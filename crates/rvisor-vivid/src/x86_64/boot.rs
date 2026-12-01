@@ -9,7 +9,7 @@ use crate::loader::LoadedKernel;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::x86_64::layout::{
     BOOT_PARAMS_ADDR, BOOT_PARAMS_SIZE, CMDLINE_ADDR, CMDLINE_MAX_SIZE, GDT_ADDR,
-    INITIAL_STACK_TOP, IOAPIC_ADDR, LAPIC_ADDR, LOW_MEM_RESERVED_END, MP_TABLE_ADDR,
+    INITIAL_STACK_TOP, IOAPIC_ADDR, LAPIC_ADDR, LOW_MEM_RESERVED_END, MIN_RAM_BYTES, MP_TABLE_ADDR,
     PAGE_TABLE_SIZE, PD_ADDR, PDPT_ADDR, PML4_ADDR, ram_regions,
 };
 
@@ -19,14 +19,21 @@ const GDT_LIMIT: u16 = (GDT_ENTRIES * 8 - 1) as u16; // arch/x86/kernel/head_64.
 const GDT_BOOT_CS_DESC: u64 = 0x00af_9b00_0000_ffff; // GDT_ENTRY_INIT(0xa09b, 0, 0xfffff); arch/x86/kernel/cpu/common.c:219
 const GDT_BOOT_DS_DESC: u64 = 0x00cf_9300_0000_ffff; // GDT_ENTRY_INIT(0xc093, 0, 0xfffff); arch/x86/kernel/cpu/common.c:220
 
+const PAGE_TABLE_LEN: usize = PAGE_TABLE_SIZE as usize;
 const PAGE_PRESENT: u64 = 1 << 0; // arch/x86/include/asm/pgtable_types.h:10,41 (_PAGE_PRESENT)
 const PAGE_RW: u64 = 1 << 1; // arch/x86/include/asm/pgtable_types.h:11,42 (_PAGE_RW)
 const PAGE_PSE: u64 = 1 << 7; // arch/x86/include/asm/pgtable_types.h:17,48 (_PAGE_PSE)
 const PD_ENTRIES: usize = 512; // 512 * 2 MiB = 1 GiB identity mapping
 const TWO_MIB: u64 = 2 * 1024 * 1024;
+const IDENTITY_MAP_LIMIT: u64 = PD_ENTRIES as u64 * TWO_MIB; // 1 GiB
 
 const INITIAL_STACK_BOTTOM: u64 = BOOT_PARAMS_ADDR.raw() + BOOT_PARAMS_SIZE; // 0x8000
 const INITIAL_STACK_END: u64 = PML4_ADDR.raw(); // 0x9000
+const INITIAL_STACK_SIZE: u64 = INITIAL_STACK_END - INITIAL_STACK_BOTTOM;
+
+const BOOT_PARAMS_LEN: usize = BOOT_PARAMS_SIZE as usize;
+const CMDLINE_PTR: u32 = CMDLINE_ADDR.raw() as u32;
+const LOW_RESERVED_SIZE: u64 = LOW_MEM_RESERVED_END - MP_TABLE_ADDR.raw();
 
 const BP_E820_ENTRIES_OFF: usize = 0x1e8; // Documentation/x86/zero-page.rst:36, arch/x86/include/uapi/asm/bootparam.h:206
 const BP_HDR_BOOT_FLAG_OFF: usize = 0x1fe; // Documentation/x86/boot.rst:195, arch/x86/include/uapi/asm/bootparam.h:74,225
@@ -35,8 +42,6 @@ const BP_HDR_VERSION_OFF: usize = 0x206; // Documentation/x86/boot.rst:198, arch
 const BP_HDR_TYPE_OF_LOADER_OFF: usize = 0x210; // Documentation/x86/boot.rst:202, arch/x86/include/uapi/asm/bootparam.h:81,225
 const BP_HDR_LOADFLAGS_OFF: usize = 0x211; // Documentation/x86/boot.rst:203, arch/x86/include/uapi/asm/bootparam.h:82,225
 const BP_HDR_CMD_LINE_PTR_OFF: usize = 0x228; // Documentation/x86/boot.rst:212, arch/x86/include/uapi/asm/bootparam.h:91,225
-const BP_HDR_KERNEL_ALIGNMENT_OFF: usize = 0x230; // Documentation/x86/boot.rst:214, arch/x86/include/uapi/asm/bootparam.h:93,225
-const BP_HDR_CMDLINE_SIZE_OFF: usize = 0x238; // Documentation/x86/boot.rst:218, arch/x86/include/uapi/asm/bootparam.h:97,225
 const BP_E820_TABLE_OFF: usize = 0x2d0; // Documentation/x86/zero-page.rst:44, arch/x86/include/uapi/asm/e820.h:4
 
 const BOOT_FLAG_MAGIC: u16 = 0xaa55; // Documentation/x86/boot.rst:195,338, arch/x86/boot/header.S:231
@@ -44,7 +49,6 @@ const BOOT_HEADER_SIGNATURE: u32 = 0x5372_6448; // "HdrS"; Documentation/x86/boo
 const BOOT_PROTOCOL_VERSION: u16 = 0x020f; // protocol 2.15; arch/x86/boot/header.S:247, Documentation/x86/boot.rst:368
 const TYPE_OF_LOADER_UNDEFINED: u8 = 0xff; // Documentation/x86/boot.rst:421,453
 const LOADFLAGS_LOADED_HIGH: u8 = 1 << 0; // arch/x86/include/uapi/asm/bootparam.h:27, Documentation/x86/boot.rst:471-474
-const KERNEL_ALIGNMENT: u32 = 0x20_0000; // CONFIG_PHYSICAL_ALIGN; arch/x86/Kconfig:2189, arch/x86/boot/header.S:322
 
 const E820_ENTRY_SIZE: usize = 20; // sizeof(struct boot_e820_entry); arch/x86/include/uapi/asm/bootparam.h:142-146
 const E820_RAM: u32 = 1; // arch/x86/include/uapi/asm/e820.h:31 (E820_RAM)
@@ -54,22 +58,14 @@ const MPF_SIZE: usize = 16; // sizeof(struct mpf_intel); arch/x86/include/asm/mp
 const MPF_SIGNATURE: [u8; 4] = *b"_MP_"; // SMP_MAGIC_IDENT; arch/x86/include/asm/mpspec_def.h:15,23
 const MPF_LENGTH_PARAGRAPHS: u8 = 1; // arch/x86/kernel/mpparse.c:572
 const MP_SPEC_1_4: u8 = 4; // arch/x86/kernel/mpparse.c:157,575
-const MPF_PHYSPTR_OFF: usize = 4; // arch/x86/include/asm/mpspec_def.h:24
-const MPF_LENGTH_OFF: usize = 8; // arch/x86/include/asm/mpspec_def.h:25
-const MPF_SPEC_OFF: usize = 9; // arch/x86/include/asm/mpspec_def.h:26
 const MPF_CHECKSUM_OFF: usize = 10; // arch/x86/include/asm/mpspec_def.h:27
+const MPC_PHYS_ADDR: u32 = (MP_TABLE_ADDR.raw() + MPF_SIZE as u64) as u32;
 
 const MPC_HEADER_SIZE: usize = 44; // sizeof(struct mpc_table); arch/x86/include/asm/mpspec_def.h:37-49
 const MPC_SIGNATURE: [u8; 4] = *b"PCMP"; // arch/x86/include/asm/mpspec_def.h:35,38
 const MPC_OEM_ID: [u8; 8] = *b"RVISOR  "; // arch/x86/include/asm/mpspec_def.h:42
 const MPC_PRODUCT_ID: [u8; 12] = *b"VIVID       "; // arch/x86/include/asm/mpspec_def.h:43
-const MPC_LENGTH_OFF: usize = 4; // arch/x86/include/asm/mpspec_def.h:39
-const MPC_SPEC_OFF: usize = 6; // arch/x86/include/asm/mpspec_def.h:40
 const MPC_CHECKSUM_OFF: usize = 7; // arch/x86/include/asm/mpspec_def.h:41
-const MPC_OEM_OFF: usize = 8; // arch/x86/include/asm/mpspec_def.h:42
-const MPC_PRODUCT_OFF: usize = 16; // arch/x86/include/asm/mpspec_def.h:43
-const MPC_ENTRY_COUNT_OFF: usize = 34; // arch/x86/include/asm/mpspec_def.h:46 (oemcount / MP 1.4 entry count)
-const MPC_LAPIC_OFF: usize = 36; // arch/x86/include/asm/mpspec_def.h:47
 
 const MP_PROCESSOR: u8 = 0; // arch/x86/include/asm/mpspec_def.h:53
 const MP_BUS: u8 = 1; // arch/x86/include/asm/mpspec_def.h:54
@@ -99,6 +95,26 @@ const MP_IRQ_DEFAULT_FLAGS: u16 = 0; // MP_IRQPOL_DEFAULT | MP_IRQTRIG_DEFAULT; 
 const MP_APIC_ALL: u8 = 0xff; // arch/x86/include/asm/mpspec_def.h:143
 const ISA_IRQ_COUNT: u8 = 16;
 const LINT_COUNT: usize = 2;
+
+const MPC_FIXED_ENTRIES: u16 = 1 + 1 + ISA_IRQ_COUNT as u16 + LINT_COUNT as u16;
+const MPC_FIXED_LEN: usize = MPC_HEADER_SIZE
+    + MPC_BUS_SIZE
+    + MPC_IOAPIC_SIZE
+    + ISA_IRQ_COUNT as usize * MPC_INTSRC_SIZE
+    + LINT_COUNT * MPC_LINTSRC_SIZE;
+const MAX_MPC_LEN: usize = MPC_FIXED_LEN + MAX_VCPUS as usize * MPC_CPU_SIZE;
+const MAX_MP_TOTAL_LEN: usize = MPF_SIZE + MAX_MPC_LEN;
+
+const _: () = {
+    assert!(PAGE_TABLE_LEN as u64 == PAGE_TABLE_SIZE);
+    assert!(BOOT_PARAMS_LEN as u64 == BOOT_PARAMS_SIZE);
+    assert!(CMDLINE_PTR as u64 == CMDLINE_ADDR.raw());
+    assert!(MPC_PHYS_ADDR as u64 == MP_TABLE_ADDR.raw() + MPF_SIZE as u64);
+    assert!(MAX_MPC_LEN <= u16::MAX as usize);
+    assert!(MP_TABLE_ADDR.raw() + MAX_MP_TOTAL_LEN as u64 <= LOW_MEM_RESERVED_END);
+    assert!(MIN_RAM_BYTES >= LOW_MEM_RESERVED_END);
+    assert!(BP_E820_TABLE_OFF + 4 * E820_ENTRY_SIZE <= BOOT_PARAMS_LEN);
+};
 
 /// Largest vCPU count: local APIC ids `0..vcpus` and the I/O APIC id `vcpus` stay below the
 /// xAPIC broadcast id 255.
@@ -134,84 +150,14 @@ pub struct BootEntry {
     pub gdt_limit: u16,
 }
 
-fn put_u8(buf: &mut [u8], off: usize, val: u8) -> Result<(), Error> {
-    let slot = buf
-        .get_mut(off)
-        .ok_or(Error::BootDataEncoding("u8 offset out of bounds"))?;
-    *slot = val;
-    Ok(())
-}
-
-fn put_u16(buf: &mut [u8], off: usize, val: u16) -> Result<(), Error> {
-    let end = off
-        .checked_add(2)
-        .ok_or(Error::BootDataEncoding("u16 offset overflow"))?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or(Error::BootDataEncoding("u16 slice out of bounds"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn put_u32(buf: &mut [u8], off: usize, val: u32) -> Result<(), Error> {
-    let end = off
-        .checked_add(4)
-        .ok_or(Error::BootDataEncoding("u32 offset overflow"))?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or(Error::BootDataEncoding("u32 slice out of bounds"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn put_u64(buf: &mut [u8], off: usize, val: u64) -> Result<(), Error> {
-    let end = off
-        .checked_add(8)
-        .ok_or(Error::BootDataEncoding("u64 offset overflow"))?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or(Error::BootDataEncoding("u64 slice out of bounds"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn put_bytes(buf: &mut [u8], off: usize, src: &[u8]) -> Result<(), Error> {
-    let end = off
-        .checked_add(src.len())
-        .ok_or(Error::BootDataEncoding("byte slice offset overflow"))?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or(Error::BootDataEncoding("byte slice out of bounds"))?;
-    dst.copy_from_slice(src);
-    Ok(())
-}
-
 fn mp_checksum(bytes: &[u8]) -> u8 {
     let sum = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     0u8.wrapping_sub(sum)
 }
 
-fn mp_table_total_len(vcpus: u8) -> Result<(usize, usize), Error> {
-    let cpu_bytes = usize::from(vcpus)
-        .checked_mul(MPC_CPU_SIZE)
-        .ok_or(Error::BootDataEncoding("mp cpu table length overflow"))?;
-    let intsrc_bytes = usize::from(ISA_IRQ_COUNT)
-        .checked_mul(MPC_INTSRC_SIZE)
-        .ok_or(Error::BootDataEncoding("mp intsrc length overflow"))?;
-    let lint_bytes = LINT_COUNT
-        .checked_mul(MPC_LINTSRC_SIZE)
-        .ok_or(Error::BootDataEncoding("mp lintsrc length overflow"))?;
-    let mpc_len = MPC_HEADER_SIZE
-        .checked_add(cpu_bytes)
-        .and_then(|v| v.checked_add(MPC_BUS_SIZE))
-        .and_then(|v| v.checked_add(MPC_IOAPIC_SIZE))
-        .and_then(|v| v.checked_add(intsrc_bytes))
-        .and_then(|v| v.checked_add(lint_bytes))
-        .ok_or(Error::BootDataEncoding("mpc table length overflow"))?;
-    let total_len = MPF_SIZE
-        .checked_add(mpc_len)
-        .ok_or(Error::BootDataEncoding("mp table total length overflow"))?;
-    Ok((mpc_len, total_len))
+const fn mp_table_lengths(vcpus: u8) -> (usize, usize) {
+    let mpc_len = MPC_FIXED_LEN + vcpus as usize * MPC_CPU_SIZE;
+    (mpc_len, MPF_SIZE + mpc_len)
 }
 
 fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -219,140 +165,111 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 }
 
 fn write_gdt(mem: &GuestMemory) -> Result<(), Error> {
-    let mut gdt = [0u8; GDT_ENTRIES * 8];
-    put_u64(&mut gdt, 0, 0)?;
-    put_u64(&mut gdt, 8, 0)?;
-    put_u64(&mut gdt, 16, GDT_BOOT_CS_DESC)?;
-    put_u64(&mut gdt, 24, GDT_BOOT_DS_DESC)?;
+    let mut gdt = Vec::with_capacity(GDT_SIZE as usize);
+    for desc in [0u64, 0u64, GDT_BOOT_CS_DESC, GDT_BOOT_DS_DESC] {
+        gdt.extend_from_slice(&desc.to_le_bytes());
+    }
     mem.write(GDT_ADDR, &gdt)
 }
 
 fn write_page_tables(mem: &GuestMemory) -> Result<(), Error> {
-    let table_len = usize::try_from(PAGE_TABLE_SIZE)
-        .map_err(|_| Error::BootDataEncoding("page table size overflow"))?;
-
-    let mut pml4 = vec![0u8; table_len];
-    put_u64(&mut pml4, 0, PDPT_ADDR.raw() | PAGE_PRESENT | PAGE_RW)?;
+    let mut pml4 = [0u8; PAGE_TABLE_LEN];
+    pml4[0..8].copy_from_slice(&(PDPT_ADDR.raw() | PAGE_PRESENT | PAGE_RW).to_le_bytes());
     mem.write(PML4_ADDR, &pml4)?;
 
-    let mut pdpt = vec![0u8; table_len];
-    put_u64(&mut pdpt, 0, PD_ADDR.raw() | PAGE_PRESENT | PAGE_RW)?;
+    let mut pdpt = [0u8; PAGE_TABLE_LEN];
+    pdpt[0..8].copy_from_slice(&(PD_ADDR.raw() | PAGE_PRESENT | PAGE_RW).to_le_bytes());
     mem.write(PDPT_ADDR, &pdpt)?;
 
-    let mut pd = vec![0u8; table_len];
+    let mut pd = Vec::with_capacity(PAGE_TABLE_LEN);
     for i in 0..PD_ENTRIES {
-        let phys = (i as u64)
-            .checked_mul(TWO_MIB)
-            .ok_or(Error::BootDataEncoding("pd physical address overflow"))?;
-        let entry = phys | PAGE_PRESENT | PAGE_RW | PAGE_PSE;
-        let off = i
-            .checked_mul(8)
-            .ok_or(Error::BootDataEncoding("pd offset overflow"))?;
-        put_u64(&mut pd, off, entry)?;
+        let entry = (i as u64 * TWO_MIB) | PAGE_PRESENT | PAGE_RW | PAGE_PSE;
+        pd.extend_from_slice(&entry.to_le_bytes());
     }
     mem.write(PD_ADDR, &pd)
 }
 
 fn write_cmdline(mem: &GuestMemory, cmdline: &str) -> Result<(), Error> {
     let mut buf = [0u8; CMDLINE_MAX_SIZE];
-    put_bytes(&mut buf, 0, cmdline.as_bytes())?;
+    if let Some(dst) = buf.get_mut(..cmdline.len()) {
+        dst.copy_from_slice(cmdline.as_bytes());
+    }
     mem.write(CMDLINE_ADDR, &buf)
 }
 
 fn write_boot_params(mem: &GuestMemory, regions: &[(GuestAddress, u64)]) -> Result<(), Error> {
-    let bp_len = usize::try_from(BOOT_PARAMS_SIZE)
-        .map_err(|_| Error::BootDataEncoding("boot_params size overflow"))?;
-    let mut bp = vec![0u8; bp_len];
+    let mut bp = [0u8; BOOT_PARAMS_LEN];
 
-    let cmdline_ptr = u32::try_from(CMDLINE_ADDR.raw())
-        .map_err(|_| Error::BootDataEncoding("cmd_line_ptr overflows u32"))?;
-    let cmdline_max = u32::try_from(CMDLINE_MAX_SIZE - 1)
-        .map_err(|_| Error::BootDataEncoding("cmdline_size overflows u32"))?;
+    bp[BP_HDR_BOOT_FLAG_OFF..BP_HDR_BOOT_FLAG_OFF + 2]
+        .copy_from_slice(&BOOT_FLAG_MAGIC.to_le_bytes());
+    bp[BP_HDR_HEADER_OFF..BP_HDR_HEADER_OFF + 4]
+        .copy_from_slice(&BOOT_HEADER_SIGNATURE.to_le_bytes());
+    bp[BP_HDR_VERSION_OFF..BP_HDR_VERSION_OFF + 2]
+        .copy_from_slice(&BOOT_PROTOCOL_VERSION.to_le_bytes());
+    bp[BP_HDR_TYPE_OF_LOADER_OFF] = TYPE_OF_LOADER_UNDEFINED;
+    bp[BP_HDR_LOADFLAGS_OFF] = LOADFLAGS_LOADED_HIGH;
+    bp[BP_HDR_CMD_LINE_PTR_OFF..BP_HDR_CMD_LINE_PTR_OFF + 4]
+        .copy_from_slice(&CMDLINE_PTR.to_le_bytes());
 
-    put_u16(&mut bp, BP_HDR_BOOT_FLAG_OFF, BOOT_FLAG_MAGIC)?;
-    put_u32(&mut bp, BP_HDR_HEADER_OFF, BOOT_HEADER_SIGNATURE)?;
-    put_u16(&mut bp, BP_HDR_VERSION_OFF, BOOT_PROTOCOL_VERSION)?;
-    put_u8(&mut bp, BP_HDR_TYPE_OF_LOADER_OFF, TYPE_OF_LOADER_UNDEFINED)?;
-    put_u8(&mut bp, BP_HDR_LOADFLAGS_OFF, LOADFLAGS_LOADED_HIGH)?;
-    put_u32(&mut bp, BP_HDR_CMD_LINE_PTR_OFF, cmdline_ptr)?;
-    put_u32(&mut bp, BP_HDR_KERNEL_ALIGNMENT_OFF, KERNEL_ALIGNMENT)?;
-    put_u32(&mut bp, BP_HDR_CMDLINE_SIZE_OFF, cmdline_max)?;
+    let low_len = regions.first().map_or(0, |&(_, len)| len);
+    let low_above_1m = low_len.saturating_sub(LOW_MEM_RESERVED_END);
 
-    let &(_, low_len) = regions
-        .first()
-        .ok_or(Error::BootDataEncoding("missing low RAM region"))?;
-    let reserved_size = LOW_MEM_RESERVED_END
-        .checked_sub(MP_TABLE_ADDR.raw())
-        .ok_or(Error::BootDataEncoding("reserved region underflow"))?;
-    let low_above_1m = low_len
-        .checked_sub(LOW_MEM_RESERVED_END)
-        .ok_or(Error::BootDataEncoding("low RAM below 1 MiB"))?;
+    let mut entries = [(0u64, 0u64, 0u32); 4];
+    entries[0] = (0, MP_TABLE_ADDR.raw(), E820_RAM);
+    entries[1] = (MP_TABLE_ADDR.raw(), LOW_RESERVED_SIZE, E820_RESERVED);
+    entries[2] = (LOW_MEM_RESERVED_END, low_above_1m, E820_RAM);
+    let entry_count = if let Some(&(high_base, high_len)) = regions.get(1) {
+        entries[3] = (high_base.raw(), high_len, E820_RAM);
+        4usize
+    } else {
+        3usize
+    };
 
-    let mut entries: Vec<(u64, u64, u32)> = Vec::with_capacity(4);
-    entries.push((0, MP_TABLE_ADDR.raw(), E820_RAM));
-    entries.push((MP_TABLE_ADDR.raw(), reserved_size, E820_RESERVED));
-    entries.push((LOW_MEM_RESERVED_END, low_above_1m, E820_RAM));
-    if let Some(&(high_base, high_len)) = regions.get(1) {
-        entries.push((high_base.raw(), high_len, E820_RAM));
-    }
-
-    let entry_count = u8::try_from(entries.len())
-        .map_err(|_| Error::BootDataEncoding("e820 entry count overflows u8"))?;
-    put_u8(&mut bp, BP_E820_ENTRIES_OFF, entry_count)?;
-
-    for (idx, &(addr, size, ty)) in entries.iter().enumerate() {
-        let base = idx
-            .checked_mul(E820_ENTRY_SIZE)
-            .and_then(|v| BP_E820_TABLE_OFF.checked_add(v))
-            .ok_or(Error::BootDataEncoding("e820 table offset overflow"))?;
-        put_u64(&mut bp, base, addr)?;
-        put_u64(&mut bp, base + 8, size)?;
-        put_u32(&mut bp, base + 16, ty)?;
+    bp[BP_E820_ENTRIES_OFF] = entry_count as u8;
+    for (idx, &(addr, size, ty)) in entries.iter().take(entry_count).enumerate() {
+        let base = BP_E820_TABLE_OFF + idx * E820_ENTRY_SIZE;
+        if let Some(slot) = bp.get_mut(base..base + E820_ENTRY_SIZE) {
+            let mut raw = [0u8; E820_ENTRY_SIZE];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..16].copy_from_slice(&size.to_le_bytes());
+            raw[16..20].copy_from_slice(&ty.to_le_bytes());
+            slot.copy_from_slice(&raw);
+        }
     }
 
     mem.write(BOOT_PARAMS_ADDR, &bp)
 }
 
 fn write_mp_table(mem: &GuestMemory, vcpus: u8) -> Result<(), Error> {
-    let (mpc_len, total_len) = mp_table_total_len(vcpus)?;
-    let mpc_len_u16 = u16::try_from(mpc_len)
-        .map_err(|_| Error::BootDataEncoding("mpc table length overflows u16"))?;
-    let mpc_phys = MP_TABLE_ADDR
-        .raw()
-        .checked_add(MPF_SIZE as u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or(Error::BootDataEncoding("mpc physptr overflows u32"))?;
+    let (mpc_len, total_len) = mp_table_lengths(vcpus);
+    let entry_count = u16::from(vcpus) + MPC_FIXED_ENTRIES;
+    let ioapic_id = vcpus;
 
-    let mut table = vec![0u8; total_len];
+    let mut table = Vec::with_capacity(total_len);
 
-    // MP Floating Pointer Structure (struct mpf_intel) at offset 0.
-    put_bytes(&mut table, 0, &MPF_SIGNATURE)?;
-    put_u32(&mut table, MPF_PHYSPTR_OFF, mpc_phys)?;
-    put_u8(&mut table, MPF_LENGTH_OFF, MPF_LENGTH_PARAGRAPHS)?;
-    put_u8(&mut table, MPF_SPEC_OFF, MP_SPEC_1_4)?;
-    let mpf_slice = table
-        .get(0..MPF_SIZE)
-        .ok_or(Error::BootDataEncoding("mpf slice out of bounds"))?;
-    let mpf_csum = mp_checksum(mpf_slice);
-    put_u8(&mut table, MPF_CHECKSUM_OFF, mpf_csum)?;
+    // MP Floating Pointer Structure (struct mpf_intel, 16 bytes).
+    table.extend_from_slice(&MPF_SIGNATURE);
+    table.extend_from_slice(&MPC_PHYS_ADDR.to_le_bytes());
+    table.push(MPF_LENGTH_PARAGRAPHS);
+    table.push(MP_SPEC_1_4);
+    table.push(0); // checksum
+    table.extend_from_slice(&[0u8; 5]); // feature1..feature5
+    let mpf_csum = mp_checksum(&table);
+    if let Some(slot) = table.get_mut(MPF_CHECKSUM_OFF) {
+        *slot = mpf_csum;
+    }
 
-    // MP Configuration Table Header (struct mpc_table) at offset MPF_SIZE.
-    let mpc = table
-        .get_mut(MPF_SIZE..total_len)
-        .ok_or(Error::BootDataEncoding("mpc slice out of bounds"))?;
-    let entry_count = u16::from(vcpus)
-        .checked_add(1 + 1 + u16::from(ISA_IRQ_COUNT) + LINT_COUNT as u16)
-        .ok_or(Error::BootDataEncoding("mpc entry count overflow"))?;
-
-    put_bytes(mpc, 0, &MPC_SIGNATURE)?;
-    put_u16(mpc, MPC_LENGTH_OFF, mpc_len_u16)?;
-    put_u8(mpc, MPC_SPEC_OFF, MP_SPEC_1_4)?;
-    put_bytes(mpc, MPC_OEM_OFF, &MPC_OEM_ID)?;
-    put_bytes(mpc, MPC_PRODUCT_OFF, &MPC_PRODUCT_ID)?;
-    put_u16(mpc, MPC_ENTRY_COUNT_OFF, entry_count)?;
-    put_u32(mpc, MPC_LAPIC_OFF, LAPIC_ADDR)?;
-
-    let mut cursor = MPC_HEADER_SIZE;
+    // MP Configuration Table Header (struct mpc_table, 44 bytes).
+    table.extend_from_slice(&MPC_SIGNATURE);
+    table.extend_from_slice(&(mpc_len as u16).to_le_bytes());
+    table.push(MP_SPEC_1_4);
+    table.push(0); // checksum
+    table.extend_from_slice(&MPC_OEM_ID);
+    table.extend_from_slice(&MPC_PRODUCT_ID);
+    table.extend_from_slice(&[0u8; 6]); // oemptr (4) + oemsize (2)
+    table.extend_from_slice(&entry_count.to_le_bytes());
+    table.extend_from_slice(&LAPIC_ADDR.to_le_bytes());
+    table.extend_from_slice(&[0u8; 4]); // ext_len (2) + ext_checksum (1) + reserved (1)
 
     // Processor entries: APIC IDs 0..vcpus, CPU 0 marked as boot processor.
     for cpu_id in 0..vcpus {
@@ -361,72 +278,54 @@ fn write_mp_table(mem: &GuestMemory, vcpus: u8) -> Result<(), Error> {
         } else {
             CPU_ENABLED
         };
-        put_u8(mpc, cursor, MP_PROCESSOR)?;
-        put_u8(mpc, cursor + 1, cpu_id)?;
-        put_u8(mpc, cursor + 2, LAPIC_VERSION)?;
-        put_u8(mpc, cursor + 3, flags)?;
-        put_u32(mpc, cursor + 4, CPU_SIGNATURE_FAMILY_6)?;
-        cursor = cursor
-            .checked_add(MPC_CPU_SIZE)
-            .ok_or(Error::BootDataEncoding("mp cpu cursor overflow"))?;
+        table.push(MP_PROCESSOR);
+        table.push(cpu_id);
+        table.push(LAPIC_VERSION);
+        table.push(flags);
+        table.extend_from_slice(&CPU_SIGNATURE_FAMILY_6.to_le_bytes());
+        table.extend_from_slice(&[0u8; 12]); // featureflag (4) + reserved (8)
     }
 
     // ISA bus entry (bus id 0).
-    put_u8(mpc, cursor, MP_BUS)?;
-    put_u8(mpc, cursor + 1, 0)?;
-    put_bytes(mpc, cursor + 2, &BUSTYPE_ISA)?;
-    cursor = cursor
-        .checked_add(MPC_BUS_SIZE)
-        .ok_or(Error::BootDataEncoding("mp bus cursor overflow"))?;
+    table.push(MP_BUS);
+    table.push(0);
+    table.extend_from_slice(&BUSTYPE_ISA);
 
     // I/O APIC entry: APIC ID = vcpus (strictly above processor IDs 0..=vcpus-1).
-    let ioapic_id = vcpus;
-    put_u8(mpc, cursor, MP_IOAPIC)?;
-    put_u8(mpc, cursor + 1, ioapic_id)?;
-    put_u8(mpc, cursor + 2, IOAPIC_VERSION)?;
-    put_u8(mpc, cursor + 3, MPC_APIC_USABLE)?;
-    put_u32(mpc, cursor + 4, IOAPIC_ADDR)?;
-    cursor = cursor
-        .checked_add(MPC_IOAPIC_SIZE)
-        .ok_or(Error::BootDataEncoding("mp ioapic cursor overflow"))?;
+    table.push(MP_IOAPIC);
+    table.push(ioapic_id);
+    table.push(IOAPIC_VERSION);
+    table.push(MPC_APIC_USABLE);
+    table.extend_from_slice(&IOAPIC_ADDR.to_le_bytes());
 
     // I/O interrupt source entries: ISA IRQs 0..=15 routed 1:1 to I/O APIC pins 0..=15.
     for irq in 0..ISA_IRQ_COUNT {
-        put_u8(mpc, cursor, MP_INTSRC)?;
-        put_u8(mpc, cursor + 1, MP_IRQ_INT)?;
-        put_u16(mpc, cursor + 2, MP_IRQ_DEFAULT_FLAGS)?;
-        put_u8(mpc, cursor + 4, 0)?;
-        put_u8(mpc, cursor + 5, irq)?;
-        put_u8(mpc, cursor + 6, ioapic_id)?;
-        put_u8(mpc, cursor + 7, irq)?;
-        cursor = cursor
-            .checked_add(MPC_INTSRC_SIZE)
-            .ok_or(Error::BootDataEncoding("mp intsrc cursor overflow"))?;
+        table.push(MP_INTSRC);
+        table.push(MP_IRQ_INT);
+        table.extend_from_slice(&MP_IRQ_DEFAULT_FLAGS.to_le_bytes());
+        table.push(0);
+        table.push(irq);
+        table.push(ioapic_id);
+        table.push(irq);
     }
 
     // Local interrupt entries: ExtINT -> LINT0, NMI -> LINT1 on all local APICs.
-    let lint_types = [MP_IRQ_EXTINT, MP_IRQ_NMI];
-    for (lint_pin, &irq_type) in lint_types.iter().enumerate() {
-        let pin =
-            u8::try_from(lint_pin).map_err(|_| Error::BootDataEncoding("lint pin overflows u8"))?;
-        put_u8(mpc, cursor, MP_LINTSRC)?;
-        put_u8(mpc, cursor + 1, irq_type)?;
-        put_u16(mpc, cursor + 2, MP_IRQ_DEFAULT_FLAGS)?;
-        put_u8(mpc, cursor + 4, 0)?;
-        put_u8(mpc, cursor + 5, 0)?;
-        put_u8(mpc, cursor + 6, MP_APIC_ALL)?;
-        put_u8(mpc, cursor + 7, pin)?;
-        cursor = cursor
-            .checked_add(MPC_LINTSRC_SIZE)
-            .ok_or(Error::BootDataEncoding("mp lintsrc cursor overflow"))?;
+    for (pin, irq_type) in [(0u8, MP_IRQ_EXTINT), (1u8, MP_IRQ_NMI)] {
+        table.push(MP_LINTSRC);
+        table.push(irq_type);
+        table.extend_from_slice(&MP_IRQ_DEFAULT_FLAGS.to_le_bytes());
+        table.push(0);
+        table.push(0);
+        table.push(MP_APIC_ALL);
+        table.push(pin);
     }
 
-    if cursor != mpc_len {
-        return Err(Error::BootDataEncoding("mpc cursor length mismatch"));
+    if let Some(mpc) = table.get(MPF_SIZE..) {
+        let mpc_csum = mp_checksum(mpc);
+        if let Some(slot) = table.get_mut(MPF_SIZE + MPC_CHECKSUM_OFF) {
+            *slot = mpc_csum;
+        }
     }
-
-    let mpc_csum = mp_checksum(mpc);
-    put_u8(mpc, MPC_CHECKSUM_OFF, mpc_csum)?;
 
     mem.write(MP_TABLE_ADDR, &table)
 }
@@ -434,7 +333,8 @@ fn write_mp_table(mem: &GuestMemory, vcpus: u8) -> Result<(), Error> {
 /// Writes the x86-64 GDT, 1 GiB identity page tables, command line, `boot_params` zero page
 /// (including E820 map), and Intel MP 1.4 table into `mem`, and returns the boot vCPU entry state.
 ///
-/// All configuration, overlap, and guest-memory range checks run before any byte is written.
+/// All configuration, overlap, identity-map, and guest-memory range checks run before any byte is
+/// written.
 pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEntry, Error> {
     if cfg.vcpus == 0 || cfg.vcpus > MAX_VCPUS {
         return Err(Error::InvalidVcpuCount);
@@ -465,19 +365,6 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
             end: k_end,
             entry: k_entry,
         });
-    }
-
-    let (_, mp_total_len) = mp_table_total_len(cfg.vcpus)?;
-    let mp_total_u64 = u64::try_from(mp_total_len)
-        .map_err(|_| Error::BootDataEncoding("mp total length overflows u64"))?;
-    let mp_end = MP_TABLE_ADDR
-        .raw()
-        .checked_add(mp_total_u64)
-        .ok_or(Error::BootDataEncoding("mp end overflows u64"))?;
-    if mp_end > LOW_MEM_RESERVED_END {
-        return Err(Error::BootDataEncoding(
-            "mp table exceeds 1 MiB reserved hole",
-        ));
     }
 
     let boot_areas: [(&'static str, u64, u64); 6] = [
@@ -522,17 +409,23 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
         });
     }
 
+    if k_end > IDENTITY_MAP_LIMIT {
+        return Err(Error::KernelAboveIdentityMap {
+            end: k_end,
+            limit: IDENTITY_MAP_LIMIT,
+        });
+    }
+
+    let (_, mp_total_len) = mp_table_lengths(cfg.vcpus);
+
     mem.check_range(GDT_ADDR, GDT_SIZE)?;
     mem.check_range(BOOT_PARAMS_ADDR, BOOT_PARAMS_SIZE)?;
-    mem.check_range(
-        GuestAddress(INITIAL_STACK_BOTTOM),
-        INITIAL_STACK_END - INITIAL_STACK_BOTTOM,
-    )?;
+    mem.check_range(GuestAddress(INITIAL_STACK_BOTTOM), INITIAL_STACK_SIZE)?;
     mem.check_range(PML4_ADDR, PAGE_TABLE_SIZE)?;
     mem.check_range(PDPT_ADDR, PAGE_TABLE_SIZE)?;
     mem.check_range(PD_ADDR, PAGE_TABLE_SIZE)?;
     mem.check_range(CMDLINE_ADDR, CMDLINE_MAX_SIZE as u64)?;
-    mem.check_range(MP_TABLE_ADDR, mp_total_u64)?;
+    mem.check_range(MP_TABLE_ADDR, mp_total_len as u64)?;
 
     write_gdt(mem)?;
     write_page_tables(mem)?;
@@ -678,18 +571,15 @@ mod tests {
 
     fn parse_e820(mem: &GuestMemory, bp_addr: u64) -> Vec<(u64, u64, u32)> {
         let mut count_buf = [0u8; 1];
-        mem.read(
-            GuestAddress(bp_addr + BP_E820_ENTRIES_OFF as u64),
-            &mut count_buf,
-        )
-        .expect("read e820_entries");
+        mem.read(GuestAddress(bp_addr + 0x1e8), &mut count_buf) // e820_entries
+            .expect("read e820_entries");
         let count = usize::from(count_buf[0]);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let off = bp_addr + (BP_E820_TABLE_OFF + i * E820_ENTRY_SIZE) as u64;
-            let addr = read_u64_le(mem, off);
-            let size = read_u64_le(mem, off + 8);
-            let ty = read_u32_le(mem, off + 16);
+            let off = bp_addr + 0x2d0 + (i as u64) * 20; // e820_table, entry size 20
+            let addr = read_u64_le(mem, off); // boot_e820_entry.addr
+            let size = read_u64_le(mem, off + 8); // boot_e820_entry.size
+            let ty = read_u32_le(mem, off + 16); // boot_e820_entry.type
             out.push((addr, size, ty));
         }
         out
@@ -790,35 +680,26 @@ mod tests {
         .expect("write_boot_data low");
 
         let bp = entry.rsi;
-        assert_eq!(read_u16_le(&mem, bp + BP_HDR_BOOT_FLAG_OFF as u64), 0xaa55);
+        assert_eq!(read_u16_le(&mem, bp + 0x1fe), 0xaa55); // hdr.boot_flag
         assert_eq!(
-            read_u32_le(&mem, bp + BP_HDR_HEADER_OFF as u64),
+            read_u32_le(&mem, bp + 0x202), // hdr.header
             u32::from_le_bytes(*b"HdrS")
         );
-        assert_eq!(
-            read_u16_le(&mem, bp + BP_HDR_VERSION_OFF as u64),
-            BOOT_PROTOCOL_VERSION
-        );
-        let mut loader_and_flags = [0u8; 2];
-        mem.read(
-            GuestAddress(bp + BP_HDR_TYPE_OF_LOADER_OFF as u64),
-            &mut loader_and_flags,
-        )
-        .expect("read type_of_loader & loadflags");
-        assert_eq!(loader_and_flags[0], 0xff);
-        assert_eq!(loader_and_flags[1], LOADFLAGS_LOADED_HIGH);
-        assert_eq!(
-            read_u32_le(&mem, bp + BP_HDR_KERNEL_ALIGNMENT_OFF as u64),
-            0x20_0000
-        );
-        let cmd_ptr = read_u32_le(&mem, bp + BP_HDR_CMD_LINE_PTR_OFF as u64);
-        let cmd_max = read_u32_le(&mem, bp + BP_HDR_CMDLINE_SIZE_OFF as u64);
+        assert_eq!(read_u16_le(&mem, bp + 0x206), 0x020f); // hdr.version
+        let mut type_of_loader = [0u8; 1];
+        mem.read(GuestAddress(bp + 0x210), &mut type_of_loader) // hdr.type_of_loader
+            .expect("read hdr.type_of_loader");
+        assert_eq!(type_of_loader[0], 0xff);
+        let mut loadflags = [0u8; 1];
+        mem.read(GuestAddress(bp + 0x211), &mut loadflags) // hdr.loadflags
+            .expect("read hdr.loadflags");
+        assert_eq!(loadflags[0], 0x01); // LOADED_HIGH
+        let cmd_ptr = read_u32_le(&mem, bp + 0x228); // hdr.cmd_line_ptr
         assert_eq!(cmd_ptr as u64, CMDLINE_ADDR.raw());
-        assert_eq!(cmd_max as usize, CMDLINE_MAX_SIZE - 1);
 
         // Sentinel byte at 0x1ef must remain zero.
         let mut sentinel = [0xffu8; 1];
-        mem.read(GuestAddress(bp + 0x1ef), &mut sentinel)
+        mem.read(GuestAddress(bp + 0x1ef), &mut sentinel) // sentinel
             .expect("read sentinel");
         assert_eq!(sentinel[0], 0);
 
@@ -914,44 +795,36 @@ mod tests {
             .expect("write_boot_data");
 
             // Read and verify MP Floating Pointer Structure (16 bytes at MP_TABLE_ADDR).
-            let mut mpf = [0u8; MPF_SIZE];
+            let mut mpf = [0u8; 16];
             mem.read(MP_TABLE_ADDR, &mut mpf).expect("read mpf");
-            assert_eq!(&mpf[0..4], b"_MP_");
-            let physptr = u32::from_le_bytes(mpf[4..8].try_into().unwrap());
-            assert_eq!(u64::from(physptr), MP_TABLE_ADDR.raw() + MPF_SIZE as u64);
-            assert_eq!(mpf[MPF_LENGTH_OFF], 1);
-            assert_eq!(mpf[MPF_SPEC_OFF], 4);
-            assert_eq!(mpf.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
-            assert_eq!(mpf[11], 0); // feature1 = 0 (table present)
-            assert_eq!(mpf[12], 0); // feature2 = 0 (Virtual Wire)
+            assert_eq!(&mpf[0..4], b"_MP_"); // mpf.signature
+            let physptr = u32::from_le_bytes(mpf[4..8].try_into().unwrap()); // mpf.physptr
+            assert_eq!(u64::from(physptr), MP_TABLE_ADDR.raw() + 16);
+            assert_eq!(mpf[8], 1); // mpf.length
+            assert_eq!(mpf[9], 4); // mpf.specification
+            assert_eq!(mpf.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0); // mpf.checksum at 10
+            assert_eq!(mpf[11], 0); // mpf.feature1 = 0 (table present)
+            assert_eq!(mpf[12], 0); // mpf.feature2 = 0 (Virtual Wire)
 
-            // Read and verify MP Configuration Table Header + entries.
-            let mut mpc_hdr = [0u8; MPC_HEADER_SIZE];
+            // Read and verify MP Configuration Table Header (44 bytes) + entries.
+            let mut mpc_hdr = [0u8; 44];
             mem.read(GuestAddress(u64::from(physptr)), &mut mpc_hdr)
                 .expect("read mpc_hdr");
-            assert_eq!(&mpc_hdr[0..4], b"PCMP");
-            let mpc_len = usize::from(u16::from_le_bytes(mpc_hdr[4..6].try_into().unwrap()));
-            assert_eq!(mpc_hdr[MPC_SPEC_OFF], 4);
-            let entry_count = u16::from_le_bytes(
-                mpc_hdr[MPC_ENTRY_COUNT_OFF..MPC_ENTRY_COUNT_OFF + 2]
-                    .try_into()
-                    .unwrap(),
-            );
+            assert_eq!(&mpc_hdr[0..4], b"PCMP"); // mpc.signature
+            let mpc_len = usize::from(u16::from_le_bytes(mpc_hdr[4..6].try_into().unwrap())); // mpc.length
+            assert_eq!(mpc_hdr[6], 4); // mpc.spec
+            let entry_count = u16::from_le_bytes(mpc_hdr[34..36].try_into().unwrap()); // mpc.oemcount
             assert_eq!(entry_count, u16::from(vcpus) + 1 + 1 + 16 + 2);
-            let lapic = u32::from_le_bytes(
-                mpc_hdr[MPC_LAPIC_OFF..MPC_LAPIC_OFF + 4]
-                    .try_into()
-                    .unwrap(),
-            );
+            let lapic = u32::from_le_bytes(mpc_hdr[36..40].try_into().unwrap()); // mpc.lapic
             assert_eq!(lapic, LAPIC_ADDR);
 
             let mut mpc = vec![0u8; mpc_len];
             mem.read(GuestAddress(u64::from(physptr)), &mut mpc)
                 .expect("read full mpc");
-            assert_eq!(mpc.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+            assert_eq!(mpc.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0); // mpc.checksum at 7
 
             // Walk entries exactly like arch/x86/kernel/mpparse.c:smp_read_mpc.
-            let mut cursor = MPC_HEADER_SIZE;
+            let mut cursor = 44usize;
             let mut cpu_ids = Vec::new();
             let mut bus_count = 0usize;
             let mut ioapic_ids = Vec::new();
@@ -962,55 +835,60 @@ mod tests {
             while cursor < mpc_len {
                 parsed_entries += 1;
                 match mpc[cursor] {
-                    MP_PROCESSOR => {
-                        let e = &mpc[cursor..cursor + MPC_CPU_SIZE];
-                        let apicid = e[1];
-                        let apicver = e[2];
-                        let flags = e[3];
-                        assert_eq!(apicver, LAPIC_VERSION);
+                    0 => {
+                        // MP_PROCESSOR (20 bytes)
+                        let e = &mpc[cursor..cursor + 20];
+                        let apicid = e[1]; // mpc_cpu.apicid
+                        let apicver = e[2]; // mpc_cpu.apicver
+                        let flags = e[3]; // mpc_cpu.cpuflag
+                        assert_eq!(apicver, 0x14);
                         if apicid == 0 {
-                            assert_eq!(flags, CPU_ENABLED | CPU_BOOTPROCESSOR);
+                            assert_eq!(flags, 0x03); // CPU_ENABLED | CPU_BOOTPROCESSOR
                         } else {
-                            assert_eq!(flags, CPU_ENABLED);
+                            assert_eq!(flags, 0x01); // CPU_ENABLED
                         }
                         cpu_ids.push(apicid);
-                        cursor += MPC_CPU_SIZE;
+                        cursor += 20;
                     }
-                    MP_BUS => {
-                        let e = &mpc[cursor..cursor + MPC_BUS_SIZE];
-                        assert_eq!(e[1], 0);
-                        assert_eq!(&e[2..8], b"ISA   ");
+                    1 => {
+                        // MP_BUS (8 bytes)
+                        let e = &mpc[cursor..cursor + 8];
+                        assert_eq!(e[1], 0); // mpc_bus.busid
+                        assert_eq!(&e[2..8], b"ISA   "); // mpc_bus.bustype
                         bus_count += 1;
-                        cursor += MPC_BUS_SIZE;
+                        cursor += 8;
                     }
-                    MP_IOAPIC => {
-                        let e = &mpc[cursor..cursor + MPC_IOAPIC_SIZE];
-                        let id = e[1];
-                        let ver = e[2];
-                        let flags = e[3];
-                        let addr = u32::from_le_bytes(e[4..8].try_into().unwrap());
-                        assert_eq!(ver, IOAPIC_VERSION);
-                        assert_eq!(flags, MPC_APIC_USABLE);
+                    2 => {
+                        // MP_IOAPIC (8 bytes)
+                        let e = &mpc[cursor..cursor + 8];
+                        let id = e[1]; // mpc_ioapic.apicid
+                        let ver = e[2]; // mpc_ioapic.apicver
+                        let flags = e[3]; // mpc_ioapic.flags
+                        let addr = u32::from_le_bytes(e[4..8].try_into().unwrap()); // mpc_ioapic.apicaddr
+                        assert_eq!(ver, 0x11);
+                        assert_eq!(flags, 0x01); // MPC_APIC_USABLE
                         assert_eq!(addr, IOAPIC_ADDR);
                         ioapic_ids.push(id);
-                        cursor += MPC_IOAPIC_SIZE;
+                        cursor += 8;
                     }
-                    MP_INTSRC => {
-                        let e = &mpc[cursor..cursor + MPC_INTSRC_SIZE];
-                        assert_eq!(e[1], MP_IRQ_INT);
-                        assert_eq!(u16::from_le_bytes(e[2..4].try_into().unwrap()), 0);
-                        assert_eq!(e[4], 0); // ISA bus 0
-                        intsrc_pairs.push((e[5], e[6], e[7]));
-                        cursor += MPC_INTSRC_SIZE;
+                    3 => {
+                        // MP_INTSRC (8 bytes)
+                        let e = &mpc[cursor..cursor + 8];
+                        assert_eq!(e[1], 0); // mpc_intsrc.irqtype (mp_INT)
+                        assert_eq!(u16::from_le_bytes(e[2..4].try_into().unwrap()), 0); // mpc_intsrc.irqflag
+                        assert_eq!(e[4], 0); // mpc_intsrc.srcbus (ISA bus 0)
+                        intsrc_pairs.push((e[5], e[6], e[7])); // srcbusirq, dstapic, dstirq
+                        cursor += 8;
                     }
-                    MP_LINTSRC => {
-                        let e = &mpc[cursor..cursor + MPC_LINTSRC_SIZE];
-                        assert_eq!(u16::from_le_bytes(e[2..4].try_into().unwrap()), 0);
-                        assert_eq!(e[4], 0);
-                        assert_eq!(e[5], 0);
-                        assert_eq!(e[6], MP_APIC_ALL);
-                        lint_entries.push((e[1], e[7]));
-                        cursor += MPC_LINTSRC_SIZE;
+                    4 => {
+                        // MP_LINTSRC (8 bytes)
+                        let e = &mpc[cursor..cursor + 8];
+                        assert_eq!(u16::from_le_bytes(e[2..4].try_into().unwrap()), 0); // mpc_lintsrc.irqflag
+                        assert_eq!(e[4], 0); // mpc_lintsrc.srcbusid
+                        assert_eq!(e[5], 0); // mpc_lintsrc.srcbusirq
+                        assert_eq!(e[6], 0xff); // mpc_lintsrc.destapic (MP_APIC_ALL)
+                        lint_entries.push((e[1], e[7])); // irqtype, destapiclint
+                        cursor += 8;
                     }
                     other => panic!("unexpected MP entry type {other}"),
                 }
@@ -1026,14 +904,14 @@ mod tests {
                 "I/O APIC id {ioapic_id} collided with CPU ids for {vcpus} vCPUs"
             );
             assert!(cpu_ids.iter().all(|&id| ioapic_id > id));
-            assert_ne!(ioapic_id, MP_APIC_ALL);
+            assert_ne!(ioapic_id, 0xff);
             assert_eq!(
                 intsrc_pairs,
                 (0..16u8)
                     .map(|irq| (irq, ioapic_id, irq))
                     .collect::<Vec<_>>()
             );
-            assert_eq!(lint_entries, vec![(MP_IRQ_EXTINT, 0), (MP_IRQ_NMI, 1)]);
+            assert_eq!(lint_entries, vec![(3, 0), (1, 1)]);
         }
     }
 
@@ -1200,6 +1078,67 @@ mod tests {
                 kernel_end: MIN_RAM_BYTES + 0x1000,
             })
         );
+    }
+
+    #[test]
+    fn kernel_identity_map_limit_accepted_at_1gib_and_refused_above() {
+        let mem = make_low_mem(2 * 1024 * 1024);
+        let one_gib = 0x4000_0000u64;
+        let two_gib = 2 * one_gib;
+
+        // Kernel ending at exactly 1 GiB is accepted when RAM is large enough.
+        let at_limit = LoadedKernel {
+            entry: GuestAddress(one_gib - 0x10_0000),
+            start: GuestAddress(one_gib - 0x10_0000),
+            end: GuestAddress(one_gib),
+        };
+        assert!(
+            write_boot_data(
+                &mem,
+                &BootConfig {
+                    ram_bytes: two_gib,
+                    vcpus: 1,
+                    cmdline: "",
+                    kernel: at_limit,
+                }
+            )
+            .is_ok()
+        );
+
+        // Kernel ending above 1 GiB is refused before any write to guest memory.
+        let sentinel = [0x5au8; 64];
+        mem.write(GDT_ADDR, &sentinel).expect("write gdt sentinel");
+        mem.write(BOOT_PARAMS_ADDR, &sentinel)
+            .expect("write boot_params sentinel");
+
+        let above_limit = LoadedKernel {
+            entry: GuestAddress(one_gib - 0x10_0000),
+            start: GuestAddress(one_gib - 0x10_0000),
+            end: GuestAddress(one_gib + 1),
+        };
+        assert_eq!(
+            write_boot_data(
+                &mem,
+                &BootConfig {
+                    ram_bytes: two_gib,
+                    vcpus: 1,
+                    cmdline: "",
+                    kernel: above_limit,
+                }
+            ),
+            Err(Error::KernelAboveIdentityMap {
+                end: one_gib + 1,
+                limit: one_gib,
+            })
+        );
+
+        let mut got_gdt = [0u8; 64];
+        let mut got_bp = [0u8; 64];
+        mem.read(GDT_ADDR, &mut got_gdt).expect("read gdt");
+        mem.read(BOOT_PARAMS_ADDR, &mut got_bp)
+            .expect("read boot_params");
+        assert_eq!(got_gdt, sentinel);
+        assert_eq!(got_bp, sentinel);
     }
 
     #[test]

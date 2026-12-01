@@ -29,9 +29,12 @@ pub const MP_TABLE_ADDR: GuestAddress = GuestAddress(0x9_fc00); // arch/x86/kern
 pub const LOW_MEM_RESERVED_END: u64 = 0x10_0000; // arch/x86/include/uapi/asm/e820.h:74 (BIOS_END)
 /// Lowest physical address at which a Linux kernel may be loaded (1 MiB).
 pub const KERNEL_MIN_ADDR: GuestAddress = GuestAddress(0x10_0000); // Documentation/x86/boot.rst:474,1194
-/// Start of the below-4-GiB MMIO device window (no RAM in `[MMIO_WINDOW_START, MMIO_WINDOW_END)`).
+/// Start of the below-4-GiB MMIO hole in guest RAM (no RAM is placed in
+/// `[MMIO_WINDOW_START, MMIO_WINDOW_END)`). Bounds the hole in RAM, not virtio-mmio slots, which
+/// stop below [`IOAPIC_ADDR`].
 pub const MMIO_WINDOW_START: u64 = 0xd000_0000;
-/// Exclusive end of the MMIO device window (4 GiB).
+/// Exclusive end of the below-4-GiB MMIO hole in guest RAM (4 GiB). Bounds the hole in RAM, not
+/// virtio-mmio slots, which stop below [`IOAPIC_ADDR`].
 pub const MMIO_WINDOW_END: u64 = 0x1_0000_0000;
 /// Base guest physical address of RAM above the 4 GiB device window.
 pub const HIGH_RAM_START: GuestAddress = GuestAddress(MMIO_WINDOW_END);
@@ -46,8 +49,8 @@ pub const MIN_RAM_BYTES: u64 = 32 * 1024 * 1024;
 /// Required guest RAM size alignment (2 MiB).
 pub const RAM_ALIGN: u64 = 2 * 1024 * 1024;
 
-/// Returns the guest physical base address of virtio-mmio device `index`, or `None` if it does not
-/// fit in `[MMIO_WINDOW_START, MMIO_WINDOW_END)`.
+/// Returns the guest physical base address of virtio-mmio device `index`, or `None` unless the
+/// whole 4 KiB slot ends at or below [`IOAPIC_ADDR`] (`[MMIO_WINDOW_START, IOAPIC_ADDR)`).
 pub const fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
     let Some(offset) = (index as u64).checked_mul(VIRTIO_MMIO_SIZE) else {
         return None;
@@ -58,7 +61,7 @@ pub const fn virtio_mmio_addr(index: u32) -> Option<GuestAddress> {
     let Some(end) = base.checked_add(VIRTIO_MMIO_SIZE) else {
         return None;
     };
-    if end > MMIO_WINDOW_END {
+    if end > IOAPIC_ADDR as u64 {
         return None;
     }
     Some(GuestAddress(base))
@@ -186,11 +189,13 @@ mod tests {
         assert_eq!(virtio_mmio_addr(0), Some(GuestAddress(0xd000_0000)));
         assert_eq!(virtio_mmio_addr(1), Some(GuestAddress(0xd000_1000)));
         assert_eq!(virtio_mmio_addr(2), Some(GuestAddress(0xd000_2000)));
-        let max_slots = ((MMIO_WINDOW_END - MMIO_WINDOW_START) / VIRTIO_MMIO_SIZE) as u32;
+        let max_slots = ((u64::from(IOAPIC_ADDR) - MMIO_WINDOW_START) / VIRTIO_MMIO_SIZE) as u32;
+        assert_eq!(max_slots, 0x2_ec00);
         assert_eq!(
             virtio_mmio_addr(max_slots - 1),
-            Some(GuestAddress(MMIO_WINDOW_END - VIRTIO_MMIO_SIZE))
+            Some(GuestAddress(0xfebf_f000))
         );
         assert_eq!(virtio_mmio_addr(max_slots), None);
+        assert_eq!(virtio_mmio_addr(u32::MAX), None);
     }
 }
