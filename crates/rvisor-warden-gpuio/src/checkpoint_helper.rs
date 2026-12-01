@@ -523,7 +523,9 @@ fn finish_quiesce_failure<C: CudaCheckpointCallee + ?Sized>(
     if locked.is_empty() && checkpointed.is_empty() {
         return Outcome::new(base_code, format!("{tag}: {reason}; locked 0"));
     }
+    set_panic_undo(Some("undo failed: panic during undo".to_owned()));
     let undo_errors = undo_quiesce(callee, locked, checkpointed);
+    set_panic_undo(None);
     if undo_errors.is_empty() {
         Outcome::new(base_code, format!("{tag}: {reason}; undo ok"))
     } else {
@@ -662,7 +664,16 @@ where
     impl<C: CudaCheckpointCallee + ?Sized> Drop for UndoGuard<'_, C> {
         fn drop(&mut self) {
             if self.armed && (!self.locked.is_empty() || !self.checkpointed.is_empty()) {
-                record_panic_undo(undo_quiesce(self.callee, &self.locked, &self.checkpointed));
+                let saved_loc = PANIC_LOC.with(|c| c.borrow().clone());
+                match panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    undo_quiesce(self.callee, &self.locked, &self.checkpointed)
+                })) {
+                    Ok(errs) => record_panic_undo(errs),
+                    Err(_) => {
+                        PANIC_LOC.with(|c| *c.borrow_mut() = saved_loc);
+                        set_panic_undo(Some("undo failed: panic during undo".to_owned()));
+                    }
+                }
             }
         }
     }
@@ -1361,20 +1372,28 @@ thread_local! {
     static PANIC_UNDO: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+fn set_panic_undo(status: Option<String>) {
+    PANIC_UNDO.with(|c| *c.borrow_mut() = status);
+}
+
 fn record_panic_undo(errs: Vec<String>) {
     let status = if errs.is_empty() {
         "undo ok".to_owned()
     } else {
         format!("undo failed: {}", errs.join("; "))
     };
-    PANIC_UNDO.with(|c| *c.borrow_mut() = Some(status));
+    set_panic_undo(Some(status));
 }
 
 fn install_quiet_panic_hook() {
     panic::set_hook(Box::new(|info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()));
+        let loc = info.location().map(|l| {
+            let file = Path::new(l.file())
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or(l.file());
+            format!("{file}:{}", l.line())
+        });
         PANIC_LOC.with(|c| *c.borrow_mut() = loc);
     }));
 }
@@ -1385,7 +1404,7 @@ where
     E: FnOnce(&Outcome) -> i32,
 {
     PANIC_LOC.with(|c| *c.borrow_mut() = None);
-    PANIC_UNDO.with(|c| *c.borrow_mut() = None);
+    set_panic_undo(None);
     let result = panic::catch_unwind(f);
     let loc = PANIC_LOC.with(|c| c.borrow_mut().take());
     let undo = PANIC_UNDO.with(|c| c.borrow_mut().take());
@@ -1397,28 +1416,40 @@ where
                 .copied()
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unexpected panic");
-            let mut detail = match loc {
-                Some(loc) => format!("failed: internal panic: {loc}: {msg}"),
-                None => format!("failed: internal panic: {msg}"),
-            };
+            let mut detail = String::from("failed: internal panic");
             if let Some(undo) = undo {
                 detail.push_str("; ");
                 detail.push_str(&undo);
             }
+            if let Some(loc) = loc {
+                detail.push_str(": ");
+                detail.push_str(&loc);
+            }
+            detail.push_str(": ");
+            detail.push_str(msg);
             on_panic(&Outcome::new(EXIT_FAILED, detail))
         }
     }
 }
 
-fn run_command(cmd: Command, keep_signals: bool) -> i32 {
-    match cmd {
-        Command::Help => {
+fn run_cli_inner<I, S>(args: I, keep_signals: bool) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    match parse_args(args) {
+        Ok(Command::Help) => {
             println!("{USAGE}");
             EXIT_OK
         }
-        Command::Quiesce { timeout_ms, pids } => run_quiesce_live(timeout_ms, pids, keep_signals),
-        Command::Resume { uuid_pairs, pids } => emit_outcome(&run_resume_live(uuid_pairs, pids)),
-        Command::Serve(serve_args) => run_serve(serve_args),
+        Ok(Command::Quiesce { timeout_ms, pids }) => {
+            run_quiesce_live(timeout_ms, pids, keep_signals)
+        }
+        Ok(Command::Resume { uuid_pairs, pids }) => {
+            emit_outcome(&run_resume_live(uuid_pairs, pids))
+        }
+        Ok(Command::Serve(serve_args)) => run_serve(serve_args),
+        Err(msg) => emit_outcome(&Outcome::new(EXIT_USAGE, format!("usage: {msg}"))),
     }
 }
 
@@ -1427,10 +1458,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    match parse_args(args) {
-        Ok(cmd) => run_command(cmd, false),
-        Err(msg) => emit_outcome(&Outcome::new(EXIT_USAGE, format!("usage: {msg}"))),
-    }
+    run_cli_inner(args, false)
 }
 
 /// Entry point for the `rvisor-gpu-checkpoint` binary only.
@@ -1447,19 +1475,11 @@ where
         .into_iter()
         .map(|s| s.as_ref().to_os_string())
         .collect();
-    match parse_args(&args) {
-        Ok(Command::Serve(serve_args)) => run_serve(serve_args),
-        parsed => {
-            install_quiet_panic_hook();
-            run_catching_panics(
-                || match parsed {
-                    Ok(cmd) => run_command(cmd, true),
-                    Err(msg) => emit_outcome(&Outcome::new(EXIT_USAGE, format!("usage: {msg}"))),
-                },
-                emit_outcome,
-            )
-        }
+    if args.first().map(OsString::as_os_str) == Some(OsStr::new("serve")) {
+        return run_cli_inner(args, true);
     }
+    install_quiet_panic_hook();
+    run_catching_panics(move || run_cli_inner(args, true), emit_outcome)
 }
 
 #[cfg(test)]
@@ -1468,6 +1488,8 @@ mod tests {
     use crate::checkpoint_caller::MAX_UUID_PAIRS;
     use crate::cuda_checkpoint::CUDA_ERROR_UNKNOWN;
     use std::sync::atomic::AtomicU64;
+
+    static PANIC_NEXT_OP: AtomicBool = AtomicBool::new(false);
 
     #[derive(Default)]
     pub(super) struct TestHooks {
@@ -1479,7 +1501,7 @@ mod tests {
         pub restore_errors: BTreeMap<i32, CudaCheckpointError>,
         pub unlock_errors: BTreeMap<i32, CudaCheckpointError>,
         pub interrupt_on: Option<(CheckpointOp, i32, Arc<AtomicBool>)>,
-        pub panic_on: Option<(CheckpointOp, i32)>,
+        pub panic_on: Vec<(CheckpointOp, i32, String)>,
     }
 
     impl TestHooks {
@@ -1493,8 +1515,15 @@ mod tests {
             {
                 flag.store(true, Ordering::Release);
             }
-            if self.panic_on == Some((op, pid)) {
-                panic!("scripted panic on {op:?} pid {pid}");
+            if PANIC_NEXT_OP.swap(false, Ordering::AcqRel) {
+                panic!("serve-scripted-panic");
+            }
+            if let Some((_, _, msg)) = self
+                .panic_on
+                .iter()
+                .find(|(target_op, target_pid, _)| *target_op == op && *target_pid == pid)
+            {
+                panic!("{msg}");
             }
         }
     }
@@ -2443,23 +2472,25 @@ mod tests {
         assert_bounded_single_line(&out_any.unwrap().line);
     }
 
-    #[test]
-    fn quiesce_panic_during_checkpoint_undoes_and_reports_status() {
-        let flag = AtomicBool::new(false);
+    fn driver_err(op: &'static str) -> CudaCheckpointError {
+        CudaCheckpointError::DriverError {
+            code: CUDA_ERROR_UNKNOWN,
+            op,
+        }
+    }
 
-        let mut callee = ScriptedCallee::for_test(None);
-        callee.hooks.panic_on = Some((CheckpointOp::Checkpoint, 200));
+    fn run_quiesce_panic(callee: &mut ScriptedCallee, pids: &[i32], flag: &AtomicBool) -> String {
         let mut out = None;
         let code = run_catching_panics(
             panic::AssertUnwindSafe(|| {
                 quiesce_with(
-                    &[100, 200, 300],
+                    pids,
                     true,
                     1000,
-                    &mut callee,
+                    callee,
                     |_| Ok(PLAIN_MAPS.into()),
                     |_| true,
-                    &flag,
+                    flag,
                 )
                 .exit_code
             }),
@@ -2469,10 +2500,54 @@ mod tests {
             },
         );
         assert_eq!(code, EXIT_FAILED);
-        let o = out.unwrap();
+        let o = out.expect("expected panic outcome");
         assert_bounded_single_line(&o.line);
-        assert!(o.line.starts_with("failed: internal panic: "));
-        assert!(o.line.contains("undo ok"), "line: {}", o.line);
+        o.line
+    }
+
+    fn run_test_subprocess(test_name: &str, env_var: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(env_var, "1")
+            .output()
+            .expect("spawn test subprocess")
+    }
+
+    #[cfg(unix)]
+    struct TestDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn quiesce_panic_during_checkpoint_undoes_and_reports_status() {
+        let flag = AtomicBool::new(false);
+
+        let mut callee = ScriptedCallee::for_test(None);
+        callee
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 200, "ckpt-boom".into()));
+        let line = run_quiesce_panic(&mut callee, &[100, 200, 300], &flag);
+        assert!(
+            line.starts_with("failed: internal panic; undo ok: "),
+            "{line}"
+        );
         assert_eq!(
             callee.hooks.ops,
             vec![
@@ -2495,41 +2570,113 @@ mod tests {
         }
 
         let mut callee2 = ScriptedCallee::for_test(None);
-        callee2.hooks.panic_on = Some((CheckpointOp::Checkpoint, 200));
-        callee2.hooks.unlock_errors.insert(
-            300,
-            CudaCheckpointError::DriverError {
-                code: CUDA_ERROR_UNKNOWN,
-                op: "cuCheckpointProcessUnlock",
-            },
+        callee2
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 200, "ckpt-boom".into()));
+        callee2
+            .hooks
+            .unlock_errors
+            .insert(300, driver_err("cuCheckpointProcessUnlock"));
+        let line2 = run_quiesce_panic(&mut callee2, &[100, 200, 300], &flag);
+        assert!(
+            line2.starts_with("failed: internal panic; undo failed: "),
+            "{line2}"
         );
-        let mut out2 = None;
-        let code2 = run_catching_panics(
-            panic::AssertUnwindSafe(|| {
-                quiesce_with(
-                    &[100, 200, 300],
-                    true,
-                    1000,
-                    &mut callee2,
-                    |_| Ok(PLAIN_MAPS.into()),
-                    |_| true,
-                    &flag,
-                )
-                .exit_code
-            }),
-            |o| {
-                out2 = Some(o.clone());
-                o.exit_code
-            },
-        );
-        assert_eq!(code2, EXIT_FAILED);
-        let o2 = out2.unwrap();
-        assert_bounded_single_line(&o2.line);
-        assert!(o2.line.starts_with("failed: internal panic: "));
-        assert!(o2.line.contains("undo failed"), "line: {}", o2.line);
         assert_eq!(callee2.current_state(100), CuCheckpointState::Running);
         assert_eq!(callee2.current_state(200), CuCheckpointState::Running);
         assert_eq!(callee2.current_state(300), CuCheckpointState::Locked);
+    }
+
+    #[test]
+    fn quiesce_panic_undo_status_survives_long_message_and_error_list() {
+        let flag = AtomicBool::new(false);
+        let long_msg = "x".repeat(300);
+
+        let mut callee_ok = ScriptedCallee::for_test(None);
+        callee_ok
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 200, long_msg.clone()));
+        let line_ok = run_quiesce_panic(&mut callee_ok, &[100, 200, 300], &flag);
+        assert!(
+            line_ok.contains("undo ok") && line_ok.ends_with("..."),
+            "{line_ok}"
+        );
+
+        let mut callee_fail = ScriptedCallee::for_test(None);
+        callee_fail
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 200, long_msg));
+        callee_fail
+            .hooks
+            .unlock_errors
+            .insert(300, driver_err("cuCheckpointProcessUnlock"));
+        let line_fail = run_quiesce_panic(&mut callee_fail, &[100, 200, 300], &flag);
+        assert!(
+            line_fail.contains("undo failed") && line_fail.ends_with("..."),
+            "{line_fail}"
+        );
+
+        let pids: Vec<i32> = (100..110).collect();
+        let mut callee_many = ScriptedCallee::for_test(None);
+        callee_many
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Checkpoint, 109, "boom".into()));
+        for &pid in &pids {
+            callee_many
+                .hooks
+                .unlock_errors
+                .insert(pid, driver_err("cuCheckpointProcessUnlock"));
+        }
+        let line_many = run_quiesce_panic(&mut callee_many, &pids, &flag);
+        assert!(
+            line_many.starts_with("failed: internal panic; undo failed: ")
+                && line_many.ends_with("..."),
+            "{line_many}"
+        );
+    }
+
+    #[test]
+    fn quiesce_panic_during_undo_reports_undo_failed_without_abort() {
+        let flag = AtomicBool::new(false);
+        let expected = "failed: internal panic; undo failed: panic during undo: ";
+
+        let mut callee_drop = ScriptedCallee::for_test(None);
+        callee_drop.hooks.panic_on = vec![
+            (CheckpointOp::Checkpoint, 200, "ckpt-boom".into()),
+            (CheckpointOp::Unlock, 300, "unlock-boom".into()),
+        ];
+        let line_drop = run_quiesce_panic(&mut callee_drop, &[100, 200, 300], &flag);
+        assert!(
+            line_drop.starts_with(expected) && line_drop.contains("ckpt-boom"),
+            "{line_drop}"
+        );
+
+        let mut callee_op_err = ScriptedCallee::for_test(None);
+        callee_op_err
+            .hooks
+            .checkpoint_errors
+            .insert(200, driver_err("cuCheckpointProcessCheckpoint"));
+        callee_op_err
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Unlock, 300, "unlock-boom".into()));
+        let line_op = run_quiesce_panic(&mut callee_op_err, &[100, 200, 300], &flag);
+        assert!(line_op.starts_with(expected), "{line_op}");
+
+        let sig_flag = Arc::new(AtomicBool::new(false));
+        let mut callee_fail = ScriptedCallee::for_test(None);
+        callee_fail.hooks.interrupt_on =
+            Some((CheckpointOp::Checkpoint, 100, Arc::clone(&sig_flag)));
+        callee_fail
+            .hooks
+            .panic_on
+            .push((CheckpointOp::Unlock, 200, "unlock-boom".into()));
+        let line_fail = run_quiesce_panic(&mut callee_fail, &[100, 200], &sig_flag);
+        assert!(line_fail.starts_with(expected), "{line_fail}");
     }
 
     #[test]
@@ -2537,7 +2684,11 @@ mod tests {
         const CHILD_ENV: &str = "RVISOR_TEST_PANIC_LOC_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
             use std::sync::atomic::AtomicU32;
-            assert_eq!(run_main(["quiesce", "--bad-flag"]), EXIT_USAGE);
+            let init = run_main(["quiesce", "--timeout-ms", "1000", "--pid", "2147483647"]);
+            assert!(
+                init == EXIT_FAILED || init == EXIT_NOT_SUPPORTED,
+                "unexpected quiesce exit code {init}"
+            );
             let panic_line = AtomicU32::new(0);
             let code = run_catching_panics(
                 || {
@@ -2546,14 +2697,10 @@ mod tests {
                 },
                 |o| {
                     let expected = format!(
-                        "checkpoint_helper.rs:{}",
+                        "failed: internal panic: checkpoint_helper.rs:{}: loc-boom",
                         panic_line.load(Ordering::Relaxed)
                     );
-                    assert!(
-                        o.line.contains(&expected),
-                        "missing {expected} in {}",
-                        o.line
-                    );
+                    assert_eq!(o.line, expected);
                     emit_outcome(o)
                 },
             );
@@ -2562,15 +2709,10 @@ mod tests {
             std::process::exit(code);
         }
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "checkpoint_helper::tests::panic_hook_records_location_and_silences_stderr",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .output()
-            .expect("spawn panic loc child");
+        let out = run_test_subprocess(
+            "checkpoint_helper::tests::panic_hook_records_location_and_silences_stderr",
+            CHILD_ENV,
+        );
         assert_eq!(out.status.code(), Some(EXIT_FAILED));
         assert!(
             out.stderr.is_empty(),
@@ -2583,11 +2725,8 @@ mod tests {
             .find(|l| l.starts_with("failed: internal panic: "))
             .unwrap_or_else(|| panic!("missing panic outcome line in stdout:\n{stdout}"));
         assert_bounded_single_line(line);
-        assert!(
-            line.contains("checkpoint_helper.rs:"),
-            "missing file:line in {line:?}"
-        );
-        assert!(line.contains("loc-boom"), "missing message in {line:?}");
+        assert!(!line.contains('/'), "path leaked in {line:?}");
+        assert!(line.ends_with(": loc-boom"), "unexpected line {line:?}");
     }
 
     #[cfg(unix)]
@@ -2595,23 +2734,48 @@ mod tests {
     fn serve_keeps_stderr_on_panic() {
         const CHILD_ENV: &str = "RVISOR_TEST_SERVE_PANIC_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
-            assert_eq!(run_main(["serve", "--self-test"]), EXIT_OK);
-            assert!(thread::spawn(|| panic!("serve-bg-boom")).join().is_err());
-            assert!(panic::catch_unwind(|| panic!("serve-main-boom")).is_err());
+            let dir = TestDir::new("rvisor-gpu-ckpt-serve-panic");
+            let sock = dir.0.join("serve.sock");
+            let client_sock = sock.clone();
+            let client = thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Ok(mut s) = UnixStream::connect(&client_sock) {
+                        let bytes = Request {
+                            seq: 1,
+                            pid: 77,
+                            kind: RequestKind::GetState,
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = s.write_all(&bytes);
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            PANIC_NEXT_OP.store(true, Ordering::Release);
+            let panicked = panic::catch_unwind(|| {
+                run_main([
+                    OsStr::new("serve"),
+                    OsStr::new("--socket"),
+                    sock.as_os_str(),
+                    OsStr::new("--scripted"),
+                    OsStr::new("--once"),
+                ])
+            })
+            .is_err();
+            let _ = client.join();
+            drop(dir);
+            assert!(panicked, "expected run_serve to unwind on panic");
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
             std::process::exit(0);
         }
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "checkpoint_helper::tests::serve_keeps_stderr_on_panic",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .output()
-            .expect("spawn serve panic child");
+        let out = run_test_subprocess(
+            "checkpoint_helper::tests::serve_keeps_stderr_on_panic",
+            CHILD_ENV,
+        );
         assert!(
             out.status.success(),
             "child failed: status={:?}, stderr={}",
@@ -2620,15 +2784,14 @@ mod tests {
         );
         let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stdout.contains("rvisor-gpu-checkpoint serve --self-test: PASS"));
+        assert!(
+            stdout.contains("READY"),
+            "missing READY on stdout: {stdout:?}"
+        );
         assert!(!stdout.contains("failed: internal panic"));
         assert!(
-            stderr.contains("serve-bg-boom"),
-            "missing bg panic on stderr: {stderr:?}"
-        );
-        assert!(
-            stderr.contains("serve-main-boom"),
-            "missing main panic on stderr: {stderr:?}"
+            stderr.contains("serve-scripted-panic"),
+            "missing panic on stderr: {stderr:?}"
         );
         assert!(
             stderr.contains("checkpoint_helper.rs:"),
@@ -2654,18 +2817,7 @@ mod tests {
     fn proc_discovery_and_serve_self_test() {
         use std::os::unix::fs::symlink;
 
-        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-        struct TestDir(PathBuf);
-        impl Drop for TestDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = TestDir(
-            std::env::temp_dir().join(format!("rvisor-gpu-ckpt-proc-{}-{seq}", std::process::id())),
-        );
-        fs::create_dir_all(&dir.0).unwrap();
+        let dir = TestDir::new("rvisor-gpu-ckpt-proc");
         let proc = &dir.0;
 
         fs::create_dir_all(proc.join("10/fd")).unwrap();
