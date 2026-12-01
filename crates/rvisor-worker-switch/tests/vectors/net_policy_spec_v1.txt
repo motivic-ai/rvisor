@@ -2,6 +2,7 @@
 # Format:
 #   accept <hex>
 #   reject <NetPolicySpecErrorVariant> <hex>
+# Note: TooLong (encoded length above 8192 bytes) has no vector here and should be tested programmatically by SDK suites.
 
 # --- Accepted specs ---
 

@@ -17,6 +17,11 @@ fn decode_hex(hex: &str, lineno: usize) -> Vec<u8> {
     );
     let mut out = Vec::with_capacity(chunks.len());
     for pair in chunks {
+        assert!(
+            pair.iter().all(u8::is_ascii_hexdigit),
+            "line {lineno}: non-hex byte in `{}`",
+            String::from_utf8_lossy(pair)
+        );
         let s = std::str::from_utf8(pair)
             .unwrap_or_else(|_| panic!("line {lineno}: non-UTF-8 hex pair"));
         let byte = u8::from_str_radix(s, 16)
@@ -92,17 +97,18 @@ fn net_policy_spec_v1_golden_vectors() {
         }
     }
 
-    assert!(
-        accept_count >= 8,
-        "expected at least 8 accept vectors, found {accept_count}"
+    assert_eq!(
+        accept_count, 10,
+        "expected exactly 10 accept vectors, found {accept_count}"
     );
-    assert!(
-        reject_count >= 12,
-        "expected at least 12 reject vectors, found {reject_count}"
+    assert_eq!(
+        reject_count, 23,
+        "expected exactly 23 reject vectors, found {reject_count}"
     );
-    assert!(
-        reject_variants.len() >= 12,
-        "expected at least 12 distinct reject variants, found {}",
+    assert_eq!(
+        reject_variants.len(),
+        20,
+        "expected exactly 20 distinct reject variants, found {}",
         reject_variants.len()
     );
 }
