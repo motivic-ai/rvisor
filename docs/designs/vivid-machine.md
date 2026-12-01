@@ -63,13 +63,24 @@ Why `build` is one function: x86-64 KVM refuses `KVM_CREATE_IRQCHIP` once a vCPU
 
 `restore` cannot build the machine it restores into: the IPA size and vGIC addresses on arm64, and the CPUID on x86-64, have to be given at `build`, before the blob is read. So the two configuration types are plain data with a versioned byte encoding per ISA. The monitor stores them in its manifest beside the blob and builds the destination machine from them; placement compares the same data against a destination host. `save` records the configuration at the head of the blob, and `restore` refuses a machine built from a different one before it sets anything. `restore` is called once, on a freshly built machine whose vCPUs have never entered the guest; both ISAs refuse parts of it otherwise.
 
-`BootState` is per ISA because the entry conditions are: x86-64's 64-bit entry needs a page-table root, segment state and the `boot_params` address in `rsi`; arm64 needs the entry address and the device-tree address.
+**Sharing.** The monitor runs one thread per vCPU, and `save` needs every vCPU at once, so `Machine` is shared by reference and nothing is moved out of it. `VcpuFd::run` takes `&self`, refuses a second concurrent caller, and returns the exit by value: no reference into the `kvm_run` page leaves the platform crate. Each `VcpuFd` records whether it is inside `run` and whether it has ever entered the guest; `save` and `flush_to_guest_ram` refuse while any vCPU is inside `run`, and `restore` refuses once any has run.
+
+`set_boot_state` taking `&Self::BootState`, `irq_line` returning `Option`, and the `config` field were posted on #7 after the platform-arm64 lead accepted the trait and are not yet confirmed there. `BootState` is per ISA because the entry conditions are: x86-64's 64-bit entry needs a page-table root, segment state and the `boot_params` address in `rsi`; arm64 needs the entry address and the device-tree address.
 
 Devices see three things from the platform, all ISA-neutral: MMIO exits, `ioeventfd` (a guest write that signals a descriptor without an exit), and `irqfd` on an interrupt line number. Port I/O exists only as an x86-64 `VmExit` variant, for the legacy serial port and reset.
 
 ### 3.2 Guest memory
 
-Guest RAM is one or more shareable backing regions in `BackingRegistry`, the same kind the warden uses, mapped into the VM as memslots and into the monitor through `GuestRam`, a bounds-checked accessor that copies bytes with raw pointers and never forms a Rust reference over memory the guest can write. Using backing regions means dirty tracking, region export and the pager apply to a VM without new mechanisms.
+Guest RAM is one or more shareable backing regions in `BackingRegistry`, the same kind the warden uses, mapped into the VM as memslots and into the monitor through `GuestRam`, a bounds-checked accessor that copies bytes with raw pointers and never forms a Rust reference over memory the guest can write. Using backing regions means region export and the pager apply to a VM without new mechanisms.
+
+**Lifetime.** `Vm::set_ram` takes shared ownership of the `GuestRam` and the `Vm` keeps it until the VM descriptor is closed. A memslot names host addresses; if the mapping went away first and the range were reused, the guest would reach monitor memory. No safe caller can cause that.
+
+**Dirty tracking** needs two things the first interface pull request does not have, and is its own pull request before `save` is used for anything incremental:
+
+- KVM wants the dirty ring enabled before the first vCPU exists, so it is a `VmConfig` field and `build` enables it. It cannot be switched on later on the `Machine`.
+- KVM records only what the guest writes. What a device writes through `GuestRam` (a block read, console input) is recorded by `GuestRam` itself, and the machine's dirty set is the union of the two. Whether that record is a bitmap in `GuestRam` or the host's own tracking of the backing region is decided by measurement in that pull request.
+
+A full snapshot needs neither.
 
 ## 4. The first x86-64 machine
 
@@ -86,7 +97,7 @@ All of this is proposal until the boot proof.
 | Agent channel | A second virtio console, `/dev/hvc1` | #1365. |
 | Root disk | virtio block over a file, read-write | Storage decides how an image digest becomes that file. |
 | Clock | KVM paravirtual clock and the TSC, both from KVM's supported CPUID | Nothing to emulate. |
-| Reset and power-off | The keyboard-controller reset pulse on port I/O becomes `SystemEvent::Reset` | One port, no ACPI. |
+| Reset and power-off | The keyboard-controller reset pulse on port I/O (`reboot=k` on the command line) becomes `SystemEvent::Reset`. Power-off is the agent saying so on its channel and then resetting. | One port, no ACPI. Without ACPI a Linux power-off ends in `hlt` with interrupts off, which never leaves the guest under an in-kernel interrupt controller, so the guest must not be left to do that. |
 
 arm64 differs where it must and nowhere else: a vGICv3 instead of the IOAPIC, PSCI for processors and power, a device tree instead of `boot_params` and the processor table, and no port I/O at all. Its machine is the platform-arm64 lead's, developed for correctness under emulated EL2 until an arm64 host with KVM exists (#1373).
 
@@ -101,7 +112,7 @@ One thread per vCPU, owned by `rvisor-vivid`, each looping on `VcpuFd::run`. One
 3. `flush_to_guest_ram`, then the last pass over dirty RAM.
 4. `save` for the ISA blob; the monitor serialises the machine configuration and its own device state (virtio feature bits, queue addresses and indices) beside it.
 
-Restore is the reverse: `build` from the stored configuration, register the RAM, `restore`, then the device state, then run.
+Restore is the reverse: `build` from the stored configuration, register the RAM, `restore`, then the device state, then run, then tell the agent to resume so it thaws what it froze in step 1 (#1365). If the agent refuses to quiesce, or does not answer in time, the snapshot fails and the guest keeps running.
 
 Memory snapshots are specific to the runtime and pinned to the Vivid build. Restore placement needs a CPU-feature superset and, at first, the same instance type; `CpuFeatures::is_superset_of` already expresses the first half. A filesystem-only snapshot is a copy of the disk taken at step 2 and does not involve the ISA blob.
 
@@ -131,7 +142,7 @@ Hosts today are cloud VMs with nested virtualisation. Numbers from them compare 
 
 1. Split `kvm/x86_64.rs` into ISA-neutral and x86-64 files (#1393, merged).
 2. Owned handles `Kvm`, `Vm`, `RunPage`; `KvmPlatform` moved onto them (#1428).
-3. The public interface of section 3.1 with the x86-64 implementation of `build`, exits, `irqfd` and `ioeventfd`, tested with hand-written guest code; then, as a second pull request, `flush_to_guest_ram`, `save`, `restore` and the configuration encoding with a round-trip test. The platform-arm64 lead reviews both.
+3. The public interface of section 3.1 with the x86-64 implementation of `build`, exits, `irqfd` and `ioeventfd`, tested with hand-written guest code; then, as a second pull request, `flush_to_guest_ram`, `save`, `restore` and the configuration encoding with a round-trip test; then dirty tracking for a machine (section 3.2). The platform-arm64 lead reviews all three.
 4. `rvisor-vivid`: the machine of section 4, up to a shell on `hvc0`. The guest kernel and root filesystem fixture (#1388) lands with it.
 5. Agent channel, block device and the boot-to-exec proof; the Firecracker bench.
 6. The `JobRuntime::Vivid` `[contract]` pull request.
@@ -142,5 +153,6 @@ Network's virtio-net joins after step 4's transport passes a frame loopback test
 
 - **Injected files.** The brief asks for runtime-injected files in an ephemeral layer at boot. A second read-only block device assembled by the worker is the simplest carrier; a shared filesystem device is the alternative. Not needed for the boot proof.
 - **Idle memory per VM.** Free-page reporting or a balloon is the usual answer and is left out of the first machine; the idle-RAM measurement in section 5 decides how soon it returns.
-- **CPU model for restore.** Passing KVM's supported CPUID through gives the fastest guest and the narrowest restore placement. Masking to a baseline with `CpuFeatures::guest_view()` widens placement at some cost. Decide with the restore measurements.
+- **CPU model for restore.** Passing KVM's supported CPUID through gives the fastest guest and the narrowest restore placement. Masking to a baseline widens placement at some cost, and needs a CPU profile for a whole guest: `CpuFeatures::guest_view()` is the warden's projection for Ring-3 code and is not that. Decide with the restore measurements.
+- **A guest that stops without saying so.** A guest that halts with interrupts off, or spins, never returns to the monitor on its own. The first machine has no watchdog; the worker's job deadline is the backstop.
 - **Windows.** Needs firmware, ACPI, and almost certainly PCI. Whether the firmware is an existing one or written here is a question for its own proposal.
