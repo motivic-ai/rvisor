@@ -18,8 +18,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
 --all-targets -- -D warnings`) green on macOS development hosts:
 
 - **Portable across Unix hosts (including macOS arm64):**
-  - `protocol` — versioned little-endian wire framing, request/response codec, protocol version
-    negotiation (`N` and `N - 1`), and protocol constants/types.
+  - `protocol` — single-version little-endian wire framing (`PROTOCOL_VERSION`), request/response
+    codec, and protocol constants/types.
   - `error` — `BrokerError`, `BrokerErrorCode`, and `Result`.
   - `cli` — `BrokerConfig`, `CliOptions`, `USAGE`, `parse_cli_args`, `run_broker`, and
     `run_broker_cli` (used by both the standalone `rvisor-warden-gpuio` binary and
@@ -31,7 +31,7 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
   - `ring` — per-epoch lock-free Vyukov submission ring + 64-bit completion bitmap + cross-process
     `SYS_futex` wakeup (`IoctlRing`, `IoctlJobRequest`).
   - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`); writes a
-    byte to the `Active` warden's `PollNotifier` pipe (protocol 4 and later) per latch.
+    byte to the `Active` warden's `PollNotifier` pipe per latch.
   - `server` — multi-threaded broker server, bounded ioctl worker pool, `IoctlExecutor`,
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
@@ -109,8 +109,7 @@ crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
 
 The broker stays ABI-agnostic. A warden that needs a broker descriptor or a pointer to a nested
 struct inside an ioctl block sends up to `MAX_IOCTL_PATCHES` (2) `IoctlPatch`es with the ioctl
-(`IOCTL_FLAG_PATCHED`, protocol `>= 3`, carried in the ring slot's former padding and in the UDS
-`Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
+(`IOCTL_FLAG_PATCHED`, carried in the ring slot's former padding and in the UDS `Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
 overlap, relocated pointer inside the block), copies the block into a per-worker scratch buffer
 that ends at a `PROT_NONE` guard page, applies the patches there, runs the ioctl on the copy,
 restores the patched bytes and copies the block back. Patched fields are input-only. Every pointer
