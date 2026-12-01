@@ -3575,9 +3575,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--spec-digest",
         metavar="HEX",
-        help="Cold-boot spec of the guest that stack seeded, used by the remote and the shell tier alike and "
-        "ahead of RVISOR_SHELL_SPEC_DIGEST (default: RVISOR_SPEC_DIGEST from --client-env, then from the "
-        "environment)",
+        help="Cold-boot spec of the guest that stack seeded. The g1, remote and shell tiers use it, and it wins "
+        "over --client-env and the environment (default: RVISOR_SPEC_DIGEST from --client-env, then from the "
+        "environment; the shell tier tries RVISOR_SHELL_SPEC_DIGEST before RVISOR_SPEC_DIGEST in each)",
     )
     parser.add_argument(
         "--remote-iters",
