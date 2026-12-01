@@ -90,6 +90,10 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// [`SpawnSource::ImageBuild`] (source tag 3) and [`ExitReport::result`] are part of the current
 /// layout with no version of their own; worker and control plane are updated together.
 ///
+/// Guest exec messages (`WorkerMessage::Exec*` and `WardenControlMessage::Exec*`) travel under
+/// `PROTOCOL_VERSION`: API, workers and wardens deploy together; there is no gate for a warden
+/// that predates exec.
+///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it
 /// only once both ends negotiated that version. A one-request connection that negotiates nothing
@@ -117,16 +121,6 @@ pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 /// First version that carries the console messages ([`ConsoleAttachRequest`],
 /// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
-
-/// Frame and negotiation version for guest exec messages (`WorkerMessage::Exec*` and
-/// `WardenControlMessage::Exec*`).
-///
-/// Above [`PROTOCOL_VERSION`] on purpose so other sessions keep negotiating version 3 unchanged.
-/// Rollout: API and workers roll together. On an exec control session the worker offers up to 4;
-/// an already-running warden started before this change answers `HelloAck(3)`, which the worker
-/// refuses with `-95` (HTTP `501`) before sending `Msg::Exec` until that sandbox is replaced.
-/// This constant goes away when the session version itself becomes 4 (issue #1456).
-pub const EXEC_PROTOCOL_VERSION: u16 = 4;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

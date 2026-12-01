@@ -6,7 +6,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,19 @@ enum Mode {
     SendThenEnd,
     ExecFail(i32),
     HangExec,
+    GateExec,
+}
+
+#[derive(Default)]
+struct ExecGateState {
+    arrived: usize,
+    released: usize,
+}
+
+#[derive(Default)]
+struct ExecGate {
+    state: Mutex<ExecGateState>,
+    changed: Condvar,
 }
 
 #[derive(Default)]
@@ -48,6 +61,7 @@ struct MockWorker {
     addr: SocketAddr,
     mode: Arc<Mutex<Mode>>,
     seen: Arc<Mutex<Seen>>,
+    exec_gate: Arc<ExecGate>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -63,7 +77,13 @@ fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     Some((h.correlation_id, msg))
 }
 
-fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &AtomicBool) {
+fn serve_peer(
+    mut stream: TcpStream,
+    mode: Mode,
+    seen: &Mutex<Seen>,
+    exec_gate: &ExecGate,
+    stop: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let deadline = Instant::now() + WAIT;
     let frame = loop {
@@ -97,10 +117,33 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
             assert_ne!(req.request_id, [0; 16]);
             assert!(req.issued_unix_ms > 0);
             if mode == Mode::HangExec {
+                let mut g = exec_gate.state.lock().unwrap();
+                g.arrived += 1;
+                exec_gate.changed.notify_all();
                 while !stop.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(20));
+                    let (ng, _) = exec_gate
+                        .changed
+                        .wait_timeout(g, Duration::from_millis(50))
+                        .unwrap();
+                    g = ng;
                 }
                 return;
+            }
+            if mode == Mode::GateExec {
+                let mut g = exec_gate.state.lock().unwrap();
+                g.arrived += 1;
+                let ticket = g.arrived;
+                exec_gate.changed.notify_all();
+                while !stop.load(Ordering::Acquire) && g.released < ticket {
+                    let (ng, _) = exec_gate
+                        .changed
+                        .wait_timeout(g, Duration::from_millis(50))
+                        .unwrap();
+                    g = ng;
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
             }
             if let Mode::ExecFail(code) = mode {
                 WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
@@ -152,12 +195,12 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
         _ => return,
     };
     let is_attach = matches!(reply, WorkerMessage::ConsoleAttachResponse(_));
-    let version = match reply {
-        WorkerMessage::ExecResponse(_) => rvisor_protocol::EXEC_PROTOCOL_VERSION,
-        _ => 3,
-    };
     if stream
-        .write_all(&reply.encode_frame_with_version(version, corr).unwrap())
+        .write_all(
+            &reply
+                .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+                .unwrap(),
+        )
         .is_err()
         || !is_attach
         || status != ConsoleStatus::Ok
@@ -195,8 +238,14 @@ impl MockWorker {
         listener.set_nonblocking(true).unwrap();
         let mode = Arc::new(Mutex::new(mode));
         let seen = Arc::new(Mutex::new(Seen::default()));
+        let exec_gate = Arc::new(ExecGate::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let (mode_c, seen_c, stop_c) = (Arc::clone(&mode), Arc::clone(&seen), Arc::clone(&stop));
+        let (mode_c, seen_c, gate_c, stop_c) = (
+            Arc::clone(&mode),
+            Arc::clone(&seen),
+            Arc::clone(&exec_gate),
+            Arc::clone(&stop),
+        );
         let handle = thread::spawn(move || {
             let mut peers = Vec::new();
             while !stop_c.load(Ordering::Acquire) {
@@ -204,9 +253,13 @@ impl MockWorker {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let mode = *mode_c.lock().unwrap();
-                        let (seen, stop) = (Arc::clone(&seen_c), Arc::clone(&stop_c));
+                        let (seen, gate, stop) = (
+                            Arc::clone(&seen_c),
+                            Arc::clone(&gate_c),
+                            Arc::clone(&stop_c),
+                        );
                         peers.push(thread::spawn(move || {
-                            serve_peer(stream, mode, &seen, &stop)
+                            serve_peer(stream, mode, &seen, &gate, &stop)
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -223,9 +276,31 @@ impl MockWorker {
             addr,
             mode,
             seen,
+            exec_gate,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn wait_exec_arrived(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.exec_gate.state.lock().unwrap();
+        while g.arrived < count {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for {count} execs (saw {})",
+                g.arrived
+            );
+            let (ng, _) = self.exec_gate.changed.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+
+    fn release_execs(&self, count: usize) {
+        let mut g = self.exec_gate.state.lock().unwrap();
+        g.released += count;
+        self.exec_gate.changed.notify_all();
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -240,6 +315,7 @@ impl MockWorker {
 impl Drop for MockWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.exec_gate.changed.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -983,11 +1059,16 @@ fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
         );
     }
 
-    // Worker -3 -> 409 worker_job_not_found; -95 -> 501 not_implemented; -110 -> 408 with timeout_ms.
+    // Worker -3 -> 409 worker_job_not_found; -74 -> 409 exec_request_refused; -95 -> 501; -110 -> 408.
     *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-3);
     let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
     assert_eq!(status, 409, "{text}");
     assert!(text.contains(r#""error":"worker_job_not_found""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-74);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 409, "{text}");
+    assert!(text.contains(r#""error":"exec_request_refused""#), "{text}");
 
     *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-95);
     let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
@@ -1005,7 +1086,7 @@ fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
     let addr = stack.addr();
     let req_thread =
         thread::spawn(move || post_exec(addr, r#"{"cmd":["/bin/sleep","60"],"timeout_ms":60000}"#));
-    thread::sleep(Duration::from_millis(100));
+    stack.worker.wait_exec_arrived(1, WAIT);
     let drop_start = Instant::now();
     drop(stack);
     assert!(
@@ -1014,4 +1095,72 @@ fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
         drop_start.elapsed()
     );
     let _ = req_thread.join();
+}
+
+#[test]
+fn exec_slot_cap_returns_503_with_retry_after_keeps_healthz_200_and_releases_on_finish() {
+    let stack = Stack::start_with(Mode::GateExec, |c| c.with_max_connections(4));
+    let id = stack.create_placed(None);
+    stack.log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        ready: true,
+        control_endpoint: "local".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    let post_exec = |addr: SocketAddr, body: &str| {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let (status, headers) = read_head(&mut stream);
+        let text = read_body(&mut stream, &headers);
+        (status, headers, text)
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let mut blocked = Vec::new();
+    for _ in 0..2 {
+        let addr = stack.addr();
+        let tx = tx.clone();
+        blocked.push(thread::spawn(move || {
+            let (status, _, text) = post_exec(addr, r#"{"cmd":["/bin/true"]}"#);
+            let _ = tx.send((status, text));
+        }));
+    }
+    stack.worker.wait_exec_arrived(2, WAIT);
+
+    let (status, headers, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 503, "{text}");
+    assert!(text.contains(r#""error":"exec_busy""#), "{text}");
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && !v.is_empty()),
+        "missing Retry-After header: {headers:?}"
+    );
+
+    let health = http(stack.addr(), "GET", "/healthz", &[]);
+    assert_eq!(health.status, 200, "{}", health.body_text());
+
+    stack.worker.release_execs(1);
+    let (done_status, done_text) = rx.recv_timeout(WAIT).expect("one blocked exec finishes");
+    assert_eq!(done_status, 200, "{done_text}");
+
+    stack.worker.set_mode(Mode::Echo);
+    let (status, _, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 200, "{text}");
+
+    stack.worker.release_execs(1);
+    let (done_status, done_text) = rx.recv_timeout(WAIT).expect("second blocked exec finishes");
+    assert_eq!(done_status, 200, "{done_text}");
+    for h in blocked {
+        h.join().unwrap();
+    }
 }

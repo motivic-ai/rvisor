@@ -577,6 +577,7 @@ impl ApiServer {
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            execs: exec::ExecSlots::new((max_connections / 2).max(1)),
             peer_key: config
                 .peer_key
                 .as_deref()

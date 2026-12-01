@@ -469,15 +469,13 @@ fn the_class_list_version_exists_for_the_join_alone_and_no_session_negotiates_it
     }
 }
 
-/// `FrameHeader::decode` refuses any header above `PROTOCOL_VERSION` before the payload;
-/// `decode_worker` additionally lets a join at `JOIN_GPU_CLASSES_VERSION` and worker exec
-/// messages at `EXEC_PROTOCOL_VERSION` through, and `decode_warden` lets warden exec messages
-/// at `EXEC_PROTOCOL_VERSION` through.
+/// `FrameHeader::decode`, which the warden channel and every reader in the tree call, refuses
+/// a header by its version alone, before any payload, as on main; only `decode_worker` and the
+/// worker decoders let a join through at `JOIN_GPU_CLASSES_VERSION`.
 #[test]
 fn only_the_worker_header_reads_a_join_at_the_class_list_version() {
-    use rvisor_protocol::{EXEC_PROTOCOL_VERSION, is_supported_version};
-    let max_v = V.max(EXEC_PROTOCOL_VERSION);
-    for version in 0..=max_v + 1 {
+    use rvisor_protocol::is_supported_version;
+    for version in 0..=V + 1 {
         for msg_type in 0..=u16::MAX {
             let header = FrameHeader {
                 version,
@@ -489,21 +487,14 @@ fn only_the_worker_header_reads_a_join_at_the_class_list_version() {
             let at = format!("({version}, {msg_type})");
             let refused = Some(WireError::UnsupportedVersion(version));
             let session = is_supported_version(version);
-            let worker = session
-                || (version == V && msg_type == 1)
-                || (version == EXEC_PROTOCOL_VERSION && matches!(msg_type, 25 | 26));
-            let warden =
-                session || (version == EXEC_PROTOCOL_VERSION && matches!(msg_type, 115 | 116));
+            let worker = session || (version == V && msg_type == 1);
 
             assert_eq!(FrameHeader::decode(&header).is_ok(), session, "{at}");
             assert_eq!(FrameHeader::decode_worker(&header).is_ok(), worker, "{at}");
-            assert_eq!(FrameHeader::decode_warden(&header).is_ok(), warden, "{at}");
             if !session {
                 assert_eq!(FrameHeader::decode(&header).err(), refused, "{at}");
-            }
-            if !warden {
-                let got = WardenControlMessage::decode_frame(&header).err();
-                assert_eq!(got, refused, "{at}");
+                let warden = WardenControlMessage::decode_frame(&header).err();
+                assert_eq!(warden, refused, "{at}");
             }
             if !worker {
                 let got = WorkerMessage::decode_frame(&header).err();

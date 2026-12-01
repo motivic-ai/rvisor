@@ -12,7 +12,51 @@ use rvisor_protocol::{
     DEFAULT_EXEC_TIMEOUT_MS, MAX_EXEC_ENTRIES, MAX_EXEC_TIMEOUT_MS, SnapshotMode, WardenExec,
     WardenExecResult, WorkerExecRequest,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+// Covers the worker's own exec budget (2 s connect + 2 s Hello + 2 s exec/reap tail) with margin.
+const WORKER_EXEC_BUDGET_MARGIN: Duration = Duration::from_secs(10);
+
+fn worker_read_timeout(timeout_ms: u64, worker_rpc_timeout: Duration) -> Duration {
+    Duration::from_millis(timeout_ms)
+        .saturating_add(worker_rpc_timeout)
+        .saturating_add(WORKER_EXEC_BUDGET_MARGIN)
+}
+
+#[derive(Debug)]
+pub(crate) struct ExecSlots {
+    used: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl ExecSlots {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    fn take(&self) -> Option<ExecSlot> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(ExecSlot(Arc::clone(&self.used)))
+    }
+}
+
+#[derive(Debug)]
+struct ExecSlot(Arc<AtomicUsize>);
+
+impl Drop for ExecSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 fn parse(body: &[u8]) -> Result<(WardenExec, bool), String> {
     let json = parse_json(std::str::from_utf8(body).map_err(|_| "exec body is not UTF-8")?)
@@ -85,6 +129,16 @@ pub(crate) fn handle(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let Some(_slot) = state.execs.take() else {
+        return HttpResponse::error(
+            json,
+            503,
+            "Service Unavailable",
+            "exec_busy",
+            "too many concurrent sandbox exec requests on this API server",
+        )
+        .with_header("Retry-After", "1");
+    };
     let mut request_id = [0u8; 16];
     if let Err(err) = fill_random_bytes(&mut request_id) {
         return HttpResponse::error(
@@ -96,7 +150,7 @@ pub(crate) fn handle(
         );
     }
     let timeout_ms = exec.timeout_ms;
-    let timeout = Duration::from_millis(timeout_ms).saturating_add(state.worker_rpc_timeout);
+    let timeout = worker_read_timeout(timeout_ms, state.worker_rpc_timeout);
     let req = WorkerExecRequest {
         job_id,
         leader_term: target.leader_term,
@@ -164,6 +218,7 @@ pub(crate) fn handle(
             }
             let (status, reason, kind) = match code {
                 -3 => (409, "Conflict", "worker_job_not_found"),
+                -74 => (409, "Conflict", "exec_request_refused"),
                 -116 => (409, "Conflict", "stale_placement"),
                 -95 => (501, "Not Implemented", "not_implemented"),
                 -110 => (408, "Request Timeout", "exec_timeout"),
@@ -203,5 +258,25 @@ pub(crate) fn handle(
             }
             HttpResponse::json(200, "OK", &JsonValue::Object(obj))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_read_timeout_outlasts_worker_budget() {
+        let worker_budget = |ms| Duration::from_millis(ms) + Duration::from_secs(6);
+        assert!(worker_read_timeout(1, Duration::ZERO) > worker_budget(1));
+        assert_eq!(
+            worker_read_timeout(60_000, Duration::from_secs(5)),
+            Duration::from_secs(75)
+        );
+        assert_eq!(
+            worker_read_timeout(MAX_EXEC_TIMEOUT_MS, Duration::from_secs(5)),
+            Duration::from_secs(3_615)
+        );
+        assert_eq!(worker_read_timeout(u64::MAX, Duration::MAX), Duration::MAX);
     }
 }

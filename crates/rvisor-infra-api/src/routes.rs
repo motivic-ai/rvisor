@@ -105,6 +105,7 @@ pub(crate) struct ApiState {
     pub(crate) enable_batch_tier: bool,
     pub(crate) stop: std::sync::Arc<AtomicBool>,
     pub(crate) attaches: console::AttachSlots,
+    pub(crate) execs: crate::exec::ExecSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.

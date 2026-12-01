@@ -271,7 +271,7 @@ fn call_with_read_timeout(
     stream.set_write_timeout(Some(timeout))?;
 
     let version = match msg {
-        WorkerMessage::ExecRequest(_) => rvisor_protocol::EXEC_PROTOCOL_VERSION,
+        WorkerMessage::ExecRequest(_) => rvisor_protocol::PROTOCOL_VERSION,
         WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_) => {
             CONSOLE_PROTOCOL_VERSION
         }

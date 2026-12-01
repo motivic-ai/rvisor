@@ -110,7 +110,7 @@ fn peer_auth_mock_warden_helper() {
 fn read_warden_frame(conn: &mut UnixStream) -> Option<(FrameHeader, WardenControlMessage)> {
     let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
     conn.read_exact(&mut hdr_buf).ok()?;
-    let hdr = FrameHeader::decode_warden(&hdr_buf).ok()?;
+    let hdr = FrameHeader::decode(&hdr_buf).ok()?;
     let mut full = hdr_buf.to_vec();
     full.resize(FrameHeader::WIRE_LEN + hdr.payload_len as usize, 0);
     conn.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;
@@ -133,7 +133,7 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
     let max_exec_version: u16 = std::env::var("RVISOR_PA419_MOCK_EXEC_VERSION")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(rvisor_protocol::EXEC_PROTOCOL_VERSION);
+        .unwrap_or(PROTOCOL_VERSION);
     let extra_bytes_file = std::env::var("RVISOR_PA419_EXTRA_BYTES_FILE").ok();
     let journal_exit = journal.to_path_buf();
 
@@ -158,11 +158,11 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
             };
             peer.write_all(&ready).unwrap();
             peer.write_all(
-                &ack.encode_frame_with_version(version.min(PROTOCOL_VERSION), hello.correlation_id)
+                &ack.encode_frame_with_version(version, hello.correlation_id)
                     .unwrap(),
             )
             .unwrap();
-            if version < rvisor_protocol::EXEC_PROTOCOL_VERSION {
+            if version < PROTOCOL_VERSION {
                 let _ = peer.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut probe = [0u8; 1];
                 let status = match peer.read(&mut probe) {
@@ -207,6 +207,28 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                     thread::spawn(move || {
                         let mut b = [0u8; 1];
                         let _ = peer.read(&mut b);
+                    });
+                    continue;
+                }
+                "hold-exec" => {
+                    let ready_path = PathBuf::from(&exec.argv[1]);
+                    let release_path = PathBuf::from(&exec.argv[2]);
+                    let corr = hdr.correlation_id;
+                    thread::spawn(move || {
+                        let _ = fs::write(&ready_path, "ready");
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        while !release_path.exists() && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        let result = WardenControlMessage::ExecResult(
+                            rvisor_protocol::WardenExecResult::Exited {
+                                exit_code: 0,
+                                stdout: b"released".to_vec(),
+                                stderr: vec![],
+                            },
+                        );
+                        let _ = peer
+                            .write_all(&result.encode_frame_with_version(version, corr).unwrap());
                     });
                     continue;
                 }
@@ -340,14 +362,11 @@ fn read_msg(s: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
 }
 
 fn send_msg(s: &mut TcpStream, msg: &WorkerMessage, corr: u64) {
-    let version = match msg {
-        WorkerMessage::ExecRequest(_) | WorkerMessage::ExecResponse(_) => {
-            rvisor_protocol::EXEC_PROTOCOL_VERSION
-        }
-        _ => PROTOCOL_VERSION,
-    };
-    s.write_all(&msg.encode_frame_with_version(version, corr).unwrap())
-        .unwrap();
+    s.write_all(
+        &msg.encode_frame_with_version(PROTOCOL_VERSION, corr)
+            .unwrap(),
+    )
+    .unwrap();
 }
 
 fn sign_msg(key: &[u8], mut msg: WorkerMessage) -> WorkerMessage {
@@ -641,8 +660,7 @@ fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch(
 #[test]
 fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac() {
     use rvisor_protocol::{
-        EXEC_PROTOCOL_VERSION, EXEC_REQUEST_WINDOW_MS, WardenExec, WardenExecResult,
-        WorkerExecRequest,
+        EXEC_REQUEST_WINDOW_MS, WardenExec, WardenExecResult, WorkerExecRequest,
     };
 
     let tmp = TempDir::new("rv-exec-replay");
@@ -682,11 +700,11 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
 
     // 1. Capture an authenticated exec frame and send it twice byte-for-byte:
     // (a) a second write on the same connection gets no second execution (worker closes after 1 reply),
-    // (b) reconnecting and resending the identical bytes is refused with -3 and runs once total.
+    // (b) reconnecting and resending the identical bytes is refused with -74 and runs once total.
     let id1 = fresh_request_id(&seq);
     let signed = sign(make_req("bump", id1, now_unix_ms()));
     let wire_bytes = signed
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 77)
+        .encode_frame_with_version(PROTOCOL_VERSION, 77)
         .unwrap();
 
     let mut conn = TcpStream::connect(w.listen).unwrap();
@@ -702,7 +720,7 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
     let _ = conn.write_all(&wire_bytes);
     assert!(read_msg(&mut conn).is_none());
 
-    // (b) New connection: replaying the exact captured frame bytes is rejected with -3.
+    // (b) New connection: replaying the exact captured frame bytes is rejected with -74.
     let mut conn2 = TcpStream::connect(w.listen).unwrap();
     conn2
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -712,7 +730,11 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
     assert!(matches!(
         replay_reply,
         WorkerMessage::ExecResponse(r)
-            if matches!(r.result, WardenExecResult::Failed { code: -3, .. })
+            if matches!(
+                r.result,
+                WardenExecResult::Failed { code: -74, ref message }
+                    if message == "duplicate exec request"
+            )
     ));
 
     // Confirm side effect happened strictly once.
@@ -723,14 +745,18 @@ fn exec_replay_guard_rejects_duplicate_out_of_window_and_preserves_id_on_bad_mac
     )));
     assert!(matches!(count, WardenExecResult::Exited { ref stdout, .. } if stdout == b"1"));
 
-    // 2. Out-of-window issued_unix_ms (both too old and too far in the future) is refused (-3).
+    // 2. Out-of-window issued_unix_ms (both too old and too far in the future) is refused (-74).
     let now = now_unix_ms();
     for bad_ts in [
         now.saturating_sub(EXEC_REQUEST_WINDOW_MS + 5_000),
         now + EXEC_REQUEST_WINDOW_MS + 5_000,
     ] {
         let res = exec_result(sign(make_req("bump", fresh_request_id(&seq), bad_ts)));
-        assert!(matches!(res, WardenExecResult::Failed { code: -3, .. }));
+        assert!(matches!(
+            res,
+            WardenExecResult::Failed { code: -74, ref message }
+                if message == "exec request outside the accepted time window"
+        ));
     }
 
     // 3. A bad MAC with id X must NOT consume X: the same id with a good MAC runs.
@@ -809,17 +835,17 @@ fn exec_replay_cache_full_refuses_busy_without_evicting_and_admits_after_expiry(
 }
 
 #[test]
-fn exec_refuses_older_warden_at_hello_v3_without_sending_exec_payload() {
+fn exec_refuses_older_warden_at_hello_v2_without_sending_exec_payload() {
     use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
 
-    let tmp = TempDir::new("rv-exec-v3-warden");
+    let tmp = TempDir::new("rv-exec-v2-warden");
     let key_file = tmp.0.join("peer.key");
     fs::write(&key_file, PEER_KEY).unwrap();
     let probe_file = tmp.0.join("after_hello.txt");
     let warden = mock_warden_launcher_with_env(
         &tmp.0,
         &[
-            ("RVISOR_PA419_MOCK_EXEC_VERSION", "3"),
+            ("RVISOR_PA419_MOCK_EXEC_VERSION", "2"),
             (
                 "RVISOR_PA419_EXTRA_BYTES_FILE",
                 probe_file.to_str().unwrap(),
@@ -858,7 +884,7 @@ fn exec_refuses_older_warden_at_hello_v3_without_sending_exec_payload() {
             WorkerMessage::ExecResponse(ref r)
                 if matches!(r.result, WardenExecResult::Failed { code: -95, .. })
         ),
-        "expected -95 for v3 warden, got {reply:?}"
+        "expected -95 for v2 warden, got {reply:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(2);
     while !probe_file.exists() && Instant::now() < deadline {
@@ -867,7 +893,134 @@ fn exec_refuses_older_warden_at_hello_v3_without_sending_exec_payload() {
     let observed = fs::read_to_string(&probe_file).expect("mock warden wrote post-hello status");
     assert_eq!(
         observed, "clean-eof",
-        "worker must close without sending Msg::Exec after HelloAck(3)"
+        "worker must close without sending Msg::Exec after HelloAck(2)"
+    );
+}
+
+#[test]
+fn exec_per_job_cap_limits_one_sandbox_without_starving_another() {
+    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+
+    let tmp = TempDir::new("rv-exec-per-job");
+    let key_file = tmp.0.join("peer.key");
+    fs::write(&key_file, PEER_KEY).unwrap();
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut w = start_worker(
+        &tmp,
+        &cp,
+        &mock_warden_launcher(&tmp.0),
+        &["--peer-key-file", key_file.to_str().unwrap()],
+    );
+    let job1 = JobId::new(0, 1);
+    let job2 = JobId::new(0, 2);
+    w.spawn(job1);
+    w.spawn(job2);
+
+    let seq = std::sync::atomic::AtomicU64::new(700);
+    let listen = w.listen;
+    let send_exec = |job_id: JobId, argv: Vec<String>, timeout_ms: u64| {
+        let req = WorkerExecRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id,
+            epoch: EPOCH,
+            request_id: fresh_request_id(&seq),
+            issued_unix_ms: now_unix_ms(),
+            auth: [0; 32],
+            exec: WardenExec {
+                argv,
+                env: vec![],
+                workdir: None,
+                timeout_ms,
+            },
+        };
+        let msg = sign_msg(PEER_KEY, WorkerMessage::ExecRequest(req));
+        let mut s = TcpStream::connect(listen).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        send_msg(&mut s, &msg, 77);
+        match read_msg(&mut s).expect("exec reply").1 {
+            WorkerMessage::ExecResponse(r) => r.result,
+            other => panic!("expected exec response, got {other:?}"),
+        }
+    };
+
+    let release_file = tmp.0.join("release");
+    let mut ready_files = Vec::new();
+    let mut holders = Vec::new();
+    for i in 0..4 {
+        let ready = tmp.0.join(format!("ready-{i}"));
+        let release = release_file.clone();
+        ready_files.push(ready.clone());
+        let id = fresh_request_id(&seq);
+        let req = WorkerExecRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id: job1,
+            epoch: EPOCH,
+            request_id: id,
+            issued_unix_ms: now_unix_ms(),
+            auth: [0; 32],
+            exec: WardenExec {
+                argv: vec![
+                    "hold-exec".into(),
+                    ready.to_str().unwrap().into(),
+                    release.to_str().unwrap().into(),
+                ],
+                env: vec![],
+                workdir: None,
+                timeout_ms: 10_000,
+            },
+        };
+        let msg = sign_msg(PEER_KEY, WorkerMessage::ExecRequest(req));
+        holders.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(listen).unwrap();
+            s.set_read_timeout(Some(WAIT)).unwrap();
+            send_msg(&mut s, &msg, 77);
+            match read_msg(&mut s).expect("held exec reply").1 {
+                WorkerMessage::ExecResponse(r) => r.result,
+                other => panic!("expected exec response, got {other:?}"),
+            }
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for ready in &ready_files {
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "holder did not reach mock warden"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // 5th exec on job1 is refused with -16 (per-job cap = 4).
+    let fifth = send_exec(job1, vec!["bump".into()], 2000);
+    assert!(
+        matches!(fifth, WardenExecResult::Failed { code: -16, .. }),
+        "expected -16 on 5th concurrent exec for job1, got {fifth:?}"
+    );
+
+    // Another job on the same worker still gets a slot.
+    let other = send_exec(job2, vec!["bump".into()], 2000);
+    assert!(
+        matches!(other, WardenExecResult::Exited { exit_code: 17, ref stdout, .. } if stdout == b"1"),
+        "expected job2 exec to succeed while job1 holds 4 slots, got {other:?}"
+    );
+
+    // Release the 4 held execs and verify job1's slots are freed.
+    fs::write(&release_file, "go").unwrap();
+    for h in holders {
+        let res = h.join().unwrap();
+        assert!(
+            matches!(res, WardenExecResult::Exited { exit_code: 0, .. }),
+            "expected held exec to complete, got {res:?}"
+        );
+    }
+    let after = send_exec(job1, vec!["bump".into()], 2000);
+    assert!(
+        matches!(after, WardenExecResult::Exited { exit_code: 17, .. }),
+        "expected job1 slot to be reusable after release, got {after:?}"
     );
 }
 

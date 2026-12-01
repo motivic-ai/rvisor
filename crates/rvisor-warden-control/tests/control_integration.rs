@@ -90,7 +90,7 @@ fn recv_msg(stream: &mut UnixStream) -> (u64, WardenControlMessage) {
 
 #[test]
 fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
-    use rvisor_protocol::{EXEC_PROTOCOL_VERSION, WardenExec, WardenExecResult};
+    use rvisor_protocol::{PROTOCOL_VERSION, WardenExec, WardenExecResult};
     let tmp = TempDir::new("rvisor-exec");
     let sock = tmp.0.join("control");
     let server = WardenControlServer::bind(&sock).unwrap();
@@ -115,7 +115,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         70,
         &WardenControlMessage::Hello {
             min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-            max_protocol_version: EXEC_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
         },
     )
     .unwrap();
@@ -124,25 +124,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         (
             70,
             WardenControlMessage::HelloAck {
-                negotiated_protocol_version: EXEC_PROTOCOL_VERSION,
-            }
-        )
-    );
-    write_frame(
-        &mut observer,
-        69,
-        &WardenControlMessage::Hello {
-            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-            max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        recv_msg(&mut observer),
-        (
-            69,
-            WardenControlMessage::HelloAck {
-                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                negotiated_protocol_version: PROTOCOL_VERSION,
             }
         )
     );
@@ -156,7 +138,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     client
         .write_all(
             &WardenControlMessage::Exec(request.clone())
-                .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 71)
+                .encode_frame_with_version(PROTOCOL_VERSION, 71)
                 .unwrap(),
         )
         .unwrap();

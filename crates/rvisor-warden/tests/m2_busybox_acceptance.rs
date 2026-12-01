@@ -312,7 +312,7 @@ fn timed_out_exec_kills_guest_and_unblocks_immediate_snapshot() {
         "expected timeout failure, got {timed_out:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "timeout took {:?}",
         started.elapsed()
     );

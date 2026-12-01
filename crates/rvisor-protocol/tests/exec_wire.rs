@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 use rvisor_protocol::{
-    DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_FRAME_VERSION, EXEC_PROTOCOL_VERSION, FrameHeader, JobId,
-    LeaderTerm, LeaseTerm, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS,
-    PROTOCOL_VERSION, PlacementEpoch, WardenControlMessage, WardenExec, WardenExecResult,
-    WireError, WorkerExecRequest, WorkerExecResponse, WorkerMessage,
+    DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_FRAME_VERSION, FrameHeader, JobId, LeaderTerm, LeaseTerm,
+    MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_TIMEOUT_MS, PROTOCOL_VERSION, PlacementEpoch,
+    WardenControlMessage, WardenExec, WardenExecResult, WireError, WorkerExecRequest,
+    WorkerExecResponse, WorkerMessage,
 };
 
 fn command() -> WardenExec {
@@ -45,17 +45,11 @@ fn reframe(version: u16, msg_type: u16, payload: &[u8]) -> Vec<u8> {
 fn exec_round_trips_and_signs_placement_replay_and_arguments() {
     let mut req = worker_req();
     let msg = WorkerMessage::ExecRequest(req.clone());
-    let bytes = msg
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 73)
-        .unwrap();
+    let bytes = msg.encode_frame_with_version(PROTOCOL_VERSION, 73).unwrap();
     assert_eq!(WorkerMessage::decode_frame(&bytes).unwrap().1, msg);
     assert_eq!(
         msg.encode_frame_with_version(DEFAULT_FRAME_VERSION, 73),
         Err(WireError::UnsupportedVersion(DEFAULT_FRAME_VERSION))
-    );
-    assert_eq!(
-        msg.encode_frame_with_version(PROTOCOL_VERSION, 73),
-        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION))
     );
 
     let mac = msg.peer_auth_input().unwrap();
@@ -100,15 +94,15 @@ fn warden_result_preserves_binary_stdout_and_bounds_each_stream() {
         stderr: b"failure".to_vec(),
     });
     let bytes = result
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 4)
+        .encode_frame_with_version(PROTOCOL_VERSION, 4)
         .unwrap();
     assert_eq!(
         WardenControlMessage::decode_frame(&bytes).unwrap().1,
         result
     );
     assert_eq!(
-        result.encode_frame_with_version(PROTOCOL_VERSION, 4),
-        Err(WireError::UnsupportedVersion(PROTOCOL_VERSION))
+        result.encode_frame_with_version(DEFAULT_FRAME_VERSION, 4),
+        Err(WireError::UnsupportedVersion(DEFAULT_FRAME_VERSION))
     );
     let too_large = WardenControlMessage::ExecResult(WardenExecResult::Exited {
         exit_code: 0,
@@ -117,7 +111,7 @@ fn warden_result_preserves_binary_stdout_and_bounds_each_stream() {
     });
     assert!(
         too_large
-            .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 4)
+            .encode_frame_with_version(PROTOCOL_VERSION, 4)
             .is_err()
     );
     let mut bad = command();
@@ -129,7 +123,7 @@ fn warden_result_preserves_binary_stdout_and_bounds_each_stream() {
 fn decode_rejects_truncation_at_every_byte_and_trailing_bytes() {
     let worker_frames = [
         WorkerMessage::ExecRequest(worker_req())
-            .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 1)
+            .encode_frame_with_version(PROTOCOL_VERSION, 1)
             .unwrap(),
         WorkerMessage::ExecResponse(WorkerExecResponse {
             job_id: JobId::new(1, 2),
@@ -139,7 +133,7 @@ fn decode_rejects_truncation_at_every_byte_and_trailing_bytes() {
                 stderr: b"err".to_vec(),
             },
         })
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 2)
+        .encode_frame_with_version(PROTOCOL_VERSION, 2)
         .unwrap(),
         WorkerMessage::ExecResponse(WorkerExecResponse {
             job_id: JobId::new(1, 2),
@@ -148,7 +142,7 @@ fn decode_rejects_truncation_at_every_byte_and_trailing_bytes() {
                 message: "timeout".into(),
             },
         })
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 3)
+        .encode_frame_with_version(PROTOCOL_VERSION, 3)
         .unwrap(),
     ];
     for frame in &worker_frames {
@@ -172,24 +166,24 @@ fn decode_rejects_truncation_at_every_byte_and_trailing_bytes() {
 
     let warden_frames = [
         WardenControlMessage::Exec(command())
-            .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 1)
+            .encode_frame_with_version(PROTOCOL_VERSION, 1)
             .unwrap(),
         WardenControlMessage::ExecResult(WardenExecResult::Exited {
             exit_code: 3,
             stdout: b"hi".to_vec(),
             stderr: b"lo".to_vec(),
         })
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 2)
+        .encode_frame_with_version(PROTOCOL_VERSION, 2)
         .unwrap(),
         WardenControlMessage::ExecResult(WardenExecResult::Failed {
             code: -16,
             message: "busy".into(),
         })
-        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 3)
+        .encode_frame_with_version(PROTOCOL_VERSION, 3)
         .unwrap(),
     ];
     for frame in &warden_frames {
-        let hdr = FrameHeader::decode_warden(frame).unwrap();
+        let hdr = FrameHeader::decode(frame).unwrap();
         let payload = &frame[FrameHeader::WIRE_LEN..];
         for len in 0..payload.len() {
             assert!(
@@ -218,12 +212,12 @@ fn decode_rejects_oversize_counts_outputs_invalid_tags_and_bad_timeouts() {
         assert!(bad.validate().is_err());
         assert!(
             WardenControlMessage::Exec(bad)
-                .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 1)
+                .encode_frame_with_version(PROTOCOL_VERSION, 1)
                 .is_err()
         );
 
         let mut frame = WardenControlMessage::Exec(command())
-            .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 1)
+            .encode_frame_with_version(PROTOCOL_VERSION, 1)
             .unwrap();
         let start = frame.len() - 8;
         frame[start..].copy_from_slice(&bad_timeout.to_le_bytes());
@@ -239,41 +233,41 @@ fn decode_rejects_oversize_counts_outputs_invalid_tags_and_bad_timeouts() {
     // Oversize argc (0 and MAX_EXEC_ENTRIES + 1) and envc (MAX_EXEC_ENTRIES + 1).
     let mut payload = Vec::new();
     payload.extend_from_slice(&0u16.to_le_bytes());
-    assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 115, &payload).is_err());
+    assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 115, &payload).is_err());
 
     let over_entries = (MAX_EXEC_ENTRIES as u16) + 1;
     let mut payload = Vec::new();
     payload.extend_from_slice(&over_entries.to_le_bytes());
-    assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 115, &payload).is_err());
+    assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 115, &payload).is_err());
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&1u16.to_le_bytes());
     payload.extend_from_slice(&1u16.to_le_bytes());
     payload.push(b'x');
     payload.extend_from_slice(&over_entries.to_le_bytes());
-    assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 115, &payload).is_err());
+    assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 115, &payload).is_err());
 
     // Oversize stdout and stderr lengths on wire decode.
     let over_out = (MAX_EXEC_OUTPUT_BYTES as u32) + 1;
     let mut bad_stdout = vec![0u8];
     bad_stdout.extend_from_slice(&0u32.to_le_bytes());
     bad_stdout.extend_from_slice(&over_out.to_le_bytes());
-    assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 116, &bad_stdout).is_err());
+    assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 116, &bad_stdout).is_err());
 
     let mut bad_stderr = vec![0u8];
     bad_stderr.extend_from_slice(&0u32.to_le_bytes());
     bad_stderr.extend_from_slice(&0u32.to_le_bytes());
     bad_stderr.extend_from_slice(&over_out.to_le_bytes());
-    assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 116, &bad_stderr).is_err());
+    assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 116, &bad_stderr).is_err());
 
     // Invalid result tags on both warden and worker response paths.
     for bad_tag in [2u8, 255u8] {
         let mut p = vec![bad_tag];
         p.extend_from_slice(&0u32.to_le_bytes());
-        assert!(WardenControlMessage::decode_payload(EXEC_PROTOCOL_VERSION, 116, &p).is_err());
+        assert!(WardenControlMessage::decode_payload(PROTOCOL_VERSION, 116, &p).is_err());
         let mut wp = JobId::new(1, 2).to_le_bytes().to_vec();
         wp.extend_from_slice(&p);
-        let frame = reframe(EXEC_PROTOCOL_VERSION, 26, &wp);
+        let frame = reframe(PROTOCOL_VERSION, 26, &wp);
         assert!(WorkerMessage::decode_frame(&frame).is_err());
     }
 }

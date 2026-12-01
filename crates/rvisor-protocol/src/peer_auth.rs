@@ -66,11 +66,9 @@ impl WorkerMessage {
         self.peer_auth()?;
         let mut zeroed = self.clone();
         zeroed.set_peer_auth([0; PEER_AUTH_LEN]);
-        let version = match self {
-            Self::ExecRequest(_) => crate::EXEC_PROTOCOL_VERSION,
-            _ => crate::PROTOCOL_VERSION,
-        };
-        let frame = zeroed.encode_frame_with_version(version, 0).ok()?;
+        let frame = zeroed
+            .encode_frame_with_version(crate::PROTOCOL_VERSION, 0)
+            .ok()?;
         let mut out = PEER_AUTH_DOMAIN.to_vec();
         out.extend_from_slice(&frame[6..8]);
         out.extend_from_slice(&frame[crate::FrameHeader::WIRE_LEN..]);

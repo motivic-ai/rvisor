@@ -1485,13 +1485,9 @@ fn flush_outbound(
     }
     write_buf.clear();
     for frame in out.drain(..) {
-        let frame_version = match frame.message {
-            WorkerMessage::ExecResponse(_) => rvisor_protocol::EXEC_PROTOCOL_VERSION,
-            _ => protocol_version,
-        };
         let encoded = frame
             .message
-            .encode_frame_with_version(frame_version, frame.correlation_id)
+            .encode_frame_with_version(protocol_version, frame.correlation_id)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         write_buf.extend_from_slice(&encoded);
     }

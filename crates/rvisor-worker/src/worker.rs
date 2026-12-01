@@ -2703,7 +2703,7 @@ fn run_connection_loop(
                 };
                 return crate::wire::write_worker_frame_with_version(
                     &mut stream,
-                    rvisor_protocol::EXEC_PROTOCOL_VERSION,
+                    rvisor_protocol::PROTOCOL_VERSION,
                     &WorkerMessage::ExecResponse(response),
                     hdr.correlation_id,
                 );
@@ -6279,7 +6279,8 @@ mod tests {
     #[test]
     fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
         use rvisor_protocol::{
-            EXEC_REQUEST_WINDOW_MS, WardenExec, WardenExecResult, WorkerExecRequest,
+            EXEC_REQUEST_WINDOW_MS, JobLimits, JobRuntime, WardenExec, WardenExecResult,
+            WorkerExecRequest,
         };
         let tmp = TestTempDir::new("rvisor-unit-exec-replay");
         let shared = make_test_shared(
@@ -6291,10 +6292,10 @@ mod tests {
         *shared.exec_replay.lock().unwrap() =
             ExecReplayCache::with_capacity_and_window(2, EXEC_REQUEST_WINDOW_MS);
 
-        let make_req = |id: u8, issued: u64| WorkerExecRequest {
+        let make_req_for = |job_id: JobId, id: u8, issued: u64| WorkerExecRequest {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            job_id: JobId::new(0, 1),
+            job_id,
             epoch: PlacementEpoch(1),
             request_id: [id; 16],
             issued_unix_ms: issued,
@@ -6307,24 +6308,87 @@ mod tests {
             auth: [0; 32],
         };
         let t0 = 1_700_000_000_000u64;
-        // Admitted into the replay cache (then rejected as sandbox not found, -3, since no sandbox).
+
+        // Missing or unready sandboxes must fail placement lookup without consuming a replay entry.
+        assert!(matches!(
+            exec::run_at(&shared, make_req_for(JobId::new(0, 99), 9, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
+
+        let add_sandbox = |job_id: JobId, ready: bool| {
+            let control = Arc::new(SandboxControl::new());
+            if ready {
+                control.mark_ready();
+            }
+            shared.state.lock().unwrap().sandboxes.insert(
+                job_id,
+                ActiveSandboxEntry {
+                    record: ActiveSandboxRecord {
+                        job_id,
+                        request_id: [0; 16],
+                        attempt: Attempt(1),
+                        epoch: PlacementEpoch(1),
+                        worker_id: 1,
+                        limits: JobLimits {
+                            cpu_millis: 100,
+                            memory_mib: 64,
+                        },
+                        deadline_unix_ms: u64::MAX,
+                        control_socket_path: tmp.0.join(format!("no-{}.sock", job_id.sequence)),
+                        exit_journal_path: tmp.0.join(format!("exit-{}.bin", job_id.sequence)),
+                        runtime: JobRuntime::Rvisor,
+                    },
+                    control,
+                    console: None,
+                    tenant_id: 1,
+                    is_checkpointable: true,
+                    has_gpu: false,
+                },
+            );
+        };
+        add_sandbox(JobId::new(0, 2), false);
+        assert!(matches!(
+            exec::run_at(&shared, make_req_for(JobId::new(0, 2), 9, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 0);
+
+        // Out-of-window fails with -74 before placement lookup.
+        assert!(matches!(
+            exec::run_at(
+                &shared,
+                make_req_for(JobId::new(0, 99), 9, t0 + EXEC_REQUEST_WINDOW_MS + 1),
+                true,
+                t0,
+            ),
+            WardenExecResult::Failed { code: -74, ref message }
+                if message.contains("time window")
+        ));
+
+        let ready_job = JobId::new(0, 1);
+        add_sandbox(ready_job, true);
+        let make_req = |id: u8, issued: u64| make_req_for(ready_job, id, issued);
+
+        // Admitted into the replay cache (reaches warden connect, which fails with -5 on missing sock).
         assert!(matches!(
             exec::run_at(&shared, make_req(1, t0), true, t0),
-            WardenExecResult::Failed { code: -3, .. }
+            WardenExecResult::Failed { code: -5, .. }
         ));
         assert!(matches!(
             exec::run_at(&shared, make_req(2, t0), true, t0),
-            WardenExecResult::Failed { code: -3, .. }
+            WardenExecResult::Failed { code: -5, .. }
         ));
         // Cache is full of live entries -> refuses with -16 (busy) without evicting id 1 or 2.
         assert!(matches!(
             exec::run_at(&shared, make_req(3, t0), true, t0),
             WardenExecResult::Failed { code: -16, .. }
         ));
-        // Live entries 1 and 2 are still present (duplicate -> -3, not -16).
+        // Live entries 1 and 2 are still present (duplicate -> -74, not -16).
         assert!(matches!(
             exec::run_at(&shared, make_req(1, t0), true, t0),
-            WardenExecResult::Failed { code: -3, .. }
+            WardenExecResult::Failed { code: -74, ref message }
+                if message.contains("duplicate")
         ));
         // At exact expiry boundary (t0 + window), entries are still live -> still busy (-16).
         let at_edge = t0 + EXEC_REQUEST_WINDOW_MS;
@@ -6332,11 +6396,11 @@ mod tests {
             exec::run_at(&shared, make_req(3, at_edge), true, at_edge),
             WardenExecResult::Failed { code: -16, .. }
         ));
-        // One millisecond past expiry, entries 1 and 2 age out and id 3 is admitted (reaches lookup -> -3).
+        // One millisecond past expiry, entries 1 and 2 age out and id 3 is admitted.
         let after = at_edge + 1;
         assert!(matches!(
             exec::run_at(&shared, make_req(3, after), true, after),
-            WardenExecResult::Failed { code: -3, .. }
+            WardenExecResult::Failed { code: -5, .. }
         ));
         assert_eq!(shared.exec_replay.lock().unwrap().len(), 1);
     }

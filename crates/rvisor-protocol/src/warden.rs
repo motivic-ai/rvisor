@@ -10,20 +10,10 @@ use crate::worker::{
     Cursor, FrameHeader, SnapshotMode, SnapshotParts, SpawnMode, put_str, put_u16, put_u32, put_u64,
 };
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, EXEC_PROTOCOL_VERSION, MAX_FRAME_PAYLOAD_LEN,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, MAX_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION,
     WireError, is_supported_version,
 };
 use crate::{WardenExec, WardenExecResult};
-
-/// A session version, or an exec frame at [`EXEC_PROTOCOL_VERSION`].
-pub(crate) fn is_supported_warden_frame(version: u16, msg_type: u16) -> bool {
-    is_supported_version(version)
-        || (version == EXEC_PROTOCOL_VERSION
-            && matches!(
-                msg_type,
-                WardenControlMessage::MSG_EXEC | WardenControlMessage::MSG_EXEC_RESULT
-            ))
-}
 
 /// Cold-boot start instruction sent from the worker to a newly spawned warden.
 ///
@@ -164,9 +154,7 @@ impl WardenControlMessage {
         version: u16,
         correlation_id: u64,
     ) -> Result<Vec<u8>, WireError> {
-        let exec_frame = version == crate::EXEC_PROTOCOL_VERSION
-            && matches!(self, Self::Exec(_) | Self::ExecResult(_));
-        if !is_supported_version(version) && !exec_frame {
+        if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
@@ -263,14 +251,14 @@ impl WardenControlMessage {
                 Self::MSG_SNAPSHOT_COMMITTED
             }
             Self::Exec(cmd) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 cmd.encode(&mut payload)?;
                 Self::MSG_EXEC
             }
             Self::ExecResult(r) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 r.encode(&mut payload)?;
@@ -307,7 +295,7 @@ impl WardenControlMessage {
     }
 
     pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, Self), WireError> {
-        let header = FrameHeader::decode_warden(bytes)?;
+        let header = FrameHeader::decode(bytes)?;
         let expected_total = FrameHeader::WIRE_LEN + header.payload_len as usize;
         if bytes.len() < expected_total {
             return Err(WireError::BufferTooShort {
@@ -322,7 +310,7 @@ impl WardenControlMessage {
 
     /// Decode a message body given a parsed [`FrameHeader`]'s wire `version` and `msg_type`.
     pub fn decode_payload(version: u16, msg_type: u16, payload: &[u8]) -> Result<Self, WireError> {
-        if !is_supported_warden_frame(version, msg_type) {
+        if !is_supported_version(version) {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut cur = Cursor::new(payload);
@@ -440,10 +428,10 @@ impl WardenControlMessage {
                     bytes_written: cur.get_u64()?,
                 })
             }
-            Self::MSG_EXEC if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC if version >= PROTOCOL_VERSION => {
                 Self::Exec(WardenExec::decode(&mut cur)?)
             }
-            Self::MSG_EXEC_RESULT if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_RESULT if version >= PROTOCOL_VERSION => {
                 Self::ExecResult(WardenExecResult::decode(&mut cur)?)
             }
             Self::MSG_CONSOLE_RESIZE => {

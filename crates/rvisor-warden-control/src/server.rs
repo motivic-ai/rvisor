@@ -224,10 +224,8 @@ impl ControlHandle {
             .get(&client_id)
             .map(|e| Arc::clone(&e.conn));
         if let Some(conn) = conn {
-            let frame = WardenControlMessage::ExecResult(result).encode_frame_with_version(
-                rvisor_protocol::EXEC_PROTOCOL_VERSION,
-                correlation_id,
-            )?;
+            let frame = WardenControlMessage::ExecResult(result)
+                .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, correlation_id)?;
             let _ = conn.send_frame(&frame);
         }
         Ok(())
@@ -941,39 +939,27 @@ fn handle_client_message(
         WardenControlMessage::Hello {
             min_protocol_version,
             max_protocol_version,
-        } => {
-            let negotiated = if min_protocol_version <= max_protocol_version
-                && min_protocol_version <= rvisor_protocol::EXEC_PROTOCOL_VERSION
-                && max_protocol_version >= rvisor_protocol::EXEC_PROTOCOL_VERSION
-            {
-                Some(rvisor_protocol::EXEC_PROTOCOL_VERSION)
-            } else {
-                rvisor_protocol::negotiate_protocol_version(
-                    min_protocol_version,
-                    max_protocol_version,
-                )
-            };
-            match negotiated {
-                Some(negotiated_protocol_version) => {
-                    let ack = WardenControlMessage::HelloAck {
-                        negotiated_protocol_version,
-                    };
-                    let frame_version =
-                        negotiated_protocol_version.min(rvisor_protocol::PROTOCOL_VERSION);
-                    match ack.encode_frame_with_version(frame_version, corr_id) {
-                        Ok(frame) => conn.send_frame(&frame).is_ok(),
-                        Err(_) => false,
-                    }
+        } => match rvisor_protocol::negotiate_protocol_version(
+            min_protocol_version,
+            max_protocol_version,
+        ) {
+            Some(negotiated_protocol_version) => {
+                let ack = WardenControlMessage::HelloAck {
+                    negotiated_protocol_version,
+                };
+                match ack.encode_frame_with_version(negotiated_protocol_version, corr_id) {
+                    Ok(frame) => conn.send_frame(&frame).is_ok(),
+                    Err(_) => false,
                 }
-                None => conn
-                    .send_error(
-                        corr_id,
-                        error_codes::UNEXPECTED_MESSAGE,
-                        "no mutually supported protocol version",
-                    )
-                    .is_ok(),
             }
-        }
+            None => conn
+                .send_error(
+                    corr_id,
+                    error_codes::UNEXPECTED_MESSAGE,
+                    "no mutually supported protocol version",
+                )
+                .is_ok(),
+        },
         WardenControlMessage::RenewLease { lease_deadline_ms } => {
             let reply = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    EXEC_PROTOCOL_VERSION, EXEC_REQUEST_WINDOW_MS, JobId, JobRuntime, LeaderTerm, LeaseTerm,
-    MIN_SUPPORTED_PROTOCOL_VERSION, PlacementEpoch, RequestId, WardenControlMessage as Msg,
-    WardenExecResult, WorkerExecRequest,
+    EXEC_REQUEST_WINDOW_MS, JobId, JobRuntime, LeaderTerm, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RequestId,
+    WardenControlMessage as Msg, WardenExecResult, WorkerExecRequest,
 };
 
 use rvisor_warden_control::error_codes;
@@ -25,8 +25,10 @@ use crate::wire::{
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const EXIT_OBSERVE_WAIT: Duration = Duration::from_millis(100);
+const EXIT_OBSERVE_WAIT: Duration =
+    crate::supervisor::EXIT_JOURNAL_GRACE_WAIT.saturating_add(Duration::from_millis(300));
 const MAX_CONCURRENT_EXECS: usize = 8;
+const MAX_CONCURRENT_EXECS_PER_JOB: usize = 4;
 
 /// Maximum number of live exec request ids kept in the worker's replay cache.
 pub const EXEC_REPLAY_CACHE_CAPACITY: usize = 65_536;
@@ -44,6 +46,7 @@ type ReplayKey = (JobId, PlacementEpoch, RequestId);
 ///
 /// Entries expire only once `issued_unix_ms + window_ms < now_ms`, after which the
 /// time-window check already refuses the frame. Live entries are never evicted.
+/// Must travel with the lease term if a live worker upgrade ever keeps the lease term across a restart.
 pub struct ExecReplayCache {
     capacity: usize,
     window_ms: u64,
@@ -147,8 +150,17 @@ struct Slot<'a>(&'a AtomicUsize);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn take_slot(counter: &AtomicUsize, cap: usize) -> Option<Slot<'_>> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < cap).then_some(n + 1)
+        })
+        .ok()?;
+    Some(Slot(counter))
 }
 
 #[derive(Copy, Clone)]
@@ -214,6 +226,23 @@ pub(super) fn run_at(
     if !authorized {
         return failure(-3, "sandbox not found");
     }
+    if now_ms.abs_diff(req.issued_unix_ms) > EXEC_REQUEST_WINDOW_MS {
+        eprintln!(
+            "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
+            req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
+        );
+        return failure(-74, "exec request outside the accepted time window");
+    }
+    let placement = Placement {
+        job_id: req.job_id,
+        epoch: req.epoch,
+        leader_term: req.leader_term,
+        lease_term: req.lease_term,
+    };
+    let (path, control) = match placement.lookup(shared) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
     let replay = shared
         .exec_replay
         .lock()
@@ -232,40 +261,33 @@ pub(super) fn run_at(
                 "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
                 req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
             );
-            return failure(-3, "sandbox not found");
+            return failure(-74, "exec request outside the accepted time window");
         }
         Err(ExecReplayError::Duplicate) => {
             eprintln!(
                 "rvisor-worker: exec rejected for {:?}: duplicate request_id",
                 req.job_id
             );
-            return failure(-3, "sandbox not found");
+            return failure(-74, "duplicate exec request");
         }
         Err(ExecReplayError::Busy) => {
             return failure(-16, "too many recent sandbox execs");
         }
     }
-    execute(shared, req).unwrap_or_else(|err| err)
+    execute(shared, req, placement, path, control).unwrap_or_else(|err| err)
 }
 
 fn execute(
     shared: &WorkerShared,
     req: WorkerExecRequest,
+    placement: Placement,
+    path: PathBuf,
+    control: Arc<SandboxControl>,
 ) -> Result<WardenExecResult, WardenExecResult> {
-    let placement = Placement {
-        job_id: req.job_id,
-        epoch: req.epoch,
-        leader_term: req.leader_term,
-        lease_term: req.lease_term,
-    };
-    let (path, control) = placement.lookup(shared)?;
-    shared
-        .in_flight_execs
-        .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-            (n < MAX_CONCURRENT_EXECS).then_some(n + 1)
-        })
-        .map_err(|_| failure(-16, "too many concurrent sandbox execs"))?;
-    let _slot = Slot(&shared.in_flight_execs);
+    let _job_slot = take_slot(control.in_flight_execs(), MAX_CONCURRENT_EXECS_PER_JOB)
+        .ok_or_else(|| failure(-16, "too many concurrent execs for this sandbox"))?;
+    let _worker_slot = take_slot(&shared.in_flight_execs, MAX_CONCURRENT_EXECS)
+        .ok_or_else(|| failure(-16, "too many concurrent sandbox execs"))?;
     let check_placement = || placement.check(shared);
 
     let mut stream = crate::net::connect_by(&path, Instant::now() + CONTROL_TIMEOUT)
@@ -279,7 +301,7 @@ fn execute(
     let mut reader = WardenFrameReader::new();
     let hello = Msg::Hello {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
-        max_protocol_version: EXEC_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
     };
     write_warden_frame(&mut stream, &hello, 1)
         .map_err(|err| classify_disconnect(&check_placement, &control, transport_error(err)))?;
@@ -297,7 +319,7 @@ fn execute(
     else {
         return Err(failure(-95, "warden does not support exec negotiation"));
     };
-    if version != EXEC_PROTOCOL_VERSION {
+    if version != PROTOCOL_VERSION {
         return Err(failure(-95, "warden does not support exec"));
     }
     check_placement()?;

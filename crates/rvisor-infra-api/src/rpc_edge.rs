@@ -1388,6 +1388,7 @@ mod tests {
             enable_batch_tier: false,
             stop: Arc::new(AtomicBool::new(false)),
             attaches: crate::console::AttachSlots::new(1),
+            execs: crate::exec::ExecSlots::new(1),
             peer_key: None,
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
