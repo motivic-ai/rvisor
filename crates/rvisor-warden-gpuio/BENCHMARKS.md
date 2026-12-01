@@ -988,8 +988,9 @@ Ring p50 minus direct p50 in us (direct p50 / ring p50; ring p95), repeats 1 | 2
   18.03 to 18.13 us at 256 iterations against 8.48 to 8.53 us from 10 us up. The 2.3 us control and the 0 us case do not
   move. A count of pause instructions is also a different length of time on every CPU, which a time bound is not.
 - **Decided: the default is 20 us (`DEFAULT_SPIN_BUDGET_NS`).** It is a choice with margin over the longest real control
-  measured (8.2 us at p50, 12 to 17 us at p99 when called directly), not a measured optimum: 10 us is not separated
-  from 20 us by anything here. The run after the change confirms the default behaves as the 20 us rows do: +0.31 to
+  measured, not a measured optimum: called directly, that control's p50 is 8.13 to 11.02 us and its p99 12.47 to
+  34.80 us over the 30 measurements here (under 17.4 us in 25 of them), so 20 us covers its median with room and most
+  of its tail. 10 us is not separated from 20 us by anything here. The run after the change confirms the default behaves as the 20 us rows do: +0.31 to
   +0.38 us on the 8.2 us control.
 - **What it costs.** A wait that outlasts the budget and sleeps uses more CPU than before: a worker 29.68 to 31.95 us
   per wait at 20 us against 19.10 to 24.21 us at 256 iterations, a client 30.45 to 35.59 us against 19.03 to 22.85 us.
