@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_infra_data::{
-    BinWriter, BoundAddress, CreateOrOpenReq, DataClient, DataServer, DataServerHandle,
+    BinWriter, BoundAddress, CreateOrOpenReq, DataClient, DataError, DataServer, DataServerHandle,
     DataService, ListenEndpoint, ObjectKind, Opcode,
 };
 use rvisor_infra_svid::{
@@ -548,24 +548,30 @@ fn run_scaling_tier(
         let ms = Arc::clone(&measuring);
         let pl = Arc::clone(&req_payload);
         let ccfg = Arc::clone(&fixture.client_cfg);
-        joins.push(thread::spawn(move || {
-            let mut conns = Vec::with_capacity(conns_per_worker);
-            let mut hs_lats = Vec::with_capacity(conns_per_worker);
-            for _ in 0..conns_per_worker {
-                let t0 = Instant::now();
-                let mut c = match mode {
-                    TransportMode::Plain => DataClient::connect_tcp(addr).unwrap(),
-                    TransportMode::Mtls => {
-                        DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&ccfg)).unwrap()
-                    }
-                };
-                // Force full server-side TLS 1.3 handshake completion before recording handshake latency.
-                let _ = c.ping(1).unwrap();
-                hs_lats.push(t0.elapsed().as_nanos() as u64);
-                conns.push(c);
-            }
+        joins.push(thread::spawn(move || -> Result<_, DataError> {
+            let connected = (|| -> Result<_, DataError> {
+                let mut conns = Vec::with_capacity(conns_per_worker);
+                let mut hs_lats = Vec::with_capacity(conns_per_worker);
+                for _ in 0..conns_per_worker {
+                    let t0 = Instant::now();
+                    let mut c = match mode {
+                        TransportMode::Plain => DataClient::connect_tcp(addr)?,
+                        TransportMode::Mtls => {
+                            DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&ccfg))?
+                        }
+                    };
+                    // Force full server-side TLS 1.3 handshake completion before recording handshake latency.
+                    c.ping(1)?;
+                    hs_lats.push(t0.elapsed().as_nanos() as u64);
+                    conns.push(c);
+                }
+                Ok((conns, hs_lats))
+            })();
+            // A worker that could not connect still meets both barriers, so the run ends in a
+            // failure and not a wait.
             cb.wait();
             sb.wait();
+            let (mut conns, hs_lats) = connected?;
 
             let mut ops = 0u64;
             let mut op_lats = Vec::with_capacity(8192);
@@ -588,7 +594,7 @@ fn run_scaling_tier(
                 }
             }
             drop(conns);
-            (ops, op_lats, hs_lats)
+            Ok((ops, op_lats, hs_lats))
         }));
     }
 
@@ -607,13 +613,20 @@ fn run_scaling_tier(
     let mut total_ops = 0u64;
     let mut all_op_lats = Vec::new();
     let mut all_hs_lats = Vec::new();
-    for j in joins {
-        let (o, mut ol, mut hl) = j.join().unwrap();
+    let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+    handle.shutdown();
+    for result in results {
+        let (o, mut ol, mut hl) = result.unwrap_or_else(|err| {
+            panic!(
+                "{total_conns} {} connections: a client failed to connect ({err}); this tier needs about {} file descriptors in one process, check `ulimit -n`",
+                mode.label(),
+                2 * total_conns + 64
+            )
+        });
         total_ops += o;
         all_op_lats.append(&mut ol);
         all_hs_lats.append(&mut hl);
     }
-    handle.shutdown();
 
     all_op_lats.sort_unstable();
     all_hs_lats.sort_unstable();
