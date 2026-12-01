@@ -13,6 +13,7 @@
 //! Options (pass after `--`):
 //! - `--iters <a,b,c>`  Comma-separated iteration counts (default: `0,200,800`).
 //! - `--runs <n>`       Timed runs per (column, N) after 1 warm-up (default: `5`).
+//! - `--pool <mode>`    Set `RVISOR_TASK_POOL` on warden runs (`off`, `threads`, `default`).
 //! - `--json`           Emit one machine-readable JSON object to stdout.
 
 #[cfg(not(all(
@@ -70,6 +71,7 @@ mod linux {
     struct Config {
         iters: Vec<u64>,
         runs: usize,
+        pool: Option<String>,
         json: bool,
     }
 
@@ -192,11 +194,12 @@ mod linux {
 
     fn print_usage() {
         eprintln!(
-            "Usage: process_churn [--iters <a,b,c>] [--runs <n>] [--json]\n\
+            "Usage: process_churn [--iters <a,b,c>] [--runs <n>] [--pool <mode>] [--json]\n\
              \n\
              Options:\n\
              \x20 --iters <a,b,c>  Comma-separated iteration counts (default: 0,200,800)\n\
              \x20 --runs <n>       Timed runs per (column, N) after 1 warm-up (default: 5)\n\
+             \x20 --pool <mode>    Set RVISOR_TASK_POOL for warden runs (off, threads, default)\n\
              \x20 --json           Emit one JSON object to stdout\n\
              \x20 -h, --help       Show this help"
         );
@@ -235,6 +238,7 @@ mod linux {
     fn parse_args() -> Result<Option<Config>, String> {
         let mut iters = DEFAULT_ITERS.to_vec();
         let mut runs = DEFAULT_RUNS;
+        let mut pool = std::env::var("RVISOR_TASK_POOL").ok();
         let mut json = false;
 
         let mut args = std::env::args().skip(1);
@@ -256,12 +260,22 @@ mod linux {
                 runs = parse_runs(&val)?;
             } else if let Some(val) = arg.strip_prefix("--runs=") {
                 runs = parse_runs(val)?;
+            } else if arg == "--pool" {
+                let val = args.next().ok_or("--pool requires a value")?;
+                pool = Some(val);
+            } else if let Some(val) = arg.strip_prefix("--pool=") {
+                pool = Some(val.to_owned());
             } else {
                 return Err(format!("unknown option {arg:?} (pass --help for usage)"));
             }
         }
 
-        Ok(Some(Config { iters, runs, json }))
+        Ok(Some(Config {
+            iters,
+            runs,
+            pool,
+            json,
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -435,6 +449,7 @@ mod linux {
         warden_bin: &Path,
         root: &Path,
         script: &str,
+        pool: Option<&str>,
         err_file: fs::File,
     ) -> Command {
         let mut cmd = match col {
@@ -457,9 +472,13 @@ mod linux {
                 cmd
             }
         };
-        cmd.env_clear()
-            .envs(GUEST_ENV)
-            .stdin(Stdio::null())
+        cmd.env_clear().envs(GUEST_ENV);
+        if matches!(col, ColumnKind::Warden(_))
+            && let Some(spec) = pool
+        {
+            cmd.env("RVISOR_TASK_POOL", spec);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(err_file);
         cmd
@@ -671,6 +690,10 @@ mod linux {
             cfg.runs
         );
         println!("warden_version: {}", env.warden_version);
+        println!(
+            "task_pool:      {}",
+            cfg.pool.as_deref().unwrap_or("default")
+        );
         println!("build_profile:  {}", env.build_profile);
         println!("arch:           {}", env.arch);
         println!("kernel:         {}", env.kernel_release);
@@ -822,8 +845,9 @@ mod linux {
             .join(",");
 
         format!(
-            "{{\"benchmark\":\"process_churn\",\"workload\":\"{}\",\"iters\":[{iters_json}],\"warmup\":{WARMUP_RUNS},\"runs\":{},\"slope_range\":[{n_min},{n_max}],\"environment\":{{\"arch\":\"{}\",\"kernel_release\":\"{}\",\"cpu_model\":\"{}\",\"logical_cpus\":{},\"virtualization\":\"{}\",\"loadavg_1m_before\":\"{}\",\"loadavg_1m_after\":\"{}\",\"warden_version\":\"{}\",\"build_profile\":\"{}\"}},\"columns\":{{{cols_json}}}}}",
+            "{{\"benchmark\":\"process_churn\",\"workload\":\"{}\",\"task_pool\":\"{}\",\"iters\":[{iters_json}],\"warmup\":{WARMUP_RUNS},\"runs\":{},\"slope_range\":[{n_min},{n_max}],\"environment\":{{\"arch\":\"{}\",\"kernel_release\":\"{}\",\"cpu_model\":\"{}\",\"logical_cpus\":{},\"virtualization\":\"{}\",\"loadavg_1m_before\":\"{}\",\"loadavg_1m_after\":\"{}\",\"warden_version\":\"{}\",\"build_profile\":\"{}\"}},\"columns\":{{{cols_json}}}}}",
             escape_json(WORKLOAD_DISPLAY),
+            escape_json(cfg.pool.as_deref().unwrap_or("default")),
             cfg.runs,
             env.arch,
             escape_json(&env.kernel_release),
@@ -901,7 +925,14 @@ mod linux {
             for &n in &cfg.iters {
                 let err_file =
                     fs::File::create(&err_path).map_err(|e| format!("create stderr file: {e}"))?;
-                let cmd = build_command(*col, &warden_bin, root, &scripts[&n], err_file);
+                let cmd = build_command(
+                    *col,
+                    &warden_bin,
+                    root,
+                    &scripts[&n],
+                    cfg.pool.as_deref(),
+                    err_file,
+                );
                 let ctx = format!("column={} N={n} (warmup)", col.name());
                 let _ = run_guarded(cmd, RUN_TIMEOUT, &err_path, &ctx)?;
             }
@@ -917,7 +948,14 @@ mod linux {
                     };
                     let err_file = fs::File::create(&err_path)
                         .map_err(|e| format!("create stderr file: {e}"))?;
-                    let cmd = build_command(*col, &warden_bin, root, &scripts[&n], err_file);
+                    let cmd = build_command(
+                        *col,
+                        &warden_bin,
+                        root,
+                        &scripts[&n],
+                        cfg.pool.as_deref(),
+                        err_file,
+                    );
                     let ctx = format!(
                         "column={} N={n} (run {}/{})",
                         col.name(),
