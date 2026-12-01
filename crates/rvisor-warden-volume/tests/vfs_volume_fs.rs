@@ -3650,3 +3650,75 @@ fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
     }
     assert!(handle.take_last_error().is_none());
 }
+
+#[test]
+fn no_such_volume_maps_to_typed_error_and_enoent_in_volume_fs() {
+    use rvisor_warden_volume::{WireVolumeError, volume_err_to_errno, wire_code};
+
+    // Wire NO_SUCH_VOLUME must map to the typed VolumeClientError::NoSuchVolume, not Remote.
+    let typed = VolumeClientError::from_wire_error(WireVolumeError {
+        code: wire_code::NO_SUCH_VOLUME,
+        message: "no such volume: 700".into(),
+    });
+    assert_eq!(typed, VolumeClientError::NoSuchVolume(700));
+    assert_eq!(volume_err_to_errno(typed), Errno::ENOENT);
+    assert_eq!(
+        volume_err_to_errno(VolumeClientError::Remote {
+            code: wire_code::NO_SUCH_VOLUME,
+            message: "no such volume: 700".into(),
+        }),
+        Errno::ENOENT
+    );
+
+    // Also verify end-to-end through a mounted VolumeFs when a transport RPC returns NoSuchVolume.
+    struct FailingVolumeTransport {
+        inner: Arc<SharedMockVolumeServer>,
+        fail_lookups: AtomicUsize,
+    }
+
+    impl VolumeTransport for FailingVolumeTransport {
+        fn send_request(
+            &self,
+            env: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            if self.fail_lookups.load(Ordering::Relaxed) > 0
+                && matches!(env.request, VolumeRequest::Lookup { .. })
+            {
+                return Err(VolumeClientError::NoSuchVolume(77));
+            }
+            self.inner.handle(env)
+        }
+    }
+
+    let server = SharedMockVolumeServer::new(77);
+    let blobs = MockBlobStore::new();
+    let transport = Arc::new(FailingVolumeTransport {
+        inner: Arc::clone(&server),
+        fail_lookups: AtomicUsize::new(0),
+    });
+    let sb = SandboxVfs::new();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(77, JobId::new(1, 77), PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        blobs,
+    )
+    .expect("mount volume");
+    let _handle = VolumeFs::mount_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        mount,
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    transport.fail_lookups.store(1, Ordering::Relaxed);
+    let err = sb
+        .vfs
+        .stat(&sb.thread, sb.ctx, b"/vol/blocked")
+        .expect_err("NoSuchVolume during lookup must fail stat");
+    assert_eq!(err, Errno::ENOENT);
+}

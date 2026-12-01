@@ -137,6 +137,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id: 0,
                 job_id,
                 placement_epoch,
                 held_leases: initial_leases.clone(),
@@ -342,6 +343,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id: self.volume_id,
+                tenant_id: 0,
                 job_id: self.job_id,
                 placement_epoch,
                 held_leases,
@@ -395,6 +397,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id: self.volume_id,
+                tenant_id: 0,
                 job_id: self.job_id,
                 placement_epoch: new_epoch,
                 held_leases,

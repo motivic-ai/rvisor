@@ -172,15 +172,31 @@ impl MockMtlsApiServer {
                     obs.lock().unwrap().push(peer_svid);
 
                     // Read HTTP request headers (and optional body).
+                    const MAX_MOCK_HTTP_HEADER_BYTES: usize = 64 * 1024;
+                    const MAX_MOCK_HTTP_BODY_BYTES: usize = 1024 * 1024;
                     let mut req_buf = Vec::with_capacity(1024);
                     let mut chunk = [0u8; 1024];
                     let header_end = loop {
-                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos;
-                        }
+                        let prev_len = req_buf.len();
                         match tls.read(&mut chunk) {
                             Ok(0) | Err(_) => return,
-                            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                let search_start = prev_len.saturating_sub(3);
+                                if let Some(rel) = req_buf[search_start..]
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                {
+                                    let pos = search_start + rel;
+                                    if pos > MAX_MOCK_HTTP_HEADER_BYTES {
+                                        return;
+                                    }
+                                    break pos;
+                                }
+                                if req_buf.len() > MAX_MOCK_HTTP_HEADER_BYTES {
+                                    return;
+                                }
+                            }
                         }
                     };
                     let (first_line, content_len) = {
@@ -199,8 +215,13 @@ impl MockMtlsApiServer {
                             .unwrap_or(0);
                         (first_line, content_len)
                     };
-                    while req_buf.len() < header_end + 4 + content_len {
-                        match tls.read(&mut chunk) {
+                    if content_len > MAX_MOCK_HTTP_BODY_BYTES {
+                        return;
+                    }
+                    let target_len = header_end + 4 + content_len;
+                    while req_buf.len() < target_len {
+                        let to_read = (target_len - req_buf.len()).min(chunk.len());
+                        match tls.read(&mut chunk[..to_read]) {
                             Ok(0) | Err(_) => return,
                             Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
                         }
