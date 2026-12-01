@@ -567,7 +567,7 @@ fn cli_info_flags_and_error_handling() {
         .arg(&missing)
         .output()
         .expect("run missing elf");
-    assert!(!run_missing.status.success());
+    assert_eq!(run_missing.status.code(), Some(125));
     assert!(
         !String::from_utf8_lossy(&run_missing.stderr)
             .trim()
@@ -942,6 +942,8 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        export_root: None,
+        export_blob_dir: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1058,6 +1060,8 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        export_root: None,
+        export_blob_dir: None,
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1165,6 +1169,8 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            export_root: None,
+            export_blob_dir: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1258,6 +1264,8 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            export_root: None,
+            export_blob_dir: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1328,6 +1336,8 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            export_root: None,
+            export_blob_dir: None,
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1539,6 +1549,8 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        export_root: None,
+        export_blob_dir: None,
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {
@@ -1631,6 +1643,8 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            export_root: None,
+            export_blob_dir: None,
         };
         let server_thread = thread::spawn(move || {
             run_control_socket_with_fs_launcher(&args, move |boot, fs| {

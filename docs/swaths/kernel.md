@@ -23,7 +23,7 @@ target/release/rvisor-warden --run target/fixtures/x86_64-linux-musl/busybox -- 
 | guest `argv` | `<elf>`, then the guest args | the same | image `entrypoint` + `cmd`, or the trailing `-- <guest-args...>` |
 | guest `envp` | the warden's whole environment | the same | image `env` |
 
-- **Exit status:** the guest's exit code (`& 0xff`), or `128 + signo` when a signal killed it; `2` for a command-line error; `1` when the warden itself failed (the reason on stderr). Code: `crates/rvisor-warden/src/{lib,cli,direct}.rs`.
+- **Exit status:** the guest's exit code (`& 0xff`), or `128 + signo` when a signal killed it; `2` for a command-line error; `125` when the warden itself failed (the reason on stderr; a guest may also exit 125). Code: `crates/rvisor-warden/src/{lib,cli,direct}.rs`.
 - **Signals:** the first `SIGTERM` or `SIGINT` to the warden is forwarded to the guest; a second one of the same kind sends `SIGKILL`.
 - **Guest fds 0/1/2:** fd 0 reads the warden's stdin, fd 1 writes the warden's stdout (flushed per write), fd 2 writes the warden's **stderr**. With `--tty` (`#422`), fds 0/1/2 attach to `/dev/pts/0` with controlling terminal, job control, and optional `--tty-size <rows>x<cols>`.
 - **Boot executable:** static (`ET_EXEC` or static PIE) **and** dynamically linked ELF64 binaries (`PT_INTERP`, `#430`, e.g. stock Ubuntu 24.04 `/bin/bash`, `dpkg`, `apt-get`, `perl`), plus `#!` scripts and `execveat` (`#404`).

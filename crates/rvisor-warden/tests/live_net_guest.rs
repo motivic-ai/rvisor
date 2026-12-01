@@ -849,7 +849,7 @@ fn warden_fails_boot_when_nic_peer_never_sends() {
     let _silent = accept_with_timeout(&nic_listener, &mut warden, GUEST_TIMEOUT);
     let out = warden.wait_output(GUEST_TIMEOUT);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "stderr={stderr:?}");
+    assert_eq!(out.status.code(), Some(125), "stderr={stderr:?}");
     assert!(stderr.contains("shared-memory NIC"), "stderr={stderr:?}");
     assert!(
         start.elapsed() < Duration::from_secs(20),
@@ -873,7 +873,7 @@ fn warden_refuses_snapshot_of_guest_state_it_cannot_capture() {
         );
         let out = warden.wait_output(GUEST_TIMEOUT);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "[socket] stderr={stderr:?}");
+        assert_eq!(out.status.code(), Some(125), "[socket] stderr={stderr:?}");
         assert!(
             stderr.contains("snapshot refused"),
             "[socket] stderr={stderr:?}"

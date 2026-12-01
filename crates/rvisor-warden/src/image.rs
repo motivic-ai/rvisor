@@ -89,10 +89,22 @@ pub fn resolve_image_boot(
     argv: Vec<String>,
     env: &[String],
 ) -> Result<ResolvedColdBoot, WardenError> {
+    resolve_image_boot_with_cwd(store, image_id, argv, env, None)
+}
+
+/// Like [`resolve_image_boot`], overriding the image config's `working_dir` for relative lookup.
+pub fn resolve_image_boot_with_cwd(
+    store: &Arc<dyn BlobStore>,
+    image_id: &BlobId,
+    argv: Vec<String>,
+    env: &[String],
+    cwd: Option<&str>,
+) -> Result<ResolvedColdBoot, WardenError> {
     let source = RvimExtentImageSource::load(Arc::clone(store), image_id)?;
     let reader = source.reader();
     let cfg = reader.config();
     let merged_env = merge_env(&cfg.env, env);
+    let working_dir = cwd.unwrap_or(&cfg.working_dir);
 
     let effective_argv: Vec<String> = if !argv.is_empty() {
         argv
@@ -109,8 +121,7 @@ pub fn resolve_image_boot(
         ));
     };
 
-    let (_, resolved_path) =
-        resolve_executable_in_image(reader, prog, &cfg.working_dir, &merged_env)?;
+    let (_, resolved_path) = resolve_executable_in_image(reader, prog, working_dir, &merged_env)?;
     let argv = effective_argv.into_iter().map(String::into_bytes).collect();
     let envp = merged_env.into_iter().map(String::into_bytes).collect();
     Ok(ResolvedColdBoot {
