@@ -35,8 +35,9 @@ pub use external::{
     ResolvedExternalRange, SandboxRegistration, external_object_hash,
 };
 pub use mtls::{
-    DEFAULT_VOLUME_TLS_SERVER_NAME, PagerSvidPemMaterial, build_peer_stream_mtls_configs,
-    build_volume_relay_client_tls, load_svid_from_pem_files, parse_server_name,
+    DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,
+    PagerSvidPemMaterial, build_peer_stream_mtls_configs, build_volume_relay_client_tls,
+    load_svid_from_pem_files, parse_server_name,
 };
 pub use peer::PeerRegistry;
 pub use presence::{

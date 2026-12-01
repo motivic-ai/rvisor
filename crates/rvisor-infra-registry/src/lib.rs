@@ -71,9 +71,9 @@ pub use http::{
 };
 pub use mtls::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_REGISTRY_CLIENT_ROLES,
-    DEFAULT_VOLUME_TLS_SERVER_NAME, RegistrySvidPemMaterial, build_data_client_tls,
-    build_registry_server_tls, build_volume_client_tls, load_svid_from_pem_files,
-    parse_client_roles, parse_server_name,
+    DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,
+    RegistrySvidPemMaterial, build_data_client_tls, build_registry_server_tls,
+    build_volume_client_tls, load_svid_from_pem_files, parse_client_roles, parse_server_name,
 };
 pub use region::{
     RegionHealthState, RegionReplicationController, RegionStateTransition, ReplicationStatus,
