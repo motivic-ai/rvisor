@@ -143,16 +143,24 @@ no step ever waits on another client.
     not checked for `ring_dropped_append`.
   - Invariants: per-appender monotonic append sequences; ambiguous appends may
     appear at most at one sequence number; entries within one read are
-    consecutive; a reader's `seek_earliest` positions never go backwards; every
-    reader that finishes with an `ok` empty drain read observes the highest
-    acknowledged sequence number.
+    consecutive; a reader's `seek_earliest` positions never go backwards, and
+    no read in either cursor mode returns a sequence number below the reader's
+    highest `seek_earliest` position; every reader that finishes with an `ok`
+    empty drain read observes the highest acknowledged sequence number (in
+    `server` cursor mode, up to the ambiguous-read budget below).
   - In `client` cursor mode only: reads continue exactly where the previous
-    read ended, and the first non-empty read after `seek_earliest -> c` starts
-    at `c`. In `server` cursor mode neither is checked between reads, because a
-    leader change resets the stored cursor to the earliest retained entry
-    without a lag report, and a reader that had an ambiguous read is not
-    checked for `ring_dropped_append`, because the server may have advanced its
-    cursor past entries the client never received.
+    read ended, and the first non-empty read after `seek_earliest -> c` does
+    not skip past `c`. In `server` cursor mode neither is checked between
+    reads, because a leader change resets the stored cursor to the earliest
+    retained entry without a lag report; reads still cannot return a sequence
+    number below the reader's highest `seek_earliest` position. In `server`
+    cursor mode, ambiguous reads (including unmatched `start` records) excuse
+    `ring_dropped_append` by at most the sum of their `meta.max_items`
+    (counting from `max(high_seq + 1, last_seek)` or the lowest acknowledged
+    sequence when neither exists through the highest acknowledged sequence,
+    never cleared by later acknowledged reads because a timed-out fetch can
+    execute late; an ambiguous read with `max_items` omitted or `0` remains
+    unboundedly exempt for older histories and unbounded reads).
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries

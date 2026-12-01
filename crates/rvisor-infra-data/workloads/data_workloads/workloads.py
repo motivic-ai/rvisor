@@ -876,7 +876,10 @@ class RingReaderClient:
                     "tail_seq": exc.tail_seq,
                 }
 
-        start_meta: dict[str, Any] = {"cursor_mode": self._cursor_mode}
+        start_meta: dict[str, Any] = {
+            "cursor_mode": self._cursor_mode,
+            "max_items": int(self._config.ring_read_batch),
+        }
         if drain:
             start_meta["drain"] = True
         outcome, res = _recorded_op(
@@ -899,13 +902,18 @@ class RingReaderClient:
         return outcome, count
 
     def drain(self, recorder: Any) -> None:
+        idle_sleep_s = 0.01
+
         def drain_step() -> tuple[str, int]:
             # A lag report followed by a seek is progress, not an idle round: the drain ends
-            # only on empty reads.
+            # only on empty reads, sleeping briefly after a lag-only step so repeated lags do
+            # not spin.
             outcome, count, sought = self._step(recorder, drain=True)
+            if outcome == OUTCOME_OK and sought:
+                time.sleep(idle_sleep_s)
             return outcome, count + int(sought)
 
-        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
+        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=idle_sleep_s)
 
 
 # ---------------------------------------------------------------------------
