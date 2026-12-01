@@ -80,6 +80,19 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python/src python3 -m unittest discover -s 
 
 **Capacity note:** Large cells need enough total null-worker capacity to hold all live sandboxes plus churn headroom (`workers * capacity >= N` plus peak concurrent creates). `rvisor local up` allows up to `--workers 16`, so raise `--capacity` accordingly for large cells (for example, `--workers 16 --capacity 8192` for `N = 100000`).
 
+## Running the First Grid
+
+`grid.sh` runs nine cells around the baseline (10,000 live sandboxes, 10 viewers, 100 events/s, no history), one axis at a time, three runs each, with a fresh null-worker stack per run. Linux only.
+
+```sh
+cargo build --release -p rvisor -p rvisor-infra-api -p rvisor-infra-scheduler -p rvisor-infra-data -p rvisor-bench
+crates/rvisor-bench/dashboard_load/grid.sh target/release ./dashboard-grid          # all cells, 3 runs
+crates/rvisor-bench/dashboard_load/grid.sh target/release ./dashboard-grid 1 base   # one run of one cell
+python3 crates/rvisor-bench/dashboard_load/report.py ./dashboard-grid/*.jsonl
+```
+
+It prints one start and one end line per run with the exit status of `load.py`, skips a run whose output file is already complete, and on `SIGINT` or `SIGTERM` stops the load first (so it terminates what it created) and then the stack. The two 100,000 cells take about 20 minutes each; a full grid is about an hour per run of all cells. The first record is in `crates/rvisor-bench/BENCHMARKS.md`.
+
 ## Consistency Check Scope
 
 On every checked `GET /v1/frontend/sandboxes` HTTP 200 response, the harness checks:
