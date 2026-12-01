@@ -6,7 +6,10 @@ from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("rvisor_ci_runners", Path(__file__).parents[1] / "modal/runners.py")
 runners = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"modal": Mock()}):
+modal = Mock()
+for name in ("ConnectionError", "TimeoutError", "ServiceError", "InternalError"):
+    setattr(modal.exception, name, type(name, (Exception,), {}))
+with patch.dict(sys.modules, {"modal": modal}):
     spec.loader.exec_module(runners)
 
 
@@ -85,6 +88,27 @@ class ModalPilot(unittest.TestCase):
         sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned")
         sandbox.terminate.assert_called_once()
         self.assertEqual(api.call_args.args[0], "repos/org/repo/actions/runners/22")
+
+    def test_vm_observation_failure_is_retried(self):
+        sandbox = Mock()
+        sandbox.poll.side_effect = [modal.exception.ServiceError("unavailable"), None]
+        api = Mock(side_effect=[{"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "once"},
+                                {"status": "completed"}, {"busy": False}, None])
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox), patch("time.sleep"):
+            runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        self.assertEqual(sandbox.poll.call_count, 2)
+        self.assertEqual(api.call_args.kwargs["method"], "DELETE")
+
+    def test_vm_loss_reports_exit_and_leaves_busy_registration_to_github(self):
+        sandbox = Mock()
+        sandbox.poll.return_value = 137
+        api = Mock(side_effect=[{"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "once"},
+                                {"status": "in_progress"}, {"busy": True}])
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox):
+            with self.assertRaisesRegex(RuntimeError, "exited with status 137"):
+                runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        sandbox.terminate.assert_not_called()
+        self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
 
     def test_unexpected_job_assignment_cannot_release_the_vm(self):
         sandbox = Mock()

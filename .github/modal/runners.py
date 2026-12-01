@@ -21,6 +21,8 @@ import modal
 
 HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
+
+
 class GitHubUnavailable(RuntimeError):
     """A transport, rate-limit or server failure that can be retried."""
 
@@ -109,6 +111,7 @@ def provision(repo, app, images, job, arch, label):
             sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
         except modal.exception.AlreadyExistsError:
             return  # Once assigned, the next poll can reattach to the existing VM.
+    vm_exited = False
     try:
         if runner_id is None:
             config = register(repo, name, label)
@@ -117,15 +120,21 @@ def provision(repo, app, images, job, arch, label):
         print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
         started = time.monotonic()
         assigned = False
-        while sb.poll() is None:
+        while True:
             try:
+                exit_code = sb.poll()
+                vm_exited = exit_code is not None
                 current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-            except GitHubUnavailable as error:
-                print(error, flush=True)
+            except (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
+                    modal.exception.ServiceError, modal.exception.InternalError) as error:
+                print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
                 continue
             if current["status"] == "completed":
                 break
+            if vm_exited:
+                raise RuntimeError(f"VM {sb.object_id} exited with status {exit_code} "
+                                   f"while GitHub job {job['id']} was {current['status']}")
             if not assigned:
                 if current["runner_id"] == runner_id and current["status"] == "in_progress":
                     if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
@@ -134,14 +143,22 @@ def provision(repo, app, images, job, arch, label):
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
             time.sleep(20 if assigned else 2)
-        if not assigned and gh(f"repos/{repo}/actions/jobs/{job['id']}")["status"] == "queued":
-            raise RuntimeError(f"runner exited before accepting job {job['id']}")
     finally:
-        try:
-            sb.terminate()
-        finally:
-            if runner_id is not None:
-                gh(f"repos/{repo}/actions/runners/{runner_id}", method="DELETE", missing_ok=True)
+        # An observation or cleanup failure must retain its original diagnostic.
+        # A busy JIT registration disappears once GitHub closes the assignment.
+        if not vm_exited:
+            try:
+                sb.terminate()
+            except Exception as error:
+                print(f"VM cleanup for {name}: {error}", flush=True)
+        if runner_id is not None:
+            path = f"repos/{repo}/actions/runners/{runner_id}"
+            try:
+                runner = gh(path, missing_ok=True)
+                if runner and not runner["busy"]:
+                    gh(path, method="DELETE", missing_ok=True)
+            except RuntimeError as error:
+                print(f"Registration cleanup for {name}: {error}", flush=True)
 
 
 def authorized(repo, run, default_modal):
