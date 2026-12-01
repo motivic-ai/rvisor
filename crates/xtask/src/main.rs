@@ -785,7 +785,7 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
 fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
     let parsed = parse_fixture_args(args)?;
     if parsed.vivid {
-        vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::ARCH)?;
+        vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::OS, env::consts::ARCH)?;
     }
     let x86_64_dir = match parsed.arch {
         FixtureArch::Arm64 => {
@@ -1420,10 +1420,15 @@ fn sha256_bytes(bytes: &[u8]) -> Result<String, String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes)?;
-        }
-        child.wait_with_output()
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes)
+        } else {
+            Ok(())
+        };
+        // Reap the child on every path, including when writing to stdin fails.
+        let output_res = child.wait_with_output();
+        write_res?;
+        output_res
     };
     let out = run("sha256sum", &[])
         .or_else(|_| run("shasum", &["-a", "256"]))
@@ -2665,6 +2670,18 @@ mod tests {
         assert!(parse(&["--vivid", "--vivid-agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent="]).is_err());
         assert!(parse(&["--arch", "riscv64"]).is_err());
+    }
+
+    #[test]
+    fn sha256_bytes_hashes_known_inputs() {
+        assert_eq!(
+            sha256_bytes(b"").unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"hello\n").unwrap(),
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+        );
     }
 
     #[test]

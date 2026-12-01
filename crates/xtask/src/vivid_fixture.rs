@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,15 @@ const ROOTFS_HASH_SEED: &str = "9a8b7c6d-5e4f-4321-89ab-fedcba987654";
 
 const STAMP_FILE: &str = ".vivid-build-stamp";
 const MANIFEST_FILE: &str = "MANIFEST";
-const KERNEL_OBJ_DIR_PREFIX: &str = "x86_64-vivid-kernel";
+const VIVID_LOCK_FILE: &str = ".vivid.lock";
+const VIVID_KERNEL_OBJ_PREFIX: &str = "vivid-kernel-obj";
+const VIVID_KERNEL_SRC_PREFIX: &str = "vivid-kernel-src";
+const VIVID_ROOTFS_WORK_PREFIX: &str = "vivid-rootfs";
+const VIVID_WORK_DIR_PREFIXES: [&str; 3] = [
+    VIVID_KERNEL_OBJ_PREFIX,
+    VIVID_KERNEL_SRC_PREFIX,
+    VIVID_ROOTFS_WORK_PREFIX,
+];
 
 const KERNEL_ARTIFACTS: [&str; 3] = ["vmlinux", "bzImage", "kernel.config"];
 const VIVID_ARTIFACTS: [&str; 5] = [
@@ -259,27 +267,45 @@ fn check_artifact_digest(
     }
 }
 
-/// Validates that `--vivid` is only requested for x86_64.
-pub(crate) fn validate_vivid_arch(arch: FixtureArch, host_arch: &str) -> Result<(), String> {
+/// Validates that `--vivid` is requested for x86_64 on a Linux x86_64 host.
+pub(crate) fn validate_vivid_arch(
+    arch: FixtureArch,
+    host_os: &str,
+    host_arch: &str,
+) -> Result<(), String> {
     match arch {
-        FixtureArch::X86_64 => Ok(()),
-        FixtureArch::Auto if host_arch == "x86_64" => Ok(()),
-        FixtureArch::Arm64 => Err(
-            "the arm64 Vivid fixture is not available yet (pass `--arch x86_64` to build the x86_64 Vivid fixture)"
-                .to_owned(),
-        ),
-        FixtureArch::All => Err(
-            "the arm64 Vivid fixture is not available yet, so `--vivid` cannot be combined with `--arch all` (pass `--arch x86_64`)"
-                .to_owned(),
-        ),
-        FixtureArch::Auto if host_arch == "aarch64" => Err(
-            "the arm64 Vivid fixture is not available yet (host is aarch64; pass `--arch x86_64` on an x86_64 Linux host)"
-                .to_owned(),
-        ),
-        FixtureArch::Auto => Err(format!(
-            "Vivid fixture is only available for x86_64 (current host arch is `{host_arch}`; pass `--arch x86_64`)"
-        )),
+        FixtureArch::X86_64 => {}
+        FixtureArch::Auto if host_arch == "x86_64" => {}
+        FixtureArch::Arm64 => {
+            return Err(
+                "the arm64 Vivid fixture is not available yet (pass `--arch x86_64` to build the x86_64 Vivid fixture)"
+                    .to_owned(),
+            );
+        }
+        FixtureArch::All => {
+            return Err(
+                "the arm64 Vivid fixture is not available yet, so `--vivid` cannot be combined with `--arch all` (pass `--arch x86_64`)"
+                    .to_owned(),
+            );
+        }
+        FixtureArch::Auto if host_arch == "aarch64" => {
+            return Err(
+                "the arm64 Vivid fixture is not available yet (host is aarch64; pass `--arch x86_64` on an x86_64 Linux host)"
+                    .to_owned(),
+            );
+        }
+        FixtureArch::Auto => {
+            return Err(format!(
+                "Vivid fixture is only available for x86_64 (current host arch is `{host_arch}`; pass `--arch x86_64`)"
+            ));
+        }
     }
+    if host_os != "linux" || host_arch != "x86_64" {
+        return Err(format!(
+            "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {host_os}/{host_arch})"
+        ));
+    }
+    Ok(())
 }
 
 fn is_config_symbol(s: &str) -> bool {
@@ -345,11 +371,56 @@ pub(crate) fn verify_config_fragment(fragment: &str, dot_config: &str) -> Result
     }
 }
 
+struct VividBuildLock {
+    _file: File,
+}
+
+fn acquire_vivid_lock(
+    lock_path: &Path,
+    mut on_wait: impl FnMut(),
+) -> Result<VividBuildLock, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    // Never truncate or unlink the lock file; flock binds to the inode.
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(VividBuildLock { _file: file }),
+        Err(TryLockError::WouldBlock) => {
+            on_wait();
+            file.lock()
+                .map_err(|e| format!("failed to lock {}: {e}", lock_path.display()))?;
+            Ok(VividBuildLock { _file: file })
+        }
+        Err(TryLockError::Error(e)) => Err(format!("failed to lock {}: {e}", lock_path.display())),
+    }
+}
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn build_x86_64(
     root: &Path,
     busybox_path: &Path,
     vivid_agent: Option<&Path>,
 ) -> Result<VividBuildOutcome, String> {
+    let fixtures_dir = root.join("target").join("fixtures");
+    let _lock = acquire_vivid_lock(&fixtures_dir.join(VIVID_LOCK_FILE), || {
+        println!("==> waiting for another --vivid build in this checkout");
+    })?;
+
     let fragment_path = root.join(VIVID_CONFIG_FRAGMENT_REL);
     if !fragment_path.is_file() {
         return Err(format!(
@@ -392,7 +463,7 @@ pub(crate) fn build_x86_64(
         .as_bytes(),
     )?;
 
-    let out_dir = root.join("target").join("fixtures").join("x86_64-vivid");
+    let out_dir = fixtures_dir.join("x86_64-vivid");
     let vmlinux_dst = out_dir.join("vmlinux");
     let bzimage_dst = out_dir.join("bzImage");
     let config_dst = out_dir.join("kernel.config");
@@ -436,9 +507,10 @@ pub(crate) fn build_x86_64(
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
-    let build_root = root.join("target").join("fixtures").join("build");
+    let build_root = fixtures_dir.join("build");
     fs::create_dir_all(&build_root)
         .map_err(|e| format!("failed to create {}: {e}", build_root.display()))?;
+    sweep_orphaned_work_dirs(&build_root)?;
 
     // Remove the stamp and MANIFEST before mutating anything in out_dir so an interrupted
     // or failed build can never leave an old stamp vouching for mixed or new artifacts.
@@ -458,7 +530,6 @@ pub(crate) fn build_x86_64(
             build_kernel(
                 root,
                 &build_root,
-                &kernel_inputs_sha256,
                 &fragment_path,
                 &vmlinux_dst,
                 &bzimage_dst,
@@ -610,13 +681,14 @@ fn has_gelf_header(gcc_path: Option<&Path>) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-fn cleanup_stale_kernel_obj_dirs(build_root: &Path, current_name: &str) -> Result<(), String> {
+/// Removes per-run Vivid work directories left behind by a killed run (where Drop could not run).
+/// Caller must hold `VIVID_LOCK_FILE`.
+fn sweep_orphaned_work_dirs(build_root: &Path) -> Result<(), String> {
     let entries = match fs::read_dir(build_root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("failed to read {}: {e}", build_root.display())),
     };
-    let digest_prefix = format!("{KERNEL_OBJ_DIR_PREFIX}-");
     for entry in entries {
         let entry =
             entry.map_err(|e| format!("failed to inspect {}: {e}", build_root.display()))?;
@@ -624,14 +696,18 @@ fn cleanup_stale_kernel_obj_dirs(build_root: &Path, current_name: &str) -> Resul
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let is_kernel_obj =
-            name_str == KERNEL_OBJ_DIR_PREFIX || name_str.starts_with(&digest_prefix);
-        if is_kernel_obj && name_str != current_name {
+        let is_vivid_tmp = VIVID_WORK_DIR_PREFIXES.iter().any(|prefix| {
+            name_str
+                .strip_prefix('.')
+                .and_then(|rest| rest.strip_prefix(prefix))
+                .is_some_and(|rest| rest.starts_with(".tmp-"))
+        });
+        if is_vivid_tmp {
             let path = entry.path();
             if path.is_dir() {
                 fs::remove_dir_all(&path).map_err(|e| {
                     format!(
-                        "failed to remove stale kernel object dir {}: {e}",
+                        "failed to remove orphaned Vivid work dir {}: {e}",
                         path.display()
                     )
                 })?;
@@ -644,7 +720,6 @@ fn cleanup_stale_kernel_obj_dirs(build_root: &Path, current_name: &str) -> Resul
 fn build_kernel(
     root: &Path,
     build_root: &Path,
-    kernel_inputs_sha256: &str,
     fragment_path: &Path,
     vmlinux_dst: &Path,
     bzimage_dst: &Path,
@@ -655,15 +730,10 @@ fn build_kernel(
     println!("==> Ensuring Linux {VIVID_KERNEL_VERSION} source archive");
     download_pinned(VIVID_KERNEL_URL, VIVID_KERNEL_SHA256, &archive_path)?;
 
-    let src_dir = ensure_kernel_source_extracted(build_root, &archive_path)?;
+    let (_src_guard, src_dir) = extract_kernel_source(build_root, &archive_path)?;
 
-    let obj_dir_name = format!("{KERNEL_OBJ_DIR_PREFIX}-{kernel_inputs_sha256}");
-    cleanup_stale_kernel_obj_dirs(build_root, &obj_dir_name)?;
-    let obj_dir = build_root.join(&obj_dir_name);
-    if obj_dir.exists() {
-        fs::remove_dir_all(&obj_dir)
-            .map_err(|e| format!("failed to clean {}: {e}", obj_dir.display()))?;
-    }
+    let obj_dir = unique_tmp_path(&build_root.join(VIVID_KERNEL_OBJ_PREFIX));
+    let _obj_guard = RemoveDirOnDrop(obj_dir.clone());
     fs::create_dir_all(&obj_dir)
         .map_err(|e| format!("failed to create {}: {e}", obj_dir.display()))?;
 
@@ -731,19 +801,13 @@ fn configure_kbuild_env(cmd: &mut Command) {
         .env("SOURCE_DATE_EPOCH", SOURCE_DATE_EPOCH.to_string());
 }
 
-fn ensure_kernel_source_extracted(
+fn extract_kernel_source(
     build_root: &Path,
     archive_path: &Path,
-) -> Result<PathBuf, String> {
-    let src_dir = build_root.join(format!("linux-{VIVID_KERNEL_VERSION}"));
-    let stamp = src_dir.join(".extracted-sha256");
-    if src_dir.is_dir() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == VIVID_KERNEL_SHA256)
-    {
-        return Ok(src_dir);
-    }
-
+) -> Result<(RemoveDirOnDrop, PathBuf), String> {
     println!("==> Extracting Linux {VIVID_KERNEL_VERSION} source tree");
-    let tmp_parent = unique_tmp_path(&src_dir);
+    let tmp_parent = unique_tmp_path(&build_root.join(VIVID_KERNEL_SRC_PREFIX));
+    let guard = RemoveDirOnDrop(tmp_parent.clone());
     fs::create_dir_all(&tmp_parent)
         .map_err(|e| format!("failed to create {}: {e}", tmp_parent.display()))?;
 
@@ -753,33 +817,16 @@ fn ensure_kernel_source_extracted(
         .arg(archive_path)
         .arg("-C")
         .arg(&tmp_parent);
-    let res = run_checked(&mut tar, "extract Linux kernel archive").and_then(|()| {
-        let extracted = tmp_parent.join(format!("linux-{VIVID_KERNEL_VERSION}"));
-        if !extracted.is_dir() {
-            return Err(format!(
-                "expected extracted kernel source directory {}",
-                extracted.display()
-            ));
-        }
-        fs::write(
-            extracted.join(".extracted-sha256"),
-            format!("{VIVID_KERNEL_SHA256}\n"),
-        )
-        .map_err(|e| format!("failed to write extraction stamp: {e}"))?;
-        if src_dir.exists() {
-            fs::remove_dir_all(&src_dir)
-                .map_err(|e| format!("failed to replace {}: {e}", src_dir.display()))?;
-        }
-        fs::rename(&extracted, &src_dir).map_err(|e| {
-            format!(
-                "failed to move {} -> {}: {e}",
-                extracted.display(),
-                src_dir.display()
-            )
-        })
-    });
-    let _ = fs::remove_dir_all(&tmp_parent);
-    res.map(|()| src_dir)
+    run_checked(&mut tar, "extract Linux kernel archive")?;
+
+    let extracted = tmp_parent.join(format!("linux-{VIVID_KERNEL_VERSION}"));
+    if !extracted.is_dir() {
+        return Err(format!(
+            "expected extracted kernel source directory {}",
+            extracted.display()
+        ));
+    }
+    Ok((guard, extracted))
 }
 
 fn build_rootfs(
@@ -790,78 +837,74 @@ fn build_rootfs(
     rootfs_dst: &Path,
 ) -> Result<(), String> {
     println!("==> Building 64 MiB ext4 Vivid root filesystem");
-    let work_dir = unique_tmp_path(&build_root.join("vivid-rootfs"));
+    let work_dir = unique_tmp_path(&build_root.join(VIVID_ROOTFS_WORK_PREFIX));
+    let _work_guard = RemoveDirOnDrop(work_dir.clone());
     let staging = work_dir.join("tree");
     let debugfs_cmds_path = work_dir.join("debugfs.cmds");
 
-    let res = (|| -> Result<(), String> {
-        fs::create_dir_all(&work_dir)
-            .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
-        let image_paths = populate_rootfs_tree(&staging, busybox_path, vivid_agent)?;
-        let debugfs_script = format_debugfs_commands(&image_paths, SOURCE_DATE_EPOCH);
-        fs::write(&debugfs_cmds_path, debugfs_script)
-            .map_err(|e| format!("failed to write {}: {e}", debugfs_cmds_path.display()))?;
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
+    let image_paths = populate_rootfs_tree(&staging, busybox_path, vivid_agent)?;
+    let debugfs_script = format_debugfs_commands(&image_paths, SOURCE_DATE_EPOCH);
+    fs::write(&debugfs_cmds_path, debugfs_script)
+        .map_err(|e| format!("failed to write {}: {e}", debugfs_cmds_path.display()))?;
 
-        let fake_time = SOURCE_DATE_EPOCH.to_string();
-        write_file_atomic(rootfs_dst, |tmp_img| {
-            let img_file = File::create(tmp_img)
-                .map_err(|e| format!("failed to create {}: {e}", tmp_img.display()))?;
-            img_file
-                .set_len(ROOTFS_SIZE_BYTES)
-                .map_err(|e| format!("failed to size {}: {e}", tmp_img.display()))?;
-            drop(img_file);
+    let fake_time = SOURCE_DATE_EPOCH.to_string();
+    write_file_atomic(rootfs_dst, |tmp_img| {
+        let img_file = File::create(tmp_img)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_img.display()))?;
+        img_file
+            .set_len(ROOTFS_SIZE_BYTES)
+            .map_err(|e| format!("failed to size {}: {e}", tmp_img.display()))?;
+        drop(img_file);
 
-            let mut mkfs = Command::new(&tools.mke2fs);
-            mkfs.env("E2FSPROGS_FAKE_TIME", &fake_time)
-                .args([
-                    "-t",
-                    "ext4",
-                    "-b",
-                    "4096",
-                    "-L",
-                    "vivid-rootfs",
-                    "-U",
-                    ROOTFS_UUID,
-                    "-E",
-                    &format!("hash_seed={ROOTFS_HASH_SEED},root_owner=0:0"),
-                    "-d",
-                ])
-                .arg(&staging)
-                .arg("-F")
-                .arg(tmp_img);
-            run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
+        let mut mkfs = Command::new(&tools.mke2fs);
+        mkfs.env("E2FSPROGS_FAKE_TIME", &fake_time)
+            .args([
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-L",
+                "vivid-rootfs",
+                "-U",
+                ROOTFS_UUID,
+                "-E",
+                &format!("hash_seed={ROOTFS_HASH_SEED},root_owner=0:0"),
+                "-d",
+            ])
+            .arg(&staging)
+            .arg("-F")
+            .arg(tmp_img);
+        run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
 
-            let out = Command::new(&tools.debugfs)
-                .env("E2FSPROGS_FAKE_TIME", &fake_time)
-                .arg("-w")
-                .arg("-f")
-                .arg(&debugfs_cmds_path)
-                .arg(tmp_img)
-                .output()
-                .map_err(|e| format!("failed to spawn `debugfs`: {e}"))?;
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let unexpected_err: Vec<&str> = stderr
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with("debugfs "))
-                .collect();
-            if !out.status.success() || !unexpected_err.is_empty() {
-                return Err(format!(
-                    "`debugfs -w` failed ({}): {}",
-                    out.status,
-                    if unexpected_err.is_empty() {
-                        stderr.trim().to_owned()
-                    } else {
-                        unexpected_err.join("; ")
-                    }
-                ));
-            }
-            Ok(())
-        })
-    })();
-
-    let _ = fs::remove_dir_all(&work_dir);
-    res
+        let out = Command::new(&tools.debugfs)
+            .env("E2FSPROGS_FAKE_TIME", &fake_time)
+            .arg("-w")
+            .arg("-f")
+            .arg(&debugfs_cmds_path)
+            .arg(tmp_img)
+            .output()
+            .map_err(|e| format!("failed to spawn `debugfs`: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let unexpected_err: Vec<&str> = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("debugfs "))
+            .collect();
+        if !out.status.success() || !unexpected_err.is_empty() {
+            return Err(format!(
+                "`debugfs -w` failed ({}): {}",
+                out.status,
+                if unexpected_err.is_empty() {
+                    stderr.trim().to_owned()
+                } else {
+                    unexpected_err.join("; ")
+                }
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn format_debugfs_commands(image_paths: &[String], epoch: u64) -> String {
@@ -1027,24 +1070,38 @@ mod tests {
     }
 
     #[test]
-    fn validate_vivid_arch_rejects_arm64_and_all_and_allows_x86_64() {
-        assert!(validate_vivid_arch(FixtureArch::X86_64, "x86_64").is_ok());
-        assert!(validate_vivid_arch(FixtureArch::X86_64, "aarch64").is_ok());
-        assert!(validate_vivid_arch(FixtureArch::Auto, "x86_64").is_ok());
+    fn validate_vivid_arch_rejects_arm64_all_and_wrong_host() {
+        assert!(validate_vivid_arch(FixtureArch::X86_64, "linux", "x86_64").is_ok());
+        assert!(validate_vivid_arch(FixtureArch::Auto, "linux", "x86_64").is_ok());
 
-        let err_arm64 = validate_vivid_arch(FixtureArch::Arm64, "x86_64").unwrap_err();
+        for (arch, host_os, host_arch) in [
+            (FixtureArch::X86_64, "macos", "aarch64"),
+            (FixtureArch::X86_64, "macos", "x86_64"),
+            (FixtureArch::X86_64, "linux", "aarch64"),
+            (FixtureArch::Auto, "macos", "x86_64"),
+        ] {
+            let err = validate_vivid_arch(arch, host_os, host_arch).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "building the x86_64 Vivid fixture requires a Linux x86_64 host (current host: {host_os}/{host_arch})"
+                )
+            );
+        }
+
+        let err_arm64 = validate_vivid_arch(FixtureArch::Arm64, "linux", "x86_64").unwrap_err();
         assert!(
             err_arm64.contains("arm64") && err_arm64.contains("not available"),
             "unexpected error: {err_arm64}"
         );
 
-        let err_all = validate_vivid_arch(FixtureArch::All, "x86_64").unwrap_err();
+        let err_all = validate_vivid_arch(FixtureArch::All, "linux", "x86_64").unwrap_err();
         assert!(
             err_all.contains("arm64") && err_all.contains("not available"),
             "unexpected error: {err_all}"
         );
 
-        let err_auto_arm = validate_vivid_arch(FixtureArch::Auto, "aarch64").unwrap_err();
+        let err_auto_arm = validate_vivid_arch(FixtureArch::Auto, "linux", "aarch64").unwrap_err();
         assert!(
             err_auto_arm.contains("arm64") && err_auto_arm.contains("not available"),
             "unexpected error: {err_auto_arm}"
@@ -1258,23 +1315,77 @@ not_a_config_line
     }
 
     #[test]
-    fn cleanup_stale_kernel_obj_dirs_removes_only_other_kernel_dirs() {
-        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-obj-cleanup"));
-        fs::create_dir_all(dir.join("x86_64-vivid-kernel")).unwrap();
-        fs::create_dir_all(dir.join("x86_64-vivid-kernel-olddigest")).unwrap();
-        fs::create_dir_all(dir.join("x86_64-vivid-kernel-curdigest")).unwrap();
-        fs::create_dir_all(dir.join("linux-6.1.193")).unwrap();
+    fn sweep_orphaned_work_dirs_removes_only_vivid_tmp_dirs() {
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-sweep"));
+        let _guard = RemoveDirOnDrop(dir.clone());
+        fs::create_dir_all(dir.join(".vivid-kernel-obj.tmp-123-0")).unwrap();
+        fs::create_dir_all(dir.join(".vivid-kernel-src.tmp-123-1")).unwrap();
+        fs::create_dir_all(dir.join(".vivid-rootfs.tmp-123-2")).unwrap();
         fs::create_dir_all(dir.join("firecracker-v1.18.0")).unwrap();
+        fs::create_dir_all(dir.join("linux-6.1.193")).unwrap();
+        fs::create_dir_all(dir.join("other-dir")).unwrap();
 
-        cleanup_stale_kernel_obj_dirs(&dir, "x86_64-vivid-kernel-curdigest").unwrap();
+        sweep_orphaned_work_dirs(&dir).unwrap();
 
-        assert!(!dir.join("x86_64-vivid-kernel").exists());
-        assert!(!dir.join("x86_64-vivid-kernel-olddigest").exists());
-        assert!(dir.join("x86_64-vivid-kernel-curdigest").is_dir());
-        assert!(dir.join("linux-6.1.193").is_dir());
+        assert!(!dir.join(".vivid-kernel-obj.tmp-123-0").exists());
+        assert!(!dir.join(".vivid-kernel-src.tmp-123-1").exists());
+        assert!(!dir.join(".vivid-rootfs.tmp-123-2").exists());
         assert!(dir.join("firecracker-v1.18.0").is_dir());
+        assert!(dir.join("linux-6.1.193").is_dir());
+        assert!(dir.join("other-dir").is_dir());
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn acquire_vivid_lock_serializes_concurrent_holders() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-lock"));
+        let _guard = RemoveDirOnDrop(dir.clone());
+        let lock_path = dir.join(VIVID_LOCK_FILE);
+
+        let mut first_waited = false;
+        let first_lock = acquire_vivid_lock(&lock_path, || first_waited = true).unwrap();
+        assert!(!first_waited);
+
+        let released = Arc::new(AtomicBool::new(false));
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let lock_path_t2 = lock_path.clone();
+        let released_t2 = Arc::clone(&released);
+
+        let handle = std::thread::spawn(move || {
+            let mut waited = false;
+            let _second_lock = acquire_vivid_lock(&lock_path_t2, || {
+                waited = true;
+                wait_tx.send(()).unwrap();
+            })
+            .unwrap();
+            assert!(waited, "second holder should observe contention");
+            assert!(
+                released_t2.load(Ordering::Acquire),
+                "second holder acquired lock before first released it"
+            );
+        });
+
+        wait_rx
+            .recv()
+            .expect("second thread should enter on_wait while first holds lock");
+        released.store(true, Ordering::Release);
+        drop(first_lock);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn remove_dir_on_drop_cleans_up_directory() {
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-drop-guard"));
+        {
+            let _guard = RemoveDirOnDrop(dir.clone());
+            fs::create_dir_all(dir.join("nested")).unwrap();
+            fs::write(dir.join("nested").join("file"), b"data").unwrap();
+            assert!(dir.is_dir());
+        }
+        assert!(!dir.exists());
     }
 
     #[test]
