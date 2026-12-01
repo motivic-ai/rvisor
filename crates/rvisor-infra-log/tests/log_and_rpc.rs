@@ -1263,12 +1263,14 @@ fn snapshot_corruption_wrong_shard_and_buffered_drop_flush() {
         LogError::Corruption(_)
     ));
 
-    let mut bad_ver = snap.clone();
-    bad_ver[4..6].copy_from_slice(&9u16.to_le_bytes());
-    assert!(matches!(
-        ShardLog::from_snapshot(&bad_ver).err().unwrap(),
-        LogError::Corruption(_)
-    ));
+    for other in [1u16, 3, 9] {
+        let mut bad_ver = snap.clone();
+        bad_ver[4..6].copy_from_slice(&other.to_le_bytes());
+        assert!(matches!(
+            ShardLog::from_snapshot(&bad_ver).err().unwrap(),
+            LogError::Corruption(ref m) if m.contains("unsupported snapshot format version")
+        ));
+    }
 
     let mut bad_crc = snap.clone();
     let last = bad_crc.len() - 1;
@@ -1357,7 +1359,7 @@ fn test_crc32(data: &[u8]) -> u32 {
 fn build_snapshot(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + payload.len());
     out.extend_from_slice(b"RVSS");
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&test_crc32(payload).to_le_bytes());
@@ -1425,7 +1427,7 @@ fn critic_3_from_snapshot_rejects_payload_len_and_count_overflows() {
     for bad_len in [u64::MAX, u64::MAX - 10, u64::MAX - 24] {
         let mut hdr = [0u8; 24];
         hdr[0..4].copy_from_slice(b"RVSS");
-        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
         hdr[8..16].copy_from_slice(&bad_len.to_le_bytes());
         let err = ShardLog::from_snapshot(&hdr).err().unwrap();
         assert!(
