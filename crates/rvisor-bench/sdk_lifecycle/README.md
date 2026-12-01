@@ -75,3 +75,17 @@ python crates/rvisor-bench/sdk_lifecycle/bench.py --report target/sdk-lifecycle.
 - In resource runs the observer arms before the SDK operation and reads counters after it completes. Its window includes the control round trips and is recorded as `observer_window_ms`. Use the separate ungated runs for latency.
 - Cgroup CPU comes from deltas in `cpu.stat`. Memory comes from `memory.current`. The total peak sums all configured roots at each observation. The peak above start subtracts that phase's initial total. Samples target an 8 ms poll after each memory scan, with process PSS sampled after at least 12 ms. The raw sample count and maximum gap bound the interpretation of short peaks.
 - Per-executable PSS sums resident memory proportionally across processes in the selected subtree. Their individual sampled peaks may occur at different times. Permission denials are counted. Cgroup memory also includes page cache and kernel charges.
+
+## Interactive shell
+
+Compare two optimized CLI binaries against the same API and warmed image using a real 80×24 PTY.
+
+```sh
+python crates/rvisor-bench/sdk_lifecycle/shell_tti.py \
+  --candidate "$CANDIDATE_RVISOR" --baseline "$BASELINE_RVISOR" \
+  --image "$RVISOR_IMAGE_ALIAS" --runs 20 --prompt '# ' --out target/shell-tti.jsonl
+```
+
+Both binaries run `rvisor shell --image <alias>` by default. Supply the literal prompt the image emits. For an image with Bash, append `--prompt 'READY> ' --set-ps1 --guest /bin/bash --noprofile --norc -i` for a distinctive marker. Extra shell options can be passed with `--shell-arg=VALUE`.
+
+Each repetition runs both binaries and reverses their order from the previous repetition. TTI starts immediately before the child's exec syscall and ends when the client observes the prompt bytes. The harness then sends `exit 7`; exit time covers the write through the CLI's exit, which must return 7. The JSONL records binary digests and milliseconds for every trial.
