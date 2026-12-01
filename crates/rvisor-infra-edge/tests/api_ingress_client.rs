@@ -4311,3 +4311,685 @@ fn wakeup_sub_millisecond_wait_rounds_up_to_one_ms() {
         recorded[2]
     );
 }
+
+/// Timeout-respecting version hub that also records every incoming `(after, timeout_ms)` poll
+/// and lets tests gate on specific poll arrivals without wall-clock sleeps.
+struct TimedGatedVersionHub {
+    state: Mutex<TimedGatedVersionHubState>,
+    cv: Condvar,
+}
+
+struct TimedGatedVersionHubState {
+    version: u64,
+    arrivals: Vec<(u64, u64)>,
+    shutdown: bool,
+}
+
+impl TimedGatedVersionHub {
+    fn new(initial_version: u64) -> Self {
+        Self {
+            state: Mutex::new(TimedGatedVersionHubState {
+                version: initial_version,
+                arrivals: Vec::new(),
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn version(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).version
+    }
+
+    fn set_version(&self, new_version: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if new_version > st.version {
+            st.version = new_version;
+        }
+        self.cv.notify_all();
+    }
+
+    fn wait_after(&self, after: u64, timeout_ms: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.arrivals.push((after, timeout_ms));
+        self.cv.notify_all();
+        while !st.shutdown && st.version <= after {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+        st.version
+    }
+
+    fn wait_for_poll(&self, idx: usize, timeout: Duration) -> (u64, u64) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while st.arrivals.len() <= idx {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for version poll #{idx}; arrivals={:?}",
+                        st.arrivals
+                    )
+                });
+            let (next, _) = self.cv.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+        st.arrivals[idx]
+    }
+
+    fn arrivals(&self) -> Vec<(u64, u64)> {
+        self.state.lock().unwrap().arrivals.clone()
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        self.cv.notify_all();
+    }
+}
+
+struct ShutdownTimedHubOnDrop(Arc<TimedGatedVersionHub>);
+
+impl Drop for ShutdownTimedHubOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+#[test]
+fn failing_service_does_not_starve_other_watched_service() {
+    // Regression test: one watched service (X) whose lookups persistently fail with 503 must not
+    // starve another watched cold service (Y) of version polls. Y must be refreshed and released
+    // promptly on a version bump, X must remain watched and be retried at roughly the retry delay,
+    // and no version request may use an `after` version taken from X.
+    //
+    // Gate order:
+    // - Gate 0: seed X cold at v1, then arm permanent 503 for every subsequent lookup of X.
+    // - Gate 1 (`x_inline_503.wait_arrived`): watch X via `ensure_replica` (wake 202 v1); its
+    //   inline lookup hits 503 so X enters `needs_retry`.
+    // - Gate 2 (`y_wake_done`): bump mock version to 10, seed Y cold at v10, and enter Y's 5 s
+    //   hold; wait until `RecordingWakeup` confirms Y's inline refresh completed at v10 (cold).
+    // - Gate 3 (`hold_y.join()`): mark Y ready and bump version to 11; Y's hold must release
+    //   promptly (well under its 5 s deadline).
+    // - Gate 4: confirm X is still watched, align on the next X retry, and count X's retries over
+    //   a 2.6 s window (expect >= 2 and <= 4 at ~1 s cadence).
+    // - Gate 5: stop watcher and verify every version poll used Y's `after=10`, never X's `1`.
+    struct RecordingWakeup {
+        inner: Arc<ApiReplicaWakeup>,
+        completed: Arc<Mutex<Vec<String>>>,
+    }
+    impl ReplicaWakeup for RecordingWakeup {
+        fn ensure_replica(
+            &self,
+            service_id: &str,
+            demand: WakeDemand,
+        ) -> Result<(), rvisor_infra_edge::proxy_tier::WakeupError> {
+            let res = self.inner.ensure_replica(service_id, demand);
+            if res.is_ok() {
+                self.completed.lock().unwrap().push(service_id.to_owned());
+            }
+            res
+        }
+    }
+
+    let backend_y_addr: SocketAddr = "127.0.0.1:41106".parse().unwrap();
+    let hub = Arc::new(TimedGatedVersionHub::new(1));
+    let fail_x_503 = Arc::new(AtomicBool::new(false));
+    let y_ready = Arc::new(AtomicBool::new(false));
+    let x_lookups = Arc::new(AtomicUsize::new(0));
+    let x_inline_503 = Arc::new(OneShotGate::new());
+
+    let hub_bg = Arc::clone(&hub);
+    let fail_x_bg = Arc::clone(&fail_x_503);
+    let y_ready_bg = Arc::clone(&y_ready);
+    let x_lookups_bg = Arc::clone(&x_lookups);
+    let x_inline_503_bg = Arc::clone(&x_inline_503);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                match host.as_str() {
+                    "x-starve.apps.rvisor.local" => {
+                        x_lookups_bg.fetch_add(1, Ordering::AcqRel);
+                        if fail_x_bg.load(Ordering::Acquire) {
+                            x_inline_503_bg.signal_arrived();
+                            return MockHttpResponse::json(
+                                503,
+                                "Service Unavailable",
+                                r#"{"error":"temporarily_unavailable"}"#,
+                            );
+                        }
+                        let ver = hub_bg.version();
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "x-starve.apps.rvisor.local",
+                                "svc-x",
+                                ver,
+                                None,
+                            ),
+                        )
+                    }
+                    "y-healthy.apps.rvisor.local" => {
+                        let ver = hub_bg.version();
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "y-healthy.apps.rvisor.local",
+                                "svc-y",
+                                ver,
+                                y_ready_bg.load(Ordering::Acquire).then_some(backend_y_addr),
+                            ),
+                        )
+                    }
+                    _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = hub_bg.version();
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, timeout_ms);
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownTimedHubOnDrop(Arc::clone(&hub));
+    let _x_gate_guard = ShutdownGateOnDrop(Arc::clone(&x_inline_503));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let inner_wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let wake_completed = Arc::new(Mutex::new(Vec::new()));
+    let recording_wakeup: Arc<dyn ReplicaWakeup> = Arc::new(RecordingWakeup {
+        inner: Arc::clone(&inner_wakeup),
+        completed: Arc::clone(&wake_completed),
+    });
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(5),
+            ..ScaleFromZeroConfig::default()
+        },
+        recording_wakeup,
+    ));
+    inner_wakeup.attach_coordinator(Arc::clone(&coord));
+
+    // Gate 0: seed X cold at v1, then arm permanent 503 for X for the remainder of the test.
+    let res_x = dir
+        .resolve_hostname("x-starve.apps.rvisor.local")
+        .expect("initial cold lookup for X");
+    assert_eq!(res_x.pool.eligible_replica_count(), 0);
+    fail_x_503.store(true, Ordering::Release);
+
+    // Gate 1: watch X with a long hold; its inline refresh receives 503.
+    inner_wakeup
+        .ensure_replica(
+            "svc-x",
+            WakeDemand {
+                queued: 1,
+                wait: Duration::from_secs(20),
+            },
+        )
+        .expect("ensure_replica for X must return Ok even when inline refresh gets 503");
+    x_inline_503.wait_arrived(Duration::from_secs(5), "X inline refresh 503");
+    assert!(inner_wakeup.watcher().is_watching("svc-x"));
+
+    // Gate 2: bump version to 10, seed Y cold at v10, start Y's 5 s hold, and wait until Y's
+    // inline refresh completes (confirming Y is held and waiting on a version poll).
+    hub.set_version(10);
+    let res_y = dir
+        .resolve_hostname("y-healthy.apps.rvisor.local")
+        .expect("initial cold lookup for Y");
+    let pool_y = Arc::clone(&res_y.pool);
+    assert_eq!(pool_y.eligible_replica_count(), 0);
+
+    let coord_y = Arc::clone(&coord);
+    let pool_y_h = Arc::clone(&pool_y);
+    let hold_y = thread::spawn(move || {
+        coord_y.acquire_or_hold(
+            &pool_y_h,
+            64,
+            &RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap()),
+        )
+    });
+    wait_for(
+        Duration::from_secs(5),
+        "Y ensure_replica inline refresh finished",
+        || {
+            wake_completed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|svc| svc == "svc-y")
+        },
+    );
+
+    // Gate 3: make Y ready and bump version to 11; Y's hold must release promptly.
+    y_ready.store(true, Ordering::Release);
+    let bumped_at = Instant::now();
+    hub.set_version(11);
+
+    let lease_y = hold_y
+        .join()
+        .expect("join Y hold thread")
+        .expect("Y hold must be released promptly and not starved by X's 503s");
+    let release_elapsed = bumped_at.elapsed();
+    assert_eq!(lease_y.addr(), backend_y_addr);
+    drop(lease_y);
+    assert!(
+        release_elapsed < Duration::from_secs(3),
+        "Y hold must release well under its 5 s deadline (bounded by retry delay); elapsed={release_elapsed:?}"
+    );
+    assert!(!inner_wakeup.watcher().is_watching("svc-y"));
+
+    // Gate 4: X is still watched and retried at roughly DEFAULT_VERSION_RETRY_AFTER (~1 s).
+    assert!(
+        inner_wakeup.watcher().is_watching("svc-x"),
+        "X must remain watched after Y is released"
+    );
+    let align_base = x_lookups.load(Ordering::Acquire);
+    wait_for(
+        Duration::from_secs(5),
+        "align on next X retry lookup",
+        || x_lookups.load(Ordering::Acquire) > align_base,
+    );
+    let win_start = x_lookups.load(Ordering::Acquire);
+    thread::sleep(Duration::from_millis(2600));
+    let win_end = x_lookups.load(Ordering::Acquire);
+    let retries_in_window = win_end - win_start;
+    assert!(
+        retries_in_window >= 2,
+        "expected at least 2 retries for X in 2.6 s window, got {retries_in_window}"
+    );
+    assert!(
+        retries_in_window <= 4,
+        "expected X retries to stay paced at ~1 s (at most 4 in 2.6 s), got {retries_in_window}"
+    );
+
+    // Gate 5: stop watcher and verify no version poll used an `after` taken from X.
+    inner_wakeup.watcher().stop();
+    let arrivals = hub.arrivals();
+    assert!(
+        !arrivals.is_empty(),
+        "watcher must have issued at least one version poll for Y"
+    );
+    assert!(
+        arrivals.iter().all(|&(after, _)| after == 10),
+        "no version poll may use an `after` taken from X (expected all 10); arrivals={arrivals:?}"
+    );
+}
+
+#[test]
+fn retry_is_not_delayed_by_parked_poll() {
+    // Regression test: when a healthy service Z already has a 30 s version poll parked at the
+    // API and another service X suffers a transient 503 on its inline refresh, the watcher must
+    // restart the parked poll with a timeout capped by `next_retry_at` so X's retry lookup
+    // arrives within roughly `DEFAULT_VERSION_RETRY_AFTER` (~1 s) instead of waiting up to 30 s.
+    //
+    // Gate order:
+    // - Gate 0: seed Z and X cold at v1.
+    // - Gate 1 (`hub.wait_for_poll(0)`): watch Z for 30 s and wait until poll #0 is parked at
+    //   the mock with `after=1` and `timeout_ms >= 25_000`.
+    // - Gate 2 (`x_inline_503.wait_arrived`): arm a single 503 for X's inline refresh, mark X
+    //   ready for its retry lookup, enter X's hold, and wait for the inline 503.
+    // - Gate 3 (`x_retry_arrived.wait_arrived`): confirm X's retry lookup arrives promptly
+    //   (within ~1 s retry delay, well under 30 s) and that any replacement poll sent before
+    //   the retry capped its `timeout_ms` to the retry delay.
+    // - Gate 4 (`hold_x.join()`): X's retry lookup returns a ready replica at v2 and releases
+    //   X's hold while Z remains watched.
+    let backend_x_addr: SocketAddr = "127.0.0.1:41107".parse().unwrap();
+    let hub = Arc::new(TimedGatedVersionHub::new(1));
+    let fail_x_once = Arc::new(AtomicBool::new(false));
+    let x_ready = Arc::new(AtomicBool::new(false));
+    let x_inline_503 = Arc::new(OneShotGate::new());
+    let x_retry_arrived = Arc::new(OneShotGate::new());
+    let polls_before_retry: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let hub_bg = Arc::clone(&hub);
+    let fail_x_bg = Arc::clone(&fail_x_once);
+    let x_ready_bg = Arc::clone(&x_ready);
+    let x_503_bg = Arc::clone(&x_inline_503);
+    let x_retry_bg = Arc::clone(&x_retry_arrived);
+    let polls_before_retry_bg = Arc::clone(&polls_before_retry);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                match host.as_str() {
+                    "z-parked.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json("z-parked.apps.rvisor.local", "svc-z", 1, None),
+                    ),
+                    "x-retry-parked.apps.rvisor.local" => {
+                        if fail_x_bg.swap(false, Ordering::AcqRel) {
+                            x_503_bg.signal_arrived();
+                            return MockHttpResponse::json(
+                                503,
+                                "Service Unavailable",
+                                r#"{"error":"temporarily_unavailable"}"#,
+                            );
+                        }
+                        let ready_now = x_ready_bg.load(Ordering::Acquire);
+                        if ready_now {
+                            *polls_before_retry_bg.lock().unwrap() = hub_bg.arrivals();
+                            x_retry_bg.signal_arrived();
+                        }
+                        let ver = if ready_now { 2 } else { 1 };
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "x-retry-parked.apps.rvisor.local",
+                                "svc-x",
+                                ver,
+                                ready_now.then_some(backend_x_addr),
+                            ),
+                        )
+                    }
+                    _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":1}"#)
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, timeout_ms);
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownTimedHubOnDrop(Arc::clone(&hub));
+    let _g503 = ShutdownGateOnDrop(Arc::clone(&x_inline_503));
+    let _gretry = ShutdownGateOnDrop(Arc::clone(&x_retry_arrived));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(10),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    // Gate 0: seed Z and X cold at v1.
+    let _res_z = dir
+        .resolve_hostname("z-parked.apps.rvisor.local")
+        .expect("initial cold lookup for Z");
+    let res_x = dir
+        .resolve_hostname("x-retry-parked.apps.rvisor.local")
+        .expect("initial cold lookup for X");
+    let pool_x = Arc::clone(&res_x.pool);
+    assert_eq!(pool_x.eligible_replica_count(), 0);
+
+    // Gate 1: watch Z for 30 s and wait for poll #0 to park at the mock with ~30 s timeout.
+    wakeup
+        .watcher()
+        .watch("svc-z", Instant::now() + Duration::from_secs(30));
+    wakeup.watcher().refresh_service("svc-z");
+    let (poll0_after, poll0_timeout_ms) = hub.wait_for_poll(0, Duration::from_secs(5));
+    assert_eq!(poll0_after, 1);
+    assert!(
+        poll0_timeout_ms >= 25_000,
+        "expected ~30 s parked poll for Z, got timeout_ms={poll0_timeout_ms}"
+    );
+
+    // Gate 2: arm a single 503 for X's inline refresh, mark X ready for the retry, and enter
+    // X's hold.
+    fail_x_once.store(true, Ordering::Release);
+    x_ready.store(true, Ordering::Release);
+    let coord_x = Arc::clone(&coord);
+    let pool_x_h = Arc::clone(&pool_x);
+    let hold_x = thread::spawn(move || {
+        coord_x.acquire_or_hold(
+            &pool_x_h,
+            64,
+            &RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap()),
+        )
+    });
+    x_inline_503.wait_arrived(Duration::from_secs(5), "X inline refresh 503");
+    let failed_at = Instant::now();
+
+    // Gate 3: X's retry lookup must arrive within ~1 s retry delay (not blocked by Z's 30 s poll).
+    x_retry_arrived.wait_arrived(Duration::from_secs(5), "X retry lookup after 503");
+    let retry_elapsed = failed_at.elapsed();
+    assert!(
+        retry_elapsed < Duration::from_secs(3),
+        "X retry must not be delayed by Z's parked 30 s poll; elapsed={retry_elapsed:?}"
+    );
+    let recorded_before_retry = polls_before_retry.lock().unwrap().clone();
+    for &(after, timeout_ms) in recorded_before_retry.iter().skip(1) {
+        assert_eq!(after, 1, "replacement poll for Z must keep after=1");
+        assert!(
+            timeout_ms <= 1_500,
+            "replacement poll while retry is pending must cap timeout_ms to retry delay; got {timeout_ms}"
+        );
+    }
+
+    // Gate 4: X's retry returned a ready replica, releasing X's hold while Z remains watched.
+    let lease_x = hold_x
+        .join()
+        .expect("join X hold thread")
+        .expect("X hold must succeed after retry returns ready replica");
+    assert_eq!(lease_x.addr(), backend_x_addr);
+    drop(lease_x);
+    assert!(!wakeup.watcher().is_watching("svc-x"));
+    assert!(wakeup.watcher().is_watching("svc-z"));
+    wakeup.watcher().stop();
+}
+
+#[test]
+fn needs_retry_service_excluded_from_poll_after_and_version_bump_refresh() {
+    // Regression test for Requirement 2: a watched service X that already recorded an older
+    // `refreshed_at = Some(1)` and then entered `needs_retry` after a transient 503 must be
+    // excluded from both the poll `after` calculation (so Y polls with `after=10`, not `1`)
+    // and `refresh_watched(Some(v))` after a version bump (so bumping 10 -> 11 refreshes Y
+    // without issuing an extra lookup for X).
+    //
+    // Gate order:
+    // - Gate 0: seed X cold at v1, watch X, and wait for poll #0 (`after=1`).
+    // - Gate 1 (`x_bump_503.wait_arrived`): arm permanent 503 for X, bump to v10, and answer
+    //   poll #0 with 10 so X keeps `refreshed_at=Some(1)` and sets `needs_retry=true`.
+    // - Gate 2 (`polls.wait_for_poll(1)`): seed Y cold at v10 and start Y's hold; poll #1 must
+    //   arrive with `after=10` (excluding X's `1`).
+    // - Gate 3 (`hold_y.join()`): mark Y ready, bump to v11, and answer poll #1 with 11; Y's
+    //   hold releases promptly without triggering an extra lookup for X on the version bump.
+    let backend_y_addr: SocketAddr = "127.0.0.1:41108".parse().unwrap();
+    let mock_version = Arc::new(AtomicU64::new(1));
+    let fail_x_503 = Arc::new(AtomicBool::new(false));
+    let y_ready = Arc::new(AtomicBool::new(false));
+    let x_lookups = Arc::new(AtomicUsize::new(0));
+    let x_bump_503 = Arc::new(OneShotGate::new());
+    let polls = Arc::new(GatedVersionPolls::new());
+
+    let mock_version_bg = Arc::clone(&mock_version);
+    let fail_x_bg = Arc::clone(&fail_x_503);
+    let y_ready_bg = Arc::clone(&y_ready);
+    let x_lookups_bg = Arc::clone(&x_lookups);
+    let x_503_bg = Arc::clone(&x_bump_503);
+    let polls_bg = Arc::clone(&polls);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                match host.as_str() {
+                    "x-oldref.apps.rvisor.local" => {
+                        x_lookups_bg.fetch_add(1, Ordering::AcqRel);
+                        if fail_x_bg.load(Ordering::Acquire) {
+                            x_503_bg.signal_arrived();
+                            return MockHttpResponse::json(
+                                503,
+                                "Service Unavailable",
+                                r#"{"error":"temporarily_unavailable"}"#,
+                            );
+                        }
+                        let ver = mock_version_bg.load(Ordering::Acquire);
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "x-oldref.apps.rvisor.local",
+                                "svc-x",
+                                ver,
+                                None,
+                            ),
+                        )
+                    }
+                    "y-newref.apps.rvisor.local" => {
+                        let ver = mock_version_bg.load(Ordering::Acquire);
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "y-newref.apps.rvisor.local",
+                                "svc-y",
+                                ver,
+                                y_ready_bg.load(Ordering::Acquire).then_some(backend_y_addr),
+                            ),
+                        )
+                    }
+                    _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let answer = polls_bg.handle_poll(after);
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _polls_guard = ShutdownGatedPollsOnDrop(Arc::clone(&polls));
+    let _g503 = ShutdownGateOnDrop(Arc::clone(&x_bump_503));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(5),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    // Gate 0: seed X cold at v1, watch X (refreshed_at=Some(1)), and wait for poll #0 (after=1).
+    let _res_x = dir
+        .resolve_hostname("x-oldref.apps.rvisor.local")
+        .expect("initial cold lookup for X");
+    wakeup
+        .ensure_replica(
+            "svc-x",
+            WakeDemand {
+                queued: 1,
+                wait: Duration::from_secs(20),
+            },
+        )
+        .expect("wake for X");
+    let poll0_after = polls.wait_for_poll(0, Duration::from_secs(5));
+    assert_eq!(poll0_after, 1);
+
+    // Gate 1: arm permanent 503 for X, bump version to 10, answer poll #0 with 10 so X's
+    // post-bump lookup fails with 503 (leaving refreshed_at=Some(1) and needs_retry=true).
+    fail_x_503.store(true, Ordering::Release);
+    mock_version.store(10, Ordering::Release);
+    polls.answer_poll(0, 10);
+    x_bump_503.wait_arrived(Duration::from_secs(5), "X post-bump 503 lookup");
+    let failed_at = Instant::now();
+
+    // Gate 2: seed Y cold at v10 and start Y's hold; poll #1 must use Y's after=10 (not X's 1).
+    let res_y = dir
+        .resolve_hostname("y-newref.apps.rvisor.local")
+        .expect("initial cold lookup for Y");
+    let pool_y = Arc::clone(&res_y.pool);
+    let coord_y = Arc::clone(&coord);
+    let pool_y_h = Arc::clone(&pool_y);
+    let hold_y = thread::spawn(move || {
+        coord_y.acquire_or_hold(
+            &pool_y_h,
+            64,
+            &RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap()),
+        )
+    });
+    let poll1_after = polls.wait_for_poll(1, Duration::from_secs(5));
+    assert_eq!(
+        poll1_after, 10,
+        "poll #1 must exclude needs_retry X (refreshed_at=1) and poll with Y's after=10"
+    );
+
+    // Gate 3: make Y ready at v11 and answer poll #1; Y releases promptly and X is skipped by
+    // `refresh_watched(Some(11))`.
+    let x_lookups_before_y_bump = x_lookups.load(Ordering::Acquire);
+    y_ready.store(true, Ordering::Release);
+    mock_version.store(11, Ordering::Release);
+    polls.answer_poll(1, 11);
+
+    let lease_y = hold_y
+        .join()
+        .expect("join Y hold thread")
+        .expect("Y hold must release after v11 bump");
+    assert_eq!(lease_y.addr(), backend_y_addr);
+    drop(lease_y);
+    if failed_at.elapsed() < Duration::from_millis(500) {
+        assert_eq!(
+            x_lookups.load(Ordering::Acquire),
+            x_lookups_before_y_bump,
+            "refresh_watched(Some(11)) must skip needs_retry X"
+        );
+    }
+    assert!(!wakeup.watcher().is_watching("svc-y"));
+    assert!(wakeup.watcher().is_watching("svc-x"));
+    wakeup.watcher().stop();
+}

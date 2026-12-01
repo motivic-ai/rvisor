@@ -1151,7 +1151,9 @@ struct WatcherState {
     stopped: bool,
     active_stream: Option<TcpStream>,
     active_poll_after: Option<u64>,
+    active_poll_deadline: Option<Instant>,
     restart_poll: bool,
+    next_retry_at: Option<Instant>,
     on_refresh: Option<DirectoryRefreshCallback>,
 }
 
@@ -1159,6 +1161,12 @@ impl WatcherState {
     fn request_poll_restart(&mut self) -> Option<TcpStream> {
         self.restart_poll = true;
         self.active_stream.take()
+    }
+
+    fn clear_retry_if_idle(&mut self) {
+        if !self.watched.values().any(|entry| entry.needs_retry) {
+            self.next_retry_at = None;
+        }
     }
 }
 
@@ -1193,7 +1201,9 @@ impl DirectoryVersionWatcher {
                     stopped: false,
                     active_stream: None,
                     active_poll_after: None,
+                    active_poll_deadline: None,
                     restart_poll: false,
+                    next_retry_at: None,
                     on_refresh: None,
                 }),
                 cv: Condvar::new(),
@@ -1243,6 +1253,9 @@ impl DirectoryVersionWatcher {
                     refreshed_at: None,
                     needs_retry: false,
                 });
+            if reset_entry {
+                st.clear_retry_if_idle();
+            }
             self.shared.cv.notify_all();
             if reset_entry && st.active_poll_after.is_some() {
                 st.request_poll_restart()
@@ -1331,7 +1344,7 @@ enum BackoffResult {
 
 enum WatcherStep {
     Stopped,
-    RetryNeedingRefresh,
+    RetryNeedingRefresh(Vec<String>),
     Poll { after: u64, poll_timeout: Duration },
 }
 
@@ -1342,6 +1355,7 @@ impl Drop for ActivePollGuard<'_> {
         let mut st = self.0.state.lock().unwrap();
         st.active_stream = None;
         st.active_poll_after = None;
+        st.active_poll_deadline = None;
     }
 }
 
@@ -1356,29 +1370,56 @@ fn watcher_loop(shared: Arc<WatcherShared>) {
                 }
                 let now = Instant::now();
                 st.watched.retain(|_, entry| entry.deadline > now);
-                if st.watched.values().any(|entry| entry.needs_retry) {
-                    break WatcherStep::RetryNeedingRefresh;
+                let any_needs_retry = st.watched.values().any(|entry| entry.needs_retry);
+                if !any_needs_retry {
+                    st.next_retry_at = None;
+                }
+                if any_needs_retry && st.next_retry_at.is_none_or(|retry_at| now >= retry_at) {
+                    st.next_retry_at = None;
+                    let to_retry: Vec<String> = st
+                        .watched
+                        .iter()
+                        .filter(|(_, entry)| entry.needs_retry)
+                        .map(|(service_id, _)| service_id.clone())
+                        .collect();
+                    break WatcherStep::RetryNeedingRefresh(to_retry);
                 }
                 let mut min_after: Option<u64> = None;
                 let mut max_deadline: Option<Instant> = None;
                 for entry in st.watched.values() {
-                    if let Some(ver) = entry.refreshed_at {
+                    if !entry.needs_retry
+                        && let Some(ver) = entry.refreshed_at
+                    {
                         min_after = Some(min_after.map_or(ver, |m| m.min(ver)));
                         max_deadline =
                             Some(max_deadline.map_or(entry.deadline, |m| m.max(entry.deadline)));
                     }
                 }
                 if let (Some(after), Some(latest_deadline)) = (min_after, max_deadline) {
-                    let remaining = latest_deadline.saturating_duration_since(now);
+                    let mut poll_timeout = latest_deadline
+                        .saturating_duration_since(now)
+                        .min(MAX_VERSION_POLL_TIMEOUT);
+                    if let Some(retry_at) = st.next_retry_at {
+                        let until_retry = retry_at
+                            .saturating_duration_since(now)
+                            .max(Duration::from_millis(1));
+                        poll_timeout = poll_timeout.min(until_retry);
+                    }
                     st.active_poll_after = Some(after);
+                    st.active_poll_deadline = Some(now + poll_timeout);
                     st.restart_poll = false;
                     break WatcherStep::Poll {
                         after,
-                        poll_timeout: remaining.min(MAX_VERSION_POLL_TIMEOUT),
+                        poll_timeout,
                     };
                 }
-                if let Some(earliest_deadline) = st.watched.values().map(|e| e.deadline).min() {
-                    let wait_for = earliest_deadline.saturating_duration_since(now);
+                let earliest_deadline = st.watched.values().map(|e| e.deadline).min();
+                let wake_at = match (st.next_retry_at, earliest_deadline) {
+                    (Some(r), Some(d)) => Some(r.min(d)),
+                    (r, d) => r.or(d),
+                };
+                if let Some(wake_at) = wake_at {
+                    let wait_for = wake_at.saturating_duration_since(now);
                     let (next, _) = shared.cv.wait_timeout(st, wait_for).unwrap();
                     st = next;
                 } else {
@@ -1389,31 +1430,12 @@ fn watcher_loop(shared: Arc<WatcherShared>) {
 
         match step {
             WatcherStep::Stopped => return,
-            WatcherStep::RetryNeedingRefresh => {
-                match wait_backoff(&shared, DEFAULT_VERSION_RETRY_AFTER) {
-                    BackoffResult::Stopped => return,
-                    BackoffResult::NoWatchesLeft => continue,
-                    BackoffResult::Ready => {
-                        let to_retry: Vec<String> = {
-                            let mut st = shared.state.lock().unwrap();
-                            if st.stopped {
-                                return;
-                            }
-                            let now = Instant::now();
-                            st.watched.retain(|_, entry| entry.deadline > now);
-                            st.watched
-                                .iter()
-                                .filter(|(_, entry)| entry.needs_retry)
-                                .map(|(service_id, _)| service_id.clone())
-                                .collect()
-                        };
-                        for service_id in to_retry {
-                            if shared.state.lock().unwrap().stopped {
-                                return;
-                            }
-                            refresh_one_service(&shared, &service_id);
-                        }
+            WatcherStep::RetryNeedingRefresh(to_retry) => {
+                for service_id in to_retry {
+                    if shared.state.lock().unwrap().stopped {
+                        return;
                     }
+                    refresh_one_service(&shared, &service_id);
                 }
             }
             WatcherStep::Poll {
@@ -1579,11 +1601,14 @@ fn refresh_watched(shared: &WatcherShared, older_than: Option<u64>) {
         }
         let now = Instant::now();
         st.watched.retain(|_, entry| entry.deadline > now);
+        if older_than.is_none() {
+            st.next_retry_at = None;
+        }
         st.watched
             .iter()
             .filter(|(_, entry)| match older_than {
                 None => true,
-                Some(v) => entry.refreshed_at.is_none_or(|r| r < v),
+                Some(v) => !entry.needs_retry && entry.refreshed_at.is_none_or(|r| r < v),
             })
             .map(|(service_id, _)| service_id.clone())
             .collect()
@@ -1624,6 +1649,7 @@ fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
         let mut stream_to_abort = None;
         if ready {
             st.watched.remove(service_id);
+            st.clear_retry_if_idle();
             shared.cv.notify_all();
         } else if let Some(entry) = st.watched.get_mut(service_id) {
             if all_definitive {
@@ -1632,12 +1658,21 @@ fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
                     .refreshed_at
                     .map_or(ver_before, |prev| prev.max(ver_before));
                 entry.refreshed_at = Some(new_ver);
+                st.clear_retry_if_idle();
                 if st.active_poll_after.is_some_and(|active| new_ver < active) {
                     stream_to_abort = st.request_poll_restart();
                 }
             } else {
                 entry.needs_retry = true;
-                if st.active_poll_after.is_some() {
+                let first_retry = st.next_retry_at.is_none();
+                let retry_at = *st
+                    .next_retry_at
+                    .get_or_insert_with(|| Instant::now() + DEFAULT_VERSION_RETRY_AFTER);
+                if first_retry
+                    && st
+                        .active_poll_deadline
+                        .is_some_and(|poll_deadline| poll_deadline > retry_at)
+                {
                     stream_to_abort = st.request_poll_restart();
                 }
             }
