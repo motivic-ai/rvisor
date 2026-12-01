@@ -310,6 +310,10 @@ pub enum Error {
         /// Repeated SPI number.
         spi: u32,
     },
+    /// Operation was refused because the machine has already ended.
+    MachineEnded,
+    /// Operation requires the machine to be paused.
+    NotPaused,
 }
 
 impl fmt::Display for Error {
@@ -517,6 +521,8 @@ impl fmt::Display for Error {
             Self::DuplicateVirtioDeviceSpi { spi } => {
                 write!(f, "duplicate virtio-mmio SPI {spi}")
             }
+            Self::MachineEnded => write!(f, "machine has already ended"),
+            Self::NotPaused => write!(f, "machine is not paused"),
         }
     }
 }
