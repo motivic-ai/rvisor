@@ -204,6 +204,7 @@ impl VolumeClientError {
             | Self::InvalidHandle(_)
             | Self::BlobIo(_)
             | Self::ExternalPinMismatch(_)
+            | Self::InconsistentState(_)
             | Self::NotLeader(_) => false,
         }
     }
