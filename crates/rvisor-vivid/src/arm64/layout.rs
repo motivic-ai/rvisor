@@ -39,8 +39,8 @@ pub const MAX_VIRTIO_DEVICES: u32 = 32; // chosen here
 pub const VIRTIO_MMIO_WINDOW_END: u64 =
     VIRTIO_MMIO_BASE.raw() + MAX_VIRTIO_DEVICES as u64 * VIRTIO_MMIO_SIZE;
 
-/// Exclusive upper bound on architectural GICv3 SPI numbers (INTID 32..=1019).
-pub const GIC_MAX_SPI: u32 = 988; // ARM GICv3 Architecture Specification §2.2.1 (1020 - 32)
+/// Number of SPIs the platform crate's vGICv3 has; every device SPI is below it.
+pub const VGIC_SPI_COUNT: u32 = 96; // rvisor-kernel-platform src/kvm/arm64/machine.rs (SPI_COUNT)
 
 /// Guest physical base address of the single contiguous guest RAM region (1 GiB).
 pub const RAM_BASE: GuestAddress = GuestAddress(0x4000_0000); // chosen here
@@ -81,7 +81,7 @@ const _: () = {
     assert!(RAM_BASE.raw() + MIN_RAM_BYTES <= IPA_LIMIT);
 
     assert!(UART_SPI < VIRTIO_MMIO_FIRST_SPI);
-    assert!(VIRTIO_MMIO_FIRST_SPI + MAX_VIRTIO_DEVICES <= GIC_MAX_SPI);
+    assert!(VIRTIO_MMIO_FIRST_SPI + MAX_VIRTIO_DEVICES <= VGIC_SPI_COUNT);
 };
 
 /// Returns the guest physical base address of virtio-mmio device `index`, or `None` when

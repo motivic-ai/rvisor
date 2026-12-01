@@ -231,8 +231,9 @@ mod tests {
         let image_size = 150_000u64; // tail > COPY_BUF_SIZE
 
         let start = RAM_BASE.raw() + text_offset;
-        let dirty = vec![0x5au8; image_size as usize];
-        mem.write(GuestAddress(start), &dirty).expect("pre-dirty");
+        let dirty = vec![0x5au8; image_size as usize + 2];
+        mem.write(GuestAddress(start - 1), &dirty)
+            .expect("pre-dirty");
 
         // Non-zero flags bits outside bit 0 (4K pages + place anywhere) must be accepted.
         let img = build_image(text_offset, image_size, 0x0a, file_len);
@@ -255,6 +256,12 @@ mod tests {
         mem.read(GuestAddress(start + file_len as u64), &mut got_tail)
             .expect("read tail");
         assert!(got_tail.iter().all(|&b| b == 0));
+
+        for guard in [start - 1, start + image_size] {
+            let mut b = [0u8; 1];
+            mem.read(GuestAddress(guard), &mut b).expect("read guard");
+            assert_eq!(b, [0x5a]);
+        }
 
         // text_offset == 0 and file_len == image_size also succeed.
         let exact = build_image(0, 64, 0, 64);

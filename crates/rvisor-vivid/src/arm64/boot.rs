@@ -2,9 +2,9 @@
 
 use crate::arm64::fdt::FdtWriter;
 use crate::arm64::layout::{
-    CMDLINE_MAX_SIZE, GIC_DIST_ADDR, GIC_DIST_SIZE, GIC_MAX_SPI, GIC_REDIST_ADDR,
-    GIC_REDIST_STRIDE, MAX_VCPUS, RAM_ALIGN, RAM_BASE, UART_ADDR, UART_SIZE, UART_SPI,
-    VIRTIO_MMIO_BASE, VIRTIO_MMIO_SIZE, VIRTIO_MMIO_WINDOW_END, ram_regions,
+    CMDLINE_MAX_SIZE, GIC_DIST_ADDR, GIC_DIST_SIZE, GIC_REDIST_ADDR, GIC_REDIST_STRIDE, MAX_VCPUS,
+    RAM_ALIGN, RAM_BASE, UART_ADDR, UART_SIZE, UART_SPI, VGIC_SPI_COUNT, VIRTIO_MMIO_BASE,
+    VIRTIO_MMIO_SIZE, VIRTIO_MMIO_WINDOW_END, ram_regions,
 };
 use crate::error::Error;
 use crate::loader::LoadedKernel;
@@ -82,7 +82,7 @@ fn validate_and_sort_virtio(
         {
             return Err(Error::InvalidVirtioDeviceAddress { addr: base });
         }
-        if spi >= GIC_MAX_SPI || (serial && spi == UART_SPI) {
+        if spi >= VGIC_SPI_COUNT || (serial && spi == UART_SPI) {
             return Err(Error::InvalidVirtioDeviceSpi { spi });
         }
         for &(seen_base, seen_spi) in &sorted {
@@ -351,7 +351,9 @@ mod tests {
     use rvisor_kernel_platform::{BackingRegistry, GuestRam, LinuxHost};
 
     use crate::arm64::fdt::test_reader::{ParsedFdt, parse_fdt};
-    use crate::arm64::layout::{MIN_RAM_BYTES, virtio_mmio_addr, virtio_mmio_spi};
+    use crate::arm64::layout::{
+        MAX_VIRTIO_DEVICES, MIN_RAM_BYTES, virtio_mmio_addr, virtio_mmio_spi,
+    };
 
     fn alloc_ram(bytes: usize) -> Arc<GuestRam> {
         let registry = Arc::new(BackingRegistry::new());
@@ -620,6 +622,45 @@ mod tests {
     }
 
     #[test]
+    fn largest_configuration_fits_and_boot_cpu_is_the_first_mpidr() {
+        let mem = make_ram(8 * 1024 * 1024);
+        let mpidrs: Vec<u64> = (1..=MAX_VCPUS as u64).collect();
+        let devices: Vec<(u64, u32)> = (0..MAX_VIRTIO_DEVICES)
+            .map(|i| {
+                (
+                    virtio_mmio_addr(i).unwrap().raw(),
+                    virtio_mmio_spi(i).unwrap(),
+                )
+            })
+            .collect();
+        let cmdline = "c".repeat(CMDLINE_MAX_SIZE - 1);
+        let entry = write_boot_data(
+            &mem,
+            &BootConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                mpidrs: &mpidrs,
+                cmdline: &cmdline,
+                kernel: sample_kernel(),
+                virtio_devices: &devices,
+                serial: true,
+            },
+        )
+        .expect("write_boot_data");
+
+        let fdt = read_dtb(&mem, entry.x0);
+        assert_eq!(fdt.header.boot_cpuid_phys, 1);
+        let cpus = fdt.root.child("cpus").expect("cpus");
+        assert_eq!(cpus.child_names().len(), MAX_VCPUS as usize);
+        let virtio_nodes = fdt
+            .root
+            .child_names()
+            .iter()
+            .filter(|n| n.starts_with("virtio_mmio@"))
+            .count();
+        assert_eq!(virtio_nodes, MAX_VIRTIO_DEVICES as usize);
+    }
+
+    #[test]
     fn validation_failures_leave_ram_untouched() {
         let mem = make_ram(8 * 1024 * 1024);
         let dtb_slot = GuestAddress(RAM_BASE.raw() + DTB_ALIGN);
@@ -876,11 +917,13 @@ mod tests {
                     mpidrs: &[0],
                     cmdline: "",
                     kernel,
-                    virtio_devices: &[(d0, GIC_MAX_SPI)],
+                    virtio_devices: &[(d0, VGIC_SPI_COUNT)],
                     serial: false,
                 }
             ),
-            Err(Error::InvalidVirtioDeviceSpi { spi: GIC_MAX_SPI })
+            Err(Error::InvalidVirtioDeviceSpi {
+                spi: VGIC_SPI_COUNT
+            })
         );
         check_untouched();
 
@@ -915,6 +958,35 @@ mod tests {
             Err(Error::DuplicateVirtioDeviceSpi { spi: 5 })
         );
         check_untouched();
+
+        // Entry outside the kernel, and a kernel past the end of configured RAM.
+        for (entry, end, outside_ram) in [
+            (RAM_BASE.raw() - 4, RAM_BASE.raw() + 0x1000, false),
+            (RAM_BASE.raw() + 0x1000, RAM_BASE.raw() + 0x1000, false),
+            (RAM_BASE.raw(), RAM_BASE.raw() + MIN_RAM_BYTES + 1, true),
+        ] {
+            let res = write_boot_data(
+                &mem,
+                &BootConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    mpidrs: &[0],
+                    cmdline: "",
+                    kernel: LoadedKernel {
+                        entry: GuestAddress(entry),
+                        start: RAM_BASE,
+                        end: GuestAddress(end),
+                    },
+                    virtio_devices: &[],
+                    serial: true,
+                },
+            );
+            if outside_ram {
+                assert!(matches!(res, Err(Error::KernelOutsideRam { .. })));
+            } else {
+                assert!(matches!(res, Err(Error::InvalidKernelRange { .. })));
+            }
+            check_untouched();
+        }
 
         // No room for DTB after kernel inside configured RAM.
         let ram_end_kernel = LoadedKernel {

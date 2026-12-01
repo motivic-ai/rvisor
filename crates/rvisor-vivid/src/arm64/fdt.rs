@@ -779,5 +779,16 @@ mod tests {
         prop_cap.end_node().expect("end root still works");
         let blob = prop_cap.finish(0).expect("finish after rejected prop");
         assert_eq!(blob.len(), 72);
+
+        // A rejected child leaves the parent able to take properties.
+        let mut child_cap = FdtWriter::new(100);
+        child_cap.begin_node("").expect("root");
+        assert!(matches!(
+            child_cap.begin_node("a-child-name-too-long-for-the-cap"),
+            Err(Error::FdtTooLarge { max: 100, .. })
+        ));
+        child_cap
+            .prop_empty("p")
+            .expect("property after rejected child");
     }
 }
