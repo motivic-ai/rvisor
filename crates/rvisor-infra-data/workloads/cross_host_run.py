@@ -244,7 +244,7 @@ def run(args: argparse.Namespace, nodes: list[tuple[str, str]], started: list[tu
     while (client := state(args.client, client_dir, "", must_run=False))["alive"]:
         if time.monotonic() > deadline:
             raise Failed("the workload run did not finish")
-        time.sleep(5.0)
+        time.sleep(2.0)
     status = client["exit"]
     stdout = remote(args.client, op="read", path=f"{client_dir}/stdout.log")
     stderr = remote(args.client, op="read", path=f"{client_dir}/stderr.log")
