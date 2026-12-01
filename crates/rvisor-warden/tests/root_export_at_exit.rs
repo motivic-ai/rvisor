@@ -434,6 +434,7 @@ fn root_export_control_socket_writes_before_exit_journal_and_exited() {
         argv: vec!["/bin/probe".into(), "mutate".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("put cold boot spec");
 
@@ -1083,6 +1084,7 @@ fn root_export_control_socket_export_blob_dir_isolates_writes() {
         argv: vec!["/bin/probe".into(), "mutate".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = base_store
         .put_cold_boot_spec(&spec)
