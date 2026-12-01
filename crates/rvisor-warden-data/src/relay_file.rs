@@ -43,8 +43,14 @@ use rvisor_kernel_task::TaskTables;
 
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
+use super::guardian::LeaseGuardian;
 use super::guest_file::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, MAX_CONNS};
-use super::proto::{DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MAX_NAME_LEN, SeekTarget};
+use super::proto::{
+    DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MAX_NAME_LEN, RVDR_HEADER_LEN, SeekTarget,
+};
+use super::scope::{
+    DataScope, ScopeState, UpstreamFrameFilter, is_guest_opcode, is_object_prefixed_opcode,
+};
 
 /// Fixed `RVDT` v1 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
@@ -94,6 +100,13 @@ const OP_QUEUE_GET: u16 = 0x0202;
 const OP_QUEUE_ACK: u16 = 0x0203;
 const OP_QUEUE_NACK: u16 = 0x0204;
 
+/// High-bit disjoint namespace for worker-local shared-memory guest object IDs so they never
+/// collide with upstream `rvisor-infra-data` object IDs (`1, 2, 3, ...`).
+const LOCAL_OBJECT_ID_BIT: u64 = 1u64 << 62;
+const LOCAL_OBJECT_ID_BASE: u64 = LOCAL_OBJECT_ID_BIT + 1;
+/// `RVDR` `UpstreamRelay` wire overhead (`RVDR_HEADER_LEN` + `object_id: u64` + `len: u32`).
+const RVDR_UPSTREAM_OVERHEAD: usize = RVDR_HEADER_LEN + 8 + 4;
+
 // `RVDT` v1 `ObjectKind` discriminants.
 const OBJECT_KIND_RING: u8 = 1;
 const OBJECT_KIND_QUEUE: u8 = 2;
@@ -139,7 +152,7 @@ struct ObjectRegistry {
 impl ObjectRegistry {
     fn new() -> Self {
         Self {
-            next_guest_id: 1,
+            next_guest_id: LOCAL_OBJECT_ID_BASE,
             by_guest_id: HashMap::new(),
             by_key: HashMap::new(),
         }
@@ -153,6 +166,7 @@ impl ObjectRegistry {
 
 #[derive(Copy, Clone, Debug)]
 struct ParsedHeader {
+    raw_hdr: [u8; FRAME_HEADER_LEN],
     flags: u16,
     opcode: u16,
     stream_id: u64,
@@ -503,7 +517,7 @@ impl RelayConn {
         let mut notify_events = PollEvents::EMPTY;
         let res = {
             let mut st = self.state();
-            if st.detached || matches!(st.tx, TxPhase::Poisoned) {
+            if st.detached || matches!(st.tx, TxPhase::Poisoned) || shared.is_guardian_frozen() {
                 return Err(Errno::EPIPE);
             }
             let mut consumed = 0usize;
@@ -632,15 +646,15 @@ impl RelayConn {
                             continue;
                         }
 
-                        // Reject unsupported/admin opcodes before allocating payload memory.
-                        if !is_supported_relay_opcode(opcode) {
+                        // Reject admin/internal/unknown opcodes before allocating payload memory.
+                        if !is_guest_opcode(opcode) {
                             let mut reply = Vec::new();
                             append_error_frame(
                                 &mut reply,
                                 opcode,
                                 stream_id,
                                 STATUS_UNAUTHORIZED,
-                                "opcode is not permitted on worker-local shared-memory data path",
+                                "opcode is not permitted in sandbox scope",
                             );
                             if payload_len == 0 {
                                 st.rx.extend_from_slice(&reply);
@@ -655,6 +669,7 @@ impl RelayConn {
                         }
 
                         let hdr = ParsedHeader {
+                            raw_hdr,
                             flags,
                             opcode,
                             stream_id,
@@ -716,28 +731,14 @@ impl RelayConn {
     }
 }
 
-const fn is_supported_relay_opcode(op: u16) -> bool {
-    matches!(
-        op,
-        OP_HELLO
-            | OP_PING
-            | OP_CREATE_OR_OPEN
-            | OP_RING_APPEND
-            | OP_RING_FETCH
-            | OP_RING_SEEK
-            | OP_QUEUE_PUT
-            | OP_QUEUE_GET
-            | OP_QUEUE_ACK
-            | OP_QUEUE_NACK
-    )
-}
-
 struct RelayShared {
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
     relay_sock: PathBuf,
     sandbox_id: u64,
-    namespace: Option<String>,
+    /// Optional per-sandbox isolation scope (pinned namespace, upstream object/session grants,
+    /// and optional `LeaseGuardian`). Present whenever `namespace` or a `DataScope` is configured.
+    scope: Option<Arc<ScopeState>>,
     conns: RwLock<HashMap<u64, Arc<RelayConn>>>,
     /// Number of open FDs currently holding a live `WardenDataClient` (`st.client.is_some()`).
     active_conns: AtomicUsize,
@@ -753,6 +754,20 @@ struct RelayShared {
 }
 
 impl RelayShared {
+    #[inline]
+    const fn is_local_object(object_id: u64) -> bool {
+        object_id >= LOCAL_OBJECT_ID_BASE
+    }
+
+    #[inline]
+    fn namespace(&self) -> Option<&str> {
+        self.scope.as_ref().map(|s| s.namespace())
+    }
+
+    #[inline]
+    fn is_guardian_frozen(&self) -> bool {
+        self.scope.as_ref().is_some_and(|s| s.is_guardian_frozen())
+    }
     fn conn(&self, id: u64) -> Option<Arc<RelayConn>> {
         self.conns
             .read()
@@ -821,18 +836,24 @@ impl RelayShared {
         if reg.by_guest_id.len() >= MAX_TRACKED_ENTRIES {
             return Err("sandbox tracked object limit reached");
         }
-        let guest_id =
-            if initial_daemon_id != 0 && !reg.by_guest_id.contains_key(&initial_daemon_id) {
-                reg.next_guest_id = reg.next_guest_id.max(initial_daemon_id.saturating_add(1));
-                initial_daemon_id
-            } else {
-                while reg.by_guest_id.contains_key(&reg.next_guest_id) {
-                    reg.next_guest_id = reg.next_guest_id.saturating_add(1);
-                }
-                let id = reg.next_guest_id;
+        let preferred_id = if initial_daemon_id != 0 && initial_daemon_id < LOCAL_OBJECT_ID_BIT {
+            LOCAL_OBJECT_ID_BIT | initial_daemon_id
+        } else {
+            0
+        };
+        let guest_id = if preferred_id >= LOCAL_OBJECT_ID_BASE
+            && !reg.by_guest_id.contains_key(&preferred_id)
+        {
+            reg.next_guest_id = reg.next_guest_id.max(preferred_id.saturating_add(1));
+            preferred_id
+        } else {
+            while reg.by_guest_id.contains_key(&reg.next_guest_id) {
                 reg.next_guest_id = reg.next_guest_id.saturating_add(1);
-                id
-            };
+            }
+            let id = reg.next_guest_id;
+            reg.next_guest_id = reg.next_guest_id.saturating_add(1);
+            id
+        };
         reg.by_key.insert(key, guest_id);
         reg.by_guest_id.insert(guest_id, spec);
         Ok((guest_id, true))
@@ -902,6 +923,9 @@ impl RelayShared {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if let Some(ref scope) = self.scope {
+            scope.clear_grants();
+        }
     }
 }
 
@@ -926,6 +950,31 @@ impl WorkerRelayDataFile {
         namespace: Option<String>,
     ) -> Result<Arc<Self>, Errno> {
         let file = Self::new(vfs, relay_sock, sandbox_id, namespace);
+        Self::register_in_vfs(vfs, thread, fs_ctx, dir, file)
+    }
+
+    /// Create and install a scoped `/run/rvisor/data` (or `<dir>/data`) in `vfs` with an explicit
+    /// [`DataScope`] (including optional pre-authorized objects and [`LeaseGuardian`]).
+    pub fn install_scoped(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dir: &[u8],
+        relay_sock: impl Into<PathBuf>,
+        sandbox_id: u64,
+        scope: DataScope,
+    ) -> Result<Arc<Self>, Errno> {
+        let file = Self::new_scoped(vfs, relay_sock, sandbox_id, scope);
+        Self::register_in_vfs(vfs, thread, fs_ctx, dir, file)
+    }
+
+    fn register_in_vfs(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_ctx: Handle<FsContext>,
+        dir: &[u8],
+        file: Arc<Self>,
+    ) -> Result<Arc<Self>, Errno> {
         vfs.register_file_ops(DATA_FILE_KIND, Arc::clone(&file) as Arc<dyn FileOps>);
 
         let mut prefix = Vec::with_capacity(dir.len());
@@ -956,13 +1005,38 @@ impl WorkerRelayDataFile {
         sandbox_id: u64,
         namespace: Option<String>,
     ) -> Arc<Self> {
-        let relay_sock = relay_sock.into();
+        let scope = namespace.map(|ns| ScopeState::new(DataScope::new(ns)));
+        Self::build(vfs, relay_sock.into(), sandbox_id, scope)
+    }
+
+    /// Construct a scoped [`WorkerRelayDataFile`] with an explicit [`DataScope`] (including
+    /// optional [`LeaseGuardian`] and pre-authorized upstream object IDs).
+    pub fn new_scoped(
+        vfs: &Vfs,
+        relay_sock: impl Into<PathBuf>,
+        sandbox_id: u64,
+        scope: DataScope,
+    ) -> Arc<Self> {
+        Self::build(
+            vfs,
+            relay_sock.into(),
+            sandbox_id,
+            Some(ScopeState::new(scope)),
+        )
+    }
+
+    fn build(
+        vfs: &Vfs,
+        relay_sock: PathBuf,
+        sandbox_id: u64,
+        scope: Option<Arc<ScopeState>>,
+    ) -> Arc<Self> {
         let shared = Arc::new(RelayShared {
             tasks: Arc::clone(vfs.tasks()),
             epoll: Arc::clone(vfs.epoll_registry()),
             relay_sock: relay_sock.clone(),
             sandbox_id,
-            namespace,
+            scope,
             conns: RwLock::new(HashMap::new()),
             active_conns: AtomicUsize::new(0),
             reserved_conns: AtomicUsize::new(0),
@@ -1005,7 +1079,21 @@ impl WorkerRelayDataFile {
 
     /// Pinned namespace, if configured.
     pub fn namespace(&self) -> Option<&str> {
-        self.shared.namespace.as_deref()
+        self.shared.namespace()
+    }
+
+    /// Attached [`LeaseGuardian`] when scoped with a guardian, or `None` otherwise.
+    pub fn guardian(&self) -> Option<&Arc<LeaseGuardian>> {
+        self.shared.scope.as_ref().and_then(|s| s.guardian())
+    }
+
+    /// Current `(allowed_objects, allowed_sessions)` upstream scope grant counts, or `(0, 0)` if
+    /// unscoped.
+    pub fn scope_grant_counts(&self) -> (usize, usize) {
+        self.shared
+            .scope
+            .as_ref()
+            .map_or((0, 0), |s| s.grant_counts())
     }
 
     /// Detach every open `/run/rvisor/data` shared-memory session and wipe all tracked object
@@ -1087,7 +1175,7 @@ impl WorkerRelayDataFile {
         new_sandbox_id: u64,
         new_namespace: Option<String>,
     ) -> Arc<Self> {
-        let namespace = new_namespace.or_else(|| self.shared.namespace.clone());
+        let namespace = new_namespace.or_else(|| self.namespace().map(str::to_owned));
         Self::new(vfs, self.relay_sock.clone(), new_sandbox_id, namespace)
     }
 
@@ -1176,6 +1264,12 @@ fn warden_err_to_errno(err: WardenDataError) -> Errno {
 // RVDT v1 Frame Dispatch -> WardenDataClient (RingPair shared memory)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn peek_leading_object_id(payload: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = payload.get(0..8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 fn dispatch_frame(
     st: &mut RelayConnState,
     shared: &RelayShared,
@@ -1183,26 +1277,151 @@ fn dispatch_frame(
     payload: &[u8],
 ) {
     let op = hdr.opcode;
-    let sid = hdr.stream_id;
 
     match op {
         OP_HELLO => handle_hello(st, shared, hdr, payload),
         OP_PING => handle_ping(st, shared, hdr, payload),
         OP_CREATE_OR_OPEN => handle_create_or_open(st, shared, hdr, payload),
-        OP_RING_APPEND => handle_ring_append(st, shared, hdr, payload),
-        OP_RING_FETCH => handle_ring_fetch(st, shared, hdr, payload),
-        OP_RING_SEEK => handle_ring_seek(st, shared, hdr, payload),
-        OP_QUEUE_PUT => handle_queue_put(st, shared, hdr, payload),
-        OP_QUEUE_GET => handle_queue_get(st, shared, hdr, payload),
-        OP_QUEUE_ACK => handle_queue_ack(st, shared, hdr, payload),
-        OP_QUEUE_NACK => handle_queue_nack(st, shared, hdr, payload),
-        _ => st.push_error_frame(
-            op,
-            sid,
-            STATUS_UNAUTHORIZED,
-            "opcode is not permitted on worker-local shared-memory data path",
-        ),
+        OP_RING_APPEND => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_ring_append(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_RING_FETCH => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_ring_fetch(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_RING_SEEK => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_ring_seek(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_QUEUE_PUT => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_queue_put(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_QUEUE_GET => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_queue_get(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_QUEUE_ACK => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_queue_ack(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        OP_QUEUE_NACK => {
+            if peek_leading_object_id(payload).is_some_and(RelayShared::is_local_object) {
+                handle_queue_nack(st, shared, hdr, payload);
+            } else {
+                handle_upstream_relay(st, shared, hdr, payload);
+            }
+        }
+        _ => handle_upstream_relay(st, shared, hdr, payload),
     }
+}
+
+fn validate_upstream_reply(reply: &[u8]) -> bool {
+    if reply.len() < FRAME_HEADER_LEN {
+        return false;
+    }
+    if reply[0..4] != DATA_FRAME_MAGIC {
+        return false;
+    }
+    let version = u16::from_le_bytes([reply[4], reply[5]]);
+    let flags = u16::from_le_bytes([reply[6], reply[7]]);
+    let payload_len = u32::from_le_bytes([reply[20], reply[21], reply[22], reply[23]]) as usize;
+    version == DATA_PROTO_VERSION
+        && (flags & FLAG_RESPONSE) != 0
+        && FRAME_HEADER_LEN.checked_add(payload_len) == Some(reply.len())
+}
+
+fn handle_upstream_relay(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    payload: &[u8],
+) {
+    let mut raw_frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    raw_frame.extend_from_slice(&hdr.raw_hdr);
+    raw_frame.extend_from_slice(payload);
+
+    let (target_object_id, scope_action) = if let Some(ref scope) = shared.scope {
+        match UpstreamFrameFilter::check_upstream_request(scope, &raw_frame) {
+            Ok(action) => (action.target_object_id, Some(action)),
+            Err(err_frame) => {
+                st.rx.extend_from_slice(&err_frame);
+                return;
+            }
+        }
+    } else {
+        let oid = if is_object_prefixed_opcode(hdr.opcode) {
+            peek_leading_object_id(payload).unwrap_or(0)
+        } else {
+            0
+        };
+        (oid, None)
+    };
+
+    if let Err(err) = st.ensure_connected(shared) {
+        handle_client_error(st, shared, hdr, err);
+        return;
+    }
+    let Some(client) = st.client.as_mut() else {
+        st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, "closed");
+        return;
+    };
+
+    let worker_max = client.worker_max_msg_len() as usize;
+    if worker_max > 0 && raw_frame.len().saturating_add(RVDR_UPSTREAM_OVERHEAD) > worker_max {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            &format!(
+                "upstream RVDT frame ({} bytes) exceeds shared-memory ring max message size ({worker_max} bytes)",
+                raw_frame.len()
+            ),
+        );
+        return;
+    }
+
+    let reply = match client.upstream_relay(target_object_id, &raw_frame) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            handle_client_error(st, shared, hdr, err);
+            return;
+        }
+    };
+
+    if !validate_upstream_reply(&reply) {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INTERNAL_ERROR,
+            "malformed RVDT reply frame from upstream relay",
+        );
+        return;
+    }
+
+    if let (Some(scope), Some(action)) = (&shared.scope, scope_action) {
+        UpstreamFrameFilter::observe_upstream_reply(scope, action, &reply);
+    }
+    st.rx.extend_from_slice(&reply);
 }
 
 fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader, payload: &[u8]) {
@@ -1298,6 +1517,7 @@ struct CreateOrOpenParsed<'a> {
     kind: u8,
     namespace: &'a str,
     name: &'a str,
+    session_id: u64,
     consistency: u8,
     durable_default: bool,
     capacity: u64,
@@ -1326,22 +1546,12 @@ fn handle_create_or_open(
     hdr: ParsedHeader,
     payload: &[u8],
 ) {
-    if (hdr.flags & FLAG_DURABLE) != 0 {
-        st.push_error_frame(
-            hdr.opcode,
-            hdr.stream_id,
-            STATUS_INVALID_ARGUMENT,
-            "FLAG_DURABLE is not supported on worker-local shared-memory fast path",
-        );
-        return;
-    }
-
     let mut r = RvdtReader::new(payload);
     let parsed: WireResult<CreateOrOpenParsed<'_>> = (|| {
         let kind = r.get_u8()?;
         let namespace = r.get_str()?;
         let name = r.get_str()?;
-        let _session_id = r.get_u64()?;
+        let session_id = r.get_u64()?;
         let consistency = r.get_u8()?;
         let durable_default = r.get_bool_u8("durable_default")?;
         let capacity = r.get_u64()?;
@@ -1356,6 +1566,7 @@ fn handle_create_or_open(
             kind,
             namespace,
             name,
+            session_id,
             consistency,
             durable_default,
             capacity,
@@ -1367,6 +1578,7 @@ fn handle_create_or_open(
         kind,
         namespace,
         name,
+        session_id,
         consistency,
         durable_default,
         capacity,
@@ -1379,7 +1591,21 @@ fn handle_create_or_open(
         }
     };
 
-    if let Some(ref pinned_ns) = shared.namespace
+    // Route regional / stateful / durable / global / unnamed / session-scoped objects through
+    // the upstream relay (`WorkerDataDaemon` -> `SocketDataUpstreamRelay` -> `rvisor-infra-data`),
+    // keeping local ephemeral named Ring/Queue on the zero-hop shared-memory fast path.
+    let use_local_shm = (hdr.flags & FLAG_DURABLE) == 0
+        && matches!(kind, OBJECT_KIND_RING | OBJECT_KIND_QUEUE)
+        && !durable_default
+        && consistency == 0
+        && !name.is_empty()
+        && session_id == 0;
+    if !use_local_shm {
+        handle_upstream_relay(st, shared, hdr, payload);
+        return;
+    }
+
+    if let Some(pinned_ns) = shared.namespace()
         && namespace != pinned_ns
     {
         st.push_error_frame(
@@ -1387,36 +1613,6 @@ fn handle_create_or_open(
             hdr.stream_id,
             STATUS_UNAUTHORIZED,
             &format!("namespace '{namespace}' is not authorized for this sandbox"),
-        );
-        return;
-    }
-
-    if durable_default {
-        st.push_error_frame(
-            hdr.opcode,
-            hdr.stream_id,
-            STATUS_INVALID_ARGUMENT,
-            "durable_default=true is not supported on worker-local shared-memory fast path",
-        );
-        return;
-    }
-
-    if consistency != 0 {
-        st.push_error_frame(
-            hdr.opcode,
-            hdr.stream_id,
-            STATUS_INVALID_ARGUMENT,
-            "only Regional (0) consistency is supported on worker-local shared-memory fast path",
-        );
-        return;
-    }
-
-    if name.is_empty() {
-        st.push_error_frame(
-            hdr.opcode,
-            hdr.stream_id,
-            STATUS_INVALID_ARGUMENT,
-            "unnamed/ephemeral objects are not supported on worker-local shared-memory fast path",
         );
         return;
     }
@@ -1447,17 +1643,7 @@ fn handle_create_or_open(
     let local_kind = match kind {
         OBJECT_KIND_RING => LocalObjectKind::Ring,
         OBJECT_KIND_QUEUE => LocalObjectKind::Queue,
-        other => {
-            st.push_error_frame(
-                hdr.opcode,
-                hdr.stream_id,
-                STATUS_INVALID_ARGUMENT,
-                &format!(
-                    "object kind {other} is not supported on worker-local shared-memory fast path (supported: Ring=1, Queue=2)"
-                ),
-            );
-            return;
-        }
+        _ => unreachable!("filtered by use_local_shm"),
     };
 
     if let Err(err) = st.ensure_connected(shared) {
@@ -2192,6 +2378,14 @@ fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenData
                 STATUS_INVALID_ARGUMENT,
                 &format!("message length {len} exceeds shared-memory ring max {max}"),
             );
+        }
+        WardenDataError::UpstreamUnavailable(msg) => {
+            let status = if msg.contains("no upstream data relay backend is configured") {
+                STATUS_INVALID_ARGUMENT
+            } else {
+                STATUS_INTERNAL_ERROR
+            };
+            st.push_error_frame(hdr.opcode, hdr.stream_id, status, &msg);
         }
         WardenDataError::TimedOut => {
             st.push_error_frame(
