@@ -2079,8 +2079,9 @@ class Review2RegressionTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("k:0:0", buf_err.getvalue())
 
-    def test_ring_seek_past_max_acked_and_ambiguous_drain_are_legal(self) -> None:
-        # All acked appends (0..4) fell out of retention before seek_earliest -> 6: excused.
+    def test_ring_seek_past_max_acked_is_a_drop_and_ambiguous_drain_is_legal(self) -> None:
+        # A ring never empties once appended to, so a drained reader that sought past every
+        # acknowledged append and then read nothing has lost them all.
         for mode in ("client", "server"):
             b = _PairBuilder()
             recs: list[dict] = []
@@ -2112,7 +2113,9 @@ class Review2RegressionTests(unittest.TestCase):
                 )
             )
             summary = check_history_records(recs)
-            self.assertTrue(summary["ok"], msg=f"mode={mode}: {json.dumps(summary, indent=2)}")
+            self.assertIn(
+                "ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT), msg=f"mode={mode}"
+            )
 
         # Ambiguous final drain read is not checked for dropped appends.
         b = _PairBuilder()
@@ -2192,6 +2195,153 @@ class Review2RegressionTests(unittest.TestCase):
         s_bad_neg = check_history_records(bad_neg_mono)
         self.assertFalse(s_bad_neg["ok"])
         self.assertIn("counter_non_monotonic_add", _violation_kinds(s_bad_neg, WORKLOAD_COUNTER_CONTEND))
+
+
+class Review3RegressionTests(unittest.TestCase):
+    """Cases from the third review of the ring, counter and dict rules."""
+
+    @staticmethod
+    def _append(b: _PairBuilder, client: str, i: int, seq: int, outcome: str = OUTCOME_OK) -> list[dict]:
+        item = f"{client}:{i}"
+        value = seq if outcome == OUTCOME_OK else None
+        return b.op(WORKLOAD_RING_FANOUT, client, "append", item, value, outcome, start_value=item)
+
+    @staticmethod
+    def _read(b: _PairBuilder, value: object, mode: str, *, drain: bool = False, outcome: str = OUTCOME_OK) -> list[dict]:
+        meta: dict = {"cursor_mode": mode}
+        if drain:
+            meta["drain"] = True
+        return b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", value, outcome, start_meta=meta)
+
+    def test_ring_ambiguous_appends_evicting_every_acked_append_is_legal(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *self._append(b, "a0", 0, 0),
+            *self._append(b, "a0", 1, 1),
+            *self._append(b, "a0", 2, 0, OUTCOME_AMBIGUOUS),
+            *self._append(b, "a0", 3, 0, OUTCOME_AMBIGUOUS),
+            *self._read(b, [[0, "a0:0"]], "client"),
+            *self._read(b, {"lagged": True, "requested_seq": 1, "earliest_seq": 2, "tail_seq": 4}, "client"),
+            *b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 2, OUTCOME_OK),
+            *self._read(b, [[2, "a0:2"], [3, "a0:3"]], "client", drain=True),
+            *self._read(b, [], "client", drain=True),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_ring_server_cursor_jump_after_failover_on_a_small_ring_is_legal(self) -> None:
+        adapter = MemoryAdapter(ring_capacity=4)
+        cfg = WorkloadConfig(name_prefix="r3a", payload_bytes=24, ring_read_batch=2, drain_idle_rounds=2)
+        rec = InMemoryRecorder(workload=WORKLOAD_RING_FANOUT, adapter=adapter.name, labels=adapter.labels())
+        app = RingAppenderClient(adapter, cfg, "a0", 0)
+        rdr = RingReaderClient(adapter, cfg, "r0", 0, cursor_mode="server")
+        for _ in range(3):
+            app.step(rec)
+        rdr.step(rec)
+        adapter.reset_ring_cursors()
+        for _ in range(4):
+            app.step(rec)
+        rdr.drain(rec)
+        summary = check_history_records(rec.records)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+        # The same jump with a client-side cursor is a gap: nothing reported a lag.
+        b = _PairBuilder()
+        recs: list[dict] = []
+        for i in range(7):
+            recs.extend(self._append(b, "a0", i, i))
+        recs.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "client"))
+        recs.extend(self._read(b, [[3, "a0:3"], [4, "a0:4"]], "client", drain=True))
+        recs.extend(self._read(b, [[5, "a0:5"], [6, "a0:6"]], "client", drain=True))
+        recs.extend(self._read(b, [], "client", drain=True))
+        bad = check_history_records(recs)
+        self.assertIn("ring_seq_gap", _violation_kinds(bad, WORKLOAD_RING_FANOUT))
+
+    def test_ring_server_cursor_ambiguous_read_excuses_the_drain_check_only_in_server_mode(self) -> None:
+        for mode, legal in (("server", True), ("client", False)):
+            b = _PairBuilder()
+            recs = [
+                *self._append(b, "a0", 0, 0),
+                *self._append(b, "a0", 1, 1),
+                *self._append(b, "a0", 2, 2),
+                *self._read(b, [[0, "a0:0"], [1, "a0:1"]], mode),
+                *self._read(b, None, mode, drain=True, outcome=OUTCOME_AMBIGUOUS),
+                *self._read(b, [], mode, drain=True),
+            ]
+            summary = check_history_records(recs)
+            if legal:
+                self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+            else:
+                self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    def test_ring_drain_reads_on_after_a_lag_with_one_idle_round(self) -> None:
+        adapter = MemoryAdapter(ring_capacity=2)
+        cfg = WorkloadConfig(name_prefix="r3d", payload_bytes=24, ring_read_batch=2, drain_idle_rounds=1)
+        rec = InMemoryRecorder(workload=WORKLOAD_RING_FANOUT, adapter=adapter.name, labels=adapter.labels())
+        app = RingAppenderClient(adapter, cfg, "a0", 0)
+        rdr = RingReaderClient(adapter, cfg, "r0", 0)
+        app.step(rec)
+        rdr.step(rec)
+        for _ in range(4):
+            app.step(rec)
+        rdr.drain(rec)
+        ends = [r for r in rec.records if r.get("type") == "end" and r.get("client") == "r0"]
+        self.assertEqual(ends[-1]["value"], [])
+        summary = check_history_records(rec.records)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+        metrics = summary["workloads"][WORKLOAD_RING_FANOUT]["metrics"]
+        self.assertGreaterEqual(metrics["lag_events"], 1)
+        self.assertEqual(metrics["entries_read"], 3)
+
+    def test_ring_seek_earliest_going_backwards_is_a_violation(self) -> None:
+        b = _PairBuilder()
+        recs: list[dict] = []
+        for i in range(10):
+            recs.extend(self._append(b, "a0", i, i))
+        recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+        recs.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"]], "client"))
+        recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 3, OUTCOME_OK))
+        recs.extend(self._read(b, [[i, f"a0:{i}"] for i in range(3, 10)], "client", drain=True))
+        recs.extend(self._read(b, [], "client", drain=True))
+        summary = check_history_records(recs)
+        self.assertIn("ring_seek_regression", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    @staticmethod
+    def _add(b: _PairBuilder, client: str, delta: int, returned: int) -> list[dict]:
+        return b.op(
+            WORKLOAD_COUNTER_CONTEND, client, "add", "ctr", returned, start_value=delta, start_meta={"delta": delta}
+        )
+
+    def test_counter_duplicate_positive_add_with_a_zero_delta_present(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *self._add(b, "c0", 1, 1),
+            *self._add(b, "c2", 0, 1),
+            *self._add(b, "c1", 1, 2),
+            *self._add(b, "c0", 1, 2),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 3),
+        ]
+        summary = check_history_records(recs)
+        self.assertIn("counter_duplicate_add_value", _violation_kinds(summary, WORKLOAD_COUNTER_CONTEND))
+
+    def test_counter_add_returning_less_than_its_own_delta_above_the_previous(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *self._add(b, "c0", 5, 5),
+            *self._add(b, "c0", 5, 6),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 10),
+        ]
+        summary = check_history_records(recs)
+        self.assertIn("counter_non_monotonic_add", _violation_kinds(summary, WORKLOAD_COUNTER_CONTEND))
+
+    def test_dict_put_of_version_zero_is_bad_history(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "x", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 0),
+        ]
+        with self.assertRaises(BadHistoryError):
+            check_history_records(recs)
 
 
 if __name__ == "__main__":

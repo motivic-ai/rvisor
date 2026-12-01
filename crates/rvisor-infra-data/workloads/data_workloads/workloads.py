@@ -857,7 +857,7 @@ class RingReaderClient:
         timeout: float | None = None,
         intended_ns: int | None = None,
         drain: bool = False,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, bool]:
         eff_t = self._config.ring_read_timeout_s if timeout is None else float(timeout)
         use_server = self._cursor_mode == "server"
 
@@ -889,18 +889,23 @@ class RingReaderClient:
                 recorder, WORKLOAD_RING_FANOUT, self._client_id, "seek_earliest", self._client_id,
                 None, lambda: int(self._ring.seek_earliest(self._client_id)), end_value=lambda c: c,
             )
-            return seek_outcome, 0
-        return outcome, (len(res[1]) if outcome == OUTCOME_OK and res is not None else 0)
+            return seek_outcome, 0, True
+        return outcome, (len(res[1]) if outcome == OUTCOME_OK and res is not None else 0), False
 
     def step(
         self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
     ) -> tuple[str, int]:
-        return self._step(recorder, timeout=timeout, intended_ns=intended_ns, drain=False)
+        outcome, count, _ = self._step(recorder, timeout=timeout, intended_ns=intended_ns)
+        return outcome, count
 
     def drain(self, recorder: Any) -> None:
-        _drain_until_idle(
-            lambda: self._step(recorder, drain=True), self._config, "ring_fanout", idle_sleep_s=0.01
-        )
+        def drain_step() -> tuple[str, int]:
+            # A lag report followed by a seek is progress, not an idle round: the drain ends
+            # only on empty reads.
+            outcome, count, sought = self._step(recorder, drain=True)
+            return outcome, count + int(sought)
+
+        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
 
 
 # ---------------------------------------------------------------------------

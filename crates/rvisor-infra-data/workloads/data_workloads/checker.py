@@ -173,8 +173,8 @@ class _DictTracker:
                 raise BadHistoryError(
                     f"dict_rw key {k!r} written by multiple clients: {prev_writer!r} and {client!r}"
                 )
-            if not _is_int(value):
-                raise BadHistoryError(f"dict_rw put value must be int, got {value!r}")
+            if not _is_int(value) or value < 1:
+                raise BadHistoryError(f"dict_rw put value must be an int >= 1, got {value!r}")
             if outcome == OUTCOME_OK:
                 self.valid_versions[k].add(value)
                 if k not in self.last_acked or value > self.last_acked[k]:
@@ -416,14 +416,6 @@ class _CounterTracker:
         self.final_reads: list[tuple[int, dict[str, Any]]] = []
 
     @property
-    def all_positive(self) -> bool:
-        return self.has_pos_delta and not self.has_neg_delta and not self.has_zero_delta
-
-    @property
-    def all_negative(self) -> bool:
-        return self.has_neg_delta and not self.has_pos_delta and not self.has_zero_delta
-
-    @property
     def non_decreasing(self) -> bool:
         return not self.has_neg_delta and (self.has_pos_delta or self.has_zero_delta)
 
@@ -491,7 +483,7 @@ class _CounterTracker:
                 rec,
             )
 
-        if self.all_positive or self.all_negative:
+        if (self.non_decreasing and delta > 0) or (self.non_increasing and delta < 0):
             if val in self.seen_add_vals:
                 vt.add("counter_duplicate_add_value", f"duplicate counter add value {val}", rec)
             else:
@@ -500,9 +492,9 @@ class _CounterTracker:
         if self.non_decreasing or self.non_increasing:
             prev = self.client_last_add.get(client)
             if prev is not None:
-                if self.non_decreasing and (val <= prev if delta > 0 else val < prev):
-                    vt.add("counter_non_monotonic_add", f"{client!r} add({delta}) returned {val} after {prev}", rec)
-                elif self.non_increasing and (val >= prev if delta < 0 else val > prev):
+                if (self.non_decreasing and val < prev + delta) or (
+                    self.non_increasing and val > prev + delta
+                ):
                     vt.add("counter_non_monotonic_add", f"{client!r} add({delta}) returned {val} after {prev}", rec)
             self.client_last_add[client] = val
 
@@ -660,9 +652,9 @@ class _RingTracker:
 
         self.prev_seq: dict[str, int] = {}
         self.high_seq: dict[str, int] = {}
-        self.lagged_ok: dict[str, bool] = {}
         self.expected_after_seek: dict[str, int | None] = {}
-        self.reader_seek_floor: dict[str, int] = {}
+        self.last_seek: dict[str, int] = {}
+        self.server_ambiguous_read: set[str] = set()
         self.seen_ambig_seq: dict[int, str] = {}
         self.seen_ambig_item_seq: dict[str, int] = {}
         self.lag_events = 0
@@ -710,6 +702,12 @@ class _RingTracker:
                     and isinstance(value, list)
                     and len(value) == 0
                 )
+            if (
+                op == "read"
+                and outcome == OUTCOME_AMBIGUOUS
+                and (rec.get("meta") or {}).get("cursor_mode") == "server"
+            ):
+                self.server_ambiguous_read.add(reader)
 
     def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op = str(rec["op"])
@@ -718,9 +716,15 @@ class _RingTracker:
             if not _is_int(val):
                 raise BadHistoryError(f"ring_fanout seek_earliest value must be int, got {val!r}")
             seek_pos = int(val)
+            prev_seek = self.last_seek.get(reader)
+            if prev_seek is not None and seek_pos < prev_seek:
+                vt.add(
+                    "ring_seek_regression",
+                    f"{reader!r} seek_earliest returned {seek_pos} after {prev_seek}",
+                    rec,
+                )
+            self.last_seek[reader] = seek_pos
             self.expected_after_seek[reader] = seek_pos
-            self.reader_seek_floor[reader] = seek_pos
-            self.lagged_ok[reader] = False
             return
         if op != "read":
             return
@@ -728,7 +732,6 @@ class _RingTracker:
         reader, val = self._reader_name(rec), rec.get("value")
         cursor_mode = str((rec.get("meta") or {}).get("cursor_mode", "client"))
         if isinstance(val, dict) and val.get("lagged"):
-            self.lagged_ok[reader] = cursor_mode == "server"
             self.expected_after_seek[reader] = None
             self.lag_events += 1
             return
@@ -767,10 +770,10 @@ class _RingTracker:
                             )
                 else:
                     prev = self.prev_seq.get(reader)
-                    if prev is not None:
-                        if seq <= prev and cursor_mode != "server":
+                    if prev is not None and cursor_mode != "server":
+                        if seq <= prev:
                             vt.add("ring_seq_not_increasing", f"{reader!r} saw {seq} after {prev}", rec)
-                        elif seq > prev + 1 and not self.lagged_ok.get(reader, False):
+                        elif seq > prev + 1:
                             vt.add("ring_seq_gap", f"{reader!r} gap {prev} -> {seq} without lag", rec)
 
             high = self.high_seq.get(reader)
@@ -806,17 +809,13 @@ class _RingTracker:
                     self.seen_ambig_item_seq[item_id] = seq
 
         self.expected_after_seek[reader] = None
-        self.lagged_ok[reader] = False
 
     def finalize(self, vt: _ViolationTracker) -> None:
         if not self.acked_appends:
             return
         max_acked = max(self.acked_appends)
         for reader in sorted(self.readers):
-            if not self.reader_drained.get(reader, False):
-                continue
-            seek_floor = self.reader_seek_floor.get(reader)
-            if seek_floor is not None and seek_floor > max_acked:
+            if not self.reader_drained.get(reader, False) or reader in self.server_ambiguous_read:
                 continue
             high = self.high_seq.get(reader)
             if high is None or high < max_acked:

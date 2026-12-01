@@ -98,8 +98,9 @@ no step ever waits on another client.
   strictly increasing versions, cross-client reads, final read phase.
   - Driver requirements: `client_index` must be unique across processes (two
     different clients putting the same key is rejected as a bad history with
-    exit status `2`), and final reads (`final_read()`) must start after every
-    client has finished its puts and gets.
+    exit status `2`), versions start at 1 (a put of a lower value is a bad
+    history), and final reads (`final_read()`) must start after every client
+    has finished its puts and gets.
   - Invariants: reads only return written (`ok` or `ambiguous`) versions
     (`dict_phantom_value`, enforced under every consistency label); under
     linearizable labels, per-client monotonic reads (including
@@ -120,12 +121,12 @@ no step ever waits on another client.
     queue is ever delivered (or claimed) from the other.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
   - Invariants: every `ok` add return value lies within achievable delta bounds;
-    when all observed deltas share a single non-zero sign, `ok` add return
-    values are unique; when no negative delta is observed (or symmetrically no
-    positive delta), per-client `add` returns are monotonic (strict for non-zero
-    deltas, non-strict for zero deltas) and the final value lies within
-    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]` without rolling
-    back past the extreme observed `add` value.
+    the final value lies within
+    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]`. When no negative
+    delta is observed (symmetrically, no positive delta): `ok` returns of adds
+    with a non-zero delta are unique, a client's `add(delta)` returns at least
+    its previous return plus `delta`, and the final value does not roll back
+    past the extreme observed `add` value.
 - **`lock_fencing`** (rvisor-only): short-TTL lock contention with stalls past
   TTL, versioned-CAS register writes refusing stale tokens, and a final register
   read per client.
@@ -141,11 +142,17 @@ no step ever waits on another client.
     ambiguous, unfinished, a lag report, or not an empty drain read is simply
     not checked for `ring_dropped_append`.
   - Invariants: per-appender monotonic append sequences; ambiguous appends may
-    appear at most at one sequence number; in `client` cursor mode, the first
-    non-empty read after `seek_earliest -> c` starts at `c`; every reader that
-    finishes with an `ok` empty drain read observes the highest acknowledged
-    sequence number unless an `ok` `seek_earliest` advanced past it
-    (`seek_floor > max_acked`).
+    appear at most at one sequence number; entries within one read are
+    consecutive; a reader's `seek_earliest` positions never go backwards; every
+    reader that finishes with an `ok` empty drain read observes the highest
+    acknowledged sequence number.
+  - In `client` cursor mode only: reads continue exactly where the previous
+    read ended, and the first non-empty read after `seek_earliest -> c` starts
+    at `c`. In `server` cursor mode neither is checked between reads, because a
+    leader change resets the stored cursor to the earliest retained entry
+    without a lag report, and a reader that had an ambiguous read is not
+    checked for `ring_dropped_append`, because the server may have advanced its
+    cursor past entries the client never received.
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries
