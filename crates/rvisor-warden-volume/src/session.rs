@@ -510,26 +510,39 @@ impl<T: VolumeTransport> VolumeSession<T> {
                             VolumeRequest::AcquireLease { inode, mode },
                             VolumeResponse::LeaseGranted { epoch, .. },
                         ) => {
-                            st.held_leases.insert(
-                                LeaseKey::File(*inode),
-                                HeldLease::File {
-                                    inode: *inode,
-                                    mode: *mode,
-                                    epoch: *epoch,
-                                },
-                            );
+                            let should_insert = match st.held_leases.get(&LeaseKey::File(*inode)) {
+                                Some(HeldLease::File { epoch: cur, .. }) => *cur < *epoch,
+                                _ => true,
+                            };
+                            if should_insert {
+                                st.held_leases.insert(
+                                    LeaseKey::File(*inode),
+                                    HeldLease::File {
+                                        inode: *inode,
+                                        mode: *mode,
+                                        epoch: *epoch,
+                                    },
+                                );
+                            }
                         }
                         (
                             VolumeRequest::AcquireDirLease { dir_inode, .. },
                             VolumeResponse::DirLeaseGranted { epoch, .. },
                         ) => {
-                            st.held_leases.insert(
-                                LeaseKey::Dir(*dir_inode),
-                                HeldLease::Dir {
-                                    dir_inode: *dir_inode,
-                                    epoch: *epoch,
-                                },
-                            );
+                            let should_insert = match st.held_leases.get(&LeaseKey::Dir(*dir_inode))
+                            {
+                                Some(HeldLease::Dir { epoch: cur, .. }) => *cur < *epoch,
+                                _ => true,
+                            };
+                            if should_insert {
+                                st.held_leases.insert(
+                                    LeaseKey::Dir(*dir_inode),
+                                    HeldLease::Dir {
+                                        dir_inode: *dir_inode,
+                                        epoch: *epoch,
+                                    },
+                                );
+                            }
                         }
                         _ => {}
                     }
