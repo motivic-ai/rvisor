@@ -6538,3 +6538,3474 @@ nvcc cuda_uvm.cu: exit=0
 torch check: exit=0
 native_gpu_scoreboard.sh: every cell correct
 ```
+
+## Native NVIDIA probe, trace audit and split scoreboard on a second host (2026-12-01, L40S, driver 615.71.09, CUDA 13.4)
+
+The first native runs on an R615 driver with a CUDA 13.4 toolkit, and the first Custom Storage
+measurement. Four committed commands, each from a clean checkout of `816b756a` on the GPU host, run
+back to back:
+
+1. `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`: exit 0, every step `exit=0`.
+2. `crates/rvisor-warden-gpu/tools/native_gpu_trace.sh 2>&1 | tee native_gpu_trace.txt`: exit 0.
+3. `SCOREBOARD_RUNS=5 SCOREBOARD_SPLIT=1 SPLIT_SPIN=<n> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`, three
+   invocations: exit 0, every cell correct. They ran in the order `SPLIT_SPIN` 4096, 65536, 4096 (`date_utc`
+   11:16:35Z, 11:17:09Z, 11:17:44Z). Below they are presented as the two 4096 runs and then the 65536 run. At this
+   commit the script did not print `SPLIT_SPIN`, so which output had which value rests on the invocation, not on the
+   raw output.
+4. `for s in 256 1024 4096 16384 65536; do RVISOR_GPUIO_SPIN=$s target/release/examples/native_gpu_probe --only q2; done`,
+   the loop run twice.
+
+- **Machine:** a cloud virtual machine: 32 vCPUs (AMD EPYC 7R13), 248 GiB RAM, one NVIDIA L40S (46,068 MiB), Ubuntu 24.04.5,
+  Linux 7.0.0, NVIDIA open kernel module and userspace 615.71.09, MIG not available on this card, no `/dev/kvm`.
+  Toolchain: rustc 1.100.0, release profile, cc 13.3.0; CUDA toolkit 13.4 (`nvcc` 13.4.92, from NVIDIA's redistributable
+  archives in a private directory, nothing installed system-wide); `cuda-checkpoint` 615.71.09 from
+  NVIDIA/cuda-checkpoint; `runsc release-20261123.2` (its nvproxy lists 615.71.09 as supported, so the scripts pass
+  no `--nvproxy-allow-unsupported-driver`). Passwordless sudo, used by the scripts for the `runsc` cells only.
+- **A shared virtual machine, not bare metal.** Other builds ran on the host during these runs. Same-run deltas and
+  spreads are the result; absolute values would move on bare metal.
+- **ABI profile:** at this commit 615.71.09 has no node in the version tree; the tools used the R615 profile
+  (`615.78.08`) as a same-branch fallback, labelled unqualified. The two tags have since been compared by the extractor
+  and do not differ in anything the tables cover (PR #1397, which adds the `615.71.09` node).
+
+### What it measured
+
+| question | result |
+|---|---|
+| `q1` unified memory + kernel launch, wall time, 3 runs each | native 319–340 ms; `runsc --nvproxy` systrap 424–512 ms, ptrace 492–506 ms; kvm not run (`/dev/kvm` absent); every run `exit=0` |
+| `q2` broker hop, `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 B), p50, 3 rounds x 2,000 calls | direct 2.29 us; SHM ring 3.56 us (3.55–3.60), +1.27 us in this run and +0.25 to +0.63 us in the sweep's ten runs; UDS 40.28 us |
+| `q2` same, `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 B), which takes 8.2 us on this driver | direct 8.23 us (8.23–8.26); SHM ring **26.58 us** (26.37–33.51), **+18.35 us**; UDS 46.25 us |
+| `q2` spin sweep on `GET_FEATURES`, ring p50 minus direct p50, two passes | `RVISOR_GPUIO_SPIN=256` (the default): +17.74, +10.21 us; `1024`: +0.68, +0.49; `4096`: +0.49, +0.45; `16384`: +0.41, +0.38; `65536`: +0.68, +0.29 |
+| `q3` `RM_MAP_MEMORY` then `mmap` in a second process | works for system and video memory, direct and through the broker, as on R580 |
+| `q4` UVM with and without `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` | as on R580: without the flag the second process's `mmap` fails with `EOPNOTSUPP`; with it the mapping succeeds and the issuer validates the range |
+| `q5` checkpoint driver API, child holding 256 MiB / 2048 MiB | lock 0.19 / 0.24 ms, checkpoint 404 / 1194 ms, restore 192 / 513 ms, unlock 1.2 / 1.1 ms; lock-to-unlock pause 598 / 1709 ms; the child verifies its memory afterwards |
+| `q5` `cuda-checkpoint` CLI, child holding 1024 MiB | `--toggle` suspend 839 ms, resume 405 ms; `--action checkpoint` 864 ms, `restore` 425 ms |
+| `q5` child with managed (UVM) memory, lock, checkpoint, unlock | checkpoint returns `CUDA_ERROR_NOT_SUPPORTED` (801); unlock succeeds; **the child's next `cuMemcpyDtoH` fails with `CUDA_ERROR_LAUNCH_FAILED` (719)** |
+| `q5` the same child, lock and unlock only | the child verifies its memory afterwards (pause 0.71 ms) |
+| `q5` `/proc/<pid>/maps` of the target | device memory only: one `/dev/nvidia-uvm` mapping (2048 KiB); with 64 MiB of managed memory: two (67584 KiB); 25 other `/dev/nvidia*` mappings in both |
+| `q5` **Custom Storage**, child holding 256 MiB | the driver hands back 713,031,680 bytes to copy for device 0; checkpoint call 45 ms, copy + `cuCheckpointOperationComplete` 556 ms; restore call 97 ms, copy + complete 53 ms; lock-to-unlock pause 769 ms; the child verifies its memory afterwards |
+| `q5` Custom Storage with the target under `SIGSTOP` during each copy | **`cuCheckpointOperationComplete` does not return while the target is stopped** (30 s watchdog on checkpoint and again on restore); it completes after `SIGCONT`, and the child then verifies its memory |
+| `ipc_bench` on this machine, 64 B, C=1 | `shm_futex_spin` 0.74 us p50; `uds_arena_direct` 15.33 us; `shm_futex_pure` 16.27 us |
+| trace audit, 10 recordings (5 native, 5 under `runsc --nvproxy`) | the proxy denies 18 of 181 distinct calls; 6 not judged (5: the replay could not follow memory the proxy reads; 1: guest memory with no region backing) |
+
+Split scoreboard, `cuda_plain` (418 calls) and `cuda_uvm` (417 calls), ms, the three invocations as presented
+(`SPLIT_SPIN` 4096, 4096, 65536: the first, third and second to run). `interposed` is the default spin budget (256); columns as in "Where the interposed
+overhead goes" above:
+
+| workload | column | wall (median [min-max]) | hop |
+|---|---|---|---|
+| `cuda_plain` | native | 332 [287–376], 362 [345–388], 400 [337–439] | |
+| `cuda_plain` | interposed | 368 [323–388], 371 [349–427], 386 [364–556] | 14.1, 13.5, 5.3 |
+| `cuda_plain` | interposed-spin | 362 [325–373], 374 [343–401], 401 [324–539] | 2.4, 5.4, -8.3 |
+| `cuda_plain` | interposed-pinned | 357 [324–389], 392 [373–412], 389 [321–600] | 7.2, 5.4, 0.1 |
+| `cuda_uvm` | native | 318 [295–345], 334 [320–360], 338 [331–356] | |
+| `cuda_uvm` | interposed | 371 [339–385], 370 [340–414], 371 [348–401] | 13.8, 14.0, 13.2 |
+| `cuda_uvm` | interposed-spin | 363 [342–386], 373 [349–406], 374 [330–433] | 5.9, -1.0, 2.5 |
+| `cuda_uvm` | interposed-pinned | 362 [316–386], 371 [330–399], 402 [330–456] | 7.6, 4.9, 10.5 |
+
+`nvidia-smi` (40 calls): hop 1.5, 1.4, 1.4 ms interposed against 0.3, 0.2, 0.2 ms with the larger spin budget. `proxy`
+(`call - ring`) is 18.6–20.6 ms for both CUDA programs in each of the three interposed columns (`passthrough` has no
+ring, so the figure means nothing there); about 14 ms of it is the four OS-descriptor allocations (`gpu 0x27`, from
+the first run's per-kind lines of the first invocation: 16.5–17.1 ms for the four interposed, of which 2.1–2.7 ms is
+the ring round trip, against 5.3–5.4 ms native), which includes the interposer's stand-in for guest memory and so is
+not a number for rvisor itself. The adapter was held open
+(`gpu_holders_before=1` on 90, 88 and 89 of the 90 cells). The per-cell lines of the second and third invocations are
+not in the raw output below; the three that differ are:
+
+```
+C column=interposed workload=cuda_plain run=2 exit=0 correct=yes wall_ms=349 ioctls=418 ioctl_us=179155 gpu_holders_before=4
+C column=passthrough workload=cuda_plain run=2 exit=0 correct=yes wall_ms=362 ioctls=419 ioctl_us=144614 gpu_holders_before=4
+C column=interposed-spin workload=cuda_plain run=5 exit=0 correct=yes wall_ms=439 ioctls=418 ioctl_us=216703 gpu_holders_before=5
+```
+
+The first two are from the second invocation presented and the last from the third, so other processes had the device
+open at those moments on this shared host.
+
+### What it decides
+
+- **Custom Storage works on R615 with a 13.4 toolkit, and the target must keep running until
+  `cuCheckpointOperationComplete` returns.** The open question "whether the target's threads can be frozen between the
+  checkpoint call and `cuCheckpointOperationComplete`" is answered no, for checkpoint and for restore. A snapshot that
+  uses Custom Storage cannot stop the world before the copy is complete. Whether Custom Storage or the default path is
+  the better default is not decided here: this run has one size and no peak-memory measurement.
+- **Refusing unified memory before any lock is required, not a courtesy.** On 615.71.09 a process with managed memory
+  that is locked, refused at checkpoint and unlocked cannot use its device memory afterwards; lock and unlock alone do
+  not harm it. On 580.95.05 the same sequence left the process healthy. The pre-lock refusal in `rvisor-warden`
+  (`is_checkpointable()`, checked before `SnapshotRunner::start` takes any lock) already never reaches the checkpoint call for such a process. A
+  caller that cannot ask the proxy, such as a helper inside a guest that owns its GPU, has to rule managed memory out
+  some other way before it calls checkpoint. The extra `/dev/nvidia-uvm` mapping is a candidate signal; one program is
+  not enough to rely on it.
+- **The default checkpoint works on R615 and costs more per byte here than on the first host:** 598 ms at 256 MiB and
+  1709 ms at 2048 MiB. Two cards, two drivers, two hosts: not a comparison of anything.
+- **The ring's wake cost depends on whether the ioctl outlasts the spin budget.** With the default 256 iterations a
+  2.3 us control pays +0.25 to +1.27 us over direct (the larger figure is the probe run, with a p95 of 26.86 us) and an
+  8.2 us control pays 10 to 18 us; from
+  1024 iterations up the 8.2 us control pays under 0.7 us, in both passes, with disjoint spreads against the default.
+  Under the real CUDA userspace the larger budget cuts the hop on `nvidia-smi` in all three invocations (1.4–1.5 ms to
+  0.2–0.3 ms) and on `cuda_uvm` (13.2–14.0 ms to at most 5.9 ms); `cuda_plain` agrees in two invocations and the third
+  is noise (its native column moved 10 ms in that run). **Wall time does not separate the columns in any invocation:**
+  the spreads are wider than the gaps, so nothing is decided about the default from wall time. The spin count is a
+  count of pause instructions and its duration depends on the CPU, so the candidate change is a spin bounded by time,
+  compared against the present default in one run of this scoreboard and of `ipc_bench`; `SPIN_ITERS` stays 256 until
+  that is measured. This reopens the "broker as its own process" cost item with a cheaper wake available.
+- **The handlers run on a second driver branch.** `nvidia-smi`, plain CUDA and unified memory are correct through
+  `NvidiaProxy` and the broker on R615 in every interposed cell (all 90 cells of each invocation are correct; 45 of them
+  go through the proxy and the ring).
+
+### The 18 calls the proxy denies on this driver
+
+`runsc release-20261123.2` supports 615.71.09, but this repository has no extracted gVisor allow table for it
+(`tools/native_gpu_trace/gvisor_nvproxy_<driver>.tsv` exists for 580.95.05 only), so the worklist is not split by what
+gVisor allows. Refused on purpose, as on R580: `NV_ESC_NUMA_INFO`, `NV2080_CTRL_CMD_GPU_GET_PIDS` (host PIDs),
+`UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (capability not granted). Not in the ABI tables: `RM_ALLOC` classes `0xc640` and
+`0x0073`, and `RM_CONTROL` `0x00000b02`, `0x208001a4`, `0x20803083`, `0x90e70113`, `0x90e70102`, `0x20801813`,
+`0x20801819`, `0x20801829`, `0x20801830`, `0x2080016d`, `0x2080017b`, `0x20803404`, `0x20801322`. `NV_ESC_NUMA_INFO` is
+rejected with an errno before the driver, and so is `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (a denied capability is `EINVAL`
+to the caller); the other 16 answer with an RM status. Three of the 18 (`NV_ESC_NUMA_INFO`,
+`RM_ALLOC` `0xc640`, `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`) are issued by the scoreboard's three workloads, which complete
+correctly without them. The other 15 (`RM_ALLOC` `0x0073`, `GET_PIDS` and the 13 controls) appear only in
+the recordings of plain `nvidia-smi` and `nvidia-smi -q`, which the scoreboard does not run through the proxy: this run
+does not show those two commands completing without them. Each is to be named and either handled or kept
+denied with its reason, as step 12 of the roadmap asks.
+
+### Not answered by this run
+
+- rvisor's own sandbox path: this is the interposer, with no rvisor kernel. `cargo xtask bench gpu` on this host waits
+  for the `615.71.09` version-tree node.
+- Custom Storage peak host memory and residual heap, and sizes other than 256 MiB.
+- Whether the damage to a managed-memory process after a refused checkpoint is specific to this driver build.
+- Bare-metal latencies; a second GPU; MIG; PyTorch (no CUDA-enabled PyTorch on this host).
+- The `runsc` cost on kvm.
+
+### Corrected after review
+
+An independent review checked the prose above against the raw output below and found four statements the raw output
+did not support: that this `runsc` release lacks the driver, the order of the scoreboard invocations, where the
+`gpu 0x27` time goes, and how many of the denied calls the scoreboard's workloads issue. They are corrected in place in
+the commit after `0d54422e`; no raw output changed. The same commit makes `ckpt maps` match the `/dev/nvidia-uvm` node
+exactly and report a maps file it cannot read, guards the trace script's `chown`, and makes the split scoreboard print
+`SPLIT_SPIN`. With the changed `ckpt.c`, built as the probe script builds it, `ckpt maps` on this host exits 0 and
+prints the same counts as above:
+
+```
+  child pid=N holds 64 MiB device memory
+  device memory only: /dev/nvidia-uvm mappings=1 (2048 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+  child pid=N holds 64 MiB device memory + 64 MiB managed (UVM)
+  device + managed memory: /dev/nvidia-uvm mappings=2 (67584 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+```
+
+### Raw output
+
+Cargo's per-crate `Compiling` lines are removed. Absolute paths under the invoking user's private toolchain directory
+are replaced by `$CUDA_HOME`, `$RUNSC` and `$TOOLS`, and the checkout root by `.`. `nvidia-smi -q` identity fields are
+redacted by the scripts. Nothing else is edited.
+
+
+`native_gpu_probe.sh`:
+
+```
+######## native_gpu_probe.sh ########
+date_utc: 2026-12-01T11:14:02Z
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+mode: probe
+
+######## q6 environment ########
+kernel: Linux 7.0.0-1017-aws x86_64
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+CPU(s):                                  32
+Model name:                              AMD EPYC 7R13 Processor
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+Socket(s):                               1
+NUMA node(s):                            1
+MemTotal:       260437784 kB
+/proc/driver/nvidia/version:
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+GCC version:  gcc version 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 
+crw-rw-rw- 1 root root 195, 254 Nov 25 22:56 /dev/nvidia-modeset
+crw-rw-rw- 1 root root 509,   0 Nov 25 22:56 /dev/nvidia-uvm
+crw-rw-rw- 1 root root 509,   1 Nov 25 22:56 /dev/nvidia-uvm-tools
+crw-rw-rw- 1 root root 195,   0 Nov 25 22:56 /dev/nvidia0
+crw-rw-rw- 1 root root 195, 255 Nov 25 22:56 /dev/nvidiactl
+
+/dev/nvidia-caps:
+total 0
+cr-------- 1 root root 234, 1 Nov 25 22:56 nvidia-cap1
+cr--r--r-- 1 root root 234, 2 Nov 25 22:56 nvidia-cap2
+nvidia_uvm           2068480  0
+nvidia_drm            167936  0
+nvidia_modeset       1613824  1 nvidia_drm
+nvidia              17182720  22 nvidia_uvm,nvidia_modeset
+name, driver_version, memory.total [MiB], mig.mode.current, persistence_mode, compute_mode, pci.device_id
+NVIDIA L40S, 615.71.09, 46068 MiB, [N/A], Enabled, Default, 0x26B910DE
+
+==============NVSMI LOG==============
+
+Timestamp                                              : Tue Dec  1 11:14:02 2026
+Driver Version                                         : 615.71.09 [Deprecated; will be removed in CUDA 14.0. Use KMD Version instead]
+CUDA Version                                           : 13.4 [Deprecated; will be removed in CUDA 14.0. Use CUDA UMD Version instead]
+KMD Version                                            : 615.71.09
+CUDA UMD Version                                       : 13.4
+
+Attached GPUs                                          : 1
+GPU <redacted>
+    Product Name                                       : NVIDIA L40S
+    Product Brand                                      : NVIDIA
+    Product Architecture                               : Ada Lovelace
+    Display Mode                                       : Requested functionality has been deprecated
+    Display Attached                                   : Yes
+    Display Active                                     : Disabled
+    Persistence Mode                                   : Enabled
+    Addressing Mode                                    : HMM
+    MIG Mode
+        Current                                        : N/A
+        Pending                                        : N/A
+    Accounting Mode                                    : Disabled
+    Accounting Mode Buffer Size                        : 4000
+    Driver Model
+        Current                                        : N/A
+        Pending                                        : N/A
+    Serial Number                                      : <redacted>
+    GPU UUID                                           : <redacted>
+    GPU PDI                                            : <redacted>
+    Minor Number                                       : 0
+    VBIOS Version                                      : 95.02.66.00.15
+    MultiGPU Board                                     : No
+    Board ID                                           : <redacted>
+    Board Part Number                                  : <redacted>
+    GPU Part Number                                    : <redacted>
+    FRU Part Number                                    : N/A
+    Platform Info
+        Chassis Serial Number                          : <redacted>
+        Slot Number                                    : N/A
+        Tray Index                                     : N/A
+        Host ID                                        : N/A
+        Peer Type                                      : N/A
+        Module Id                                      : <redacted>
+        GPU Fabric GUID                                : <redacted>
+    Inforom Version
+        Image Version                                  : G133.0242.00.03
+        OEM Object                                     : 2.1
+        ECC Object                                     : 6.16
+        Power Management Object                        : N/A
+    Inforom BBX Object Flush
+        Latest Timestamp                               : N/A
+        Latest Duration                                : N/A
+    Inforom Time Data
+        Time Run                                       : 32941427 seconds
+    GPU Operation Mode
+        Current                                        : N/A
+        Pending                                        : N/A
+    GPU C2C Mode                                       : N/A
+    GPU Virtualization Mode
+CUDA_HOME: $CUDA_HOME
+Cuda compilation tools, release 13.4, V13.4.92
+Build cuda_13.4.r13.4/compiler.38855100_0
+cuda-checkpoint: $TOOLS/cuda-checkpoint
+CUDA checkpoint and restore utility.
+Version 615.71.09. Copyright (C) 2026 NVIDIA Corporation. All rights reserved.
+
+Operations:
+--get-state --pid <pid>
+runsc version release-20261123.2
+spec: 1.2.1
+runsc nvproxy supported drivers: 535.129.03 535.183.06 535.247.01 535.261.03 535.274.02 535.288.01 535.309.01 550.90.12 570.124.06 570.133.20 570.172.08 570.195.03 580.65.06 580.95.05 580.105.08 580.126.09 580.126.20 580.159.03 580.159.04 580.167.08 580.173.02 580.173.10 580.178.04 580.196.07 590.48.01 595.112.07 610.57.04 615.15.00 615.62.00 615.71.09 615.71.10 615.78.08 620.06.00 620.30.00 620.32.00 620.47.00 620.51.00 620.51.03 620.70.06 
+/dev/kvm: absent
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+######## build ########
+--- cargo build native_gpu_probe + ipc_bench
+$ cargo build --release --manifest-path ./Cargo.toml -p rvisor-warden-gpuio --example native_gpu_probe --example ipc_bench
+    Finished `release` profile [optimized] target(s) in 17.79s
+--- cargo build native_gpu_probe + ipc_bench: exit=0 wall_ms=17838
+--- nvcc cuda_uvm.cu
+$ $CUDA_HOME/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=973
+--- cc ckpt.c
+$ cc -O2 -I$CUDA_HOME/include -L$CUDA_HOME/lib64/stubs -o $WORK/ckpt ./crates/rvisor-warden-gpu/tools/native_gpu_probe/ckpt.c -lcuda -ldl -lpthread
+--- cc ckpt.c: exit=0 wall_ms=207
+
+######## q2-q4 + probe environment: native_gpu_probe ########
+--- native_gpu_probe --only env
+$ ./target/release/examples/native_gpu_probe --only env
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+  RM build version: 615.71.09
+  card minor=0 gpu_id=0x3600 vendor=0x10de device=0x26b9 fb_size=65536 MiB
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only env: exit=0 wall_ms=5
+--- native_gpu_probe --only q2
+$ ./target/release/examples/native_gpu_probe --only q2
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+
+== q2 broker hop: direct vs rvisor-warden-gpuio broker ==
+  -- q2 rm hop
+  hop FIONREAD(pipe) round=1/3 n=2000 direct           p50=0.52us p95=0.65us p99=0.65us mean=0.59us
+  hop FIONREAD(pipe) round=1/3 n=2000 broker_shm_ring  p50=0.82us p95=0.98us p99=1.09us mean=0.85us
+  hop FIONREAD(pipe) round=1/3 n=2000 broker_uds       p50=29.59us p95=37.87us p99=45.27us mean=30.50us
+  hop FIONREAD(pipe) round=2/3 n=2000 direct           p50=0.52us p95=0.52us p99=0.52us mean=0.53us
+  hop FIONREAD(pipe) round=2/3 n=2000 broker_shm_ring  p50=0.81us p95=0.93us p99=1.00us mean=0.84us
+  hop FIONREAD(pipe) round=2/3 n=2000 broker_uds       p50=29.65us p95=36.66us p99=46.89us mean=30.56us
+  hop FIONREAD(pipe) round=3/3 n=2000 direct           p50=0.52us p95=0.52us p99=0.54us mean=0.53us
+  hop FIONREAD(pipe) round=3/3 n=2000 broker_shm_ring  p50=0.80us p95=1.01us p99=1.15us mean=0.84us
+  hop FIONREAD(pipe) round=3/3 n=2000 broker_uds       p50=29.73us p95=36.37us p99=44.20us mean=30.48us
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.54us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.81us p50_spread=0.80..0.82us median_p95=0.98us median_p99=1.09us delta_vs_direct=+0.29us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=29.65us p50_spread=29.59..29.73us median_p95=36.66us median_p99=45.27us delta_vs_direct=+29.13us
+    root clients: direct=0xc1d01762 broker=0xc1d01763
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 direct           p50=8.23us p95=8.30us p99=12.67us mean=8.34us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 broker_shm_ring  p50=26.37us p95=29.61us p99=39.33us mean=22.88us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=1/3 n=2000 broker_uds       p50=39.43us p95=49.94us p99=57.89us mean=40.75us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 direct           p50=8.23us p95=8.28us p99=13.63us mean=8.34us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 broker_shm_ring  p50=26.58us p95=29.91us p99=40.33us mean=23.87us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=2/3 n=2000 broker_uds       p50=46.25us p95=57.79us p99=67.14us mean=45.22us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 direct           p50=8.26us p95=8.43us p99=16.18us mean=8.46us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 broker_shm_ring  p50=33.51us p95=39.86us p99=49.49us mean=34.38us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) round=3/3 n=2000 broker_uds       p50=47.55us p95=61.72us p99=70.41us mean=49.64us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.23us p50_spread=8.23..8.26us median_p95=8.30us median_p99=13.63us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=26.58us p50_spread=26.37..33.51us median_p95=29.91us median_p99=40.33us delta_vs_direct=+18.35us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=46.25us p50_spread=39.43..47.55us median_p95=57.79us median_p99=67.14us delta_vs_direct=+38.02us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 direct           p50=2.29us p95=2.82us p99=3.46us mean=2.40us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 broker_shm_ring  p50=3.56us p95=26.86us p99=29.40us mean=6.92us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=1/3 n=2000 broker_uds       p50=40.28us p95=56.84us p99=67.67us mean=43.45us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 direct           p50=2.29us p95=2.42us p99=3.56us mean=2.38us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 broker_shm_ring  p50=3.55us p95=3.81us p99=4.15us mean=3.62us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=2/3 n=2000 broker_uds       p50=44.47us p95=63.59us p99=70.28us mean=45.99us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 direct           p50=2.29us p95=2.34us p99=3.44us mean=2.35us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 broker_shm_ring  p50=3.60us p95=27.35us p99=34.56us mean=9.59us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) round=3/3 n=2000 broker_uds       p50=31.79us p95=39.50us p99=47.08us mean=32.69us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.29..2.29us median_p95=2.42us median_p99=3.46us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=3.56us p50_spread=3.55..3.60us median_p95=26.86us median_p99=29.40us delta_vs_direct=+1.27us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=40.28us p50_spread=31.79..44.47us median_p95=56.84us median_p99=67.67us delta_vs_direct=+37.99us
+  RESULT q2 rm hop: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q2: exit=0 wall_ms=1083
+--- native_gpu_probe --only q3-sysmem
+$ ./target/release/examples/native_gpu_probe --only q3-sysmem
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+
+== q3-sysmem: device-descriptor mmap across processes ==
+  -- q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl direct
+    session: minor=0 gpu_id=0x3600 device_instance=0 vendor=0x10de device=0x26b9
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0xfd1247000 mapfd=5
+    direct issuer mmap: ok
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x75117be00000 read@0=727669736f722d70726f62652d412121 sees_issuer_write=yes own_write_readback=yes
+    issuer sees second-process write: yes (read@16=727669736f722d70726f62652d422121)
+    second process exit: exit status: 0
+  RESULT q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl direct: ok
+  -- q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl broker
+    session: minor=0 gpu_id=0x3600 device_instance=0 vendor=0x10de device=0x26b9
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x45dd8c000 mapfd=13
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x7e74afe00000 read@0=00000000000000000000000000000000 own_write_readback=yes
+    broker map_transient ok: broker_va=0x76ccf7bff000 len=2097152
+    broker issuer mmap: ok
+    third process (same fd, second still mapped): mmap=ok addr=0x77357e000000 read@0=00000000000000000000000000000000 sees_first_mapper_write=yes own_write_readback=yes
+    third process exit: exit status: 0
+    second process exit: exit status: 0
+  RESULT q3-sysmem sysmem NV01_MEMORY_SYSTEM via /dev/nvidiactl broker: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q3-sysmem: exit=0 wall_ms=52
+--- native_gpu_probe --only q3-vidmem
+$ ./target/release/examples/native_gpu_probe --only q3-vidmem
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+
+== q3-vidmem: device-descriptor mmap across processes ==
+  -- q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# direct
+    session: minor=0 gpu_id=0x3600 device_instance=0 vendor=0x10de device=0x26b9
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x2e02b600000 mapfd=5
+    direct issuer mmap: ok
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x76d370c00000 read@0=727669736f722d70726f62652d412121 sees_issuer_write=yes own_write_readback=yes
+    issuer sees second-process write: yes (read@16=727669736f722d70726f62652d422121)
+    second process exit: exit status: 0
+  RESULT q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# direct: ok
+  -- q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# broker
+    session: minor=0 gpu_id=0x3600 device_instance=0 vendor=0x10de device=0x26b9
+    RM_MAP_MEMORY: ok len=2097152 pLinearAddress=0x2e02b600000 mapfd=13
+    second process (got fd via SCM_RIGHTS): mmap=ok addr=0x7b1cd3800000 read@0=00000000000000000000000000000000 own_write_readback=yes
+    broker map_transient ok: broker_va=0x79eb3bbff000 len=2097152
+    broker issuer mmap: ok
+    third process (same fd, second still mapped): mmap=ok addr=0x752b6e000000 read@0=00000000000000000000000000000000 sees_first_mapper_write=yes own_write_readback=yes
+    third process exit: exit status: 0
+    second process exit: exit status: 0
+  RESULT q3-vidmem vidmem NV01_MEMORY_LOCAL_USER via /dev/nvidia# broker: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q3-vidmem: exit=0 wall_ms=46
+--- native_gpu_probe --only q4-flags0
+$ ./target/release/examples/native_gpu_probe --only q4-flags0
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+
+== q4-flags0: UVM, issuer initializes, second process maps ==
+  -- q4-flags0 direct flags=0x0
+    issuer UVM_INITIALIZE flags=0x0: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x0(NV_OK)
+    second process mmap(addr=offset=0x3b0000000000): mmap=err errno=95 (Operation not supported (os error 95))
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x1e(NV_ERR_INVALID_ADDRESS)
+    issuer mmap of the same range: ok
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-flags0 direct flags=0x0: ok
+  -- q4-flags0 broker flags=0x0
+    issuer UVM_INITIALIZE flags=0x0: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x0(NV_OK)
+    second process mmap(addr=offset=0x3b0000000000): mmap=err errno=95 (Operation not supported (os error 95))
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x1e(NV_ERR_INVALID_ADDRESS)
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-flags0 broker flags=0x0: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q4-flags0: exit=0 wall_ms=30
+--- native_gpu_probe --only q4-mps
+$ ./target/release/examples/native_gpu_probe --only q4-mps
+== native_gpu_probe (rvisor-warden-gpuio example) ==
+
+== env (probe view) ==
+  kernel: 7.0.0-1017-aws
+  /proc/driver/nvidia/version: NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  615.71.09  Release Build  (dvs-builder@U22-I3-F05-2-4)  Fri Sep  4 22:33:33 UTC 2026
+  /dev/nvidia-caps 0:0
+  /dev/nvidia-modeset 195:254
+  /dev/nvidia-uvm 509:0
+  /dev/nvidia-uvm-tools 509:1
+  /dev/nvidia0 195:0
+  /dev/nvidiactl 195:255
+  abi: driver 615.71.09 -> profile R615 (same-branch fallback to 615.78.08 (unqualified))
+
+== q4-mps: UVM, issuer initializes, second process maps ==
+  -- q4-mps direct flags=0x2
+    issuer UVM_INITIALIZE flags=0x2: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x10006(NV_WARN_NOTHING_TO_DO)
+    second process mmap(addr=offset=0x3b0000000000): mmap=ok addr=0x3b0000000000 read@0=00000000000000000000000000000000 own_write_readback=yes uvm_validate_from_mapper=0x0(NV_OK) uvm_mm_initialize_from_mapper=0x10006(NV_WARN_NOTHING_TO_DO)
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x0(NV_OK)
+    issuer mmap of the same range: err errno=98 (Address already in use (os error 98))
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-mps direct flags=0x2: ok
+  -- q4-mps broker flags=0x2
+    issuer UVM_INITIALIZE flags=0x2: 0x0(NV_OK)
+    issuer UVM_MM_INITIALIZE(uvmFd=issuer fd): 0x10006(NV_WARN_NOTHING_TO_DO)
+    second process mmap(addr=offset=0x3b0000000000): mmap=ok addr=0x3b0000000000 read@0=00000000000000000000000000000000 own_write_readback=yes uvm_validate_from_mapper=0x0(NV_OK) uvm_mm_initialize_from_mapper=0x10006(NV_WARN_NOTHING_TO_DO)
+    issuer UVM_VALIDATE_VA_RANGE(second-process range): 0x0(NV_OK)
+    second process exit: exit status: 0
+    issuer UVM_VALIDATE_VA_RANGE after second process exit: 0x1e(NV_ERR_INVALID_ADDRESS)
+  RESULT q4-mps broker flags=0x2: ok
+
+native_gpu_probe: done, 0 probe(s) reported errors
+--- native_gpu_probe --only q4-mps: exit=0 wall_ms=29
+
+######## q1 unified memory + kernel: native vs runsc --nvproxy ########
+--- q1 native run 1
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 native run 1: exit=0 wall_ms=340
+--- q1 native run 2
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 native run 2: exit=0 wall_ms=333
+--- q1 native run 3
+$ $WORK/cuda_uvm
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 native run 3: exit=0 wall_ms=319
+--- q1 runsc --nvproxy --platform=systrap run 1
+$ sudo -n $RUNSC --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-1416239-1
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=systrap run 1: exit=0 wall_ms=512
+--- q1 runsc --nvproxy --platform=systrap run 2
+$ sudo -n $RUNSC --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-1416239-2
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=systrap run 2: exit=0 wall_ms=424
+--- q1 runsc --nvproxy --platform=systrap run 3
+$ sudo -n $RUNSC --root $WORK/runsc-root-systrap --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-systrap-1416239-3
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=systrap run 3: exit=0 wall_ms=432
+--- q1 runsc --nvproxy --platform=ptrace run 1
+$ sudo -n $RUNSC --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-1416239-1
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=ptrace run 1: exit=0 wall_ms=492
+--- q1 runsc --nvproxy --platform=ptrace run 2
+$ sudo -n $RUNSC --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-1416239-2
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=ptrace run 2: exit=0 wall_ms=506
+--- q1 runsc --nvproxy --platform=ptrace run 3
+$ sudo -n $RUNSC --root $WORK/runsc-root-ptrace --platform=ptrace --network=none --ignore-cgroups --nvproxy run --bundle $WORK/bundle rvisor-probe-ptrace-1416239-3
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+--- q1 runsc --nvproxy --platform=ptrace run 3: exit=0 wall_ms=495
+q1 runsc --nvproxy --platform=kvm skipped: /dev/kvm absent
+
+######## q5 checkpoint ########
+--- ckpt symbols
+$ $WORK/ckpt symbols
+  cuInit                             CUDA_SUCCESS (0) 67.95 ms
+  cuDriverGetVersion: CUDA_SUCCESS -> 0
+  compiled against CUDA_VERSION 13040
+  dlsym cuCheckpointProcessGetState            present
+  dlsym cuCheckpointProcessLock                present
+  dlsym cuCheckpointProcessCheckpoint          present
+  dlsym cuCheckpointProcessRestore             present
+  dlsym cuCheckpointProcessUnlock              present
+  dlsym cuCheckpointProcessGetRestoreThreadId  present
+  dlsym cuCheckpointOperationComplete          present
+--- ckpt symbols: exit=0 wall_ms=145
+--- cuda-checkpoint CLI on a child holding 1024 MiB
+READY pid=1424107 mib=1024
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1424107
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=19
+--- cuda-checkpoint --toggle (suspend)
+$ cuda-checkpoint --toggle --pid 1424107
+--- cuda-checkpoint --toggle (suspend): exit=0 wall_ms=839
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1424107
+checkpointed
+--- cuda-checkpoint --get-state: exit=0 wall_ms=163
+--- cuda-checkpoint --toggle (resume)
+$ cuda-checkpoint --toggle --pid 1424107
+--- cuda-checkpoint --toggle (resume): exit=0 wall_ms=405
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1424107
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=18
+--- cuda-checkpoint --action lock
+$ cuda-checkpoint --action lock --pid 1424107
+--- cuda-checkpoint --action lock: exit=0 wall_ms=18
+--- cuda-checkpoint --action checkpoint
+$ cuda-checkpoint --action checkpoint --pid 1424107
+--- cuda-checkpoint --action checkpoint: exit=0 wall_ms=864
+--- cuda-checkpoint --action restore
+$ cuda-checkpoint --action restore --pid 1424107
+--- cuda-checkpoint --action restore: exit=0 wall_ms=425
+--- cuda-checkpoint --action unlock
+$ cuda-checkpoint --action unlock --pid 1424107
+--- cuda-checkpoint --action unlock: exit=0 wall_ms=21
+hold child output:
+READY pid=1424107 mib=1024
+VERIFY ok
+--- ckpt api 256 MiB
+$ $WORK/ckpt api 256
+  child pid=1425483 holds 256 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 11.16 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.19 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1425485
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 403.75 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 192.23 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.18 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 598.21 ms
+  child verify after the sequence: ok
+--- ckpt api 256 MiB: exit=0 wall_ms=1105
+--- ckpt api 2048 MiB
+$ $WORK/ckpt api 2048
+  child pid=1425859 holds 2048 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 12.11 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.24 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.04 ms
+  restore thread tid=1425860
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 1193.65 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 513.02 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.05 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 1708.85 ms
+  child verify after the sequence: ok
+--- ckpt api 2048 MiB: exit=0 wall_ms=3095
+--- ckpt uvm (expect refusal)
+$ $WORK/ckpt uvm
+  child pid=1426756 holds 64 MiB device memory + 64 MiB managed (UVM)
+  parent cuInit                      CUDA_SUCCESS (0) 11.75 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.20 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1426757
+  cuCheckpointProcessCheckpoint      CUDA_ERROR_NOT_SUPPORTED (801) 25.13 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 275.07 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 301.01 ms
+  child verify cuMemcpyDtoH: CUDA_ERROR_LAUNCH_FAILED (719)
+  child verify after the sequence: FAIL
+--- ckpt uvm (expect refusal): exit=0 wall_ms=681
+--- ckpt uvm, lock and unlock only
+$ $WORK/ckpt uvm lock
+  child pid=1426935 holds 64 MiB device memory + 64 MiB managed (UVM)
+  parent cuInit                      CUDA_SUCCESS (0) 11.23 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.20 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1426936
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 0.15 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 0.71 ms
+  child verify after the sequence: ok
+--- ckpt uvm, lock and unlock only: exit=0 wall_ms=465
+--- ckpt maps
+$ $WORK/ckpt maps
+  child pid=1427183 holds 64 MiB device memory
+  device memory only: /dev/nvidia-uvm mappings=1 (2048 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+  child pid=1427199 holds 64 MiB device memory + 64 MiB managed (UVM)
+  device + managed memory: /dev/nvidia-uvm mappings=2 (67584 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+--- ckpt maps: exit=0 wall_ms=913
+--- ckpt custom 256 MiB
+$ $WORK/ckpt custom 256
+  child pid=1427375 holds 256 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 11.41 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 102.78 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.31 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 45.05 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 556.11 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 97.24 ms
+  state: 5(other)
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 53.38 ms
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.51 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 769.39 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB: exit=0 wall_ms=1618
+--- ckpt custom 256 MiB, target frozen during copies
+$ $WORK/ckpt custom 256 freeze
+  child pid=1427803 holds 256 MiB device memory
+  parent cuInit                      CUDA_SUCCESS (0) 11.32 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 96.46 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.36 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 44.42 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30265.31 ms (target frozen throughout)
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 100.37 ms
+  state: 5(other)
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30227.40 ms (target frozen throughout)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.37 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 60655.46 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB, target frozen during copies: exit=0 wall_ms=61540
+
+######## broker transport baseline: ipc_bench ########
+--- ipc_bench
+$ ./target/release/examples/ipc_bench
+transport           payload  conc     p50_us     p95_us     p99_us        ops/s        MiB/s
+---------------------------------------------------------------------------------------------
+uds_arena_direct       64 B     1      15.33      18.10      27.88        64831          7.9
+uds_arena_pool         64 B     1      37.81      55.86      66.43        25327          3.1
+shm_futex_pure         64 B     1      16.27      21.73      32.57        57429          7.0
+shm_futex_spin         64 B     1       0.74       1.18       1.43      1149811        140.4
+uds_copy_baseline      64 B     1      18.05      23.75      31.65        51084          6.2
+
+uds_arena_direct       64 B     4      33.81      62.76      84.52       109214         13.3
+uds_arena_pool         64 B     4      47.85      85.54     107.28        76998          9.4
+shm_futex_pure         64 B     4       3.75      23.30      27.34       498383         60.8
+shm_futex_spin         64 B     4       1.37       2.09       2.78      2434818        297.2
+uds_copy_baseline      64 B     4      45.37      66.55      86.83        87168         10.6
+
+uds_arena_direct       64 B     8      83.19     210.25     301.58        82002         10.0
+uds_arena_pool         64 B     8      83.65     200.09     286.15        81661         10.0
+shm_futex_pure         64 B     8       2.32      16.55      24.22      1506042        183.8
+shm_futex_spin         64 B     8       1.97       2.93       4.05      3366395        410.9
+uds_copy_baseline      64 B     8     115.50     235.80     324.05        62196          7.6
+
+uds_arena_direct       64 B    16     169.37     447.36     637.34        78825          9.6
+uds_arena_pool         64 B    16     172.54     456.00     647.69        77608          9.5
+shm_futex_pure         64 B    16       2.55      13.97      23.88      1824599        222.7
+shm_futex_spin         64 B    16       2.45       3.71       5.99      3104530        379.0
+uds_copy_baseline      64 B    16     218.08     539.50     760.29        62208          7.6
+
+uds_arena_direct      4 KiB     1      14.69      19.40      27.81        64269        502.1
+uds_arena_pool        4 KiB     1      39.82      58.74      70.14        23770        185.7
+shm_futex_pure        4 KiB     1      16.77      22.06      31.53        56046        437.9
+shm_futex_spin        4 KiB     1       0.74       1.16       1.45      1141499       8918.0
+uds_copy_baseline     4 KiB     1      19.09      26.87      36.11        48887        381.9
+
+uds_arena_direct      4 KiB     4      34.42      65.97      89.01       104205        814.1
+uds_arena_pool        4 KiB     4      46.52      84.64     107.09        77913        608.7
+shm_futex_pure        4 KiB     4       4.03      23.81      29.28       449847       3514.4
+shm_futex_spin        4 KiB     4       1.29       2.04       2.64      2529709      19763.3
+uds_copy_baseline     4 KiB     4      43.36      64.62      81.74        89860        702.0
+
+uds_arena_direct      4 KiB     8      82.79     203.19     286.82        83354        651.2
+uds_arena_pool        4 KiB     8      90.28     206.13     293.84        77351        604.3
+shm_futex_pure        4 KiB     8       2.59      15.93      24.53      1639690      12810.1
+shm_futex_spin        4 KiB     8       1.79       2.68       4.02      2860049      22344.1
+uds_copy_baseline     4 KiB     8     121.99     221.99     291.89        60150        469.9
+
+uds_arena_direct      4 KiB    16     145.52     422.69     606.82        88415        690.7
+uds_arena_pool        4 KiB    16     152.46     397.78     569.99        87877        686.5
+shm_futex_pure        4 KiB    16       3.23      16.96      26.99      1444710      11286.8
+shm_futex_spin        4 KiB    16       3.14       4.84       7.46      3137958      24515.3
+uds_copy_baseline     4 KiB    16     219.32     502.00     678.21        63229        494.0
+
+uds_arena_direct     64 KiB     1      15.37      19.26      28.50        63062       7882.7
+uds_arena_pool       64 KiB     1      28.99      37.13      47.49        33291       4161.3
+shm_futex_pure       64 KiB     1      17.32      25.10      32.43        52185       6523.1
+shm_futex_spin       64 KiB     1       0.81       1.25       1.54      1043701     130462.6
+uds_copy_baseline    64 KiB     1      35.49      46.03      54.01        28001       3500.1
+
+uds_arena_direct     64 KiB     4      29.29      58.39      80.53       124160      15520.0
+uds_arena_pool       64 KiB     4      50.30      89.41     111.49        74350       9293.7
+shm_futex_pure       64 KiB     4       3.93      22.51      26.24       474746      59343.3
+shm_futex_spin       64 KiB     4       1.22       1.77       2.12      2692782     336597.8
+uds_copy_baseline    64 KiB     4      71.11      97.73     142.04        55459       6932.3
+
+uds_arena_direct     64 KiB     8      72.06     182.20     269.39        94154      11769.2
+uds_arena_pool       64 KiB     8      72.99     173.45     237.80        93997      11749.6
+shm_futex_pure       64 KiB     8       2.54      18.13      25.39      1512032     189004.0
+shm_futex_spin       64 KiB     8       1.96       2.94       4.39      3169945     396243.1
+uds_copy_baseline    64 KiB     8     214.39     297.31     338.79        36419       4552.4
+
+uds_arena_direct     64 KiB    16     144.35     430.57     602.97        87811      10976.4
+uds_arena_pool       64 KiB    16     155.47     423.32     603.33        83287      10410.9
+shm_futex_pure       64 KiB    16       1.89       5.53      22.34      2224638     278079.8
+shm_futex_spin       64 KiB    16       2.99       4.33       5.59      7311097     913887.2
+uds_copy_baseline    64 KiB    16     678.44     960.22    1134.98        22764       2845.5
+
+uds_arena_direct      1 MiB     1      16.05      17.95      30.49        64739     129478.0
+uds_arena_pool        1 MiB     1      28.70      35.96      46.64        33430      66859.9
+shm_futex_pure        1 MiB     1      17.10      26.94      34.98        52872     105744.8
+shm_futex_spin        1 MiB     1       0.78       1.24       1.48      1045288    2090576.9
+uds_copy_baseline     1 MiB     1     197.51     266.62     290.96         4775       9549.4
+
+uds_arena_direct      1 MiB     4      37.94      75.33     104.00        93950     187899.3
+uds_arena_pool        1 MiB     4      42.66      80.68     108.79        81844     163688.5
+shm_futex_pure        1 MiB     4       8.75      22.60      31.74       341003     682006.4
+shm_futex_spin        1 MiB     4       1.28       1.84       2.40      2311745    4623489.1
+uds_copy_baseline     1 MiB     4     692.63     782.16     840.58         5691      11382.6
+
+uds_arena_direct      1 MiB     8      58.55     149.47     204.94       113541     227082.0
+uds_arena_pool        1 MiB     8      90.25     223.40     325.53        74164     148329.0
+shm_futex_pure        1 MiB     8       2.59      16.94      25.86      1269779    2539557.6
+shm_futex_spin        1 MiB     8       1.99       2.93       3.80      2225102    4450205.0
+uds_copy_baseline     1 MiB     8    1519.36    2271.74    4030.69         4856       9711.9
+
+uds_arena_direct      1 MiB    16     135.93     427.96     630.33        89992     179984.7
+uds_arena_pool        1 MiB    16     133.29     357.78     557.80        96073     192145.3
+shm_futex_pure        1 MiB    16       4.18      16.52      45.96       798674    1597348.4
+shm_futex_spin        1 MiB    16       2.08       4.23       8.31      1400500    2801000.3
+uds_copy_baseline     1 MiB    16    3068.95    5218.51    7155.77         5123      10245.2
+
+--- ipc_bench: exit=0 wall_ms=11609
+
+######## summary ########
+cargo build native_gpu_probe + ipc_bench: exit=0
+nvcc cuda_uvm.cu: exit=0
+cc ckpt.c: exit=0
+native_gpu_probe --only env: exit=0
+native_gpu_probe --only q2: exit=0
+native_gpu_probe --only q3-sysmem: exit=0
+native_gpu_probe --only q3-vidmem: exit=0
+native_gpu_probe --only q4-flags0: exit=0
+native_gpu_probe --only q4-mps: exit=0
+q1 native run 1: exit=0
+q1 native run 2: exit=0
+q1 native run 3: exit=0
+q1 runsc --nvproxy --platform=systrap run 1: exit=0
+q1 runsc --nvproxy --platform=systrap run 2: exit=0
+q1 runsc --nvproxy --platform=systrap run 3: exit=0
+q1 runsc --nvproxy --platform=ptrace run 1: exit=0
+q1 runsc --nvproxy --platform=ptrace run 2: exit=0
+q1 runsc --nvproxy --platform=ptrace run 3: exit=0
+ckpt symbols: exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --toggle (suspend): exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --toggle (resume): exit=0
+cuda-checkpoint --get-state: exit=0
+cuda-checkpoint --action lock: exit=0
+cuda-checkpoint --action checkpoint: exit=0
+cuda-checkpoint --action restore: exit=0
+cuda-checkpoint --action unlock: exit=0
+ckpt api 256 MiB: exit=0
+ckpt api 2048 MiB: exit=0
+ckpt uvm (expect refusal): exit=0
+ckpt uvm, lock and unlock only: exit=0
+ckpt maps: exit=0
+ckpt custom 256 MiB: exit=0
+ckpt custom 256 MiB, target frozen during copies: exit=0
+ipc_bench: exit=0
+```
+
+The `q2` spin sweep (summary lines of each invocation):
+
+```
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+date_utc: 2026-12-01T11:20:25Z
+######## RVISOR_GPUIO_SPIN=256 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.82us p50_spread=0.82..1.47us median_p95=0.97us median_p99=1.06us delta_vs_direct=+0.30us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=29.23us p50_spread=29.07..29.34us median_p95=37.20us median_p99=44.75us delta_vs_direct=+28.71us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.23us p50_spread=8.22..8.25us median_p95=8.30us median_p99=13.17us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=25.97us p50_spread=17.56..26.04us median_p95=28.95us median_p99=38.48us delta_vs_direct=+17.74us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=39.17us p50_spread=38.48..40.76us median_p95=49.49us median_p99=59.25us delta_vs_direct=+30.94us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.27..2.29us median_p95=2.41us median_p99=2.43us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.67us p50_spread=2.67..2.67us median_p95=2.83us median_p99=3.47us delta_vs_direct=+0.38us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=31.35us p50_spread=31.22..31.63us median_p95=40.38us median_p99=48.47us delta_vs_direct=+29.06us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=1024 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.53us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=1.06us p50_spread=0.99..1.32us median_p95=1.50us median_p99=1.73us delta_vs_direct=+0.54us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=36.74us p50_spread=29.09..43.14us median_p95=50.25us median_p99=60.49us delta_vs_direct=+36.22us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.22us p50_spread=8.18..8.29us median_p95=8.29us median_p99=14.78us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.90us p50_spread=8.88..8.93us median_p95=9.28us median_p99=17.46us delta_vs_direct=+0.68us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=48.65us p50_spread=48.33..49.67us median_p95=65.08us median_p99=75.91us delta_vs_direct=+40.43us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.30us p50_spread=2.30..2.30us median_p95=2.79us median_p99=3.31us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.87us p50_spread=2.84..2.99us median_p95=3.70us median_p99=5.31us delta_vs_direct=+0.57us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=40.47us p50_spread=40.38..41.20us median_p95=52.97us median_p99=63.64us delta_vs_direct=+38.17us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=4096 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=1.10us p50_spread=1.10..1.12us median_p95=1.65us median_p99=1.78us delta_vs_direct=+0.58us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=19.93us p50_spread=19.91..22.73us median_p95=27.09us median_p99=36.98us delta_vs_direct=+19.41us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.23us p50_spread=8.23..8.24us median_p95=8.34us median_p99=13.75us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.72us p50_spread=8.71..8.74us median_p95=9.23us median_p99=14.33us delta_vs_direct=+0.49us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=29.51us p50_spread=29.41..29.64us median_p95=40.02us median_p99=52.15us delta_vs_direct=+21.28us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.29..2.30us median_p95=2.43us median_p99=2.45us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.92us p50_spread=2.91..2.93us median_p95=3.49us median_p99=4.07us delta_vs_direct=+0.63us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=23.80us p50_spread=23.44..24.36us median_p95=30.29us median_p99=39.41us delta_vs_direct=+21.51us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=16384 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.81us p50_spread=0.81..0.90us median_p95=1.02us median_p99=1.15us delta_vs_direct=+0.29us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=19.54us p50_spread=19.52..19.56us median_p95=23.27us median_p99=30.02us delta_vs_direct=+19.02us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.17us p50_spread=8.17..8.17us median_p95=8.32us median_p99=14.04us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.58us p50_spread=8.56..8.59us median_p95=8.76us median_p99=13.86us delta_vs_direct=+0.41us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=29.07us p50_spread=29.04..29.07us median_p95=34.10us median_p99=41.71us delta_vs_direct=+20.90us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.40us p50_spread=2.40..2.41us median_p95=2.42us median_p99=2.44us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.67us p50_spread=2.67..2.67us median_p95=2.91us median_p99=3.31us delta_vs_direct=+0.27us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=20.60us p50_spread=20.55..21.99us median_p95=26.34us median_p99=33.98us delta_vs_direct=+18.20us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=65536 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.53us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=1.00us p50_spread=0.98..1.03us median_p95=1.48us median_p99=1.74us delta_vs_direct=+0.48us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=22.62us p50_spread=22.05..22.65us median_p95=30.09us median_p99=36.95us delta_vs_direct=+22.10us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.22us p50_spread=8.19..8.24us median_p95=8.68us median_p99=16.00us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.90us p50_spread=8.81..11.40us median_p95=9.30us median_p99=17.32us delta_vs_direct=+0.68us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=30.12us p50_spread=29.40..31.70us median_p95=42.65us median_p99=58.64us delta_vs_direct=+21.90us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.29..2.29us median_p95=2.42us median_p99=3.45us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.86us p50_spread=2.85..2.89us median_p95=3.47us median_p99=3.97us delta_vs_direct=+0.57us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=24.28us p50_spread=23.70..24.67us median_p95=31.37us median_p99=42.97us delta_vs_direct=+21.99us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=256 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.65us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.81us p50_spread=0.81..0.82us median_p95=0.94us median_p99=1.04us delta_vs_direct=+0.29us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=28.89us p50_spread=28.65..28.92us median_p95=34.56us median_p99=44.54us delta_vs_direct=+28.37us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.17us p50_spread=8.16..8.17us median_p95=8.38us median_p99=15.29us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=18.38us p50_spread=17.90..25.76us median_p95=28.23us median_p99=37.17us delta_vs_direct=+10.21us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=38.72us p50_spread=38.70..39.04us median_p95=48.77us median_p99=57.11us delta_vs_direct=+30.55us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.40us p50_spread=2.39..2.40us median_p95=2.43us median_p99=2.45us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.65us p50_spread=2.64..2.66us median_p95=3.29us median_p99=3.43us delta_vs_direct=+0.25us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=31.71us p50_spread=31.56..31.71us median_p95=41.11us median_p99=49.66us delta_vs_direct=+29.31us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=1024 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.53us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=1.05us p50_spread=0.96..1.09us median_p95=1.52us median_p99=1.65us delta_vs_direct=+0.53us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=38.45us p50_spread=37.49..42.34us median_p95=55.85us median_p99=64.60us delta_vs_direct=+37.93us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.23us p50_spread=8.23..8.23us median_p95=8.32us median_p99=14.30us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.72us p50_spread=8.71..8.74us median_p95=9.13us median_p99=17.00us delta_vs_direct=+0.49us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=49.83us p50_spread=49.62..53.66us median_p95=70.74us median_p99=80.48us delta_vs_direct=+41.60us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.33us p50_spread=2.29..3.47us median_p95=2.44us median_p99=3.48us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.86us p50_spread=2.78..3.24us median_p95=3.55us median_p99=4.49us delta_vs_direct=+0.53us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=40.71us p50_spread=40.27..46.91us median_p95=56.07us median_p99=67.61us delta_vs_direct=+38.38us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=4096 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.53us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.82us p50_spread=0.82..0.82us median_p95=1.01us median_p99=1.12us delta_vs_direct=+0.30us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=19.66us p50_spread=19.64..19.89us median_p95=23.41us median_p99=30.69us delta_vs_direct=+19.14us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.13us p50_spread=8.13..8.15us median_p95=8.29us median_p99=15.42us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.58us p50_spread=8.57..8.58us median_p95=8.77us median_p99=14.16us delta_vs_direct=+0.45us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=29.11us p50_spread=29.09..29.22us median_p95=34.77us median_p99=42.89us delta_vs_direct=+20.98us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.30us p50_spread=2.28..2.32us median_p95=2.43us median_p99=2.44us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.67us p50_spread=2.66..2.67us median_p95=2.82us median_p99=3.44us delta_vs_direct=+0.37us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=22.27us p50_spread=20.66..23.56us median_p95=25.69us median_p99=34.65us delta_vs_direct=+19.97us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=16384 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.82us p50_spread=0.81..0.82us median_p95=1.02us median_p99=1.17us delta_vs_direct=+0.30us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=20.36us p50_spread=19.62..21.29us median_p95=23.23us median_p99=32.74us delta_vs_direct=+19.84us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.16us p50_spread=8.14..8.17us median_p95=8.23us median_p99=12.80us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.54us p50_spread=8.53..8.55us median_p95=8.79us median_p99=14.37us delta_vs_direct=+0.38us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=29.11us p50_spread=29.05..29.55us median_p95=35.32us median_p99=43.72us delta_vs_direct=+20.95us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.28..2.40us median_p95=2.42us median_p99=2.43us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.73us p50_spread=2.71..2.73us median_p95=3.21us median_p99=3.47us delta_vs_direct=+0.44us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=23.50us p50_spread=21.04..23.61us median_p95=26.33us median_p99=35.84us delta_vs_direct=+21.21us
+  RESULT q2 rm hop: ok
+######## RVISOR_GPUIO_SPIN=65536 ########
+  hop FIONREAD(pipe) summary direct           median_p50=0.52us p50_spread=0.52..0.52us median_p95=0.52us median_p99=0.52us delta_vs_direct=+0.00us
+  hop FIONREAD(pipe) summary broker_shm_ring  median_p50=0.81us p50_spread=0.81..0.81us median_p95=0.93us median_p99=1.00us delta_vs_direct=+0.29us
+  hop FIONREAD(pipe) summary broker_uds       median_p50=22.58us p50_spread=20.16..22.59us median_p95=24.50us median_p99=34.14us delta_vs_direct=+22.06us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary direct           median_p50=8.22us p50_spread=8.21..8.22us median_p95=8.28us median_p99=12.88us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_shm_ring  median_p50=8.51us p50_spread=8.51..8.53us median_p95=8.76us median_p99=15.77us delta_vs_direct=+0.29us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES,4B) summary broker_uds       median_p50=29.00us p50_spread=28.95..29.10us median_p95=34.96us median_p99=44.20us delta_vs_direct=+20.78us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary direct           median_p50=2.29us p50_spread=2.28..2.38us median_p95=2.42us median_p99=3.33us delta_vs_direct=+0.00us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_shm_ring  median_p50=2.86us p50_spread=2.69..2.89us median_p95=3.38us median_p99=3.58us delta_vs_direct=+0.57us
+  hop RM_CONTROL(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2,1032B) summary broker_uds       median_p50=23.70us p50_spread=21.30..24.90us median_p95=29.12us median_p99=40.86us delta_vs_direct=+21.41us
+  RESULT q2 rm hop: ok
+```
+
+`native_gpu_trace.sh`:
+
+```
+######## native_gpu_trace.sh ########
+date_utc: 2026-12-01T11:15:52Z
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+mode: trace
+kernel: Linux 7.0.0-1017-aws x86_64
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+strace -- version 6.8
+
+######## driver and userspace ########
+loaded module: 615.71.09
+/dev/nvidia-uvm
+/dev/nvidia-uvm-tools
+/dev/nvidia0
+/dev/nvidiactl
+installed userspace: 615.71.09
+userspace used: 615.71.09 (installed)
+Cuda compilation tools, release 13.4, V13.4.92
+Build cuda_13.4.r13.4/compiler.38855100_0
+
+######## build ########
+--- cargo build nv_trace_audit nv_trace_selftest
+$ cargo build --quiet --release --manifest-path ./Cargo.toml -p rvisor-warden-gpu --example nv_trace_audit -p rvisor-warden-gpuio --example nv_trace_selftest
+--- cargo build nv_trace_audit nv_trace_selftest: exit=0 wall_ms=16955
+driver version for layouts: 615.71.09
+--- layout tables
+$ sh -c "$0" --driver "$1" --shim-tables > "$2" $BIN/nv_trace_audit 615.71.09 $WORK/nvtrace_tables.h
+--- layout tables: exit=0 wall_ms=4
+--- cc nvtrace.c
+$ cc -O2 -Wall -Wextra -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
+--- cc nvtrace.c: exit=0 wall_ms=429
+--- nvcc cuda_plain.cu
+$ $CUDA_HOME/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
+--- nvcc cuda_plain.cu: exit=0 wall_ms=1223
+--- nvcc cuda_uvm.cu
+$ $CUDA_HOME/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=951
+TORCH_PYTHON not set: torch_work not recorded
+
+######## record ########
+--- record nvidia-smi
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi.strace env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_OUT=$TRACE_DIR/nvidia-smi.trace LD_PRELOAD=$WORK/libnvtrace.so /usr/bin/nvidia-smi
+--- record nvidia-smi: exit=0 wall_ms=293
+program output: 20 lines (kept in $TRACE_DIR/nvidia-smi.out)
+cross-check nvidia-smi: recorder ioctls=92; strace ioctls on the recorded nodes=92 (all ioctls=92); missed by the recorder=0
+raw trace: 481737 bytes, sha256 f3ff530a3933a76580dbadeb757c8f22857ca6c896de474934b049edb485f87d
+--- record nvidia-smi-q
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-q.strace env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-q.trace LD_PRELOAD=$WORK/libnvtrace.so /usr/bin/nvidia-smi -q
+--- record nvidia-smi-q: exit=0 wall_ms=555
+program output: 277 lines (kept in $TRACE_DIR/nvidia-smi-q.out)
+cross-check nvidia-smi-q: recorder ioctls=179; strace ioctls on the recorded nodes=179 (all ioctls=179); missed by the recorder=0
+raw trace: 1923596 bytes, sha256 3666230028331f83df7b5ca2fed01cc5200f8cdec721b5b21ce62db6038b268b
+--- record nvidia-smi-csv
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/nvidia-smi-csv.strace env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_OUT=$TRACE_DIR/nvidia-smi-csv.trace LD_PRELOAD=$WORK/libnvtrace.so /usr/bin/nvidia-smi --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv
+--- record nvidia-smi-csv: exit=0 wall_ms=99
+program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv.out)
+cross-check nvidia-smi-csv: recorder ioctls=55; strace ioctls on the recorded nodes=55 (all ioctls=55); missed by the recorder=0
+raw trace: 52583 bytes, sha256 098e2bbc1f4a05a12ebd2a59225847f9bcce2e5728ba89500b7bb37a8dbd4205
+--- record cuda_plain
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_plain.strace env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_OUT=$TRACE_DIR/cuda_plain.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
+--- record cuda_plain: exit=0 wall_ms=620
+program output: 1 lines (kept in $TRACE_DIR/cuda_plain.out)
+cuda_plain: OK n=4194304 mismatches=0
+cross-check cuda_plain: recorder ioctls=419; strace ioctls on the recorded nodes=419 (all ioctls=419); missed by the recorder=0
+raw trace: 1368710 bytes, sha256 307d6e7573f608453f551533e472f4182fd7501453c9f04f1997a7657ee4d66c
+--- record cuda_uvm
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm.out strace -f -y -qq -e trace=ioctl -o $TRACE_DIR/cuda_uvm.strace env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_OUT=$TRACE_DIR/cuda_uvm.trace LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_uvm
+--- record cuda_uvm: exit=0 wall_ms=641
+program output: 1 lines (kept in $TRACE_DIR/cuda_uvm.out)
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+cross-check cuda_uvm: recorder ioctls=418; strace ioctls on the recorded nodes=418 (all ioctls=418); missed by the recorder=0
+raw trace: 1331129 bytes, sha256 ccd1856cb2bce58a2bec21199a75c2ffcfe13dc22b38100e1c348e6020539b52
+
+######## record under runsc --nvproxy ########
+runsc version release-20261123.2
+runsc flags: --platform=systrap --nvproxy
+--- record nvidia-smi-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-runsc.out sudo -n $RUNSC --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-1451537-nvidia-smi-runsc
+--- record nvidia-smi-runsc: exit=0 wall_ms=303
+program output: 20 lines (kept in $TRACE_DIR/nvidia-smi-runsc.out); exit=0
+recorder ioctls: 91
+raw trace: 479435 bytes, sha256 96d619f60c357ed8d9cc7692cf8983e9f65626d293ccd98c4579cc4edd5af34e
+--- record nvidia-smi-q-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-q-runsc.out sudo -n $RUNSC --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-1451537-nvidia-smi-q-runsc
+--- record nvidia-smi-q-runsc: exit=0 wall_ms=392
+program output: 277 lines (kept in $TRACE_DIR/nvidia-smi-q-runsc.out); exit=0
+recorder ioctls: 177
+raw trace: 1919134 bytes, sha256 4b7d22ea93457da04cbd61fabecfb13b5439706110a51992d03f2e437abeb2b6
+--- record nvidia-smi-csv-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/nvidia-smi-csv-runsc.out sudo -n $RUNSC --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-1451537-nvidia-smi-csv-runsc
+--- record nvidia-smi-csv-runsc: exit=0 wall_ms=135
+program output: 2 lines (kept in $TRACE_DIR/nvidia-smi-csv-runsc.out); exit=0
+recorder ioctls: 53
+raw trace: 50763 bytes, sha256 0fd7eeff10ab679ced09e958f27532e8d76c87e42d6a53cc80cf440f154e023b
+--- record cuda_plain-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_plain-runsc.out sudo -n $RUNSC --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-1451537-cuda-plain-runsc
+--- record cuda_plain-runsc: exit=0 wall_ms=590
+program output: 1 lines (kept in $TRACE_DIR/cuda_plain-runsc.out); exit=0
+cuda_plain: OK n=4194304 mismatches=0
+recorder ioctls: 416
+raw trace: 1358839 bytes, sha256 121aa713f4fd76e4af0fad7df676cc5dbe62bcfbb8f2e58c24e8cfba72f2f5ee
+--- record cuda_uvm-runsc
+$ sh -c out=$0; exec "$@" > "$out" 2>&1 $TRACE_DIR/cuda_uvm-runsc.out sudo -n $RUNSC --root $WORK/runsc/root --platform=systrap --network=none --ignore-cgroups --nvproxy run --bundle $WORK/runsc/bundle rvisor-trace-1451537-cuda-uvm-runsc
+--- record cuda_uvm-runsc: exit=0 wall_ms=586
+program output: 1 lines (kept in $TRACE_DIR/cuda_uvm-runsc.out); exit=0
+cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+recorder ioctls: 415
+raw trace: 1321145 bytes, sha256 8373bdeb8ac4481360c5c711b51d581869d5a99b2df22bbf605791ed9f93fbc1
+
+######## recorder overhead ########
+per-call cost: ns per control-shaped ioctl on /dev/null (fails in the kernel at once), 100000 calls
+overhead loop (ns per ioctl) round 1: none=418 stats=2078 trace=20853
+overhead loop (ns per ioctl) round 2: none=427 stats=2067 trace=21653
+overhead loop (ns per ioctl) round 3: none=428 stats=2076 trace=20478
+overhead loop (ns per ioctl) round 4: none=428 stats=2075 trace=20414
+overhead loop (ns per ioctl) round 5: none=428 stats=2069 trace=20384
+overhead loop (ns per ioctl) none: median=428 min=418 max=428 n=5
+overhead loop (ns per ioctl) stats: median=2075 min=2067 max=2078 n=5
+overhead loop (ns per ioctl) trace: median=20478 min=20384 max=21653 n=5
+whole program: wall time of cuda_plain in microseconds
+overhead cuda_plain (wall us) round 1: none=394110 stats=321265 trace=377988
+overhead cuda_plain (wall us) round 2: none=300567 stats=351179 trace=327194
+overhead cuda_plain (wall us) round 3: none=342915 stats=362119 trace=327711
+overhead cuda_plain (wall us) round 4: none=292649 stats=353673 trace=322471
+overhead cuda_plain (wall us) round 5: none=336604 stats=316787 trace=369593
+overhead cuda_plain (wall us) none: median=336604 min=292649 max=394110 n=5
+overhead cuda_plain (wall us) stats: median=351179 min=316787 max=362119 n=5
+overhead cuda_plain (wall us) trace: median=327711 min=322471 max=377988 n=5
+--- statistics of one cuda_plain run
+$ env LD_LIBRARY_PATH=$CUDA_HOME/lib64:$CUDA_HOME/lib: NVTRACE_STATS=$WORK/stats LD_PRELOAD=$WORK/libnvtrace.so $WORK/cuda_plain
+cuda_plain: OK n=4194304 mismatches=0
+--- statistics of one cuda_plain run: exit=0 wall_ms=302
+busiest five by total time (of 111 kinds):
+nvstat 1 pid=N mode=native ioctls=419 ioctl_ns=134961945 samples=419 dropped=0
+K uvm 0x25 0x0 count=1 total_ns=57281890 p50_ns=57281890 p99_ns=57281890 max_ns=57281890
+K uvm 0x1b 0x0 count=16 total_ns=18324963 p50_ns=1394045 p99_ns=1875667 max_ns=1875667
+K ctl 0x2b 0x3e count=22 total_ns=11301467 p50_ns=23771 p99_ns=9608501 max_ns=9608501
+K ctl 0x2b 0xc56f count=16 total_ns=9787645 p50_ns=583125 p99_ns=800540 max_ns=800540
+K gpu 0x27 0x0 count=4 total_ns=5201381 p50_ns=1287192 p99_ns=1356465 max_ns=1356465
+
+######## audit ########
+no gVisor table for driver 615.71.09: the worklist is not split by what gVisor allows
+--- nv_trace_audit
+$ $BIN/nv_trace_audit --driver 615.71.09 --label nvidia-smi $TRACE_DIR/nvidia-smi.trace --label nvidia-smi-q $TRACE_DIR/nvidia-smi-q.trace --label nvidia-smi-csv $TRACE_DIR/nvidia-smi-csv.trace --label cuda_plain $TRACE_DIR/cuda_plain.trace --label cuda_uvm $TRACE_DIR/cuda_uvm.trace --label nvidia-smi-runsc $TRACE_DIR/nvidia-smi-runsc.trace --label nvidia-smi-q-runsc $TRACE_DIR/nvidia-smi-q-runsc.trace --label nvidia-smi-csv-runsc $TRACE_DIR/nvidia-smi-csv-runsc.trace --label cuda_plain-runsc $TRACE_DIR/cuda_plain-runsc.trace --label cuda_uvm-runsc $TRACE_DIR/cuda_uvm-runsc.trace
+==== nv_trace_audit: nvidia-smi ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=111 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 1 native results
+device nodes:
+  nvidia-caps/*: native open ok=1 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x1
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 92 (nvidia-uvm=4 nvidia0=4 nvidiactl=84)
+ioctl size source: _IOC_SIZE=88 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=8 NOT=2 REJECTED=1 handled=81
+worklist (58 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (status 0x22, without the driver) x1
+   11. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   12. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   13. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   14. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   15. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   16. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => handled x4
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   18. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   19. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   20. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => handled x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   23. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   24. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   25. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   26. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => handled x1
+   27. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=6 size=32 params=580 => handled x6
+   28. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   29. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   30. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   31. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   32. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (status 0x22, without the driver) x1
+   33. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   34. RM_CONTROL 0x20810110 [not in ABI table] n=2 size=32 params=1 => handled x2
+   35. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=3 => handled x6
+   36. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 => handled x1
+   37. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   38. RM_CONTROL 0x20800133 NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION [simple, 8 B] n=1 size=32 params=8 => handled x1
+   39. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=1 size=32 params=1664 => handled x1
+   40. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   41. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   42. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   43. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=4 size=32 params=8 => handled x4
+   44. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=1432 => handled x1
+   45. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=844 native_errno=0 native_status_nonzero=1 => handled x1
+   46. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=20512 => handled x1
+   47. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=54352 => handled x1
+   48. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=1 size=32 params=1028 => handled x1
+   49. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=2 size=32 params=4 => handled x2
+   50. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   51. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   52. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   53. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   54. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=6 size=32 params=3812 => DENIED (status 0x56, without the driver) x6
+   55. RM_ALLOC class 0x208f NV20_SUBDEVICE_DIAG [simple, 0 B] n=1 size=48 params=0 => handled x1
+   56. RM_CONTROL 0x208f1105 NV208F_CTRL_CMD_GPU_VERIFY_INFOROM [simple, 8 B] n=1 size=32 params=8 => handled x1
+   57. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+   58. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x4
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-q ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=198 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 1 native results
+device nodes:
+  nvidia-caps/*: native open ok=1 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x1
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 179 (nvidia-uvm=4 nvidia0=4 nvidiactl=171)
+ioctl size source: _IOC_SIZE=175 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=22 NOT=5 REJECTED=1 handled=151
+worklist (98 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (status 0x22, without the driver) x1
+   11. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   12. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   13. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   14. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   15. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   16. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=5 size=32 params=40 => handled x5
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   18. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   19. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   20. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   23. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   24. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   25. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   26. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   27. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   28. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=9 size=32 params=580 => handled x9
+   29. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   30. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=3 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x3
+   31. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   32. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (status 0x22, without the driver) x1
+   33. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   34. RM_CONTROL 0x20810111 [not in ABI table] n=1 size=32 params=4 => handled x1
+   35. RM_CONTROL 0x20810110 [not in ABI table] n=1 size=32 params=1 => handled x1
+   36. RM_CONTROL 0x00000b02 [not in ABI table] n=1 size=32 params=12 => DENIED (status 0x56, without the driver) x1
+   37. RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] n=3 size=32 params=136 => handled x3
+   38. RM_CONTROL 0x20800802 NV2080_CTRL_CMD_BIOS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   39. RM_CONTROL 0x208001a4 [not in ABI table] n=1 size=32 params=16 => DENIED (status 0x56, without the driver) x1
+   40. RM_CONTROL 0x20803083 [not in ABI table] n=1 size=32 params=39 => DENIED (status 0x56, without the driver) x1
+   41. RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] n=1 size=32 params=16 => handled x1
+   42. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=3 => handled x6
+   43. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 => handled x1
+   44. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   45. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   46. RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] n=1 size=48 params=0 => handled x1
+   47. RM_CONTROL 0x90e70113 [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   48. RM_CONTROL 0x90e70102 [not in ABI table] n=1 size=32 params=20 => DENIED (status 0x56, without the driver) x1
+   49. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   50. RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] n=1 size=32 params=4 => handled x1
+   51. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=1 size=32 params=72 => handled x1
+   52. RM_CONTROL 0x2080183c NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 [simple, 28 B] n=1 size=32 params=28 => handled x1
+   53. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   54. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   55. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   56. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=6 size=32 params=8 => handled x6
+   57. RM_CONTROL 0x20801813 [not in ABI table] n=2 size=32 params=76 => DENIED (status 0x56, without the driver) x2
+   58. RM_CONTROL 0x20801819 [not in ABI table] n=4 size=32 params=32 => DENIED (status 0x56, without the driver) x4
+   59. RM_CONTROL 0x20801829 [not in ABI table] n=1 size=32 params=12 => DENIED (status 0x56, without the driver) x1
+   60. RM_CONTROL 0x20801830 [not in ABI table] n=1 size=32 params=4 => DENIED (status 0x56, without the driver) x1
+   61. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=1432 => handled x1
+   62. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=844 native_errno=0 native_status_nonzero=1 => handled x1
+   63. RM_CONTROL 0x2080a080 [not in ABI table] n=4 size=32 params=52 => handled x4
+   64. RM_CONTROL 0x20808546 [not in ABI table] n=25 size=32 params=24 native_errno=0 native_status_nonzero=16 => handled x25
+   65. RM_CONTROL 0x20808542 [not in ABI table] n=1 size=32 params=504 => handled x1
+   66. RM_CONTROL 0x20809038 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   67. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=3 size=32 params=1028 => handled x3
+   68. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=2 size=32 params=4 => handled x2
+   69. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   70. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   71. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   72. RM_CONTROL 0x2080016d [not in ABI table] n=1 size=32 params=12 => DENIED (status 0x56, without the driver) x1
+   73. RM_CONTROL 0x2080017b [not in ABI table] n=1 size=32 params=12 => DENIED (status 0x56, without the driver) x1
+   74. RM_CONTROL 0x20800133 NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION [simple, 8 B] n=2 size=32 params=8 => handled x2
+   75. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=1 size=32 params=1664 => handled x1
+   76. RM_CONTROL 0x20803404 [not in ABI table] n=1 size=32 params=2 => DENIED (status 0x56, without the driver) x1
+   77. RM_CONTROL 0x20803406 NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG [simple, 1 B] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => handled x1
+   78. RM_CONTROL 0x20801322 [not in ABI table] n=1 size=32 params=2056 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   79. RM_CONTROL 0x20801361 NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS [simple, 8208 B] n=1 size=32 params=8208 native_errno=0 native_status_nonzero=1 => handled x1
+   80. RM_CONTROL 0x2080853a [not in ABI table] n=3 size=32 params=15352 => handled x3
+   81. RM_CONTROL 0x2080852a [not in ABI table] n=1 size=32 params=1784 => handled x1
+   82. RM_CONTROL 0x2080852b [not in ABI table] n=1 size=32 params=3324 => handled x1
+   83. RM_CONTROL 0x20808536 [not in ABI table] n=1 size=32 params=24532 => handled x1
+   84. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=20512 => handled x1
+   85. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=54352 => handled x1
+   86. RM_CONTROL 0x2080a63c [not in ABI table] n=1 size=32 params=28 native_errno=0 native_status_nonzero=1 => handled x1
+   87. RM_CONTROL 0x2080a0f1 [not in ABI table] n=1 size=32 params=9216 native_errno=0 native_status_nonzero=1 => handled x1
+   88. RM_CONTROL 0x2080a0a7 [not in ABI table] n=1 size=32 params=17676 => handled x1
+   89. RM_CONTROL 0x2080a060 [not in ABI table] n=1 size=32 params=28 => handled x1
+   90. RM_CONTROL 0x20809019 [not in ABI table] n=1 size=32 params=12336 => handled x1
+   91. RM_CONTROL 0x2080a0a8 [not in ABI table] n=4 size=32 params=32908 => handled x4
+   92. RM_CONTROL 0x2080a06e [not in ABI table] n=1 size=32 params=12 => handled x1
+   93. RM_CONTROL 0x2080a0a4 [not in ABI table] n=1 size=32 params=67396 => handled x1
+   94. RM_CONTROL 0x2080a0a6 [not in ABI table] n=1 size=32 params=34720 => handled x1
+   95. RM_CONTROL 0x208001a3 NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO [simple, 320 B] n=2 size=32 params=320 => handled x2
+   96. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (status 0x56, without the driver) x3
+   97. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+   98. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x5
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-csv ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=74 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 1 native results
+device nodes:
+  nvidia-caps/*: native open ok=1 failed=0 adopted=0; proxy open: REJECTED: no MIG slice assigned x1
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 55 (nvidia-uvm=4 nvidia0=4 nvidiactl=47)
+ioctl size source: _IOC_SIZE=51 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=1 NOT=1 REJECTED=1 handled=52
+worklist (40 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=1 size=8 => handled x1
+    3. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    4. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    5. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    6. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    8. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+   10. RM_ALLOC class 0xc640 [not in ABI table] n=1 size=48 params=0 => DENIED (status 0x22, without the driver) x1
+   11. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   12. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   13. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   14. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   15. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   16. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => handled x4
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   18. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   19. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   20. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => handled x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   23. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   24. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   25. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   26. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => handled x1
+   27. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   28. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   29. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=2 size=32 params=1028 => handled x2
+   30. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=3 size=32 params=4 => handled x3
+   31. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   32. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   33. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   34. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   35. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   36. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=1 size=32 params=8 => handled x1
+   37. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   38. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   39. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+   40. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x4
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: cuda_plain ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=528 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 4 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=13 failed=0 adopted=0; proxy open: ok x13
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 419 (nvidia-uvm=78 nvidia0=30 nvidiactl=311)
+ioctl size source: _IOC_SIZE=341 layout_table=78; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=1 NOT=22 REJECTED=1 handled=395
+worklist (111 distinct requests, first-seen order):
+    1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => handled x2
+    4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+    6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => handled x2
+    7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => handled x1
+    8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => handled x1
+   13. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => handled x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   15. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   16. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => handled x1
+   17. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   18. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   19. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => handled x3
+   20. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   21. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   22. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   23. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   24. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   25. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   26. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   27. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   28. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   29. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   30. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   31. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   32. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   33. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   34. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   35. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   36. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   37. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=2 size=32 params=1664 => handled x2
+   38. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   39. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   42. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   43. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   44. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   45. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=12 size=32 params=24 => handled x12
+   46. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   47. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   48. RM_CONTROL 0x20802a02 NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK [simple, 8 B] n=2 size=32 params=8 => handled x2
+   49. RM_CONTROL 0x20802a0c NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO [simple, 12 B] n=2 size=32 params=12 => handled x2
+   50. RM_CONTROL 0x20800195 NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG [simple, 260 B] n=1 size=32 params=260 => handled x1
+   51. RM_CONTROL 0x2080019f NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO [simple, 688 B] n=1 size=32 params=688 => handled x1
+   52. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 10264 B] n=1 size=32 params=10264 => handled x1
+   53. RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] n=1 size=32 params=1928 => handled x1
+   54. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   55. RM_ALLOC class 0xc461 TURING_USERMODE_A [simple, 0 B] n=1 size=48 params=0 => handled x1
+   56. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=25 size=32 params=12 => handled x25
+   57. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=25 size=56 => handled x25
+   58. RM_ALLOC class 0x90e6 GF100_SUBDEVICE_MASTER [simple, 0 B] n=1 size=48 params=0 => handled x1
+   59. RM_CONTROL 0x90e60102 NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK [simple, 8 B] n=1 size=32 params=8 => handled x1
+   60. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   61. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=2 size=32 params=72 => handled x2
+   62. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => handled x2
+   63. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   64. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=2 size=32 params=68 => handled x2
+   65. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   66. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => handled x1
+   67. RM_CONTROL 0x00000136 NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS [simple, 4 B] n=1 size=32 params=4 => handled x1
+   68. RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] n=1 size=32 params=0 => handled x1
+   69. RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] n=1 size=32 params=0 => handled x1
+   70. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => handled x1
+   71. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => handled x1
+   72. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   73. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13864 B] n=1 size=32 params=13864 => handled x1
+   74. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   75. UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [custom UvmHasUuid] n=1 size=24 => DENIED (capability 0x8 not granted) x1
+   76. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => handled x1
+   77. RM_ALLOC class 0x503c NV50_THIRD_PARTY_P2P [simple, 4 B] n=1 size=48 params=0 => handled x1
+   78. RM_CONTROL 0x503c0102 NV503C_CTRL_CMD_REGISTER_VA_SPACE [simple, 16 B] n=1 size=32 params=16 => handled x1
+   79. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=1 size=32 params=4 => handled x1
+   80. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   81. RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] n=1 size=32 params=0 => handled x1
+   82. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   83. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=16 size=48 params=0 => handled x16
+   84. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=26 size=24 => handled x26
+   85. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=26 size=9264 => handled x26
+   86. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => handled x3
+   87. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => handled x1
+   88. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=1 size=40 => handled x1
+   89. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => handled x22
+   90. RM_ALLOC class 0xc56f AMPERE_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => handled x16
+   91. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x16
+   92. RM_ALLOC class 0xc9c0 ADA_COMPUTE_A [simple, 16 B] n=8 size=48 params=0 => handled x8
+   93. RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] n=24 size=32 params=16 => handled x24
+   94. RM_ALLOC class 0xc7b5 AMPERE_DMA_COPY_B [simple, 8 B] n=16 size=48 params=0 => handled x16
+   95. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   96. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   97. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => handled x16
+   98. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   99. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+  100. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [custom UvmHasUuid] n=1 size=9248 => handled x1
+  101. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=1 size=24 => handled x1
+  102. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => NOT JUDGED (guest memory has no region backing, before the driver) x4
+  103. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [custom UvmHasUuid] n=1 size=40 => handled x1
+  104. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => handled x1
+  105. RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] n=1 size=32 params=4 => handled x1
+  106. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  107. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  108. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  109. RM_CONTROL 0x503c0104 NV503C_CTRL_CMD_REGISTER_VIDMEM [simple, 32 B] n=1 size=32 params=32 => handled x1
+  110. RM_CONTROL 0x503c0105 NV503C_CTRL_CMD_UNREGISTER_VIDMEM [simple, 4 B] n=1 size=32 params=4 => handled x1
+  111. UVM 0x22 UVM_FREE [simple, 16 B] n=1 size=16 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x2
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B]: nested [5..7) of 3076 B x1
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x3
+  RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B]: nested [9..11) of 1352 B x1
+  RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
+mmap on device nodes:
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=4599808 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=50331648 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x8
+==== nv_trace_audit: cuda_uvm ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=530 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 4 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=13 failed=0 adopted=0; proxy open: ok x13
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 418 (nvidia-uvm=81 nvidia0=30 nvidiactl=307)
+ioctl size source: _IOC_SIZE=337 layout_table=81; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=1 NOT=22 REJECTED=1 handled=394
+worklist (111 distinct requests, first-seen order):
+    1. NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] n=2 size=8 => handled x2
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => handled x2
+    4. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+    5. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => handled x2
+    6. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => handled x2
+    7. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => handled x1
+    8. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => handled x1
+   13. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => handled x1
+   14. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   15. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   16. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => handled x1
+   17. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   18. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   19. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => handled x3
+   20. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   21. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   22. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   23. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   24. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   25. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   26. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   27. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   28. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   29. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   30. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   31. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   32. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   33. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   34. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   35. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   36. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   37. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=2 size=32 params=1664 => handled x2
+   38. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   39. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   41. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   42. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   43. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   44. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   45. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=12 size=32 params=24 => handled x12
+   46. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   47. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   48. RM_CONTROL 0x20802a02 NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK [simple, 8 B] n=2 size=32 params=8 => handled x2
+   49. RM_CONTROL 0x20802a0c NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO [simple, 12 B] n=2 size=32 params=12 => handled x2
+   50. RM_CONTROL 0x20800195 NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG [simple, 260 B] n=1 size=32 params=260 => handled x1
+   51. RM_CONTROL 0x2080019f NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO [simple, 688 B] n=1 size=32 params=688 => handled x1
+   52. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 10264 B] n=1 size=32 params=10264 => handled x1
+   53. RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] n=1 size=32 params=1928 => handled x1
+   54. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   55. RM_ALLOC class 0xc461 TURING_USERMODE_A [simple, 0 B] n=1 size=48 params=0 => handled x1
+   56. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=25 size=32 params=12 => handled x25
+   57. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=25 size=56 => handled x25
+   58. RM_ALLOC class 0x90e6 GF100_SUBDEVICE_MASTER [simple, 0 B] n=1 size=48 params=0 => handled x1
+   59. RM_CONTROL 0x90e60102 NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK [simple, 8 B] n=1 size=32 params=8 => handled x1
+   60. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   61. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=2 size=32 params=72 => handled x2
+   62. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => handled x2
+   63. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   64. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=2 size=32 params=68 => handled x2
+   65. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   66. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => handled x1
+   67. RM_CONTROL 0x00000136 NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS [simple, 4 B] n=1 size=32 params=4 => handled x1
+   68. RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] n=1 size=32 params=0 => handled x1
+   69. RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] n=1 size=32 params=0 => handled x1
+   70. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => handled x1
+   71. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => handled x1
+   72. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   73. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13864 B] n=1 size=32 params=13864 => handled x1
+   74. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   75. UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [custom UvmHasUuid] n=1 size=24 => DENIED (capability 0x8 not granted) x1
+   76. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => handled x1
+   77. RM_ALLOC class 0x503c NV50_THIRD_PARTY_P2P [simple, 4 B] n=1 size=48 params=0 => handled x1
+   78. RM_CONTROL 0x503c0102 NV503C_CTRL_CMD_REGISTER_VA_SPACE [simple, 16 B] n=1 size=32 params=16 => handled x1
+   79. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=1 size=32 params=4 => handled x1
+   80. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   81. RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] n=1 size=32 params=0 => handled x1
+   82. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   83. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=15 size=48 params=0 => handled x15
+   84. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=25 size=24 => handled x25
+   85. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=25 size=9264 => handled x25
+   86. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => handled x3
+   87. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => handled x1
+   88. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=1 size=40 => handled x1
+   89. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => handled x22
+   90. RM_ALLOC class 0xc56f AMPERE_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => handled x16
+   91. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x16
+   92. RM_ALLOC class 0xc9c0 ADA_COMPUTE_A [simple, 16 B] n=8 size=48 params=0 => handled x8
+   93. RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] n=24 size=32 params=16 => handled x24
+   94. RM_ALLOC class 0xc7b5 AMPERE_DMA_COPY_B [simple, 8 B] n=16 size=48 params=0 => handled x16
+   95. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   96. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   97. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => handled x16
+   98. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   99. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+  100. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [custom UvmHasUuid] n=1 size=9248 => handled x1
+  101. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=2 size=24 => handled x2
+  102. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => NOT JUDGED (guest memory has no region backing, before the driver) x4
+  103. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [custom UvmHasUuid] n=1 size=40 => handled x1
+  104. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => handled x1
+  105. RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] n=1 size=32 params=4 => handled x1
+  106. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  107. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  108. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  109. UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] n=2 size=24 => handled x2
+  110. UVM 0x2f UVM_UNSET_ACCESSED_BY [custom UvmHasUuid] n=2 size=40 => handled x2
+  111. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x2
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B]: nested [5..7) of 3076 B x1
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x3
+  RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B]: nested [9..11) of 1352 B x1
+  RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent]: nested [16..20) of 24 B x7
+mmap on device nodes:
+  nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=4599808 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=50331648 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): other descriptor ready x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x7
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x1
+==== nv_trace_audit: nvidia-smi-runsc ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=108 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 0 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 91 (nvidia-uvm=4 nvidia0=4 nvidiactl=83)
+ioctl size source: _IOC_SIZE=87 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=7 NOT=2 REJECTED=1 handled=81
+worklist (57 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   14. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => handled x4
+   15. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   16. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   17. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   18. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => handled x1
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => handled x1
+   25. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=6 size=32 params=580 => handled x6
+   26. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   27. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   28. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   29. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   30. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   31. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (status 0x22, without the driver) x1
+   32. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   33. RM_CONTROL 0x20810110 [not in ABI table] n=2 size=32 params=1 => handled x2
+   34. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=3 => handled x6
+   35. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 => handled x1
+   36. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   37. RM_CONTROL 0x20800133 NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION [simple, 8 B] n=1 size=32 params=8 => handled x1
+   38. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=1 size=32 params=1664 => handled x1
+   39. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   40. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   41. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   42. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=4 size=32 params=8 => handled x4
+   43. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=1432 => handled x1
+   44. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=844 native_errno=0 native_status_nonzero=1 => handled x1
+   45. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=20512 => handled x1
+   46. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=54352 => handled x1
+   47. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=1 size=32 params=1028 => handled x1
+   48. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=2 size=32 params=4 => handled x2
+   49. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   50. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   51. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   52. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   53. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=6 size=32 params=3812 => DENIED (status 0x56, without the driver) x6
+   54. RM_ALLOC class 0x208f NV20_SUBDEVICE_DIAG [simple, 0 B] n=1 size=48 params=0 => handled x1
+   55. RM_CONTROL 0x208f1105 NV208F_CTRL_CMD_GPU_VERIFY_INFOROM [simple, 8 B] n=1 size=32 params=8 => handled x1
+   56. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+   57. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x4
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-q-runsc ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=194 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 0 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 177 (nvidia-uvm=4 nvidia0=4 nvidiactl=169)
+ioctl size source: _IOC_SIZE=173 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: DENIED=17 NOT=5 REJECTED=1 handled=154
+worklist (97 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   14. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=5 size=32 params=40 => handled x5
+   15. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   16. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   17. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   18. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   25. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   26. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=9 size=32 params=580 => handled x9
+   27. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   28. RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] n=3 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x3
+   29. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   30. RM_ALLOC class 0x0073 [not in ABI table] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => DENIED (status 0x22, without the driver) x1
+   31. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   32. RM_CONTROL 0x20810111 [not in ABI table] n=1 size=32 params=4 => handled x1
+   33. RM_CONTROL 0x20810110 [not in ABI table] n=1 size=32 params=1 => handled x1
+   34. RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   35. RM_CONTROL 0x00000b02 [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   36. RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] n=3 size=32 params=136 => handled x3
+   37. RM_CONTROL 0x20800802 NV2080_CTRL_CMD_BIOS_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=16 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   38. RM_CONTROL 0x208001a4 [not in ABI table] n=1 size=32 params=16 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   39. RM_CONTROL 0x20803083 [not in ABI table] n=1 size=32 params=39 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   40. RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] n=1 size=32 params=16 => handled x1
+   41. RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] n=6 size=32 params=5 native_errno=0 native_status_nonzero=3 => handled x6
+   42. RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] n=1 size=32 params=0 => handled x1
+   43. RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   44. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=2 size=32 params=804 => handled x2
+   45. RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] n=1 size=48 params=0 native_errno=0 native_status_nonzero=1 => handled x1
+   46. RM_ALLOC class 0x208f NV20_SUBDEVICE_DIAG [simple, 0 B] n=1 size=48 params=0 => handled x1
+   47. RM_CONTROL 0x208f1105 NV208F_CTRL_CMD_GPU_VERIFY_INFOROM [simple, 8 B] n=1 size=32 params=8 => handled x1
+   48. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   49. RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   50. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=1 size=32 params=72 => handled x1
+   51. RM_CONTROL 0x2080183c NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 [simple, 28 B] n=1 size=32 params=28 => handled x1
+   52. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   53. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   54. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   55. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=6 size=32 params=8 => handled x6
+   56. RM_CONTROL 0x20801813 [not in ABI table] n=2 size=32 params=76 native_errno=0 native_status_nonzero=2 => DENIED (status 0x56, without the driver) x2
+   57. RM_CONTROL 0x20801819 [not in ABI table] n=2 size=32 params=32 native_errno=0 native_status_nonzero=2 => DENIED (status 0x56, without the driver) x2
+   58. RM_CONTROL 0x20801829 [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   59. RM_CONTROL 0x20801830 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   60. RM_CONTROL 0x2080852e [not in ABI table] n=1 size=32 params=1432 => handled x1
+   61. RM_CONTROL 0x2080852f [not in ABI table] n=1 size=32 params=844 native_errno=0 native_status_nonzero=1 => handled x1
+   62. RM_CONTROL 0x2080a080 [not in ABI table] n=4 size=32 params=52 => handled x4
+   63. RM_CONTROL 0x20808546 [not in ABI table] n=25 size=32 params=24 native_errno=0 native_status_nonzero=16 => handled x25
+   64. RM_CONTROL 0x20808542 [not in ABI table] n=1 size=32 params=504 => handled x1
+   65. RM_CONTROL 0x20809038 [not in ABI table] n=1 size=32 params=4 native_errno=0 native_status_nonzero=1 => handled x1
+   66. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=3 size=32 params=1028 => handled x3
+   67. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=2 size=32 params=4 => handled x2
+   68. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   69. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   70. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   71. RM_CONTROL 0x2080016d [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   72. RM_CONTROL 0x2080017b [not in ABI table] n=1 size=32 params=12 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   73. RM_CONTROL 0x20800133 NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION [simple, 8 B] n=2 size=32 params=8 => handled x2
+   74. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=1 size=32 params=1664 => handled x1
+   75. RM_CONTROL 0x20803404 [not in ABI table] n=1 size=32 params=2 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   76. RM_CONTROL 0x20803406 NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG [simple, 1 B] n=1 size=32 params=1 native_errno=0 native_status_nonzero=1 => handled x1
+   77. RM_CONTROL 0x20801322 [not in ABI table] n=1 size=32 params=2056 native_errno=0 native_status_nonzero=1 => DENIED (status 0x56, without the driver) x1
+   78. RM_CONTROL 0x20801361 NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS [simple, 8208 B] n=1 size=32 params=8208 native_errno=0 native_status_nonzero=1 => handled x1
+   79. RM_CONTROL 0x2080853a [not in ABI table] n=3 size=32 params=15352 => handled x3
+   80. RM_CONTROL 0x2080852a [not in ABI table] n=1 size=32 params=1784 => handled x1
+   81. RM_CONTROL 0x2080852b [not in ABI table] n=1 size=32 params=3324 => handled x1
+   82. RM_CONTROL 0x20808536 [not in ABI table] n=1 size=32 params=24532 => handled x1
+   83. RM_CONTROL 0x2080a618 [not in ABI table] n=1 size=32 params=20512 => handled x1
+   84. RM_CONTROL 0x2080a612 [not in ABI table] n=1 size=32 params=54352 => handled x1
+   85. RM_CONTROL 0x2080a63c [not in ABI table] n=1 size=32 params=28 native_errno=0 native_status_nonzero=1 => handled x1
+   86. RM_CONTROL 0x2080a0f1 [not in ABI table] n=1 size=32 params=9216 native_errno=0 native_status_nonzero=1 => handled x1
+   87. RM_CONTROL 0x2080a0a7 [not in ABI table] n=1 size=32 params=17676 => handled x1
+   88. RM_CONTROL 0x2080a060 [not in ABI table] n=1 size=32 params=28 => handled x1
+   89. RM_CONTROL 0x20809019 [not in ABI table] n=1 size=32 params=12336 => handled x1
+   90. RM_CONTROL 0x2080a0a8 [not in ABI table] n=4 size=32 params=32908 => handled x4
+   91. RM_CONTROL 0x2080a06e [not in ABI table] n=1 size=32 params=12 => handled x1
+   92. RM_CONTROL 0x2080a0a4 [not in ABI table] n=1 size=32 params=67396 => handled x1
+   93. RM_CONTROL 0x2080a0a6 [not in ABI table] n=1 size=32 params=34720 => handled x1
+   94. RM_CONTROL 0x208001a3 NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO [simple, 320 B] n=2 size=32 params=320 => handled x2
+   95. RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] n=3 size=32 params=3812 => DENIED (status 0x56, without the driver) x3
+   96. NV_ESC_RM_FREE (0x29) [custom RmFree] n=4 size=16 => handled x4
+   97. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x5
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: nvidia-smi-csv-runsc ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=70 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 0 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=3 failed=0 adopted=0; proxy open: ok x3
+  nvidiactl: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+ioctls: 53 (nvidia-uvm=4 nvidia0=4 nvidiactl=45)
+ioctl size source: _IOC_SIZE=49 guessed=1 layout_table=3; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: NOT=1 REJECTED=1 handled=51
+worklist (38 distinct requests, first-seen order):
+    1. NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] n=1 size=72 => handled x1
+    2. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=1 size=2304 => handled x1
+    3. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=1 size=48 params=0 => handled x1
+    4. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=2 size=32 params=384 => handled x2
+    5. RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] n=1 size=32 params=12 => handled x1
+    6. RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] n=1 size=32 params=12 => handled x1
+    7. RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] n=1 size=8 => handled x1
+    9. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+   10. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   11. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   12. UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] n=1 size=1024 => handled x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   14. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=4 size=32 params=40 => handled x4
+   15. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   16. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=2 size=4 => handled x2
+   17. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   18. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=1 size=32 params=32 => handled x1
+   19. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   20. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   21. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] n=2 size=32 params=264 => handled x2
+   23. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   24. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=1 size=32 params=268 => handled x1
+   25. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=1 size=32 params=68 => handled x1
+   26. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=2 size=32 params=1028 => handled x2
+   28. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=3 size=32 params=4 => handled x3
+   29. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   30. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   31. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   32. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=1 size=32 params=12 => handled x1
+   33. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=1 size=56 => handled x1
+   34. RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] n=1 size=32 params=8 => handled x1
+   35. RM_CONTROL 0x20809009 [not in ABI table] n=1 size=32 params=8 => handled x1
+   36. RM_CONTROL 0x20809064 [not in ABI table] n=4 size=32 params=520 => handled x4
+   37. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+   38. RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] n=1 size=32 params=128 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x1
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x2
+  RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B]: nested [1..3) of 12 B x1
+  RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B]: nested [1..3) of 4 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x4
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x1
+mmap on device nodes:
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+poll on device nodes:
+  none
+==== nv_trace_audit: cuda_plain-runsc ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=526 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 4 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=13 failed=0 adopted=0; proxy open: ok x13
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 416 (nvidia-uvm=77 nvidia0=30 nvidiactl=309)
+ioctl size source: _IOC_SIZE=339 layout_table=77; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: NOT=22 REJECTED=1 handled=393
+worklist (109 distinct requests, first-seen order):
+    1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => handled x2
+    3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=3 size=16 => handled x3
+    5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => handled x2
+    6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => handled x1
+    7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+    9. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   10. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => handled x1
+   12. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => handled x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   14. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   15. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => handled x1
+   16. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   18. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => handled x3
+   19. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   20. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   23. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   24. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   25. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   26. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   28. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   29. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   30. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   31. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   32. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   33. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   34. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   35. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   36. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=2 size=32 params=1664 => handled x2
+   37. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   38. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   39. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   41. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   42. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   43. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   44. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=12 size=32 params=24 => handled x12
+   45. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   46. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   47. RM_CONTROL 0x20802a02 NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK [simple, 8 B] n=2 size=32 params=8 => handled x2
+   48. RM_CONTROL 0x20802a0c NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO [simple, 12 B] n=2 size=32 params=12 => handled x2
+   49. RM_CONTROL 0x20800195 NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG [simple, 260 B] n=1 size=32 params=260 => handled x1
+   50. RM_CONTROL 0x2080019f NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO [simple, 688 B] n=1 size=32 params=688 => handled x1
+   51. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 10264 B] n=1 size=32 params=10264 => handled x1
+   52. RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] n=1 size=32 params=1928 => handled x1
+   53. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   54. RM_ALLOC class 0xc461 TURING_USERMODE_A [simple, 0 B] n=1 size=48 params=0 => handled x1
+   55. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=25 size=32 params=12 => handled x25
+   56. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=25 size=56 => handled x25
+   57. RM_ALLOC class 0x90e6 GF100_SUBDEVICE_MASTER [simple, 0 B] n=1 size=48 params=0 => handled x1
+   58. RM_CONTROL 0x90e60102 NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK [simple, 8 B] n=1 size=32 params=8 => handled x1
+   59. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   60. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=2 size=32 params=72 => handled x2
+   61. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => handled x2
+   62. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   63. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=2 size=32 params=68 => handled x2
+   64. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   65. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => handled x1
+   66. RM_CONTROL 0x00000136 NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS [simple, 4 B] n=1 size=32 params=4 => handled x1
+   67. RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] n=1 size=32 params=0 => handled x1
+   68. RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] n=1 size=32 params=0 => handled x1
+   69. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => handled x1
+   70. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => handled x1
+   71. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   72. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13864 B] n=1 size=32 params=13864 => handled x1
+   73. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   74. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => handled x1
+   75. RM_ALLOC class 0x503c NV50_THIRD_PARTY_P2P [simple, 4 B] n=1 size=48 params=0 => handled x1
+   76. RM_CONTROL 0x503c0102 NV503C_CTRL_CMD_REGISTER_VA_SPACE [simple, 16 B] n=1 size=32 params=16 => handled x1
+   77. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=1 size=32 params=4 => handled x1
+   78. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   79. RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] n=1 size=32 params=0 => handled x1
+   80. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   81. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=16 size=48 params=0 => handled x16
+   82. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=26 size=24 => handled x26
+   83. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=26 size=9264 => handled x26
+   84. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => handled x3
+   85. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => handled x1
+   86. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=1 size=40 => handled x1
+   87. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => handled x22
+   88. RM_ALLOC class 0xc56f AMPERE_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => handled x16
+   89. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x16
+   90. RM_ALLOC class 0xc9c0 ADA_COMPUTE_A [simple, 16 B] n=8 size=48 params=0 => handled x8
+   91. RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] n=24 size=32 params=16 => handled x24
+   92. RM_ALLOC class 0xc7b5 AMPERE_DMA_COPY_B [simple, 8 B] n=16 size=48 params=0 => handled x16
+   93. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   94. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   95. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => handled x16
+   96. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   97. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   98. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [custom UvmHasUuid] n=1 size=9248 => handled x1
+   99. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=1 size=24 => handled x1
+  100. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => NOT JUDGED (guest memory has no region backing, before the driver) x4
+  101. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [custom UvmHasUuid] n=1 size=40 => handled x1
+  102. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => handled x1
+  103. RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] n=1 size=32 params=4 => handled x1
+  104. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  105. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  106. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  107. RM_CONTROL 0x503c0104 NV503C_CTRL_CMD_REGISTER_VIDMEM [simple, 32 B] n=1 size=32 params=32 => handled x1
+  108. RM_CONTROL 0x503c0105 NV503C_CTRL_CMD_UNREGISTER_VIDMEM [simple, 4 B] n=1 size=32 params=4 => handled x1
+  109. UVM 0x22 UVM_FREE [simple, 16 B] n=1 size=16 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x2
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B]: nested [5..7) of 3076 B x1
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x3
+  RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B]: nested [9..11) of 1352 B x1
+mmap on device nodes:
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=4599808 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=50331648 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x2
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x8
+==== nv_trace_audit: cuda_uvm-runsc ====
+driver 615.71.09 -> ABI profile R615 (same-branch fallback to 615.78.08 (unqualified))
+recorder layout tables: 615.78.08
+records=527 unparsed_lines=0 processes=1 ioctls_on_unknown_fd=0
+proxy: capabilities COMPUTE|UTILITY, 1 assigned GPU(s), object tree seeded from 4 native results
+device nodes:
+  nvidia-uvm: native open ok=2 failed=0 adopted=0; proxy open: ok x2
+  nvidia0: native open ok=13 failed=0 adopted=0; proxy open: ok x13
+  nvidiactl: native open ok=25 failed=0 adopted=0; proxy open: ok x25
+ioctls: 415 (nvidia-uvm=80 nvidia0=30 nvidiactl=305)
+ioctl size source: _IOC_SIZE=335 layout_table=80; through the syscall(2) wrapper: 0; return value differs from native: 0
+verdicts: NOT=22 REJECTED=1 handled=392
+worklist (109 distinct requests, first-seen order):
+    1. NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] n=2 size=2304 => handled x2
+    2. RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] n=2 size=48 params=0 => handled x2
+    3. RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] n=1 size=32 params=40 => NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) x1
+    4. NV_ESC_RM_FREE (0x29) [custom RmFree] n=2 size=16 => handled x2
+    5. RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] n=2 size=32 params=12 => handled x2
+    6. RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] n=1 size=48 params=0 => handled x1
+    7. RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] n=1 size=32 params=4 => handled x1
+    8. UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] n=1 size=16 => handled x1
+    9. UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] n=1 size=8 => handled x1
+   10. UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] n=1 size=8 => handled x1
+   11. RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] n=1 size=32 params=384 => handled x1
+   12. RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] n=1 size=32 params=2244 => handled x1
+   13. RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] n=1 size=32 params=132 => handled x1
+   14. RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] n=1 size=32 params=6 => handled x1
+   15. RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] n=1 size=32 params=3076 => handled x1
+   16. RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] n=2 size=32 params=32 => handled x2
+   17. RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] n=2 size=32 params=128 => handled x2
+   18. RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] n=3 size=32 params=40 => handled x3
+   19. NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] n=10 size=4 => handled x10
+   20. NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] n=1 size=560 native_errno=1 native_status_nonzero=0 => REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown x1
+   21. RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] n=1 size=48 params=0 => handled x1
+   22. RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   23. RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] n=1 size=32 params=804 => handled x1
+   24. RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   25. RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] n=1 size=48 params=0 => handled x1
+   26. RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] n=1 size=48 params=0 => handled x1
+   27. RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] n=5 size=32 params=1028 => handled x5
+   28. RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] n=2 size=32 params=268 => handled x2
+   29. RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] n=1 size=32 params=8 => handled x1
+   30. RM_CONTROL 0x20810108 [not in ABI table] n=1 size=32 params=992 => handled x1
+   31. RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   32. RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] n=2 size=32 params=420 => handled x2
+   33. RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] n=1 size=32 params=16 => handled x1
+   34. RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] n=1 size=32 params=200 => handled x1
+   35. RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] n=1 size=32 params=112 => handled x1
+   36. RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] n=2 size=32 params=1664 => handled x2
+   37. RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] n=1 size=32 params=340 => handled x1
+   38. RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] n=1 size=32 params=4 => handled x1
+   39. RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] n=1 size=32 params=4 => handled x1
+   40. RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] n=1 size=32 params=580 => handled x1
+   41. NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] n=8 size=16 => handled x8
+   42. RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] n=1 size=32 params=32 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x1
+   43. RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] n=1 size=32 params=24 => handled x1
+   44. RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] n=12 size=32 params=24 => handled x12
+   45. RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] n=1 size=32 params=48 => handled x1
+   46. RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] n=1 size=32 params=136 => handled x1
+   47. RM_CONTROL 0x20802a02 NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK [simple, 8 B] n=2 size=32 params=8 => handled x2
+   48. RM_CONTROL 0x20802a0c NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO [simple, 12 B] n=2 size=32 params=12 => handled x2
+   49. RM_CONTROL 0x20800195 NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG [simple, 260 B] n=1 size=32 params=260 => handled x1
+   50. RM_CONTROL 0x2080019f NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO [simple, 688 B] n=1 size=32 params=688 => handled x1
+   51. RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 10264 B] n=1 size=32 params=10264 => handled x1
+   52. RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] n=1 size=32 params=1928 => handled x1
+   53. RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] n=1 size=32 params=3 => handled x1
+   54. RM_ALLOC class 0xc461 TURING_USERMODE_A [simple, 0 B] n=1 size=48 params=0 => handled x1
+   55. RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] n=25 size=32 params=12 => handled x25
+   56. NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] n=25 size=56 => handled x25
+   57. RM_ALLOC class 0x90e6 GF100_SUBDEVICE_MASTER [simple, 0 B] n=1 size=48 params=0 => handled x1
+   58. RM_CONTROL 0x90e60102 NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK [simple, 8 B] n=1 size=32 params=8 => handled x1
+   59. RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] n=1 size=48 params=0 => handled x1
+   60. RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] n=2 size=32 params=72 => handled x2
+   61. RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] n=2 size=48 params=0 => handled x2
+   62. RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] n=1 size=32 params=64 => handled x1
+   63. RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] n=2 size=32 params=68 => handled x2
+   64. RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] n=1 size=32 params=4 => handled x1
+   65. RM_CONTROL 0x20808159 [not in ABI table] n=1 size=32 params=332 => handled x1
+   66. RM_CONTROL 0x00000136 NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS [simple, 4 B] n=1 size=32 params=4 => handled x1
+   67. RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] n=1 size=32 params=0 => handled x1
+   68. RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] n=1 size=32 params=0 => handled x1
+   69. RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] n=1 size=32 params=1352 => handled x1
+   70. RM_CONTROL 0x20808162 [not in ABI table] n=1 size=32 params=1 => handled x1
+   71. RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] n=1 size=32 params=28 => handled x1
+   72. RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13864 B] n=1 size=32 params=13864 => handled x1
+   73. UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] n=1 size=40 => handled x1
+   74. RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] n=1 size=48 params=0 => handled x1
+   75. RM_ALLOC class 0x503c NV50_THIRD_PARTY_P2P [simple, 4 B] n=1 size=48 params=0 => handled x1
+   76. RM_CONTROL 0x503c0102 NV503C_CTRL_CMD_REGISTER_VA_SPACE [simple, 16 B] n=1 size=32 params=16 => handled x1
+   77. RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] n=1 size=32 params=4 => handled x1
+   78. RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] n=1 size=32 params=8 => handled x1
+   79. RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] n=1 size=32 params=0 => handled x1
+   80. UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] n=1 size=32 => handled x1
+   81. RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] n=15 size=48 params=0 => handled x15
+   82. UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] n=25 size=24 => handled x25
+   83. UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] n=25 size=9264 => handled x25
+   84. RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] n=3 size=48 params=0 => handled x3
+   85. RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] n=1 size=48 params=0 => handled x1
+   86. NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] n=1 size=40 => handled x1
+   87. RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] n=22 size=48 params=0 => handled x22
+   88. RM_ALLOC class 0xc56f AMPERE_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] n=16 size=48 params=0 => handled x16
+   89. RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] n=16 size=32 params=24 => NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) x16
+   90. RM_ALLOC class 0xc9c0 ADA_COMPUTE_A [simple, 16 B] n=8 size=48 params=0 => handled x8
+   91. RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] n=24 size=32 params=16 => handled x24
+   92. RM_ALLOC class 0xc7b5 AMPERE_DMA_COPY_B [simple, 8 B] n=16 size=48 params=0 => handled x16
+   93. RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] n=16 size=32 params=4 => handled x16
+   94. RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] n=8 size=32 params=16 => handled x8
+   95. UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] n=16 size=56 => handled x16
+   96. RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] n=3 size=32 params=3 => handled x3
+   97. RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] n=7 size=48 params=0 => handled x7
+   98. UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [custom UvmHasUuid] n=1 size=9248 => handled x1
+   99. UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] n=2 size=24 => handled x2
+  100. RM_ALLOC_MEMORY class 0x0071 n=4 size=56 => NOT JUDGED (guest memory has no region backing, before the driver) x4
+  101. UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [custom UvmHasUuid] n=1 size=40 => handled x1
+  102. RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] n=1 size=48 params=0 => handled x1
+  103. RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] n=1 size=32 params=4 => handled x1
+  104. RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] n=1 size=32 params=32 => handled x1
+  105. RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] n=1 size=32 params=8 => handled x1
+  106. RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] n=1 size=32 params=1 => handled x1
+  107. UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] n=2 size=24 => handled x2
+  108. UVM 0x2f UVM_UNSET_ACCESSED_BY [custom UvmHasUuid] n=2 size=40 => handled x2
+  109. UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] n=1 size=24 => handled x1
+copy-out differences (proxy output vs driver output, handled calls):
+  NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes]: block [17..19)[20..21) of 2304 B x2
+  RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B]: nested [1..3) of 384 B x1
+  RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B]: nested [1..3) of 132 B x1
+  RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B]: nested [5..7) of 3076 B x1
+  RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B]: nested [1..3) of 32 B x2
+  RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B]: nested [1..3) of 128 B x2
+  RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr]: nested [1..3) of 40 B x3
+  RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B]: nested [9..11) of 1352 B x1
+mmap on device nodes:
+  nvidia-uvm len=16777216 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia-uvm len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED offset == address; no RM_MAP_MEMORY pending on this fd; ok x1
+  nvidia0 len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidia0 len=65536 prot=W flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=2097152 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x4
+  nvidiactl len=4096 prot=R flags=MAP_SHARED no address hint, offset 0; after RM_MAP_MEMORY on this fd (length differs); ok x1
+  nvidiactl len=4096 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x16
+  nvidiactl len=4599808 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+  nvidiactl len=50331648 prot=RW flags=MAP_SHARED|MAP_FIXED address hint, offset != address; after RM_MAP_MEMORY on this fd (same length); ok x1
+poll on device nodes:
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 1..10 ms): timed out x1
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): other descriptor ready x8
+  poll nvidia0 with other descriptors events=0x1 blocking (timeout 11..100 ms): timed out x1
+==== worklist over 10 trace(s): 181 distinct calls, first-seen order ====
+gVisor column: no gVisor table for this driver
+| # | call | n: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | refused natively: nvidia-smi / nvidia-smi-q / nvidia-smi-csv / cuda_plain / cuda_uvm / nvidia-smi-runsc / nvidia-smi-q-runsc / nvidia-smi-csv-runsc / cuda_plain-runsc / cuda_uvm-runsc | block B | params B | proxy | gVisor |
+|---|---|---|---|---|---|---|---|
+| 1 | NV_ESC_CHECK_VERSION_STR (0xd2) [simple, 72 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 72 |  | handled | - |
+| 2 | NV_ESC_SYS_PARAMS (0xd6) [simple, 8 B] | 1 / 1 / 1 / 2 / 2 / - / - / - / - / - | 0 / 0 / 0 / 0 / 0 / - / - / - / - / - | 8 |  | handled | - |
+| 3 | NV_ESC_CARD_INFO (0xc8) [custom FrontendBytes] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 2304 |  | handled | - |
+| 4 | RM_ALLOC class 0x0000 NV01_ROOT [custom RmAllocRootClient] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | - |
+| 5 | RM_CONTROL 0x00000214 NV0000_CTRL_CMD_GPU_GET_PROBED_IDS [simple, 384 B] | 2 / 2 / 2 / 1 / 1 / 2 / 2 / 2 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 384 | handled | - |
+| 6 | RM_CONTROL 0x0000021b NV0000_CTRL_CMD_GPU_GET_PCI_INFO [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | handled | - |
+| 7 | RM_CONTROL 0x00000279 NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE [simple, 12 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 12 | handled | - |
+| 8 | RM_CONTROL 0x00000289 NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID [simple, 4 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 4 | handled | - |
+| 9 | NV_ESC_WAIT_OPEN_COMPLETE (0xda) [simple, 8 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 8 |  | handled | - |
+| 10 | RM_ALLOC class 0xc640 [not in ABI table] | 1 / 1 / 1 / - / - / - / - / - / - / - | 0 / 0 / 0 / - / - / - / - / - / - / - | 48 | 0 | DENIED (status 0x22, without the driver) | - |
+| 11 | UVM 0x30000001 UVM_INITIALIZE [custom UvmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled | - |
+| 12 | UVM 0x4b UVM_MM_INITIALIZE [custom UvmMmInitialize] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 8 |  | handled | - |
+| 13 | UVM 0x27 UVM_PAGEABLE_MEM_ACCESS [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 8 |  | handled | - |
+| 14 | UVM 0x30000002 UVM_DEINITIALIZE [custom UvmNoParams] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 1024 |  | handled | - |
+| 15 | RM_CONTROL 0x00000215 NV0000_CTRL_CMD_GPU_ATTACH_IDS [simple, 132 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 132 | handled | - |
+| 16 | RM_CONTROL 0x00000202 NV0000_CTRL_CMD_GPU_GET_ID_INFO [custom RmControlHasEmbeddedPtr] | 4 / 5 / 4 / 3 / 3 / 4 / 5 / 4 / 3 / 3 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | handled | - |
+| 17 | RM_CONTROL 0x00000201 NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS [simple, 128 B] | 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 128 | handled | - |
+| 18 | NV_ESC_REGISTER_FD (0xc9) [custom FrontendRegisterFd] | 2 / 2 / 2 / 10 / 10 / 2 / 2 / 2 / 10 / 10 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 4 |  | handled | - |
+| 19 | NV_ESC_NUMA_INFO (0xd7) [custom FrontendNumaInfo] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 1 / 1 / 1 / 1 / 1 | 560 |  | REJECTED before the driver: ValidationFailed: NV_ESC_NUMA_INFO: host NUMA topology is not shown | - |
+| 20 | RM_CONTROL 0x00000205 NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 [simple, 32 B] | 1 / 2 / 1 / 2 / 2 / 1 / 2 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 32 | handled | - |
+| 21 | RM_ALLOC class 0x0080 NV01_DEVICE_0 [custom RmAllocDevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | - |
+| 22 | RM_CONTROL 0x00800289 NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 8 | handled | - |
+| 23 | RM_ALLOC class 0x2080 NV20_SUBDEVICE_0 [custom RmAllocSubdevice] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | - |
+| 24 | RM_CONTROL 0x20800406 NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO [simple, 264 B] | 2 / 2 / 2 / - / - / 2 / 2 / 2 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 264 | handled | - |
+| 25 | RM_CONTROL 0x20801701 NV2080_CTRL_CMD_MC_GET_ARCH_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | - |
+| 26 | RM_CONTROL 0x2080014a NV2080_CTRL_CMD_GPU_GET_GID_INFO [simple, 268 B] | 1 / 2 / 1 / 2 / 2 / 1 / 2 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 268 | handled | - |
+| 27 | RM_CONTROL 0x20800102 NV2080_CTRL_CMD_GPU_GET_INFO_V2 [simple, 580 B] | 6 / 9 / 1 / 1 / 1 / 6 / 9 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 580 | handled | - |
+| 28 | RM_CONTROL 0x00000101 NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION [custom RmControlGetBuildVersion] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 40 | NOT CAPTURED (proxy read memory the recorder did not follow, after the driver) | - |
+| 29 | RM_CONTROL 0x20800110 NV2080_CTRL_CMD_GPU_GET_NAME_STRING [simple, 68 B] | 1 / 1 / 1 / 2 / 2 / 1 / 1 / 1 / 2 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 68 | handled | - |
+| 30 | RM_CONTROL 0x20801802 NV2080_CTRL_CMD_BUS_GET_INFO [custom RmControlHasInfoList] | 1 / 3 / - / - / - / 1 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 16 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | - |
+| 31 | RM_CONTROL 0x20801801 NV2080_CTRL_CMD_BUS_GET_PCI_INFO [simple, 16 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 16 | handled | - |
+| 32 | RM_ALLOC class 0x0073 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 48 | 0 | DENIED (status 0x22, without the driver) | - |
+| 33 | RM_ALLOC class 0x2081 NV2081_BINAPI [simple, 4 B] | 1 / 1 / - / 1 / 1 / 1 / 1 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 48 | 0 | handled | - |
+| 34 | RM_CONTROL 0x20810110 [not in ABI table] | 2 / 1 / - / - / - / 2 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 1 | handled | - |
+| 35 | RM_CONTROL 0x2080014b NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION [simple, 5 B] | 6 / 6 / - / - / - / 6 / 6 / - / - / - | 3 / 3 / - / - / - / 3 / 3 / - / - / - | 32 | 5 | handled | - |
+| 36 | RM_CONTROL 0x20800157 NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT [simple, 0 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 0 | handled | - |
+| 37 | RM_CONTROL 0x20801357 NV2080_CTRL_CMD_FB_QUERY_DRAM_ENCRYPTION_INFOROM_SUPPORT [simple, 4 B] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 32 | 4 | handled | - |
+| 38 | RM_CONTROL 0x20800133 NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION [simple, 8 B] | 1 / 2 / - / - / - / 1 / 2 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 8 | handled | - |
+| 39 | RM_CONTROL 0x2080012f NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS [simple, 1664 B] | 1 / 1 / - / 2 / 2 / 1 / 1 / - / 2 / 2 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 1664 | handled | - |
+| 40 | RM_ALLOC class 0x00de RM_USER_SHARED_DATA [simple, 8 B] | 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 48 | 0 | handled | - |
+| 41 | RM_CONTROL 0x00000d01 NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE [simple, 12 B] | 1 / 1 / 1 / 25 / 25 / 1 / 1 / 1 / 25 / 25 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 12 | handled | - |
+| 42 | NV_ESC_RM_MAP_MEMORY (0x4e) [custom RmMapMemory] | 1 / 1 / 1 / 25 / 25 / 1 / 1 / 1 / 25 / 25 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 56 |  | handled | - |
+| 43 | RM_CONTROL 0x00de0001 NV00DE_CTRL_CMD_REQUEST_DATA_POLL [simple, 8 B] | 4 / 6 / 1 / - / - / 4 / 6 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | handled | - |
+| 44 | RM_CONTROL 0x2080852e [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 1432 | handled | - |
+| 45 | RM_CONTROL 0x2080852f [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 32 | 844 | handled | - |
+| 46 | RM_CONTROL 0x2080a618 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 20512 | handled | - |
+| 47 | RM_CONTROL 0x2080a612 [not in ABI table] | 1 / 1 / - / - / - / 1 / 1 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 54352 | handled | - |
+| 48 | RM_CONTROL 0x20801303 NV2080_CTRL_CMD_FB_GET_INFO_V2 [simple, 1028 B] | 1 / 3 / 2 / 5 / 5 / 1 / 3 / 2 / 5 / 5 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 1028 | handled | - |
+| 49 | RM_CONTROL 0x00003d0f NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_IMPL [simple, 4 B] | 2 / 2 / 3 / 1 / 1 / 2 / 2 / 3 / 1 / 1 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 32 | 4 | handled | - |
+| 50 | RM_CONTROL 0x20809009 [not in ABI table] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 8 | handled | - |
+| 51 | RM_CONTROL 0x20809064 [not in ABI table] | 4 / 4 / 4 / - / - / 4 / 4 / 4 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 520 | handled | - |
+| 52 | RM_CONTROL 0x20800131 NV2080_CTRL_CMD_GPU_QUERY_COMPUTE_MODE_RULES [simple, 4 B] | 1 / 1 / - / 1 / 1 / 1 / 1 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 4 | handled | - |
+| 53 | RM_CONTROL 0x00800292 NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 [simple, 804 B] | 2 / 2 / - / 1 / 1 / 2 / 2 / - / 1 / 1 | 0 / 0 / - / 0 / 0 / 0 / 0 / - / 0 / 0 | 32 | 804 | handled | - |
+| 54 | RM_CONTROL 0x2080018d NV2080_CTRL_CMD_GPU_GET_PIDS [simple, 3812 B] | 6 / 3 / - / - / - / 6 / 3 / - / - / - | 0 / 0 / - / - / - / 0 / 0 / - / - / - | 32 | 3812 | DENIED (status 0x56, without the driver) | - |
+| 55 | RM_ALLOC class 0x208f NV20_SUBDEVICE_DIAG [simple, 0 B] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 48 | 0 | handled | - |
+| 56 | RM_CONTROL 0x208f1105 NV208F_CTRL_CMD_GPU_VERIFY_INFOROM [simple, 8 B] | 1 / - / - / - / - / 1 / 1 / - / - / - | 0 / - / - / - / - / 0 / 0 / - / - / - | 32 | 8 | handled | - |
+| 57 | NV_ESC_RM_FREE (0x29) [custom RmFree] | 4 / 3 / 3 / 3 / 2 / 4 / 4 / 3 / 3 / 2 | 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0 | 16 |  | handled | - |
+| 58 | RM_CONTROL 0x00000216 NV0000_CTRL_CMD_GPU_DETACH_IDS [simple, 128 B] | 1 / 1 / 1 / - / - / 1 / 1 / 1 / - / - | 0 / 0 / 0 / - / - / 0 / 0 / 0 / - / - | 32 | 128 | handled | - |
+| 59 | RM_CONTROL 0x20810111 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 4 | handled | - |
+| 60 | RM_CONTROL 0x00000b02 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | - |
+| 61 | RM_CONTROL 0x2080013f NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO [simple, 136 B] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 136 | handled | - |
+| 62 | RM_CONTROL 0x20800802 NV2080_CTRL_CMD_BIOS_GET_INFO [custom RmControlHasInfoList] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | - |
+| 63 | RM_CONTROL 0x208001a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | - |
+| 64 | RM_CONTROL 0x20803083 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 39 | DENIED (status 0x56, without the driver) | - |
+| 65 | RM_CONTROL 0x20800156 NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION [simple, 16 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 16 | handled | - |
+| 66 | RM_ALLOC class 0x90e7 GF100_SUBDEVICE_INFOROM [simple, 0 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 48 | 0 | handled | - |
+| 67 | RM_CONTROL 0x90e70113 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 1 / - / - / - / - / - / - / - / - | 32 | 16 | DENIED (status 0x56, without the driver) | - |
+| 68 | RM_CONTROL 0x90e70102 [not in ABI table] | - / 1 / - / - / - / - / - / - / - / - | - / 0 / - / - / - / - / - / - / - / - | 32 | 20 | DENIED (status 0x56, without the driver) | - |
+| 69 | RM_CONTROL 0x20810108 [not in ABI table] | - / 1 / - / 1 / 1 / - / 1 / - / 1 / 1 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 992 | handled | - |
+| 70 | RM_CONTROL 0x208001b2 NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION [simple, 4 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | - |
+| 71 | RM_CONTROL 0x20803601 NV2080_CTRL_CMD_GSP_GET_FEATURES [simple, 72 B] | - / 1 / - / 2 / 2 / - / 1 / - / 2 / 2 | - / 0 / - / 0 / 0 / - / 0 / - / 0 / 0 | 32 | 72 | handled | - |
+| 72 | RM_CONTROL 0x2080183c NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 [simple, 28 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 28 | handled | - |
+| 73 | RM_CONTROL 0x20801813 [not in ABI table] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 76 | DENIED (status 0x56, without the driver) | - |
+| 74 | RM_CONTROL 0x20801819 [not in ABI table] | - / 4 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 2 / - / - / - | 32 | 32 | DENIED (status 0x56, without the driver) | - |
+| 75 | RM_CONTROL 0x20801829 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | - |
+| 76 | RM_CONTROL 0x20801830 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 4 | DENIED (status 0x56, without the driver) | - |
+| 77 | RM_CONTROL 0x2080a080 [not in ABI table] | - / 4 / - / - / - / - / 4 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 52 | handled | - |
+| 78 | RM_CONTROL 0x20808546 [not in ABI table] | - / 25 / - / - / - / - / 25 / - / - / - | - / 16 / - / - / - / - / 16 / - / - / - | 32 | 24 | handled | - |
+| 79 | RM_CONTROL 0x20808542 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 504 | handled | - |
+| 80 | RM_CONTROL 0x20809038 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 4 | handled | - |
+| 81 | RM_CONTROL 0x2080016d [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | - |
+| 82 | RM_CONTROL 0x2080017b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 12 | DENIED (status 0x56, without the driver) | - |
+| 83 | RM_CONTROL 0x20803404 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 1 / - / - / - | 32 | 2 | DENIED (status 0x56, without the driver) | - |
+| 84 | RM_CONTROL 0x20803406 NV2080_CTRL_CMD_ECC_GET_UNREPAIRABLE_MEMORY_FLAG [simple, 1 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 1 | handled | - |
+| 85 | RM_CONTROL 0x20801322 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 2056 | DENIED (status 0x56, without the driver) | - |
+| 86 | RM_CONTROL 0x20801361 NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS [simple, 8208 B] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 8208 | handled | - |
+| 87 | RM_CONTROL 0x2080853a [not in ABI table] | - / 3 / - / - / - / - / 3 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 15352 | handled | - |
+| 88 | RM_CONTROL 0x2080852a [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 1784 | handled | - |
+| 89 | RM_CONTROL 0x2080852b [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 3324 | handled | - |
+| 90 | RM_CONTROL 0x20808536 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 24532 | handled | - |
+| 91 | RM_CONTROL 0x2080a63c [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 28 | handled | - |
+| 92 | RM_CONTROL 0x2080a0f1 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 1 / - / - / - / - / 1 / - / - / - | 32 | 9216 | handled | - |
+| 93 | RM_CONTROL 0x2080a0a7 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 17676 | handled | - |
+| 94 | RM_CONTROL 0x2080a060 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 28 | handled | - |
+| 95 | RM_CONTROL 0x20809019 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 12336 | handled | - |
+| 96 | RM_CONTROL 0x2080a0a8 [not in ABI table] | - / 4 / - / - / - / - / 4 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 32908 | handled | - |
+| 97 | RM_CONTROL 0x2080a06e [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 12 | handled | - |
+| 98 | RM_CONTROL 0x2080a0a4 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 67396 | handled | - |
+| 99 | RM_CONTROL 0x2080a0a6 [not in ABI table] | - / 1 / - / - / - / - / 1 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 34720 | handled | - |
+| 100 | RM_CONTROL 0x208001a3 NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO [simple, 320 B] | - / 2 / - / - / - / - / 2 / - / - / - | - / 0 / - / - / - / - / 0 / - / - / - | 32 | 320 | handled | - |
+| 101 | RM_CONTROL 0x00000d04 NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY [simple, 12 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 12 | handled | - |
+| 102 | RM_ALLOC class 0xcb33 NV_CONFIDENTIAL_COMPUTE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 103 | RM_CONTROL 0x000001f0 NV0000_CTRL_CMD_SYSTEM_GET_FEATURES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 104 | RM_CONTROL 0x00000a04 NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO [simple, 2244 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 2244 | handled | - |
+| 105 | RM_CONTROL 0xcb330101 NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES [simple, 6 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 6 | handled | - |
+| 106 | RM_CONTROL 0x00000288 NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS [simple, 3076 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3076 | handled | - |
+| 107 | RM_CONTROL 0x00801402 NV0080_CTRL_CMD_HOST_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | - |
+| 108 | RM_CONTROL 0x00800280 NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 109 | RM_CONTROL 0x20801823 NV2080_CTRL_CMD_BUS_GET_INFO_V2 [simple, 420 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 420 | handled | - |
+| 110 | RM_CONTROL 0x20801803 NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO [simple, 200 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 200 | handled | - |
+| 111 | RM_CONTROL 0x2080182a NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS [simple, 112 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 112 | handled | - |
+| 112 | RM_CONTROL 0x20800170 NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 [simple, 340 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 340 | handled | - |
+| 113 | RM_CONTROL 0x20800119 NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 114 | RM_CONTROL 0x0000027b NV0000_CTRL_CMD_GPU_GET_MEMOP_ENABLE [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 115 | NV_ESC_ALLOC_OS_EVENT (0xce) [custom FrontendHasFd] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 16 |  | handled | - |
+| 116 | RM_CONTROL 0x20801201 NV2080_CTRL_CMD_GR_GET_INFO [custom RmControlHasInfoList] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | - |
+| 117 | RM_CONTROL 0x2080122a NV2080_CTRL_CMD_GR_GET_GPC_MASK [simple, 24 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | - |
+| 118 | RM_CONTROL 0x2080122b NV2080_CTRL_CMD_GR_GET_TPC_MASK [simple, 24 B] | - / - / - / 12 / 12 / - / - / - / 12 / 12 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | handled | - |
+| 119 | RM_CONTROL 0x20801227 NV2080_CTRL_CMD_GR_GET_CAPS_V2 [simple, 48 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 48 | handled | - |
+| 120 | RM_CONTROL 0x20802a0a NV2080_CTRL_CMD_CE_GET_ALL_CAPS [simple, 136 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 136 | handled | - |
+| 121 | RM_CONTROL 0x20802a02 NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK [simple, 8 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | - |
+| 122 | RM_CONTROL 0x20802a0c NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO [simple, 12 B] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 12 | handled | - |
+| 123 | RM_CONTROL 0x20800195 NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG [simple, 260 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 260 | handled | - |
+| 124 | RM_CONTROL 0x2080019f NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO [simple, 688 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 688 | handled | - |
+| 125 | RM_CONTROL 0x2080121b NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER [simple, 10264 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 10264 | handled | - |
+| 126 | RM_CONTROL 0x20803801 NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO [simple, 1928 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1928 | handled | - |
+| 127 | RM_CONTROL 0x00801307 NV0080_CTRL_CMD_FB_GET_CAPS_V2 [simple, 3 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | - |
+| 128 | RM_ALLOC class 0xc461 TURING_USERMODE_A [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 129 | RM_ALLOC class 0x90e6 GF100_SUBDEVICE_MASTER [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 130 | RM_CONTROL 0x90e60102 NV90E6_CTRL_CMD_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | - |
+| 131 | RM_ALLOC class 0x90f1 FERMI_VASPACE_A [custom RmAllocVaspace] | - / - / - / 2 / 2 / - / - / - / 2 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 132 | RM_CONTROL 0x20800111 NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING [simple, 64 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 64 | handled | - |
+| 133 | RM_CONTROL 0x20808159 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 332 | handled | - |
+| 134 | RM_CONTROL 0x00000136 NV0000_CTRL_CMD_SYSTEM_GET_FABRIC_STATUS [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 135 | RM_CONTROL 0x2080220c NV2080_CTRL_CMD_RC_RELEASE_WATCHDOG_REQUESTS [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | - |
+| 136 | RM_CONTROL 0x20802210 NV2080_CTRL_CMD_RC_SOFT_DISABLE_WATCHDOG [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | - |
+| 137 | RM_CONTROL 0x0000013a NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX [simple, 1352 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1352 | handled | - |
+| 138 | RM_CONTROL 0x20808162 [not in ABI table] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | handled | - |
+| 139 | RM_CONTROL 0x2080182b NV2080_CTRL_CMD_BUS_GET_C2C_INFO [simple, 28 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 28 | handled | - |
+| 140 | RM_CONTROL 0x20803002 NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS [simple, 13864 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 13864 | handled | - |
+| 141 | UVM 0x25 UVM_REGISTER_GPU [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | - |
+| 142 | UVM 0x46 UVM_PAGEABLE_MEM_ACCESS_ON_GPU [custom UvmHasUuid] | - / - / - / 1 / 1 / - / - / - / - / - | - / - / - / 0 / 0 / - / - / - / - / - | 24 |  | DENIED (capability 0x8 not granted) | - |
+| 143 | RM_ALLOC class 0x50a0 NV50_MEMORY_VIRTUAL [custom RmAllocMemoryParams] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 144 | RM_ALLOC class 0x503c NV50_THIRD_PARTY_P2P [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 145 | RM_CONTROL 0x503c0102 NV503C_CTRL_CMD_REGISTER_VA_SPACE [simple, 16 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | - |
+| 146 | RM_CONTROL 0x2080200a NV2080_CTRL_CMD_PERF_BOOST [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | - |
+| 147 | RM_CONTROL 0x20800145 NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION [simple, 0 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 0 | handled | - |
+| 148 | UVM 0x19 UVM_REGISTER_GPU_VASPACE [custom UvmHasFrontendFd] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 |  | handled | - |
+| 149 | RM_ALLOC class 0x0040 NV01_MEMORY_LOCAL_USER [custom RmAllocMemoryParams] | - / - / - / 16 / 15 / - / - / - / 16 / 15 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 150 | UVM 0x49 UVM_CREATE_EXTERNAL_RANGE [simple, 24 B] | - / - / - / 26 / 25 / - / - / - / 26 / 25 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | handled | - |
+| 151 | UVM 0x21 UVM_MAP_EXTERNAL_ALLOCATION [custom UvmHasFrontendFd] | - / - / - / 26 / 25 / - / - / - / 26 / 25 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9264 |  | handled | - |
+| 152 | RM_ALLOC class 0xa06c KEPLER_CHANNEL_GROUP_A [custom RmAllocChannelGroup] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 153 | RM_ALLOC class 0x9067 FERMI_CONTEXT_SHARE_A [custom RmAllocContextShare] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 154 | NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO (0x5e) [custom RmUpdateDeviceMappingInfo] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | - |
+| 155 | RM_ALLOC class 0x003e NV01_MEMORY_SYSTEM [custom RmAllocMemoryParams] | - / - / - / 22 / 22 / - / - / - / 22 / 22 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 156 | RM_ALLOC class 0xc56f AMPERE_CHANNEL_GPFIFO_A [custom RmAllocChannelGpfifo] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 157 | RM_CONTROL 0x0080170d NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST [custom RmControlHasEmbeddedPtr] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 24 | NOT CAPTURED (proxy read memory the recorder did not follow, before the driver) | - |
+| 158 | RM_ALLOC class 0xc9c0 ADA_COMPUTE_A [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 159 | RM_CONTROL 0x906f0101 NV906F_CTRL_GET_CLASS_ENGINEID [simple, 16 B] | - / - / - / 24 / 24 / - / - / - / 24 / 24 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | - |
+| 160 | RM_ALLOC class 0xc7b5 AMPERE_DMA_COPY_B [simple, 8 B] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 161 | RM_CONTROL 0xc36f0108 NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN [simple, 4 B] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 162 | RM_CONTROL 0x20801218 NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE [simple, 16 B] | - / - / - / 8 / 8 / - / - / - / 8 / 8 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 16 | handled | - |
+| 163 | UVM 0x1b UVM_REGISTER_CHANNEL [custom UvmHasFrontendFd] | - / - / - / 16 / 16 / - / - / - / 16 / 16 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | handled | - |
+| 164 | RM_CONTROL 0xa06c0101 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE [simple, 3 B] | - / - / - / 3 / 3 / - / - / - / 3 / 3 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 3 | handled | - |
+| 165 | RM_ALLOC class 0x0079 NV01_EVENT_OS_EVENT [custom RmAllocEventOsEvent] | - / - / - / 7 / 7 / - / - / - / 7 / 7 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 166 | UVM 0x44 UVM_ALLOC_SEMAPHORE_POOL [custom UvmHasUuid] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 9248 |  | handled | - |
+| 167 | UVM 0x48 UVM_VALIDATE_VA_RANGE [simple, 24 B] | - / - / - / 1 / 2 / - / - / - / 1 / 2 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 24 |  | handled | - |
+| 168 | RM_ALLOC_MEMORY class 0x0071 | - / - / - / 4 / 4 / - / - / - / 4 / 4 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 56 |  | NOT JUDGED (guest memory has no region backing, before the driver) | - |
+| 169 | UVM 0x41 UVM_MAP_DYNAMIC_PARALLELISM_REGION [custom UvmHasUuid] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 40 |  | handled | - |
+| 170 | RM_ALLOC class 0x83de GT200_DEBUGGER [simple, 12 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 48 | 0 | handled | - |
+| 171 | RM_CONTROL 0x83de0309 NV83DE_CTRL_CMD_DEBUG_SET_EXCEPTION_MASK [simple, 4 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 4 | handled | - |
+| 172 | RM_CONTROL 0x20801210 NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE [simple, 32 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 32 | handled | - |
+| 173 | RM_CONTROL 0xa06c0103 NVA06C_CTRL_CMD_SET_TIMESLICE [simple, 8 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 8 | handled | - |
+| 174 | RM_CONTROL 0x00801909 NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL [simple, 1 B] | - / - / - / 1 / 1 / - / - / - / 1 / 1 | - / - / - / 0 / 0 / - / - / - / 0 / 0 | 32 | 1 | handled | - |
+| 175 | RM_CONTROL 0x503c0104 NV503C_CTRL_CMD_REGISTER_VIDMEM [simple, 32 B] | - / - / - / 1 / - / - / - / - / 1 / - | - / - / - / 0 / - / - / - / - / 0 / - | 32 | 32 | handled | - |
+| 176 | RM_CONTROL 0x503c0105 NV503C_CTRL_CMD_UNREGISTER_VIDMEM [simple, 4 B] | - / - / - / 1 / - / - / - / - / 1 / - | - / - / - / 0 / - / - / - / - / 0 / - | 32 | 4 | handled | - |
+| 177 | UVM 0x22 UVM_FREE [simple, 16 B] | - / - / - / 1 / - / - / - / - / 1 / - | - / - / - / 0 / - / - / - / - / 0 / - | 16 |  | handled | - |
+| 178 | UVM 0x2d UVM_DISABLE_READ_DUPLICATION [simple, 24 B] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | - |
+| 179 | UVM 0x2f UVM_UNSET_ACCESSED_BY [custom UvmHasUuid] | - / - / - / - / 2 / - / - / - / - / 2 | - / - / - / - / 0 / - / - / - / - / 0 | 40 |  | handled | - |
+| 180 | UVM 0x2b UVM_UNSET_PREFERRED_LOCATION [simple, 24 B] | - / - / - / - / 1 / - / - / - / - / 1 | - / - / - / - / 0 / - / - / - / - / 0 | 24 |  | handled | - |
+| 181 | RM_CONTROL 0x00800288 NV0080_CTRL_CMD_GPU_QUERY_SW_STATE_PERSISTENCE [simple, 4 B] | - / - / - / - / - / 1 / 1 / - / - / - | - / - / - / - / - / 0 / 0 / - / - / - | 32 | 4 | handled | - |
+denied: 18 of 181 distinct calls; not judged (not captured): 6
+--- nv_trace_audit: exit=0 wall_ms=48
+
+######## summary ########
+raw traces are not posted: they stay in $TRACE_DIR on the host that recorded them
+cargo build nv_trace_audit nv_trace_selftest: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+record nvidia-smi: exit=0
+record nvidia-smi-q: exit=0
+record nvidia-smi-csv: exit=0
+record cuda_plain: exit=0
+record cuda_uvm: exit=0
+record nvidia-smi-runsc: exit=0
+record nvidia-smi-q-runsc: exit=0
+record nvidia-smi-csv-runsc: exit=0
+record cuda_plain-runsc: exit=0
+record cuda_uvm-runsc: exit=0
+statistics of one cuda_plain run: exit=0
+denied: 18 of 181 distinct calls; not judged (not captured): 6
+wall time: 43 s of TRACE_BUDGET_S=900
+```
+
+`native_gpu_scoreboard.sh`, first invocation (`SPLIT_SPIN=4096`), complete:
+
+```
+######## native_gpu_scoreboard.sh ########
+date_utc: 2026-12-01T11:16:35Z
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+kernel: Linux 7.0.0-1017-aws x86_64
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+CPU(s):                                  32
+Model name:                              AMD EPYC 7R13 Processor
+MemTotal:       260437784 kB
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+runs per cell: 5
+
+######## driver and userspace ########
+loaded module: 615.71.09
+installed userspace: 615.71.09
+userspace used: 615.71.09 (installed)
+Cuda compilation tools, release 13.4, V13.4.92
+Build cuda_13.4.r13.4/compiler.38855100_0
+runsc version release-20261123.2
+spec: 1.2.1
+/dev/kvm: absent
+
+######## build ########
+--- cargo build nv_interpose + broker + nv_trace_audit
+$ cargo build --quiet --release --manifest-path ./Cargo.toml -p rvisor-warden-gpuio --example nv_interpose --bin rvisor-warden-gpuio -p rvisor-warden-gpu --example nv_trace_audit
+--- cargo build nv_interpose + broker + nv_trace_audit: exit=0 wall_ms=2748
+--- layout tables
+$ sh -c "$0" --driver "$1" --shim-tables > "$2" $TARGET/release/examples/nv_trace_audit 615.71.09 $WORK/nvtrace_tables.h
+--- layout tables: exit=0 wall_ms=5
+--- cc nvtrace.c
+$ cc -O2 -fPIC -shared -pthread -DNVT_TABLES="nvtrace_tables.h" -I$WORK -o $WORK/libnvtrace.so ./crates/rvisor-warden-gpu/tools/native_gpu_trace/nvtrace.c -ldl
+--- cc nvtrace.c: exit=0 wall_ms=426
+--- nvcc cuda_plain.cu
+$ $CUDA_HOME/bin/nvcc -O2 -o $WORK/cuda_plain ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_plain.cu
+--- nvcc cuda_plain.cu: exit=0 wall_ms=1223
+--- nvcc cuda_uvm.cu
+$ $CUDA_HOME/bin/nvcc -O2 -o $WORK/cuda_uvm ./crates/rvisor-warden-gpu/tools/native_gpu_probe/cuda_uvm.cu
+--- nvcc cuda_uvm.cu: exit=0 wall_ms=959
+TORCH_PYTHON not set: no torch_work row
+
+######## cells ########
+columns: native = the program on the host kernel (with the statistics shim preloaded);
+  runsc-<platform> = runsc --nvproxy on that platform (shim preloaded inside the sandbox);
+  interposed = the program on the host kernel with nv_interpose preloaded: every /dev/nvidia*
+  call through NvidiaProxy and a broker child. Not a sandbox; no rvisor kernel, no trap cost.
+adapter: held open by the script for the whole run (gpu_holders_before counts that descriptor)
+C column=native workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2459 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=native ioctls=41 ioctl_ns=2459245 samples=41 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=1008647 p50_ns=358510 p99_ns=623536 max_ns=623536
+    stat: K ctl 0x2b 0x80 count=1 total_ns=660888 p50_ns=660888 p99_ns=660888 max_ns=660888
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=323308 p50_ns=323308 p99_ns=323308 max_ns=323308
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=104752 p50_ns=62141 p99_ns=62141 max_ns=62141
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=78922 p50_ns=56552 p99_ns=56552 max_ns=56552
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=56512 p50_ns=56512 p99_ns=56512 max_ns=56512
+    stat: K ctl 0x2a 0x202 count=4 total_ns=27081 p50_ns=6700 p99_ns=8390 max_ns=8390
+    stat: K ctl 0x2b 0x0 count=1 total_ns=26361 p50_ns=26361 p99_ns=26361 max_ns=26361
+C column=runsc-systrap workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=112 ioctls=39 ioctl_us=3228 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=native ioctls=39 ioctl_ns=3228191 samples=39 dropped=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=1039097 p50_ns=342409 p99_ns=663297 max_ns=663297
+    stat: K ctl 0x2b 0x80 count=1 total_ns=809061 p50_ns=809061 p99_ns=809061 max_ns=809061
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=369049 p50_ns=369049 p99_ns=369049 max_ns=369049
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=172265 p50_ns=106293 p99_ns=106293 max_ns=106293
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=88793 p50_ns=88793 p99_ns=88793 max_ns=88793
+    stat: K ctl 0xd2 0x0 count=1 total_ns=85782 p50_ns=85782 p99_ns=85782 max_ns=85782
+    stat: K ctl 0x2b 0x0 count=1 total_ns=83543 p50_ns=83543 p99_ns=83543 max_ns=83543
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=81502 p50_ns=50001 p99_ns=50001 max_ns=50001
+C column=runsc-kvm workload=nvidia-smi skipped="/dev/kvm absent"
+C column=interposed workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=4106 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=40 ioctl_ns=4106927
+    stat: X copy count=126 total_ns=197526
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=350048
+    stat: X broker_start count=1 total_ns=5078881
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=1120209 p50_ns=371600 p99_ns=683567 max_ns=683567 ring_total_ns=1095138 ring_p50_ns=361109
+    stat: K ctl 0x2b 0x80 count=1 total_ns=790640 p50_ns=790640 p99_ns=790640 max_ns=790640 ring_total_ns=780600 ring_p50_ns=780600
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=382760 p50_ns=382760 p99_ns=382760 max_ns=382760 ring_total_ns=372869 ring_p50_ns=372869
+    stat: K ctl 0x2a 0x202 count=4 total_ns=197345 p50_ns=56731 p99_ns=57932 max_ns=57932 ring_total_ns=165205 ring_p50_ns=47891
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=178875 p50_ns=89753 p99_ns=89753 max_ns=89753 ring_total_ns=160854 ring_p50_ns=81152
+    stat: K gpu 0xc9 0x0 count=2 total_ns=133704 p50_ns=79362 p99_ns=79362 max_ns=79362 ring_total_ns=105563 ring_p50_ns=56342
+    stat: K ctl 0x2a 0x214 count=2 total_ns=131174 p50_ns=74772 p99_ns=74772 max_ns=74772 ring_total_ns=98422 ring_p50_ns=57972
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=119733 p50_ns=69352 p99_ns=69352 max_ns=69352 ring_total_ns=98763 ring_p50_ns=58532
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=31 ioctls=41 ioctl_us=2425 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=passthrough ioctls=41 ioctl_ns=2425062
+    stat: X copy count=0 total_ns=0
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=895353 p50_ns=334588 p99_ns=533254 max_ns=533254 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x80 count=1 total_ns=735330 p50_ns=735330 p99_ns=735330 max_ns=735330 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=334048 p50_ns=334048 p99_ns=334048 max_ns=334048 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=114494 p50_ns=62212 p99_ns=62212 max_ns=62212 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=59291 p50_ns=59291 p99_ns=59291 max_ns=59291 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=45612 p50_ns=23741 p99_ns=23741 max_ns=23741 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x41 count=1 total_ns=31390 p50_ns=31390 p99_ns=31390 max_ns=31390 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x202 count=4 total_ns=30482 p50_ns=7430 p99_ns=10261 max_ns=10261 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=3429 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=40 ioctl_ns=3429190
+    stat: X copy count=126 total_ns=233240
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=412572
+    stat: X broker_start count=1 total_ns=4642479
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=1081018 p50_ns=382740 p99_ns=664097 max_ns=664097 ring_total_ns=1052037 ring_p50_ns=370930
+    stat: K ctl 0x2b 0x80 count=1 total_ns=763820 p50_ns=763820 p99_ns=763820 max_ns=763820 ring_total_ns=753110 ring_p50_ns=753110
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=370619 p50_ns=370619 p99_ns=370619 max_ns=370619 ring_total_ns=359999 ring_p50_ns=359999
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=228306 p50_ns=143033 p99_ns=143033 max_ns=143033 ring_total_ns=198426 ring_p50_ns=120993
+    stat: K uvm 0x30000001 0x0 count=1 total_ns=122743 p50_ns=122743 p99_ns=122743 max_ns=122743 ring_total_ns=112623 ring_p50_ns=112623
+    stat: K gpu 0xc9 0x0 count=2 total_ns=87972 p50_ns=44531 p99_ns=44531 max_ns=44531 ring_total_ns=76932 ring_p50_ns=38511
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=80662 p50_ns=41611 p99_ns=41611 max_ns=41611 ring_total_ns=45731 ring_p50_ns=23260
+    stat: K ctl 0x2a 0x202 count=4 total_ns=76750 p50_ns=19080 p99_ns=26620 max_ns=26620 ring_total_ns=48370 ring_p50_ns=11090
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=nvidia-smi run=1 exit=0 correct=yes wall_ms=44 ioctls=40 ioctl_us=3831 gpu_holders_before=1
+    out: 0, NVIDIA L40S, uuid=as-native, bus=as-native
+    stat: nvstat 1 pid=N mode=interposed ioctls=40 ioctl_ns=3831406
+    stat: X copy count=126 total_ns=228507
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=6 total_ns=312007
+    stat: X broker_start count=1 total_ns=5046180
+    stat: X standin count=0 total_ns=0
+    stat: K ctl 0x29 0x0 count=3 total_ns=960476 p50_ns=344739 p99_ns=562135 max_ns=562135 ring_total_ns=937424 ring_p50_ns=336219
+    stat: K ctl 0x2b 0x80 count=1 total_ns=750979 p50_ns=750979 p99_ns=750979 max_ns=750979 ring_total_ns=740749 ring_p50_ns=740749
+    stat: K ctl 0x2b 0x2080 count=1 total_ns=376900 p50_ns=376900 p99_ns=376900 max_ns=376900 ring_total_ns=366759 ring_p50_ns=366759
+    stat: K ctl 0x2a 0x20800406 count=2 total_ns=205455 p50_ns=131623 p99_ns=131623 max_ns=131623 ring_total_ns=178055 ring_p50_ns=112913
+    stat: K ctl 0x2a 0x2080014a count=2 total_ns=176716 p50_ns=88583 p99_ns=88583 max_ns=88583 ring_total_ns=137853 ring_p50_ns=69251
+    stat: K ctl 0x2a 0x202 count=4 total_ns=138483 p50_ns=33851 p99_ns=39241 max_ns=39241 ring_total_ns=107634 ring_p50_ns=26251
+    stat: K ctl 0x2a 0x20801802 count=1 total_ns=94972 p50_ns=94972 p99_ns=94972 max_ns=94972 ring_total_ns=69752 ring_p50_ns=69752
+    stat: K ctl 0x2a 0x214 count=2 total_ns=92992 p50_ns=48671 p99_ns=48671 max_ns=48671 ring_total_ns=60812 ring_p50_ns=32551
+    log: refused open /dev/nvidia-caps/nvidia-cap2: errno 2
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2532 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=119 ioctls=39 ioctl_us=3445 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=4554 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2399 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=40 ioctls=40 ioctl_us=3123 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=2 exit=0 correct=yes wall_ms=45 ioctls=40 ioctl_us=3665 gpu_holders_before=1
+C column=native workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2517 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=110 ioctls=39 ioctl_us=3412 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=42 ioctls=40 ioctl_us=4910 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2333 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=3555 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=3 exit=0 correct=yes wall_ms=42 ioctls=40 ioctl_us=3705 gpu_holders_before=1
+C column=native workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2542 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=112 ioctls=39 ioctl_us=3197 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=4570 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2497 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=44 ioctls=40 ioctl_us=3336 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=4 exit=0 correct=yes wall_ms=43 ioctls=40 ioctl_us=3890 gpu_holders_before=1
+C column=native workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=27 ioctls=41 ioctl_us=2374 gpu_holders_before=1
+C column=runsc-systrap workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=120 ioctls=39 ioctl_us=3573 gpu_holders_before=1
+C column=interposed workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=41 ioctls=40 ioctl_us=4521 gpu_holders_before=1
+C column=passthrough workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=28 ioctls=41 ioctl_us=2492 gpu_holders_before=1
+C column=interposed-spin workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=39 ioctls=40 ioctl_us=2888 gpu_holders_before=1
+C column=interposed-pinned workload=nvidia-smi run=5 exit=0 correct=yes wall_ms=42 ioctls=40 ioctl_us=3883 gpu_holders_before=1
+C column=native workload=cuda_plain run=1 exit=0 correct=yes wall_ms=376 ioctls=419 ioctl_us=176039 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=419 ioctl_ns=176039766 samples=419 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=83143975 p50_ns=83143975 p99_ns=83143975 max_ns=83143975
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18037181 p50_ns=1400345 p99_ns=1862317 max_ns=1862317
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=14495202 p50_ns=14495202 p99_ns=14495202 max_ns=14495202
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11373231 p50_ns=23900 p99_ns=9509924 max_ns=9509924
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=9717199 p50_ns=577195 p99_ns=810510 max_ns=810510
+    stat: K gpu 0x27 0x0 count=4 total_ns=5315776 p50_ns=1364895 p99_ns=1380825 max_ns=1380825
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4382470 p50_ns=271387 p99_ns=338229 max_ns=338229
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3478980 p50_ns=373129 p99_ns=884733 max_ns=884733
+C column=runsc-systrap workload=cuda_plain run=1 exit=0 correct=yes wall_ms=464 ioctls=416 ioctl_us=145134 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=native ioctls=416 ioctl_ns=145134427 samples=416 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=57862046 p50_ns=57862046 p99_ns=57862046 max_ns=57862046
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18992954 p50_ns=1446887 p99_ns=1900308 max_ns=1900308
+    stat: K ctl 0x2b 0x3e count=22 total_ns=12142133 p50_ns=63212 p99_ns=9476463 max_ns=9476463
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10517331 p50_ns=626846 p99_ns=867542 max_ns=867542
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=7316318 p50_ns=7316318 p99_ns=7316318 max_ns=7316318
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4984500 p50_ns=313318 p99_ns=377079 max_ns=377079
+    stat: K uvm 0x21 0x0 count=26 total_ns=3935853 p50_ns=98253 p99_ns=969535 max_ns=969535
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3748337 p50_ns=402090 p99_ns=899563 max_ns=899563
+C column=runsc-kvm workload=cuda_plain skipped="/dev/kvm absent"
+C column=interposed workload=cuda_plain run=1 exit=0 correct=yes wall_ms=376 ioctls=418 ioctl_us=170376 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=418 ioctl_ns=170376388
+    stat: X copy count=1449 total_ns=2194500
+    stat: X mmap count=26 total_ns=5668035
+    stat: X open count=40 total_ns=2391204
+    stat: X broker_start count=1 total_ns=6101916
+    stat: X standin count=4 total_ns=14113713
+    stat: K uvm 0x25 0x0 count=1 total_ns=57457766 p50_ns=57457766 p99_ns=57457766 max_ns=57457766 ring_total_ns=57446245 ring_p50_ns=57446245
+    stat: K uvm 0x1b 0x0 count=16 total_ns=19472658 p50_ns=1469348 p99_ns=1929610 max_ns=1929610 ring_total_ns=19360626 ring_p50_ns=1462498
+    stat: K gpu 0x27 0x0 count=4 total_ns=17077409 p50_ns=4380883 p99_ns=4389663 max_ns=4389663 ring_total_ns=2634317 ring_p50_ns=664257
+    stat: K ctl 0x2b 0x3e count=22 total_ns=12408369 p50_ns=77022 p99_ns=9335700 max_ns=9335700 ring_total_ns=12148456 ring_p50_ns=67272
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10785908 p50_ns=642397 p99_ns=894834 max_ns=894834 ring_total_ns=10555871 ring_p50_ns=624656
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=5245057 p50_ns=328028 p99_ns=372150 max_ns=372150 ring_total_ns=5086779 ring_p50_ns=318838
+    stat: K uvm 0x21 0x0 count=26 total_ns=4931260 p50_ns=139384 p99_ns=850522 max_ns=850522 ring_total_ns=4330924 ring_p50_ns=120883
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=4697231 p50_ns=4697231 p99_ns=4697231 max_ns=4697231 ring_total_ns=4687891 ring_p50_ns=4687891
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=cuda_plain run=1 exit=0 correct=yes wall_ms=279 ioctls=419 ioctl_us=133459 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=passthrough ioctls=419 ioctl_ns=133459913
+    stat: X copy count=0 total_ns=0
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=57686282 p50_ns=57686282 p99_ns=57686282 max_ns=57686282 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18130257 p50_ns=1401596 p99_ns=1873138 max_ns=1873138 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x3e count=22 total_ns=10527430 p50_ns=23280 p99_ns=8852018 max_ns=8852018 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=9836340 p50_ns=584025 p99_ns=823091 max_ns=823091 ring_total_ns=0 ring_p50_ns=0
+    stat: K gpu 0x27 0x0 count=4 total_ns=5323136 p50_ns=1349624 p99_ns=1371235 max_ns=1371235 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4392611 p50_ns=274227 p99_ns=339149 max_ns=339149 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3482060 p50_ns=374720 p99_ns=884203 max_ns=884203 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=2879863 p50_ns=2879863 p99_ns=2879863 max_ns=2879863 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=cuda_plain run=1 exit=0 correct=yes wall_ms=362 ioctls=418 ioctl_us=154403 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=418 ioctl_ns=154403264
+    stat: X copy count=1449 total_ns=2106343
+    stat: X mmap count=26 total_ns=5180604
+    stat: X open count=40 total_ns=2602990
+    stat: X broker_start count=1 total_ns=4511476
+    stat: X standin count=4 total_ns=14119093
+    stat: K uvm 0x25 0x0 count=1 total_ns=57231420 p50_ns=57231420 p99_ns=57231420 max_ns=57231420 ring_total_ns=57222950 ring_p50_ns=57222950
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18625458 p50_ns=1424937 p99_ns=1922489 max_ns=1922489 ring_total_ns=18519116 ring_p50_ns=1418097
+    stat: K gpu 0x27 0x0 count=4 total_ns=17138271 p50_ns=4273300 p99_ns=4399553 max_ns=4399553 ring_total_ns=2677219 ring_p50_ns=665817
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11394642 p50_ns=44822 p99_ns=9092144 max_ns=9092144 ring_total_ns=11124736 ring_p50_ns=33440
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10617163 p50_ns=636747 p99_ns=891263 max_ns=891263 ring_total_ns=10400508 ring_p50_ns=625496
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4841903 p50_ns=300228 p99_ns=393720 max_ns=393720 ring_total_ns=4688070 ring_p50_ns=288408
+    stat: K uvm 0x21 0x0 count=26 total_ns=4249851 p50_ns=107582 p99_ns=1009056 max_ns=1009056 ring_total_ns=3683574 ring_p50_ns=83212
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3708724 p50_ns=405100 p99_ns=894633 max_ns=894633 ring_total_ns=3637355 ring_p50_ns=396201
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=cuda_plain run=1 exit=0 correct=yes wall_ms=389 ioctls=418 ioctl_us=158945 gpu_holders_before=1
+    out: cuda_plain: OK n=4194304 mismatches=0
+    stat: nvstat 1 pid=N mode=interposed ioctls=418 ioctl_ns=158945407
+    stat: X copy count=1449 total_ns=2253731
+    stat: X mmap count=26 total_ns=5227067
+    stat: X open count=40 total_ns=2208557
+    stat: X broker_start count=1 total_ns=5101381
+    stat: X standin count=4 total_ns=14036190
+    stat: K uvm 0x25 0x0 count=1 total_ns=57208439 p50_ns=57208439 p99_ns=57208439 max_ns=57208439 ring_total_ns=57198479 ring_p50_ns=57198479
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18725910 p50_ns=1424166 p99_ns=1898869 max_ns=1898869 ring_total_ns=18614414 ring_p50_ns=1416406
+    stat: K gpu 0x27 0x0 count=4 total_ns=16474353 p50_ns=4183967 p99_ns=4233119 max_ns=4233119 ring_total_ns=2107284 ring_p50_ns=530504
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11615350 p50_ns=60222 p99_ns=9183416 max_ns=9183416 ring_total_ns=11347532 ring_p50_ns=48962
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10542641 p50_ns=620026 p99_ns=883543 max_ns=883543 ring_total_ns=10330902 ring_p50_ns=608276
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4852433 p50_ns=303218 p99_ns=344569 max_ns=344569 ring_total_ns=4687152 ring_p50_ns=293988
+    stat: K uvm 0x21 0x0 count=26 total_ns=4264022 p50_ns=110213 p99_ns=979015 max_ns=979015 ring_total_ns=3627832 ring_p50_ns=87432
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3805928 p50_ns=407681 p99_ns=931594 max_ns=931594 ring_total_ns=3731385 ring_p50_ns=398570
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=cuda_plain run=2 exit=0 correct=yes wall_ms=336 ioctls=419 ioctl_us=134338 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=2 exit=0 correct=yes wall_ms=488 ioctls=416 ioctl_us=146890 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=2 exit=0 correct=yes wall_ms=362 ioctls=418 ioctl_us=166004 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=2 exit=0 correct=yes wall_ms=336 ioctls=419 ioctl_us=135035 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=2 exit=0 correct=yes wall_ms=373 ioctls=418 ioctl_us=154307 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=2 exit=0 correct=yes wall_ms=327 ioctls=418 ioctl_us=159054 gpu_holders_before=1
+C column=native workload=cuda_plain run=3 exit=0 correct=yes wall_ms=332 ioctls=419 ioctl_us=132803 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=3 exit=0 correct=yes wall_ms=488 ioctls=416 ioctl_us=151364 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=3 exit=0 correct=yes wall_ms=368 ioctls=418 ioctl_us=166596 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=3 exit=0 correct=yes wall_ms=341 ioctls=419 ioctl_us=133612 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=3 exit=0 correct=yes wall_ms=325 ioctls=418 ioctl_us=158805 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=3 exit=0 correct=yes wall_ms=324 ioctls=418 ioctl_us=159386 gpu_holders_before=1
+C column=native workload=cuda_plain run=4 exit=0 correct=yes wall_ms=313 ioctls=419 ioctl_us=135269 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=4 exit=0 correct=yes wall_ms=513 ioctls=416 ioctl_us=142582 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=4 exit=0 correct=yes wall_ms=388 ioctls=418 ioctl_us=165270 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=4 exit=0 correct=yes wall_ms=320 ioctls=419 ioctl_us=132564 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=4 exit=0 correct=yes wall_ms=329 ioctls=418 ioctl_us=165420 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=4 exit=0 correct=yes wall_ms=361 ioctls=418 ioctl_us=165092 gpu_holders_before=1
+C column=native workload=cuda_plain run=5 exit=0 correct=yes wall_ms=287 ioctls=419 ioctl_us=133491 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_plain run=5 exit=0 correct=yes wall_ms=441 ioctls=416 ioctl_us=142092 gpu_holders_before=1
+C column=interposed workload=cuda_plain run=5 exit=0 correct=yes wall_ms=323 ioctls=418 ioctl_us=167733 gpu_holders_before=1
+C column=passthrough workload=cuda_plain run=5 exit=0 correct=yes wall_ms=323 ioctls=419 ioctl_us=138357 gpu_holders_before=1
+C column=interposed-spin workload=cuda_plain run=5 exit=0 correct=yes wall_ms=366 ioctls=418 ioctl_us=155015 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_plain run=5 exit=0 correct=yes wall_ms=357 ioctls=418 ioctl_us=164449 gpu_holders_before=1
+C column=native workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=344 ioctls=418 ioctl_us=132726 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=native ioctls=418 ioctl_ns=132726794 samples=418 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=57735842 p50_ns=57735842 p99_ns=57735842 max_ns=57735842
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18150265 p50_ns=1410156 p99_ns=1827306 max_ns=1827306
+    stat: K ctl 0x2b 0x3e count=22 total_ns=10076696 p50_ns=24030 p99_ns=8504414 max_ns=8504414
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=9797506 p50_ns=585335 p99_ns=839491 max_ns=839491
+    stat: K gpu 0x27 0x0 count=4 total_ns=5358705 p50_ns=1337594 p99_ns=1390705 max_ns=1390705
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4368369 p50_ns=274197 p99_ns=334748 max_ns=334748
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3456918 p50_ns=370840 p99_ns=877793 max_ns=877793
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=2805821 p50_ns=2805821 p99_ns=2805821 max_ns=2805821
+C column=runsc-systrap workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=431 ioctls=415 ioctl_us=141476 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=native ioctls=415 ioctl_ns=141476806 samples=415 dropped=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=58972374 p50_ns=58972374 p99_ns=58972374 max_ns=58972374
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18790733 p50_ns=1438996 p99_ns=1904148 max_ns=1904148
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11475608 p50_ns=56461 p99_ns=9104079 max_ns=9104079
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10675021 p50_ns=632236 p99_ns=974945 max_ns=974945
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4914867 p50_ns=301848 p99_ns=366759 max_ns=366759
+    stat: K uvm 0x21 0x0 count=25 total_ns=3887658 p50_ns=96363 p99_ns=1001426 max_ns=1001426
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3791566 p50_ns=414731 p99_ns=911093 max_ns=911093
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=2793790 p50_ns=2793790 p99_ns=2793790 max_ns=2793790
+C column=runsc-kvm workload=cuda_uvm skipped="/dev/kvm absent"
+C column=interposed workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=355 ioctls=417 ioctl_us=164906 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=interposed ioctls=417 ioctl_ns=164906019
+    stat: X copy count=1441 total_ns=2185784
+    stat: X mmap count=27 total_ns=5549250
+    stat: X open count=40 total_ns=2562440
+    stat: X broker_start count=1 total_ns=3904809
+    stat: X standin count=4 total_ns=13830419
+    stat: K uvm 0x25 0x0 count=1 total_ns=57589228 p50_ns=57589228 p99_ns=57589228 max_ns=57589228 ring_total_ns=57579448 ring_p50_ns=57579448
+    stat: K uvm 0x1b 0x0 count=16 total_ns=19148672 p50_ns=1449777 p99_ns=1909368 max_ns=1909368 ring_total_ns=19031610 ring_p50_ns=1442026
+    stat: K gpu 0x27 0x0 count=4 total_ns=16773181 p50_ns=4223836 p99_ns=4291038 max_ns=4291038 ring_total_ns=2602096 ring_p50_ns=650226
+    stat: K ctl 0x2b 0x3e count=22 total_ns=12240287 p50_ns=76822 p99_ns=9353435 max_ns=9353435 ring_total_ns=11974838 ring_p50_ns=63421
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10686187 p50_ns=636065 p99_ns=892192 max_ns=892192 ring_total_ns=10484322 ring_p50_ns=623685
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=5115068 p50_ns=322758 p99_ns=386650 max_ns=386650 ring_total_ns=4958773 ring_p50_ns=313168
+    stat: K uvm 0x21 0x0 count=25 total_ns=4616405 p50_ns=125213 p99_ns=960044 max_ns=960044 ring_total_ns=4051761 ring_p50_ns=101492
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3871019 p50_ns=422611 p99_ns=924793 max_ns=924793 ring_total_ns=3795167 ring_p50_ns=412241
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=passthrough workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=324 ioctls=418 ioctl_us=133366 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=passthrough ioctls=418 ioctl_ns=133366025
+    stat: X copy count=0 total_ns=0
+    stat: X mmap count=0 total_ns=0
+    stat: X open count=0 total_ns=0
+    stat: X broker_start count=0 total_ns=0
+    stat: X standin count=0 total_ns=0
+    stat: K uvm 0x25 0x0 count=1 total_ns=57663980 p50_ns=57663980 p99_ns=57663980 max_ns=57663980 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18150758 p50_ns=1419936 p99_ns=1849887 max_ns=1849887 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0x3e count=22 total_ns=10927294 p50_ns=24121 p99_ns=9261863 max_ns=9261863 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=9806127 p50_ns=583794 p99_ns=828281 max_ns=828281 ring_total_ns=0 ring_p50_ns=0
+    stat: K gpu 0x27 0x0 count=4 total_ns=5042607 p50_ns=1307102 p99_ns=1370825 max_ns=1370825 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4406150 p50_ns=274276 p99_ns=339649 max_ns=339649 ring_total_ns=0 ring_p50_ns=0
+    stat: K ctl 0x2b 0xc9c0 count=8 total_ns=3522040 p50_ns=376030 p99_ns=915523 max_ns=915523 ring_total_ns=0 ring_p50_ns=0
+    stat: K uvm 0x21 0x0 count=25 total_ns=2827407 p50_ns=60902 p99_ns=1020215 max_ns=1020215 ring_total_ns=0 ring_p50_ns=0
+C column=interposed-spin workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=386 ioctls=417 ioctl_us=159679 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=interposed ioctls=417 ioctl_ns=159679516
+    stat: X copy count=1441 total_ns=2228116
+    stat: X mmap count=27 total_ns=5336152
+    stat: X open count=40 total_ns=2634731
+    stat: X broker_start count=1 total_ns=4071352
+    stat: X standin count=4 total_ns=14101255
+    stat: K uvm 0x25 0x0 count=1 total_ns=57519507 p50_ns=57519507 p99_ns=57519507 max_ns=57519507 ring_total_ns=57507626 ring_p50_ns=57507626
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18442016 p50_ns=1414165 p99_ns=1928939 max_ns=1928939 ring_total_ns=18334560 ring_p50_ns=1407555
+    stat: K gpu 0x27 0x0 count=4 total_ns=16974367 p50_ns=4303539 p99_ns=4353249 max_ns=4353249 ring_total_ns=2529604 ring_p50_ns=649486
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11111671 p50_ns=45611 p99_ns=8881133 max_ns=8881133 ring_total_ns=10842752 ring_p50_ns=30701
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10644616 p50_ns=632016 p99_ns=891962 max_ns=891962 ring_total_ns=10426648 ring_p50_ns=616215
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=8562736 p50_ns=8562736 p99_ns=8562736 max_ns=8562736 ring_total_ns=8553636 ring_p50_ns=8553636
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4880935 p50_ns=303977 p99_ns=342259 max_ns=342259 ring_total_ns=4720379 ring_p50_ns=295408
+    stat: K uvm 0x21 0x0 count=25 total_ns=3988533 p50_ns=95472 p99_ns=980705 max_ns=980705 ring_total_ns=3450357 ring_p50_ns=76712
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=interposed-pinned workload=cuda_uvm run=1 exit=0 correct=yes wall_ms=364 ioctls=417 ioctl_us=161747 gpu_holders_before=1
+    out: cuda_uvm: OK n=4194304 mismatches=0 device="NVIDIA L40S" sm_89
+    stat: nvstat 1 pid=N mode=interposed ioctls=417 ioctl_ns=161747678
+    stat: X copy count=1441 total_ns=2235732
+    stat: X mmap count=27 total_ns=5308730
+    stat: X open count=40 total_ns=2267797
+    stat: X broker_start count=1 total_ns=3968149
+    stat: X standin count=4 total_ns=13721116
+    stat: K uvm 0x25 0x0 count=1 total_ns=57763743 p50_ns=57763743 p99_ns=57763743 max_ns=57763743 ring_total_ns=57753602 ring_p50_ns=57753602
+    stat: K uvm 0x1b 0x0 count=16 total_ns=18562927 p50_ns=1425666 p99_ns=1878328 max_ns=1878328 ring_total_ns=18453952 ring_p50_ns=1418695
+    stat: K gpu 0x27 0x0 count=4 total_ns=16675659 p50_ns=4238826 p99_ns=4293988 max_ns=4293988 ring_total_ns=2616544 ring_p50_ns=655696
+    stat: K ctl 0x2b 0x3e count=22 total_ns=11632079 p50_ns=62491 p99_ns=9176411 max_ns=9176411 ring_total_ns=11337106 ring_p50_ns=50212
+    stat: K ctl 0x2b 0xc56f count=16 total_ns=10386722 p50_ns=616525 p99_ns=843742 max_ns=843742 ring_total_ns=10175639 ring_p50_ns=604525
+    stat: K ctl 0x2a 0x2080200a count=1 total_ns=5443247 p50_ns=5443247 p99_ns=5443247 max_ns=5443247 ring_total_ns=5433627 ring_p50_ns=5433627
+    stat: K ctl 0x2b 0xc7b5 count=16 total_ns=4867243 p50_ns=303998 p99_ns=343249 max_ns=343249 ring_total_ns=4704340 ring_p50_ns=295677
+    stat: K uvm 0x21 0x0 count=25 total_ns=4157138 p50_ns=113973 p99_ns=980155 max_ns=980155 ring_total_ns=3569385 ring_p50_ns=88563
+    log: refused gpu 0xc23046d7 sub=0x0 nested=0: ioctl parameter validation failed: NV_ESC_NUMA_INFO: host NUMA topology is not shown
+C column=native workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=300 ioctls=418 ioctl_us=134776 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=443 ioctls=415 ioctl_us=141436 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=385 ioctls=417 ioctl_us=165496 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=317 ioctls=418 ioctl_us=132552 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=345 ioctls=417 ioctl_us=159142 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=2 exit=0 correct=yes wall_ms=362 ioctls=417 ioctl_us=158958 gpu_holders_before=1
+C column=native workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=345 ioctls=418 ioctl_us=132665 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=538 ioctls=415 ioctl_us=148945 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=371 ioctls=417 ioctl_us=164964 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=321 ioctls=418 ioctl_us=131625 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=342 ioctls=417 ioctl_us=163180 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=3 exit=0 correct=yes wall_ms=337 ioctls=417 ioctl_us=158952 gpu_holders_before=1
+C column=native workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=318 ioctls=418 ioctl_us=134279 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=449 ioctls=415 ioctl_us=142873 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=372 ioctls=417 ioctl_us=172862 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=305 ioctls=418 ioctl_us=132129 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=386 ioctls=417 ioctl_us=154556 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=4 exit=0 correct=yes wall_ms=386 ioctls=417 ioctl_us=162624 gpu_holders_before=1
+C column=native workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=295 ioctls=418 ioctl_us=133531 gpu_holders_before=1
+C column=runsc-systrap workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=481 ioctls=415 ioctl_us=145779 gpu_holders_before=1
+C column=interposed workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=339 ioctls=417 ioctl_us=166120 gpu_holders_before=1
+C column=passthrough workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=330 ioctls=418 ioctl_us=135234 gpu_holders_before=1
+C column=interposed-spin workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=363 ioctls=417 ioctl_us=153041 gpu_holders_before=1
+C column=interposed-pinned workload=cuda_uvm run=5 exit=0 correct=yes wall_ms=316 ioctls=417 ioctl_us=159080 gpu_holders_before=1
+
+######## scoreboard ########
+wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs
+workload    column         ok     wall_ms                ioctls     ioctl_us
+nvidia-smi  native         5/5    28 [27-28]             41         2517 [2374-2542]
+nvidia-smi  runsc-systrap  5/5    112 [110-120]          39         3412 [3197-3573]
+nvidia-smi  interposed     5/5    41 [41-42]             40         4554 [4106-4910]
+nvidia-smi  passthrough    5/5    28 [28-31]             41         2425 [2333-2497]
+nvidia-smi  interposed-spin 5/5    41 [39-44]             40         3336 [2888-3555]
+nvidia-smi  interposed-pinned 5/5    43 [42-45]             40         3831 [3665-3890]
+cuda_plain  native         5/5    332 [287-376]          419        134338 [132803-176039]
+cuda_plain  runsc-systrap  5/5    488 [441-513]          416        145134 [142092-151364]
+cuda_plain  interposed     5/5    368 [323-388]          418        166596 [165270-170376]
+cuda_plain  passthrough    5/5    323 [279-341]          419        133612 [132564-138357]
+cuda_plain  interposed-spin 5/5    362 [325-373]          418        155015 [154307-165420]
+cuda_plain  interposed-pinned 5/5    357 [324-389]          418        159386 [158945-165092]
+cuda_uvm    native         5/5    318 [295-345]          418        133531 [132665-134776]
+cuda_uvm    runsc-systrap  5/5    449 [431-538]          415        142873 [141436-148945]
+cuda_uvm    interposed     5/5    371 [339-385]          417        165496 [164906-172862]
+cuda_uvm    passthrough    5/5    321 [305-330]          418        132552 [131625-135234]
+cuda_uvm    interposed-spin 5/5    363 [342-386]          417        159142 [153041-163180]
+cuda_uvm    interposed-pinned 5/5    362 [316-386]          417        159080 [158952-162624]
+
+######## hot ioctl kinds ########
+per workload the five kinds with the most native time; p50/p99 in us, median [min-max] over correct and failed runs alike
+nvidia-smi:
+  ctl 0x29 0x0               native         count=3 3 3 3 3 p50_us=351.2 [304.0-358.5] p99_us=632.1 [512.8-655.6]
+  ctl 0x29 0x0               runsc-systrap  count=3 3 3 3 3 p50_us=342.4 [338.8-406.8] p99_us=666.3 [662.4-699.0]
+  ctl 0x29 0x0               interposed     count=3 3 3 3 3 p50_us=371.6 [355.7-685.7] p99_us=681.2 [664.1-697.7]
+  ctl 0x29 0x0               passthrough    count=3 3 3 3 3 p50_us=344.0 [334.6-354.5] p99_us=536.5 [514.7-634.5]
+  ctl 0x29 0x0               interposed-spin count=3 3 3 3 3 p50_us=382.7 [333.7-400.2] p99_us=565.6 [528.4-664.1]
+  ctl 0x29 0x0               interposed-pinned count=3 3 3 3 3 p50_us=345.7 [333.6-375.6] p99_us=551.3 [543.1-666.2]
+  ctl 0x2b 0x80              native         count=1 1 1 1 1 p50_us=718.5 [660.9-748.3] p99_us=718.5 [660.9-748.3]
+  ctl 0x2b 0x80              runsc-systrap  count=1 1 1 1 1 p50_us=805.8 [786.6-817.7] p99_us=805.8 [786.6-817.7]
+  ctl 0x2b 0x80              interposed     count=1 1 1 1 1 p50_us=805.6 [790.6-1301.0] p99_us=805.6 [790.6-1301.0]
+  ctl 0x2b 0x80              passthrough    count=1 1 1 1 1 p50_us=678.9 [670.8-735.3] p99_us=678.9 [670.8-735.3]
+  ctl 0x2b 0x80              interposed-spin count=1 1 1 1 1 p50_us=756.3 [743.9-766.1] p99_us=756.3 [743.9-766.1]
+  ctl 0x2b 0x80              interposed-pinned count=1 1 1 1 1 p50_us=756.9 [712.1-800.0] p99_us=756.9 [712.1-800.0]
+  ctl 0x2b 0x2080            native         count=1 1 1 1 1 p50_us=330.9 [323.3-332.0] p99_us=330.9 [323.3-332.0]
+  ctl 0x2b 0x2080            runsc-systrap  count=1 1 1 1 1 p50_us=369.3 [354.3-415.6] p99_us=369.3 [354.3-415.6]
+  ctl 0x2b 0x2080            interposed     count=1 1 1 1 1 p50_us=389.9 [382.8-403.0] p99_us=389.9 [382.8-403.0]
+  ctl 0x2b 0x2080            passthrough    count=1 1 1 1 1 p50_us=325.1 [321.0-334.0] p99_us=325.1 [321.0-334.0]
+  ctl 0x2b 0x2080            interposed-spin count=1 1 1 1 1 p50_us=370.3 [366.5-665.7] p99_us=370.3 [366.5-665.7]
+  ctl 0x2b 0x2080            interposed-pinned count=1 1 1 1 1 p50_us=373.4 [356.4-382.9] p99_us=373.4 [356.4-382.9]
+  ctl 0x2a 0x20800406        native         count=2 2 2 2 2 p50_us=63.5 [62.1-64.1] p99_us=63.5 [62.1-64.1]
+  ctl 0x2a 0x20800406        runsc-systrap  count=2 2 2 2 2 p50_us=141.9 [106.3-182.2] p99_us=141.9 [106.3-182.2]
+  ctl 0x2a 0x20800406        interposed     count=2 2 2 2 2 p50_us=153.0 [89.8-188.7] p99_us=153.0 [89.8-188.7]
+  ctl 0x2a 0x20800406        passthrough    count=2 2 2 2 2 p50_us=74.1 [62.2-99.3] p99_us=74.1 [62.2-99.3]
+  ctl 0x2a 0x20800406        interposed-spin count=2 2 2 2 2 p50_us=114.0 [71.0-143.0] p99_us=114.0 [71.0-143.0]
+  ctl 0x2a 0x20800406        interposed-pinned count=2 2 2 2 2 p50_us=134.3 [119.9-139.6] p99_us=134.3 [119.9-139.6]
+  uvm 0x30000001 0x0         native         count=1 1 1 1 1 p50_us=59.6 [56.5-77.3] p99_us=59.6 [56.5-77.3]
+  uvm 0x30000001 0x0         runsc-systrap  count=1 1 1 1 1 p50_us=88.8 [71.7-100.3] p99_us=88.8 [71.7-100.3]
+  uvm 0x30000001 0x0         interposed     count=1 1 1 1 1 p50_us=78.9 [76.0-96.9] p99_us=78.9 [76.0-96.9]
+  uvm 0x30000001 0x0         passthrough    count=1 1 1 1 1 p50_us=59.9 [59.1-64.1] p99_us=59.9 [59.1-64.1]
+  uvm 0x30000001 0x0         interposed-spin count=1 1 1 1 1 p50_us=71.5 [59.3-122.7] p99_us=71.5 [59.3-122.7]
+  uvm 0x30000001 0x0         interposed-pinned count=1 1 1 1 1 p50_us=68.2 [65.3-71.4] p99_us=68.2 [65.3-71.4]
+cuda_plain:
+  uvm 0x25 0x0               native         count=1 1 1 1 1 p50_us=57804.1 [56938.3-83144.0] p99_us=57804.1 [56938.3-83144.0]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 1 1 p50_us=57827.6 [57497.7-58039.8] p99_us=57827.6 [57497.7-58039.8]
+  uvm 0x25 0x0               interposed     count=1 1 1 1 1 p50_us=57827.8 [57384.9-58442.7] p99_us=57827.8 [57384.9-58442.7]
+  uvm 0x25 0x0               passthrough    count=1 1 1 1 1 p50_us=57344.6 [57050.5-58163.8] p99_us=57344.6 [57050.5-58163.8]
+  uvm 0x25 0x0               interposed-spin count=1 1 1 1 1 p50_us=57427.1 [57231.4-57703.3] p99_us=57427.1 [57231.4-57703.3]
+  uvm 0x25 0x0               interposed-pinned count=1 1 1 1 1 p50_us=57392.0 [57208.4-57698.1] p99_us=57392.0 [57208.4-57698.1]
+  uvm 0x1b 0x0               native         count=16 16 16 16 16 p50_us=1396.3 [1383.9-1412.4] p99_us=1856.3 [1843.8-1875.4]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 16 16 p50_us=1446.9 [1433.6-1468.9] p99_us=1956.8 [1900.3-2050.9]
+  uvm 0x1b 0x0               interposed     count=16 16 16 16 16 p50_us=1439.6 [1359.9-1469.3] p99_us=1901.4 [1900.5-1929.6]
+  uvm 0x1b 0x0               passthrough    count=16 16 16 16 16 p50_us=1401.6 [1398.3-1405.2] p99_us=1857.4 [1845.3-1874.7]
+  uvm 0x1b 0x0               interposed-spin count=16 16 16 16 16 p50_us=1418.8 [1400.3-1424.9] p99_us=1896.1 [1880.7-1933.5]
+  uvm 0x1b 0x0               interposed-pinned count=16 16 16 16 16 p50_us=1431.0 [1419.6-1441.1] p99_us=1898.5 [1877.4-1899.4]
+  ctl 0x2b 0x3e              native         count=22 22 22 22 22 p50_us=23.4 [23.1-26.9] p99_us=9064.4 [8667.9-9509.9]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 22 22 p50_us=63.5 [62.8-90.5] p99_us=9214.3 [9023.5-9476.5]
+  ctl 0x2b 0x3e              interposed     count=22 22 22 22 22 p50_us=76.7 [73.8-77.3] p99_us=9314.4 [9170.4-9338.9]
+  ctl 0x2b 0x3e              passthrough    count=22 22 22 22 22 p50_us=23.3 [22.6-23.7] p99_us=8852.0 [8700.2-8989.9]
+  ctl 0x2b 0x3e              interposed-spin count=22 22 22 22 22 p50_us=46.5 [38.0-56.6] p99_us=9092.1 [8742.7-9325.8]
+  ctl 0x2b 0x3e              interposed-pinned count=22 22 22 22 22 p50_us=62.5 [59.5-67.7] p99_us=9219.8 [8410.8-9347.9]
+  ctl 0x2b 0xc56f            native         count=16 16 16 16 16 p50_us=584.6 [577.2-585.8] p99_us=821.4 [810.5-846.0]
+  ctl 0x2b 0xc56f            runsc-systrap  count=16 16 16 16 16 p50_us=650.0 [626.8-674.3] p99_us=867.5 [860.3-1001.6]
+  ctl 0x2b 0xc56f            interposed     count=16 16 16 16 16 p50_us=642.4 [631.9-648.7] p99_us=868.0 [847.0-918.5]
+  ctl 0x2b 0xc56f            passthrough    count=16 16 16 16 16 p50_us=584.0 [580.8-594.2] p99_us=805.7 [802.5-823.1]
+  ctl 0x2b 0xc56f            interposed-spin count=16 16 16 16 16 p50_us=636.7 [621.2-649.9] p99_us=891.3 [871.5-964.1]
+  ctl 0x2b 0xc56f            interposed-pinned count=16 16 16 16 16 p50_us=620.0 [614.3-623.9] p99_us=883.5 [849.3-934.2]
+  ctl 0x2a 0x2080200a        native         count=1 1 1 1 1 p50_us=2807.9 [2761.3-14495.2] p99_us=2807.9 [2761.3-14495.2]
+  ctl 0x2a 0x2080200a        runsc-systrap  count=1 1 1 1 1 p50_us=3849.9 [2834.2-13992.6] p99_us=3849.9 [2834.2-13992.6]
+  ctl 0x2a 0x2080200a        interposed     count=1 1 1 1 1 p50_us=3475.7 [2953.5-4697.2] p99_us=3475.7 [2953.5-4697.2]
+  ctl 0x2a 0x2080200a        passthrough    count=1 1 1 1 1 p50_us=2892.2 [2814.1-8524.4] p99_us=2892.2 [2814.1-8524.4]
+  ctl 0x2a 0x2080200a        interposed-spin count=1 1 1 1 1 p50_us=2990.7 [2821.7-8329.3] p99_us=2990.7 [2821.7-8329.3]
+  ctl 0x2a 0x2080200a        interposed-pinned count=1 1 1 1 1 p50_us=2899.3 [2762.5-8455.9] p99_us=2899.3 [2762.5-8455.9]
+cuda_uvm:
+  uvm 0x25 0x0               native         count=1 1 1 1 1 p50_us=57439.5 [57194.4-58030.8] p99_us=57439.5 [57194.4-58030.8]
+  uvm 0x25 0x0               runsc-systrap  count=1 1 1 1 1 p50_us=57972.0 [57622.7-58972.4] p99_us=57972.0 [57622.7-58972.4]
+  uvm 0x25 0x0               interposed     count=1 1 1 1 1 p50_us=57624.2 [57371.8-57829.5] p99_us=57624.2 [57371.8-57829.5]
+  uvm 0x25 0x0               passthrough    count=1 1 1 1 1 p50_us=57458.6 [57191.3-57694.7] p99_us=57458.6 [57191.3-57694.7]
+  uvm 0x25 0x0               interposed-spin count=1 1 1 1 1 p50_us=57519.5 [57174.0-57967.3] p99_us=57519.5 [57174.0-57967.3]
+  uvm 0x25 0x0               interposed-pinned count=1 1 1 1 1 p50_us=57680.2 [57506.8-57840.7] p99_us=57680.2 [57506.8-57840.7]
+  uvm 0x1b 0x0               native         count=16 16 16 16 16 p50_us=1399.2 [1383.9-1410.2] p99_us=1864.2 [1827.3-2184.1]
+  uvm 0x1b 0x0               runsc-systrap  count=16 16 16 16 16 p50_us=1438.8 [1435.8-1446.3] p99_us=1937.2 [1874.7-1957.1]
+  uvm 0x1b 0x0               interposed     count=16 16 16 16 16 p50_us=1448.7 [1397.8-1461.0] p99_us=1909.4 [1894.6-1922.4]
+  uvm 0x1b 0x0               passthrough    count=16 16 16 16 16 p50_us=1401.5 [1389.6-1419.9] p99_us=1852.7 [1844.7-1908.4]
+  uvm 0x1b 0x0               interposed-spin count=16 16 16 16 16 p50_us=1410.7 [1394.8-1432.2] p99_us=1891.2 [1886.5-1928.9]
+  uvm 0x1b 0x0               interposed-pinned count=16 16 16 16 16 p50_us=1425.7 [1419.2-1442.1] p99_us=1881.8 [1877.4-1910.2]
+  ctl 0x2b 0x3e              native         count=22 22 22 22 22 p50_us=23.7 [22.8-25.1] p99_us=8659.4 [8504.4-9540.8]
+  ctl 0x2b 0x3e              runsc-systrap  count=22 22 22 22 22 p50_us=59.7 [56.1-114.3] p99_us=9294.0 [9104.1-10292.9]
+  ctl 0x2b 0x3e              interposed     count=22 22 22 22 22 p50_us=76.8 [72.0-76.9] p99_us=9115.7 [9046.2-9353.4]
+  ctl 0x2b 0x3e              passthrough    count=22 22 22 22 22 p50_us=23.4 [22.7-24.1] p99_us=8571.6 [8285.7-9431.0]
+  ctl 0x2b 0x3e              interposed-spin count=22 22 22 22 22 p50_us=43.9 [42.6-49.9] p99_us=8761.8 [8564.1-8885.9]
+  ctl 0x2b 0x3e              interposed-pinned count=22 22 22 22 22 p50_us=63.4 [59.2-65.2] p99_us=8891.0 [8641.5-9176.4]
+  ctl 0x2b 0xc56f            native         count=16 16 16 16 16 p50_us=587.5 [579.4-594.1] p99_us=817.6 [804.4-839.5]
+  ctl 0x2b 0xc56f            runsc-systrap  count=16 16 16 16 16 p50_us=632.2 [629.5-665.5] p99_us=889.2 [872.7-974.9]
+  ctl 0x2b 0xc56f            interposed     count=16 16 16 16 16 p50_us=638.2 [632.7-651.1] p99_us=873.4 [846.2-913.2]
+  ctl 0x2b 0xc56f            passthrough    count=16 16 16 16 16 p50_us=583.8 [581.0-585.8] p99_us=819.3 [804.5-840.5]
+  ctl 0x2b 0xc56f            interposed-spin count=16 16 16 16 16 p50_us=632.0 [622.4-651.1] p99_us=879.6 [858.9-894.0]
+  ctl 0x2b 0xc56f            interposed-pinned count=16 16 16 16 16 p50_us=624.6 [616.5-626.9] p99_us=844.1 [840.0-895.5]
+  gpu 0x27 0x0               native         count=4 4 4 4 4 p50_us=1337.6 [1317.3-1360.4] p99_us=1373.2 [1354.3-1390.7]
+  gpu 0x27 0x0               runsc-systrap  count=4 4 4 4 4 p50_us=272.3 [239.5-306.9] p99_us=293.1 [269.2-537.9]
+  gpu 0x27 0x0               interposed     count=4 4 4 4 4 p50_us=4262.3 [4198.5-4368.4] p99_us=4377.7 [4291.0-4415.7]
+  gpu 0x27 0x0               passthrough    count=4 4 4 4 4 p50_us=1307.1 [1190.7-1350.5] p99_us=1356.3 [1194.5-1370.8]
+  gpu 0x27 0x0               interposed-spin count=4 4 4 4 4 p50_us=4303.5 [4288.2-5605.9] p99_us=4356.3 [4315.2-5652.9]
+  gpu 0x27 0x0               interposed-pinned count=4 4 4 4 4 p50_us=4247.8 [4235.9-4308.2] p99_us=4327.2 [4294.0-4389.3]
+
+######## where the interposed column spends more ########
+per workload: per ioctl kind, median over runs of its total time, interposed minus native;
+the ten largest differences, then the sum over every kind both columns issued
+nvidia-smi:        174.2 us  ctl 0x2a 0x2080014a        count=2
+nvidia-smi:        160.5 us  ctl 0x2a 0x202             count=4
+nvidia-smi:        137.2 us  ctl 0x2a 0x20800406        count=2
+nvidia-smi:        111.6 us  ctl 0x29 0x0               count=3
+nvidia-smi:        110.1 us  gpu 0xc9 0x0               count=2
+nvidia-smi:        104.0 us  ctl 0x2a 0x214             count=2
+nvidia-smi:         96.8 us  ctl 0x2a 0x20801802        count=1
+nvidia-smi:         87.1 us  ctl 0x2b 0x80              count=1
+nvidia-smi:         79.7 us  ctl 0x2a 0x20801701        count=1
+nvidia-smi:         77.9 us  ctl 0x2a 0x201             count=2
+nvidia-smi:       1938.7 us  over 40 calls of the kinds both columns issued
+cuda_plain:      11709.1 us  gpu 0x27 0x0               count=4
+cuda_plain:       1922.0 us  uvm 0x21 0x0               count=26
+cuda_plain:       1415.1 us  ctl 0x2b 0x3e              count=22
+cuda_plain:       1068.5 us  ctl 0x4e 0x0               count=25
+cuda_plain:       1020.5 us  ctl 0x2a 0xd01             count=25
+cuda_plain:       1018.4 us  uvm 0x1b 0x0               count=16
+cuda_plain:       1004.7 us  ctl 0x2a 0x906f0101        count=24
+cuda_plain:       1000.6 us  uvm 0x49 0x0               count=26
+cuda_plain:        847.4 us  ctl 0x2b 0x40              count=16
+cuda_plain:        828.6 us  ctl 0x2b 0xc56f            count=16
+cuda_plain:      32834.3 us  over 418 calls of the kinds both columns issued
+cuda_uvm:      11785.5 us  gpu 0x27 0x0               count=4
+cuda_uvm:       1828.7 us  uvm 0x21 0x0               count=25
+cuda_uvm:       1687.5 us  ctl 0x2b 0x3e              count=22
+cuda_uvm:       1065.3 us  ctl 0x4e 0x0               count=25
+cuda_uvm:       1063.5 us  ctl 0x2a 0xd01             count=25
+cuda_uvm:       1003.1 us  ctl 0x2a 0x906f0101        count=24
+cuda_uvm:        989.3 us  uvm 0x1b 0x0               count=16
+cuda_uvm:        941.3 us  uvm 0x49 0x0               count=25
+cuda_uvm:        919.8 us  ctl 0x2b 0xc56f            count=16
+cuda_uvm:        812.7 us  ctl 0x2b 0x40              count=15
+cuda_uvm:      32562.4 us  over 417 calls of the kinds both columns issued
+
+######## split of the interposed time ########
+per workload and interposed column, summed over the kinds it shares with native (median
+over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission
+to completion; driver = the native column's time for the same kinds; proxy = call - ring;
+hop = ring - driver (the broker's hop, its staging and the driver call there)
+nvidia-smi  interposed         calls=40 call=4.4 ring=4.0 driver=2.5 proxy=0.4 hop=1.5
+nvidia-smi  interposed-spin    calls=40 call=3.2 ring=2.8 driver=2.5 proxy=0.4 hop=0.3
+nvidia-smi  interposed-pinned  calls=40 call=3.8 ring=3.4 driver=2.5 proxy=0.4 hop=0.9
+nvidia-smi  passthrough        calls=40 call=2.4 ring=0.0 driver=2.5 proxy=2.4 hop=-2.5
+cuda_plain  interposed         calls=418 call=166.4 ring=147.6 driver=133.6 proxy=18.8 hop=14.1
+cuda_plain  interposed-spin    calls=418 call=154.6 ring=135.9 driver=133.6 proxy=18.6 hop=2.4
+cuda_plain  interposed-pinned  calls=418 call=159.4 ring=140.8 driver=133.6 proxy=18.7 hop=7.2
+cuda_plain  passthrough        calls=417 call=132.8 ring=0.0 driver=133.5 proxy=132.8 hop=-133.5
+cuda_uvm    interposed         calls=417 call=165.2 ring=146.4 driver=132.7 proxy=18.8 hop=13.8
+cuda_uvm    interposed-spin    calls=417 call=157.1 ring=138.5 driver=132.7 proxy=18.6 hop=5.9
+cuda_uvm    interposed-pinned  calls=417 call=158.8 ring=140.2 driver=132.7 proxy=18.6 hop=7.6
+cuda_uvm    passthrough        calls=416 call=132.4 ring=0.0 driver=132.6 proxy=132.4 hop=-132.6
+
+######## summary ########
+cargo build nv_interpose + broker + nv_trace_audit: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+native_gpu_scoreboard.sh: every cell correct
+```
+
+Second invocation (`SPLIT_SPIN=4096`), without the per-cell lines, the build log and the hot-kind tables:
+
+```
+######## native_gpu_scoreboard.sh ########
+date_utc: 2026-12-01T11:17:44Z
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+kernel: Linux 7.0.0-1017-aws x86_64
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+CPU(s):                                  32
+Model name:                              AMD EPYC 7R13 Processor
+MemTotal:       260437784 kB
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+runs per cell: 5
+
+######## driver and userspace ########
+loaded module: 615.71.09
+installed userspace: 615.71.09
+userspace used: 615.71.09 (installed)
+Cuda compilation tools, release 13.4, V13.4.92
+Build cuda_13.4.r13.4/compiler.38855100_0
+runsc version release-20261123.2
+spec: 1.2.1
+/dev/kvm: absent
+
+######## scoreboard ########
+wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs
+workload    column         ok     wall_ms                ioctls     ioctl_us
+nvidia-smi  native         5/5    32 [29-44]             41         2648 [2399-2862]
+nvidia-smi  runsc-systrap  5/5    131 [118-217]          39         3760 [3313-5722]
+nvidia-smi  interposed     5/5    46 [42-52]             40         4683 [4179-4994]
+nvidia-smi  passthrough    5/5    29 [28-39]             41         2522 [2371-2844]
+nvidia-smi  interposed-spin 5/5    43 [41-51]             40         3232 [3128-3815]
+nvidia-smi  interposed-pinned 5/5    45 [43-60]             40         3711 [3542-4878]
+cuda_plain  native         5/5    362 [345-388]          419        135433 [134775-170212]
+cuda_plain  runsc-systrap  5/5    490 [467-499]          416        145859 [143961-153603]
+cuda_plain  interposed     5/5    371 [349-427]          418        174329 [164243-179155]
+cuda_plain  passthrough    5/5    344 [299-362]          419        139788 [134052-144614]
+cuda_plain  interposed-spin 5/5    374 [343-401]          418        161625 [154837-168334]
+cuda_plain  interposed-pinned 5/5    392 [373-412]          418        164812 [161845-172122]
+cuda_uvm    native         5/5    334 [320-360]          418        139374 [135184-141902]
+cuda_uvm    runsc-systrap  5/5    496 [455-533]          415        143919 [140260-148215]
+cuda_uvm    interposed     5/5    370 [340-414]          417        171774 [168524-181740]
+cuda_uvm    passthrough    5/5    362 [302-368]          418        138074 [136510-141839]
+cuda_uvm    interposed-spin 5/5    373 [349-406]          417        157150 [156378-160911]
+cuda_uvm    interposed-pinned 5/5    371 [330-399]          417        166987 [161678-187070]
+
+######## where the interposed column spends more ########
+per workload: per ioctl kind, median over runs of its total time, interposed minus native;
+the ten largest differences, then the sum over every kind both columns issued
+nvidia-smi:        181.1 us  ctl 0x2a 0x202             count=4
+nvidia-smi:        137.7 us  ctl 0x2a 0x2080014a        count=2
+nvidia-smi:        113.1 us  gpu 0xc9 0x0               count=2
+nvidia-smi:        108.1 us  ctl 0x2a 0x214             count=2
+nvidia-smi:        100.7 us  ctl 0x2a 0x20800406        count=2
+nvidia-smi:         86.3 us  ctl 0x29 0x0               count=3
+nvidia-smi:         85.3 us  ctl 0x2a 0x201             count=2
+nvidia-smi:         73.2 us  uvm 0x4b 0x0               count=1
+nvidia-smi:         62.4 us  ctl 0x2a 0x20801701        count=1
+nvidia-smi:         57.6 us  ctl 0x2a 0x800289          count=1
+nvidia-smi:       1819.9 us  over 40 calls of the kinds both columns issued
+cuda_plain:      12039.1 us  gpu 0x27 0x0               count=4
+cuda_plain:       2297.6 us  ctl 0x2b 0x3e              count=22
+cuda_plain:       2076.3 us  uvm 0x21 0x0               count=26
+cuda_plain:       1456.4 us  uvm 0x1b 0x0               count=16
+cuda_plain:       1147.4 us  ctl 0x2a 0x906f0101        count=24
+cuda_plain:       1108.4 us  ctl 0x4e 0x0               count=25
+cuda_plain:        963.1 us  ctl 0x2a 0xd01             count=25
+cuda_plain:        941.6 us  uvm 0x49 0x0               count=26
+cuda_plain:        919.5 us  ctl 0x2b 0xc56f            count=16
+cuda_plain:        862.1 us  ctl 0x2b 0x40              count=16
+cuda_plain:      32826.4 us  over 418 calls of the kinds both columns issued
+cuda_uvm:      11540.6 us  gpu 0x27 0x0               count=4
+cuda_uvm:       2341.1 us  uvm 0x21 0x0               count=25
+cuda_uvm:       1353.8 us  uvm 0x1b 0x0               count=16
+cuda_uvm:       1259.8 us  ctl 0x4e 0x0               count=25
+cuda_uvm:       1183.0 us  ctl 0x2a 0xd01             count=25
+cuda_uvm:       1126.7 us  ctl 0x2b 0xc56f            count=16
+cuda_uvm:       1100.7 us  ctl 0x2b 0x40              count=15
+cuda_uvm:       1084.3 us  ctl 0x2a 0x906f0101        count=24
+cuda_uvm:       1055.1 us  uvm 0x49 0x0               count=25
+cuda_uvm:        963.2 us  ctl 0x2b 0xc7b5            count=16
+cuda_uvm:      32824.5 us  over 417 calls of the kinds both columns issued
+
+######## split of the interposed time ########
+per workload and interposed column, summed over the kinds it shares with native (median
+over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission
+to completion; driver = the native column's time for the same kinds; proxy = call - ring;
+hop = ring - driver (the broker's hop, its staging and the driver call there)
+nvidia-smi  interposed         calls=40 call=4.4 ring=4.0 driver=2.6 proxy=0.4 hop=1.4
+nvidia-smi  interposed-spin    calls=40 call=3.3 ring=2.8 driver=2.6 proxy=0.4 hop=0.2
+nvidia-smi  interposed-pinned  calls=40 call=3.8 ring=3.4 driver=2.6 proxy=0.4 hop=0.8
+nvidia-smi  passthrough        calls=40 call=2.5 ring=0.0 driver=2.6 proxy=2.5 hop=-2.6
+cuda_plain  interposed         calls=418 call=169.5 ring=150.2 driver=136.7 proxy=19.4 hop=13.5
+cuda_plain  interposed-spin    calls=418 call=162.1 ring=142.1 driver=136.7 proxy=20.0 hop=5.4
+cuda_plain  interposed-pinned  calls=418 call=161.0 ring=142.1 driver=136.7 proxy=18.9 hop=5.4
+cuda_plain  passthrough        calls=417 call=138.8 ring=0.0 driver=136.6 proxy=138.8 hop=-136.6
+cuda_uvm    interposed         calls=417 call=172.5 ring=153.7 driver=139.7 proxy=18.8 hop=14.0
+cuda_uvm    interposed-spin    calls=417 call=157.5 ring=138.7 driver=139.7 proxy=18.7 hop=-1.0
+cuda_uvm    interposed-pinned  calls=417 call=163.9 ring=144.5 driver=139.7 proxy=19.3 hop=4.9
+cuda_uvm    passthrough        calls=416 call=137.1 ring=0.0 driver=139.6 proxy=137.1 hop=-139.6
+
+######## summary ########
+cargo build nv_interpose + broker + nv_trace_audit: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+native_gpu_scoreboard.sh: every cell correct
+```
+
+Third invocation (`SPLIT_SPIN=65536`), the same sections:
+
+```
+######## native_gpu_scoreboard.sh ########
+date_utc: 2026-12-01T11:17:09Z
+commit: 816b756ac5f9b377ba30a91240063ee33422f28c
+kernel: Linux 7.0.0-1017-aws x86_64
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+CPU(s):                                  32
+Model name:                              AMD EPYC 7R13 Processor
+MemTotal:       260437784 kB
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+runs per cell: 5
+
+######## driver and userspace ########
+loaded module: 615.71.09
+installed userspace: 615.71.09
+userspace used: 615.71.09 (installed)
+Cuda compilation tools, release 13.4, V13.4.92
+Build cuda_13.4.r13.4/compiler.38855100_0
+runsc version release-20261123.2
+spec: 1.2.1
+/dev/kvm: absent
+
+######## scoreboard ########
+wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs
+workload    column         ok     wall_ms                ioctls     ioctl_us
+nvidia-smi  native         5/5    29 [28-30]             41         2484 [2379-2548]
+nvidia-smi  runsc-systrap  5/5    115 [113-126]          39         3469 [3246-3537]
+nvidia-smi  interposed     5/5    48 [46-71]             40         4238 [4105-11375]
+nvidia-smi  passthrough    5/5    29 [28-43]             41         2488 [2464-2989]
+nvidia-smi  interposed-spin 5/5    43 [41-65]             40         3085 [3007-6068]
+nvidia-smi  interposed-pinned 5/5    44 [42-65]             40         3697 [3668-10932]
+cuda_plain  native         5/5    400 [337-439]          419        142958 [134197-187362]
+cuda_plain  runsc-systrap  5/5    465 [424-877]          416        149225 [144663-232691]
+cuda_plain  interposed     5/5    386 [364-556]          418        167944 [164916-273198]
+cuda_plain  passthrough    5/5    356 [326-427]          419        136639 [131896-150936]
+cuda_plain  interposed-spin 5/5    401 [324-539]          418        158241 [152580-227281]
+cuda_plain  interposed-pinned 5/5    389 [321-600]          418        164266 [159659-302185]
+cuda_uvm    native         5/5    338 [331-356]          418        140337 [134159-142609]
+cuda_uvm    runsc-systrap  5/5    519 [468-556]          415        148205 [139804-152697]
+cuda_uvm    interposed     5/5    371 [348-401]          417        170693 [166895-184305]
+cuda_uvm    passthrough    5/5    358 [324-372]          418        135919 [132484-150138]
+cuda_uvm    interposed-spin 5/5    374 [330-433]          417        162931 [158406-183574]
+cuda_uvm    interposed-pinned 5/5    402 [330-456]          417        170804 [160494-186666]
+
+######## where the interposed column spends more ########
+per workload: per ioctl kind, median over runs of its total time, interposed minus native;
+the ten largest differences, then the sum over every kind both columns issued
+nvidia-smi:        191.4 us  ctl 0x2a 0x202             count=4
+nvidia-smi:        133.2 us  ctl 0x29 0x0               count=3
+nvidia-smi:        117.0 us  gpu 0xc9 0x0               count=2
+nvidia-smi:        107.0 us  ctl 0x2a 0x2080014a        count=2
+nvidia-smi:        101.5 us  ctl 0x2a 0x214             count=2
+nvidia-smi:         99.1 us  ctl 0x2a 0x201             count=2
+nvidia-smi:         85.8 us  ctl 0x2a 0x20800406        count=2
+nvidia-smi:         78.1 us  ctl 0x2b 0x2080            count=1
+nvidia-smi:         72.0 us  ctl 0x2b 0x80              count=1
+nvidia-smi:         65.5 us  uvm 0x4b 0x0               count=1
+nvidia-smi:       1852.2 us  over 40 calls of the kinds both columns issued
+cuda_plain:      13491.5 us  gpu 0x27 0x0               count=4
+cuda_plain:       1539.7 us  uvm 0x21 0x0               count=26
+cuda_plain:       1149.0 us  ctl 0x4e 0x0               count=25
+cuda_plain:        979.6 us  ctl 0x2a 0xd01             count=25
+cuda_plain:        964.1 us  ctl 0x2a 0x906f0101        count=24
+cuda_plain:        926.3 us  uvm 0x49 0x0               count=26
+cuda_plain:        743.1 us  ctl 0x2b 0xc7b5            count=16
+cuda_plain:        730.2 us  ctl 0x2a 0x80170d          count=16
+cuda_plain:        693.5 us  ctl 0x2b 0x40              count=16
+cuda_plain:        662.1 us  ctl 0x2b 0xc56f            count=16
+cuda_plain:      25921.3 us  over 418 calls of the kinds both columns issued
+cuda_uvm:      12002.5 us  gpu 0x27 0x0               count=4
+cuda_uvm:       2002.1 us  uvm 0x21 0x0               count=25
+cuda_uvm:       1157.0 us  ctl 0x2b 0x3e              count=22
+cuda_uvm:       1135.7 us  ctl 0x4e 0x0               count=25
+cuda_uvm:       1102.4 us  uvm 0x1b 0x0               count=16
+cuda_uvm:       1029.0 us  ctl 0x2a 0xd01             count=25
+cuda_uvm:        995.1 us  uvm 0x49 0x0               count=25
+cuda_uvm:        989.6 us  ctl 0x2a 0x906f0101        count=24
+cuda_uvm:        919.8 us  ctl 0x2b 0xc56f            count=16
+cuda_uvm:        886.8 us  ctl 0x2b 0x40              count=15
+cuda_uvm:      32450.5 us  over 417 calls of the kinds both columns issued
+
+######## split of the interposed time ########
+per workload and interposed column, summed over the kinds it shares with native (median
+over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission
+to completion; driver = the native column's time for the same kinds; proxy = call - ring;
+hop = ring - driver (the broker's hop, its staging and the driver call there)
+nvidia-smi  interposed         calls=40 call=4.3 ring=3.9 driver=2.5 proxy=0.4 hop=1.4
+nvidia-smi  interposed-spin    calls=40 call=3.1 ring=2.7 driver=2.5 proxy=0.4 hop=0.2
+nvidia-smi  interposed-pinned  calls=40 call=3.7 ring=3.3 driver=2.5 proxy=0.4 hop=0.9
+nvidia-smi  passthrough        calls=40 call=2.5 ring=0.0 driver=2.4 proxy=2.5 hop=-2.4
+cuda_plain  interposed         calls=418 call=169.2 ring=148.5 driver=143.2 proxy=20.6 hop=5.3
+cuda_plain  interposed-spin    calls=418 call=154.7 ring=135.0 driver=143.2 proxy=19.7 hop=-8.3
+cuda_plain  interposed-pinned  calls=418 call=162.1 ring=143.4 driver=143.2 proxy=18.7 hop=0.1
+cuda_plain  passthrough        calls=417 call=134.8 ring=0.0 driver=143.2 proxy=134.8 hop=-143.2
+cuda_uvm    interposed         calls=417 call=169.0 ring=149.8 driver=136.6 proxy=19.3 hop=13.2
+cuda_uvm    interposed-spin    calls=417 call=159.7 ring=139.1 driver=136.6 proxy=20.6 hop=2.5
+cuda_uvm    interposed-pinned  calls=417 call=166.6 ring=147.1 driver=136.6 proxy=19.5 hop=10.5
+cuda_uvm    passthrough        calls=416 call=135.7 ring=0.0 driver=136.5 proxy=135.7 hop=-136.5
+
+######## summary ########
+cargo build nv_interpose + broker + nv_trace_audit: exit=0
+layout tables: exit=0
+cc nvtrace.c: exit=0
+nvcc cuda_plain.cu: exit=0
+nvcc cuda_uvm.cu: exit=0
+native_gpu_scoreboard.sh: every cell correct
+```
+
+### Addendum: the target launches a kernel before and after the cycle (`9d71d62c`)
+
+The rows above verify the target's device buffer after restore but launch nothing in it. At `9d71d62c` the held child
+loads `ckpt_kernel.cu` (built to PTX by the script) and launches it over its device memory before the sequence and
+again before it verifies; the buffer must then hold the pattern advanced twice. Same host, same command
+(`crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`), one run, exit 0; its summary section, not repeated below, lists
+every step `exit=0`.
+
+| row | result |
+|---|---|
+| default checkpoint, 256 MiB / 2048 MiB | kernel after restore completes and the buffer verifies; pause 580 / 1643 ms |
+| Custom Storage, 256 MiB | kernel after restore completes and the buffer verifies; pause 750 ms |
+| Custom Storage, target stopped during the copies | as above once the target is continued; `cuCheckpointOperationComplete` again waited for it |
+| managed memory, lock, refused checkpoint, unlock | the kernel launch after the sequence fails with `CUDA_ERROR_LAUNCH_FAILED` (719) |
+| managed memory, lock and unlock only | kernel completes and the buffer verifies |
+
+This is the whole-card form of the proof the MIG run needs per slice. The `q5` section of that run, with the same
+path replacements as above (the other sections repeat the first run):
+
+```
+
+######## native_gpu_probe.sh ########
+date_utc: 2026-12-01T11:27:13Z
+commit: 9d71d62c3927d221e23fadf7e3e690d1364265bd
+mode: probe
+[...]
+--- nvcc -ptx ckpt_kernel.cu
+$ $CUDA_HOME/bin/nvcc -ptx -o $WORK/ckpt_kernel.ptx ./crates/rvisor-warden-gpu/tools/native_gpu_probe/ckpt_kernel.cu
+--- nvcc -ptx ckpt_kernel.cu: exit=0 wall_ms=340
+[...]
+######## q5 checkpoint ########
+--- ckpt symbols
+$ $WORK/ckpt symbols
+  cuInit                             CUDA_SUCCESS (0) 66.83 ms
+  cuDriverGetVersion: CUDA_SUCCESS -> 0
+  compiled against CUDA_VERSION 13040
+  dlsym cuCheckpointProcessGetState            present
+  dlsym cuCheckpointProcessLock                present
+  dlsym cuCheckpointProcessCheckpoint          present
+  dlsym cuCheckpointProcessRestore             present
+  dlsym cuCheckpointProcessUnlock              present
+  dlsym cuCheckpointProcessGetRestoreThreadId  present
+  dlsym cuCheckpointOperationComplete          present
+--- ckpt symbols: exit=0 wall_ms=107
+--- cuda-checkpoint CLI on a child holding 1024 MiB
+READY pid=1684805 mib=1024
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=20
+--- cuda-checkpoint --toggle (suspend)
+$ cuda-checkpoint --toggle --pid 1684805
+--- cuda-checkpoint --toggle (suspend): exit=0 wall_ms=856
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+checkpointed
+--- cuda-checkpoint --get-state: exit=0 wall_ms=161
+--- cuda-checkpoint --toggle (resume)
+$ cuda-checkpoint --toggle --pid 1684805
+--- cuda-checkpoint --toggle (resume): exit=0 wall_ms=419
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=19
+--- cuda-checkpoint --action lock
+$ cuda-checkpoint --action lock --pid 1684805
+--- cuda-checkpoint --action lock: exit=0 wall_ms=19
+--- cuda-checkpoint --action checkpoint
+$ cuda-checkpoint --action checkpoint --pid 1684805
+--- cuda-checkpoint --action checkpoint: exit=0 wall_ms=819
+--- cuda-checkpoint --action restore
+$ cuda-checkpoint --action restore --pid 1684805
+--- cuda-checkpoint --action restore: exit=0 wall_ms=404
+--- cuda-checkpoint --action unlock
+$ cuda-checkpoint --action unlock --pid 1684805
+--- cuda-checkpoint --action unlock: exit=0 wall_ms=20
+hold child output:
+READY pid=1684805 mib=1024
+VERIFY ok
+--- ckpt api 256 MiB
+$ $WORK/ckpt api 256
+  child pid=1686194 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.75 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.20 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1686195
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 387.41 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 190.61 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.19 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 580.23 ms
+  child verify after the sequence: ok
+--- ckpt api 256 MiB: exit=0 wall_ms=1147
+--- ckpt api 2048 MiB
+$ $WORK/ckpt api 2048
+  child pid=1686500 holds 2048 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.94 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.19 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1686501
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 1157.81 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 482.61 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.19 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 1642.70 ms
+  child verify after the sequence: ok
+--- ckpt api 2048 MiB: exit=0 wall_ms=3473
+--- ckpt uvm (expect refusal)
+$ $WORK/ckpt uvm
+  child pid=1687528 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.07 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.21 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1687529
+  cuCheckpointProcessCheckpoint      CUDA_ERROR_NOT_SUPPORTED (801) 25.02 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 275.17 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 300.93 ms
+  child kernel after the sequence: CUDA_ERROR_LAUNCH_FAILED (719)
+  child verify after the sequence: FAIL
+--- ckpt uvm (expect refusal): exit=0 wall_ms=686
+--- ckpt uvm, lock and unlock only
+$ $WORK/ckpt uvm lock
+  child pid=1687623 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.13 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.27 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.06 ms
+  restore thread tid=1687624
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 0.22 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 1.08 ms
+  child verify after the sequence: ok
+--- ckpt uvm, lock and unlock only: exit=0 wall_ms=497
+--- ckpt maps
+$ $WORK/ckpt maps
+  child pid=1687824 holds 64 MiB device memory; kernel launched before, and again before verify
+  device memory only: /dev/nvidia-uvm mappings=1 (2048 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+  child pid=1687911 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  device + managed memory: /dev/nvidia-uvm mappings=2 (67584 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+--- ckpt maps: exit=0 wall_ms=943
+--- ckpt custom 256 MiB
+$ $WORK/ckpt custom 256
+  child pid=1688123 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.72 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 91.00 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.31 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 43.90 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 553.59 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 89.12 ms
+  state: 5(other)
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 53.26 ms
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.51 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 750.19 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB: exit=0 wall_ms=1664
+--- ckpt custom 256 MiB, target frozen during copies
+$ $WORK/ckpt custom 256 freeze
+  child pid=1688509 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.57 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 97.30 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.29 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 44.74 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30263.83 ms (target frozen throughout)
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 96.92 ms
+  state: 5(other)
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30222.86 ms (target frozen throughout)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.38 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 60646.92 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB, target frozen during copies: exit=0 wall_ms=61596
+```
