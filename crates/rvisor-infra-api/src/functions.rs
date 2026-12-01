@@ -27,6 +27,8 @@ use crate::tenancy::AuthIdentity;
 
 /// Maximum length of a function pool name (DNS-label style: `1..=63` ASCII chars).
 pub const MAX_FUNCTION_NAME_LEN: usize = 63;
+/// Maximum number of retained revisions per function pool (including the current revision).
+pub const MAX_FUNCTION_REVISIONS: usize = 16;
 /// Maximum allowed `scaleup_window_ms` or `scaledown_window_ms` (1 hour, matching
 /// `rvisor_infra_autoscaler::MAX_POOL_WINDOW`).
 pub const MAX_SCALE_WINDOW_MS: u64 = 3_600_000;
@@ -40,11 +42,22 @@ pub const DEFAULT_SCALEUP_WINDOW_MS: u64 = 0;
 pub const DEFAULT_SCALEDOWN_WINDOW_MS: u64 = 60_000;
 pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
 
+/// Metadata for one retained revision of a function pool.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionRevision {
+    pub revision: u64,
+    pub image: Option<String>,
+    pub spec_digest: Option<String>,
+    pub queue_object_id: u64,
+    pub created_at_unix_ms: u64,
+}
+
 /// Stored definition of one tenant-scoped function pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FunctionPoolRecord {
     pub name: String,
     pub tenant_id: TenantId,
+    pub revision: u64,
     pub image: Option<String>,
     pub spec_digest: Option<String>,
     pub queue_object_id: u64,
@@ -72,6 +85,7 @@ impl FunctionPoolRecord {
         Self {
             name: name.into(),
             tenant_id,
+            revision: 1,
             image: None,
             spec_digest: None,
             queue_object_id,
@@ -96,6 +110,11 @@ impl FunctionPoolRecord {
     /// Validate all record invariants.
     pub fn validate(&self) -> Result<(), FunctionPoolError> {
         validate_function_name(&self.name)?;
+        if self.revision == 0 {
+            return Err(FunctionPoolError::InvalidInput(
+                "`revision` must be >= 1".to_owned(),
+            ));
+        }
         validate_optional_non_empty(&self.image, "image")?;
         validate_optional_non_empty(&self.spec_digest, "spec_digest")?;
         if self.image.is_none() && self.spec_digest.is_none() {
@@ -158,6 +177,7 @@ pub struct FunctionPoolUpdate {
     pub image: Option<Option<String>>,
     pub spec_digest: Option<Option<String>>,
     pub queue_object_id: Option<u64>,
+    pub expected_revision: Option<u64>,
     pub shape_class: Option<u32>,
     pub cpu_millis: Option<u32>,
     pub memory_mib: Option<u32>,
@@ -177,6 +197,7 @@ pub struct FunctionPoolUpdate {
 pub enum FunctionPoolError {
     InvalidInput(String),
     AlreadyExists { tenant_id: TenantId, name: String },
+    RevisionConflict { expected: u64, actual: Option<u64> },
     NotFound,
 }
 
@@ -190,6 +211,16 @@ impl fmt::Display for FunctionPoolError {
                     "function pool `{name}` already exists for tenant {tenant_id}"
                 )
             }
+            Self::RevisionConflict { expected, actual } => match actual {
+                Some(next) => write!(
+                    f,
+                    "expected new revision {expected}, but next revision is {next}"
+                ),
+                None => write!(
+                    f,
+                    "expected new revision {expected}, but patch does not create a new revision"
+                ),
+            },
             Self::NotFound => f.write_str("function pool not found"),
         }
     }
@@ -197,11 +228,18 @@ impl fmt::Display for FunctionPoolError {
 
 impl std::error::Error for FunctionPoolError {}
 
+#[derive(Clone, Debug)]
+struct FunctionPoolEntry {
+    current: FunctionPoolRecord,
+    highest_revision: u64,
+    revisions: BTreeMap<u64, FunctionRevision>,
+}
+
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
 #[derive(Default)]
 pub struct FunctionPoolStore {
-    records: RwLock<BTreeMap<(TenantId, String), FunctionPoolRecord>>,
+    records: RwLock<BTreeMap<(TenantId, String), FunctionPoolEntry>>,
 }
 
 impl fmt::Debug for FunctionPoolStore {
@@ -222,10 +260,18 @@ impl FunctionPoolStore {
     /// Validate and insert a new function pool record for `(record.tenant_id, record.name)`.
     pub fn create(
         &self,
-        mut record: FunctionPoolRecord,
+        record: FunctionPoolRecord,
     ) -> Result<FunctionPoolRecord, FunctionPoolError> {
+        self.create_entry(record).map(|e| e.current)
+    }
+
+    fn create_entry(
+        &self,
+        mut record: FunctionPoolRecord,
+    ) -> Result<FunctionPoolEntry, FunctionPoolError> {
         normalize_optional_string(&mut record.image);
         normalize_optional_string(&mut record.spec_digest);
+        record.revision = 1;
         record.validate()?;
 
         let now = now_unix_ms();
@@ -244,29 +290,67 @@ impl FunctionPoolStore {
                 name: record.name,
             });
         }
-        guard.insert(key, record.clone());
-        Ok(record)
+        let initial_rev = FunctionRevision {
+            revision: 1,
+            image: record.image.clone(),
+            spec_digest: record.spec_digest.clone(),
+            queue_object_id: record.queue_object_id,
+            created_at_unix_ms: record.created_at_unix_ms,
+        };
+        let entry = FunctionPoolEntry {
+            current: record,
+            highest_revision: 1,
+            revisions: BTreeMap::from([(1, initial_rev)]),
+        };
+        guard.insert(key, entry.clone());
+        Ok(entry)
     }
 
     /// Look up one function pool owned by `tenant_id`.
     pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
+        self.get_entry(tenant_id, name).map(|e| e.current)
+    }
+
+    fn get_entry(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolEntry> {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
         guard.get(&(tenant_id, name.to_owned())).cloned()
     }
 
+    /// Return all retained revisions for `(tenant_id, name)` sorted ascending by revision number.
+    pub fn revisions(&self, tenant_id: TenantId, name: &str) -> Option<Vec<FunctionRevision>> {
+        let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(tenant_id, name.to_owned()))
+            .map(|e| e.revisions.values().cloned().collect())
+    }
+
     /// List all function pools owned by `tenant_id`, sorted deterministically by name.
     pub fn list_for_tenant(&self, tenant_id: TenantId) -> Vec<FunctionPoolRecord> {
+        self.list_entries_for_tenant(tenant_id)
+            .into_iter()
+            .map(|e| e.current)
+            .collect()
+    }
+
+    fn list_entries_for_tenant(&self, tenant_id: TenantId) -> Vec<FunctionPoolEntry> {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .filter(|((tid, _), _)| *tid == tenant_id)
-            .map(|(_, rec)| rec.clone())
+            .map(|(_, entry)| entry.clone())
             .collect()
     }
 
     /// List all function pools across every tenant, sorted deterministically by
     /// `(tenant_id, name)`.
     pub fn list_all(&self) -> Vec<FunctionPoolRecord> {
+        self.list_all_entries()
+            .into_iter()
+            .map(|e| e.current)
+            .collect()
+    }
+
+    fn list_all_entries(&self) -> Vec<FunctionPoolEntry> {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
         guard.values().cloned().collect()
     }
@@ -279,12 +363,22 @@ impl FunctionPoolStore {
         name: &str,
         patch: FunctionPoolUpdate,
     ) -> Result<FunctionPoolRecord, FunctionPoolError> {
+        self.update_entry(tenant_id, name, patch).map(|e| e.current)
+    }
+
+    fn update_entry(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        patch: FunctionPoolUpdate,
+    ) -> Result<FunctionPoolEntry, FunctionPoolError> {
         let key = (tenant_id, name.to_owned());
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        let Some(existing) = guard.get(&key) else {
+        let Some(entry) = guard.get_mut(&key) else {
             return Err(FunctionPoolError::NotFound);
         };
 
+        let existing = &entry.current;
         let mut candidate = existing.clone();
         if let Some(image) = patch.image {
             candidate.image = image;
@@ -335,12 +429,137 @@ impl FunctionPoolStore {
         }
 
         candidate.validate()?;
-        candidate.updated_at_unix_ms = now_unix_ms().max(existing.updated_at_unix_ms);
-        guard.insert(key, candidate.clone());
-        Ok(candidate)
+
+        let creates_revision = candidate.image != existing.image
+            || candidate.spec_digest != existing.spec_digest
+            || candidate.queue_object_id != existing.queue_object_id;
+
+        let next_revision = entry.highest_revision.checked_add(1).ok_or_else(|| {
+            FunctionPoolError::InvalidInput("revision counter overflow".to_owned())
+        })?;
+
+        if let Some(expected) = patch.expected_revision
+            && (!creates_revision || next_revision != expected)
+        {
+            return Err(FunctionPoolError::RevisionConflict {
+                expected,
+                actual: creates_revision.then_some(next_revision),
+            });
+        }
+
+        if creates_revision {
+            if let Some(conflict) = entry
+                .revisions
+                .values()
+                .find(|rev| rev.queue_object_id == candidate.queue_object_id)
+            {
+                return Err(FunctionPoolError::InvalidInput(format!(
+                    "a new revision needs its own queue: `queue_object_id` {} is already used by revision {}",
+                    candidate.queue_object_id, conflict.revision
+                )));
+            }
+            if entry.revisions.len() >= MAX_FUNCTION_REVISIONS {
+                return Err(FunctionPoolError::InvalidInput(format!(
+                    "function pool already has {MAX_FUNCTION_REVISIONS} retained revisions; retire a revision first"
+                )));
+            }
+            let now = now_unix_ms().max(existing.updated_at_unix_ms);
+            candidate.revision = next_revision;
+            candidate.updated_at_unix_ms = now;
+            entry.highest_revision = next_revision;
+            entry.revisions.insert(
+                next_revision,
+                FunctionRevision {
+                    revision: next_revision,
+                    image: candidate.image.clone(),
+                    spec_digest: candidate.spec_digest.clone(),
+                    queue_object_id: candidate.queue_object_id,
+                    created_at_unix_ms: now,
+                },
+            );
+            entry.current = candidate;
+        } else {
+            candidate.updated_at_unix_ms = now_unix_ms().max(existing.updated_at_unix_ms);
+            entry.current = candidate;
+        }
+
+        Ok(entry.clone())
     }
 
-    /// Delete `(tenant_id, name)`. Returns `true` if a pool was removed.
+    /// Roll `(tenant_id, name)` back to a remembered revision without creating a new revision.
+    ///
+    /// Replaces `revision`, `image`, `spec_digest`, and `queue_object_id` while leaving scaling
+    /// settings intact and remembering the outgoing revision. Rolling back to the current
+    /// revision is a no-op success.
+    pub fn rollback(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Result<FunctionPoolRecord, FunctionPoolError> {
+        self.rollback_entry(tenant_id, name, revision)
+            .map(|e| e.current)
+    }
+
+    fn rollback_entry(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Result<FunctionPoolEntry, FunctionPoolError> {
+        if revision == 0 {
+            return Err(FunctionPoolError::InvalidInput(
+                "`revision` must be >= 1".to_owned(),
+            ));
+        }
+        let key = (tenant_id, name.to_owned());
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(&key) else {
+            return Err(FunctionPoolError::NotFound);
+        };
+        if entry.current.revision == revision {
+            return Ok(entry.clone());
+        }
+        let Some(target) = entry.revisions.get(&revision).cloned() else {
+            return Err(FunctionPoolError::NotFound);
+        };
+        entry.current.revision = target.revision;
+        entry.current.image = target.image;
+        entry.current.spec_digest = target.spec_digest;
+        entry.current.queue_object_id = target.queue_object_id;
+        entry.current.updated_at_unix_ms = now_unix_ms().max(entry.current.updated_at_unix_ms);
+        Ok(entry.clone())
+    }
+
+    /// Forget a remembered non-current revision of `(tenant_id, name)`.
+    pub fn retire_revision(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Result<(), FunctionPoolError> {
+        if revision == 0 {
+            return Err(FunctionPoolError::InvalidInput(
+                "`revision` must be >= 1".to_owned(),
+            ));
+        }
+        let key = (tenant_id, name.to_owned());
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(&key) else {
+            return Err(FunctionPoolError::NotFound);
+        };
+        if entry.current.revision == revision {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "cannot retire current revision {revision}"
+            )));
+        }
+        if entry.revisions.remove(&revision).is_none() {
+            return Err(FunctionPoolError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Delete `(tenant_id, name)` and all its retained revisions. Returns `true` if removed.
     pub fn delete(&self, tenant_id: TenantId, name: &str) -> bool {
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, name.to_owned())).is_some()
@@ -455,25 +674,54 @@ pub(crate) fn dispatch_functions(
         };
     }
 
-    let Some(name) = req.path.strip_prefix("/v1/functions/") else {
+    let Some(rest) = req.path.strip_prefix("/v1/functions/") else {
         return not_found("unknown route");
     };
-    if name.is_empty() || name.contains('/') {
+    if rest.is_empty() {
+        return not_found("unknown function path");
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
         return not_found("unknown function path");
     }
 
-    match req.method.as_str() {
-        "GET" | "HEAD" => handle_get_function(req, auth, state, name),
-        "PATCH" => handle_patch_function(req, auth, state, name),
-        "DELETE" => handle_delete_function(req, auth, state, name),
-        _ => HttpResponse::error(
-            true,
-            405,
-            "Method Not Allowed",
-            "method_not_allowed",
-            "supported methods: GET, HEAD, PATCH, DELETE",
-        )
-        .with_header("Allow", "GET, HEAD, PATCH, DELETE"),
+    match segments.as_slice() {
+        [name] => match req.method.as_str() {
+            "GET" | "HEAD" => handle_get_function(req, auth, state, name),
+            "PATCH" => handle_patch_function(req, auth, state, name),
+            "DELETE" => handle_delete_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, HEAD, PATCH, DELETE",
+            )
+            .with_header("Allow", "GET, HEAD, PATCH, DELETE"),
+        },
+        [name, "rollback"] => match req.method.as_str() {
+            "POST" => handle_rollback_function(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: POST",
+            )
+            .with_header("Allow", "POST"),
+        },
+        [name, "revisions", rev_str] => match req.method.as_str() {
+            "DELETE" => handle_retire_revision(req, auth, state, name, rev_str),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported method: DELETE",
+            )
+            .with_header("Allow", "DELETE"),
+        },
+        _ => not_found("unknown function path"),
     }
 }
 
@@ -492,12 +740,10 @@ pub(crate) fn handle_internal_list_functions(req: &HttpRequest, state: &ApiState
         )
         .with_header("Allow", "GET, HEAD");
     }
-    let items: Vec<JsonValue> = state
-        .functions
-        .list_all()
-        .iter()
-        .map(record_to_json)
-        .collect();
+    let mut items = Vec::new();
+    for entry in state.functions.list_all_entries() {
+        push_internal_entry_json(&entry, &mut items);
+    }
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
@@ -669,22 +915,18 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         rec.queue_age_target_ms = Some(n);
     }
 
-    match state.functions.create(rec) {
-        Ok(created) => HttpResponse::json(201, "Created", &record_to_json(&created)),
-        Err(FunctionPoolError::InvalidInput(msg)) => bad_request(&msg),
-        Err(err @ FunctionPoolError::AlreadyExists { .. }) => {
-            HttpResponse::error(true, 409, "Conflict", "already_exists", &err.to_string())
-        }
-        Err(FunctionPoolError::NotFound) => not_found("function pool not found"),
+    match state.functions.create_entry(rec) {
+        Ok(created) => HttpResponse::json(201, "Created", &entry_to_json(&created)),
+        Err(err) => map_store_error(err),
     }
 }
 
 fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let records = match auth {
-        AuthIdentity::Tenant(tid) => state.functions.list_for_tenant(tid),
+    let entries = match auth {
+        AuthIdentity::Tenant(tid) => state.functions.list_entries_for_tenant(tid),
         AuthIdentity::Admin => match parse_optional_query_tenant_id(req) {
-            Ok(Some(tid)) => state.functions.list_for_tenant(tid),
-            Ok(None) => state.functions.list_all(),
+            Ok(Some(tid)) => state.functions.list_entries_for_tenant(tid),
+            Ok(None) => state.functions.list_all_entries(),
             Err(resp) => return resp,
         },
         AuthIdentity::Unauthenticated => {
@@ -699,7 +941,7 @@ fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState
         }
     };
 
-    let items: Vec<JsonValue> = records.iter().map(record_to_json).collect();
+    let items: Vec<JsonValue> = entries.iter().map(entry_to_json).collect();
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
@@ -715,8 +957,8 @@ fn handle_get_function(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    match state.functions.get(tenant_id, name) {
-        Some(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec)),
+    match state.functions.get_entry(tenant_id, name) {
+        Some(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
         None => not_found("function pool not found"),
     }
 }
@@ -772,6 +1014,12 @@ fn handle_patch_function(
             return bad_request("`queue_object_id` must be a positive integer");
         };
         patch.queue_object_id = Some(n);
+    }
+    if let Some(v) = get_non_null(&obj, "expected_revision") {
+        let Some(n) = v.as_u64() else {
+            return bad_request("`expected_revision` must be a non-negative integer");
+        };
+        patch.expected_revision = Some(n);
     }
     if let Some(v) = get_non_null(&obj, "shape_class") {
         match parse_json_u32(v, "shape_class") {
@@ -852,12 +1100,83 @@ fn handle_patch_function(
         }
     }
 
-    match state.functions.update(tenant_id, name, patch) {
-        Ok(updated) => HttpResponse::json(200, "OK", &record_to_json(&updated)),
-        Err(FunctionPoolError::NotFound) => not_found("function pool not found"),
-        Err(FunctionPoolError::InvalidInput(msg)) => bad_request(&msg),
-        Err(err @ FunctionPoolError::AlreadyExists { .. }) => {
+    match state.functions.update_entry(tenant_id, name, patch) {
+        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn handle_rollback_function(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let Some(revision) = get_non_null(&obj, "revision").and_then(JsonValue::as_u64) else {
+        return bad_request("`revision` is required and must be >= 1");
+    };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
+
+    match state.functions.rollback_entry(tenant_id, name, revision) {
+        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn handle_retire_revision(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+    rev_str: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    if !rev_str.bytes().all(|b| b.is_ascii_digit()) {
+        return bad_request(&format!("invalid revision `{rev_str}`"));
+    }
+    let Ok(revision) = rev_str.parse::<u64>() else {
+        return bad_request(&format!("invalid revision `{rev_str}`"));
+    };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
+
+    match state.functions.retire_revision(tenant_id, name, revision) {
+        Ok(()) => {
+            let mut obj = JsonObject::new();
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("name".into(), JsonValue::from(name));
+            obj.insert("revision".into(), JsonValue::from(revision));
+            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+        }
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn map_store_error(err: FunctionPoolError) -> HttpResponse {
+    match err {
+        FunctionPoolError::NotFound => not_found("function pool not found"),
+        FunctionPoolError::InvalidInput(msg) => bad_request(&msg),
+        err @ FunctionPoolError::AlreadyExists { .. } => {
             HttpResponse::error(true, 409, "Conflict", "already_exists", &err.to_string())
+        }
+        err @ FunctionPoolError::RevisionConflict { .. } => {
+            HttpResponse::error(true, 409, "Conflict", "revision_conflict", &err.to_string())
         }
     }
 }
@@ -908,10 +1227,11 @@ fn parse_optional_query_tenant_id(req: &HttpRequest) -> Result<Option<TenantId>,
         .map_err(|_| bad_request(&format!("invalid `tenant_id` query parameter `{raw}`")))
 }
 
-fn record_to_json(rec: &FunctionPoolRecord) -> JsonValue {
+fn record_fields_to_json(rec: &FunctionPoolRecord) -> JsonObject {
     let mut obj = JsonObject::new();
     obj.insert("name".into(), JsonValue::from(rec.name.as_str()));
     obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
+    obj.insert("revision".into(), JsonValue::from(rec.revision));
     if let Some(ref image) = rec.image {
         obj.insert("image".into(), JsonValue::from(image.as_str()));
     }
@@ -960,7 +1280,65 @@ fn record_to_json(rec: &FunctionPoolRecord) -> JsonValue {
         "updated_at_unix_ms".into(),
         JsonValue::from(rec.updated_at_unix_ms),
     );
+    obj
+}
+
+fn revision_to_json(rev: &FunctionRevision, current: bool) -> JsonValue {
+    let mut obj = JsonObject::new();
+    obj.insert("revision".into(), JsonValue::from(rev.revision));
+    obj.insert(
+        "queue_object_id".into(),
+        JsonValue::from(rev.queue_object_id),
+    );
+    if let Some(ref image) = rev.image {
+        obj.insert("image".into(), JsonValue::from(image.as_str()));
+    }
+    if let Some(ref spec_digest) = rev.spec_digest {
+        obj.insert("spec_digest".into(), JsonValue::from(spec_digest.as_str()));
+    }
+    obj.insert(
+        "created_at_unix_ms".into(),
+        JsonValue::from(rev.created_at_unix_ms),
+    );
+    obj.insert("current".into(), JsonValue::from(current));
     JsonValue::Object(obj)
+}
+
+fn entry_to_json(entry: &FunctionPoolEntry) -> JsonValue {
+    let mut obj = record_fields_to_json(&entry.current);
+    obj.insert(
+        "next_revision".into(),
+        JsonValue::from(entry.highest_revision.saturating_add(1)),
+    );
+    let revisions: Vec<JsonValue> = entry
+        .revisions
+        .values()
+        .map(|rev| revision_to_json(rev, rev.revision == entry.current.revision))
+        .collect();
+    obj.insert("revisions".into(), JsonValue::Array(revisions));
+    JsonValue::Object(obj)
+}
+
+fn push_internal_entry_json(entry: &FunctionPoolEntry, items: &mut Vec<JsonValue>) {
+    let mut current_obj = record_fields_to_json(&entry.current);
+    current_obj.insert("current".into(), JsonValue::from(true));
+    items.push(JsonValue::Object(current_obj));
+
+    for rev in entry.revisions.values() {
+        if rev.revision == entry.current.revision {
+            continue;
+        }
+        let mut draining = entry.current.clone();
+        draining.revision = rev.revision;
+        draining.queue_object_id = rev.queue_object_id;
+        draining.image = rev.image.clone();
+        draining.spec_digest = rev.spec_digest.clone();
+        draining.min_replicas = 0;
+        draining.buffer_replicas = 0;
+        let mut obj = record_fields_to_json(&draining);
+        obj.insert("current".into(), JsonValue::from(false));
+        items.push(JsonValue::Object(obj));
+    }
 }
 
 fn bad_request(msg: &str) -> HttpResponse {
@@ -1066,5 +1444,167 @@ mod tests {
         assert!(store.delete(1, "infer"));
         assert!(!store.delete(1, "infer"));
         assert!(store.get(1, "infer").is_none());
+    }
+
+    #[test]
+    fn store_revisions_rollback_retire_expected_revision_and_cap() {
+        let store = FunctionPoolStore::new();
+        let mut rec = FunctionPoolRecord::new(1, "infer", 101);
+        rec.image = Some("registry.local/infer:v1".into());
+        store.create(rec).unwrap();
+
+        // Revision 0 is rejected before tenant lookup (no existence oracle).
+        for tid in [1u64, 2] {
+            assert!(matches!(
+                store.rollback(tid, "infer", 0),
+                Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains(">= 1")
+            ));
+            assert!(matches!(
+                store.retire_revision(tid, "infer", 0),
+                Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains(">= 1")
+            ));
+        }
+
+        // Failed updates leave current record, revisions, and highest_revision untouched.
+        assert!(matches!(
+            store.update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:v2".into())),
+                    queue_object_id: Some(102),
+                    expected_revision: Some(99),
+                    ..Default::default()
+                },
+            ),
+            Err(FunctionPoolError::RevisionConflict {
+                expected: 99,
+                actual: Some(2),
+            })
+        ));
+        assert!(matches!(
+            store.update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    min_replicas: Some(4),
+                    expected_revision: Some(2),
+                    ..Default::default()
+                },
+            ),
+            Err(FunctionPoolError::RevisionConflict {
+                expected: 2,
+                actual: None,
+            })
+        ));
+        assert_eq!(store.get(1, "infer").unwrap().min_replicas, 0);
+        assert_eq!(store.revisions(1, "infer").unwrap().len(), 1);
+
+        // Create rev 2, roll back to rev 1: rev 2's queue stays reserved across rollback,
+        // and highest_revision never goes backwards (next revision is 3, not 2).
+        let v2 = store
+            .update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:v2".into())),
+                    queue_object_id: Some(102),
+                    expected_revision: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v2.revision, 2);
+        assert_eq!(store.rollback(1, "infer", 1).unwrap().revision, 1);
+
+        let err = store
+            .update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:v3".into())),
+                    queue_object_id: Some(102),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FunctionPoolError::InvalidInput(ref msg) if msg.contains("revision 2")
+        ));
+        assert_eq!(store.get(1, "infer").unwrap().revision, 1);
+
+        let v3 = store
+            .update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:v3".into())),
+                    queue_object_id: Some(103),
+                    expected_revision: Some(3),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v3.revision, 3);
+        store.retire_revision(1, "infer", 2).unwrap();
+
+        // Cap: fill to MAX_FUNCTION_REVISIONS, reject overflow atomically, retire frees one slot
+        // while highest_revision keeps advancing monotonically.
+        for q in 200u64..(200 + (MAX_FUNCTION_REVISIONS as u64 - 2)) {
+            store
+                .update(
+                    1,
+                    "infer",
+                    FunctionPoolUpdate {
+                        image: Some(Some(format!("registry.local/infer:q{q}"))),
+                        queue_object_id: Some(q),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.revisions(1, "infer").unwrap().len(),
+            MAX_FUNCTION_REVISIONS
+        );
+
+        let cap_err = store
+            .update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:overflow".into())),
+                    queue_object_id: Some(999),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            FunctionPoolError::InvalidInput(ref msg) if msg.contains("retire")
+        ));
+        assert_eq!(
+            store.revisions(1, "infer").unwrap().len(),
+            MAX_FUNCTION_REVISIONS
+        );
+
+        store.retire_revision(1, "infer", 1).unwrap();
+        let after_retire = store
+            .update(
+                1,
+                "infer",
+                FunctionPoolUpdate {
+                    image: Some(Some("registry.local/infer:after-retire".into())),
+                    queue_object_id: Some(999),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_retire.revision, 18);
+        assert_eq!(
+            store.revisions(1, "infer").unwrap().len(),
+            MAX_FUNCTION_REVISIONS
+        );
     }
 }
