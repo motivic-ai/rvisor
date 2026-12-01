@@ -701,7 +701,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         mtime_nsec: 0,
         rdev_major: 0,
         rdev_minor: 0,
-        body: NodeBody::Regular(FileContent::InMemory(Arc::from(bytes))),
+        body: NodeBody::Regular(FileContent::InMemory(Arc::new(bytes.to_vec()))),
         xattrs: Vec::new(),
     })?;
     tree.insert_entry(parent_id, file_name.clone(), node_id, 1)?;
@@ -1272,7 +1272,7 @@ pub(crate) const ROOT_NODE_IDX: usize = 0;
 
 #[derive(Clone)]
 pub(crate) enum FileContent {
-    InMemory(Arc<[u8]>),
+    InMemory(Arc<Vec<u8>>),
     Stored {
         size: u64,
         slices: Vec<BlobSlice>,
@@ -1907,21 +1907,21 @@ impl TreeState {
                         continue;
                     }
                     if opts.pack_small_files && bytes.len() <= effective_pack_limit {
-                        let run_idx = match small_dedupe.get(bytes.as_ref()) {
+                        let run_idx = match small_dedupe.get(bytes.as_slice()) {
                             Some(&existing) => existing,
                             None => {
                                 let run = packer.push(bytes)?;
-                                small_dedupe.insert(bytes.as_ref(), run);
+                                small_dedupe.insert(bytes.as_slice(), run);
                                 run
                             }
                         };
                         small_file_runs.push((ino_idx, run_idx));
-                    } else if let Some(existing_slices) = split_dedupe.get(bytes.as_ref()) {
+                    } else if let Some(existing_slices) = split_dedupe.get(bytes.as_slice()) {
                         file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
                     } else {
                         let slices = split_fixed(store, bytes, opts.blob_cap)?;
                         file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
-                        split_dedupe.insert(bytes.as_ref(), slices);
+                        split_dedupe.insert(bytes.as_slice(), slices);
                     }
                 }
                 FileContent::Stored { slices, .. } => {
@@ -2415,7 +2415,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                                 slices: Vec::new(),
                             });
                         } else {
-                            let content_key = (size, Sha256::digest(&bytes).into());
+                            let content_key = (size, Sha256::digest(bytes.as_slice()).into());
                             if opts.pack_small_files && bytes.len() <= effective_pack_limit {
                                 let run_idx = match small_dedupe.get(&content_key) {
                                     Some(&existing) => existing,
@@ -2934,7 +2934,7 @@ fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
         // Cap initial capacity so a forged tar header cannot pre-allocate past a small budget.
         let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
         entry.read_to_end(&mut bytes)?;
-        return Ok(FileContent::InMemory(Arc::from(bytes)));
+        return Ok(FileContent::InMemory(Arc::new(bytes)));
     }
 
     let mut slices = Vec::new();
@@ -3277,7 +3277,7 @@ pub(crate) fn read_host_file_content<S: BlobStore + ?Sized>(
             .read_to_end(&mut bytes)
             .map_err(|e| budget.map_io(e))?;
         *layer_bytes = reader.bytes_read();
-        return Ok(FileContent::InMemory(Arc::from(bytes)));
+        return Ok(FileContent::InMemory(Arc::new(bytes)));
     }
     let mut slices = Vec::new();
     let mut total_size = 0u64;

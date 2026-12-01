@@ -1238,7 +1238,7 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
     blob_cap: usize,
 ) -> Result<FileContent, ContextUploadError> {
     if declared_size == 0 {
-        return Ok(FileContent::InMemory(Arc::from([])));
+        return Ok(FileContent::InMemory(Arc::new(Vec::new())));
     }
     if pack_small_files && declared_size <= effective_pack_limit as u64 {
         let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
@@ -1251,7 +1251,7 @@ fn read_context_tar_file<S: BlobStore + ?Sized, R: Read>(
                 bytes.len()
             )));
         }
-        return Ok(FileContent::InMemory(Arc::from(bytes)));
+        return Ok(FileContent::InMemory(Arc::new(bytes)));
     }
 
     let mut slices = Vec::new();
@@ -1463,7 +1463,7 @@ mod tests {
 
     #[test]
     fn file_content_in_memory_clone_shares_allocation() {
-        let content = FileContent::InMemory(Arc::from(vec![0x5a; 4096]));
+        let content = FileContent::InMemory(Arc::new(vec![0x5a; 4096]));
         let cloned = content.clone();
         match (&content, &cloned) {
             (FileContent::InMemory(a), FileContent::InMemory(b)) => {
