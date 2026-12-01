@@ -1186,7 +1186,20 @@ impl ServicePool {
         }
     }
 
+    /// Set or clear per-service scale-from-zero hold overrides (`hold_timeout` and `max_held`).
+    ///
+    /// `None` clears the corresponding override back to the edge-wide default. Because `0` is the
+    /// internal sentinel for unset, passing `Some(Duration::ZERO)` or `Some(0)` also clears the
+    /// override (and triggers a `debug_assert!` in debug builds).
     pub fn set_hold_settings(&self, hold_timeout: Option<Duration>, max_held: Option<usize>) {
+        debug_assert!(
+            hold_timeout.is_none_or(|d| !d.is_zero()),
+            "hold_timeout must be non-zero; pass None to clear"
+        );
+        debug_assert!(
+            max_held.is_none_or(|n| n > 0),
+            "max_held must be non-zero; pass None to clear"
+        );
         // 0 encodes unset; non-zero sub-millisecond durations clamp to 1 ms.
         let timeout_ms = match hold_timeout {
             Some(d) if !d.is_zero() => u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1),
@@ -1767,8 +1780,10 @@ impl ReplicaWakeup for NoopReplicaWakeup {
 #[derive(Clone, Debug)]
 pub struct ScaleFromZeroConfig {
     pub cold_start_timeout: Duration,
+    /// Tracks the control plane's blocking wake limit and rises when the edge stops using the blocking answer (#1375).
     pub max_cold_start_timeout: Duration,
     pub max_held_connections_per_service: usize,
+    pub max_held_per_service_cap: usize,
     pub max_held_connections_global: usize,
     pub max_held_bytes_global: usize,
     pub max_in_flight_demand_updates: usize,
@@ -1778,8 +1793,9 @@ impl Default for ScaleFromZeroConfig {
     fn default() -> Self {
         Self {
             cold_start_timeout: Duration::from_secs(5),
-            max_cold_start_timeout: Duration::from_secs(300),
+            max_cold_start_timeout: Duration::from_secs(60),
             max_held_connections_per_service: 128,
+            max_held_per_service_cap: 1024,
             max_held_connections_global: 4096,
             max_held_bytes_global: 64 * 1024 * 1024,
             max_in_flight_demand_updates: 64,
@@ -1968,6 +1984,7 @@ impl ScaleFromZeroCoordinator {
     fn effective_max_held_per_service(&self, pool: &ServicePool) -> usize {
         pool.max_held()
             .unwrap_or(self.config.max_held_connections_per_service)
+            .min(self.config.max_held_per_service_cap)
     }
 
     fn register_hold(
@@ -4501,10 +4518,10 @@ mod tests {
 
     #[test]
     fn scale_from_zero_per_service_hold_settings_sync() {
-        assert_eq!(
-            ScaleFromZeroConfig::default().max_cold_start_timeout,
-            Duration::from_secs(300)
-        );
+        let default_cfg = ScaleFromZeroConfig::default();
+        assert_eq!(default_cfg.max_cold_start_timeout, Duration::from_secs(60));
+        assert_eq!(default_cfg.max_held_per_service_cap, 1024);
+        assert_eq!(default_cfg.max_held_connections_global, 4096);
 
         let ctx = RequestContext::from_client_addr("127.0.0.1:40500".parse().unwrap());
 
@@ -4530,11 +4547,15 @@ mod tests {
         );
         let t0 = Instant::now();
         let err = coord_to.acquire_or_hold(&pool_to, 64, &ctx).err();
+        let elapsed = t0.elapsed();
         assert_eq!(err, Some(ScaleFromZeroError::ColdStartTimeout));
         assert!(
-            t0.elapsed() < Duration::from_secs(5),
-            "expected timeout well before 30s default, elapsed={:?}",
-            t0.elapsed()
+            elapsed >= Duration::from_millis(150),
+            "expected timeout to wait near 200ms (not zero deadline), elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected timeout well before 30s default, elapsed={elapsed:?}"
         );
         {
             let recorded = wakeup_to.demands.lock().unwrap();
@@ -4657,5 +4678,152 @@ mod tests {
         coord_cfg_clamp.notify_replica_ready("svc-cfg-clamp");
         assert!(h_clamp.join().unwrap().is_ok());
         assert_eq!(coord_cfg_clamp.hold_stats(), HoldStats::default());
+    }
+
+    #[test]
+    fn scale_from_zero_max_held_per_service_cap_clamps_pool_and_default() {
+        let ctx = RequestContext::from_client_addr("127.0.0.1:40600".parse().unwrap());
+
+        // 1. Pool max_held above max_held_per_service_cap is clamped to the cap.
+        let pool = Arc::new(ServicePool::new(
+            "svc-cap-pool".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(None, Some(5_000));
+        assert_eq!(pool.max_held(), Some(5_000));
+
+        let wakeup = Arc::new(RecordingWakeup::new(false));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(10),
+                max_held_connections_per_service: 1,
+                max_held_per_service_cap: 2,
+                max_held_connections_global: 16,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+
+        let mut handles = Vec::new();
+        for i in 0..2u16 {
+            let pool_bg = Arc::clone(&pool);
+            let coord_bg = Arc::clone(&coord);
+            handles.push(thread::spawn(move || {
+                let ctx_i =
+                    RequestContext::from_client_addr(SocketAddr::from(([127, 0, 0, 1], 40610 + i)));
+                coord_bg.acquire_or_hold(&pool_bg, 64, &ctx_i)
+            }));
+        }
+        wait_until(Duration::from_secs(10), || {
+            coord.hold_stats().global_held_conns == 2
+        });
+        assert_eq!(
+            coord.acquire_or_hold(&pool, 64, &ctx).err(),
+            Some(ScaleFromZeroError::HoldLimitExceeded)
+        );
+        assert_eq!(coord.hold_stats().global_held_conns, 2);
+
+        pool.add_replica(JobId::new(1, 40), "127.0.0.1:41600".parse().unwrap());
+        coord.notify_replica_ready("svc-cap-pool");
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(coord.hold_stats(), HoldStats::default());
+
+        // 2. Edge default max_held_connections_per_service above cap is also clamped.
+        let pool_def = Arc::new(ServicePool::new(
+            "svc-cap-default".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        let wakeup_def = Arc::new(RecordingWakeup::new(false));
+        let coord_def = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(10),
+                max_held_connections_per_service: 10,
+                max_held_per_service_cap: 1,
+                max_held_connections_global: 16,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup_def) as Arc<dyn ReplicaWakeup>,
+        ));
+        let pool_bg = Arc::clone(&pool_def);
+        let coord_bg = Arc::clone(&coord_def);
+        let h_def = thread::spawn(move || {
+            let ctx_d = RequestContext::from_client_addr("127.0.0.1:40620".parse().unwrap());
+            coord_bg.acquire_or_hold(&pool_bg, 64, &ctx_d)
+        });
+        wait_until(Duration::from_secs(10), || {
+            coord_def.hold_stats().global_held_conns == 1
+        });
+        assert_eq!(
+            coord_def.acquire_or_hold(&pool_def, 64, &ctx).err(),
+            Some(ScaleFromZeroError::HoldLimitExceeded)
+        );
+        pool_def.add_replica(JobId::new(1, 41), "127.0.0.1:41601".parse().unwrap());
+        coord_def.notify_replica_ready("svc-cap-default");
+        assert!(h_def.join().unwrap().is_ok());
+        assert_eq!(coord_def.hold_stats(), HoldStats::default());
+    }
+
+    #[test]
+    fn scale_from_zero_lowering_max_held_below_current_count_rejects_new_and_drains_existing() {
+        let pool = Arc::new(ServicePool::new(
+            "svc-lower-max-held".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(None, Some(3));
+
+        let wakeup = Arc::new(RecordingWakeup::new(false));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(10),
+                max_held_connections_per_service: 8,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+
+        let mut handles = Vec::new();
+        for i in 0..3u16 {
+            let pool_bg = Arc::clone(&pool);
+            let coord_bg = Arc::clone(&coord);
+            handles.push(thread::spawn(move || {
+                let ctx_i =
+                    RequestContext::from_client_addr(SocketAddr::from(([127, 0, 0, 1], 40700 + i)));
+                coord_bg.acquire_or_hold(&pool_bg, 64, &ctx_i)
+            }));
+        }
+        wait_until(Duration::from_secs(10), || {
+            coord.hold_stats().global_held_conns == 3 && wakeup.recorded_queued().len() == 2
+        });
+
+        // Lower max_held below the 3 currently held requests.
+        pool.set_hold_settings(None, Some(1));
+
+        // New arrivals are rejected cleanly without perturbing existing hold counters.
+        let ctx_new = RequestContext::from_client_addr("127.0.0.1:40799".parse().unwrap());
+        assert_eq!(
+            coord.acquire_or_hold(&pool, 64, &ctx_new).err(),
+            Some(ScaleFromZeroError::HoldLimitExceeded)
+        );
+        assert_eq!(coord.hold_stats().global_held_conns, 3);
+        assert_eq!(coord.hold_stats().global_held_bytes, 3 * 64);
+
+        // Existing 3 holds all finish when a replica becomes ready.
+        pool.add_replica(JobId::new(1, 50), "127.0.0.1:41700".parse().unwrap());
+        coord.notify_replica_ready("svc-lower-max-held");
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(coord.hold_stats(), HoldStats::default());
     }
 }

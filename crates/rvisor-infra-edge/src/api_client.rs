@@ -979,6 +979,10 @@ pub struct WakeupResponse {
     pub directory_version: u64,
 }
 
+/// Upper bound on the blocking wake wait sent to `POST /v1/internal/ingress/wakeup` and used
+/// to derive the HTTP client I/O timeout; matches the control plane's blocking wake limit (#1375).
+pub const MAX_BLOCKING_WAKE_WAIT: Duration = Duration::from_secs(60);
+
 /// [`ReplicaWakeup`] implementation invoking `POST /v1/internal/ingress/wakeup` and
 /// invalidating/refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
 /// replay seamlessly to the newly ready replica.
@@ -1014,7 +1018,8 @@ impl ApiReplicaWakeup {
         if service_id.trim().is_empty() {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
-        let timeout_ms = demand.wait.as_millis().min(u128::from(u64::MAX)) as u64;
+        let wait = demand.wait.min(MAX_BLOCKING_WAKE_WAIT);
+        let timeout_ms = wait.as_millis() as u64;
         let mut obj = BTreeMap::new();
         obj.insert(
             "service_id".to_owned(),
@@ -1032,7 +1037,7 @@ impl ApiReplicaWakeup {
         let io_timeout = self
             .config
             .io_timeout
-            .max(demand.wait.saturating_add(Duration::from_secs(1)));
+            .max(wait.saturating_add(Duration::from_secs(1)));
 
         let resp = self.client.request(
             "POST",
@@ -3655,10 +3660,14 @@ mod tests {
             }
         };
 
-        // Present.
+        // Present (including max_held above edge per-service cap: accepted at parse time, clamped by coordinator).
         let present = parse_pool(r#""hold_timeout_ms": 15000, "max_held": 64,"#).unwrap();
         assert_eq!(present.hold_timeout_ms, Some(15_000));
         assert_eq!(present.max_held, Some(64));
+
+        let above_cap = parse_pool(r#""hold_timeout_ms": 120000, "max_held": 2048,"#).unwrap();
+        assert_eq!(above_cap.hold_timeout_ms, Some(120_000));
+        assert_eq!(above_cap.max_held, Some(2048));
 
         // Absent.
         let absent = parse_pool("").unwrap();
@@ -3670,12 +3679,24 @@ mod tests {
         assert_eq!(nulls.hold_timeout_ms, None);
         assert_eq!(nulls.max_held, None);
 
-        // Zero and out-of-range values are rejected.
+        // Zero, negative, non-integer, wrong-type, and out-of-range values are rejected.
         for bad in [
             r#""hold_timeout_ms": 0,"#,
             r#""max_held": 0,"#,
-            r#""max_held": 4294967296,"#,
+            r#""hold_timeout_ms": -0,"#,
+            r#""max_held": -0,"#,
             r#""hold_timeout_ms": -1,"#,
+            r#""max_held": -1,"#,
+            r#""hold_timeout_ms": 1.5,"#,
+            r#""hold_timeout_ms": 100.0,"#,
+            r#""hold_timeout_ms": 1e3,"#,
+            r#""max_held": 2.5,"#,
+            r#""max_held": 10.0,"#,
+            r#""hold_timeout_ms": true,"#,
+            r#""max_held": false,"#,
+            r#""hold_timeout_ms": 18446744073709551616,"#,
+            r#""max_held": 18446744073709551616,"#,
+            r#""max_held": 4294967296,"#,
             r#""max_held": "64","#,
         ] {
             assert!(

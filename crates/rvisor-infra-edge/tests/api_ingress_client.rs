@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use rvisor_infra_edge::api_client::{
     ApiClientConfig, ApiClientError, ApiDomainKind, ApiIngressDirectory, ApiIngressDirectoryConfig,
     ApiIngressTarget, ApiOwnershipState, ApiReplicaWakeup, ApiTlsMode, AsyncRemoteSignerConfig,
-    AsyncRemoteSignerPool, HttpCertFetchClient, HttpRemoteSignBackend, RemoteSignBackend,
-    RemoteSignScheme, SignPoolError, SignRequest, base64_decode, base64_encode,
+    AsyncRemoteSignerPool, HttpCertFetchClient, HttpRemoteSignBackend, MAX_BLOCKING_WAKE_WAIT,
+    RemoteSignBackend, RemoteSignScheme, SignPoolError, SignRequest, base64_decode, base64_encode,
     build_tls13_server_cert_verify_payload,
 };
 use rvisor_infra_edge::proxy_tier::{
@@ -1737,4 +1737,147 @@ fn api_ingress_directory_reconciles_and_clears_pool_hold_settings() {
     assert!(Arc::ptr_eq(&res1.pool, &res3.pool));
     assert_eq!(res3.pool.hold_timeout(), None);
     assert_eq!(res3.pool.max_held(), None);
+}
+
+#[test]
+fn api_replica_wakeup_clamps_wait_to_max_blocking_wake_wait() {
+    assert_eq!(MAX_BLOCKING_WAKE_WAIT, Duration::from_secs(60));
+
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_bodies);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        seen_bg
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&req.body).into_owned());
+        MockHttpResponse::json(
+            200,
+            "OK",
+            r#"{"ready":true,"endpoint":"127.0.0.1:42001","job_id":"1:10","directory_version":6}"#,
+        )
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+        api_cfg.clone(),
+    )));
+    let wakeup = ApiReplicaWakeup::new(api_cfg, dir);
+
+    wakeup
+        .wakeup_service(
+            "svc-clamp-wait",
+            WakeDemand {
+                queued: 4,
+                wait: Duration::from_secs(3600),
+            },
+        )
+        .expect("one-hour demand wait must clamp cleanly");
+
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains("\"queued\":4") && bodies[0].contains("\"timeout_ms\":60000"),
+        "expected queued=4 and timeout_ms=60000, got {}",
+        bodies[0]
+    );
+}
+
+#[test]
+fn api_ingress_directory_invalid_hold_settings_does_not_poison_pool_or_cache() {
+    let phase = Arc::new(AtomicUsize::new(1));
+    let phase_bg = Arc::clone(&phase);
+
+    let server = MockApiServer::start(Arc::new(move |req| {
+        let host = req
+            .query_param("host")
+            .unwrap_or_else(|| "good-hold.example.com".to_owned());
+        let (ver, extra) = if host == "bad-hold.example.com" {
+            (2, r#""hold_timeout_ms": 0, "max_held": 12,"#)
+        } else {
+            match phase_bg.load(Ordering::Acquire) {
+                1 => (1, r#""hold_timeout_ms": 2500, "max_held": 12,"#),
+                2 => (3, r#""hold_timeout_ms": 2500, "max_held": 0,"#),
+                _ => (4, r#""hold_timeout_ms": 4000, "max_held": 2048,"#),
+            }
+        };
+        let body = format!(
+            r#"{{
+                "routable": true,
+                "hostname": "{host}",
+                "directory_version": {ver},
+                "tenant_id": 100,
+                "domain_kind": "custom",
+                "exposure_mode": "dedicated_url",
+                "cert_id": 9,
+                "cert_tenant_id": 100,
+                "ownership_state": "verified",
+                "target": {{
+                    "kind": "replica_pool",
+                    "service_id": "svc-hold-iso",
+                    "tenant_id": 100,
+                    "network_id": 200,
+                    "balancing_policy": "least_in_flight",
+                    "scale_from_zero": true,
+                    "drain_timeout_ms": 5000,
+                    {extra}
+                    "replicas": []
+                }}
+            }}"#
+        );
+        MockHttpResponse::json(200, "OK", body)
+    }));
+
+    let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+        server.addr(),
+    )));
+
+    // Phase 1: valid lookup reconciles pool and populates positive cache.
+    let res1 = dir
+        .resolve_hostname("good-hold.example.com")
+        .expect("phase 1 resolve");
+    assert_eq!(res1.pool.hold_timeout(), Some(Duration::from_millis(2500)));
+    assert_eq!(res1.pool.max_held(), Some(12));
+    assert_eq!(dir.cache_len(), 1);
+
+    // Invalid lookup on another host targeting the same service fails only that lookup,
+    // does not write to the negative cache, and leaves the existing pool and cache intact.
+    assert_eq!(
+        dir.resolve_hostname("bad-hold.example.com").err(),
+        Some(IngressResolveError::Unavailable)
+    );
+    assert_eq!(dir.cache_len(), 1);
+    assert!(
+        dir.resolve_hostname_cached("bad-hold.example.com")
+            .is_none()
+    );
+    assert!(matches!(
+        dir.resolve_hostname_cached("good-hold.example.com"),
+        Some(Ok(_))
+    ));
+    assert_eq!(res1.pool.hold_timeout(), Some(Duration::from_millis(2500)));
+    assert_eq!(res1.pool.max_held(), Some(12));
+
+    // Phase 2: invalid refresh for the same host also leaves the pool untouched and uncached.
+    phase.store(2, Ordering::Release);
+    dir.invalidate_hostname("good-hold.example.com");
+    assert_eq!(
+        dir.resolve_hostname("good-hold.example.com").err(),
+        Some(IngressResolveError::Unavailable)
+    );
+    assert_eq!(dir.cache_len(), 0);
+    assert_eq!(res1.pool.hold_timeout(), Some(Duration::from_millis(2500)));
+    assert_eq!(res1.pool.max_held(), Some(12));
+
+    // Phase 3: recovery with a value above max_held_per_service_cap succeeds (accepted, clamped later).
+    phase.store(3, Ordering::Release);
+    let res3 = dir
+        .resolve_hostname("good-hold.example.com")
+        .expect("phase 3 recovery");
+    assert!(Arc::ptr_eq(&res1.pool, &res3.pool));
+    assert_eq!(res3.pool.hold_timeout(), Some(Duration::from_millis(4000)));
+    assert_eq!(res3.pool.max_held(), Some(2048));
+    assert!(2048 > ScaleFromZeroConfig::default().max_held_per_service_cap);
 }
