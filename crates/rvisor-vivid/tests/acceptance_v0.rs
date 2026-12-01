@@ -3091,15 +3091,21 @@ fn queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_machine_tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+    use std::io::{self, Cursor, Read as _, Seek as _, SeekFrom, Write as _};
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::kvm::x86_64::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
     use rvisor_kernel_platform::{Kvm, MachineArch, SystemEvent, VmExit};
-    use rvisor_vivid::block::{Block, FileBlockBackend, VIRTIO_BLK_T_IN};
+    use rvisor_vivid::block::{
+        Block, BlockBackend, FileBlockBackend, MAX_REQUESTS_PER_NOTIFY, VIRTIO_BLK_S_OK,
+        VIRTIO_BLK_T_IN,
+    };
     use rvisor_vivid::console::Console;
     use rvisor_vivid::mmio::{
         INTERRUPT_VRING, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_INTERRUPT_ACK,
@@ -3111,7 +3117,7 @@ mod x86_64_machine_tests {
     use rvisor_vivid::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use rvisor_vivid::x86_64::layout::{IOAPIC_ADDR, LAPIC_ADDR, virtio_mmio_addr};
     use rvisor_vivid::x86_64::{FatalExit, MachineConfig, MachineExit, X86_64Machine};
-    use rvisor_vivid::{EM_X86_64, Error};
+    use rvisor_vivid::{EM_X86_64, Error, GuestAddress};
 
     use super::{TempDir, encode_blk_hdr};
 
@@ -3366,30 +3372,255 @@ mod x86_64_machine_tests {
             self.push(&rel.to_le_bytes());
         }
 
+        fn je_back(&mut self, target: usize) {
+            self.push(&[0x0f, 0x84]);
+            let next_pos = self.pos() + 4;
+            let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
+            self.push(&rel.to_le_bytes());
+        }
+
+        fn jb_back(&mut self, target: usize) {
+            self.push(&[0x0f, 0x82]);
+            let next_pos = self.pos() + 4;
+            let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
+            self.push(&rel.to_le_bytes());
+        }
+
+        fn inc_m64_rax(&mut self) {
+            self.push(&[0x48, 0xff, 0x00]);
+        }
+
+        fn inc_m64_rdx(&mut self) {
+            self.push(&[0x48, 0xff, 0x02]);
+        }
+
+        fn mov_ax_m16_rcx(&mut self) {
+            self.push(&[0x66, 0x8b, 0x01]);
+        }
+
+        fn mov_bx_m16_rdx(&mut self) {
+            self.push(&[0x66, 0x8b, 0x1a]);
+        }
+
+        fn mov_m16_rdx_ax(&mut self) {
+            self.push(&[0x66, 0x89, 0x02]);
+        }
+
+        fn sub_ax_bx(&mut self) {
+            self.push(&[0x66, 0x29, 0xd8]);
+        }
+
+        fn movzx_rax_ax(&mut self) {
+            self.push(&[0x48, 0x0f, 0xb7, 0xc0]);
+        }
+
+        fn add_m64_rdx_rax(&mut self) {
+            self.push(&[0x48, 0x01, 0x02]);
+        }
+
         fn patch(&mut self, fixup_pos: usize, target: usize) {
             let next_pos = fixup_pos + 4;
             let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
             self.0[fixup_pos..fixup_pos + 4].copy_from_slice(&rel.to_le_bytes());
         }
+
+        fn emit_apic_and_ioapic_setup(
+            &mut self,
+            pml4_addr: u64,
+            idtr_addr: u64,
+            lapic_base: u64,
+            ioapic_base: u64,
+            blk_irq_line: u32,
+            irq_vector: u8,
+        ) {
+            self.mov_rax_imm64(pml4_addr);
+            self.mov_cr3_rax();
+            self.mov_rax_imm64(idtr_addr);
+            self.lidt_rax();
+
+            // Mask master and slave 8259 PICs so only IOAPIC/LAPIC delivers interrupts.
+            self.mov_al_imm8(0xff);
+            self.out_imm8_al(0x21);
+            self.out_imm8_al(0xa1);
+
+            // Enable Local APIC (SVR = 0x1ff, TPR = 0).
+            self.mov_rax_imm64(lapic_base);
+            self.mov_m32_rax_disp_imm32(0xf0, 0x1ff);
+            self.mov_m32_rax_disp_imm32(0x80, 0);
+
+            // Route block device's GSI (`blk_irq_line`) in IOAPIC to `irq_vector` on APIC ID 0.
+            let redtbl_lo = 0x10 + 2 * blk_irq_line;
+            let redtbl_hi = redtbl_lo + 1;
+            self.mov_rax_imm64(ioapic_base);
+            self.mov_m32_rax_disp_imm32(0x00, redtbl_hi);
+            self.mov_m32_rax_disp_imm32(0x10, 0);
+            self.mov_m32_rax_disp_imm32(0x00, redtbl_lo);
+            self.mov_m32_rax_disp_imm32(0x10, u32::from(irq_vector));
+        }
+
+        fn emit_virtio_blk_bringup(
+            &mut self,
+            blk_base: u64,
+            queue_num: u32,
+            desc_addr: u64,
+            avail_addr: u64,
+            used_addr: u64,
+        ) {
+            self.mov_rax_imm64(blk_base);
+            self.mov_m32_rax_disp_imm32(REG_STATUS as u32, 0);
+            self.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE);
+            self.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+            self.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 0);
+            self.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 0);
+            self.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 1);
+            self.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 1); // VIRTIO_F_VERSION_1
+            self.mov_m32_rax_disp_imm32(
+                REG_STATUS as u32,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            );
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_SEL as u32, 0);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_NUM as u32, queue_num);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_LOW as u32, desc_addr as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_HIGH as u32, (desc_addr >> 32) as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_LOW as u32, avail_addr as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_HIGH as u32, (avail_addr >> 32) as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_LOW as u32, used_addr as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_HIGH as u32, (used_addr >> 32) as u32);
+            self.mov_m32_rax_disp_imm32(REG_QUEUE_READY as u32, 1);
+            self.mov_m32_rax_disp_imm32(
+                REG_STATUS as u32,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            );
+        }
+
+        fn emit_kbd_reset(&mut self) {
+            self.mov_al_imm8(0xfe);
+            self.out_imm8_al(0x64);
+            self.push(&[0xf4]); // hlt
+        }
+
+        // Writes a 16-byte 16-bit real-mode counter loop at `ap_code_addr` (page-aligned below
+        // 1 MiB) that increments the 64-bit counter at `ap_code_addr + 0x10`, sends INIT + SIPI
+        // to APIC ID 1, and waits until the AP counter is non-zero.
+        fn emit_start_ap1_counter(&mut self, lapic_base: u64, ap_code_addr: u64) {
+            assert_eq!(ap_code_addr & 0xfff, 0);
+            let sipi_vec = u32::try_from(ap_code_addr >> 12).expect("SIPI vector");
+            // 16-bit real-mode code at CS:0x0000:
+            //   2e 66 83 06 10 00 01  -> add dword ptr cs:[0x0010], 1
+            //   2e 66 83 16 14 00 00  -> adc dword ptr cs:[0x0014], 0
+            //   eb f0                 -> jmp short -16
+            const AP_CODE: [u8; 16] = [
+                0x2e, 0x66, 0x83, 0x06, 0x10, 0x00, 0x01, 0x2e, 0x66, 0x83, 0x16, 0x14, 0x00, 0x00,
+                0xeb, 0xf0,
+            ];
+            self.mov_rax_imm64(ap_code_addr);
+            for (i, chunk) in AP_CODE.as_chunks::<4>().0.iter().enumerate() {
+                let word = u32::from_le_bytes(*chunk);
+                self.mov_m32_rax_disp_imm32((i * 4) as u32, word);
+            }
+            self.mov_m32_rax_disp_imm32(0x10, 0);
+            self.mov_m32_rax_disp_imm32(0x14, 0);
+
+            self.mov_rax_imm64(lapic_base);
+            self.mov_m32_rax_disp_imm32(0x310, 1 << 24);
+            self.mov_m32_rax_disp_imm32(0x300, 0x0000_4500); // INIT assert
+            self.mov_m32_rax_disp_imm32(0x310, 1 << 24);
+            self.mov_m32_rax_disp_imm32(0x300, 0x0000_4600 | sipi_vec); // SIPI
+
+            self.mov_rdx_imm64(ap_code_addr + 0x10);
+            let wait_ap = self.pos();
+            self.cmp_m64_rdx_imm8(0);
+            self.je_back(wait_ap);
+        }
     }
 
-    pub(super) fn run_queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
+    fn query_blk_irq_line() -> Option<u32> {
         let kvm = match Kvm::open() {
             Ok(kvm) => kvm,
             Err(PlatformError::Unsupported) => {
                 eprintln!("skipping Vivid KVM test: /dev/kvm is not available on this host");
-                return;
+                return None;
             }
             Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
         };
+        let probe =
+            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("probe X86_64::build");
+        Some(X86_64::irq_line(&probe.irqchip, 1).expect("block IRQ line for slot 1"))
+    }
 
-        // Query the block device's IRQ line through `X86_64::irq_line` rather than hardcoding it.
-        let blk_irq_line = {
-            let probe = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig])
-                .expect("probe X86_64::build");
-            X86_64::irq_line(&probe.irqchip, 1).expect("block IRQ line for slot 1")
+    fn init_identity_page_tables(
+        seg: &mut [u8],
+        pml4_off: usize,
+        pdpt_off: usize,
+        pd0_off: usize,
+        pd3_off: usize,
+        seg_base: u64,
+    ) {
+        const PAGE_PRESENT_RW: u64 = 0x3;
+        const PAGE_2M_RAM: u64 = 0x83; // PRESENT | RW | PSE
+        const PAGE_2M_MMIO: u64 = 0x93; // PRESENT | RW | PSE | PCD
+
+        let pdpt_addr = seg_base + pdpt_off as u64;
+        let pd0_addr = seg_base + pd0_off as u64;
+        let pd3_addr = seg_base + pd3_off as u64;
+
+        seg[pml4_off..pml4_off + 8].copy_from_slice(&(pdpt_addr | PAGE_PRESENT_RW).to_le_bytes());
+        seg[pdpt_off..pdpt_off + 8].copy_from_slice(&(pd0_addr | PAGE_PRESENT_RW).to_le_bytes());
+        seg[pdpt_off + 3 * 8..pdpt_off + 4 * 8]
+            .copy_from_slice(&(pd3_addr | PAGE_PRESENT_RW).to_le_bytes());
+        for i in 0u64..512 {
+            let entry0 = (i * (2 * 1024 * 1024)) | PAGE_2M_RAM;
+            let off0 = pd0_off + (i as usize) * 8;
+            seg[off0..off0 + 8].copy_from_slice(&entry0.to_le_bytes());
+
+            let entry3 = (0xc000_0000u64 + i * (2 * 1024 * 1024)) | PAGE_2M_MMIO;
+            let off3 = pd3_off + (i as usize) * 8;
+            seg[off3..off3 + 8].copy_from_slice(&entry3.to_le_bytes());
+        }
+    }
+
+    fn install_idt_gate(
+        seg: &mut [u8],
+        idt_off: usize,
+        idtr_off: usize,
+        idt_addr: u64,
+        vector: u8,
+        isr_addr: u64,
+    ) {
+        let idt_entry_off = idt_off + usize::from(vector) * 16;
+        seg[idt_entry_off..idt_entry_off + 2].copy_from_slice(&(isr_addr as u16).to_le_bytes());
+        seg[idt_entry_off + 2..idt_entry_off + 4].copy_from_slice(&0x0010u16.to_le_bytes());
+        seg[idt_entry_off + 4] = 0;
+        seg[idt_entry_off + 5] = 0x8e; // Present | DPL=0 | 64-bit Interrupt Gate
+        seg[idt_entry_off + 6..idt_entry_off + 8]
+            .copy_from_slice(&((isr_addr >> 16) as u16).to_le_bytes());
+        seg[idt_entry_off + 8..idt_entry_off + 12]
+            .copy_from_slice(&((isr_addr >> 32) as u32).to_le_bytes());
+
+        seg[idtr_off..idtr_off + 2].copy_from_slice(&((256 * 16 - 1) as u16).to_le_bytes());
+        seg[idtr_off + 2..idtr_off + 10].copy_from_slice(&idt_addr.to_le_bytes());
+    }
+
+    fn write_vq_desc(
+        seg: &mut [u8],
+        desc_off: usize,
+        index: usize,
+        addr: u64,
+        len: u32,
+        flags: u16,
+        next: u16,
+    ) {
+        let off = desc_off + index * 16;
+        seg[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+        seg[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+        seg[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
+        seg[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+    }
+
+    pub(super) fn run_queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
+        let Some(blk_irq_line) = query_blk_irq_line() else {
+            return;
         };
-        drop(kvm);
 
         let blk_base = virtio_mmio_addr(1)
             .expect("virtio-mmio address for block slot 1")
@@ -3439,9 +3670,6 @@ mod x86_64_machine_tests {
         const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
         const ISR_ADDR: u64 = SEG_BASE + ISR_OFF as u64;
         const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
-        const PDPT_ADDR: u64 = SEG_BASE + PDPT_OFF as u64;
-        const PD0_ADDR: u64 = SEG_BASE + PD0_OFF as u64;
-        const PD3_ADDR: u64 = SEG_BASE + PD3_OFF as u64;
         const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
         const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
         const IRQ_FLAG_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
@@ -3454,59 +3682,43 @@ mod x86_64_machine_tests {
         const BLK_DATA_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64 + 0x200;
 
         const IRQ_VECTOR: u8 = 0x40;
-        const PAGE_PRESENT_RW: u64 = 0x3;
-        const PAGE_2M_RAM: u64 = 0x83; // PRESENT | RW | PSE
-        const PAGE_2M_MMIO: u64 = 0x93; // PRESENT | RW | PSE | PCD
 
         let mut seg = vec![0u8; SEG_LEN];
 
         // 1. Page tables: identity-map 0..1 GiB (RAM) and 3..4 GiB (virtio-mmio, IOAPIC, LAPIC).
-        seg[PML4_OFF..PML4_OFF + 8].copy_from_slice(&(PDPT_ADDR | PAGE_PRESENT_RW).to_le_bytes());
-        seg[PDPT_OFF..PDPT_OFF + 8].copy_from_slice(&(PD0_ADDR | PAGE_PRESENT_RW).to_le_bytes());
-        seg[PDPT_OFF + 3 * 8..PDPT_OFF + 4 * 8]
-            .copy_from_slice(&(PD3_ADDR | PAGE_PRESENT_RW).to_le_bytes());
-        for i in 0u64..512 {
-            let entry0 = (i * (2 * 1024 * 1024)) | PAGE_2M_RAM;
-            let off0 = PD0_OFF + (i as usize) * 8;
-            seg[off0..off0 + 8].copy_from_slice(&entry0.to_le_bytes());
-
-            let entry3 = (0xc000_0000u64 + i * (2 * 1024 * 1024)) | PAGE_2M_MMIO;
-            let off3 = PD3_OFF + (i as usize) * 8;
-            seg[off3..off3 + 8].copy_from_slice(&entry3.to_le_bytes());
-        }
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
 
         // 2. 64-bit IDT entry for `IRQ_VECTOR` using Vivid's 64-bit code selector (0x10).
-        let idt_entry_off = IDT_OFF + usize::from(IRQ_VECTOR) * 16;
-        seg[idt_entry_off..idt_entry_off + 2].copy_from_slice(&(ISR_ADDR as u16).to_le_bytes());
-        seg[idt_entry_off + 2..idt_entry_off + 4].copy_from_slice(&0x0010u16.to_le_bytes());
-        seg[idt_entry_off + 4] = 0; // IST = 0
-        seg[idt_entry_off + 5] = 0x8e; // Present | DPL=0 | 64-bit Interrupt Gate
-        seg[idt_entry_off + 6..idt_entry_off + 8]
-            .copy_from_slice(&((ISR_ADDR >> 16) as u16).to_le_bytes());
-        seg[idt_entry_off + 8..idt_entry_off + 12]
-            .copy_from_slice(&((ISR_ADDR >> 32) as u32).to_le_bytes());
-
-        // IDTR descriptor: 2-byte limit + 8-byte base.
-        seg[DATA_OFF..DATA_OFF + 2].copy_from_slice(&((256 * 16 - 1) as u16).to_le_bytes());
-        seg[DATA_OFF + 2..DATA_OFF + 10].copy_from_slice(&IDT_ADDR.to_le_bytes());
+        install_idt_gate(&mut seg, IDT_OFF, DATA_OFF, IDT_ADDR, IRQ_VECTOR, ISR_ADDR);
 
         // 3. Virtqueue 0 descriptor table + pre-published available ring entry for a sector-0 read.
-        let mut put_desc = |index: usize, addr: u64, len: u32, flags: u16, next: u16| {
-            let off = VQ_DESC_OFF + index * 16;
-            seg[off..off + 8].copy_from_slice(&addr.to_le_bytes());
-            seg[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
-            seg[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
-            seg[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
-        };
-        put_desc(0, BLK_REQ_ADDR, 16, VIRTQ_DESC_F_NEXT, 1);
-        put_desc(
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
+            0,
+            BLK_REQ_ADDR,
+            16,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
             1,
             BLK_DATA_ADDR,
             512,
             VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
             2,
         );
-        put_desc(2, BLK_STATUS_ADDR, 1, VIRTQ_DESC_F_WRITE, 0);
+        write_vq_desc(
+            &mut seg,
+            VQ_DESC_OFF,
+            2,
+            BLK_STATUS_ADDR,
+            1,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
 
         // avail.flags = 0, avail.idx = 1, avail.ring[0] = 0.
         seg[VQ_AVAIL_OFF + 2..VQ_AVAIL_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
@@ -3548,57 +3760,15 @@ mod x86_64_machine_tests {
 
         // 5. Main guest code at `CODE_ADDR`.
         let mut code = Asm64::new();
-        // Switch CR3 to our 4-GiB-capable page tables and load our IDT.
-        code.mov_rax_imm64(PML4_ADDR);
-        code.mov_cr3_rax();
-        code.mov_rax_imm64(IDTR_ADDR);
-        code.lidt_rax();
-
-        // Mask master and slave 8259 PICs so only IOAPIC/LAPIC delivers interrupts.
-        code.mov_al_imm8(0xff);
-        code.out_imm8_al(0x21);
-        code.out_imm8_al(0xa1);
-
-        // Enable Local APIC (SVR = 0x1ff, TPR = 0).
-        code.mov_rax_imm64(lapic_base);
-        code.mov_m32_rax_disp_imm32(0xf0, 0x1ff);
-        code.mov_m32_rax_disp_imm32(0x80, 0);
-
-        // Route block device's GSI (`blk_irq_line`) in IOAPIC to `IRQ_VECTOR` on APIC ID 0.
-        let redtbl_lo = 0x10 + 2 * blk_irq_line;
-        let redtbl_hi = redtbl_lo + 1;
-        code.mov_rax_imm64(ioapic_base);
-        code.mov_m32_rax_disp_imm32(0x00, redtbl_hi);
-        code.mov_m32_rax_disp_imm32(0x10, 0);
-        code.mov_m32_rax_disp_imm32(0x00, redtbl_lo);
-        code.mov_m32_rax_disp_imm32(0x10, u32::from(IRQ_VECTOR));
-
-        // Bring up virtio-blk through its virtio-mmio registers.
-        code.mov_rax_imm64(blk_base);
-        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE);
-        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 1);
-        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 1); // VIRTIO_F_VERSION_1
-        code.mov_m32_rax_disp_imm32(
-            REG_STATUS as u32,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        code.emit_apic_and_ioapic_setup(
+            PML4_ADDR,
+            IDTR_ADDR,
+            lapic_base,
+            ioapic_base,
+            blk_irq_line,
+            IRQ_VECTOR,
         );
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_SEL as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_NUM as u32, 8);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_LOW as u32, VQ_DESC_ADDR as u32);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_HIGH as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_LOW as u32, VQ_AVAIL_ADDR as u32);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_HIGH as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_LOW as u32, VQ_USED_ADDR as u32);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_HIGH as u32, 0);
-        code.mov_m32_rax_disp_imm32(REG_QUEUE_READY as u32, 1);
-        code.mov_m32_rax_disp_imm32(
-            REG_STATUS as u32,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
-        );
+        code.emit_virtio_blk_bringup(blk_base, 8, VQ_DESC_ADDR, VQ_AVAIL_ADDR, VQ_USED_ADDR);
 
         // 4-byte write to `REG_QUEUE_NOTIFY` — intercepted by `ioeventfd` with no vCPU exit.
         code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
@@ -3654,9 +3824,7 @@ mod x86_64_machine_tests {
         let reset_pos = code.pos();
         code.patch(jmp_reset, reset_pos);
         code.patch(jmp_reset2, reset_pos);
-        code.mov_al_imm8(0xfe);
-        code.out_imm8_al(0x64);
-        code.push(&[0xf4]); // hlt
+        code.emit_kbd_reset();
         assert!(code.0.len() <= 0x1000);
         seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
 
@@ -3672,7 +3840,8 @@ mod x86_64_machine_tests {
         );
 
         let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
-        let block = Block::new(backend, true, 64).expect("Block::new");
+        let block =
+            Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, 64).expect("Block::new");
         let console = Console::new(4096, 4096).expect("Console::new");
 
         let deadline = Instant::now() + FAULT_DEADLINE;
@@ -3750,7 +3919,8 @@ mod x86_64_machine_tests {
         {
             let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot");
             let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
-            let block = Block::new(backend, false, 256).expect("Block::new");
+            let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
+                .expect("Block::new");
             let console = Console::new(64 * 1024, 4096).expect("Console::new");
             let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
@@ -3797,7 +3967,8 @@ mod x86_64_machine_tests {
         {
             let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot-reboot");
             let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
-            let block = Block::new(backend, false, 256).expect("Block::new");
+            let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256)
+                .expect("Block::new");
             let console = Console::new(64 * 1024, 4096).expect("Console::new");
             let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
@@ -3850,7 +4021,8 @@ mod x86_64_machine_tests {
 
         let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "smp4");
         let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
-        let block = Block::new(backend, false, 256).expect("Block::new");
+        let block =
+            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
         let console = Console::new(64 * 1024, 4096).expect("Console::new");
         let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
 
@@ -4079,6 +4251,648 @@ mod x86_64_machine_tests {
             assert_eq!(err, Error::ElfArithmeticOverflow);
         }
     }
+
+    struct HoldGate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl HoldGate {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn enter_and_wait(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = true;
+            self.cv.notify_all();
+            while !st.1 {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        fn wait_entered(&self, deadline: Instant) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, timeout) = self
+                    .cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout.timed_out() {
+                    return st.0;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct ReleaseGatesOnDrop(Vec<Arc<HoldGate>>);
+
+    impl Drop for ReleaseGatesOnDrop {
+        fn drop(&mut self) {
+            for gate in &self.0 {
+                gate.release();
+            }
+        }
+    }
+
+    struct HoldBlockBackend {
+        disk: Vec<u8>,
+        read_counts: Arc<Vec<AtomicUsize>>,
+        hold_first: Arc<HoldGate>,
+        hold_post_budget: Arc<HoldGate>,
+        post_budget_offset: u64,
+    }
+
+    impl BlockBackend for HoldBlockBackend {
+        fn len(&self) -> u64 {
+            self.disk.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if offset == 0 {
+                self.hold_first.enter_and_wait();
+            } else if offset == self.post_budget_offset {
+                self.hold_post_budget.enter_and_wait();
+            }
+            let sector = (offset / 512) as usize;
+            if let Some(counter) = self.read_counts.get(sector) {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            let off = offset as usize;
+            buf.copy_from_slice(&self.disk[off..off + buf.len()]);
+            Ok(())
+        }
+
+        fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("read-only test backend"))
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn read_guest_u64(machine: &X86_64Machine, addr: u64) -> u64 {
+        let mut buf = [0u8; 8];
+        machine
+            .read_guest_memory(GuestAddress(addr), &mut buf)
+            .expect("read_guest_memory u64");
+        u64::from_le_bytes(buf)
+    }
+
+    fn read_guest_u16(machine: &X86_64Machine, addr: u64) -> u16 {
+        let mut buf = [0u8; 2];
+        machine
+            .read_guest_memory(GuestAddress(addr), &mut buf)
+            .expect("read_guest_memory u16");
+        u16::from_le_bytes(buf)
+    }
+
+    fn build_two_vcpu_spinner_elf(bsp_counter_addr: u64, ap_code_addr: u64) -> Vec<u8> {
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x6000;
+        const CODE_OFF: usize = 0x0000;
+        const PML4_OFF: usize = 0x1000;
+        const PDPT_OFF: usize = 0x2000;
+        const PD0_OFF: usize = 0x3000;
+        const PD3_OFF: usize = 0x4000;
+
+        let mut seg = vec![0u8; SEG_LEN];
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
+
+        let lapic_base = u64::from(LAPIC_ADDR);
+        let mut code = Asm64::new();
+        code.mov_rax_imm64(SEG_BASE + PML4_OFF as u64);
+        code.mov_cr3_rax();
+        code.mov_rax_imm64(lapic_base);
+        code.mov_m32_rax_disp_imm32(0xf0, 0x1ff);
+        code.emit_start_ap1_counter(lapic_base, ap_code_addr);
+
+        code.mov_rax_imm64(bsp_counter_addr);
+        let spin = code.pos();
+        code.inc_m64_rax();
+        code.jmp_back(spin);
+        assert!(code.0.len() <= 0x1000);
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        build_elf64(
+            SEG_BASE + CODE_OFF as u64,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        )
+    }
+
+    pub(super) fn run_pause_stops_every_vcpu_and_device_and_resume_continues() {
+        let Some(blk_irq_line) = query_blk_irq_line() else {
+            return;
+        };
+
+        let blk_base = virtio_mmio_addr(1)
+            .expect("virtio-mmio address for block slot 1")
+            .raw();
+        let ioapic_base = u64::from(IOAPIC_ADDR);
+        let lapic_base = u64::from(LAPIC_ADDR);
+
+        const TOTAL_REQS: usize = MAX_REQUESTS_PER_NOTIFY + 4;
+        const Q_SIZE: u16 = 64;
+        const SENTINEL: u8 = 0xa5;
+        const IRQ_VECTOR: u8 = 0x40;
+
+        const AP_CODE_ADDR: u64 = 0x1_0000;
+        const AP_COUNTER_ADDR: u64 = AP_CODE_ADDR + 0x10;
+
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x1_0000;
+        const CODE_OFF: usize = 0x0000;
+        const ISR_OFF: usize = 0x1000;
+        const PML4_OFF: usize = 0x2000;
+        const PDPT_OFF: usize = 0x3000;
+        const PD0_OFF: usize = 0x4000;
+        const PD3_OFF: usize = 0x5000;
+        const IDT_OFF: usize = 0x6000;
+        const DATA_OFF: usize = 0x7000;
+        const VQ_DESC_OFF: usize = 0x8000;
+        const VQ_AVAIL_OFF: usize = 0x9000;
+        const VQ_USED_OFF: usize = 0xa000;
+        const BLK_HDRS_OFF: usize = 0xb000;
+        const BLK_STATUS_OFF: usize = 0xc000;
+        const BLK_DATA_OFF: usize = 0xd000;
+
+        const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
+        const ISR_ADDR: u64 = SEG_BASE + ISR_OFF as u64;
+        const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
+        const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
+        const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
+        const BSP_COUNTER_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
+        const COMPLETIONS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x18;
+        const IRQ_COUNT_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x20;
+        const LAST_USED_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x28;
+        const VQ_DESC_ADDR: u64 = SEG_BASE + VQ_DESC_OFF as u64;
+        const VQ_AVAIL_ADDR: u64 = SEG_BASE + VQ_AVAIL_OFF as u64;
+        const VQ_USED_ADDR: u64 = SEG_BASE + VQ_USED_OFF as u64;
+        const BLK_HDRS_ADDR: u64 = SEG_BASE + BLK_HDRS_OFF as u64;
+        const BLK_STATUS_ADDR: u64 = SEG_BASE + BLK_STATUS_OFF as u64;
+        const BLK_DATA_ADDR: u64 = SEG_BASE + BLK_DATA_OFF as u64;
+
+        let mut disk = vec![0u8; TOTAL_REQS * 512];
+        for sec in 0..TOTAL_REQS {
+            for b in 0..512 {
+                disk[sec * 512 + b] = ((sec * 29 + b * 7 + 1) & 0xff) as u8;
+            }
+        }
+
+        let mut seg = vec![0u8; SEG_LEN];
+        init_identity_page_tables(&mut seg, PML4_OFF, PDPT_OFF, PD0_OFF, PD3_OFF, SEG_BASE);
+        install_idt_gate(&mut seg, IDT_OFF, DATA_OFF, IDT_ADDR, IRQ_VECTOR, ISR_ADDR);
+
+        // Pre-publish TOTAL_REQS block read requests (3 descriptors per request).
+        for i in 0..TOTAL_REQS {
+            let d = i * 3;
+            let hdr_off = BLK_HDRS_OFF + i * 16;
+            let st_off = BLK_STATUS_OFF + i;
+            let data_off = BLK_DATA_OFF + i * 512;
+
+            seg[hdr_off..hdr_off + 16].copy_from_slice(&encode_blk_hdr(VIRTIO_BLK_T_IN, i as u64));
+            seg[st_off] = 0xff;
+            seg[data_off..data_off + 512].fill(SENTINEL);
+
+            write_vq_desc(
+                &mut seg,
+                VQ_DESC_OFF,
+                d,
+                BLK_HDRS_ADDR + (i as u64) * 16,
+                16,
+                VIRTQ_DESC_F_NEXT,
+                (d + 1) as u16,
+            );
+            write_vq_desc(
+                &mut seg,
+                VQ_DESC_OFF,
+                d + 1,
+                BLK_DATA_ADDR + (i as u64) * 512,
+                512,
+                VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                (d + 2) as u16,
+            );
+            write_vq_desc(
+                &mut seg,
+                VQ_DESC_OFF,
+                d + 2,
+                BLK_STATUS_ADDR + (i as u64),
+                1,
+                VIRTQ_DESC_F_WRITE,
+                0,
+            );
+            let avail_slot_off = VQ_AVAIL_OFF + 4 + i * 2;
+            seg[avail_slot_off..avail_slot_off + 2].copy_from_slice(&(d as u16).to_le_bytes());
+        }
+        seg[VQ_AVAIL_OFF + 2..VQ_AVAIL_OFF + 4].copy_from_slice(&(TOTAL_REQS as u16).to_le_bytes());
+
+        // Interrupt handler: ACK virtio IRQ, count new used-ring completions, send LAPIC EOI.
+        let mut isr = Asm64::new();
+        isr.push(&[0x50, 0x53, 0x51, 0x52]); // push rax; push rbx; push rcx; push rdx
+        isr.mov_rcx_imm64(blk_base);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        isr.mov_rcx_imm64(VQ_USED_ADDR + 2);
+        isr.mov_ax_m16_rcx();
+        isr.mov_rdx_imm64(LAST_USED_ADDR);
+        isr.mov_bx_m16_rdx();
+        isr.mov_m16_rdx_ax();
+        isr.sub_ax_bx();
+        isr.movzx_rax_ax();
+        isr.mov_rdx_imm64(COMPLETIONS_ADDR);
+        isr.add_m64_rdx_rax();
+        isr.mov_rdx_imm64(IRQ_COUNT_ADDR);
+        isr.inc_m64_rdx();
+        isr.mov_rax_imm64(lapic_base);
+        isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        isr.push(&[0x5a, 0x59, 0x5b, 0x58, 0x48, 0xcf]); // pop rdx; pop rcx; pop rbx; pop rax; iretq
+        assert!(isr.0.len() <= 0x1000);
+        seg[ISR_OFF..ISR_OFF + isr.0.len()].copy_from_slice(&isr.0);
+
+        // Main BSP guest code: bring up APIC/IOAPIC, start AP (vCPU 1), bring up virtio-blk,
+        // enable interrupts, ring QueueNotify, spin incrementing BSP_COUNTER until all
+        // TOTAL_REQS completions have been observed by the ISR, then reset.
+        let mut code = Asm64::new();
+        code.emit_apic_and_ioapic_setup(
+            PML4_ADDR,
+            IDTR_ADDR,
+            lapic_base,
+            ioapic_base,
+            blk_irq_line,
+            IRQ_VECTOR,
+        );
+        code.emit_start_ap1_counter(lapic_base, AP_CODE_ADDR);
+        code.emit_virtio_blk_bringup(
+            blk_base,
+            u32::from(Q_SIZE),
+            VQ_DESC_ADDR,
+            VQ_AVAIL_ADDR,
+            VQ_USED_ADDR,
+        );
+        code.push(&[0xfb]); // sti
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+        code.mov_rax_imm64(BSP_COUNTER_ADDR);
+        code.mov_rdx_imm64(COMPLETIONS_ADDR);
+        let spin_loop = code.pos();
+        code.inc_m64_rax();
+        code.cmp_m64_rdx_imm8(TOTAL_REQS as u8);
+        code.jb_back(spin_loop);
+        code.inc_m64_rax();
+        code.emit_kbd_reset();
+        assert!(code.0.len() <= 0x1000);
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        let elf = build_elf64(
+            CODE_ADDR,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        );
+
+        let hold_first = Arc::new(HoldGate::new());
+        let hold_post_budget = Arc::new(HoldGate::new());
+        let read_counts = Arc::new(
+            (0..TOTAL_REQS)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>(),
+        );
+
+        let backend = HoldBlockBackend {
+            disk: disk.clone(),
+            read_counts: Arc::clone(&read_counts),
+            hold_first: Arc::clone(&hold_first),
+            hold_post_budget: Arc::clone(&hold_post_budget),
+            post_budget_offset: (MAX_REQUESTS_PER_NOTIFY as u64) * 512,
+        };
+        let block = Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, Q_SIZE)
+            .expect("Block::new");
+        let console = Console::new(4096, 4096).expect("Console::new");
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 2,
+                extra_cmdline: String::new(),
+                console,
+                root_disk: Some(block),
+                output_capacity: 0,
+            },
+            &mut Cursor::new(elf),
+        )
+        .expect("start 2-vCPU pause/resume guest");
+        // Declared after `machine` so unwinding drops the release guard first and unblocks
+        // any held backend read before `machine`'s Drop joins the device thread.
+        let _release_guard =
+            ReleaseGatesOnDrop(vec![Arc::clone(&hold_first), Arc::clone(&hold_post_budget)]);
+
+        // 1. Wait until sector 0 is deterministically in flight and both vCPUs are advancing.
+        assert!(
+            hold_first.wait_entered(deadline),
+            "held block request did not enter backend before deadline"
+        );
+        while read_guest_u64(&machine, BSP_COUNTER_ADDR) == 0
+            || read_guest_u64(&machine, AP_COUNTER_ADDR) == 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "both vCPUs did not advance their counters before deadline"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Save must be refused before pause.
+        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+
+        // Call `pause` on another thread while sector 0 is held; confirm it does not return
+        // until sector 0 is released.
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let pause_handle = s.spawn(|| {
+                let res = machine.pause();
+                let _ = done_tx.send(res);
+            });
+
+            assert!(
+                matches!(
+                    done_rx.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "pause must not return while an in-flight block request is still held"
+            );
+
+            hold_first.release();
+            let pause_res = done_rx
+                .recv_timeout(FAULT_DEADLINE)
+                .expect("pause did not return after releasing held block request");
+            assert_eq!(pause_res, Ok(()));
+            pause_handle.join().expect("pause thread join");
+        });
+
+        assert!(machine.is_paused());
+        // Pausing an already-paused machine is a no-op.
+        assert_eq!(machine.pause(), Ok(()));
+
+        // 2. While paused, take 4 samples over 150 ms: counters, used.idx, exit_counters, and
+        // unstarted request buffers must not change.
+        let paused_bsp = read_guest_u64(&machine, BSP_COUNTER_ADDR);
+        let paused_ap = read_guest_u64(&machine, AP_COUNTER_ADDR);
+        let paused_used = read_guest_u16(&machine, VQ_USED_ADDR + 2);
+        let paused_completions = read_guest_u64(&machine, COMPLETIONS_ADDR);
+        let paused_exits = machine.exit_counters();
+
+        assert_eq!(
+            usize::from(paused_used),
+            MAX_REQUESTS_PER_NOTIFY,
+            "first budgeted pass must have completed before pause returned"
+        );
+        // Requests 0..MAX_REQUESTS_PER_NOTIFY completed into guest RAM.
+        for i in 0..MAX_REQUESTS_PER_NOTIFY {
+            let mut st = [0u8; 1];
+            machine
+                .read_guest_memory(GuestAddress(BLK_STATUS_ADDR + i as u64), &mut st)
+                .expect("read completed status");
+            assert_eq!(st[0], VIRTIO_BLK_S_OK, "request {i} status");
+            let mut got = [0u8; 512];
+            machine
+                .read_guest_memory(GuestAddress(BLK_DATA_ADDR + (i as u64) * 512), &mut got)
+                .expect("read completed data");
+            assert_eq!(
+                got.as_slice(),
+                &disk[i * 512..(i + 1) * 512],
+                "request {i} data"
+            );
+        }
+
+        let expected_untouched = [SENTINEL; 512];
+        for sample in 0..4 {
+            if sample > 0 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                read_guest_u64(&machine, BSP_COUNTER_ADDR),
+                paused_bsp,
+                "BSP counter changed while paused (sample {sample})"
+            );
+            assert_eq!(
+                read_guest_u64(&machine, AP_COUNTER_ADDR),
+                paused_ap,
+                "AP counter changed while paused (sample {sample})"
+            );
+            assert_eq!(
+                read_guest_u16(&machine, VQ_USED_ADDR + 2),
+                paused_used,
+                "used.idx changed while paused (sample {sample})"
+            );
+            assert_eq!(
+                read_guest_u64(&machine, COMPLETIONS_ADDR),
+                paused_completions,
+                "guest completions changed while paused (sample {sample})"
+            );
+            assert_eq!(
+                machine.exit_counters(),
+                paused_exits,
+                "exit_counters changed while paused (sample {sample})"
+            );
+            for i in MAX_REQUESTS_PER_NOTIFY..TOTAL_REQS {
+                let mut st = [0u8; 1];
+                machine
+                    .read_guest_memory(GuestAddress(BLK_STATUS_ADDR + i as u64), &mut st)
+                    .expect("read unstarted status");
+                assert_eq!(
+                    st[0], 0xff,
+                    "unstarted request {i} status changed while paused (sample {sample})"
+                );
+                let mut buf = [0u8; 512];
+                machine
+                    .read_guest_memory(GuestAddress(BLK_DATA_ADDR + (i as u64) * 512), &mut buf)
+                    .expect("read unstarted buffer");
+                assert_eq!(
+                    buf, expected_untouched,
+                    "unstarted request {i} buffer changed while paused (sample {sample})"
+                );
+            }
+        }
+
+        // `wait_exit` deadline returns `None` promptly while paused without ending the machine.
+        assert_eq!(
+            machine.wait_exit(Instant::now() + Duration::from_millis(25)),
+            None
+        );
+        assert!(machine.is_paused());
+
+        // 3. Saving ISA state succeeds while paused and returns a non-empty blob.
+        let blob = machine
+            .save_isa_state()
+            .expect("save_isa_state must succeed while paused");
+        assert!(!blob.is_empty(), "saved ISA state blob must be non-empty");
+
+        // 4. Resume: notification kept in the block notify EventFd starts pass 2 without a
+        // further guest QueueNotify; save is refused after resume; both counters advance;
+        // every request completes exactly once; guest resets cleanly.
+        machine.resume();
+        assert!(!machine.is_paused());
+        // Resuming a non-paused machine is a no-op.
+        machine.resume();
+
+        let resume_deadline = Instant::now() + FAULT_DEADLINE;
+        assert!(
+            hold_post_budget.wait_entered(resume_deadline),
+            "post-budget block request was not serviced after resume without another QueueNotify"
+        );
+        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+
+        // AP makes no MMIO accesses so it advances even while the block transport lock is held
+        // by `hold_post_budget`. BSP may be waiting on the block transport lock inside its ISR
+        // (`REG_INTERRUPT_STATUS`), so release `hold_post_budget` before checking BSP's counter.
+        while read_guest_u64(&machine, AP_COUNTER_ADDR) <= paused_ap {
+            assert!(
+                Instant::now() < resume_deadline,
+                "AP vCPU did not advance after resume"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        hold_post_budget.release();
+        let exit = machine.wait_exit(Instant::now() + FAULT_DEADLINE);
+        assert_eq!(exit, Some(MachineExit::Reset));
+        assert!(
+            read_guest_u64(&machine, BSP_COUNTER_ADDR) > paused_bsp,
+            "BSP vCPU did not advance after resume"
+        );
+        assert!(
+            read_guest_u64(&machine, AP_COUNTER_ADDR) > paused_ap,
+            "AP vCPU did not advance after resume"
+        );
+
+        assert_eq!(
+            usize::from(read_guest_u16(&machine, VQ_USED_ADDR + 2)),
+            TOTAL_REQS
+        );
+        assert_eq!(
+            read_guest_u64(&machine, COMPLETIONS_ADDR),
+            TOTAL_REQS as u64
+        );
+        assert!(read_guest_u64(&machine, IRQ_COUNT_ADDR) >= 1);
+        for i in 0..TOTAL_REQS {
+            let mut st = [0u8; 1];
+            machine
+                .read_guest_memory(GuestAddress(BLK_STATUS_ADDR + i as u64), &mut st)
+                .expect("read final status");
+            assert_eq!(st[0], VIRTIO_BLK_S_OK, "final status for request {i}");
+            let mut got = [0u8; 512];
+            machine
+                .read_guest_memory(GuestAddress(BLK_DATA_ADDR + (i as u64) * 512), &mut got)
+                .expect("read final data");
+            assert_eq!(
+                got.as_slice(),
+                &disk[i * 512..(i + 1) * 512],
+                "final data for request {i}"
+            );
+            assert_eq!(
+                read_counts[i].load(Ordering::Acquire),
+                1,
+                "request {i} must complete exactly once"
+            );
+        }
+        assert_eq!(machine.exit_counters().queue_notify_exits, 0);
+        assert_eq!(machine.pause(), Err(Error::MachineEnded));
+        assert_eq!(machine.save_isa_state(), Err(Error::NotPaused));
+
+        // 5. Separately: pause then `stop`, and pause then `drop`, both return promptly.
+        const SPIN_BSP_COUNTER: u64 = 0x20_5000;
+        let spin_elf = build_two_vcpu_spinner_elf(SPIN_BSP_COUNTER, AP_CODE_ADDR);
+
+        {
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let mut m = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 2,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(spin_elf.clone()),
+            )
+            .expect("start spinner for pause+stop");
+            let d = Instant::now() + FAULT_DEADLINE;
+            while read_guest_u64(&m, SPIN_BSP_COUNTER) == 0
+                || read_guest_u64(&m, AP_COUNTER_ADDR) == 0
+            {
+                assert!(Instant::now() < d, "spinner counters did not advance");
+                thread::sleep(Duration::from_millis(1));
+            }
+            m.pause().expect("pause spinner before stop");
+            assert!(m.is_paused());
+            let t0 = Instant::now();
+            assert_eq!(m.stop(), MachineExit::Stopped);
+            assert!(
+                t0.elapsed() < FAULT_DEADLINE,
+                "stop while paused took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        {
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let mut m = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 2,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(spin_elf),
+            )
+            .expect("start spinner for pause+drop");
+            let d = Instant::now() + FAULT_DEADLINE;
+            while read_guest_u64(&m, SPIN_BSP_COUNTER) == 0
+                || read_guest_u64(&m, AP_COUNTER_ADDR) == 0
+            {
+                assert!(Instant::now() < d, "spinner counters did not advance");
+                thread::sleep(Duration::from_millis(1));
+            }
+            m.pause().expect("pause spinner before drop");
+            assert!(m.is_paused());
+            let t0 = Instant::now();
+            drop(m);
+            assert!(
+                t0.elapsed() < FAULT_DEADLINE,
+                "drop while paused took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }
 
 /// The pinned guest kernel boots from an uncompressed image to user space on the virtio console,
@@ -4131,9 +4945,11 @@ fn fatal_guest_exit_and_malformed_kernel_image_end_with_an_error() {
 /// as the machine is paused, and the machine can be saved. Resume continues the guest with nothing
 /// lost: every request that was in flight completes exactly once.
 #[test]
-#[ignore = "acceptance: V0 pause and resume"]
 fn pause_stops_every_vcpu_and_device_and_resume_continues() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid pause/resume test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_pause_stops_every_vcpu_and_device_and_resume_continues();
 }
 
 /// A process in the guest holding a value in memory and a file open at an offset continues after

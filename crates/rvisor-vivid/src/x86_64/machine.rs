@@ -14,15 +14,15 @@ use rvisor_kernel_platform::kvm::x86_64::{
 };
 use rvisor_kernel_platform::{
     BackingRegistry, EventFd, GuestRam, Kicker, Kvm, LinuxHost, Machine, MachineArch, SystemEvent,
-    VmExit,
+    VcpuFd, VmExit,
 };
 
-use crate::block::{Block, FileBlockBackend, VIRTIO_BLK_F_RO};
+use crate::block::{Block, BlockBackend, VIRTIO_BLK_F_RO};
 use crate::console::{Console, ConsoleHandle};
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
 use crate::loader::{EM_X86_64, load_elf_kernel};
-use crate::mem::GuestMemory;
+use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY};
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
@@ -38,6 +38,10 @@ const KBD_CMD_RESET: u8 = 0xfe;
 // Bounded per-exit drain iterations for the virtio console output ring.
 const CONSOLE_DRAIN_CHUNK: usize = 4096;
 const CONSOLE_DRAIN_MAX_PASSES: usize = 512;
+
+// Upper bound on split-access exits KVM can produce while finishing one
+// in-progress x86-64 instruction inside `VcpuFd::settle`.
+const MAX_SETTLE_EXITS: usize = 512;
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -220,7 +224,7 @@ pub struct MachineConfig {
     /// Primary virtio console device and its host-side handle.
     pub console: (Console, ConsoleHandle),
     /// Optional virtio block device attached as the root disk (`/dev/vda`).
-    pub root_disk: Option<Block<FileBlockBackend>>,
+    pub root_disk: Option<Block<Box<dyn BlockBackend>>>,
     /// Maximum bytes retained in each captured console output buffer.
     ///
     /// A value of `0` selects [`DEFAULT_OUTPUT_CAPACITY`] (256 KiB).
@@ -392,17 +396,164 @@ impl Serial8250 {
     }
 }
 
-struct EndState {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lifecycle {
+    Running,
+    Paused,
+    Ended,
+}
+
+enum BeginPause {
+    Started,
+    AlreadyPaused,
+    Ended,
+}
+
+struct RunState {
+    lifecycle: Lifecycle,
+    parked: usize,
+    total_threads: usize,
     result: Option<MachineExit>,
+}
+
+struct RunControl {
+    stop_flag: AtomicBool,
+    pause_flag: AtomicBool,
+    lock: Mutex<RunState>,
+    cv: Condvar,
+}
+
+impl RunControl {
+    fn new(total_threads: usize) -> Self {
+        Self {
+            stop_flag: AtomicBool::new(false),
+            pause_flag: AtomicBool::new(false),
+            lock: Mutex::new(RunState {
+                lifecycle: Lifecycle::Running,
+                parked: 0,
+                total_threads,
+                result: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn is_pause_requested(&self) -> bool {
+        self.pause_flag.load(Ordering::SeqCst)
+    }
+
+    fn is_paused(&self) -> bool {
+        lock_unpoison(&self.lock).lifecycle == Lifecycle::Paused
+    }
+
+    fn begin_pause(&self) -> BeginPause {
+        let mut st = lock_unpoison(&self.lock);
+        match st.lifecycle {
+            Lifecycle::Running => {
+                st.lifecycle = Lifecycle::Paused;
+                self.pause_flag.store(true, Ordering::SeqCst);
+                BeginPause::Started
+            }
+            Lifecycle::Paused => BeginPause::AlreadyPaused,
+            Lifecycle::Ended => BeginPause::Ended,
+        }
+    }
+
+    fn wait_all_parked(&self) -> Result<(), Error> {
+        let mut st = lock_unpoison(&self.lock);
+        while st.lifecycle == Lifecycle::Paused && st.parked < st.total_threads {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        if st.lifecycle == Lifecycle::Ended {
+            return Err(Error::MachineEnded);
+        }
+        Ok(())
+    }
+
+    fn resume(&self) {
+        let mut st = lock_unpoison(&self.lock);
+        if st.lifecycle != Lifecycle::Paused {
+            return;
+        }
+        st.lifecycle = Lifecycle::Running;
+        self.pause_flag.store(false, Ordering::SeqCst);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    // Parks the calling worker thread while `lifecycle == Lifecycle::Paused`.
+    // Returns `true` if the worker should continue running, `false` if the machine ended.
+    fn park_until_resumed_or_ended(&self) -> bool {
+        let mut st = lock_unpoison(&self.lock);
+        if st.lifecycle == Lifecycle::Ended {
+            return false;
+        }
+        if st.lifecycle != Lifecycle::Paused {
+            return true;
+        }
+        st.parked += 1;
+        if st.parked == st.total_threads {
+            self.cv.notify_all();
+        }
+        while st.lifecycle == Lifecycle::Paused {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        st.parked -= 1;
+        st.lifecycle != Lifecycle::Ended
+    }
+
+    fn request_end(&self, outcome: MachineExit) -> bool {
+        let mut st = lock_unpoison(&self.lock);
+        if st.lifecycle == Lifecycle::Ended {
+            return false;
+        }
+        st.lifecycle = Lifecycle::Ended;
+        st.result = Some(outcome);
+        self.pause_flag.store(false, Ordering::SeqCst);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        drop(st);
+        self.cv.notify_all();
+        true
+    }
+
+    fn wait_exit_result(&self, deadline: Instant) -> Option<MachineExit> {
+        let mut st = lock_unpoison(&self.lock);
+        loop {
+            if let Some(res) = st.result.clone() {
+                return Some(res);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+            if timeout.timed_out() && st.result.is_none() {
+                return None;
+            }
+        }
+    }
+
+    fn recorded_exit(&self) -> Option<MachineExit> {
+        lock_unpoison(&self.lock).result.clone()
+    }
 }
 
 struct SharedState {
     cmdline: String,
-    stop_flag: AtomicBool,
+    control: RunControl,
     mmio_exits: AtomicU64,
     queue_notify_exits: AtomicU64,
-    end_lock: Mutex<EndState>,
-    end_cv: Condvar,
     console_output: ConsoleOutput,
     serial_output: ConsoleOutput,
     serial: Mutex<Serial8250>,
@@ -415,24 +566,13 @@ struct SharedState {
 
 impl SharedState {
     fn request_end(&self, outcome: MachineExit) {
-        let should_kick = {
-            let mut end = lock_unpoison(&self.end_lock);
-            if end.result.is_none() {
-                end.result = Some(outcome);
-                self.stop_flag.store(true, Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
-        };
-        if should_kick {
+        if self.control.request_end(outcome) {
             for kicker in &self.kickers {
                 kicker.kick();
             }
             for dev in &self.devices {
                 let _ = dev.notify.signal();
             }
-            self.end_cv.notify_all();
             self.console_output.notify_closed();
             self.serial_output.notify_closed();
         }
@@ -492,12 +632,24 @@ fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
         return;
     };
 
-    while !shared.stop_flag.load(Ordering::SeqCst) {
+    while !shared.control.is_stopped() {
+        if shared.control.is_pause_requested() {
+            if !shared.control.park_until_resumed_or_ended() {
+                break;
+            }
+            continue;
+        }
+
         if dev.notify.wait().is_err() {
             break;
         }
-        if shared.stop_flag.load(Ordering::SeqCst) {
+        if shared.control.is_stopped() {
             break;
+        }
+        if shared.control.is_pause_requested() {
+            // Preserve any guest notification that coalesced into `wait()`.
+            let _ = dev.notify.signal();
+            continue;
         }
 
         let more = {
@@ -523,7 +675,7 @@ fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
             more
         };
 
-        if more && !shared.stop_flag.load(Ordering::SeqCst) {
+        if more && !shared.control.is_stopped() {
             let _ = dev.notify.signal();
         }
     }
@@ -668,6 +820,84 @@ fn handle_pio(
     Ok(false)
 }
 
+fn handle_vcpu_exit(shared: &SharedState, vcpu_idx: usize, exit: VmExit) -> bool {
+    let vcpu_id = vcpu_idx as u32;
+    match exit {
+        VmExit::Interrupted => true,
+        VmExit::Mmio {
+            addr,
+            len,
+            write,
+            data,
+        } => {
+            if let Err(err) = handle_mmio(shared, vcpu_idx, addr, len, write, &data) {
+                shared.request_end(MachineExit::Error {
+                    vcpu: vcpu_id,
+                    exit: FatalExit::Platform(err),
+                });
+                return false;
+            }
+            true
+        }
+        VmExit::Pio {
+            port,
+            size,
+            write,
+            data,
+        } => match handle_pio(shared, vcpu_idx, port, size, write, &data) {
+            Ok(true) => false,
+            Ok(false) => true,
+            Err(err) => {
+                shared.request_end(MachineExit::Error {
+                    vcpu: vcpu_id,
+                    exit: FatalExit::Platform(err),
+                });
+                false
+            }
+        },
+        VmExit::SystemEvent(SystemEvent::Reset) => {
+            shared.request_end(MachineExit::Reset);
+            false
+        }
+        other => {
+            shared.request_end(MachineExit::Error {
+                vcpu: vcpu_id,
+                exit: FatalExit::VmExit(other),
+            });
+            false
+        }
+    }
+}
+
+fn settle_vcpu(shared: &SharedState, vcpu_idx: usize, vcpu: &VcpuFd) -> bool {
+    let vcpu_id = vcpu_idx as u32;
+    for _ in 0..MAX_SETTLE_EXITS {
+        if shared.control.is_stopped() {
+            return false;
+        }
+        match vcpu.settle() {
+            Ok(None) => return true,
+            Ok(Some(exit)) => {
+                if !handle_vcpu_exit(shared, vcpu_idx, exit) {
+                    return false;
+                }
+            }
+            Err(err) => {
+                shared.request_end(MachineExit::Error {
+                    vcpu: vcpu_id,
+                    exit: FatalExit::Platform(err),
+                });
+                return false;
+            }
+        }
+    }
+    shared.request_end(MachineExit::Error {
+        vcpu: vcpu_id,
+        exit: FatalExit::Platform(PlatformError::InvalidArgument),
+    });
+    false
+}
+
 fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
     let vcpu_id = vcpu_idx as u32;
     let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx) else {
@@ -678,7 +908,17 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
         return;
     };
 
-    while !shared.stop_flag.load(Ordering::SeqCst) {
+    while !shared.control.is_stopped() {
+        if shared.control.is_pause_requested() {
+            if !settle_vcpu(&shared, vcpu_idx, vcpu) {
+                break;
+            }
+            if !shared.control.park_until_resumed_or_ended() {
+                break;
+            }
+            continue;
+        }
+
         let exit = match vcpu.run() {
             Ok(exit) => exit,
             Err(err) => {
@@ -690,49 +930,8 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
             }
         };
 
-        match exit {
-            VmExit::Interrupted => {}
-            VmExit::Mmio {
-                addr,
-                len,
-                write,
-                data,
-            } => {
-                if let Err(err) = handle_mmio(&shared, vcpu_idx, addr, len, write, &data) {
-                    shared.request_end(MachineExit::Error {
-                        vcpu: vcpu_id,
-                        exit: FatalExit::Platform(err),
-                    });
-                    break;
-                }
-            }
-            VmExit::Pio {
-                port,
-                size,
-                write,
-                data,
-            } => match handle_pio(&shared, vcpu_idx, port, size, write, &data) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(err) => {
-                    shared.request_end(MachineExit::Error {
-                        vcpu: vcpu_id,
-                        exit: FatalExit::Platform(err),
-                    });
-                    break;
-                }
-            },
-            VmExit::SystemEvent(SystemEvent::Reset) => {
-                shared.request_end(MachineExit::Reset);
-                break;
-            }
-            other => {
-                shared.request_end(MachineExit::Error {
-                    vcpu: vcpu_id,
-                    exit: FatalExit::VmExit(other),
-                });
-                break;
-            }
+        if !handle_vcpu_exit(&shared, vcpu_idx, exit) {
+            break;
         }
     }
 }
@@ -933,14 +1132,13 @@ impl X86_64Machine {
             config.output_capacity
         };
         let kickers = machine.vcpus.iter().map(|v| v.kicker()).collect();
+        let total_threads = devices.len() + machine.vcpus.len();
 
         let shared = Arc::new(SharedState {
             cmdline,
-            stop_flag: AtomicBool::new(false),
+            control: RunControl::new(total_threads),
             mmio_exits: AtomicU64::new(0),
             queue_notify_exits: AtomicU64::new(0),
-            end_lock: Mutex::new(EndState { result: None }),
-            end_cv: Condvar::new(),
             console_output: ConsoleOutput::new(output_cap),
             serial_output: ConsoleOutput::new(output_cap),
             serial: Mutex::new(Serial8250::new()),
@@ -998,6 +1196,61 @@ impl X86_64Machine {
         self.shared.serial_output.wait_for(needle, deadline)
     }
 
+    /// Copies `out.len()` bytes starting at guest physical address `addr` out of guest RAM.
+    pub fn read_guest_memory(&self, addr: GuestAddress, out: &mut [u8]) -> Result<(), Error> {
+        self.shared.mem.read(addr, out)
+    }
+
+    /// Returns `true` while the machine is paused.
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.shared.control.is_paused()
+    }
+
+    /// Parks every vCPU at an instruction boundary and every device thread at a request boundary,
+    /// then flushes platform state to guest RAM.
+    ///
+    /// Pausing an already-paused machine is a no-op. Pausing a machine that has ended returns
+    /// [`Error::MachineEnded`].
+    pub fn pause(&mut self) -> Result<(), Error> {
+        match self.shared.control.begin_pause() {
+            BeginPause::AlreadyPaused => return Ok(()),
+            BeginPause::Ended => return Err(Error::MachineEnded),
+            BeginPause::Started => {}
+        }
+        for kicker in &self.shared.kickers {
+            kicker.kick();
+        }
+        for dev in &self.shared.devices {
+            let _ = dev.notify.signal();
+        }
+        self.shared.control.wait_all_parked()?;
+        if let Err(err) = X86_64::flush_to_guest_ram(&self.shared.machine) {
+            self.shared.control.resume();
+            return Err(Error::Platform(err));
+        }
+        Ok(())
+    }
+
+    /// Resumes every parked vCPU and device thread.
+    ///
+    /// Resuming a machine that is not paused is a no-op.
+    pub fn resume(&mut self) {
+        self.shared.control.resume();
+    }
+
+    /// Captures the x86-64 ISA state blob via `X86_64::save`.
+    ///
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused.
+    pub fn save_isa_state(&self) -> Result<Vec<u8>, Error> {
+        if !self.shared.control.is_paused() {
+            return Err(Error::NotPaused);
+        }
+        let mut out = Vec::new();
+        X86_64::save(&self.shared.machine, &mut out).map_err(Error::Platform)?;
+        Ok(out)
+    }
+
     fn join_threads(&mut self) {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -1009,28 +1262,9 @@ impl X86_64Machine {
     /// When the machine has ended, joins every vCPU and device thread before returning
     /// `Some(exit)`.
     pub fn wait_exit(&mut self, deadline: Instant) -> Option<MachineExit> {
-        let mut end = lock_unpoison(&self.shared.end_lock);
-        loop {
-            if let Some(res) = end.result.clone() {
-                drop(end);
-                self.join_threads();
-                return Some(res);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (guard, timeout) = self
-                .shared
-                .end_cv
-                .wait_timeout(end, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            end = guard;
-            if timeout.timed_out() && end.result.is_none() {
-                return None;
-            }
-        }
+        let res = self.shared.control.wait_exit_result(deadline)?;
+        self.join_threads();
+        Some(res)
     }
 
     /// Requests the machine to stop, kicks and joins every vCPU and device thread, and returns
@@ -1038,8 +1272,10 @@ impl X86_64Machine {
     pub fn stop(&mut self) -> MachineExit {
         self.shared.request_end(MachineExit::Stopped);
         self.join_threads();
-        let end = lock_unpoison(&self.shared.end_lock);
-        end.result.clone().unwrap_or(MachineExit::Stopped)
+        self.shared
+            .control
+            .recorded_exit()
+            .unwrap_or(MachineExit::Stopped)
     }
 }
 
@@ -1056,9 +1292,9 @@ mod tests {
 
     use super::*;
 
-    struct JoinOnDrop(Option<JoinHandle<()>>);
+    struct JoinOnDrop<T = ()>(Option<JoinHandle<T>>);
 
-    impl Drop for JoinOnDrop {
+    impl<T> Drop for JoinOnDrop<T> {
         fn drop(&mut self) {
             if let Some(h) = self.0.take() {
                 let _ = h.join();
@@ -1159,5 +1395,321 @@ mod tests {
             "console=hvc0 root=/dev/vda ro reboot=k \
              virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6"
         );
+    }
+
+    struct ControlWorkersGuard {
+        control: Arc<RunControl>,
+        notifys: Vec<Arc<EventFd>>,
+        handles: Vec<JoinHandle<()>>,
+    }
+
+    impl Drop for ControlWorkersGuard {
+        fn drop(&mut self) {
+            self.control.request_end(MachineExit::Stopped);
+            for notify in &self.notifys {
+                let _ = notify.signal();
+            }
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn run_control_pause_resume_and_idempotence() {
+        let control = Arc::new(RunControl::new(2));
+        let notify = Arc::new(EventFd::new().expect("EventFd::new"));
+        let ticks = Arc::new(AtomicU64::new(0));
+        let dev_passes = Arc::new(AtomicU64::new(0));
+
+        let c0 = Arc::clone(&control);
+        let t0 = Arc::clone(&ticks);
+        let h0 = thread::spawn(move || {
+            while !c0.is_stopped() {
+                if c0.is_pause_requested() {
+                    if !c0.park_until_resumed_or_ended() {
+                        break;
+                    }
+                    continue;
+                }
+                t0.fetch_add(1, Ordering::Relaxed);
+                thread::yield_now();
+            }
+        });
+
+        let c1 = Arc::clone(&control);
+        let n1 = Arc::clone(&notify);
+        let p1 = Arc::clone(&dev_passes);
+        let h1 = thread::spawn(move || {
+            while !c1.is_stopped() {
+                if c1.is_pause_requested() {
+                    if !c1.park_until_resumed_or_ended() {
+                        break;
+                    }
+                    continue;
+                }
+                if n1.wait().is_err() {
+                    break;
+                }
+                if c1.is_stopped() {
+                    break;
+                }
+                if c1.is_pause_requested() {
+                    let _ = n1.signal();
+                    continue;
+                }
+                p1.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+
+        let _guard = ControlWorkersGuard {
+            control: Arc::clone(&control),
+            notifys: vec![Arc::clone(&notify)],
+            handles: vec![h0, h1],
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ticks.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "worker did not advance");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Resume while running is a no-op.
+        assert!(!control.is_paused());
+        control.resume();
+        assert!(!control.is_paused());
+
+        // Pause parks both threads.
+        assert!(matches!(control.begin_pause(), BeginPause::Started));
+        notify.signal().expect("signal device");
+        assert_eq!(control.wait_all_parked(), Ok(()));
+        assert!(control.is_paused());
+
+        // Second pause while already paused is a no-op.
+        assert!(matches!(control.begin_pause(), BeginPause::AlreadyPaused));
+
+        let frozen = ticks.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(ticks.load(Ordering::Relaxed), frozen);
+        }
+
+        // Resume lets progress continue.
+        control.resume();
+        assert!(!control.is_paused());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ticks.load(Ordering::Relaxed) <= frozen {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not advance after resume"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn run_control_notification_while_parked_is_serviced_on_resume() {
+        let control = Arc::new(RunControl::new(1));
+        let notify = Arc::new(EventFd::new().expect("EventFd::new"));
+        let work_queued = Arc::new(AtomicBool::new(false));
+        let serviced = Arc::new(AtomicU64::new(0));
+
+        let c = Arc::clone(&control);
+        let n = Arc::clone(&notify);
+        let w = Arc::clone(&work_queued);
+        let s = Arc::clone(&serviced);
+        let h = thread::spawn(move || {
+            while !c.is_stopped() {
+                if c.is_pause_requested() {
+                    if !c.park_until_resumed_or_ended() {
+                        break;
+                    }
+                    continue;
+                }
+                if n.wait().is_err() {
+                    break;
+                }
+                if c.is_stopped() {
+                    break;
+                }
+                if c.is_pause_requested() {
+                    let _ = n.signal();
+                    continue;
+                }
+                if w.swap(false, Ordering::AcqRel) {
+                    s.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let _guard = ControlWorkersGuard {
+            control: Arc::clone(&control),
+            notifys: vec![Arc::clone(&notify)],
+            handles: vec![h],
+        };
+
+        // Pause the device thread.
+        assert!(matches!(control.begin_pause(), BeginPause::Started));
+        notify.signal().expect("wake device for pause");
+        assert_eq!(control.wait_all_parked(), Ok(()));
+
+        // Deliver a notification while the device thread is parked.
+        work_queued.store(true, Ordering::Release);
+        notify.signal().expect("notify while parked");
+
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                serviced.load(Ordering::Acquire),
+                0,
+                "work must not be serviced while parked"
+            );
+        }
+
+        // Resume without sending any further notification: the counter kept in `EventFd`
+        // wakes the device thread and services the queued work.
+        control.resume();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while serviced.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "notification arriving while parked was not serviced after resume"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(serviced.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn run_control_end_racing_with_pause_returns_machine_ended() {
+        let control = Arc::new(RunControl::new(2));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_end_tx, release_end_rx) = std::sync::mpsc::channel();
+
+        // Worker 0 parks normally on pause.
+        let c0 = Arc::clone(&control);
+        let h0 = thread::spawn(move || {
+            while !c0.is_stopped() {
+                if c0.is_pause_requested() {
+                    let _ = parked_tx.send(());
+                    if !c0.park_until_resumed_or_ended() {
+                        break;
+                    }
+                    continue;
+                }
+                thread::yield_now();
+            }
+        });
+
+        // Worker 1 ends the machine instead of parking once triggered.
+        let c1 = Arc::clone(&control);
+        let h1 = thread::spawn(move || {
+            if release_end_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                c1.request_end(MachineExit::Reset);
+            }
+        });
+
+        let mut guard = ControlWorkersGuard {
+            control: Arc::clone(&control),
+            notifys: Vec::new(),
+            handles: vec![h0, h1],
+        };
+
+        assert!(matches!(control.begin_pause(), BeginPause::Started));
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker 0 reached pause check");
+
+        let c_wait = Arc::clone(&control);
+        let waiter = thread::spawn(move || c_wait.wait_all_parked());
+        let mut waiter_guard = JoinOnDrop(Some(waiter));
+
+        release_end_tx.send(()).expect("trigger worker 1 end");
+        let res = waiter_guard
+            .0
+            .take()
+            .expect("waiter")
+            .join()
+            .expect("waiter join");
+        assert_eq!(res, Err(Error::MachineEnded));
+        assert!(!control.is_paused());
+        assert_eq!(control.recorded_exit(), Some(MachineExit::Reset));
+        assert!(matches!(control.begin_pause(), BeginPause::Ended));
+
+        // Both workers must exit promptly.
+        for h in guard.handles.drain(..) {
+            h.join().expect("worker join");
+        }
+    }
+
+    #[test]
+    fn run_control_end_and_wait_exit_deadline_while_paused() {
+        let control = Arc::new(RunControl::new(1));
+        let c0 = Arc::clone(&control);
+        let h0 = thread::spawn(move || {
+            while !c0.is_stopped() {
+                if c0.is_pause_requested() {
+                    if !c0.park_until_resumed_or_ended() {
+                        break;
+                    }
+                    continue;
+                }
+                thread::yield_now();
+            }
+        });
+
+        let mut guard = ControlWorkersGuard {
+            control: Arc::clone(&control),
+            notifys: Vec::new(),
+            handles: vec![h0],
+        };
+
+        assert!(matches!(control.begin_pause(), BeginPause::Started));
+        assert_eq!(control.wait_all_parked(), Ok(()));
+        assert!(control.is_paused());
+
+        // `wait_exit_result` respects its deadline while paused and keeps the machine paused.
+        let t0 = Instant::now();
+        assert_eq!(
+            control.wait_exit_result(t0 + Duration::from_millis(30)),
+            None
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(20));
+        assert!(control.is_paused());
+
+        // Ending while paused wakes the parked worker so it exits cleanly.
+        assert!(control.request_end(MachineExit::Stopped));
+        assert!(!control.is_paused());
+        assert_eq!(
+            control.wait_exit_result(Instant::now() + Duration::from_secs(5)),
+            Some(MachineExit::Stopped)
+        );
+        for h in guard.handles.drain(..) {
+            h.join().expect("worker exited after stop while paused");
+        }
+    }
+
+    #[test]
+    fn boxed_block_backend_works_in_block_device() {
+        struct DummyBackend;
+        impl BlockBackend for DummyBackend {
+            fn len(&self) -> u64 {
+                4096
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                buf.fill(0x5a);
+                Ok(())
+            }
+            fn write_at(&self, _offset: u64, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let boxed: Box<dyn BlockBackend> = Box::new(DummyBackend);
+        let blk = Block::new(boxed, true, 16).expect("Block::new with Box<dyn BlockBackend>");
+        assert_ne!(blk.features() & VIRTIO_BLK_F_RO, 0);
     }
 }
