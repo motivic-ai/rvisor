@@ -2,7 +2,7 @@
 
 Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via `[contract]` PR) and `rvisor-kernel-platform` (`LinuxHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, x86-64 vDSO, x86-64 `cpu.rs`). All local Linux measurements below ran on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`, `CPUID(7,0).ECX PKU=0 OSPKE=0`, `rustc 1.100.0`, `runsc version release-20261123.2; spec: 1.2.1`).
 
-Last updated at `main` = `97205658` (2026-12-01, after the roadmap scrum on `#1362`; work stretch opened by `#1363`). The numbers in "State on `main`" predate that and are unchanged.
+Last updated at `main` = `9781c6f9` (2026-12-01, after the roadmap scrum on `#1362`; work stretch opened by `#1363`). The numbers in "State on `main`" predate that and are unchanged.
 
 ## State on `main`
 
@@ -36,14 +36,14 @@ Last updated at `main` = `97205658` (2026-12-01, after the roadmap scrum on `#13
 
 ## Next Steps
 
-The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, console and block. Steps 1 to 4 are that work, in order; each is its own pull request.
+The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, console and block. Item 1 below is that work. Its parts 1a to 1e land in that order, each as its own pull request or two. Items 2 to 4 are independent of it.
 
 1. **Vivid machine core (x86-64 first):**
-   1. **Split `kvm/x86_64.rs`, behaviour-neutral (`#1393`, open).** ISA-neutral KVM UAPI, `kvm_ioctl` and the dirty ring move to `kvm/sys.rs` and `kvm/dirty_ring.rs` (compiled on arm64 too); x86-64 UAPI and CPUID helpers move to `kvm/x86_64/`. Proof: unchanged pass counts for `acceptance_kvm_x86_64`, `x86_64_m11_readiness` and `xsave_fp_state` on a host with `/dev/kvm`.
-   2. **Owned handles.** `Kvm`, `Vm` and `RunPage` in `kvm/vm.rs`, crate-private, with `KvmPlatform` moved onto them. Proof: unchanged tests plus back-to-back `trap_cost` KVM rows.
-   3. **Cross-ISA machine interface.** `VcpuFd`, `VmExit`, `Machine` and the `MachineArch` trait as settled on `#7`: the ISA owns the order of VM, vCPU and interrupt-controller creation (`build`) and of save and restore (`flush_to_guest_ram`, `save`, `restore`). x86-64 `impl` with in-kernel interrupt controller, `irqfd` and `ioeventfd`, tested in this crate with a hand-written guest payload. Needs the platform-arm64 lead's signed review.
-   4. **Machine loop, virtio-mmio transport, console, block, Linux direct boot** in the new crate `rvisor-vivid`, which carries `#![forbid(unsafe_code)]` (owner approval on `#1381`). Proof: stock Linux kernel to guest exec, a committed bench with a Firecracker column on the same host, and a resume test that keeps a value in RAM and a file offset. Guest kernel and root filesystem build: `#1388`.
-   5. **`JobRuntime::Vivid` `[contract]` pull request**, after the boot-to-exec proof is on `main`. Control reviews the wire change; devex renames the Python `vm` placeholder in it.
+   - **1a. Split `kvm/x86_64.rs`, behaviour-neutral (`#1393`, merged `cc622837`).** ISA-neutral KVM UAPI, `kvm_ioctl` and the dirty ring move to `kvm/sys.rs` and `kvm/dirty_ring.rs` (compiled on arm64 too); x86-64 UAPI and CPUID helpers move to `kvm/x86_64/`. Proof: unchanged pass counts for `acceptance_kvm_x86_64`, `x86_64_m11_readiness` and `xsave_fp_state` on a host with `/dev/kvm`.
+   - **1b. Owned handles (`#1428`, open).** `Kvm`, `Vm` and `RunPage` in `kvm/vm.rs`, crate-private, with `KvmPlatform` moved onto them. Proof: unchanged tests plus back-to-back `trap_cost` KVM rows.
+   - **1c. Cross-ISA machine interface, two pull requests.** `VcpuFd`, `VmExit`, `Machine` and the `MachineArch` trait as settled on `#7`: the ISA owns the order of VM, vCPU and interrupt-controller creation (`build`) and of save and restore (`flush_to_guest_ram`, `save`, `restore`). The configuration `build` took is plain data that `Machine` keeps; `restore` runs once, on a freshly built machine, and refuses one built from a different configuration. First: `build`, exits, `irqfd` and `ioeventfd` on x86-64 with the in-kernel interrupt controller, tested in this crate with a hand-written guest payload. Second: `flush_to_guest_ram`, `save`, `restore` and the configuration encoding, with a round-trip test. Both need the platform-arm64 lead's signed review.
+   - **1d. Machine loop, virtio-mmio transport, console, block, Linux direct boot** in the new crate `rvisor-vivid`, which carries `#![forbid(unsafe_code)]` (owner approval on `#1381`). Proof: stock Linux kernel to guest exec, a committed bench in `rvisor-vivid` with a Firecracker column on the same host, and a resume test that keeps a value in RAM and a file offset. The guest kernel and root filesystem come from `cargo xtask fixtures --vivid`, which this swath writes and devex reviews (`#1388`); design in `docs/designs/vivid-machine.md` (`#1406`).
+   - **1e. `JobRuntime::Vivid` `[contract]` pull request**, after the boot-to-exec proof is on `main`. Control reviews the wire change; devex renames the Python `vm` placeholder in it.
    - Joins: network's virtio-net on `NicPort` after the transport passes a frame loopback test; devex's agent over a second virtio console (`#1365`); gpu's passthrough device needs a host with both KVM and a GPU, which does not exist yet.
    - Windows and UEFI are a later proposal, after the Linux boot proof.
 2. **amd64 build-variant predicate (`#1394`, open):** `x86_64_microarch_level(&CpuFeatures)` in `cpu.rs`, for control's image-build placement hook (`linux/amd64` `variant` `v1`..`v4`).
@@ -58,7 +58,8 @@ The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, c
 ### Made
 
 - **The Vivid VMM is a new crate `rvisor-vivid` with `#![forbid(unsafe_code)]`; KVM and guest-memory `unsafe` stays in `rvisor-kernel-platform/src/kvm/`; Linux direct boot comes first, Windows and UEFI stay in scope (owner, `#1381`).**
-- **The cross-ISA machine trait lets each ISA own creation and save/restore order (`#7`):** x86-64 KVM refuses `KVM_CREATE_IRQCHIP` once a vCPU exists and arm64 KVM refuses a vCPU once the vGIC is initialised, both observed on 2026-12-01 and recorded on `#7`.
+- **The cross-ISA machine trait lets each ISA own creation and save/restore order (`#7`):** x86-64 KVM refuses `KVM_CREATE_IRQCHIP` once a vCPU exists and arm64 KVM refuses a vCPU once the vGIC is initialised, both observed on 2026-12-01 and recorded on `#7`. The platform-arm64 lead accepted the trait with one addition, taken: the VM and vCPU configuration is plain data stored beside the saved state, and `restore` checks the machine against it.
+- **The Vivid guest kernel and root filesystem are built by `cargo xtask fixtures --vivid` (devex, `#1388`):** pins and one minimal kernel configuration per architecture are committed data; the root filesystem is an ext4 image written without root privileges from the pinned static busybox plus the agent. The kernel build stays out of the default CI test step. There is no shared guest kernel with the Modal comparison; this swath pins the kernel, the 6.1 series that the Firecracker reference in `#1353` used unless Vivid needs newer.
 - **Cold wardens take the TSC frequency from the KVM timing leaf when CPUID leaf `0x15` is empty (PR #1355, `849b0a24`):** Settled by the fresh-warden benchmark in `BENCHMARKS.md`.
 - **Default x86-64 warden backend is `SeccompTrapPlatform` with `SeccompTrapConfig::adaptive` spin (PRs #217, #515):** Settled by `crates/rvisor-kernel-platform/BENCHMARKS.md` (`trap_cost`, `runsc_scoreboard`, `systrap_wait`). Adaptive back-off eliminates 2–10× contention regressions under CPU scarcity while keeping idle latency intact.
 - **`LinuxHost::dirty_pages` uses `cachestat_hybrid` (`cachestat` + `PAGEMAP_SCAN` `vec_len = 256` + cached `< 6.7` `pread64` fallback) on `SharedMemfd`, `PAGEMAP_SCAN` on `PrivateAnon`, and `pread64` on `PrivateFile` (PRs #52, #1075):** Settled by `BENCHMARKS.md`. Preserves `PAGEMAP_SCAN` speed while guaranteeing cross-mapping and `MADV_PAGEOUT` swap correctness on `SharedMemfd`.
@@ -77,8 +78,7 @@ The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, c
 
 - **K2 Arrangement (a) (hosted Rust in Ring 0 + VMEXIT on host I/O, or hybrid + shm I/O ring) vs Arrangement (b) (freestanding `#![no_std]` Ring-0 kernel + shm Host I/O Ring):** Nested AMD-V inflates VMEXIT `~7–15×` (`6,218.5 ns` K2a vs `337.4 ns` K2b on `write(2,16B)`). Settled by running `cargo bench -p rvisor-kernel-platform --bench k2_ring0` on a **bare-metal** x86-64 KVM host (Issue #261 / #229).
 - **Real bare-metal hardware `WRPKRU` cost for K4:** Unavailable on WSL2/Hyper-V (`CPUID PKU=0 OSPKE=0`, `SYS_pkey_alloc = -ENOSPC`). One nested-Intel run with `ospke` (PR #431, `BENCHMARKS.md`) measured hardware `WRPKRU` at `28.6 ns` vs `507.2 ns` for the K3 prototype; single nested run, so bare-metal reference remains open (multi-tenant rejection still rests on the process boundary).
-- **Where a task's extended FP state lives (`#1382`):** Signal frames carry full XSAVE across handlers on all three backends (`#466`, `#715`), but `CapturedTaskState.fp_state` in the snapshot manifest is a 528-byte `TaskFpState`, so a snapshot keeps only the FXSAVE part; `fork` is unconfirmed. Proposed on `#1382`: a variable-length per-task extension plus the `XCR0` it was captured under. The kernel lead picks the shape.
-- **Guest kernel and root filesystem for the Vivid boot proof (`#1388`, devex):** where the build script lives and which kernel version the Firecracker and Modal comparisons share.
+- **Where a task's extended FP state lives (`#1382`):** Signal frames carry full XSAVE across handlers on all three backends (`#466`, `#715`), but `CapturedTaskState.fp_state` in the snapshot manifest is a 528-byte `TaskFpState`, so a snapshot keeps only the FXSAVE part, and `fork` copies only that value too (`crates/rvisor-kernel-task/src/process.rs`; confirmed by the kernel lead on `#1382`, by reading). Kernel accepted the slice: `TaskFpState` stays, and bytes `512..size` of the XSAVE image plus the feature mask they were captured under travel in the task snapshot and `CapturedTaskState` as a versioned field. Still open, kernel's to measure with `task_model`: a fixed 2,176-byte x86-64 table column or a per-task side buffer. A variable-length column is ruled out.
 - **Ubuntu-root `workloads` setup gap (~100 ms vs minimal `busybox` `22.82 ms`):** Exposed by `cfc91f48` `rvisor-bench workloads` (matching arm64's `#1048` finding); kernel/VFS rootfs mount path, not platform trap cost.
 
 ## Traps
@@ -119,8 +119,8 @@ The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, c
 ### Waiting on other swaths and the orchestrator
 
 - **kernel:** extended FP state in task tables, `fork` and snapshot manifests (`#1382`).
-- **platform-arm64:** signed review of the step 3 pull request against the shape settled on `#7`.
-- **devex:** where the guest kernel and root filesystem build lives, and the Firecracker column (`#1388`).
+- **platform-arm64:** signed review of the two machine-interface pull requests (part 1c) against the shape settled on `#7`.
+- **devex:** review of the `crates/xtask` part of the Vivid fixture pull request, one `ci-plan.py` output when the first test needs the fixture, and the guest agent able to run as PID 1 (`#1388`, `#1365`).
 - **orchestrator:** a bare-metal x86-64 KVM host when one exists (`#261`).
 
 ### Answered or done recently
