@@ -1,0 +1,185 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["modal==1.7.0", "PyYAML==6.0.3"]
+# ///
+"""Replay the ordinary CI workload from a credential-free, exact-revision VM snapshot."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+
+import modal
+import yaml
+
+from runners import ARCHES, HERE, send, vm, write_manifest
+
+WORK = "/home/runner/actions/_work/rvisor/rvisor"
+SHELL = f'cd {WORK}\numask 022\nulimit -Sn "$(ulimit -Hn)"\n'
+FILTER = "not binary(real_worker_lease)"
+GROUPS = {
+    "control": ["Verify local stack smoke"],
+    "worker": ["Real-worker local stack"],
+    "other": ["Run GPU E2E", "Run Python SDK unit", "Run Gate G1", "Verify ARCH gate fixture"],
+}
+ENV = ["PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "CARGO_BUILD_JOBS=8", "RVISOR_TEST_THREADS=4",
+       "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0", "CARGO_TERM_COLOR=never"]
+
+
+def run_guest(sb, script, *, login=True):
+    user = ["tini", "-s", "--", "sudo", "-Hu", "runner", "env", *ENV] if login else []
+    proc = sb.exec(*user, "bash", "-seuo", "pipefail", timeout=1200, stderr=modal.stream_type.StreamType.STDOUT)
+    send(proc.stdin, script)
+    output = proc.stdout.read()
+    if code := proc.wait():
+        details = [line for line in output.splitlines() if any(word in line for word in ("FAIL", "panicked", "Error:", "error:"))]
+        raise RuntimeError(f"VM command exited {code}\n" + "\n".join(details[-12:]) + "\n" + output[-2400:])
+    return output
+
+
+def commands(revision, arch):
+    source = subprocess.check_output(["git", "show", revision + ":.github/workflows/ci.yml"], cwd=HERE)
+    steps = yaml.safe_load(source)["jobs"]["linux"]["steps"]
+    def step(prefix):
+        matches = [s["run"] for s in steps if s.get("name", "").startswith(prefix.replace("ARCH", arch))]
+        if len(matches) != 1:
+            raise ValueError(f"expected one ci.yml step for {prefix}")
+        command = matches[0].replace("${{ matrix.arch }}", arch).replace("${{ steps.plan.outputs.tests }}", "--workspace")
+        if "${{" in command:
+            raise ValueError(f"unsupported GitHub expression in {prefix}")
+        return "(\n" + command + "\n)\n"
+    return step
+
+
+def devices(sb):
+    run_guest(sb, "chgrp runner /dev/net/tun\nchmod g+rw /dev/net/tun\n", login=False)
+
+
+def prepare(app, templates, revision, arch):
+    get = commands(revision, arch)
+    started = time.monotonic()
+    sb = vm(app, arch, modal.Image.from_id(templates[arch]["filesystem"]), "sleep", "infinity",
+            _experimental_enable_snapshot=(arch == "x86_64"))
+    try:
+        devices(sb)
+        head = run_guest(sb, SHELL + f"""
+git -c core.fsmonitor=false -c core.hooksPath=/dev/null update-index -q --really-refresh
+git fetch -q --depth 1 origin {revision}
+git checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = {revision}
+mv "$HOME/rvisor-ci-target" target
+source .github/scripts/ci-linker.sh
+configure_ci_linker
+export WARM_BUILD_CACHE=true
+""" + get("Run repository checks") + get("Build musl-static") + get("Verify static busybox") +
+                         get("Unpack the pinned Ubuntu") + "cargo nextest run --workspace --no-run\n" +
+                         get("Build local stack binaries") + "git rev-parse HEAD\n")
+        if head.strip().splitlines()[-1] != revision:
+            raise RuntimeError("unexpected build revision")
+        build_done = time.monotonic()
+        snap = (sb._experimental_snapshot() if arch == "x86_64" else sb.snapshot_filesystem(timeout=300, ttl=4*3600))
+        return dict(snapshot=snap.object_id, revision=revision, prepare_s=time.monotonic()-started,
+                    build_s=build_done-started, snapshot_s=time.monotonic()-build_done)
+    finally:
+        sb.terminate()
+
+
+def workspace(sb, part, width):
+    partition = f" --partition hash:{part}/{width}" if width > 1 else ""
+    cmd = (SHELL + "source .github/scripts/ci-linker.sh\nconfigure_ci_linker\n" +
+           f'cargo nextest run --workspace --no-tests=fail --test-threads 4 -E "{FILTER}"'
+           f' --status-level pass --final-status-level none{partition}\n')
+    output = run_guest(sb, cmd)
+    # A retry contributes one final passing identity. The suite's own count guards the parser.
+    tests = re.findall(r"^\s*(?:TRY \d+ )?(?:PASS|LEAK|FLAKY)\s+\[[^\]]*\]\s+\(\s*\d+/\s*\d+\)\s+(.+?)\s*$", output, re.M)
+    summary = re.search(r"Summary\s+\[[^\]]*\]\s+(\d+) tests run:\s+(\d+) passed", output)
+    if not summary or int(summary[1]) != int(summary[2]) or len(tests) != len(set(tests)) or len(tests) != int(summary[1]):
+        raise RuntimeError(f"cannot reconcile nextest identities ({len(tests)}) with {summary} " + output[-1000:])
+    return set(tests)
+
+
+def lane(app, arch, template, name, width):
+    start = time.monotonic()
+    snapshot = template["snapshot"]
+    if snapshot.startswith("sn-"):
+        sb = modal.Sandbox._experimental_from_snapshot(modal.SandboxSnapshot.from_id(snapshot), name=None)
+    else:
+        sb = vm(app, arch, modal.Image.from_id(snapshot), "sleep", "infinity")
+    tests, gates = set(), {}
+    try:
+        devices(sb)
+        get = commands(template["revision"], arch)
+        if name == "serial" or name.startswith("workspace-"):
+            tests = workspace(sb, 1 if name == "serial" else int(name.split("-")[1]), width)
+        groups = GROUPS.values() if name == "serial" else [GROUPS[name]] if name in GROUPS else []
+        for group in groups:
+            for gate in group:
+                then = time.monotonic()
+                run_guest(sb, SHELL + "source .github/scripts/ci-linker.sh\nconfigure_ci_linker\n" + get(gate))
+                gates[gate] = time.monotonic()-then
+    finally:
+        sb.terminate()
+    return name, tests, gates, time.monotonic()-start
+
+
+def trial(app, arch, template, width):
+    names = ["serial"] if width == 1 else [f"workspace-{i+1}" for i in range(width)] + list(GROUPS)
+    start = time.monotonic()
+    covered, gates, times = set(), {}, {}
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        jobs = [pool.submit(lane, app, arch, template, name, width) for name in names]
+        for future in as_completed(jobs):
+            name, tests, gate_times, elapsed = future.result()
+            if covered & tests or gates.keys() & gate_times.keys():
+                raise RuntimeError("two lanes executed the same workspace test or end-to-end gate")
+            covered.update(tests)
+            gates.update(gate_times)
+            times[name] = elapsed
+    if set(gates) != {g for group in GROUPS.values() for g in group}:
+        raise RuntimeError("missing CI gate")
+    return dict(arch=arch, width=width, vms=len(names), wall_s=time.monotonic()-start, runner_s=sum(times.values()),
+                prepare_s=template["prepare_s"], tests=len(covered),
+                test_ids_sha256=hashlib.sha256("\n".join(sorted(covered)).encode()).hexdigest(),
+                gates_s=gates, lanes_s=times)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["prepare", "run"])
+    p.add_argument("--app", default="rvisor-ci-runners")
+    p.add_argument("--warm", type=Path, help="credential-free warm.json from warm.py")
+    p.add_argument("--templates", type=Path, required=True, help="short-lived experiment manifest")
+    p.add_argument("--revision", help="reviewed public rvisor commit for this experiment")
+    p.add_argument("--widths", nargs="+", type=int, default=[1, 4, 8])
+    p.add_argument("--repeats", type=int, default=1)
+    args = p.parse_args()
+    app = modal.App.lookup(args.app)
+    if args.action == "prepare":
+        if not args.warm or not re.fullmatch("[a-f0-9]{40}", args.revision or ""):
+            p.error("prepare needs a warm manifest and a full reviewed commit SHA")
+        warm = json.loads(args.warm.read_text())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = {arch: pool.submit(prepare, app, warm, args.revision, arch) for arch in ARCHES}
+            prepared = {arch: task.result() for arch, task in tasks.items()}
+        write_manifest(args.templates, prepared)
+        print(json.dumps({a:{k:v for k,v in t.items() if k!='snapshot'} for a,t in prepared.items()}), flush=True)
+    else:
+        if args.repeats < 1 or not args.widths or min(args.widths) < 1:
+            p.error("widths and repeats must be positive")
+        prepared = json.loads(args.templates.read_text())
+        expected = {}
+        for repeat in range(args.repeats):
+            for width in args.widths:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    tasks = [pool.submit(trial, app, arch, prepared[arch], width) for arch in ARCHES]
+                    for future in as_completed(tasks):
+                        result = future.result()
+                        arch = result["arch"]
+                        digest = result["test_ids_sha256"]
+                        if expected.setdefault(arch, digest) != digest:
+                            raise RuntimeError(f"{arch}: the test set changed between layouts")
+                        print(json.dumps(dict(repeat=repeat+1, **result)), flush=True)
