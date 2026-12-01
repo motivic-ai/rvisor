@@ -14,9 +14,8 @@ use crate::arena::{ArenaLease, SharedArena};
 use crate::error::{BrokerError, Result};
 use crate::protocol::{
     AttachRole, BrokerFd, BrokerStateSnapshot, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlResult,
-    MAP_TRANSIENT_SCATTER_MIN_VERSION, MAX_IOCTL_PATCHES, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PATCHES_PROTOCOL_VERSION, POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult,
-    Request, Response, TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
+    MAX_IOCTL_PATCHES, PROTOCOL_VERSION, PollLatchResult, Request, Response, TransientMapInfo,
+    TransientMappingId, TransientScatterRun, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -38,7 +37,6 @@ pub struct BrokerClient {
     next_corr: AtomicU64,
     arena: SharedArena,
     ring: OnceLock<Arc<IoctlRing>>,
-    protocol_version: u16,
     max_ioctl_param_len: u32,
     epoch: AtomicU64,
     role: AtomicU8,
@@ -47,41 +45,19 @@ pub struct BrokerClient {
 impl BrokerClient {
     /// Connects to a broker at `socket_path` and attaches as the `Active` warden.
     pub fn connect(socket_path: impl AsRef<Path>) -> Result<Self> {
-        Self::connect_with_versions(
-            socket_path,
-            AttachRole::Active,
-            MIN_SUPPORTED_PROTOCOL_VERSION,
-            PROTOCOL_VERSION,
-        )
+        Self::attach(socket_path, AttachRole::Active)
     }
 
     /// Connects to a broker at `socket_path` and attaches as the `Standby` warden for
     /// two-phase zero-downtime upgrade.
     pub fn attach_standby(socket_path: impl AsRef<Path>) -> Result<Self> {
-        Self::connect_with_versions(
-            socket_path,
-            AttachRole::Standby,
-            MIN_SUPPORTED_PROTOCOL_VERSION,
-            PROTOCOL_VERSION,
-        )
+        Self::attach(socket_path, AttachRole::Standby)
     }
 
-    /// Connects to a broker specifying explicit `[min_version, max_version]` for protocol
-    /// version negotiation (`N` and `N - 1`).
-    pub fn connect_with_versions(
-        socket_path: impl AsRef<Path>,
-        attach_role: AttachRole,
-        min_version: u16,
-        max_version: u16,
-    ) -> Result<Self> {
+    fn attach(socket_path: impl AsRef<Path>, attach_role: AttachRole) -> Result<Self> {
         let stream = UnixStream::connect(socket_path.as_ref())?;
         let sock_fd = stream.as_raw_fd();
-        let req = Request::Attach {
-            role: attach_role,
-            min_version,
-            max_version,
-        };
-        let (hdr, payload) = req.encode(max_version, 1)?;
+        let (hdr, payload) = Request::Attach { role: attach_role }.encode(1)?;
         send_frame(sock_fd, &hdr, &payload, &[])?;
 
         let mut reader = UdsFrameReader::new(sock_fd);
@@ -139,7 +115,6 @@ impl BrokerClient {
             next_corr: AtomicU64::new(2),
             arena,
             ring,
-            protocol_version: attach.negotiated_version,
             max_ioctl_param_len: attach.max_ioctl_param_len,
             epoch: AtomicU64::new(attach.epoch),
             role: AtomicU8::new(attach.role as u8),
@@ -151,9 +126,9 @@ impl BrokerClient {
         &self.arena
     }
 
-    /// Returns the negotiated wire protocol version for this connection.
+    /// Returns the wire protocol version spoken by this client.
     pub const fn protocol_version(&self) -> u16 {
-        self.protocol_version
+        PROTOCOL_VERSION
     }
 
     /// Returns the broker's maximum allowed ioctl parameter block length.
@@ -258,8 +233,7 @@ impl BrokerClient {
     }
 
     /// Like [`Self::ioctl`], but the broker runs the ioctl on a private copy of the block with
-    /// `patches` applied (broker descriptors and self-referencing pointers). Needs a broker
-    /// that negotiated [`PATCHES_PROTOCOL_VERSION`].
+    /// `patches` applied (broker descriptors and self-referencing pointers).
     pub fn ioctl_patched(
         &self,
         fd: BrokerFd,
@@ -268,7 +242,7 @@ impl BrokerClient {
         arena_len: u32,
         patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     ) -> Result<IoctlResult> {
-        let req = self.patched_request(fd, request, arena_offset, arena_len, patches)?;
+        let req = patched_request(fd, request, arena_offset, arena_len, patches);
         if let Some(ring) = self.ring.get() {
             return ring.submit_and_wait_while(req, || self.broker_connected());
         }
@@ -284,7 +258,13 @@ impl BrokerClient {
         arena_len: u32,
         patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     ) -> Result<IoctlResult> {
-        self.uds_ioctl(self.patched_request(fd, request, arena_offset, arena_len, patches)?)
+        self.uds_ioctl(patched_request(
+            fd,
+            request,
+            arena_offset,
+            arena_len,
+            patches,
+        ))
     }
 
     /// Whether the broker still holds its end of the control socket (it closes on broker exit).
@@ -292,27 +272,6 @@ impl BrokerClient {
         let gone = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
         !sys::poll_once_nonblocking(self.sock_fd, libc::POLLRDHUP)
             .is_ok_and(|revents| revents & gone != 0)
-    }
-
-    fn patched_request(
-        &self,
-        fd: BrokerFd,
-        request: u64,
-        arena_offset: u64,
-        arena_len: u32,
-        patches: [IoctlPatch; MAX_IOCTL_PATCHES],
-    ) -> Result<IoctlJobRequest> {
-        if self.protocol_version < PATCHES_PROTOCOL_VERSION {
-            return Err(BrokerError::InvalidArgument(format!(
-                "broker negotiated protocol {}; ioctl patches need {PATCHES_PROTOCOL_VERSION}",
-                self.protocol_version
-            )));
-        }
-        Ok(IoctlJobRequest {
-            flags: IOCTL_FLAG_PATCHED,
-            patches,
-            ..IoctlJobRequest::plain(fd, request, arena_offset, arena_len)
-        })
     }
 
     /// Issues an ioctl referencing the exact offset and length of `lease`.
@@ -413,19 +372,11 @@ impl BrokerClient {
     }
 
     /// Maps multiple broker-held backing runs contiguously into one broker VA span.
-    ///
-    /// Requires a broker that negotiated [`MAP_TRANSIENT_SCATTER_MIN_VERSION`].
     pub fn map_transient_scatter(
         &self,
         runs: &[TransientScatterRun],
         prot: u32,
     ) -> Result<TransientMapInfo> {
-        if self.protocol_version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
-            return Err(BrokerError::Protocol(format!(
-                "broker negotiated protocol {}; MapTransientScatter needs {MAP_TRANSIENT_SCATTER_MIN_VERSION}",
-                self.protocol_version
-            )));
-        }
         let (resp, _) = self.call_uds(
             &Request::MapTransientScatter {
                 prot,
@@ -477,15 +428,12 @@ impl BrokerClient {
 
     /// Read end of a pipe that gets a byte whenever the broker latches poll readiness while
     /// this connection is `Active` (once more on promotion), and reaches EOF when the
-    /// connection ends. `None` from an `N - 1` broker, which never notifies. A second call
-    /// on one connection fails with [`BrokerError::InvalidArgument`].
-    pub fn poll_notifier(&self) -> Result<Option<OwnedFd>> {
-        if self.protocol_version < POLL_NOTIFIER_MIN_VERSION {
-            return Ok(None);
-        }
+    /// connection ends. A second call on one connection fails with
+    /// [`BrokerError::InvalidArgument`].
+    pub fn poll_notifier(&self) -> Result<OwnedFd> {
         let (resp, mut rfds) = self.call_uds(&Request::PollNotifier, &[])?;
         match resp {
-            Response::PollNotifier => rfds.pop().map(Some).ok_or_else(|| {
+            Response::PollNotifier => rfds.pop().ok_or_else(|| {
                 BrokerError::Protocol("PollNotifier reply missing SCM_RIGHTS fd".into())
             }),
             other => Err(BrokerError::Protocol(format!(
@@ -534,7 +482,7 @@ impl BrokerClient {
     /// Leader-follower multiplexed control RPC over the UDS connection.
     fn call_uds(&self, req: &Request, fds: &[RawFd]) -> Result<(Response, Vec<OwnedFd>)> {
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
-        let (hdr, payload) = req.encode(self.protocol_version, corr)?;
+        let (hdr, payload) = req.encode(corr)?;
         {
             let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             send_frame(writer.as_raw_fd(), &hdr, &payload, fds)?;
@@ -586,5 +534,19 @@ impl BrokerClient {
             return Err(BrokerError::from_wire(code, errno, detail));
         }
         Ok((resp, rfds))
+    }
+}
+
+fn patched_request(
+    fd: BrokerFd,
+    request: u64,
+    arena_offset: u64,
+    arena_len: u32,
+    patches: [IoctlPatch; MAX_IOCTL_PATCHES],
+) -> IoctlJobRequest {
+    IoctlJobRequest {
+        flags: IOCTL_FLAG_PATCHED,
+        patches,
+        ..IoctlJobRequest::plain(fd, request, arena_offset, arena_len)
     }
 }

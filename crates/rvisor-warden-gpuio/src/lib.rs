@@ -14,7 +14,7 @@
 //! - **Benchmark-driven hybrid transport (see `BENCHMARKS.md`):**
 //!   - Hot-path `Ioctl`: Per-epoch lock-free Vyukov SHM ring (`memfd`) + cross-process
 //!     Linux `futex` + fixed-address shared `memfd` parameter arena (zero-copy payload).
-//!   - Control plane & FD passing: Fixed-layout versioned binary frames (`N` and `N - 1`)
+//!   - Control plane & FD passing: Fixed-layout single-version binary frames (`PROTOCOL_VERSION`)
 //!     over `AF_UNIX` `SOCK_STREAM` with `SCM_RIGHTS`.
 //! - **Two-phase live warden upgrade & last-detach teardown:**
 //!   - `Standby` wardens may inspect state (`GetState`, `Ping`, `ExportFd`), receive no
@@ -81,11 +81,9 @@ pub use protocol::{
     AttachReply, AttachRole, BROKER_MAGIC, BrokerFd, BrokerFdInfo, BrokerStateSnapshot,
     CommitReply, DEFAULT_ARENA_BASE, DEFAULT_ARENA_SIZE, DEFAULT_MAX_IOCTL_PARAM_LEN,
     DEFAULT_WORKER_COUNT, FdKind, FrameHeader, IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind,
-    IoctlResult, MAP_TRANSIENT_SCATTER_MIN_VERSION, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES,
-    MAX_PATCH_OFFSET, MAX_TRANSIENT_SCATTER_RUNS, MIN_SUPPORTED_PROTOCOL_VERSION,
-    PATCHES_PROTOCOL_VERSION, POLL_NOTIFIER_MIN_VERSION, PROTOCOL_VERSION, PollLatchResult,
-    Request, Response, TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
-    is_supported_version, negotiate_version,
+    IoctlResult, MAX_CONTROL_PAYLOAD_LEN, MAX_IOCTL_PATCHES, MAX_PATCH_OFFSET,
+    MAX_TRANSIENT_SCATTER_RUNS, PROTOCOL_VERSION, PollLatchResult, Request, Response,
+    TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole,
 };
 #[cfg(target_os = "linux")]
 pub use ring::{IOCTL_RING_CAPACITY, IoctlJobRequest, IoctlRing};

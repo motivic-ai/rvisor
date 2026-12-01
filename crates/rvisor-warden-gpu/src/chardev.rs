@@ -13,9 +13,9 @@
 //! latch, taken (read and cleared) by every readiness check, like `nvidia_poll`'s dataless
 //! event flag. One host thread per installed proxy blocks on the broker's
 //! [`PollNotifier`] and wakes every registered waiter, which then re-checks. Without a
-//! notifier (an `N - 1` broker) blocking `poll` only returns on its timeout and
-//! `epoll_ctl(ADD)` fails with `EPERM`. When the broker connection ends the thread wakes
-//! the waiters a last time and exits; their re-check then reports `POLLERR`.
+//! notifier (for example a test transport that supplies none) blocking `poll` only returns on
+//! its timeout and `epoll_ctl(ADD)` fails with `EPERM`. When the broker connection ends the
+//! thread wakes the waiters a last time and exits; their re-check then reports `POLLERR`.
 //!
 //! The notification does not say which descriptor fired, so a wake goes to every NVIDIA
 //! waiter. Unlike Linux, an `EPOLLET` interest on an NVIDIA file whose readiness is still

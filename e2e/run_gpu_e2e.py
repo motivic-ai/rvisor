@@ -32,8 +32,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # RVGI wire protocol constants (crates/rvisor-warden-gpuio/src/protocol.rs)
 BROKER_MAGIC = b"RVGI"
-PROTOCOL_VERSION = 5
-MIN_SUPPORTED_PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 6
 HEADER_FMT = "<4sHHIIQ"
 HEADER_LEN = struct.calcsize(HEADER_FMT)
 assert HEADER_LEN == 24
@@ -62,6 +61,8 @@ MSG_POLL_LATCHED = 110
 MSG_POLL_NOTIFIER_FD = 112
 
 BROKER_ERR_OS = 1
+BROKER_ERR_UNSUPPORTED_VERSION = 8
+BROKER_ERR_PROTOCOL = 9
 DEFAULT_ARENA_BASE = 0x3000_0000_0000
 SCRIPTED_ARENA_SIZE = 2 * 1024 * 1024
 DEFAULT_MAX_IOCTL_PARAM_LEN = 1024 * 1024
@@ -266,7 +267,7 @@ def _build_card_info_table() -> bytes:
 
 
 class ScriptedGpuBroker:
-    """In-process scripted RVGI v5 broker answering `NV_ESC_CARD_INFO` over UDS (no SHM ring)."""
+    """In-process scripted RVGI broker answering `NV_ESC_CARD_INFO` over UDS (no SHM ring)."""
 
     def __init__(self, socket_path: str, dev_dir: str) -> None:
         self.socket_path = socket_path
@@ -371,16 +372,25 @@ class ScriptedGpuBroker:
             for fd in rfds:
                 os.close(fd)
 
+            if version != PROTOCOL_VERSION:
+                self._send_error(
+                    conn,
+                    corr_id,
+                    BROKER_ERR_UNSUPPORTED_VERSION,
+                    version,
+                    f"unsupported protocol version {version} (expected {PROTOCOL_VERSION})",
+                )
+                return
+
             if msg_type == MSG_ATTACH:
-                if len(payload) >= 6:
-                    _role, _reserved, _min_ver, max_ver = struct.unpack_from("<BBHH", payload, 0)
-                else:
-                    max_ver = version
+                if len(payload) != 2 or payload[1] != 0:
+                    self._send_error(conn, corr_id, BROKER_ERR_PROTOCOL, 0, "invalid Attach payload")
+                    return
                 reply = struct.pack(
-                    "<HBB I Q Q Q",
-                    min(max_ver, PROTOCOL_VERSION),
+                    "<BBH I Q Q Q",
                     1,  # WardenRole::Active
                     0,  # has_ring = false (use UDS ioctl path)
+                    0,  # reserved
                     DEFAULT_MAX_IOCTL_PARAM_LEN,
                     1,  # epoch
                     DEFAULT_ARENA_BASE,
@@ -793,19 +803,21 @@ def case_broker_cli_and_ready(gpuio_bin: str | None, timeout: float, self_test: 
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(timeout)
                 client.connect(sock_a)
-                # Attach(Active, min=4, max=5)
-                attach_payload = struct.pack("<BBHH", 1, 0, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION)
+                # Attach(Active)
+                attach_payload = struct.pack("<BB", 1, 0)
                 _send_rvgi_frame(client, MSG_ATTACH, attach_payload, 1)
-                _ver, mtype, corr, rpayload, rfds = _recv_rvgi_frame(client)
+                ver, mtype, corr, rpayload, rfds = _recv_rvgi_frame(client)
                 try:
-                    if mtype != MSG_ATTACH_REPLY or corr != 1:
-                        raise AssertionError(f"expected ATTACH_REPLY corr=1, got mtype={mtype} corr={corr}")
-                    neg_ver, role, has_ring, max_param, epoch, arena_base, arena_size = struct.unpack(
-                        "<HBBIQQQ", rpayload
-                    )
-                    if neg_ver < MIN_SUPPORTED_PROTOCOL_VERSION or role != 1 or not has_ring:
+                    if ver != PROTOCOL_VERSION or mtype != MSG_ATTACH_REPLY or corr != 1:
                         raise AssertionError(
-                            f"unexpected attach reply: ver={neg_ver} role={role} has_ring={has_ring}"
+                            f"expected ATTACH_REPLY v{PROTOCOL_VERSION} corr=1, got ver={ver} mtype={mtype} corr={corr}"
+                        )
+                    role, has_ring, _reserved, max_param, epoch, arena_base, arena_size = struct.unpack(
+                        "<BBHIQQQ", rpayload
+                    )
+                    if role != 1 or not has_ring:
+                        raise AssertionError(
+                            f"unexpected attach reply: role={role} has_ring={has_ring}"
                         )
                     if arena_size != SCRIPTED_ARENA_SIZE or max_param == 0 or epoch == 0 or arena_base == 0:
                         raise AssertionError(

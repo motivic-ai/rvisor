@@ -1,8 +1,8 @@
 //! Fixed-layout, little-endian, versioned wire protocol for `rvisor-warden-gpuio`.
 //!
 //! The broker contains zero driver ABI knowledge. Every control message uses an
-//! explicit little-endian binary encoding with a fixed 24-byte header, protocol
-//! version negotiation (`N` and `N - 1`), and strict payload bounds checks.
+//! explicit little-endian binary encoding with a fixed 24-byte header carrying
+//! [`PROTOCOL_VERSION`] and strict payload bounds checks.
 
 use rvisor_protocol::JobId;
 
@@ -11,23 +11,11 @@ use crate::error::{BrokerError, BrokerErrorCode, Result};
 /// Wire magic bytes framing broker control messages (`"RVGI"`).
 pub const BROKER_MAGIC: [u8; 4] = *b"RVGI";
 
-/// Current broker wire protocol version (`N`).
-pub const PROTOCOL_VERSION: u16 = 5;
-
-/// Minimum supported broker wire protocol version (`N - 1`).
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 4;
-
-/// First protocol version with `MapTransientScatter` (multi-extent contiguous transient maps).
-pub const MAP_TRANSIENT_SCATTER_MIN_VERSION: u16 = 5;
+/// Broker wire protocol version. Any other version is rejected.
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Maximum number of extent runs accepted in a single `MapTransientScatter` request.
 pub const MAX_TRANSIENT_SCATTER_RUNS: usize = 256;
-
-/// First protocol version with `PollNotifier` (an `N - 1` peer never gets readiness notifications).
-pub const POLL_NOTIFIER_MIN_VERSION: u16 = 4;
-
-/// First protocol version whose `Ioctl` requests carry [`IoctlPatch`]es.
-pub const PATCHES_PROTOCOL_VERSION: u16 = 3;
 
 /// `Ioctl` flag: apply the request's [`IoctlPatch`]es to a broker-private copy of the block.
 pub const IOCTL_FLAG_PATCHED: u32 = 1 << 0;
@@ -141,29 +129,6 @@ pub const FLAG_HAS_TWO_FDS: u32 = 1 << 1;
 /// Mask of all defined header flag bits.
 const KNOWN_HEADER_FLAGS: u32 = FLAG_HAS_ONE_FD | FLAG_HAS_TWO_FDS;
 
-/// Returns `true` if `version` is within `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
-pub const fn is_supported_version(version: u16) -> bool {
-    version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
-}
-
-/// Negotiates the highest mutually supported protocol version within `[N - 1, N]`.
-pub const fn negotiate_version(client_min: u16, client_max: u16) -> Option<u16> {
-    if client_min > client_max {
-        return None;
-    }
-    let lo = if client_min > MIN_SUPPORTED_PROTOCOL_VERSION {
-        client_min
-    } else {
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    };
-    let hi = if client_max < PROTOCOL_VERSION {
-        client_max
-    } else {
-        PROTOCOL_VERSION
-    };
-    if lo <= hi { Some(hi) } else { None }
-}
-
 /// Opaque handle identifying a host file descriptor held by the broker.
 ///
 /// The inner `u32` equals the raw OS descriptor number inside the broker process
@@ -270,7 +235,6 @@ pub struct BrokerStateSnapshot {
 /// Reply payload returned on `Attach` (`Active` or `Standby`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AttachReply {
-    pub negotiated_version: u16,
     pub epoch: u64,
     pub role: WardenRole,
     pub arena_base: u64,
@@ -436,8 +400,6 @@ pub mod msg_type {
 pub enum Request {
     Attach {
         role: AttachRole,
-        min_version: u16,
-        max_version: u16,
     },
     CommitActive,
     Detach,
@@ -458,7 +420,6 @@ pub enum Request {
         arena_offset: u64,
         arena_len: u32,
         flags: u32,
-        /// Encoded only from [`PATCHES_PROTOCOL_VERSION`]; must be `NONE` below it.
         patches: [IoctlPatch; MAX_IOCTL_PATCHES],
     },
     ImportFd {
@@ -474,7 +435,6 @@ pub enum Request {
         prot: u32,
     },
     /// Maps multiple broker-held backing runs contiguously into one broker VA span.
-    /// Requires [`MAP_TRANSIENT_SCATTER_MIN_VERSION`].
     MapTransientScatter {
         prot: u32,
         runs: Vec<TransientScatterRun>,
@@ -521,19 +481,13 @@ pub enum Response {
 
 impl Request {
     /// Encodes this request into `(FrameHeader, payload)`.
-    pub fn encode(&self, version: u16, correlation_id: u64) -> Result<(FrameHeader, Vec<u8>)> {
+    pub fn encode(&self, correlation_id: u64) -> Result<(FrameHeader, Vec<u8>)> {
         let mut buf = Vec::new();
         let mut flags = 0u32;
         let mtype = match self {
-            Self::Attach {
-                role,
-                min_version,
-                max_version,
-            } => {
+            Self::Attach { role } => {
                 buf.push(*role as u8);
                 buf.push(0); // reserved
-                buf.extend_from_slice(&min_version.to_le_bytes());
-                buf.extend_from_slice(&max_version.to_le_bytes());
                 msg_type::ATTACH
             }
             Self::CommitActive => msg_type::COMMIT_ACTIVE,
@@ -574,15 +528,9 @@ impl Request {
                 buf.extend_from_slice(&request.to_le_bytes());
                 buf.extend_from_slice(&arena_offset.to_le_bytes());
                 buf.extend_from_slice(&arena_len.to_le_bytes());
-                if version >= PATCHES_PROTOCOL_VERSION {
-                    for p in patches {
-                        buf.extend_from_slice(&p.word0.to_le_bytes());
-                        buf.extend_from_slice(&p.word1.to_le_bytes());
-                    }
-                } else if patches.iter().any(|p| *p != IoctlPatch::NONE) {
-                    return Err(BrokerError::InvalidArgument(format!(
-                        "ioctl patches need protocol version {PATCHES_PROTOCOL_VERSION}"
-                    )));
+                for p in patches {
+                    buf.extend_from_slice(&p.word0.to_le_bytes());
+                    buf.extend_from_slice(&p.word1.to_le_bytes());
                 }
                 msg_type::IOCTL
             }
@@ -608,11 +556,6 @@ impl Request {
                 msg_type::MAP_TRANSIENT
             }
             Self::MapTransientScatter { prot, runs } => {
-                if version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
-                    return Err(BrokerError::Protocol(format!(
-                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
-                    )));
-                }
                 if runs.is_empty() || runs.len() > MAX_TRANSIENT_SCATTER_RUNS {
                     return Err(BrokerError::InvalidArgument(format!(
                         "MapTransientScatter run count {} outside 1..={MAX_TRANSIENT_SCATTER_RUNS}",
@@ -652,7 +595,7 @@ impl Request {
             )));
         }
         let header = FrameHeader {
-            version,
+            version: PROTOCOL_VERSION,
             msg_type: mtype,
             flags,
             payload_len,
@@ -663,6 +606,12 @@ impl Request {
 
     /// Decodes a request from its [`FrameHeader`] and payload bytes.
     pub fn decode(header: &FrameHeader, payload: &[u8]) -> Result<Self> {
+        if header.version != PROTOCOL_VERSION {
+            return Err(BrokerError::UnsupportedVersion {
+                found: header.version,
+                expected: PROTOCOL_VERSION,
+            });
+        }
         let header_fds = header.expected_fds()?;
         let required_fds = usize::from(header.msg_type == msg_type::IMPORT_FD);
         if header_fds != required_fds {
@@ -684,13 +633,7 @@ impl Request {
                 let role = AttachRole::from_u8(role_raw).ok_or_else(|| {
                     BrokerError::Protocol(format!("invalid AttachRole discriminant {role_raw}"))
                 })?;
-                let min_version = cur.get_u16()?;
-                let max_version = cur.get_u16()?;
-                Self::Attach {
-                    role,
-                    min_version,
-                    max_version,
-                }
+                Self::Attach { role }
             }
             msg_type::COMMIT_ACTIVE => Self::CommitActive,
             msg_type::DETACH => Self::Detach,
@@ -713,11 +656,9 @@ impl Request {
                 let arena_offset = cur.get_u64()?;
                 let arena_len = cur.get_u32()?;
                 let mut patches = [IoctlPatch::NONE; MAX_IOCTL_PATCHES];
-                if header.version >= PATCHES_PROTOCOL_VERSION {
-                    for p in &mut patches {
-                        p.word0 = cur.get_u32()?;
-                        p.word1 = cur.get_u32()?;
-                    }
+                for p in &mut patches {
+                    p.word0 = cur.get_u32()?;
+                    p.word1 = cur.get_u32()?;
                 }
                 Self::Ioctl {
                     fd,
@@ -747,11 +688,6 @@ impl Request {
                 }
             }
             msg_type::MAP_TRANSIENT_SCATTER => {
-                if header.version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
-                    return Err(BrokerError::Protocol(format!(
-                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
-                    )));
-                }
                 let prot = cur.get_u32()?;
                 let count = cur.get_u32()? as usize;
                 if count == 0 || count > MAX_TRANSIENT_SCATTER_RUNS {
@@ -801,12 +737,7 @@ impl Request {
 
 impl Response {
     /// Encodes this response into `(FrameHeader, payload)` with the specified attached FD count.
-    pub fn encode(
-        &self,
-        version: u16,
-        correlation_id: u64,
-        fd_count: usize,
-    ) -> Result<(FrameHeader, Vec<u8>)> {
+    pub fn encode(&self, correlation_id: u64, fd_count: usize) -> Result<(FrameHeader, Vec<u8>)> {
         let flags = match fd_count {
             0 => 0,
             1 => FLAG_HAS_ONE_FD,
@@ -831,9 +762,9 @@ impl Response {
                 msg_type::ERROR
             }
             Self::Attach(r) => {
-                buf.extend_from_slice(&r.negotiated_version.to_le_bytes());
                 buf.push(r.role as u8);
                 buf.push(u8::from(r.has_ring));
+                buf.extend_from_slice(&[0u8; 2]);
                 buf.extend_from_slice(&r.max_ioctl_param_len.to_le_bytes());
                 buf.extend_from_slice(&r.epoch.to_le_bytes());
                 buf.extend_from_slice(&r.arena_base.to_le_bytes());
@@ -912,7 +843,7 @@ impl Response {
             )));
         }
         let header = FrameHeader {
-            version,
+            version: PROTOCOL_VERSION,
             msg_type: mtype,
             flags,
             payload_len,
@@ -923,6 +854,12 @@ impl Response {
 
     /// Decodes a response from its [`FrameHeader`] and payload bytes.
     pub fn decode(header: &FrameHeader, payload: &[u8]) -> Result<Self> {
+        if header.version != PROTOCOL_VERSION {
+            return Err(BrokerError::UnsupportedVersion {
+                found: header.version,
+                expected: PROTOCOL_VERSION,
+            });
+        }
         let header_fds = header.expected_fds()?;
         let mut cur = Cursor::new(payload);
         let resp = match header.msg_type {
@@ -941,18 +878,22 @@ impl Response {
                 }
             }
             msg_type::ATTACH_REPLY => {
-                let negotiated_version = cur.get_u16()?;
                 let role_raw = cur.get_u8()?;
                 let role = WardenRole::from_u8(role_raw).ok_or_else(|| {
                     BrokerError::Protocol(format!("invalid WardenRole discriminant {role_raw}"))
                 })?;
                 let has_ring = cur.get_bool()?;
+                let pad = cur.get_array::<2>()?;
+                if pad != [0, 0] {
+                    return Err(BrokerError::Protocol(
+                        "non-zero reserved padding in AttachReply".into(),
+                    ));
+                }
                 let max_ioctl_param_len = cur.get_u32()?;
                 let epoch = cur.get_u64()?;
                 let arena_base = cur.get_u64()?;
                 let arena_size = cur.get_u64()?;
                 Self::Attach(AttachReply {
-                    negotiated_version,
                     epoch,
                     role,
                     arena_base,
@@ -1221,18 +1162,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_negotiation_supports_n_and_n_minus_1() {
-        assert_eq!(negotiate_version(4, 5), Some(5));
-        assert_eq!(negotiate_version(4, 4), Some(4));
-        assert_eq!(negotiate_version(5, 5), Some(5));
-        assert_eq!(negotiate_version(1, 9), Some(5));
-        assert_eq!(negotiate_version(3, 3), None);
-        assert_eq!(negotiate_version(6, 7), None);
-        assert_eq!(negotiate_version(5, 4), None);
-        assert!(is_supported_version(PROTOCOL_VERSION));
-        assert!(is_supported_version(MIN_SUPPORTED_PROTOCOL_VERSION));
-        assert!(!is_supported_version(0));
-        assert!(!is_supported_version(PROTOCOL_VERSION + 1));
+    fn decode_rejects_any_version_other_than_protocol_version() {
+        let (req_hdr, req_payload) = Request::Attach {
+            role: AttachRole::Active,
+        }
+        .encode(1)
+        .unwrap();
+        let (resp_hdr, resp_payload) = Response::Attach(AttachReply {
+            epoch: 1,
+            role: WardenRole::Active,
+            arena_base: DEFAULT_ARENA_BASE,
+            arena_size: DEFAULT_ARENA_SIZE as u64,
+            max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
+            has_ring: true,
+        })
+        .encode(1, 2)
+        .unwrap();
+
+        for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let mut bad_req = req_hdr;
+            bad_req.version = bad;
+            assert_eq!(
+                Request::decode(&bad_req, &req_payload),
+                Err(BrokerError::UnsupportedVersion {
+                    found: bad,
+                    expected: PROTOCOL_VERSION,
+                })
+            );
+
+            let mut bad_resp = resp_hdr;
+            bad_resp.version = bad;
+            assert_eq!(
+                Response::decode(&bad_resp, &resp_payload),
+                Err(BrokerError::UnsupportedVersion {
+                    found: bad,
+                    expected: PROTOCOL_VERSION,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1240,13 +1207,9 @@ mod tests {
         let requests = vec![
             Request::Attach {
                 role: AttachRole::Active,
-                min_version: 3,
-                max_version: 4,
             },
             Request::Attach {
                 role: AttachRole::Standby,
-                min_version: 3,
-                max_version: 3,
             },
             Request::CommitActive,
             Request::Detach,
@@ -1311,7 +1274,7 @@ mod tests {
         ];
 
         for (i, req) in requests.iter().enumerate() {
-            let (hdr, payload) = req.encode(PROTOCOL_VERSION, i as u64).unwrap();
+            let (hdr, payload) = req.encode(i as u64).unwrap();
             let raw_hdr = hdr.encode();
             let decoded_hdr = FrameHeader::decode(&raw_hdr).unwrap();
             assert_eq!(decoded_hdr, hdr);
@@ -1327,7 +1290,6 @@ mod tests {
                 detail: "inappropriate ioctl".into(),
             },
             Response::Attach(AttachReply {
-                negotiated_version: 4,
                 epoch: 1,
                 role: WardenRole::Active,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1344,7 +1306,7 @@ mod tests {
                 epoch: 2,
             },
             Response::State(BrokerStateSnapshot {
-                protocol_version: 4,
+                protocol_version: PROTOCOL_VERSION,
                 job_id: JobId::new(1, 42),
                 epoch: 3,
                 arena_base: DEFAULT_ARENA_BASE,
@@ -1391,7 +1353,7 @@ mod tests {
                 Response::FdExported(_) | Response::PollNotifier => 1,
                 _ => 0,
             };
-            let (hdr, payload) = resp.encode(PROTOCOL_VERSION, i as u64, fd_count).unwrap();
+            let (hdr, payload) = resp.encode(i as u64, fd_count).unwrap();
             let decoded_hdr = FrameHeader::decode(&hdr.encode()).unwrap();
             let decoded = Response::decode(&decoded_hdr, &payload).unwrap();
             assert_eq!(&decoded, resp);
@@ -1399,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn ioctl_patches_roundtrip_reject_malformed_and_need_v3() {
+    fn ioctl_patches_roundtrip_and_reject_malformed() {
         let fd = IoctlPatch::fd(0, BrokerFd(7)).unwrap();
         assert_eq!(
             fd.kind().unwrap(),
@@ -1428,31 +1390,6 @@ mod tests {
         ] {
             assert!(bad.kind().is_err(), "{bad:?}");
         }
-
-        let req = Request::Ioctl {
-            fd: BrokerFd(3),
-            request: 1,
-            arena_offset: 0,
-            arena_len: 64,
-            flags: IOCTL_FLAG_PATCHED,
-            patches: [fd, IoctlPatch::NONE],
-        };
-        assert!(matches!(
-            req.encode(PATCHES_PROTOCOL_VERSION - 1, 1),
-            Err(BrokerError::InvalidArgument(_))
-        ));
-        let (hdr, payload) = Request::Ioctl {
-            fd: BrokerFd(3),
-            request: 1,
-            arena_offset: 0,
-            arena_len: 64,
-            flags: 0,
-            patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
-        }
-        .encode(PATCHES_PROTOCOL_VERSION - 1, 1)
-        .unwrap();
-        assert_eq!(payload.len(), 28);
-        assert!(Request::decode(&hdr, &payload).is_ok());
     }
 
     #[test]
@@ -1487,26 +1424,13 @@ mod tests {
     }
 
     #[test]
-    fn map_transient_scatter_validates_version_and_run_bounds() {
-        let req = Request::MapTransientScatter {
-            prot: 3,
-            runs: vec![TransientScatterRun {
-                fd: BrokerFd(1),
-                offset: 0,
-                len: 4096,
-            }],
-        };
-        assert!(matches!(
-            req.encode(MAP_TRANSIENT_SCATTER_MIN_VERSION - 1, 1),
-            Err(BrokerError::Protocol(_))
-        ));
-
+    fn map_transient_scatter_validates_run_bounds() {
         let empty = Request::MapTransientScatter {
             prot: 3,
             runs: Vec::new(),
         };
         assert!(matches!(
-            empty.encode(PROTOCOL_VERSION, 1),
+            empty.encode(1),
             Err(BrokerError::InvalidArgument(_))
         ));
 
@@ -1522,7 +1446,7 @@ mod tests {
             ],
         };
         assert!(matches!(
-            too_many.encode(PROTOCOL_VERSION, 1),
+            too_many.encode(1),
             Err(BrokerError::InvalidArgument(_))
         ));
     }
