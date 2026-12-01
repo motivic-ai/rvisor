@@ -10,13 +10,14 @@
 //! - Registry queries live job blob roots at GC mark time.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, MtlsTransportError};
 use rvisor_protocol::{
     Attempt, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
     PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
@@ -26,6 +27,9 @@ use crate::error::LogError;
 use crate::log::{
     CompactionStats, CreateOutcome, ExitOutcome, JobState, LiveJobRoot, PlacementOutcome,
     ShardCapabilities, ShardLog, ShardStateMachineVersion,
+};
+use crate::mtls::{
+    LogMtlsConfig, LogMtlsConnector, LogMtlsError, LogMtlsListener, VerifiedLogPeer,
 };
 use crate::rpc::{
     CONTROL_FRAME_MAGIC, ControlMessage, JobSummary, PendingCreate, RpcError, WorkerSummary,
@@ -848,6 +852,91 @@ fn snapshot_ready_status(guard: &LogState, job_id: JobId) -> (JobReadyStatus, bo
     )
 }
 
+enum LogServerIo {
+    Plain(TcpStream),
+    Mtls(Box<MtlsServerStream>),
+}
+
+impl LogServerIo {
+    fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Mtls(stream) => stream.get_ref(),
+        }
+    }
+}
+
+impl Read for LogServerIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Mtls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for LogServerIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Mtls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Mtls(stream) => stream.flush(),
+        }
+    }
+}
+
+enum LogClientIo {
+    Plain(TcpStream),
+    Mtls(Box<MtlsClientStream>),
+}
+
+impl LogClientIo {
+    fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Mtls(stream) => stream.get_ref(),
+        }
+    }
+}
+
+impl Read for LogClientIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Mtls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for LogClientIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Mtls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Mtls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn mtls_error_to_io(err: LogMtlsError) -> io::Error {
+    match err {
+        LogMtlsError::Io(e) | LogMtlsError::Transport(MtlsTransportError::Io(e)) => e,
+        other => io::Error::other(other),
+    }
+}
+
 /// Serve a persistent `"RVSC"` control stream until client EOF, protocol error,
 /// or [`SharedShardLog::signal_shutdown`].
 ///
@@ -855,21 +944,47 @@ fn snapshot_ready_status(guard: &LogState, job_id: JobId) -> (JobReadyStatus, bo
 /// 4 magic bytes (`b"RVSC"`) to multiplex worker (`b"RVSP"`) and log client
 /// connections on the same TCP listener.
 pub fn handle_control_stream(
-    mut stream: TcpStream,
+    stream: TcpStream,
     magic_already_read: bool,
     shared_log: &SharedShardLog,
 ) -> Result<(), RpcError> {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(ACTIVE_IO_TIMEOUT));
+    handle_control_stream_inner(LogServerIo::Plain(stream), magic_already_read, shared_log)
+}
+
+/// Serve a persistent `"RVSC"` control stream over an authenticated mTLS 1.3
+/// [`MtlsServerStream`] until client EOF, protocol error, or [`SharedShardLog::signal_shutdown`].
+pub fn handle_control_stream_mtls(
+    stream: MtlsServerStream,
+    magic_already_read: bool,
+    shared_log: &SharedShardLog,
+) -> Result<(), RpcError> {
+    handle_control_stream_inner(
+        LogServerIo::Mtls(Box::new(stream)),
+        magic_already_read,
+        shared_log,
+    )
+}
+
+fn handle_control_stream_inner(
+    mut stream: LogServerIo,
+    magic_already_read: bool,
+    shared_log: &SharedShardLog,
+) -> Result<(), RpcError> {
+    let _ = stream.tcp_stream().set_nodelay(true);
+    let _ = stream
+        .tcp_stream()
+        .set_write_timeout(Some(ACTIVE_IO_TIMEOUT));
     let mut first_has_magic = magic_already_read;
 
     loop {
         let (hdr, msg) = if first_has_magic {
             first_has_magic = false;
-            let _ = stream.set_read_timeout(Some(ACTIVE_IO_TIMEOUT));
+            let _ = stream
+                .tcp_stream()
+                .set_read_timeout(Some(ACTIVE_IO_TIMEOUT));
             read_frame_after_magic(&mut stream, CONTROL_FRAME_MAGIC)?
         } else {
-            let _ = stream.set_read_timeout(Some(IDLE_READ_POLL));
+            let _ = stream.tcp_stream().set_read_timeout(Some(IDLE_READ_POLL));
             let mut first_byte = [0u8; 1];
             loop {
                 if shared_log.is_shutdown() {
@@ -889,7 +1004,9 @@ pub fn handle_control_stream(
                     Err(err) => return Err(RpcError::Io(err)),
                 }
             }
-            let _ = stream.set_read_timeout(Some(ACTIVE_IO_TIMEOUT));
+            let _ = stream
+                .tcp_stream()
+                .set_read_timeout(Some(ACTIVE_IO_TIMEOUT));
             let mut rest_magic = [0u8; 3];
             stream.read_exact(&mut rest_magic)?;
             let magic = [first_byte[0], rest_magic[0], rest_magic[1], rest_magic[2]];
@@ -998,6 +1115,94 @@ impl LogServer {
         })
     }
 
+    /// Bind an mTLS 1.3 TCP listener on `addr` (e.g. `"127.0.0.1:0"`) and start serving
+    /// `shared_log` only to SPIFFE-authenticated peers permitted by `mtls_config`.
+    ///
+    /// TLS 1.3 handshakes and [`crate::verify_log_peer`] authorization execute on each
+    /// connection's worker thread so slow or malicious peers cannot block the accept loop.
+    pub fn bind_with_mtls(
+        addr: impl ToSocketAddrs,
+        shared_log: SharedShardLog,
+        mtls_config: LogMtlsConfig,
+    ) -> std::io::Result<Self> {
+        let mtls_listener =
+            Arc::new(LogMtlsListener::bind(addr, mtls_config).map_err(mtls_error_to_io)?);
+        let local_addr = mtls_listener.local_addr()?;
+        mtls_listener.tcp_listener().set_nonblocking(true)?;
+        shared_log.reset_shutdown();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let accept_stop = Arc::clone(&stop);
+        let accept_log = shared_log.clone();
+        let accept_clients = Arc::clone(&active_clients);
+
+        let accept_thread = thread::Builder::new()
+            .name("rvisor-log-accept".into())
+            .spawn(move || {
+                while !accept_stop.load(Ordering::Acquire) {
+                    match mtls_listener.tcp_listener().accept() {
+                        Ok((stream, _peer)) => {
+                            let (lock, _) = &*accept_clients;
+                            let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if *count >= MAX_CONCURRENT_CLIENTS {
+                                drop(count);
+                                drop(stream);
+                                continue;
+                            }
+                            *count += 1;
+                            drop(count);
+
+                            let client_log = accept_log.clone();
+                            let client_slots = Arc::clone(&accept_clients);
+                            let worker_listener = Arc::clone(&mtls_listener);
+                            let spawn_res = thread::Builder::new()
+                                .name("rvisor-log-client".into())
+                                .spawn(move || {
+                                    let _slot = ClientSlotGuard {
+                                        active_clients: client_slots,
+                                    };
+                                    if stream.set_nonblocking(false).is_ok()
+                                        && let Ok((tls_stream, _verified_peer)) =
+                                            worker_listener.accept_stream(stream)
+                                    {
+                                        let _ = handle_control_stream_mtls(
+                                            tls_stream,
+                                            false,
+                                            &client_log,
+                                        );
+                                    }
+                                });
+                            if spawn_res.is_err() {
+                                let (lock, cv) = &*accept_clients;
+                                let mut count = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                *count = count.saturating_sub(1);
+                                cv.notify_all();
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(ACCEPT_POLL_SLEEP);
+                        }
+                        Err(_) => {
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(ACCEPT_POLL_SLEEP);
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr: local_addr,
+            shared_log,
+            stop,
+            accept_thread: Some(accept_thread),
+            active_clients,
+        })
+    }
+
     /// Return the bound local socket address (useful when bound to port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
@@ -1041,9 +1246,10 @@ impl Drop for LogServer {
     }
 }
 
-/// Typed synchronous TCP client speaking the `"RVSC"` log client protocol.
+/// Typed synchronous TCP client speaking the `"RVSC"` log client protocol (plaintext or mTLS 1.3).
 pub struct LogClient {
-    stream: TcpStream,
+    stream: LogClientIo,
+    peer: Option<Box<VerifiedLogPeer>>,
     timeout: Duration,
     next_correlation_id: u64,
 }
@@ -1059,7 +1265,8 @@ impl LogClient {
                     stream.set_read_timeout(Some(timeout))?;
                     stream.set_write_timeout(Some(timeout))?;
                     return Ok(Self {
-                        stream,
+                        stream: LogClientIo::Plain(stream),
+                        peer: None,
                         timeout,
                         next_correlation_id: 1,
                     });
@@ -1070,6 +1277,37 @@ impl LogClient {
         Err(RpcError::Io(last_err.unwrap_or_else(|| {
             std::io::Error::new(ErrorKind::InvalidInput, "no socket addresses resolved")
         })))
+    }
+
+    /// Connect to an mTLS-enabled [`LogServer`] using `connector` and TLS SNI `server_name`
+    /// (for example [`crate::DEFAULT_LOG_TLS_SERVER_NAME`]), applying `timeout` to connect,
+    /// TLS handshake, and subsequent RPC read/write operations.
+    pub fn connect_with_mtls(
+        addr: SocketAddr,
+        timeout: Duration,
+        connector: &LogMtlsConnector,
+        server_name: &str,
+    ) -> Result<Self, RpcError> {
+        let (stream, peer) = connector
+            .clone()
+            .with_connect_timeout(timeout)
+            .with_handshake_timeout(timeout)
+            .connect_with_server_name(addr, server_name)
+            .map_err(|err| RpcError::Io(mtls_error_to_io(err)))?;
+        let _ = stream.get_ref().set_nodelay(true);
+        stream.get_ref().set_read_timeout(Some(timeout))?;
+        stream.get_ref().set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            stream: LogClientIo::Mtls(Box::new(stream)),
+            peer: Some(Box::new(peer)),
+            timeout,
+            next_correlation_id: 1,
+        })
+    }
+
+    /// Returns the authenticated server peer metadata when connected via [`Self::connect_with_mtls`].
+    pub fn verified_peer(&self) -> Option<&VerifiedLogPeer> {
+        self.peer.as_deref()
     }
 
     /// Send a raw [`ControlMessage`] and read the correlated reply.
@@ -1093,9 +1331,12 @@ impl LogClient {
         let extended = self
             .timeout
             .saturating_add(Duration::from_millis(clamped_wait_ms));
-        self.stream.set_read_timeout(Some(extended))?;
+        self.stream.tcp_stream().set_read_timeout(Some(extended))?;
         let res = self.round_trip(msg);
-        let _ = self.stream.set_read_timeout(Some(self.timeout));
+        let _ = self
+            .stream
+            .tcp_stream()
+            .set_read_timeout(Some(self.timeout));
         res
     }
 
