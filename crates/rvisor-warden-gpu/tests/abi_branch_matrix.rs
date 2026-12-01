@@ -912,3 +912,196 @@ fn all_six_branches_refuse_intentional_step5_isolation_denials_before_driver() {
         );
     }
 }
+
+#[test]
+fn all_six_branches_refuse_r615_audit_named_denials() {
+    for &ver in ALL_BRANCHES {
+        let dv = DriverVersion::parse(ver).unwrap();
+        let major = dv.major;
+        let abi = DriverAbi::for_version(dv, false).unwrap();
+
+        // 1. Under DEFAULT_COMPUTE, all 15 calls from the 615.71.09 audit are denied before driver.
+        let rig = Rig::with(CapabilityMask::DEFAULT_COMPUTE, ver);
+        let client = rig.client();
+        let dev = 0x2001;
+        let sub = 0x3001;
+        assert_eq!(
+            rig.alloc(
+                client,
+                client,
+                dev,
+                c::NV01_DEVICE_0.raw(),
+                Some(
+                    &Nv0080AllocParameters {
+                        h_client_share: NvHandle(client),
+                        ..Default::default()
+                    }
+                    .to_bytes()
+                ),
+            )
+            .out
+            .status,
+            0
+        );
+        assert_eq!(
+            rig.alloc(
+                client,
+                dev,
+                sub,
+                c::NV20_SUBDEVICE_0.raw(),
+                Some(&Nv2080AllocParameters::default().to_bytes()),
+            )
+            .out
+            .status,
+            0
+        );
+
+        let before = rig.dispatched();
+
+        // Both RM_ALLOC classes denied with NV_ERR_INVALID_CLASS.
+        for (idx, &(class, size)) in [
+            (c::AMPERE_SMC_MONITOR_SESSION, 8usize),
+            (c::NV04_DISPLAY_COMMON.raw(), 0usize),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let payload = vec![0u8; size];
+            let resp = rig.alloc(
+                client,
+                dev,
+                0x6000 + idx as u32,
+                class,
+                (size > 0).then_some(payload.as_slice()),
+            );
+            assert_eq!(resp.ret, Ok(0), "branch {ver} class {class:#x}");
+            assert_eq!(
+                resp.out.status,
+                c::NV_ERR_INVALID_CLASS,
+                "branch {ver} class {class:#x} must answer NV_ERR_INVALID_CLASS"
+            );
+        }
+
+        // All 13 RM_CONTROL commands denied with NV_ERR_NOT_SUPPORTED.
+        let mut controls: Vec<(u32, u32)> = vec![
+            (client, c::NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE),
+            (sub, c::NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS),
+            (sub, c::NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS),
+            (sub, c::NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS),
+            (sub, c::NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS),
+            (sub, c::NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES),
+        ];
+        if major >= 570 {
+            controls.push((sub, c::NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO));
+            controls.push((sub, c::NV2080_CTRL_CMD_BUS_GET_PCIE_CPL_ATOMICS_CAPS));
+        }
+        if major >= 580 {
+            controls.push((sub, c::NV2080_CTRL_CMD_ECC_GET_REPAIR_STATUS));
+        }
+        if major >= 595 {
+            controls.push((sub, c::NV90E7_CTRL_CMD_BBX_GET_TIME_DATA));
+        }
+        for &(obj, cmd) in &controls {
+            let size = abi.rm_control(cmd).unwrap().max_payload as usize;
+            let resp = rig.control(client, obj, cmd, &vec![0u8; size]);
+            assert_eq!(resp.ret, Ok(0), "branch {ver} cmd {cmd:#x}");
+            assert_eq!(
+                resp.out.status,
+                c::NV_ERR_NOT_SUPPORTED,
+                "branch {ver} cmd {cmd:#x} must answer NV_ERR_NOT_SUPPORTED"
+            );
+        }
+        assert_eq!(
+            rig.dispatched(),
+            before,
+            "branch {ver}: none of the 15 denied calls may reach the host driver under DEFAULT_COMPUTE"
+        );
+
+        // 2. Even with GRAPHICS enabled, both classes and the 10 isolation/topology/session/counter
+        //    controls stay denied before reaching the host driver.
+        let grig = Rig::with(
+            CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::GRAPHICS),
+            ver,
+        );
+        let gclient = grig.client();
+        assert_eq!(
+            grig.alloc(
+                gclient,
+                gclient,
+                dev,
+                c::NV01_DEVICE_0.raw(),
+                Some(
+                    &Nv0080AllocParameters {
+                        h_client_share: NvHandle(gclient),
+                        ..Default::default()
+                    }
+                    .to_bytes()
+                ),
+            )
+            .out
+            .status,
+            0
+        );
+        assert_eq!(
+            grig.alloc(
+                gclient,
+                dev,
+                sub,
+                c::NV20_SUBDEVICE_0.raw(),
+                Some(&Nv2080AllocParameters::default().to_bytes()),
+            )
+            .out
+            .status,
+            0
+        );
+        let gbefore = grig.dispatched();
+        for (idx, &(class, size)) in [
+            (c::AMPERE_SMC_MONITOR_SESSION, 8usize),
+            (c::NV04_DISPLAY_COMMON.raw(), 0usize),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let payload = vec![0u8; size];
+            let resp = grig.alloc(
+                gclient,
+                dev,
+                0x6100 + idx as u32,
+                class,
+                (size > 0).then_some(payload.as_slice()),
+            );
+            assert_eq!(resp.ret, Ok(0), "branch {ver} graphics class {class:#x}");
+            assert_eq!(resp.out.status, c::NV_ERR_INVALID_CLASS);
+        }
+        let mut always_denied: Vec<(u32, u32)> = vec![
+            (gclient, c::NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE),
+            (sub, c::NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS),
+            (sub, c::NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS),
+            (sub, c::NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS),
+            (sub, c::NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS),
+            (sub, c::NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES),
+        ];
+        if major >= 570 {
+            always_denied.push((sub, c::NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO));
+        }
+        if major >= 595 {
+            always_denied.push((sub, c::NV90E7_CTRL_CMD_BBX_GET_TIME_DATA));
+        }
+        for &(obj, cmd) in &always_denied {
+            let size = abi.rm_control(cmd).unwrap().max_payload as usize;
+            let resp = grig.control(gclient, obj, cmd, &vec![0u8; size]);
+            assert_eq!(resp.ret, Ok(0), "branch {ver} graphics cmd {cmd:#x}");
+            assert_eq!(resp.out.status, c::NV_ERR_NOT_SUPPORTED);
+        }
+        assert_eq!(
+            grig.dispatched(),
+            gbefore,
+            "branch {ver}: isolation/topology denials must stay refused even with GRAPHICS"
+        );
+    }
+}

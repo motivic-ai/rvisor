@@ -1094,6 +1094,8 @@ const fn is_untranslated_topology_or_isolation_rm_control(cmd: u32) -> bool {
             | c::NV0000_CTRL_CMD_GPU_GET_UUID_INFO
             | c::NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE
             | c::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS
+            // Cross-process GPU accounting query taking raw host gpuId and pid (gVisor graphics only)
+            | c::NV0000_CTRL_CMD_GPUACCT_GET_ACCOUNTING_STATE
             | c::NV0000_CTRL_CMD_SYNC_GPU_BOOST_GROUP_INFO
             | c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2
             | c::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX
@@ -1108,6 +1110,20 @@ const fn is_untranslated_topology_or_isolation_rm_control(cmd: u32) -> bool {
             | c::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS
             | c::NV2080_CTRL_CMD_GPU_GET_PARTITION_CAPACITY
             | c::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
+            // Physical rack/IB GUID and chassis/slot/node host topology (gVisor fabric-imex|graphics only)
+            | c::NV2080_CTRL_CMD_NVLINK_GET_PLATFORM_INFO
+            // Card-wide active NVENC/NVFBC sessions across tenants (gVisor graphics only)
+            | c::NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS
+            | c::NV2080_CTRL_GPU_GET_NVFBC_SW_SESSION_STATS
+            // Host PCIe link error/utilization counters and peer-DBDF topology probe (gVisor graphics only)
+            | c::NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS
+            | c::NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS
+            | c::NV2080_CTRL_CMD_BUS_GET_PCIE_REQ_ATOMICS_CAPS
+            // Physical framebuffer page addresses; also refused natively on L40S (gVisor graphics only)
+            | c::NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES
+            // Host/card-lifetime InfoROM BBX timestamps; LAST_FLUSH_TIME also refused natively on L40S (gVisor graphics only)
+            | c::NV90E7_CTRL_CMD_BBX_GET_LAST_FLUSH_TIME
+            | c::NV90E7_CTRL_CMD_BBX_GET_TIME_DATA
             // Host GPU / compute instance UUIDs (UVM expects the guest-visible ones)
             | c::NVC637_CTRL_CMD_GET_UUID
             | c::NVC638_CTRL_CMD_GET_UUID

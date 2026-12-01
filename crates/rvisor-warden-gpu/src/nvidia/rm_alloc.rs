@@ -219,6 +219,14 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         } else {
             (h.class, None)
         };
+        // Named class denials regardless of capabilities:
+        // - AMPERE_SMC_MONITOR_SESSION (0xc640): NVC640_ALLOCATION_PARAMETERS.capDescriptor takes a
+        //   host capability fd for card-wide SMC/MIG monitoring across partitions; absent from gVisor.
+        // - NV04_DISPLAY_COMMON (0x0073): display hardware control object; refused natively on
+        //   headless L40S; gVisor gates to graphics only.
+        if class == c::AMPERE_SMC_MONITOR_SESSION || class == c::NV04_DISPLAY_COMMON.raw() {
+            return self.deny_alloc(addr, mem, &primary, &h, class);
+        }
         // The driver sizes the parameters by class and ignores `paramsSize`
         // (`rmapiParamsCopyInit`; gVisor `rmAllocSimpleParams`), so it is not checked.
         let spec = match abi.check_rm_alloc(ClassId::new(class), caps, 0) {

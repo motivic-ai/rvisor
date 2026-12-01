@@ -952,6 +952,9 @@ impl Audit<'_> {
                     s.name(),
                     kind_text(s.kind)
                 ),
+                None if *class == c::AMPERE_SMC_MONITOR_SESSION => {
+                    format!("RM_ALLOC class {class:#06x} AMPERE_SMC_MONITOR_SESSION [denied]")
+                }
                 None => format!("RM_ALLOC class {class:#06x} [not in ABI table]"),
             },
             Key::AllocMemory(class) => match abi.rm_alloc(ClassId::new(*class)) {
