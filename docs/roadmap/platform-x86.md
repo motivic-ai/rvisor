@@ -2,7 +2,7 @@
 
 Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via `[contract]` PR) and `rvisor-kernel-platform` (`LinuxHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, x86-64 vDSO, x86-64 `cpu.rs`). All local Linux measurements below ran on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`, `CPUID(7,0).ECX PKU=0 OSPKE=0`, `rustc 1.100.0`, `runsc version release-20261123.2; spec: 1.2.1`).
 
-Last updated at `main` = `e3ecc3d2` (2026-11-30, Phase 2 + `#1280`/`#1300` x86-64 ptrace co-pinning wave complete).
+Last updated at `main` = `97205658` (2026-12-01, after the roadmap scrum on `#1362`; work stretch opened by `#1363`). The numbers in "State on `main`" predate that and are unchanged.
 
 ## State on `main`
 
@@ -34,19 +34,32 @@ Last updated at `main` = `e3ecc3d2` (2026-11-30, Phase 2 + `#1280`/`#1300` x86-6
 - **Post-Phase-2 3-column end-to-end scoreboards (`cfc91f48`, recorded in `BENCHMARKS.md`):** `rvisor systrap` vs `runsc --platform=systrap` (3-run medians): start-up `20.98` vs `38.74 ms` (`1.85×`), libc-shaped `getpid` `236.51` vs `432.47 ns` (`1.83×`), host PSS `6.49` vs `49.68 MiB` (`7.6×`), snapshot `11.00` vs `13.26 ms` (stw `0.19 ms`), lazy restore `2.79` vs `34.46 ms` (`12.4×`), loopback TCP 64 B RTT `13.90` vs `94.14 µs` (`6.8×`), `busybox sh -c true` `22.82` vs `35.23 ms`, 3,000-file tree `169.75` vs `380.96 ms`.
 - **Repo hygiene & cross-arch build:** Proved by `cargo xtask check` (exit 0) and `cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform --all-targets -- -D warnings` (exit 0; native arm64 runtime execution **not verified** locally, covered by `CI/Linux (arm64)`).
 
-## Next Steps (Phase 3 / remaining items)
+## Next Steps
 
-1. **Cross-swath integration follow-ups:**
-   - Support `kernel` on `#384` step 2 (storing extended XSAVE state in task tables and snapshot manifests for mid-instruction snapshots and `fork`).
-2. **Hardware-gated x86-64 milestones (`#261`):**
-   - **Second nested-Intel run (`#261`):** record full x86-64 suite output (including post-`#1280` ptrace and post-`#1177` systrap) in `BENCHMARKS.md`.
-   - **Bare-metal KVM run (`#261`):** settle K2 Arrangement (a) vs (b) (`docs/designs/k2-ring0-kvm.md`), bare-metal `WRPKRU` reference numbers, and whether KVM becomes the default backend on bare-metal hosts.
+The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, console and block. Steps 1 to 4 are that work, in order; each is its own pull request.
+
+1. **Vivid machine core (x86-64 first):**
+   1. **Split `kvm/x86_64.rs`, behaviour-neutral (`#1393`, open).** ISA-neutral KVM UAPI, `kvm_ioctl` and the dirty ring move to `kvm/sys.rs` and `kvm/dirty_ring.rs` (compiled on arm64 too); x86-64 UAPI and CPUID helpers move to `kvm/x86_64/`. Proof: unchanged pass counts for `acceptance_kvm_x86_64`, `x86_64_m11_readiness` and `xsave_fp_state` on a host with `/dev/kvm`.
+   2. **Owned handles.** `Kvm`, `Vm` and `RunPage` in `kvm/vm.rs`, crate-private, with `KvmPlatform` moved onto them. Proof: unchanged tests plus back-to-back `trap_cost` KVM rows.
+   3. **Cross-ISA machine interface.** `VcpuFd`, `VmExit`, `Machine` and the `MachineArch` trait as settled on `#7`: the ISA owns the order of VM, vCPU and interrupt-controller creation (`build`) and of save and restore (`flush_to_guest_ram`, `save`, `restore`). x86-64 `impl` with in-kernel interrupt controller, `irqfd` and `ioeventfd`, tested in this crate with a hand-written guest payload. Needs the platform-arm64 lead's signed review.
+   4. **Machine loop, virtio-mmio transport, console, block, Linux direct boot** in the new crate `rvisor-vivid`, which carries `#![forbid(unsafe_code)]` (owner approval on `#1381`). Proof: stock Linux kernel to guest exec, a committed bench with a Firecracker column on the same host, and a resume test that keeps a value in RAM and a file offset. Guest kernel and root filesystem build: `#1388`.
+   5. **`JobRuntime::Vivid` `[contract]` pull request**, after the boot-to-exec proof is on `main`. Control reviews the wire change; devex renames the Python `vm` placeholder in it.
+   - Joins: network's virtio-net on `NicPort` after the transport passes a frame loopback test; devex's agent over a second virtio console (`#1365`); gpu's passthrough device needs a host with both KVM and a GPU, which does not exist yet.
+   - Windows and UEFI are a later proposal, after the Linux boot proof.
+2. **amd64 build-variant predicate (`#1394`, open):** `x86_64_microarch_level(&CpuFeatures)` in `cpu.rs`, for control's image-build placement hook (`linux/amd64` `variant` `v1`..`v4`).
+3. **Extended FP state (`#1382`):** kernel takes the storage, after `#1351` and `#1352`. This swath owes the tests: AVX and AVX-512 state surviving a mid-stream snapshot and `fork` on all three backends.
+4. **Hardware-gated x86-64 milestones (`#261`):**
+   - **Second nested-Intel run:** the test half passed at `97205658` on a nested Intel host with Linux 7.0 (results on `#261`). The bench half is owed, three runs each on a quiet host, recorded in `BENCHMARKS.md`.
+   - **Bare-metal KVM run:** settle K2 Arrangement (a) vs (b) (`docs/designs/k2-ring0-kvm.md`), bare-metal `WRPKRU` reference numbers, and whether KVM becomes the default backend on bare-metal hosts. No bare-metal host exists yet.
    - **Production K2 (warden in KVM guest ring 0):** depends on the bare-metal KVM measurement.
 
 ## Decisions
 
 ### Made
 
+- **The Vivid VMM is a new crate `rvisor-vivid` with `#![forbid(unsafe_code)]`; KVM and guest-memory `unsafe` stays in `rvisor-kernel-platform/src/kvm/`; Linux direct boot comes first, Windows and UEFI stay in scope (owner, `#1381`).**
+- **The cross-ISA machine trait lets each ISA own creation and save/restore order (`#7`):** x86-64 KVM refuses `KVM_CREATE_IRQCHIP` once a vCPU exists and arm64 KVM refuses a vCPU once the vGIC is initialised, both observed on 2026-12-01 and recorded on `#7`.
+- **Cold wardens take the TSC frequency from the KVM timing leaf when CPUID leaf `0x15` is empty (PR #1355, `849b0a24`):** Settled by the fresh-warden benchmark in `BENCHMARKS.md`.
 - **Default x86-64 warden backend is `SeccompTrapPlatform` with `SeccompTrapConfig::adaptive` spin (PRs #217, #515):** Settled by `crates/rvisor-kernel-platform/BENCHMARKS.md` (`trap_cost`, `runsc_scoreboard`, `systrap_wait`). Adaptive back-off eliminates 2–10× contention regressions under CPU scarcity while keeping idle latency intact.
 - **`LinuxHost::dirty_pages` uses `cachestat_hybrid` (`cachestat` + `PAGEMAP_SCAN` `vec_len = 256` + cached `< 6.7` `pread64` fallback) on `SharedMemfd`, `PAGEMAP_SCAN` on `PrivateAnon`, and `pread64` on `PrivateFile` (PRs #52, #1075):** Settled by `BENCHMARKS.md`. Preserves `PAGEMAP_SCAN` speed while guaranteeing cross-mapping and `MADV_PAGEOUT` swap correctness on `SharedMemfd`.
 - **`LinuxHost` clock reads use `libc::clock_gettime` (host vDSO) with raw-syscall fallback (PR #571, #479):** Settled by `BENCHMARKS.md` (`16.3–18.0 ns` vs `112.6–136.5 ns`, `~7–8×` speedup).
@@ -64,7 +77,8 @@ Last updated at `main` = `e3ecc3d2` (2026-11-30, Phase 2 + `#1280`/`#1300` x86-6
 
 - **K2 Arrangement (a) (hosted Rust in Ring 0 + VMEXIT on host I/O, or hybrid + shm I/O ring) vs Arrangement (b) (freestanding `#![no_std]` Ring-0 kernel + shm Host I/O Ring):** Nested AMD-V inflates VMEXIT `~7–15×` (`6,218.5 ns` K2a vs `337.4 ns` K2b on `write(2,16B)`). Settled by running `cargo bench -p rvisor-kernel-platform --bench k2_ring0` on a **bare-metal** x86-64 KVM host (Issue #261 / #229).
 - **Real bare-metal hardware `WRPKRU` cost for K4:** Unavailable on WSL2/Hyper-V (`CPUID PKU=0 OSPKE=0`, `SYS_pkey_alloc = -ENOSPC`). One nested-Intel run with `ospke` (PR #431, `BENCHMARKS.md`) measured hardware `WRPKRU` at `28.6 ns` vs `507.2 ns` for the K3 prototype; single nested run, so bare-metal reference remains open (multi-tenant rejection still rests on the process boundary).
-- **Where a task's extended FP state lives (issue #384, second step):** Signal frames carry full XSAVE across handlers on all three backends (`#466`, `#715`), but a task captured mid-instruction by a snapshot or `fork` still carries 528-byte FXSAVE in `TaskFpState`. Settled with the kernel lead on `#384`.
+- **Where a task's extended FP state lives (`#1382`):** Signal frames carry full XSAVE across handlers on all three backends (`#466`, `#715`), but `CapturedTaskState.fp_state` in the snapshot manifest is a 528-byte `TaskFpState`, so a snapshot keeps only the FXSAVE part; `fork` is unconfirmed. Proposed on `#1382`: a variable-length per-task extension plus the `XCR0` it was captured under. The kernel lead picks the shape.
+- **Guest kernel and root filesystem for the Vivid boot proof (`#1388`, devex):** where the build script lives and which kernel version the Firecracker and Modal comparisons share.
 - **Ubuntu-root `workloads` setup gap (~100 ms vs minimal `busybox` `22.82 ms`):** Exposed by `cfc91f48` `rvisor-bench workloads` (matching arm64's `#1048` finding); kernel/VFS rootfs mount path, not platform trap cost.
 
 ## Traps
@@ -104,8 +118,10 @@ Last updated at `main` = `e3ecc3d2` (2026-11-30, Phase 2 + `#1280`/`#1300` x86-6
 
 ### Waiting on other swaths and the orchestrator
 
-- **kernel:** `#384` step 2 (storing extended XSAVE state in task tables and snapshot manifests for mid-instruction snapshots and `fork`).
-- **orchestrator:** second nested-Intel run and bare-metal KVM host when available (`#261`).
+- **kernel:** extended FP state in task tables, `fork` and snapshot manifests (`#1382`).
+- **platform-arm64:** signed review of the step 3 pull request against the shape settled on `#7`.
+- **devex:** where the guest kernel and root filesystem build lives, and the Firecracker column (`#1388`).
+- **orchestrator:** a bare-metal x86-64 KVM host when one exists (`#261`).
 
 ### Answered or done recently
 
