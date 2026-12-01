@@ -655,7 +655,7 @@ impl RunningSandbox {
         fs_config.arm64_hwcap2 = hwcap2;
         let image = boot.rootfs.take();
         if let Some(image) = &image {
-            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+            fs_config.root = RootSource::Rvim(Arc::clone(image));
         }
 
         let quiescence = QuiescenceDomain::new();
@@ -880,8 +880,54 @@ impl RunningSandbox {
         };
 
         let is_clone = matches!(options.mode, RestoreMode::Clone { .. });
-        let restored =
-            SnapshotEngine::restore_snapshot(store, manifest_id, options, &mut restore_input)?;
+        let manifest = rvisor_warden_snapshot::SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        let mut image_roots = manifest
+            .fs_roots
+            .iter()
+            .filter(|r| r.fs_kind == crate::fs_mount::RVIM_FS_KIND);
+        let root = if let Some(image) = image_roots.next() {
+            if image.mount_path != "/"
+                || image_roots.next().is_some()
+                || !manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND)
+            {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "invalid image root or missing VFS state".into(),
+                )));
+            }
+            RootSource::Rvim(Arc::new(crate::rootfs::RvimExtentImageSource::load(
+                Arc::clone(store),
+                &image.root_blob,
+            )?))
+        } else {
+            RootSource::Empty
+        };
+        let content_host: Arc<dyn rvisor_kernel_fs::FileContentHost> =
+            Arc::new(WeakMmHost(Arc::downgrade(&mm)));
+        let vfs = rvisor_kernel_fs::Vfs::with_content_host(
+            Arc::clone(&tasks),
+            Arc::clone(&content_host),
+        )?;
+        let extent_root =
+            crate::fs_mount::mount_image_root(&vfs, &setup_thread, content_host, &root)?;
+        let restored = SnapshotEngine::restore_with_image_files(
+            store,
+            manifest_id,
+            manifest,
+            options,
+            &mut restore_input,
+            |ino, map| {
+                let image = extent_root.as_ref().ok_or_else(|| {
+                    SnapshotError::InvalidManifest("image mapping requires image root".into())
+                })?;
+                image
+                    .with_image_file(&setup_thread, u64::from(ino), map)
+                    .map_err(|e| {
+                        SnapshotError::InvalidManifest(format!(
+                            "image mapping for inode {ino}: {e:?}"
+                        ))
+                    })?
+            },
+        )?;
         tasks.drain_deferred_list(&mut restore_deferred, &setup_thread, |_| {});
 
         let recorded_guest_cpu =
@@ -937,6 +983,7 @@ impl RunningSandbox {
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         let nic = fs_override.nic;
         let fs_cfg = SandboxFsConfig {
+            root,
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
             arm64_hwcap: hwcap,
@@ -1288,10 +1335,11 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
-            let (fs, restored_vfs) = SandboxFs::build_from_vfs_snapshot(
+            let (fs, restored_vfs) = SandboxFs::restore_mounted_vfs(
                 &setup_thread,
                 &tasks,
-                Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+                vfs,
+                extent_root,
                 fs_cfg,
                 &vfs_snap,
                 init_resources.fs_context_id.max(1),

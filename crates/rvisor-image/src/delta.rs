@@ -135,15 +135,52 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
     delta: &ImageDelta,
     opts: &IngestOptions,
 ) -> Result<OverlayCommitResult, ImageError> {
+    Ok(commit_delta_with_inode_map(store, base, delta, opts)?.0)
+}
+
+/// Inode identities after applying a delta, including compaction following unlinks.
+pub struct DeltaInodeMap {
+    new_slots: HashMap<u32, usize>,
+    compacted: Vec<u32>,
+}
+
+impl DeltaInodeMap {
+    pub fn lookup(&self, node: DeltaNode) -> Option<ImageInodeId> {
+        let slot = match node {
+            DeltaNode::Base(i) => usize::try_from(i.0.checked_sub(1)?).ok()?,
+            DeltaNode::New(k) => *self.new_slots.get(&k)?,
+        };
+        let id = if self.compacted.is_empty() {
+            u32::try_from(slot + 1).ok()?
+        } else {
+            *self.compacted.get(slot)?
+        };
+        (id != 0).then_some(ImageInodeId(id))
+    }
+}
+
+/// Like [`commit_image_delta`], also returning the exported identity of each reachable inode.
+pub fn commit_delta_with_inode_map<S: BlobStore + ?Sized>(
+    store: &S,
+    base: &ImageReader,
+    delta: &ImageDelta,
+    opts: &IngestOptions,
+) -> Result<(OverlayCommitResult, DeltaInodeMap), ImageError> {
     let index = base.index();
     if delta.is_empty() {
-        return Ok(OverlayCommitResult {
-            image_id: base.image_id(),
-            reader: base.clone(),
-            data_blobs_written: 0,
-            data_bytes_written: 0,
-            reused_base_extents: index.extents.len(),
-        });
+        return Ok((
+            OverlayCommitResult {
+                image_id: base.image_id(),
+                reader: base.clone(),
+                data_blobs_written: 0,
+                data_bytes_written: 0,
+                reused_base_extents: index.extents.len(),
+            },
+            DeltaInodeMap {
+                new_slots: HashMap::new(),
+                compacted: Vec::new(),
+            },
+        ));
     }
     opts.validate()?;
 
@@ -527,8 +564,9 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
     // 7. Compact unreachable inodes so ImageIndex::validate()'s reachability invariant holds.
     // Fast path: when every inode is reachable (no unlinks), base inode IDs stay untouched.
     let mut xattrs = BTreeMap::new();
+    let mut inode_remap = Vec::new();
     if reached.iter().any(|&r| !r) {
-        let mut inode_remap = vec![0u32; total];
+        inode_remap.resize(total, 0);
         let mut compacted: Vec<ImageInode> = Vec::with_capacity(total);
         for (old_idx, mut row) in inodes.into_iter().enumerate() {
             if reached[old_idx] {
@@ -578,13 +616,19 @@ pub fn commit_image_delta<S: BlobStore + ?Sized>(
     };
     let (image_id, _) = store.put_index(&index.to_envelope()?)?;
     let reader = ImageReader::from_index(image_id, index)?;
-    Ok(OverlayCommitResult {
-        image_id,
-        reader,
-        data_blobs_written: written.len(),
-        data_bytes_written: written.values().sum(),
-        reused_base_extents,
-    })
+    Ok((
+        OverlayCommitResult {
+            image_id,
+            reader,
+            data_blobs_written: written.len(),
+            data_bytes_written: written.values().sum(),
+            reused_base_extents,
+        },
+        DeltaInodeMap {
+            new_slots: new_slot,
+            compacted: inode_remap,
+        },
+    ))
 }
 
 /// Carry forward a surviving base inode's xattrs, stripping `security.capability` when the delta
