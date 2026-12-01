@@ -290,9 +290,10 @@ sent `SIGTERM`.
 
 On every exit the script stops what it started, by the pid and start time it
 recorded for each process, and removes the nodes' `state` directories. It leaves
-a run directory under `--work-dir` on each host: `pid`, `stdout.log` and
-`stderr.log` for each node, and those plus `hist/` (the histories and
-`summary.json`) for the client. It does not delete them.
+a run directory under `--work-dir` on each host: `pid`, `stdout.log`,
+`stderr.log` and, for a node that was not killed, `exit` for each node, and
+those plus `mark` and `hist/` (the histories and `summary.json`) for the client.
+It does not delete them.
 
 `tests/python_workloads.rs` runs the script in CI with an `ssh` stand-in that
 runs each command on the same machine: a clean run, a node binary that does not
@@ -316,7 +317,7 @@ parity driver in `crates/rvisor-bench/parity`.
       --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
       --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT --work-dir DIR
   ```
-- **Commit:** `68461bc5`, a commit of pull request #1602's branch on `58867ebd` of `main` (the
+- **Commit:** `506a502e`, a commit of pull request #1602's branch on `58867ebd` of `main` (the
   pull request is squashed when it merges, so the id is found through the pull request). The
   script and the checkout on the client host were at that commit. The node binary was a
   `--release` build made at `61f5f3e9`, an earlier commit of the same branch, with
@@ -328,10 +329,10 @@ parity driver in `crates/rvisor-bench/parity`.
   an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with 743 GiB, and two with
   64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client: 192 vCPU
   `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and tests
-  (1-minute load averages of 4 to 10 on the node hosts when the run started).
+  (1-minute load averages of 4 to 9 on the node hosts when the run started).
 - **Result:** exit status 0. All six workloads ran for about 304 s with no violation and none
   incomplete; the leader was killed 124 s after the workloads started and another node led
-  afterwards. The 20 or 21 rejected and 3 or 4 ambiguous operations per workload are the ones in
+  afterwards. The 19 or 20 rejected and 2 to 4 ambiguous operations per workload are the ones in
   flight around the kill. `ring_redelivered` is the server-cursor reader being handed retained
   entries again after the leader change (#1440). Earlier runs of the same shape with earlier
   forms of the script were also clean; they are not recorded here.
@@ -339,15 +340,15 @@ parity driver in `crates/rvisor-bench/parity`.
   than one fault, arm64 hosts.
 
 ```text
-14:48:21 3 nodes started; leader is node 1
-14:48:22 workloads started on the client host; 120s until the leader is killed
-14:50:26 killed the leader, node 1, and wrote the mark
-RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=76836 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=34613 ok_after_mark=42223 duration_s=303.82
-RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38344 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17162 ok_after_mark=21182 duration_s=304.3178 order_inversions=0
-RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38408 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17141 ok_after_mark=21267 duration_s=304.775 order_inversions=0
-RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38312 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17162 ok_after_mark=21150 duration_s=303.8158
-RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=19195 rejected=21 ambiguous=3 violations=0 incomplete=0 ok_before_mark=7983 ok_after_mark=11212 duration_s=304.3577 stale_writes_refused=771 lock_takeovers=1208
-RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=199363 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=85725 ok_after_mark=113638 duration_s=303.8259 ring_redelivered=16976 lag_events=0
-histories and summary.json: <work-dir>/data-workloads-run-d1532521/client/hist on the client host
-14:53:38 workloads finished with exit status 0; leader is now node 3
+15:25:24 3 nodes started; leader is node 1
+15:25:25 workloads started on the client host; 120s until the leader is killed
+15:27:29 killed the leader, node 1, and wrote the mark
+RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=78649 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=35255 ok_after_mark=43394 duration_s=303.6744
+RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39248 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17450 ok_after_mark=21798 duration_s=304.0787 order_inversions=0
+RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39258 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17447 ok_after_mark=21811 duration_s=304.4461 order_inversions=0
+RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=39232 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17454 ok_after_mark=21778 duration_s=303.6662
+RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=19282 rejected=19 ambiguous=2 violations=0 incomplete=0 ok_before_mark=7946 ok_after_mark=11336 duration_s=303.9632 stale_writes_refused=786 lock_takeovers=1208
+RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=200104 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=85486 ok_after_mark=114618 duration_s=303.6722 ring_redelivered=17386 lag_events=0
+histories and summary.json: <work-dir>/data-workloads-run-351ab357/client/hist on the client host
+15:30:41 workloads finished with exit status 0; leader is now node 2
 ```
