@@ -479,7 +479,7 @@ fn storage_label_derivation_from_proc_mounts() {
     let sample_mounts = "\
 /dev/root / ext4 rw,relatime,discard,errors=remount-ro,commit=30 0 0
 tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
-/dev/md0 /mnt/ssd xfs rw,noatime,inode64 0 0
+/dev/md0 /data/nvme xfs rw,noatime,inode64 0 0
 /dev/nvme0n1p1 /data ext4 rw,noatime 0 0
 ";
 
@@ -514,7 +514,7 @@ tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0
 
     let md_label = derive_storage_label_with_lookup(
         sample_mounts,
-        Path::new("/mnt/ssd/volsat/run1"),
+        Path::new("/data/nvme/volsat/run1"),
         None,
         lookup,
     );
