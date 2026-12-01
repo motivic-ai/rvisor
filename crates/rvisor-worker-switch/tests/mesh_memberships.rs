@@ -94,6 +94,7 @@ impl MeshCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch: PlacementEpoch(1),
+            tenant_id,
             network_id,
             mesh_ids,
         });
@@ -167,7 +168,7 @@ fn same_switch_shared_mesh_forwards_and_counts() {
     let job_a = JobId::new(1, 1);
     let job_b = JobId::new(1, 2);
     let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, MeshSet::EMPTY);
-    let (ip_b, warden_b) = cluster.register(&sw, job_b, 2, 20, MeshSet::EMPTY);
+    let (ip_b, warden_b) = cluster.register(&sw, job_b, 1, 20, MeshSet::EMPTY);
 
     assert_eq!(sw.mesh_memberships(job_a), Some(MeshSet::EMPTY));
     assert_eq!(sw.mesh_memberships(JobId::new(9, 9)), None);
@@ -225,14 +226,14 @@ fn multi_mesh_hub_reaches_both_spokes_but_spokes_are_isolated() {
     let (ip_a, warden_a) = cluster.register(
         &sw,
         JobId::new(1, 2),
-        2,
+        1,
         20,
         MeshSet::new(&[mesh_a]).unwrap(),
     );
     let (ip_b, warden_b) = cluster.register(
         &sw,
         JobId::new(1, 3),
-        3,
+        1,
         30,
         MeshSet::new(&[mesh_b]).unwrap(),
     );
@@ -271,7 +272,7 @@ fn two_switch_tunnel_shared_mesh_and_destination_revalidation() {
     let job_a = JobId::new(1, 10);
     let job_b = JobId::new(1, 20);
     let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 100, mesh);
-    let (ip_b, warden_b) = cluster.register(&sw2, job_b, 2, 200, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw2, job_b, 1, 200, mesh);
 
     // Cross-switch delivery over the shared mesh.
     send_udp_v6(&warden_a, ip_a, ip_b, b"tunnel-mesh-ok");
@@ -304,7 +305,7 @@ fn removing_membership_stops_delivery_in_both_directions() {
     let job_a = JobId::new(1, 1);
     let job_b = JobId::new(1, 2);
     let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, mesh);
-    let (ip_b, warden_b) = cluster.register(&sw, job_b, 2, 20, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw, job_b, 1, 20, mesh);
 
     // Works in both directions initially.
     send_udp_v6(&warden_a, ip_a, ip_b, b"before-ab");
@@ -435,14 +436,20 @@ fn disjoint_id_space_and_mesh_set_validation() {
         .expect_err("attach_moved_sandbox must reject network_id with MESH_ID_BIT set");
     assert!(matches!(err_attach, SwitchError::InvalidConfig(_)));
 
-    // MeshSet::new rejects 9 ids, duplicates, and ids without MESH_ID_BIT.
-    let nine: Vec<u64> = (0..=MAX_MESH_MEMBERSHIPS as u64)
+    // MeshSet::new accepts 4 ids and rejects 5 ids, duplicates, and ids without MESH_ID_BIT.
+    assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
+    let four: Vec<u64> = (0..MAX_MESH_MEMBERSHIPS as u64)
+        .map(|i| MESH_ID_BIT | i)
+        .collect();
+    assert_eq!(MeshSet::new(&four).unwrap().len(), 4);
+
+    let five: Vec<u64> = (0..=MAX_MESH_MEMBERSHIPS as u64)
         .map(|i| MESH_ID_BIT | i)
         .collect();
     assert_eq!(
-        MeshSet::new(&nine),
+        MeshSet::new(&five),
         Err(MeshSetError::TooMany {
-            count: 9,
+            count: 5,
             max: MAX_MESH_MEMBERSHIPS,
         })
     );
@@ -463,7 +470,7 @@ fn move_cutover_carries_mesh_memberships_across_stragglers_and_move_in() {
     let job_b = JobId::new(1, 2);
 
     let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 10, mesh);
-    let (ip_b, _warden_b1) = cluster.register(&sw1, job_b, 2, 20, mesh);
+    let (ip_b, _warden_b1) = cluster.register(&sw1, job_b, 1, 20, mesh);
 
     // Prepare move-in for B on sw2 with its mesh set, then move B out of sw1.
     sw2.prepare_move_in(
@@ -491,7 +498,7 @@ fn move_cutover_carries_mesh_memberships_across_stragglers_and_move_in() {
     let summary = sw2
         .attach_moved_sandbox(SandboxRegistration {
             job_id: job_b,
-            tenant_id: 2,
+            tenant_id: 1,
             network_id: 20,
             epoch: PlacementEpoch(2),
             lease_deadline_ms: u64::MAX,
@@ -524,7 +531,7 @@ fn three_switch_remote_straggler_preserves_mesh_id_for_target_revalidation() {
         let job_moving = JobId::new(1, 100);
         let job_peer = JobId::new(1, 200);
 
-        let (ip_moving, warden_moving1) = cluster.register(&sw1, job_moving, 2, 20, mesh);
+        let (ip_moving, warden_moving1) = cluster.register(&sw1, job_moving, 1, 20, mesh);
         let (ip_peer, warden_peer) = cluster.register(&sw3, job_peer, 1, 10, mesh);
 
         // Warm up sw3's location cache so it holds a stale entry pointing to sw1.
@@ -571,7 +578,7 @@ fn three_switch_remote_straggler_preserves_mesh_id_for_target_revalidation() {
         let summary = sw2
             .attach_moved_sandbox(SandboxRegistration {
                 job_id: job_moving,
-                tenant_id: 2,
+                tenant_id: 1,
                 network_id: 20,
                 epoch: PlacementEpoch(2),
                 lease_deadline_ms: u64::MAX,
@@ -635,7 +642,7 @@ fn pending_move_in_drops_unshared_mesh_frame_without_buffering() {
     let job_target = JobId::new(1, 20);
 
     let (ip_peer, warden_peer) = cluster.register(&sw1, job_peer, 1, 10, mesh_old);
-    let (ip_target, _warden_target1) = cluster.register(&sw1, job_target, 2, 20, mesh_old);
+    let (ip_target, _warden_target1) = cluster.register(&sw1, job_target, 1, 20, mesh_old);
 
     // Prepare move-in on sw2 with a different mesh set (does NOT contain mesh_old).
     sw2.prepare_move_in(
@@ -669,7 +676,7 @@ fn pending_move_in_drops_unshared_mesh_frame_without_buffering() {
     let summary = sw2
         .attach_moved_sandbox(SandboxRegistration {
             job_id: job_target,
-            tenant_id: 2,
+            tenant_id: 1,
             network_id: 20,
             epoch: PlacementEpoch(2),
             lease_deadline_ms: u64::MAX,
@@ -729,4 +736,255 @@ fn same_home_network_with_shared_mesh_keeps_mesh_counter_zero() {
     assert!(got_c.unwrap().payload.ends_with(b"same-home-tunnel"));
     assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
     assert_eq!(sw2.stats().cross_tenant_drops, 0);
+}
+
+#[test]
+fn shared_mesh_isolates_different_tenants_on_one_switch_and_across_tunnel() {
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 91]).unwrap();
+
+    // 1. One switch: different tenants, different home networks, same mesh id -> blocked.
+    {
+        let cluster = MeshCluster::new();
+        let sw = cluster.spawn_switch(1, 1);
+
+        let (ip_a, warden_a) = cluster.register(&sw, JobId::new(1, 1), 1, 10, mesh);
+        let (ip_b, warden_b) = cluster.register(&sw, JobId::new(1, 2), 2, 20, mesh);
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"cross-tenant-local-ab");
+        send_udp_v6(&warden_b, ip_b, ip_a, b"cross-tenant-local-ba");
+        sw.poll_once();
+
+        assert!(recv_one(&warden_b).is_none());
+        assert!(recv_one(&warden_a).is_none());
+        let st = sw.stats();
+        assert_eq!(st.cross_tenant_drops, 2);
+        assert_eq!(st.local_forwarded_frames, 0);
+        assert_eq!(st.mesh_forwarded_frames, 0);
+    }
+
+    // Same pair on one switch with the same tenant -> reaches each other.
+    {
+        let cluster = MeshCluster::new();
+        let sw = cluster.spawn_switch(1, 1);
+
+        let (ip_a, warden_a) = cluster.register(&sw, JobId::new(1, 1), 1, 10, mesh);
+        let (ip_b, warden_b) = cluster.register(&sw, JobId::new(1, 2), 1, 20, mesh);
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"same-tenant-local-ab");
+        send_udp_v6(&warden_b, ip_b, ip_a, b"same-tenant-local-ba");
+        sw.poll_once();
+
+        assert!(
+            recv_one(&warden_b)
+                .expect("B must receive same-tenant mesh frame")
+                .payload
+                .ends_with(b"same-tenant-local-ab")
+        );
+        assert!(
+            recv_one(&warden_a)
+                .expect("A must receive same-tenant mesh reply")
+                .payload
+                .ends_with(b"same-tenant-local-ba")
+        );
+        let st = sw.stats();
+        assert_eq!(st.cross_tenant_drops, 0);
+        assert_eq!(st.local_forwarded_frames, 2);
+        assert_eq!(st.mesh_forwarded_frames, 2);
+    }
+
+    // 2. Across two switches through the tunnel: different tenants, same mesh id -> frame never
+    //    leaves the source switch.
+    {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+
+        let (ip_a, warden_a) = cluster.register(&sw1, JobId::new(1, 10), 1, 10, mesh);
+        let (ip_b, warden_b) = cluster.register(&sw2, JobId::new(1, 20), 2, 20, mesh);
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"cross-tenant-tunnel-ab");
+        sw1.poll_once();
+        sw2.poll_once();
+        assert_eq!(sw1.stats().cross_tenant_drops, 1);
+        assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+        assert_eq!(sw1.stats().tunnel_tx_datagrams, 0);
+        assert_eq!(sw2.stats().tunnel_rx_datagrams, 0);
+        assert!(recv_one(&warden_b).is_none());
+
+        send_udp_v6(&warden_b, ip_b, ip_a, b"cross-tenant-tunnel-ba");
+        sw2.poll_once();
+        sw1.poll_once();
+        assert_eq!(sw2.stats().cross_tenant_drops, 1);
+        assert_eq!(sw2.stats().mesh_forwarded_frames, 0);
+        assert_eq!(sw2.stats().tunnel_tx_datagrams, 0);
+        assert_eq!(sw1.stats().tunnel_rx_datagrams, 0);
+        assert!(recv_one(&warden_a).is_none());
+    }
+
+    // Same pair across two switches with the same tenant -> reaches each other through the tunnel.
+    {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+
+        let (ip_a, warden_a) = cluster.register(&sw1, JobId::new(1, 10), 1, 10, mesh);
+        let (ip_b, warden_b) = cluster.register(&sw2, JobId::new(1, 20), 1, 20, mesh);
+
+        send_udp_v6(&warden_a, ip_a, ip_b, b"same-tenant-tunnel-ab");
+        let mut got_b = None;
+        poll_until("same-tenant tunnel delivery A->B", &[&sw1, &sw2], || {
+            got_b = recv_one(&warden_b);
+            got_b.is_some()
+        });
+        assert!(got_b.unwrap().payload.ends_with(b"same-tenant-tunnel-ab"));
+        assert_eq!(sw1.stats().mesh_forwarded_frames, 1);
+        assert_eq!(sw1.stats().cross_tenant_drops, 0);
+        assert_eq!(sw2.stats().tunnel_rx_datagrams, 1);
+
+        send_udp_v6(&warden_b, ip_b, ip_a, b"same-tenant-tunnel-ba");
+        let mut got_a = None;
+        poll_until("same-tenant tunnel delivery B->A", &[&sw1, &sw2], || {
+            got_a = recv_one(&warden_a);
+            got_a.is_some()
+        });
+        assert!(got_a.unwrap().payload.ends_with(b"same-tenant-tunnel-ba"));
+        assert_eq!(sw2.stats().mesh_forwarded_frames, 1);
+        assert_eq!(sw2.stats().cross_tenant_drops, 0);
+        assert_eq!(sw1.stats().tunnel_rx_datagrams, 1);
+    }
+}
+
+#[test]
+fn shared_mesh_cross_tenant_blocked_in_lookup_location_cache_and_moving_out() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 92]).unwrap();
+    let job_a = JobId::new(1, 1);
+    let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 10, mesh);
+
+    // Remote destination described ONLY by a LocationEntry whose tenant_id differs.
+    let remote_job = JobId::new(2, 50);
+    let remote_ip = sw1.address_config().sandbox_ipv6(remote_job);
+    let remote_entry = LocationEntry {
+        job_id: remote_job,
+        worker_id: sw2.worker_id(),
+        worker_addr: sw2.local_tunnel_addr(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(1),
+        tenant_id: 2,
+        network_id: 20,
+        mesh_ids: mesh,
+    };
+    cluster.locations.upsert(remote_entry);
+    assert!(sw1.cached_location(remote_job).is_none());
+
+    // 1. Looked-up branch (cache miss -> LocationLookup): dropped at source and cached.
+    send_udp_v6(&warden_a, ip_a, remote_ip, b"lookup-cross-tenant");
+    sw1.poll_once();
+    sw2.poll_once();
+    assert_eq!(sw1.stats().cross_tenant_drops, 1);
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+    assert_eq!(sw1.stats().tunnel_tx_datagrams, 0);
+    assert_eq!(sw2.stats().tunnel_rx_datagrams, 0);
+    assert_eq!(sw1.cached_location(remote_job), Some(remote_entry));
+
+    // 2. Location-cache branch (cache hit): remove from directory so lookup cannot succeed.
+    cluster.locations.remove(remote_job);
+    send_udp_v6(&warden_a, ip_a, remote_ip, b"cache-cross-tenant");
+    sw1.poll_once();
+    sw2.poll_once();
+    assert_eq!(sw1.stats().cross_tenant_drops, 2);
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+    assert_eq!(sw1.stats().tunnel_tx_datagrams, 0);
+    assert_eq!(sw2.stats().tunnel_rx_datagrams, 0);
+
+    // 3. Moving-out branch: cross-tenant peer moving out on sw1 with same mesh id.
+    let moving_job = JobId::new(1, 3);
+    let (ip_moving, _warden_moving) = cluster.register(&sw1, moving_job, 2, 30, mesh);
+    sw2.prepare_move_in(
+        moving_job,
+        PlacementEpoch(2),
+        30,
+        mesh,
+        Some(sw1.local_tunnel_addr()),
+    )
+    .expect("prepare_move_in");
+    sw1.begin_move_out(
+        moving_job,
+        0,
+        sw2.worker_id(),
+        sw2.local_tunnel_addr(),
+        sw2.region_id(),
+        PlacementEpoch(2),
+    )
+    .expect("begin_move_out");
+
+    send_udp_v6(&warden_a, ip_a, ip_moving, b"moving-out-cross-tenant");
+    sw1.poll_once();
+    sw2.poll_once();
+    assert_eq!(sw1.stats().cross_tenant_drops, 3);
+    assert_eq!(sw1.stats().move_out_stragglers_forwarded, 0);
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+    assert_eq!(sw1.stats().tunnel_tx_datagrams, 0);
+    assert_eq!(sw2.stats().tunnel_rx_datagrams, 0);
+}
+
+#[test]
+fn mesh_dns_cross_tenant_peer_with_same_mesh_returns_unknown_negative_answer() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let mesh_id = MESH_ID_BIT | 300;
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
+    let job_a = JobId::new(3, 1);
+    let job_same_tenant = JobId::new(3, 2);
+    let job_other_local = JobId::new(3, 3);
+    let job_other_remote = JobId::new(3, 4);
+
+    let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, mesh);
+    let (ip_same, _warden_same) = cluster.register(&sw, job_same_tenant, 1, 20, mesh);
+    let (_ip_other_local, _warden_other) = cluster.register(&sw, job_other_local, 2, 30, mesh);
+    cluster.locations.upsert(LocationEntry {
+        job_id: job_other_remote,
+        worker_id: 99,
+        worker_addr: "127.0.0.1:45000".parse().unwrap(),
+        region_id: 1,
+        epoch: PlacementEpoch(1),
+        tenant_id: 2,
+        network_id: 40,
+        mesh_ids: mesh,
+    });
+    cluster
+        .aliases
+        .set_alias(2, mesh_id, "other-db", job_other_local);
+
+    let resp_unknown = query_dns_aaaa(&sw, &warden_a, ip_a, 1, "unknown.rvisor.internal");
+    assert_eq!(resp_unknown.rcode(), RCODE_NXDOMAIN);
+    assert!(resp_unknown.answers.is_empty());
+
+    // Local peer in another tenant sharing the same mesh id gets the same negative answer.
+    let other_local_name = format_sandbox_internal_name(job_other_local);
+    let resp_other_local = query_dns_aaaa(&sw, &warden_a, ip_a, 2, &other_local_name);
+    assert_eq!(resp_other_local.rcode(), resp_unknown.rcode());
+    assert_eq!(resp_other_local.answers.len(), resp_unknown.answers.len());
+
+    // Remote peer (LocationEntry-only) in another tenant sharing the same mesh id also gets NXDOMAIN.
+    let other_remote_name = format_sandbox_internal_name(job_other_remote);
+    let resp_other_remote = query_dns_aaaa(&sw, &warden_a, ip_a, 3, &other_remote_name);
+    assert_eq!(resp_other_remote.rcode(), resp_unknown.rcode());
+    assert_eq!(resp_other_remote.answers.len(), resp_unknown.answers.len());
+
+    // Mesh alias under tenant 2 is invisible to tenant 1 even with the same mesh id.
+    let resp_other_alias = query_dns_aaaa(&sw, &warden_a, ip_a, 4, "other-db.rvisor.internal");
+    assert_eq!(resp_other_alias.rcode(), resp_unknown.rcode());
+    assert_eq!(resp_other_alias.answers.len(), resp_unknown.answers.len());
+
+    // Same-tenant peer sharing the mesh still resolves.
+    let same_name = format_sandbox_internal_name(job_same_tenant);
+    let resp_same = query_dns_aaaa(&sw, &warden_a, ip_a, 5, &same_name);
+    assert_eq!(resp_same.rcode(), RCODE_NOERROR);
+    assert_eq!(resp_same.answers.len(), 1);
+    assert_eq!(resp_same.answers[0].rdata, ip_same.octets());
 }
