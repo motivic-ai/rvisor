@@ -12,8 +12,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -344,25 +345,7 @@ fn bench_hashing_rotary_vs_sha2() {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
-fn bench_per_leaf_lz4_framing() {
-    let mode = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let size = if cfg!(debug_assertions) {
-        512 * 1024
-    } else {
-        32 * 1024 * 1024
-    };
-    println!("\n=== 2. PER-LEAF FRAMING: RVFB Codec::Lz4 vs Codec::None ({mode}) ===");
-
-    let guest_mem = build_mixed_guest_memory(size);
-    let mut random_buf = vec![0u8; size];
-    fill_pseudo_random(&mut random_buf, 0x1111_2222_3333_4444);
-
+fn build_elf_corpus(size: usize) -> Vec<u8> {
     let mut elf_buf = Vec::with_capacity(size);
     if let Ok(entries) = fs::read_dir("/usr/bin") {
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -392,6 +375,318 @@ fn bench_per_leaf_lz4_framing() {
     } else {
         elf_buf.truncate(size);
     }
+    elf_buf
+}
+
+fn build_text_like_corpus(len: usize) -> Vec<u8> {
+    const LEVELS: &[&str] = &["INFO", "INFO", "INFO", "WARN", "DEBUG", "ERROR"];
+    const SERVICES: &[&str] = &["worker", "pager", "warden", "registry", "scheduler", "edge"];
+    const OPS: &[&str] = &[
+        "blob.fetch",
+        "leaf.decode",
+        "snapshot.put",
+        "job.place",
+        "vol.sync",
+        "lease.renew",
+    ];
+    const MSGS: &[&str] = &[
+        "completed request",
+        "cache hit on local store",
+        "streamed leaf batch",
+        "retrying upstream peer",
+        "updated state digest",
+        "flushed write buffer",
+    ];
+
+    let mut s = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let mut buf = Vec::with_capacity(len + 256);
+    let mut ts = 1_764_568_800_000u64;
+    while buf.len() < len {
+        let r = next_u64();
+        ts = ts.wrapping_add((r & 0x3f) + 1);
+        let level = LEVELS[(r as usize) % LEVELS.len()];
+        let service = SERVICES[((r >> 8) as usize) % SERVICES.len()];
+        let op = OPS[((r >> 16) as usize) % OPS.len()];
+        let msg = MSGS[((r >> 24) as usize) % MSGS.len()];
+        let job_id = (r >> 32) & 0xffff_ffff;
+        let status = if level == "ERROR" { 503 } else { 200 };
+        let latency_us = ((r >> 48) & 0x3fff) + 12;
+        let bytes = (((r >> 20) & 0x7ff) + 1) * 64;
+        let _ = writeln!(
+            buf,
+            r#"{{"ts":{ts},"level":"{level}","svc":"{service}","job":"{job_id:08x}","op":"{op}","status":{status},"lat_us":{latency_us},"bytes":{bytes},"msg":"{msg}"}}"#
+        );
+    }
+    buf.truncate(len);
+    buf
+}
+
+fn faulted_buf(len: usize, fill: u8) -> Vec<u8> {
+    let mut buf = vec![fill; len];
+    std::hint::black_box(&mut buf);
+    buf
+}
+
+/// Copy `src` into a freshly faulted private buffer so untouched zero pages cannot
+/// alias the OS shared zero page during benchmarking.
+fn materialize_private_pages(src: &[u8]) -> Vec<u8> {
+    let mut buf = faulted_buf(src.len(), 0x5A);
+    buf.copy_from_slice(src);
+    std::hint::black_box(&buf);
+    buf
+}
+
+struct ExternalCorpus {
+    name: String,
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+struct ExternalCorpora {
+    loaded: Vec<ExternalCorpus>,
+    skipped: Vec<(String, String)>,
+}
+
+fn load_external_corpora(max_len: usize) -> Option<ExternalCorpora> {
+    let dir = std::env::var_os("RVISOR_CODEC_CORPUS_DIR")?;
+    if dir.is_empty() {
+        return None;
+    }
+    let dir_path = PathBuf::from(&dir);
+    let mut entries: Vec<(OsString, PathBuf)> = fs::read_dir(&dir_path)
+        .unwrap_or_else(|e| panic!("read RVISOR_CODEC_CORPUS_DIR {}: {e}", dir_path.display()))
+        .map(|res| res.expect("read dir entry"))
+        .filter_map(|e| {
+            let path = e.path();
+            let meta = fs::metadata(&path).ok()?;
+            if meta.is_file() && meta.len() > 0 {
+                Some((e.file_name(), path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut loaded = Vec::with_capacity(entries.len());
+    let mut skipped = Vec::new();
+    let read_limit = (max_len as u64).saturating_add(1);
+    for (os_name, path) in entries {
+        let name = os_name.to_string_lossy().into_owned();
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                skipped.push((name, e.to_string()));
+                continue;
+            }
+        };
+        let mut buf = Vec::new();
+        if let Err(e) = file.take(read_limit).read_to_end(&mut buf) {
+            skipped.push((name, e.to_string()));
+            continue;
+        }
+        let truncated = buf.len() > max_len;
+        if truncated {
+            buf.truncate(max_len);
+        }
+        if !buf.is_empty() {
+            loaded.push(ExternalCorpus {
+                name,
+                data: buf,
+                truncated,
+            });
+        }
+    }
+    Some(ExternalCorpora { loaded, skipped })
+}
+
+#[derive(Copy, Clone)]
+enum LeafCodec {
+    None,
+    Lz4,
+    Snappy,
+    Zstd(i32),
+}
+
+impl LeafCodec {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Lz4 => "lz4",
+            Self::Snappy => "snappy",
+            Self::Zstd(-5) => "zstd(-5)",
+            Self::Zstd(1) => "zstd(1)",
+            Self::Zstd(3) => "zstd(3)",
+            Self::Zstd(_) => "zstd",
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LeafFrame {
+    offset: usize,
+    stored_len: usize,
+    raw_len: usize,
+    is_raw: bool,
+}
+
+enum LeafEncoder {
+    None,
+    Lz4 {
+        scratch: Vec<u8>,
+    },
+    Snappy {
+        enc: Box<snap::raw::Encoder>,
+        scratch: Vec<u8>,
+    },
+    Zstd {
+        ctx: zstd::bulk::Compressor<'static>,
+        scratch: Vec<u8>,
+    },
+}
+
+impl LeafEncoder {
+    fn new(codec: LeafCodec, leaf_size: usize) -> Self {
+        match codec {
+            LeafCodec::None => Self::None,
+            LeafCodec::Lz4 => Self::Lz4 {
+                scratch: faulted_buf(lz4_flex::block::get_maximum_output_size(leaf_size), 0x5A),
+            },
+            LeafCodec::Snappy => Self::Snappy {
+                enc: Box::new(snap::raw::Encoder::new()),
+                scratch: faulted_buf(snap::raw::max_compress_len(leaf_size), 0x5A),
+            },
+            LeafCodec::Zstd(level) => Self::Zstd {
+                ctx: zstd::bulk::Compressor::new(level).expect("create zstd compressor"),
+                scratch: faulted_buf(zstd::zstd_safe::compress_bound(leaf_size), 0x5A),
+            },
+        }
+    }
+
+    fn encode_leaf(&mut self, leaf: &[u8], stored: &mut Vec<u8>) -> LeafFrame {
+        let offset = stored.len();
+        let raw_len = leaf.len();
+        match self {
+            Self::None => {
+                stored.extend_from_slice(leaf);
+                LeafFrame {
+                    offset,
+                    stored_len: raw_len,
+                    raw_len,
+                    is_raw: true,
+                }
+            }
+            Self::Lz4 { scratch } => {
+                let n = lz4_flex::block::compress_into(leaf, scratch).expect("lz4 compress");
+                push_with_passthrough(leaf, &scratch[..n], stored, offset)
+            }
+            Self::Snappy { enc, scratch } => {
+                let n = enc.compress(leaf, scratch).expect("snappy compress");
+                push_with_passthrough(leaf, &scratch[..n], stored, offset)
+            }
+            Self::Zstd { ctx, scratch } => {
+                let n = ctx
+                    .compress_to_buffer(leaf, scratch.as_mut_slice())
+                    .expect("zstd compress");
+                push_with_passthrough(leaf, &scratch[..n], stored, offset)
+            }
+        }
+    }
+}
+
+fn push_with_passthrough(
+    leaf: &[u8],
+    compressed: &[u8],
+    stored: &mut Vec<u8>,
+    offset: usize,
+) -> LeafFrame {
+    // Match RVFB's passthrough rule: store compressed only when strictly smaller than raw.
+    if compressed.len() < leaf.len() {
+        stored.extend_from_slice(compressed);
+        LeafFrame {
+            offset,
+            stored_len: compressed.len(),
+            raw_len: leaf.len(),
+            is_raw: false,
+        }
+    } else {
+        stored.extend_from_slice(leaf);
+        LeafFrame {
+            offset,
+            stored_len: leaf.len(),
+            raw_len: leaf.len(),
+            is_raw: true,
+        }
+    }
+}
+
+enum LeafDecoder {
+    None,
+    Lz4,
+    Snappy(snap::raw::Decoder),
+    Zstd(zstd::bulk::Decompressor<'static>),
+}
+
+impl LeafDecoder {
+    fn new(codec: LeafCodec) -> Self {
+        match codec {
+            LeafCodec::None => Self::None,
+            LeafCodec::Lz4 => Self::Lz4,
+            LeafCodec::Snappy => Self::Snappy(snap::raw::Decoder::new()),
+            LeafCodec::Zstd(_) => {
+                Self::Zstd(zstd::bulk::Decompressor::new().expect("create zstd decompressor"))
+            }
+        }
+    }
+
+    fn decode_leaf(&mut self, frame: LeafFrame, stored: &[u8], dst: &mut [u8]) {
+        let src = &stored[frame.offset..frame.offset + frame.stored_len];
+        if frame.is_raw {
+            dst.copy_from_slice(src);
+            return;
+        }
+        let n = match self {
+            Self::None => unreachable!("none frames are always raw"),
+            Self::Lz4 => lz4_flex::block::decompress_into(src, dst).expect("lz4 decompress"),
+            Self::Snappy(dec) => dec.decompress(src, dst).expect("snappy decompress"),
+            Self::Zstd(ctx) => ctx.decompress_to_buffer(src, dst).expect("zstd decompress"),
+        };
+        assert_eq!(n, frame.raw_len, "decoded leaf length mismatch");
+    }
+}
+
+fn summarize_gibs(mut vals: Vec<f64>) -> (f64, f64, f64) {
+    vals.sort_by(f64::total_cmp);
+    (vals[vals.len() / 2], vals[0], vals[vals.len() - 1])
+}
+
+#[test]
+#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
+fn bench_per_leaf_lz4_framing() {
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let size = if cfg!(debug_assertions) {
+        512 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    println!("\n=== 2. PER-LEAF FRAMING: RVFB Codec::Lz4 vs Codec::None ({mode}) ===");
+
+    let guest_mem = build_mixed_guest_memory(size);
+    let mut random_buf = vec![0u8; size];
+    fill_pseudo_random(&mut random_buf, 0x1111_2222_3333_4444);
+    let elf_buf = build_elf_corpus(size);
 
     let corpora: &[(&str, &[u8])] = &[
         ("guest_mem_mix", &guest_mem),
@@ -601,5 +896,220 @@ fn bench_blob_cap_local_dir_and_fetch_unit() {
             dur.as_secs_f64() * 1e6 / iters as f64,
             gib_per_sec(iters * unit, dur)
         );
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with `cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1`"]
+fn bench_leaf_codec_candidates() {
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let size: usize = if cfg!(debug_assertions) {
+        256 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    let repeats = if cfg!(debug_assertions) {
+        1usize
+    } else {
+        5usize
+    };
+    let leaf_sizes: &[usize] = if cfg!(debug_assertions) {
+        &[DEFAULT_LEAF_SIZE as usize]
+    } else {
+        &[16 * 1024, DEFAULT_LEAF_SIZE as usize, 256 * 1024]
+    };
+
+    let size_label = if size >= 1024 * 1024 && size.is_multiple_of(1024 * 1024) {
+        format!("{} MiB", size / (1024 * 1024))
+    } else {
+        format!("{} KiB", size / 1024)
+    };
+    println!(
+        "\n=== 5. LEAF CODEC CANDIDATES (mode={mode}, bench_size={size_label}, repeats={repeats}) ==="
+    );
+    println!(
+        "ratio = raw bytes / stored payload bytes (excludes RVFB's 52 B/leaf overhead: 32 B digest + 20 B frame entry)"
+    );
+    println!(
+        "timing = codec only, reused buffers (no RVFB framing, per-leaf allocation or SHA-256 leaf verification)"
+    );
+
+    let guest_mem = build_mixed_guest_memory(size);
+    let elf_buf = build_elf_corpus(size);
+    let mut random_buf = vec![0u8; size];
+    fill_pseudo_random(&mut random_buf, 0x1111_2222_3333_4444);
+    let mut zero_buf = faulted_buf(size, 0x5A);
+    zero_buf.fill(0);
+    let text_buf = build_text_like_corpus(size);
+
+    let mut corpora: Vec<(String, Vec<u8>)> = vec![
+        ("guest_mem_mix".to_owned(), guest_mem),
+        ("real_elf_bins".to_owned(), elf_buf),
+        ("incompress_rnd".to_owned(), random_buf),
+        ("zero_pages".to_owned(), zero_buf),
+        ("text_like".to_owned(), text_buf),
+    ];
+
+    match load_external_corpora(size) {
+        Some(ExternalCorpora { loaded, skipped }) => {
+            println!(
+                "external corpus (RVISOR_CODEC_CORPUS_DIR): loaded {} file(s)",
+                loaded.len()
+            );
+            for (name, err) in skipped {
+                println!("  external corpus skipped ({name}): {err}");
+            }
+            for item in loaded {
+                let trunc = if item.truncated {
+                    "truncated at bench_size"
+                } else {
+                    "not truncated"
+                };
+                println!(
+                    "  external corpus {}: {} bytes ({trunc})",
+                    item.name,
+                    item.data.len()
+                );
+                corpora.push((item.name, item.data));
+            }
+        }
+        None => {
+            println!("external corpus (RVISOR_CODEC_CORPUS_DIR): unset (skipped)");
+        }
+    }
+
+    // Materialize every corpus into freshly faulted private pages so untouched zero pages
+    // (such as those in build_mixed_guest_memory or sparse external files) cannot alias
+    // the OS shared zero page.
+    for (_, data) in &mut corpora {
+        *data = materialize_private_pages(data);
+    }
+
+    let codecs = [
+        LeafCodec::None,
+        LeafCodec::Lz4,
+        LeafCodec::Snappy,
+        LeafCodec::Zstd(-5),
+        LeafCodec::Zstd(1),
+        LeafCodec::Zstd(3),
+    ];
+
+    let name_w = corpora
+        .iter()
+        .map(|(n, _)| n.len())
+        .max()
+        .unwrap_or(14)
+        .max(14);
+
+    for &leaf_size in leaf_sizes {
+        println!("\n--- Leaf size: {} KiB ---", leaf_size / 1024);
+        println!(
+            "{:<name_w$} | {:<8} | {:>10} | {:>11} | {:>15} | {:>11} | {:>15}",
+            "corpus",
+            "codec",
+            "ratio",
+            "enc med G/s",
+            "enc min-max G/s",
+            "dec med G/s",
+            "dec min-max G/s"
+        );
+        for (name, data) in &corpora {
+            let num_leaves = data.len().div_ceil(leaf_size);
+            for &codec in &codecs {
+                let mut encoder = LeafEncoder::new(codec, leaf_size);
+                // Fault backing pages with a non-zero fill before timing; passthrough bounds
+                // stored length at data.len().
+                let mut stored = faulted_buf(data.len(), 0x5A);
+                stored.clear();
+                let mut frames = Vec::with_capacity(num_leaves);
+
+                // Untimed warm-up encode pass to fault frames and initialize codec tables.
+                for leaf in data.chunks(leaf_size) {
+                    frames.push(encoder.encode_leaf(leaf, &mut stored));
+                }
+                std::hint::black_box(&stored);
+                std::hint::black_box(&frames);
+
+                let mut enc_gibs = Vec::with_capacity(repeats);
+                for _ in 0..repeats {
+                    stored.clear();
+                    frames.clear();
+                    let t0 = Instant::now();
+                    for leaf in data.chunks(leaf_size) {
+                        frames.push(encoder.encode_leaf(leaf, &mut stored));
+                    }
+                    let dur = t0.elapsed();
+                    std::hint::black_box(&stored);
+                    std::hint::black_box(&frames);
+                    enc_gibs.push(gib_per_sec(data.len(), dur));
+                }
+
+                let ratio = data.len() as f64 / stored.len() as f64;
+
+                let mut decoder = LeafDecoder::new(codec);
+                // Non-zero fill faults pages and ensures zero_pages decode overwrites every byte.
+                let mut decoded = faulted_buf(data.len(), 0xA5);
+
+                // Untimed warm-up decode pass and round-trip verification.
+                let mut dst_off = 0usize;
+                for &frame in &frames {
+                    let end = dst_off + frame.raw_len;
+                    decoder.decode_leaf(frame, &stored, &mut decoded[dst_off..end]);
+                    dst_off = end;
+                }
+                assert_eq!(
+                    dst_off,
+                    data.len(),
+                    "decoded byte count mismatch: corpus={name} leaf={leaf_size} codec={}",
+                    codec.name()
+                );
+                assert_eq!(
+                    decoded.as_slice(),
+                    data.as_slice(),
+                    "roundtrip mismatch: corpus={name} leaf={leaf_size} codec={}",
+                    codec.name()
+                );
+                std::hint::black_box(&decoded);
+
+                let mut dec_gibs = Vec::with_capacity(repeats);
+                for _ in 0..repeats {
+                    let t0 = Instant::now();
+                    let mut dst_off = 0usize;
+                    for &frame in &frames {
+                        let end = dst_off + frame.raw_len;
+                        decoder.decode_leaf(frame, &stored, &mut decoded[dst_off..end]);
+                        dst_off = end;
+                    }
+                    let dur = t0.elapsed();
+                    assert_eq!(
+                        dst_off,
+                        data.len(),
+                        "decoded byte count mismatch: corpus={name} leaf={leaf_size} codec={}",
+                        codec.name()
+                    );
+                    std::hint::black_box(&decoded);
+                    dec_gibs.push(gib_per_sec(data.len(), dur));
+                }
+
+                let (enc_med, enc_min, enc_max) = summarize_gibs(enc_gibs);
+                let (dec_med, dec_min, dec_max) = summarize_gibs(dec_gibs);
+                println!(
+                    "{:<name_w$} | {:<8} | {:>9.2}x | {:>11.2} | {:>6.2} - {:>6.2} | {:>11.2} | {:>6.2} - {:>6.2}",
+                    name,
+                    codec.name(),
+                    ratio,
+                    enc_med,
+                    enc_min,
+                    enc_max,
+                    dec_med,
+                    dec_min,
+                    dec_max
+                );
+            }
+        }
     }
 }
