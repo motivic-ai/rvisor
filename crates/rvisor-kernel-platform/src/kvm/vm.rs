@@ -99,6 +99,9 @@ pub struct Vm {
 
 impl Vm {
     /// Maps `ram` into the guest at `guest_addr` as memslot `slot`.
+    ///
+    /// KVM accepts a second call on a live slot only for the same mapping (a
+    /// move or a flags change); a slot cannot be given different backing.
     pub fn set_ram(
         &self,
         slot: u32,
@@ -138,6 +141,9 @@ impl Vm {
     }
 
     /// The kernel raises interrupt `line` each time `trigger` is written.
+    ///
+    /// Each write is a pulse: the line is raised and lowered at once. Only an
+    /// edge-triggered line latches that, so every line given here must be one.
     pub fn irqfd(&self, line: u32, trigger: BorrowedFd<'_>) -> Result<(), PlatformError> {
         let fd = u32::try_from(trigger.as_raw_fd()).map_err(|_| PlatformError::InvalidArgument)?;
         let req = KvmIrqfd {

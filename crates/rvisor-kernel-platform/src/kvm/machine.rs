@@ -272,6 +272,9 @@ impl VcpuFd {
     }
 
     /// Returns `true` while a thread holds this vCPU inside [`Self::run`].
+    ///
+    /// A point-in-time read: it does not show that a vCPU is parked. The guard
+    /// taken by [`Self::run`] and [`Self::settle`] is what excludes a second user.
     #[inline]
     pub fn is_running(&self) -> bool {
         self.exclusive.is_running()
