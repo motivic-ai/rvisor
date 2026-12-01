@@ -152,9 +152,11 @@ class LockError(DataError):
 
 
 class LockContendedError(LockError):
-    """Lock is held and the request was refused (`RVDT` status 7).
+    """Lock was not acquired (`RVDT` status 7).
 
-    The holder may be the caller: a `Lock` or a write lock refuses its own holder acquiring again.
+    Either it is held in a conflicting mode, which for a `Lock` or a write lock includes a hold
+    by the caller, or a writer is waiting on an `RWLock` and a read lock gives way to it; in the
+    second case `current_token` is 0 when nobody holds the lock.
     """
 
     def __init__(
