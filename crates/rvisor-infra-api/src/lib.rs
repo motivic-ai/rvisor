@@ -67,11 +67,12 @@ pub use functions::{
     validate_function_name,
 };
 pub use internal_ingress::{
-    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
-    DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
-    IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
-    IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
-    MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, TLS13_CERT_VERIFY_SPACES,
+    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
+    DEFAULT_WAKEUP_TIMEOUT_MS, DefaultIngressWakeupHandler, INGRESS_VERSION_PATH,
+    IngressRemoteSigner, IngressSignError, IngressSignRateLimit, IngressSignRequest,
+    IngressSignScheme, IngressWakeupError, IngressWakeupHandler, IngressWakeupRequest,
+    IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS, MAX_VERSION_WAIT_TIMEOUT_MS,
+    MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, ServiceWakeDemand, TLS13_CERT_VERIFY_SPACES,
     TLS13_SERVER_CERT_VERIFY_CONTEXT, TLS13_SERVER_CERT_VERIFY_PREFIX_LEN,
     TLS13_SERVER_CERT_VERIFY_SHA256_LEN, TLS13_SERVER_CERT_VERIFY_SHA384_LEN,
     build_tls13_server_cert_verify_payload, validate_tls13_server_cert_verify_payload,
@@ -116,7 +117,7 @@ pub use workflows::{
 };
 
 use backend::LogBackend;
-use internal_ingress::SignRateLimiter;
+use internal_ingress::{SignRateLimiter, VersionWaiterSlots, WakeDemandTracker};
 use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
@@ -201,6 +202,20 @@ pub struct ApiConfig {
     pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
     /// TTL in milliseconds for issued direct-attach tickets.
     pub attach_ticket_ttl_ms: u64,
+    /// Maximum concurrently parked `GET /v1/internal/ingress/version` long-poll waiters
+    /// (default [`DEFAULT_MAX_VERSION_WAITERS`], 64).
+    ///
+    /// Clamped at startup to `min(max_version_waiters, max_connections / 4)` (`0` when
+    /// `max_connections <= 1`, and for any `max_connections < 4`, in which case long-polls return
+    /// `503 too_many_waiters` immediately). Alongside `attaches` at `(max_connections / 2).max(1)`,
+    /// this leaves room for ordinary requests:
+    /// - `max_connections = 1`: 0 version waiters (1 attach)
+    /// - `max_connections = 2`: 0 version waiters (1 attach, 1 ordinary)
+    /// - `max_connections = 8`: 2 version waiters (4 attaches, 2 ordinary)
+    /// - `max_connections = 128`: 32 version waiters (64 attaches, 32 ordinary)
+    /// - `max_connections = 256`: 64 version waiters (128 attaches, 64 ordinary)
+    /// - `max_connections = 1024`: 64 version waiters (default cap; 512 attaches, 448 ordinary)
+    pub max_version_waiters: usize,
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
@@ -256,6 +271,7 @@ impl fmt::Debug for ApiConfig {
                 &self.attach_ticket_issuer.as_ref().map(|_| "<configured>"),
             )
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
+            .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .finish()
     }
@@ -285,6 +301,7 @@ impl ApiConfig {
             membership: None,
             spec_store: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_version_waiters: DEFAULT_MAX_VERSION_WAITERS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
@@ -408,6 +425,12 @@ impl ApiConfig {
         self
     }
 
+    /// Override the maximum concurrently parked `GET /v1/internal/ingress/version` waiters.
+    pub fn with_max_version_waiters(mut self, max_waiters: usize) -> Self {
+        self.max_version_waiters = max_waiters;
+        self
+    }
+
     /// Override the overall per-request HTTP header+body read timeout.
     pub fn with_request_read_timeout(mut self, timeout: Duration) -> Self {
         self.request_read_timeout = timeout;
@@ -465,6 +488,15 @@ impl ApiConfig {
         self.attach_ticket_edge_addr = addr;
         self
     }
+}
+
+/// Compute the effective cap on parked `GET /v1/internal/ingress/version` waiters:
+/// at most `max_connections / 4` (`0` when `max_connections <= 1`), bounded by `configured`.
+pub(crate) fn effective_max_version_waiters(configured: usize, max_connections: usize) -> usize {
+    if max_connections <= 1 {
+        return 0;
+    }
+    configured.min(max_connections / 4)
 }
 
 fn normalize_api_key(key: Option<String>) -> Option<String> {
@@ -566,6 +598,11 @@ impl ApiServer {
             functions: Arc::new(FunctionPoolStore::default()),
             workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
+            wake_demand: WakeDemandTracker::new(),
+            version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
+                config.max_version_waiters,
+                max_connections,
+            )),
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
@@ -761,6 +798,16 @@ impl ApiServer {
         &self.state.workflows
     }
 
+    /// Return the currently active (non-expired) wake demand recorded for `service_id`, if any.
+    pub fn wake_demand(&self, service_id: &str) -> Option<ServiceWakeDemand> {
+        self.state.wake_demand.get(service_id, Instant::now())
+    }
+
+    /// Return the number of currently parked `GET /v1/internal/ingress/version` waiters.
+    pub fn parked_version_waiters(&self) -> usize {
+        self.state.version_waiters.active()
+    }
+
     /// Block until the accept loop terminates (used by the standalone CLI binary).
     pub fn wait(&mut self) {
         if let Some(handle) = self.accept_thread.take() {
@@ -772,6 +819,7 @@ impl ApiServer {
     /// per-shard batching submitters to finish.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.state.ingress.notify_waiters();
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }
@@ -860,5 +908,34 @@ mod tests {
             err.to_string().contains("rpc_listen_addr"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn effective_max_version_waiters_clamps_to_quarter_and_leaves_room_for_requests() {
+        let cases = [
+            (1usize, 0usize),
+            (2, 0),
+            (8, 2),
+            (128, 32),
+            (256, 64),
+            (1024, 64),
+        ];
+        for (max_conn, expected_waiters) in cases {
+            let waiters = effective_max_version_waiters(DEFAULT_MAX_VERSION_WAITERS, max_conn);
+            assert_eq!(
+                waiters, expected_waiters,
+                "max_connections={max_conn} default cap"
+            );
+            let attaches = (max_conn / 2).max(1);
+            if max_conn >= 2 {
+                assert!(
+                    attaches + waiters < max_conn,
+                    "max_connections={max_conn}: attaches={attaches} + waiters={waiters} must leave room"
+                );
+            }
+        }
+        // Explicit higher configured cap is still bounded by max_connections / 4.
+        assert_eq!(effective_max_version_waiters(500, 1024), 256);
+        assert_eq!(effective_max_version_waiters(500, 1), 0);
     }
 }

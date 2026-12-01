@@ -1,7 +1,8 @@
 //! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
 //! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
 //! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
-//! or to a guest terminal ([`crate::tty`]) when the config asks for one.
+//! or to a guest terminal ([`crate::tty`]) when the config asks for one. A sandbox
+//! whose root is exported at exit has no mount at `/tmp`: it stays part of the root.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -386,6 +387,16 @@ const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
 /// Directories the warden creates on the root (when missing) for its own mounts.
 pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+/// [`MOUNTPOINTS`] of a sandbox whose root is exported at exit: `/tmp` stays part of the root.
+pub const EXPORT_MOUNTPOINTS: [&[u8]; 5] = [b"/dev", b"/proc", b"/sys", b"/run", b"/run/rvisor"];
+
+fn mountpoints(export_root_at_exit: bool) -> &'static [&'static [u8]] {
+    if export_root_at_exit {
+        &EXPORT_MOUNTPOINTS
+    } else {
+        &MOUNTPOINTS
+    }
+}
 
 /// Contents written to `/etc/resolv.conf` when a sandbox attaches a switch NIC
 /// (`--nic-socket`). Points guest resolvers at `rvisor-worker-switch`'s DNS
@@ -685,7 +696,7 @@ impl SandboxFs {
             .restore_with_post_root(&vfs, thread, |vfs, thread| {
                 let root_ctx = vfs.create_root_fs_context(thread, 0)?;
                 let res = (|| -> Result<(), WardenError> {
-                    for dir in MOUNTPOINTS {
+                    for dir in mountpoints(config.export_root_at_exit) {
                         match vfs.mkdir(thread, root_ctx, dir, 0o755) {
                             Ok(()) | Err(Errno::EEXIST) => {}
                             Err(errno) => {
@@ -998,7 +1009,7 @@ impl SandboxFs {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
         let quiescence = Arc::clone(vfs.quiescence());
-        for dir in MOUNTPOINTS {
+        for dir in mountpoints(self.export_root_at_exit) {
             match vfs.mkdir(thread, ctx, dir, 0o755) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(errno) => return Err(fs_error(format!("mkdir {}", show(dir)), errno)),
@@ -1120,11 +1131,13 @@ impl SandboxFs {
             )));
         }
         self.cgroup_controller = Some(cgroup_controller);
-        let tmp = vfs
-            .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
-            .map_err(fs_err("mount /tmp"))?;
         self.tmpfs.push(Arc::new(shm));
-        self.tmpfs.push(Arc::new(tmp));
+        if !self.export_root_at_exit {
+            let tmp = vfs
+                .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
+                .map_err(fs_err("mount /tmp"))?;
+            self.tmpfs.push(Arc::new(tmp));
+        }
         self.guestfs_mount = vfs
             .mount_at(
                 thread,
@@ -1564,6 +1577,7 @@ impl SandboxFs {
                 .iter()
                 .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
                 .collect(),
+            scaffold: mountpoints(self.export_root_at_exit),
         }
     }
 
@@ -2139,6 +2153,7 @@ pub struct FsSnapshotGuard {
     guestfs: Weak<GuestFs>,
     gpu_file_kind: Option<FileKind>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
+    scaffold: &'static [&'static [u8]],
 }
 
 impl FsSnapshotGuard {
@@ -2156,7 +2171,7 @@ impl FsSnapshotGuard {
         let fs = fs
             .upgrade()
             .ok_or_else(|| SnapshotError::InvalidArgument("image filesystem is gone".into()))?;
-        crate::rootfs::checkpoint_image_root(&fs, thread, base, store)
+        crate::rootfs::checkpoint_image_root(&fs, thread, base, store, self.scaffold)
             .map(Some)
             .map_err(|err| SnapshotError::InvalidArgument(format!("export image root: {err}")))
     }
@@ -2503,6 +2518,7 @@ impl FsSnapshotGuard {
             guestfs: Weak::new(),
             gpu_file_kind: None,
             tmpfs: Vec::new(),
+            scaffold: &MOUNTPOINTS,
         }
     }
 }

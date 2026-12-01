@@ -654,7 +654,9 @@ class _RingTracker:
         self.high_seq: dict[str, int] = {}
         self.expected_after_seek: dict[str, int | None] = {}
         self.last_seek: dict[str, int] = {}
-        self.server_ambiguous_read: set[str] = set()
+        self.lag_earliest: dict[str, int] = {}
+        self.server_ambiguous_budget: dict[str, int] = {}
+        self.server_ambiguous_unbounded: set[str] = set()
         self.seen_ambig_seq: dict[int, str] = {}
         self.seen_ambig_item_seq: dict[str, int] = {}
         self.lag_events = 0
@@ -691,6 +693,7 @@ class _RingTracker:
         elif op in ("read", "seek_earliest"):
             reader = self._reader_name(rec)
             self.readers.add(reader)
+            meta = rec.get("meta") or {}
             op_seq = int(rec["seq"])
             if op_seq >= self.reader_last_op_seq.get(reader, -1):
                 self.reader_last_op_seq[reader] = op_seq
@@ -698,16 +701,21 @@ class _RingTracker:
                     op == "read"
                     and outcome == OUTCOME_OK
                     and rec.get("end_ns") is not None
-                    and (rec.get("meta") or {}).get("drain") is True
+                    and meta.get("drain") is True
                     and isinstance(value, list)
                     and len(value) == 0
                 )
-            if (
-                op == "read"
-                and outcome == OUTCOME_AMBIGUOUS
-                and (rec.get("meta") or {}).get("cursor_mode") == "server"
-            ):
-                self.server_ambiguous_read.add(reader)
+            if op == "read":
+                raw_max = meta.get("max_items")
+                if raw_max is not None and (not _is_int(raw_max) or raw_max < 0):
+                    raise BadHistoryError(f"ring max_items must be non-negative int, got {raw_max!r}")
+                if outcome == OUTCOME_AMBIGUOUS and meta.get("cursor_mode") == "server":
+                    if raw_max is None or raw_max == 0:
+                        self.server_ambiguous_unbounded.add(reader)
+                    else:
+                        self.server_ambiguous_budget[reader] = (
+                            self.server_ambiguous_budget.get(reader, 0) + int(raw_max)
+                        )
 
     def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op = str(rec["op"])
@@ -734,6 +742,9 @@ class _RingTracker:
         if isinstance(val, dict) and val.get("lagged"):
             self.expected_after_seek[reader] = None
             self.lag_events += 1
+            earliest = val.get("earliest_seq")
+            if _is_int(earliest):
+                self.lag_earliest[reader] = max(self.lag_earliest.get(reader, earliest), earliest)
             return
         if not isinstance(val, list):
             raise BadHistoryError(f"ring_fanout read value must be list or lagged dict, got {val!r}")
@@ -753,21 +764,21 @@ class _RingTracker:
                 elif seq > batch_prev + 1:
                     vt.add("ring_seq_gap", f"{reader!r} in-batch gap {batch_prev} -> {seq}", rec)
             else:
+                max_seek = self.last_seek.get(reader)
                 seek_cur = self.expected_after_seek.get(reader)
-                if seek_cur is not None:
-                    if cursor_mode != "server":
-                        if seq > seek_cur:
-                            vt.add(
-                                "ring_seq_gap",
-                                f"{reader!r} gap after seek_earliest {seek_cur} -> {seq}",
-                                rec,
-                            )
-                        elif seq < seek_cur:
-                            vt.add(
-                                "ring_seq_not_increasing",
-                                f"{reader!r} saw {seq} before seek_earliest cursor {seek_cur}",
-                                rec,
-                            )
+                if max_seek is not None and seq < max_seek:
+                    vt.add(
+                        "ring_seq_not_increasing",
+                        f"{reader!r} saw {seq} before seek_earliest cursor {max_seek}",
+                        rec,
+                    )
+                elif seek_cur is not None:
+                    if cursor_mode != "server" and seq > seek_cur:
+                        vt.add(
+                            "ring_seq_gap",
+                            f"{reader!r} gap after seek_earliest {seek_cur} -> {seq}",
+                            rec,
+                        )
                 else:
                     prev = self.prev_seq.get(reader)
                     if prev is not None and cursor_mode != "server":
@@ -813,17 +824,46 @@ class _RingTracker:
     def finalize(self, vt: _ViolationTracker) -> None:
         if not self.acked_appends:
             return
+        min_acked = min(self.acked_appends)
         max_acked = max(self.acked_appends)
         for reader in sorted(self.readers):
-            if not self.reader_drained.get(reader, False) or reader in self.server_ambiguous_read:
+            if not self.reader_drained.get(reader, False) or reader in self.server_ambiguous_unbounded:
                 continue
             high = self.high_seq.get(reader)
-            if high is None or high < max_acked:
-                vt.add(
-                    "ring_dropped_append",
-                    f"reader {reader!r} drained at high_seq={high!r}, below highest acked seq {max_acked}",
-                    {"reader": reader, "high_seq": high, "max_acked_seq": max_acked},
-                )
+            budget = self.server_ambiguous_budget.get(reader, 0)
+            if budget == 0:
+                if high is None or high < max_acked:
+                    vt.add(
+                        "ring_dropped_append",
+                        f"reader {reader!r} drained at high_seq={high!r}, below highest acked seq {max_acked}",
+                        {"reader": reader, "high_seq": high, "max_acked_seq": max_acked},
+                    )
+            else:
+                floors = [
+                    f
+                    for f in (
+                        None if high is None else high + 1,
+                        self.last_seek.get(reader),
+                        self.lag_earliest.get(reader),
+                    )
+                    if f is not None
+                ]
+                next_unread = max(floors, default=min_acked)
+                short_by = max_acked - next_unread + 1
+                if short_by > budget:
+                    vt.add(
+                        "ring_dropped_append",
+                        f"reader {reader!r} drained at high_seq={high!r} (next_unread={next_unread}), "
+                        f"short of highest acked seq {max_acked} by {short_by} > ambiguous budget {budget}",
+                        {
+                            "reader": reader,
+                            "high_seq": high,
+                            "next_unread": next_unread,
+                            "max_acked_seq": max_acked,
+                            "short_by": short_by,
+                            "ambiguous_budget": budget,
+                        },
+                    )
 
     def metrics_dict(self) -> dict[str, int]:
         return {

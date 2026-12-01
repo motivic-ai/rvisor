@@ -952,6 +952,9 @@ impl Audit<'_> {
                     s.name(),
                     kind_text(s.kind)
                 ),
+                None if *class == c::AMPERE_SMC_MONITOR_SESSION => {
+                    format!("RM_ALLOC class {class:#06x} AMPERE_SMC_MONITOR_SESSION [denied]")
+                }
                 None => format!("RM_ALLOC class {class:#06x} [not in ABI table]"),
             },
             Key::AllocMemory(class) => match abi.rm_alloc(ClassId::new(*class)) {
@@ -1428,7 +1431,11 @@ pub fn combined(traces: &[(String, Vec<Row>)], gvisor: Option<&Gvisor>) -> Strin
                     Verdict::Allows(symbol) => (true, format!("allows {symbol}")),
                     Verdict::Denies(Some((symbol, caps))) => (
                         false,
-                        format!("denies {symbol} ({caps} only): {}", refusal(table)),
+                        format!(
+                            "denies {symbol} ({} only): {}",
+                            caps.replace('|', ", "),
+                            refusal(table)
+                        ),
                     ),
                     Verdict::Denies(None) => {
                         (false, format!("denies (not in table): {}", refusal(table)))

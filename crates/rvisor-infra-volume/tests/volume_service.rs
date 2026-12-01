@@ -680,9 +680,15 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
 
     // Exactly one succeeds and the other is rejected with LoopDetected (never both succeed!).
     match (r1, r2) {
-        (Ok(VolumeResponse::Unit), Err(VolumeError::LoopDetected { .. }))
-        | (Err(VolumeError::LoopDetected { .. }), Ok(VolumeResponse::Unit)) => {}
-        other => panic!("expected one Ok and one LoopDetected, got {other:?}"),
+        (Ok(VolumeResponse::Attr { attr }), Err(VolumeError::LoopDetected { .. })) => {
+            assert_eq!(attr.inode, dir_a);
+            assert_eq!(attr.parent, dir_b);
+        }
+        (Err(VolumeError::LoopDetected { .. }), Ok(VolumeResponse::Attr { attr })) => {
+            assert_eq!(attr.inode, dir_b);
+            assert_eq!(attr.parent, dir_a);
+        }
+        other => panic!("expected one Ok(Attr) and one LoopDetected, got {other:?}"),
     }
 }
 
@@ -3663,4 +3669,151 @@ fn review_regressions_partial_setattr_offset_stalled_recall_and_idle_server_shut
         "VolumeServerHandle::shutdown stalled on idle client"
     );
     drop(idle_client);
+}
+
+#[test]
+fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
+    let dir = TempDir::new("rename-attr-reply");
+    let clock = Arc::new(ManualClock::new(300_000));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+
+    let vol = 701;
+    svc.create_volume(vol, VolumeConfig::default()).unwrap();
+    let (sess, _, _) = svc
+        .open_session(vol, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let dir_a = match call(
+        &svc,
+        sess,
+        1,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "a".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let dir_b = match call(
+        &svc,
+        sess,
+        2,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "b".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let file = match call(
+        &svc,
+        sess,
+        3,
+        VolumeRequest::Create {
+            parent: dir_a.inode,
+            name: "f.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+
+    // Normal cross-directory rename returns Attr with updated parent.
+    let moved = match call(
+        &svc,
+        sess,
+        4,
+        VolumeRequest::Rename {
+            old_parent: dir_a.inode,
+            old_name: "f.txt".into(),
+            new_parent: dir_b.inode,
+            new_name: "f_moved.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr on rename, got {other:?}"),
+    };
+    assert_eq!(moved.inode, file.inode);
+    assert_eq!(moved.parent, dir_b.inode);
+
+    // Dedupe retry with same seq returns cached Attr.
+    let retried = match call(
+        &svc,
+        sess,
+        4,
+        VolumeRequest::Rename {
+            old_parent: dir_a.inode,
+            old_name: "f.txt".into(),
+            new_parent: dir_b.inode,
+            new_name: "f_moved.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected cached Attr on dedupe retry, got {other:?}"),
+    };
+    assert_eq!(retried, moved);
+
+    // Self-rename (no-op path) returns Attr of the source inode.
+    let self_moved = match call(
+        &svc,
+        sess,
+        5,
+        VolumeRequest::Rename {
+            old_parent: dir_b.inode,
+            old_name: "f_moved.txt".into(),
+            new_parent: dir_b.inode,
+            new_name: "f_moved.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr on self-rename no-op, got {other:?}"),
+    };
+    assert_eq!(self_moved.inode, file.inode);
+    assert_eq!(self_moved.parent, dir_b.inode);
+
+    // WAL replay recovers both the renamed state and the cached Attr dedupe reply.
+    drop(svc);
+    let reopened = VolumeService::open(store, log, clock, None, VolumeServiceConfig::default())
+        .expect("reopen volume service from WAL");
+    let replayed_dedupe = match call(
+        &reopened,
+        sess,
+        4,
+        VolumeRequest::Rename {
+            old_parent: dir_a.inode,
+            old_name: "f.txt".into(),
+            new_parent: dir_b.inode,
+            new_name: "f_moved.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected cached Attr after WAL replay, got {other:?}"),
+    };
+    assert_eq!(replayed_dedupe, moved);
 }

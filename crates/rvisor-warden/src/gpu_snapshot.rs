@@ -501,8 +501,9 @@ pub enum GpuSnapshotBridgeError {
     /// structural consistency validation.
     ManifestMismatch(String),
     /// Persisting the snapshot into `BlobStore` failed AND the subsequent
-    /// `resume_source` rollback also failed, leaving the live source sandbox
-    /// potentially stranded (caller must fence/terminate the sandbox).
+    /// `resume_source` rollback also failed, leaving the world stopped with the
+    /// proxy gate closed; the caller fences the proxy gate, which wakes any guest
+    /// call waiting on it, and then terminates the sandbox.
     RollbackFailed {
         snapshot_err: Box<SnapshotError>,
         resume_err: Box<GpuSnapshotError>,
@@ -695,8 +696,9 @@ pub struct CapturedGpuSnapshot {
 /// are refused immediately with zero CUDA locks and an open proxy gate.
 ///
 /// If persisting blobs into `store` fails after `take_snapshot` succeeded, this
-/// function automatically resumes the live source sandbox before returning the
-/// error so the sandbox is never stranded.
+/// function resumes the live source sandbox before returning the error. If that
+/// resume also fails, it returns [`GpuSnapshotBridgeError::RollbackFailed`] with
+/// the world still stopped and the proxy gate closed.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_gpu_snapshot<'s, B: BrokerTransport>(
     orchestrator: &GpuSnapshotOrchestrator,

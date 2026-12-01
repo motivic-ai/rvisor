@@ -153,6 +153,7 @@ impl TestCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
