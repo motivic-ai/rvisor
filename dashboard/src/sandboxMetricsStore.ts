@@ -47,7 +47,7 @@ export function buildMetricsUrl(target: MetricsPollTarget, nowMs: number = Date.
   const params = new URLSearchParams();
   params.set('t0', String(Math.trunc(t0Ms)));
   params.set('t1', String(Math.trunc(t1Ms)));
-  if (target.attempt !== null && Number.isInteger(target.attempt) && target.attempt >= 0) {
+  if (target.attempt !== null && Number.isSafeInteger(target.attempt) && target.attempt >= 0) {
     params.set('attempt', String(target.attempt));
   }
   return `/v1/frontend/sandboxes/${encodeURIComponent(target.jobId)}/metrics?${params.toString()}`;
@@ -68,10 +68,9 @@ export class SandboxMetricsStore {
   private lastIntervalMs = DEFAULT_METRICS_POLL_MS;
   private lastResponseAttempt: number | null = null;
   private nextPollAt = 0;
-  private pollStopped = false;
+  private serverNotSupported = false;
   private inFlight = false;
   private listeningVisibility = false;
-  private disposed = false;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -107,7 +106,7 @@ export class SandboxMetricsStore {
   }
 
   private onVisibilityChange = (): void => {
-    if (this.disposed || this.target === null || this.pollStopped) return;
+    if (this.serverNotSupported || this.target === null) return;
     if (isDocumentHidden()) {
       this.clearTimer();
       return;
@@ -134,14 +133,14 @@ export class SandboxMetricsStore {
 
   private scheduleAfter(delayMs: number): void {
     this.clearTimer();
-    if (this.disposed || this.target === null || this.pollStopped) return;
+    if (this.serverNotSupported || this.target === null) return;
     const clamped = Math.max(0, delayMs);
     this.nextPollAt = Date.now() + clamped;
     if (isDocumentHidden()) return;
     const myGen = this.gen;
     this.timer = setTimeout(() => {
       this.timer = null;
-      if (this.disposed || myGen !== this.gen || this.target === null || this.pollStopped) {
+      if (this.serverNotSupported || myGen !== this.gen || this.target === null) {
         return;
       }
       if (isDocumentHidden()) return;
@@ -151,7 +150,7 @@ export class SandboxMetricsStore {
 
   private async fetchOnce(): Promise<void> {
     const target = this.target;
-    if (this.disposed || target === null || isDocumentHidden()) return;
+    if (this.serverNotSupported || target === null || isDocumentHidden()) return;
 
     this.clearTimer();
     if (this.abortController !== null) {
@@ -163,9 +162,15 @@ export class SandboxMetricsStore {
     this.inFlight = true;
 
     const isCurrent = () =>
-      !this.disposed && myGen === this.gen && !controller.signal.aborted;
+      !this.serverNotSupported &&
+      myGen === this.gen &&
+      !controller.signal.aborted &&
+      this.target !== null &&
+      this.target.jobId === target.jobId &&
+      this.target.t0 === target.t0 &&
+      this.target.t1 === target.t1 &&
+      this.target.attempt === target.attempt;
 
-    let stopPolling = false;
     let nextDelay = Math.max(MIN_METRICS_POLL_MS, this.lastIntervalMs);
 
     try {
@@ -178,8 +183,11 @@ export class SandboxMetricsStore {
       if (!isCurrent()) return;
 
       if (!resp.ok) {
+        this.lastResponseAttempt = null;
         if (resp.status === 501) {
-          stopPolling = true;
+          this.serverNotSupported = true;
+          this.clearTimer();
+          this.setVisibilityListening(false);
         }
         this.emit({
           status: 'error',
@@ -196,6 +204,7 @@ export class SandboxMetricsStore {
       try {
         raw = JSON.parse(text);
       } catch {
+        this.lastResponseAttempt = null;
         this.emit({
           status: 'error',
           data: null,
@@ -206,10 +215,21 @@ export class SandboxMetricsStore {
 
       const parsed = parseSandboxMetricsResponse(raw);
       if (!parsed) {
+        this.lastResponseAttempt = null;
         this.emit({
           status: 'error',
           data: null,
           message: metricsErrorMessage(resp.status, 'invalid'),
+        });
+        return;
+      }
+
+      if (target.attempt !== null && parsed.attempt !== target.attempt) {
+        this.lastResponseAttempt = null;
+        this.emit({
+          status: 'error',
+          data: null,
+          message: metricsErrorMessage(resp.status, 'attempt_mismatch'),
         });
         return;
       }
@@ -233,6 +253,7 @@ export class SandboxMetricsStore {
       }
     } catch (err) {
       if (!isCurrent() || isAbortError(err)) return;
+      this.lastResponseAttempt = null;
       this.emit({
         status: 'error',
         data: null,
@@ -244,27 +265,36 @@ export class SandboxMetricsStore {
         this.inFlight = false;
       }
       if (isCurrent()) {
-        if (stopPolling) {
-          this.pollStopped = true;
-        } else {
-          this.scheduleAfter(nextDelay);
-        }
+        this.scheduleAfter(nextDelay);
       }
     }
   }
 
   syncTarget(next: MetricsPollTarget | null): void {
-    if (this.disposed) return;
-
     if (next === null) {
       const wasActive = this.target !== null || this.snapshot.status !== 'idle';
       this.target = null;
       this.lastResponseAttempt = null;
-      this.pollStopped = false;
       this.cancelInFlight();
       this.setVisibilityListening(false);
       if (wasActive) {
         this.emit(IDLE_SNAPSHOT);
+      }
+      return;
+    }
+
+    if (this.serverNotSupported) {
+      this.target = next;
+      this.lastResponseAttempt = null;
+      this.cancelInFlight();
+      this.setVisibilityListening(false);
+      const msg = metricsErrorMessage(501);
+      if (this.snapshot.status !== 'error' || this.snapshot.message !== msg) {
+        this.emit({
+          status: 'error',
+          data: null,
+          message: msg,
+        });
       }
       return;
     }
@@ -274,11 +304,12 @@ export class SandboxMetricsStore {
       if (prev.attempt === next.attempt) {
         return;
       }
-      // Avoid duplicate initial fetch when detail resolves with the same attempt already returned.
+      // Avoid duplicate initial fetch only if an attempt-less fetch already settled with this attempt.
       if (
         prev.attempt === null &&
         next.attempt !== null &&
-        (this.inFlight || this.lastResponseAttempt === next.attempt)
+        !this.inFlight &&
+        this.lastResponseAttempt === next.attempt
       ) {
         this.target = next;
         return;
@@ -288,7 +319,6 @@ export class SandboxMetricsStore {
     this.target = next;
     this.lastIntervalMs = DEFAULT_METRICS_POLL_MS;
     this.lastResponseAttempt = null;
-    this.pollStopped = false;
     this.nextPollAt = 0;
     this.cancelInFlight();
     this.setVisibilityListening(true);
@@ -299,11 +329,10 @@ export class SandboxMetricsStore {
     }
   }
 
-  dispose(): void {
-    this.disposed = true;
+  stop(): void {
     this.target = null;
+    this.lastResponseAttempt = null;
     this.cancelInFlight();
     this.setVisibilityListening(false);
-    this.listeners.clear();
   }
 }

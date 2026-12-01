@@ -699,9 +699,10 @@ button:hover {
 
 .metric-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   margin-bottom: 4px;
 }
 

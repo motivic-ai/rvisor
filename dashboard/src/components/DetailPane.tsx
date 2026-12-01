@@ -127,9 +127,11 @@ export function DetailPane({
 
   const isMetricsActive = (active ?? Boolean(selectedId)) && selectedId !== null;
   const detailAttempt =
-    detail &&
+    detail !== null &&
+    selectedId !== null &&
+    detail.job_id === selectedId &&
     typeof detail.attempt === 'number' &&
-    Number.isInteger(detail.attempt) &&
+    Number.isSafeInteger(detail.attempt) &&
     detail.attempt >= 0
       ? detail.attempt
       : null;

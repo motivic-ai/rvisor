@@ -6,6 +6,15 @@ import type {
 
 export const MIB_BYTES = 1024 * 1024;
 export const GIB_BYTES = 1024 * 1024 * 1024;
+export const MAX_METRIC_POINTS = 720;
+export const MAX_DATE_UNIX_MS = 8_640_000_000_000_000;
+
+const DEFAULT_AXIS_SCALE: AxisScale = {
+  max: 1,
+  ticks: [0, 0.25, 0.5, 0.75, 1],
+};
+const MIN_SCALE_MAX = 1e-300;
+const MAX_TICK_INTERVALS = 20;
 
 export const NO_SAMPLES_REASONS: ReadonlySet<string> = new Set<MetricsNoSamplesReason>([
   'never_sampled',
@@ -37,19 +46,30 @@ function isNonNegativeFinite(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function isNonNegativeSafeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isPositiveSafeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+}
+
 export function parseSandboxMetricsResponse(raw: unknown): SandboxMetricsResponse | null {
   if (!isPlainObject(raw)) return null;
 
   const { attempt, interval_ms, points, requested, no_samples } = raw;
 
-  if (typeof attempt !== 'number' || !Number.isInteger(attempt) || attempt < 0) {
+  if (!isNonNegativeSafeInt(attempt)) {
     return null;
   }
-  if (typeof interval_ms !== 'number' || !Number.isFinite(interval_ms) || interval_ms <= 0) {
+  if (!isPositiveSafeInt(interval_ms)) {
     return null;
   }
   if (!isPlainObject(requested)) return null;
-  if (!isNonNegativeFinite(requested.cpu_millis) || !isNonNegativeFinite(requested.memory_mib)) {
+  if (
+    !isNonNegativeSafeInt(requested.cpu_millis) ||
+    !isNonNegativeSafeInt(requested.memory_mib)
+  ) {
     return null;
   }
 
@@ -62,7 +82,7 @@ export function parseSandboxMetricsResponse(raw: unknown): SandboxMetricsRespons
     return null;
   }
 
-  if (!Array.isArray(points)) return null;
+  if (!Array.isArray(points) || points.length > MAX_METRIC_POINTS) return null;
 
   if (parsedNoSamples !== null) {
     if (points.length !== 0) return null;
@@ -78,25 +98,28 @@ export function parseSandboxMetricsResponse(raw: unknown): SandboxMetricsRespons
     };
   }
 
+  if (points.length === 0) return null;
+
   const validPoints: SandboxMetricPoint[] = [];
-  let lastT = -Infinity;
+  let lastT = -1;
 
   for (let i = 0; i < points.length; i++) {
     const item = points[i];
-    if (!isPlainObject(item)) continue;
+    if (!isPlainObject(item)) return null;
     const t = item.t_unix_ms;
     const cpu = item.cpu_usec_total;
     const mem = item.memory_bytes;
     const peak = item.memory_peak_bytes;
     if (
-      !isNonNegativeFinite(t) ||
-      !isNonNegativeFinite(cpu) ||
-      !isNonNegativeFinite(mem) ||
-      !isNonNegativeFinite(peak)
+      !isNonNegativeSafeInt(t) ||
+      t > MAX_DATE_UNIX_MS ||
+      !isNonNegativeSafeInt(cpu) ||
+      !isNonNegativeSafeInt(mem) ||
+      !isNonNegativeSafeInt(peak)
     ) {
-      continue;
+      return null;
     }
-    if (t <= lastT) continue;
+    if (t <= lastT) return null;
     lastT = t;
     validPoints.push({
       t_unix_ms: t,
@@ -105,8 +128,6 @@ export function parseSandboxMetricsResponse(raw: unknown): SandboxMetricsRespons
       memory_peak_bytes: peak,
     });
   }
-
-  if (validPoints.length === 0) return null;
 
   return {
     attempt,
@@ -137,23 +158,43 @@ export function buildMetricSeries(
   }
 
   const gapLimit = intervalMs > 0 && Number.isFinite(intervalMs) ? intervalMs * 2 : Infinity;
-  const first = points[0];
 
   const cpuCoresSegments: SeriesPoint[][] = [];
-  const memoryBytesSegments: SeriesPoint[][] = [[{ t: first.t_unix_ms, v: first.memory_bytes }]];
-  const memoryPeakBytesSegments: SeriesPoint[][] = [
-    [{ t: first.t_unix_ms, v: first.memory_peak_bytes }],
-  ];
+  const memoryBytesSegments: SeriesPoint[][] = [];
+  const memoryPeakBytesSegments: SeriesPoint[][] = [];
 
+  let firstAccepted: SandboxMetricPoint | null = null;
+  let lastAccepted: SandboxMetricPoint | null = null;
   let currentCpuSeg: SeriesPoint[] | null = null;
-  let currentMemSeg = memoryBytesSegments[0];
-  let currentPeakSeg = memoryPeakBytesSegments[0];
+  let currentMemSeg: SeriesPoint[] | null = null;
+  let currentPeakSeg: SeriesPoint[] | null = null;
 
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1];
+  for (let i = 0; i < points.length; i++) {
     const curr = points[i];
-    const dtMs = curr.t_unix_ms - prev.t_unix_ms;
+    if (
+      !isNonNegativeFinite(curr.t_unix_ms) ||
+      !isNonNegativeFinite(curr.cpu_usec_total) ||
+      !isNonNegativeFinite(curr.memory_bytes) ||
+      !isNonNegativeFinite(curr.memory_peak_bytes)
+    ) {
+      continue;
+    }
+
+    if (lastAccepted === null) {
+      firstAccepted = curr;
+      lastAccepted = curr;
+      currentMemSeg = [{ t: curr.t_unix_ms, v: curr.memory_bytes }];
+      memoryBytesSegments.push(currentMemSeg);
+      currentPeakSeg = [{ t: curr.t_unix_ms, v: curr.memory_peak_bytes }];
+      memoryPeakBytesSegments.push(currentPeakSeg);
+      continue;
+    }
+
+    const dtMs = curr.t_unix_ms - lastAccepted.t_unix_ms;
     if (!Number.isFinite(dtMs) || dtMs <= 0) continue;
+
+    const prev = lastAccepted;
+    lastAccepted = curr;
 
     const isGap = dtMs > gapLimit;
 
@@ -167,11 +208,11 @@ export function buildMetricSeries(
       continue;
     }
 
-    currentMemSeg.push({ t: curr.t_unix_ms, v: curr.memory_bytes });
-    currentPeakSeg.push({ t: curr.t_unix_ms, v: curr.memory_peak_bytes });
+    currentMemSeg!.push({ t: curr.t_unix_ms, v: curr.memory_bytes });
+    currentPeakSeg!.push({ t: curr.t_unix_ms, v: curr.memory_peak_bytes });
 
     const dCpuUsec = curr.cpu_usec_total - prev.cpu_usec_total;
-    if (dCpuUsec < 0) {
+    if (!Number.isFinite(dCpuUsec) || dCpuUsec < 0) {
       currentCpuSeg = null;
       continue;
     }
@@ -190,7 +231,18 @@ export function buildMetricSeries(
     currentCpuSeg.push({ t: curr.t_unix_ms, v: cores });
   }
 
-  const lastPoint = points[points.length - 1];
+  if (firstAccepted === null || lastAccepted === null) {
+    return {
+      cpuCoresSegments: [],
+      memoryBytesSegments: [],
+      memoryPeakBytesSegments: [],
+      timeDomain: null,
+      lastCpuCores: null,
+      lastMemoryBytes: null,
+      lastMemoryPeakBytes: null,
+    };
+  }
+
   const lastCpuSeg = cpuCoresSegments[cpuCoresSegments.length - 1];
   const lastCpuCores =
     lastCpuSeg && lastCpuSeg.length > 0 ? lastCpuSeg[lastCpuSeg.length - 1].v : null;
@@ -199,10 +251,10 @@ export function buildMetricSeries(
     cpuCoresSegments,
     memoryBytesSegments,
     memoryPeakBytesSegments,
-    timeDomain: [first.t_unix_ms, lastPoint.t_unix_ms],
+    timeDomain: [firstAccepted.t_unix_ms, lastAccepted.t_unix_ms],
     lastCpuCores,
-    lastMemoryBytes: lastPoint.memory_bytes,
-    lastMemoryPeakBytes: lastPoint.memory_peak_bytes,
+    lastMemoryBytes: lastAccepted.memory_bytes,
+    lastMemoryPeakBytes: lastAccepted.memory_peak_bytes,
   };
 }
 
@@ -221,13 +273,16 @@ export function noSamplesMessage(reason: MetricsNoSamplesReason): string {
 
 export function metricsErrorMessage(
   status: number,
-  reason?: 'invalid' | 'network',
+  reason?: 'invalid' | 'network' | 'attempt_mismatch',
 ): string {
   if (status === 501) {
     return 'No measurements: metrics are not supported by this API server.';
   }
   if (status === 404) {
     return 'No measurements: metrics were not found for this sandbox.';
+  }
+  if (reason === 'attempt_mismatch') {
+    return 'Failed to load metrics: the server returned a different attempt than requested.';
   }
   if (reason === 'invalid') {
     return 'Failed to load metrics: the server returned an invalid response.';
@@ -244,7 +299,7 @@ export interface MemoryUnit {
 }
 
 export function chooseMemoryUnit(maxBytes: number): MemoryUnit {
-  if (maxBytes >= GIB_BYTES) {
+  if (Number.isFinite(maxBytes) && maxBytes >= GIB_BYTES) {
     return { unit: 'GiB', divisor: GIB_BYTES };
   }
   return { unit: 'MiB', divisor: MIB_BYTES };
@@ -256,9 +311,18 @@ export interface AxisScale {
 }
 
 export function computeNiceTicks(rawMax: number, targetIntervals = 4): AxisScale {
-  const safeMax = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 1;
-  const roughStep = safeMax / Math.max(1, targetIntervals);
-  const mag = 10 ** Math.floor(Math.log10(roughStep));
+  if (!Number.isFinite(rawMax) || rawMax < MIN_SCALE_MAX) {
+    return DEFAULT_AXIS_SCALE;
+  }
+
+  const intervals =
+    Number.isFinite(targetIntervals) && targetIntervals >= 1
+      ? Math.min(MAX_TICK_INTERVALS, Math.floor(targetIntervals))
+      : 4;
+
+  const roughStep = rawMax / intervals;
+  const exp = Math.floor(Math.log10(roughStep));
+  const mag = 10 ** exp;
   const norm = roughStep / mag;
 
   let stepFactor: number;
@@ -269,30 +333,71 @@ export function computeNiceTicks(rawMax: number, targetIntervals = 4): AxisScale
   else stepFactor = 10;
 
   const step = stepFactor * mag;
-  const max = Math.ceil(safeMax / step) * step;
-  const count = Math.round(max / step);
+  const count = Number.isFinite(step) && step > 0 ? Math.ceil(rawMax / step) : Number.NaN;
+  const niceMax = Number.isFinite(count) ? count * step : Number.NaN;
+
+  if (
+    !Number.isFinite(mag) ||
+    mag <= 0 ||
+    !Number.isFinite(step) ||
+    step <= 0 ||
+    !Number.isFinite(count) ||
+    count < 1 ||
+    count > MAX_TICK_INTERVALS + 2 ||
+    !Number.isFinite(niceMax) ||
+    niceMax <= 0
+  ) {
+    const q = rawMax / intervals;
+    if (!Number.isFinite(q) || q <= 0) {
+      return DEFAULT_AXIS_SCALE;
+    }
+    const fallbackTicks: number[] = [];
+    for (let i = 0; i < intervals; i++) {
+      fallbackTicks.push(i * q);
+    }
+    fallbackTicks.push(rawMax);
+    return { max: rawMax, ticks: fallbackTicks };
+  }
+
   const ticks: number[] = [];
   for (let i = 0; i <= count; i++) {
-    ticks.push(Number((i * step).toPrecision(10)));
+    const val = Number((i * step).toPrecision(10));
+    if (!Number.isFinite(val)) {
+      const q = rawMax / intervals;
+      const fallbackTicks: number[] = [];
+      for (let j = 0; j < intervals; j++) {
+        fallbackTicks.push(j * q);
+      }
+      fallbackTicks.push(rawMax);
+      return { max: rawMax, ticks: fallbackTicks };
+    }
+    ticks.push(val);
   }
-  return { max: ticks[ticks.length - 1], ticks };
+  const top = ticks[ticks.length - 1];
+  return Number.isFinite(top) && top > 0 ? { max: top, ticks } : DEFAULT_AXIS_SCALE;
 }
 
 export function formatAxisNumber(n: number): string {
-  if (n === 0) return '0';
+  if (!Number.isFinite(n) || n === 0) return '0';
+  if (Math.abs(n) >= 1e15) return n.toExponential(1);
   if (Math.abs(n) >= 100) return String(Math.round(n));
   if (Math.abs(n) >= 10) return Number(n.toFixed(1)).toString();
   return Number(n.toFixed(2)).toString();
 }
 
 export function formatCoresValue(cores: number): string {
+  if (!Number.isFinite(cores)) return '—';
+  if (cores >= 1e15) return `${cores.toExponential(1)} cores`;
   if (cores >= 10) return `${cores.toFixed(1)} cores`;
   return `${cores.toFixed(2)} cores`;
 }
 
 export function formatMemoryValue(bytes: number, unit?: MemoryUnit): string {
+  if (!Number.isFinite(bytes)) return '—';
   const chosen = unit ?? chooseMemoryUnit(bytes);
   const scaled = bytes / chosen.divisor;
+  if (!Number.isFinite(scaled)) return '—';
+  if (scaled >= 1e15) return `${scaled.toExponential(1)} ${chosen.unit}`;
   if (chosen.unit === 'GiB') {
     return `${scaled.toFixed(2)} GiB`;
   }
@@ -304,10 +409,12 @@ function pad2(n: number): string {
 }
 
 export function formatUtcTimeTick(unixMs: number, spanMs: number): string {
+  if (!Number.isFinite(unixMs)) return '—';
   const d = new Date(unixMs);
+  if (Number.isNaN(d.getTime())) return '—';
   const hh = pad2(d.getUTCHours());
   const mm = pad2(d.getUTCMinutes());
-  if (spanMs < 10 * 60_000) {
+  if (Number.isFinite(spanMs) && spanMs < 10 * 60_000) {
     return `${hh}:${mm}:${pad2(d.getUTCSeconds())}`;
   }
   return `${hh}:${mm}`;

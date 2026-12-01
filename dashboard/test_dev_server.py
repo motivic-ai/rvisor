@@ -274,11 +274,24 @@ class SyntheticDatasetTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw.decode("utf-8"))["attempt"], 4)
 
+        # Boundary max time (2**53 - 1) is accepted; out-of-range times/attempts return 400.
+        max_time = (1 << 53) - 1
+        status, _ = ds.render_sandbox_metrics_json(
+            ids[0], t0_param=str(max_time - 60_000), t1_param=str(max_time)
+        )
+        self.assertEqual(status, 200)
+
         self.assertEqual(ds.render_sandbox_metrics_json("bad-id")[0], 400)
         self.assertEqual(ds.render_sandbox_metrics_json("0:9999999")[0], 404)
         self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param="abc")[0], 400)
         self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param=t1, t1_param=t0)[0], 400)
         self.assertEqual(ds.render_sandbox_metrics_json(ids[0], attempt_param="-1")[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t1_param=str(10**400))[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param=str(1 << 53))[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param="-1")[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param=str(max_time))[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], attempt_param=str(1 << 32))[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], attempt_param=str(10**400))[0], 400)
 
 
 class ProxyAndHttpServerTests(unittest.TestCase):
@@ -454,6 +467,15 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 self.assertIn("points", metrics_payload)
                 self.assertIn("requested", metrics_payload)
                 self.assertIn("no_samples", metrics_payload)
+
+                # Unbounded t1=10**400 must return 400 JSON rather than 500 OverflowError.
+                status, headers, _ = _request(
+                    port,
+                    "GET",
+                    f"/v1/frontend/sandboxes/{encoded_first_id}/metrics?t0=1764580800000&t1={10**400}",
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(headers.get("content-type"), "application/json")
 
                 status, _, _ = _request(port, "HEAD", "/v1/frontend/workers")
                 self.assertEqual(status, 200)

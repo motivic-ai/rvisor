@@ -1,13 +1,26 @@
 import { act, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from './App';
-import { SandboxGrid } from './components/SandboxGrid';
+import { App, type AppProps } from './App';
+import { SandboxGrid, type SandboxGridProps } from './components/SandboxGrid';
 import { sandboxRowElementId } from './components/SandboxRow';
 import { dashInstrumentation, resetRowRenderCount } from './metrics';
 import { MIB_BYTES } from './sandboxMetrics';
 import { SandboxStore } from './store';
 import type { RawSandbox } from './types';
+
+let gridRenderCount = 0;
+
+vi.mock('./components/SandboxGrid', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./components/SandboxGrid')>();
+  return {
+    ...actual,
+    SandboxGrid(props: SandboxGridProps) {
+      gridRenderCount += 1;
+      return actual.SandboxGrid(props);
+    },
+  };
+});
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -58,6 +71,7 @@ describe('SandboxRow memoization and virtualization', () => {
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
     resetRowRenderCount();
+    gridRenderCount = 0;
     Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
       configurable: true,
       get: () => 600,
@@ -217,7 +231,7 @@ describe('SandboxRow memoization and virtualization', () => {
     store.dispose();
   });
 
-  it('does not re-render SandboxGrid rows when detail-pane metrics arrive and refresh', async () => {
+  it('does not re-render App, SandboxGrid, or SandboxRow when detail-pane metrics arrive and refresh', async () => {
     vi.useFakeTimers();
     const origFetch = globalThis.fetch;
     window.history.replaceState(null, '', '/?id=0:1');
@@ -261,9 +275,15 @@ describe('SandboxRow memoization and virtualization', () => {
       return { ok: true, status: 200, text: async () => detailBody } as unknown as Response;
     }) as typeof fetch;
 
+    let appRenderCount = 0;
+    function CountedApp(props: AppProps) {
+      appRenderCount += 1;
+      return App(props);
+    }
+
     try {
       await act(async () => {
-        root.render(<App store={store} autoPoll={false} />);
+        root.render(<CountedApp store={store} autoPoll={false} />);
       });
       await act(async () => {
         await Promise.resolve();
@@ -271,16 +291,24 @@ describe('SandboxRow memoization and virtualization', () => {
 
       expect(metricsPollCount).toBe(1);
       expect(container.querySelectorAll('#detail-pane svg')).toHaveLength(2);
+      expect(container.querySelector('[data-metric-last="memory"]')?.textContent).toContain('144 MiB');
+      expect(appRenderCount).toBeGreaterThan(0);
+      expect(gridRenderCount).toBeGreaterThan(0);
 
-      // Subsequent metrics poll updates the charts without re-rendering any SandboxRow.
-      const rendersBeforeMetricsRefresh = dashInstrumentation.renders;
+      // Subsequent metrics poll updates the charts without re-rendering App, SandboxGrid, or SandboxRow.
+      const appRendersBefore = appRenderCount;
+      const gridRendersBefore = gridRenderCount;
+      const rowRendersBefore = dashInstrumentation.renders;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5000);
         await Promise.resolve();
       });
 
       expect(metricsPollCount).toBe(2);
-      expect(dashInstrumentation.renders - rendersBeforeMetricsRefresh).toBe(0);
+      expect(container.querySelector('[data-metric-last="memory"]')?.textContent).toContain('160 MiB');
+      expect(appRenderCount - appRendersBefore).toBe(0);
+      expect(gridRenderCount - gridRendersBefore).toBe(0);
+      expect(dashInstrumentation.renders - rowRendersBefore).toBe(0);
     } finally {
       vi.useRealTimers();
       globalThis.fetch = origFetch;

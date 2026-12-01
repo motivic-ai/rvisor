@@ -70,6 +70,8 @@ RUNTIMES = ("rvisor", "bare")
 TIERS = ("on-demand", "spot", "batch")
 PREEMPTION_OUTCOMES = ("move", "stop", "terminate")
 MAX_METRIC_POINTS = 720
+MAX_METRICS_TIME_MS = (1 << 53) - 1
+MAX_METRICS_ATTEMPT = (1 << 32) - 1
 METRIC_INTERVAL_CHOICES_MS = (10_000, 30_000, 60_000, 120_000, 300_000, 600_000)
 DEFAULT_METRICS_WINDOW_MS = 3_600_000
 
@@ -600,18 +602,22 @@ class SyntheticDataset:
                 t0_ms = int(t0_param.strip())
             except ValueError:
                 return 400, _error_json("invalid_request", "invalid t0 query parameter")
+            if t0_ms < 0 or t0_ms > MAX_METRICS_TIME_MS:
+                return 400, _error_json("invalid_request", "t0 out of range")
         if t1_param is not None:
             try:
                 t1_ms = int(t1_param.strip())
             except ValueError:
                 return 400, _error_json("invalid_request", "invalid t1 query parameter")
+            if t1_ms < 0 or t1_ms > MAX_METRICS_TIME_MS:
+                return 400, _error_json("invalid_request", "t1 out of range")
         if attempt_param is not None:
             try:
                 attempt_override = int(attempt_param.strip())
             except ValueError:
                 return 400, _error_json("invalid_request", "invalid attempt query parameter")
-            if attempt_override < 0:
-                return 400, _error_json("invalid_request", "attempt must be >= 0")
+            if attempt_override < 0 or attempt_override > MAX_METRICS_ATTEMPT:
+                return 400, _error_json("invalid_request", "attempt out of range")
 
         if t0_ms is None and t1_ms is None:
             t1_ms = self._base_unix_ms + DEFAULT_METRICS_WINDOW_MS
@@ -622,7 +628,7 @@ class SyntheticDataset:
         elif t1_ms is None:
             t1_ms = t0_ms + DEFAULT_METRICS_WINDOW_MS
 
-        if t1_ms < t0_ms or t0_ms < 0:
+        if t1_ms < t0_ms or t0_ms < 0 or t1_ms > MAX_METRICS_TIME_MS:
             return 400, _error_json("invalid_request", "invalid time range")
 
         with self._lock:
