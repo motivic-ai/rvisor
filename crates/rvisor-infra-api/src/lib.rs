@@ -42,7 +42,7 @@ pub mod workflows;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,9 +58,9 @@ pub use directory::{
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
-    MAX_RELEASED_LABELS_PER_TENANT, MAX_TUNNELS_PER_JOB, PLATFORM_WILDCARD_CERT_ID,
-    PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaAddress,
-    ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+    MAX_RELEASED_LABELS_PER_TENANT, MAX_TUNNELS_PER_JOB, MAX_TUNNELS_TOTAL,
+    PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, RELEASED_LABEL_HOLD,
+    ReplicaAddress, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
@@ -107,7 +107,10 @@ pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
 };
-pub use tunnels::{MIN_TUNNEL_TOKEN_KEY_LEN, TUNNEL_TOKEN_DOMAIN, TUNNEL_WATCH_INTERVAL};
+pub use tunnels::{
+    DEFAULT_TUNNEL_WATCH_BUDGET, MIN_TUNNEL_TOKEN_KEY_LEN, TUNNEL_TOKEN_DOMAIN,
+    TUNNEL_WATCH_INTERVAL,
+};
 pub use workflows::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
     MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
@@ -223,6 +226,8 @@ pub struct ApiConfig {
     pub attach_ticket_edge_addr: Option<String>,
     /// Interval between background tunnel reconciliation rounds (default [`TUNNEL_WATCH_INTERVAL`]).
     pub tunnel_watch_interval: Duration,
+    /// Maximum tunnel-owning jobs reconciled per watcher round (default [`DEFAULT_TUNNEL_WATCH_BUDGET`]).
+    pub tunnel_watch_budget: usize,
     /// Optional HMAC-SHA256 key bytes deriving sandbox tunnel tokens (`--tunnel-token-key-file`);
     /// must be at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes when set. Drawn randomly at start if `None`.
     pub tunnel_token_key: Option<Vec<u8>>,
@@ -281,6 +286,7 @@ impl fmt::Debug for ApiConfig {
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .field("tunnel_watch_interval", &self.tunnel_watch_interval)
+            .field("tunnel_watch_budget", &self.tunnel_watch_budget)
             .field(
                 "tunnel_token_key",
                 &self.tunnel_token_key.as_ref().map(|_| "<redacted>"),
@@ -325,6 +331,7 @@ impl ApiConfig {
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
             tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
+            tunnel_watch_budget: DEFAULT_TUNNEL_WATCH_BUDGET,
             tunnel_token_key: None,
         }
     }
@@ -332,6 +339,12 @@ impl ApiConfig {
     /// Override the background tunnel reconciliation interval (primarily for tests).
     pub fn with_tunnel_watch_interval(mut self, interval: Duration) -> Self {
         self.tunnel_watch_interval = interval;
+        self
+    }
+
+    /// Override the maximum jobs examined per background tunnel reconciliation round.
+    pub fn with_tunnel_watch_budget(mut self, budget: usize) -> Self {
+        self.tunnel_watch_budget = budget;
         self
     }
 
@@ -670,6 +683,7 @@ impl ApiServer {
                 .as_deref()
                 .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
             tunnel_token_key,
+            tunnel_watch_rounds: AtomicU64::new(0),
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
@@ -713,6 +727,7 @@ impl ApiServer {
             Arc::clone(&state),
             Arc::clone(&tunnel_watch_wake),
             config.tunnel_watch_interval,
+            config.tunnel_watch_budget,
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -881,6 +896,11 @@ impl ApiServer {
     /// Return the number of currently parked `GET /v1/internal/ingress/version` waiters.
     pub fn parked_version_waiters(&self) -> usize {
         self.state.version_waiters.active()
+    }
+
+    /// Return the number of completed background tunnel reconciliation rounds.
+    pub fn tunnel_watch_rounds(&self) -> u64 {
+        self.state.tunnel_watch_rounds.load(Ordering::Acquire)
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

@@ -2,6 +2,7 @@
 //! `GET /v1/sandboxes/<id>/tunnels`, `POST /v1/sandboxes/<id>/tunnels/<port>/rotate`) and the
 //! background watcher reconciling tunnel routes against shard-log placement and exit state.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use ring::hmac;
 use rvisor_infra_log::{JobQueryStatus, JobState};
-use rvisor_protocol::{ExitReason, JobId};
+use rvisor_protocol::{ExitReason, JobId, ShardId};
 
 use crate::directory::{
     JobTunnelCreateOutcome, JobTunnelError, JobTunnelRecord, JobTunnelRotateError,
@@ -24,6 +25,9 @@ use crate::tenancy::{AuthIdentity, encode_hex};
 
 /// Default interval between background tunnel reconciliation rounds.
 pub const TUNNEL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default maximum number of tunnel-owning jobs reconciled per watcher round.
+pub const DEFAULT_TUNNEL_WATCH_BUDGET: usize = 256;
 
 /// Domain separation prefix for derived tunnel tokens:
 /// `HMAC-SHA256(key, TUNNEL_TOKEN_DOMAIN || tunnel_id || generation_le)`.
@@ -56,11 +60,14 @@ pub(crate) fn spawn_tunnel_watcher(
     state: Arc<ApiState>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     interval: Duration,
+    budget: usize,
 ) -> io::Result<JoinHandle<()>> {
     let interval = interval.max(Duration::from_millis(1));
+    let budget = budget.max(1);
     thread::Builder::new()
         .name("rvisor-api-tunnel-watcher".to_owned())
         .spawn(move || {
+            let mut cursor: Option<JobId> = None;
             loop {
                 let (lock, cv) = &*wake;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,24 +82,51 @@ pub(crate) fn spawn_tunnel_watcher(
                 }
                 drop(guard);
 
-                reconcile_tunnels_once(&state);
+                reconcile_tunnels_once(&state, budget, &mut cursor);
             }
         })
 }
 
-/// Run one reconciliation pass over jobs that currently own tunnel routes without
-/// holding the directory lock across `query_job`.
-pub(crate) fn reconcile_tunnels_once(state: &ApiState) {
+/// Run one bounded round-robin reconciliation pass over jobs that own tunnel routes without
+/// holding the directory lock across `query_job`. After a transport error from one shard,
+/// remaining jobs on that shard are skipped for the rest of the round.
+pub(crate) fn reconcile_tunnels_once(state: &ApiState, budget: usize, cursor: &mut Option<JobId>) {
     let jobs = state.ingress.tunnel_owner_jobs();
-    for job_id in jobs {
-        if state.stop.load(Ordering::Acquire) {
+    if jobs.is_empty() {
+        *cursor = None;
+        state.tunnel_watch_rounds.fetch_add(1, Ordering::Release);
+        return;
+    }
+
+    let start = match *cursor {
+        None => 0,
+        Some(prev) => jobs.partition_point(|&id| id <= prev) % jobs.len(),
+    };
+    let limit = budget.max(1);
+    let mut examined = 0usize;
+    let mut failed_shards: HashSet<ShardId> = HashSet::new();
+
+    for offset in 0..jobs.len() {
+        if examined >= limit {
             break;
         }
+        if state.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let job_id = jobs[(start + offset) % jobs.len()];
+        if failed_shards.contains(&job_id.shard) {
+            continue;
+        }
+        examined += 1;
+        *cursor = Some(job_id);
         let Ok(status) = state.backend.query_job(job_id) else {
+            failed_shards.insert(job_id.shard);
             continue;
         };
         reconcile_job_status(state, job_id, &status);
     }
+
+    state.tunnel_watch_rounds.fetch_add(1, Ordering::Release);
 }
 
 fn reconcile_job_status(state: &ApiState, job_id: JobId, status: &JobQueryStatus) {
@@ -478,6 +512,13 @@ fn handle_put_tunnel(
                 job_id.sequence,
                 crate::directory::MAX_TUNNELS_PER_JOB
             ),
+        ),
+        Err(JobTunnelError::TooManyTunnelsTotal(limit)) => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "too_many_tunnels",
+            &format!("server-wide tunnel limit of {limit} reached"),
         ),
         Err(JobTunnelError::RngFailed(msg)) => HttpResponse::error(
             wants_json,

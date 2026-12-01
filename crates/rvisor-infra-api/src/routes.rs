@@ -115,6 +115,8 @@ pub(crate) struct ApiState {
     pub(crate) peer_key: Option<ring::hmac::Key>,
     /// HMAC-SHA256 key deriving sandbox tunnel tokens (`--tunnel-token-key-file` or random).
     pub(crate) tunnel_token_key: ring::hmac::Key,
+    /// Number of completed background tunnel reconciliation rounds.
+    pub(crate) tunnel_watch_rounds: AtomicU64,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
     pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
     /// TTL (in ms) for issued attach tickets.

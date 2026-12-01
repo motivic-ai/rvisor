@@ -582,11 +582,13 @@ pub(crate) fn dispatch_services(
         scope,
         token_id,
         may_issue,
+        owned_by_sandbox,
     } = match resolve_token_target(req, auth, state) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     match (req.method.as_str(), token_id) {
+        ("POST", None) if owned_by_sandbox => route_owned_by_sandbox_error(&scope),
         ("POST", None) if !may_issue => not_found("service not found"),
         ("POST", None) => handle_issue(req, state, tenant_id, scope),
         ("GET" | "HEAD", None) => {
@@ -601,6 +603,7 @@ pub(crate) fn dispatch_services(
             obj.insert("tokens".into(), JsonValue::Array(items));
             HttpResponse::json(200, "OK", &JsonValue::Object(obj))
         }
+        ("DELETE", Some(_)) if owned_by_sandbox => route_owned_by_sandbox_error(&scope),
         ("DELETE", Some(id)) => {
             if !state.service_tokens.revoke(tenant_id, &scope, id) {
                 return not_found("service token not found");
@@ -620,12 +623,26 @@ pub(crate) fn dispatch_services(
     }
 }
 
+fn route_owned_by_sandbox_error(scope: &ServiceTokenScope) -> HttpResponse {
+    let msg = match scope {
+        ServiceTokenScope::Service(sid) => {
+            format!("service `{sid}` is owned by a sandbox tunnel")
+        }
+        ServiceTokenScope::Workspace => "route is owned by a sandbox tunnel".to_owned(),
+    };
+    HttpResponse::error(true, 409, "Conflict", "route_owned_by_sandbox", &msg)
+}
+
 struct TokenTarget<'a> {
     tenant_id: TenantId,
     scope: ServiceTokenScope,
     token_id: Option<&'a str>,
     /// Whether `tenant_id` may mint here: it owns the service now (always true for workspace).
     may_issue: bool,
+    /// True when the targeted service is owned by a sandbox tunnel and the caller is its owner
+    /// or admin (so mutating token operations are refused with `409 route_owned_by_sandbox`
+    /// without revealing the service to unrelated tenants).
+    owned_by_sandbox: bool,
 }
 
 /// Map the path to the tenant whose tokens are addressed. A tenant always addresses its own
@@ -651,10 +668,9 @@ fn resolve_token_target<'a>(
             t => token_id_of(Some(t.strip_prefix('/').ok_or_else(bad_route)?))?,
         };
         let service_id = service_id.trim();
-        let owner = state
-            .ingress
-            .service_auth(service_id)
-            .map(|(tid, _, _)| tid);
+        let details = state.ingress.service_auth_details(service_id);
+        let owner = details.map(|(tid, _, _, _)| tid);
+        let is_job_owned = details.is_some_and(|(_, _, _, job_owned)| job_owned);
         let tenant_id = match auth {
             AuthIdentity::Tenant(caller) => caller,
             AuthIdentity::Admin => match owner {
@@ -663,11 +679,13 @@ fn resolve_token_target<'a>(
             },
             AuthIdentity::Unauthenticated => return Err(bad_route()),
         };
+        let caller_owns = owner == Some(tenant_id);
         return Ok(TokenTarget {
             tenant_id,
             scope: ServiceTokenScope::Service(service_id.to_owned()),
             token_id,
-            may_issue: owner == Some(tenant_id),
+            may_issue: caller_owns,
+            owned_by_sandbox: is_job_owned && caller_owns,
         });
     }
 
@@ -689,6 +707,7 @@ fn resolve_token_target<'a>(
         scope: ServiceTokenScope::Workspace,
         token_id,
         may_issue: true,
+        owned_by_sandbox: false,
     })
 }
 

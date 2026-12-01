@@ -12,8 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, IngressDirectory, MAX_TUNNELS_PER_JOB, TenantQuotaMode,
-    TenantRecord, TenantRegistry, service_auth_snapshot,
+    ApiBackend, ApiConfig, ApiServer, IngressDirectory, MAX_TUNNELS_PER_JOB, MultiShardConfig,
+    ShardEndpoint, TenantQuotaMode, TenantRecord, TenantRegistry, home_shard,
+    service_auth_snapshot,
 };
 use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
 use rvisor_protocol::{
@@ -1664,9 +1665,16 @@ fn watcher_failing_query_job_changes_nothing() {
     );
     let ver_before = api.ingress().directory_version();
 
-    // Stop the remote log server so every watcher `query_job` fails.
+    // Stop the remote log server so every watcher `query_job` fails, and wait for
+    // at least three completed watcher rounds via the round counter (no fixed sleep).
+    let rounds_before = api.tunnel_watch_rounds();
     drop(log_server);
-    thread::sleep(Duration::from_millis(120));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            api.tunnel_watch_rounds() >= rounds_before + 3
+        }),
+        "watcher did not complete rounds while remote log was down"
+    );
 
     assert_eq!(api.ingress().directory_version(), ver_before);
     let lookup = http_send(
@@ -1704,7 +1712,13 @@ fn watcher_noop_round_does_not_bump_version() {
     assert_eq!(created.status, 201);
 
     let ver_after_create = c.api.ingress().directory_version();
-    thread::sleep(Duration::from_millis(100));
+    let rounds_before = c.api.tunnel_watch_rounds();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            c.api.tunnel_watch_rounds() >= rounds_before + 3
+        }),
+        "watcher did not complete noop rounds"
+    );
     assert_eq!(c.api.ingress().directory_version(), ver_after_create);
 
     c.api.shutdown();
@@ -1720,4 +1734,565 @@ fn watcher_server_shutdown_is_prompt() {
         elapsed < Duration::from_millis(500),
         "server shutdown waited on watcher interval: {elapsed:?}"
     );
+}
+
+#[test]
+fn tunnel_generic_token_routes_refuse_and_workspace_tokens_excluded() {
+    let mut c = start_test_api();
+    let addr = c.api.local_addr();
+
+    let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x71);
+    place_job(&c.log, job_id, 1, 1);
+
+    let created = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080"),
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"auth":"token"}"#,
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let host = extract_json_str(&created.body, "hostname").unwrap();
+    let tok = extract_json_str(&created.body, "token").unwrap();
+    let tok_id = tok
+        .strip_prefix("rvst_")
+        .and_then(|s| s.split_once('.'))
+        .map(|(id, _)| id.to_owned())
+        .expect("tunnel token wire format");
+    let svc = format!(
+        "tunnel-{}",
+        host.strip_suffix(".apps.rvisor.local").unwrap()
+    );
+
+    // Owner and admin cannot mint or revoke service tokens on a job-owned tunnel service.
+    for caller in [&c.auth_a1, &c.auth_admin] {
+        let mint = http_send(
+            addr,
+            "POST",
+            &format!("/v1/services/{svc}/tokens"),
+            &[
+                ("Authorization", caller),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"label":"hijack"}"#,
+        );
+        assert_eq!(mint.status, 409, "{}", mint.body);
+        assert_eq!(
+            extract_json_str(&mint.body, "error").as_deref(),
+            Some("route_owned_by_sandbox")
+        );
+
+        let revoke = http_send(
+            addr,
+            "DELETE",
+            &format!("/v1/services/{svc}/tokens/{tok_id}"),
+            &[("Authorization", caller)],
+            "",
+        );
+        assert_eq!(revoke.status, 409, "{}", revoke.body);
+        assert_eq!(
+            extract_json_str(&revoke.body, "error").as_deref(),
+            Some("route_owned_by_sandbox")
+        );
+    }
+
+    // Cross-tenant caller receives 404 (no existence leak).
+    let cross_mint = http_send(
+        addr,
+        "POST",
+        &format!("/v1/services/{svc}/tokens"),
+        &[
+            ("Authorization", &c.auth_b),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"label":"peek"}"#,
+    );
+    assert_eq!(cross_mint.status, 404, "{}", cross_mint.body);
+    let cross_revoke = http_send(
+        addr,
+        "DELETE",
+        &format!("/v1/services/{svc}/tokens/{tok_id}"),
+        &[("Authorization", &c.auth_b)],
+        "",
+    );
+    assert_eq!(cross_revoke.status, 404, "{}", cross_revoke.body);
+
+    // Admin cannot mint or revoke router tokens on a job-owned tunnel service.
+    let rt_mint = http_send(
+        addr,
+        "POST",
+        &format!("/v1/internal/services/{svc}/router-tokens"),
+        &[
+            ("Authorization", &c.auth_admin),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"label":"rt"}"#,
+    );
+    assert_eq!(rt_mint.status, 409, "{}", rt_mint.body);
+    assert_eq!(
+        extract_json_str(&rt_mint.body, "error").as_deref(),
+        Some("route_owned_by_sandbox")
+    );
+
+    let rt_revoke = http_send(
+        addr,
+        "DELETE",
+        &format!("/v1/internal/services/{svc}/router-tokens/any-id"),
+        &[("Authorization", &c.auth_admin)],
+        "",
+    );
+    assert_eq!(rt_revoke.status, 409, "{}", rt_revoke.body);
+    assert_eq!(
+        extract_json_str(&rt_revoke.body, "error").as_deref(),
+        Some("route_owned_by_sandbox")
+    );
+
+    // A tenant workspace token does not appear in the tunnel's service-auth snapshot and
+    // is rejected when verifying against the tunnel service; the tunnel token still passes.
+    let ws = http_send(
+        addr,
+        "POST",
+        "/v1/service-tokens",
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"label":"ws"}"#,
+    );
+    assert_eq!(ws.status, 201, "{}", ws.body);
+    let ws_tok = extract_json_str(&ws.body, "token").unwrap();
+
+    let snap = service_auth_snapshot(c.api.ingress(), c.api.service_tokens(), &svc)
+        .expect("tunnel service snapshot");
+    assert_eq!(snap.tokens.len(), 1);
+    assert_eq!(snap.tokens[0].token_id, tok_id);
+
+    let verify_ws = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/service-auth/verify",
+        &[
+            ("Authorization", &c.auth_admin),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"service_id":"{svc}","token":"{ws_tok}"}}"#),
+    );
+    assert_eq!(verify_ws.status, 200, "{}", verify_ws.body);
+    assert!(
+        verify_ws.body.contains(r#""allowed":false"#),
+        "{}",
+        verify_ws.body
+    );
+
+    let verify_tunnel = http_send(
+        addr,
+        "POST",
+        "/v1/internal/ingress/service-auth/verify",
+        &[
+            ("Authorization", &c.auth_admin),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(r#"{{"service_id":"{svc}","token":"{tok}"}}"#),
+    );
+    assert_eq!(verify_tunnel.status, 200, "{}", verify_tunnel.body);
+    assert!(
+        verify_tunnel.body.contains(r#""allowed":true"#),
+        "{}",
+        verify_tunnel.body
+    );
+
+    c.api.shutdown();
+}
+
+#[test]
+fn tunnel_server_wide_cap_refuses_and_frees_on_delete() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            1,
+            "tenant-alpha",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let key = tenants.issue_api_key(1, "alpha").unwrap().plaintext_key;
+    let auth = format!("Bearer {key}");
+
+    let mut api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_api_key(Some("admin-root".into()))
+        .with_tenants(tenants)
+        .with_ingress(
+            IngressDirectory::new("apps.rvisor.local")
+                .unwrap()
+                .with_max_tunnels_total(3),
+        )
+        .with_tunnel_watch_interval(Duration::from_secs(60)),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    let (id1, j1) = create_sandbox(addr, &auth, 0x72);
+    let (id2, j2) = create_sandbox(addr, &auth, 0x73);
+    place_job(&log, j1, 1, 1);
+    place_job(&log, j2, 1, 1);
+
+    for (sid, port) in [(&id1, 8001), (&id1, 8002), (&id2, 8001)] {
+        let r = http_send(
+            addr,
+            "PUT",
+            &format!("/v1/sandboxes/{sid}/tunnels/{port}"),
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"auth":"public"}"#,
+        );
+        assert_eq!(r.status, 201, "{}", r.body);
+    }
+
+    // Idempotent PUT on an existing port still succeeds at the cap.
+    let existing = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id1}/tunnels/8001"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"auth":"public"}"#,
+    );
+    assert_eq!(existing.status, 200, "{}", existing.body);
+
+    // 4th distinct tunnel hits the server-wide limit.
+    let over = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id2}/tunnels/8002"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"auth":"public"}"#,
+    );
+    assert_eq!(over.status, 409, "{}", over.body);
+    assert_eq!(
+        extract_json_str(&over.body, "error").as_deref(),
+        Some("too_many_tunnels")
+    );
+    assert!(
+        over.body.contains("server-wide"),
+        "expected server-wide limit message: {}",
+        over.body
+    );
+
+    // Deleting one tunnel frees a slot.
+    let del = http_send(
+        addr,
+        "DELETE",
+        &format!("/v1/sandboxes/{id1}/tunnels/8002"),
+        &[("Authorization", &auth)],
+        "",
+    );
+    assert_eq!(del.status, 200, "{}", del.body);
+    assert!(del.body.contains(r#""removed":true"#));
+
+    let after = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id2}/tunnels/8002"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"auth":"public"}"#,
+    );
+    assert_eq!(after.status, 201, "{}", after.body);
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_budget_round_robin_reaches_all_jobs() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            1,
+            "tenant-alpha",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let key = tenants.issue_api_key(1, "alpha").unwrap().plaintext_key;
+    let auth = format!("Bearer {key}");
+    let auth_admin = "Bearer admin-root";
+
+    let mut api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_api_key(Some("admin-root".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_tunnel_watch_interval(Duration::from_millis(10))
+        .with_tunnel_watch_budget(1),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    // 2 alive sandboxes + 4 sandboxes that will exit: with budget=1, round-robin must wrap
+    // past the alive sandboxes and clean up all 4 exited sandboxes across multiple rounds.
+    let mut alive_hosts = Vec::new();
+    for i in 0u8..2 {
+        let (sid, jid) = create_sandbox(addr, &auth, 0x80 + i);
+        place_job(&log, jid, 1, 1);
+        let r = http_send(
+            addr,
+            "PUT",
+            &format!("/v1/sandboxes/{sid}/tunnels/8080"),
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"auth":"public"}"#,
+        );
+        assert_eq!(r.status, 201);
+        alive_hosts.push(extract_json_str(&r.body, "hostname").unwrap());
+    }
+
+    let mut exiting = Vec::new();
+    for i in 0u8..4 {
+        let (sid, jid) = create_sandbox(addr, &auth, 0x90 + i);
+        place_job(&log, jid, 1, 1);
+        let r = http_send(
+            addr,
+            "PUT",
+            &format!("/v1/sandboxes/{sid}/tunnels/8080"),
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"auth":"public"}"#,
+        );
+        assert_eq!(r.status, 201);
+        let host = extract_json_str(&r.body, "hostname").unwrap();
+        exiting.push((jid, host));
+    }
+
+    let rounds_before = api.tunnel_watch_rounds();
+    for &(jid, _) in &exiting {
+        exit_job(&log, jid, 1, 1, ExitReason::Exited);
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            exiting.iter().all(|(_, host)| {
+                http_send(
+                    addr,
+                    "GET",
+                    &format!("/v1/ingress/lookup?host={host}"),
+                    &[("Authorization", auth_admin)],
+                    "",
+                )
+                .status
+                    == 404
+            })
+        }),
+        "round-robin watcher did not clean up all exited sandboxes"
+    );
+    let rounds_after = api.tunnel_watch_rounds();
+    // With budget=1, at most 1 of the 4 exited jobs could be visited by an already-running
+    // round, so the remaining 3 require at least 3 subsequent rounds before all 4 are gone.
+    assert!(
+        rounds_after >= rounds_before + 3,
+        "expected budget=1 to spread 4 cleanups across rounds (before={rounds_before}, after={rounds_after})"
+    );
+
+    // Alive sandboxes remain routable.
+    for host in &alive_hosts {
+        let l = http_send(
+            addr,
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(l.status, 200, "{}", l.body);
+    }
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_unreachable_shard_does_not_stall_healthy_shard() {
+    let log0 = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log1 = SharedShardLog::new(ShardLog::in_memory(1, LeaderTerm(1)));
+    let srv0 = LogServer::bind("127.0.0.1:0", log0.clone()).expect("shard 0 server");
+    let srv1 = LogServer::bind("127.0.0.1:0", log1.clone()).expect("shard 1 server");
+
+    // Pick two tenant IDs whose home shards are 0 and 1 respectively.
+    let tid_s0 = (1u64..1000).find(|&t| home_shard(t, 2) == 0).unwrap();
+    let tid_s1 = (1u64..1000).find(|&t| home_shard(t, 2) == 1).unwrap();
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(tid_s0, "s0", TenantQuotaMode::HomeShard))
+        .unwrap();
+    tenants
+        .create_tenant(TenantRecord::new(tid_s1, "s1", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let auth_s0 = format!(
+        "Bearer {}",
+        tenants.issue_api_key(tid_s0, "k0").unwrap().plaintext_key
+    );
+    let auth_s1 = format!(
+        "Bearer {}",
+        tenants.issue_api_key(tid_s1, "k1").unwrap().plaintext_key
+    );
+    let auth_admin = "Bearer admin-root";
+
+    let multi = MultiShardConfig::new(vec![
+        ShardEndpoint::single(0, srv0.local_addr()),
+        ShardEndpoint::single(1, srv1.local_addr()),
+    ]);
+    let mut api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::MultiShard(multi),
+        )
+        .with_api_key(Some("admin-root".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_log_rpc_timeout(Duration::from_millis(100))
+        .with_tunnel_watch_interval(Duration::from_millis(30))
+        // Budget of 2: if the 6 jobs on unreachable shard 0 consumed budget instead of
+        // being skipped after shard 0's first error, shard 1 would wait >= 3 rounds.
+        .with_tunnel_watch_budget(2),
+    )
+    .expect("start multi-shard api");
+    let addr = api.local_addr();
+
+    let mut s0_hosts = Vec::new();
+    for i in 0u8..6 {
+        let (sid, jid) = create_sandbox(addr, &auth_s0, 0xa0 + i);
+        assert_eq!(jid.shard, 0);
+        place_job(&log0, jid, 1, 1);
+        let r = http_send(
+            addr,
+            "PUT",
+            &format!("/v1/sandboxes/{sid}/tunnels/8080"),
+            &[
+                ("Authorization", &auth_s0),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"auth":"public"}"#,
+        );
+        assert_eq!(r.status, 201);
+        s0_hosts.push(extract_json_str(&r.body, "hostname").unwrap());
+    }
+
+    let (sid_s1, jid_s1) = create_sandbox(addr, &auth_s1, 0xb0);
+    assert_eq!(jid_s1.shard, 1);
+    place_job(&log1, jid_s1, 1, 1);
+    let r1 = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{sid_s1}/tunnels/8080"),
+        &[
+            ("Authorization", &auth_s1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"auth":"public"}"#,
+    );
+    assert_eq!(r1.status, 201);
+    let host_s1 = extract_json_str(&r1.body, "hostname").unwrap();
+
+    // Bring down shard 0, wait for one completed round so shard 0 is already observed down,
+    // then exit the sandbox on healthy shard 1 and verify it is cleaned up within one round.
+    drop(srv0);
+    let r_down = api.tunnel_watch_rounds();
+    assert!(wait_until(Duration::from_secs(3), || {
+        api.tunnel_watch_rounds() > r_down
+    }));
+
+    let r_before_exit = api.tunnel_watch_rounds();
+    exit_job(&log1, jid_s1, 1, 1, ExitReason::Exited);
+    let mut r_after_cleanup = 0;
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let gone = http_send(
+                addr,
+                "GET",
+                &format!("/v1/ingress/lookup?host={host_s1}"),
+                &[("Authorization", auth_admin)],
+                "",
+            )
+            .status
+                == 404;
+            if gone {
+                r_after_cleanup = api.tunnel_watch_rounds();
+            }
+            gone
+        }),
+        "healthy shard 1 tunnel was not cleaned up while shard 0 was unreachable"
+    );
+    // At most one full round after `exit_job` (plus any round already mid-flight -> +2).
+    assert!(
+        r_after_cleanup <= r_before_exit + 2,
+        "unreachable shard 0 delayed shard 1 cleanup: before={r_before_exit}, after={r_after_cleanup}"
+    );
+
+    // Every tunnel on unreachable shard 0 remains untouched.
+    for host in &s0_hosts {
+        let l = http_send(
+            addr,
+            "GET",
+            &format!("/v1/ingress/lookup?host={host}"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(l.status, 200, "{}", l.body);
+    }
+
+    api.shutdown();
+    drop(srv1);
+}
+
+#[test]
+fn tunnel_token_key_config_validation_and_redaction() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let short_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(log.clone()),
+    )
+    .with_tunnel_token_key(Some(b"short-secret-key".to_vec()));
+
+    let dbg = format!("{short_cfg:?}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+    assert!(!dbg.contains("short-secret-key"), "{dbg}");
+
+    let err = match ApiServer::start(short_cfg) {
+        Ok(mut srv) => {
+            srv.shutdown();
+            panic!("short tunnel_token_key must fail");
+        }
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!err.to_string().contains("short-secret-key"));
+
+    let mut ok = ApiServer::start(
+        ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+            .with_tunnel_token_key(Some(vec![0x5au8; 32]))
+            .with_tunnel_watch_interval(Duration::from_secs(60)),
+    )
+    .expect("32-byte tunnel_token_key accepted");
+    ok.shutdown();
 }

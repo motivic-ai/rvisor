@@ -45,6 +45,9 @@ pub const PLATFORM_WILDCARD_CERT_ID: u64 = 1;
 /// Maximum number of tunnels one sandbox job may own at a time.
 pub const MAX_TUNNELS_PER_JOB: usize = 16;
 
+/// Default server-wide cap on the total number of live job tunnels across all sandboxes.
+pub const MAX_TUNNELS_TOTAL: usize = 16_384;
+
 const TUNNEL_LABEL_LEN: usize = 20;
 const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const MAX_TUNNEL_LABEL_ATTEMPTS: usize = 8;
@@ -729,6 +732,10 @@ struct IngressDirectoryInner {
     service_hosts: HashMap<String, BTreeSet<String>>,
     /// `job_id -> (port -> tunnel metadata)` for routes owned by a sandbox job; mirrors `routes`.
     job_tunnels: BTreeMap<JobId, BTreeMap<u16, StoredJobTunnel>>,
+    /// Total count of live job tunnels across all jobs in `job_tunnels`.
+    total_tunnels: usize,
+    /// Server-wide cap on live job tunnels (default [`MAX_TUNNELS_TOTAL`]).
+    max_tunnels_total: usize,
     /// Platform labels freed by a delete, held for their last owner (see [`ReleasedLabels`]).
     released: ReleasedLabels,
 }
@@ -761,6 +768,7 @@ pub(crate) enum JobTunnelError {
         auth_mode: ServiceAuthMode,
     },
     TooManyTunnelsPerJob,
+    TooManyTunnelsTotal(usize),
     RngFailed(String),
     ServiceAuth(ServiceAuthError),
 }
@@ -973,10 +981,21 @@ impl IngressDirectory {
                 acme_http01: HashMap::new(),
                 service_hosts: HashMap::new(),
                 job_tunnels: BTreeMap::new(),
+                total_tunnels: 0,
+                max_tunnels_total: MAX_TUNNELS_TOTAL,
                 released: ReleasedLabels::default(),
             })),
             version_signal: Arc::new(VersionSignal::new(1)),
         })
+    }
+
+    /// Override the server-wide cap on total live job tunnels (primarily for tests).
+    pub fn with_max_tunnels_total(self, max: usize) -> Self {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_tunnels_total = max;
+        self
     }
 
     /// Return the normalized platform apps wildcard domain (e.g. `apps.rvisor.local`).
@@ -1561,6 +1580,9 @@ impl IngressDirectory {
         if guard.job_tunnels.get(&job_id).map_or(0, BTreeMap::len) >= MAX_TUNNELS_PER_JOB {
             return Err(JobTunnelError::TooManyTunnelsPerJob);
         }
+        if guard.total_tunnels >= guard.max_tunnels_total {
+            return Err(JobTunnelError::TooManyTunnelsTotal(guard.max_tunnels_total));
+        }
 
         let now = Instant::now();
         let mut chosen: Option<(String, String)> = None;
@@ -1648,6 +1670,7 @@ impl IngressDirectory {
                 created_at_unix_ms,
             },
         );
+        inner.total_tunnels += 1;
 
         Ok(JobTunnelCreateOutcome::Created(JobTunnelRecord {
             tunnel_id,
@@ -1746,6 +1769,7 @@ impl IngressDirectory {
             if ports.is_empty() {
                 guard.job_tunnels.remove(&job_id);
             }
+            guard.total_tunnels = guard.total_tunnels.saturating_sub(1);
             removed_entry.hostname
         };
         if let Some(rec) = remove_route_locked(&mut guard, &host) {
@@ -1963,6 +1987,7 @@ impl IngressDirectory {
         let Some(ports) = guard.job_tunnels.remove(&job_id) else {
             return 0;
         };
+        guard.total_tunnels = guard.total_tunnels.saturating_sub(ports.len());
         let mut removed = 0usize;
         for (_port, entry) in ports {
             if let Some(rec) = remove_route_locked(&mut guard, &entry.hostname) {
