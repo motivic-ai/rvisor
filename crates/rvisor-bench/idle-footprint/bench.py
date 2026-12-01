@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import tempfile
 import time
@@ -89,6 +90,8 @@ def owned_group(parent):
         finally:
             for child in children:
                 child.wait(timeout=15)
+                if child.stdout is not None:
+                    child.stdout.close()
             deadline = time.monotonic() + 10
             while (group / "cgroup.procs").read_text().strip() and time.monotonic() < deadline:
                 time.sleep(.02)
@@ -99,18 +102,24 @@ def cohort(root, kind, args, levels):
     with tempfile.TemporaryDirectory(dir=root) as tmp, owned_group(args.cgroup_parent) as (group, children):
         state = Path(tmp)
         for count in range(1, max(levels) + 1):
-            log = state / f"{count}.log"
-            with log.open("wb") as out:
-                proc = subprocess.Popen(command(kind, count, root, state, args), stdout=out,
-                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                        preexec_fn=lambda: (group / "cgroup.procs").write_text("0"))
-                children.append(proc)
+            cmd = command(kind, count, root, state, args)
+            start = time.monotonic_ns()
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL,
+                                    preexec_fn=lambda: (group / "cgroup.procs").write_text("0"))
+            children.append(proc)
             deadline = time.monotonic() + 15
-            while READY not in log.read_bytes():
-                if proc.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError(f"{kind} failed to become ready: {log.read_text(errors='replace')[-3000:]}")
-                time.sleep(.005)
-            if count in levels:
+            tail = b""
+            while READY not in tail:
+                if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise TimeoutError(f"{kind} failed to become ready: {tail!r}")
+                data = os.read(proc.stdout.fileno(), 8192)
+                if not data:
+                    raise RuntimeError(f"{kind} exited before readiness: {tail!r}")
+                tail = tail[-3000:] + data
+            if args.serial_ready:
+                yield {"count": count, "exec_to_marker_ms": (time.monotonic_ns() - start) / 1e6}
+            elif count in levels:
                 # Let the launcher finish and the live processes settle.
                 time.sleep(.5)
                 if any(p.poll() is not None for p in children):
@@ -124,6 +133,8 @@ def main():
         ap.add_argument("--" + name, type=lambda value: Path(value).resolve(strict=True), required=True)
     ap.add_argument("--counts", type=int, nargs="+", default=[1, 4, 8])
     ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--serial-ready", action="store_true",
+                    help="time each launch to the guest marker while retaining guests; skip memory samples")
     ap.add_argument("--cgroup-parent", type=Path, default=Path("/sys/fs/cgroup"))
     args = ap.parse_args()
     if not (1 <= min(args.counts) <= max(args.counts) <= 32 and args.runs > 0):
