@@ -1,6 +1,6 @@
 # Modal CI runners
 
-The same CI matrix can run on a pair of native Ubuntu 24.04 Modal VMs. A supervisor with a Modal profile and a GitHub session with repository runner administration, Actions read, Variables read, and Pull requests read creates a just-in-time runner for each queued matrix job. Only its single-use GitHub configuration enters the VM. The supervisor keeps the credentials that can register runners. A single supervisor per repository should run from a trusted checkout outside the build VMs.
+The Linux CI matrix uses native Ubuntu 24.04 Modal VMs by default while the repository coordinator is available. A supervisor with a Modal profile and a GitHub session with repository runner administration, Actions read, Variables read, and Pull requests read creates a just-in-time runner for each queued matrix job. Only its single-use GitHub configuration enters the VM. The supervisor keeps the credentials that can register runners. Run one supervisor per repository from a trusted checkout outside the build VMs. Publishing its heartbeat requires repository Actions-variable write access.
 
 Prepare fresh filesystem snapshots from a trusted checkout before the first job. They contain the Actions runner, the checked-in Rust toolchain, both musl targets, and cargo-nextest. Each job restores a clean snapshot. Each VM requests two physical cores and 4 GiB, can burst to 12 cores and 32 GiB, and expires after 45 minutes. The x86 job requests the performance-sensitive pool. The arm64 job requests a native Arm image in the standard pool.
 
@@ -41,7 +41,7 @@ Width 1 runs the workspace and end-to-end tests in workflow order on one VM per 
 To use eight workspace partitions on ordinary GitHub jobs, start the supervisor from a trusted checkout with the compiled main manifest:
 
 ```sh
-uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/warm.json --shards
+uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/warm.json --shards --heartbeat
 ```
 
 Each existing architecture job receives one JIT registration. After checkout it can request a shard build if its plan selects the whole workspace, all integration gates, and no main-only steps. The supervisor resolves the candidate independently from the GitHub run and the repository’s public PR merge ref. The job compares that SHA to both GitHub’s check SHA and its actual checkout. A separate, credential-free VM fetches the public commit, runs the checks and fixture builds, compiles the tests, and publishes a per-job snapshot. Eight restored VMs run disjoint nextest partitions, and six more run the integration gates. The required check logs include the candidate, coverage digest, gate names and elapsed times. A failing shard fails the architecture job.
