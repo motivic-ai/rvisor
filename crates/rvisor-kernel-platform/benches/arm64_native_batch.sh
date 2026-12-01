@@ -2,9 +2,12 @@
 # One native arm64 Linux run for BENCHMARKS.md (#1244): host facts, then each bench RUNS times.
 # Needs no /dev/kvm. With `runsc` on PATH the comparator columns fill; without it they stay empty.
 # On an SVE host set RVISOR_REQUIRE_SVE=1 so `arm64_cpu_state` fails instead of skipping SVE.
+# Each cargo step is cut off after STEP_TIMEOUT seconds (default 1800).
 set -uo pipefail
-cd "$(git rev-parse --show-toplevel)"
+cd "$(git rev-parse --show-toplevel)" || exit 1
 runs=${RUNS:-3}
+limit=${STEP_TIMEOUT:-1800}
+warden=${CARGO_TARGET_DIR:-target}/release/rvisor-warden
 
 run() {
     local name=$1 rc=0
@@ -52,14 +55,14 @@ PY
 
 run host host_facts
 run kvm_probe kvm_probe
-run arm64_cpu_state cargo test --release -p rvisor-kernel-platform --test arm64_cpu_state -- --nocapture --test-threads=1
+run arm64_cpu_state timeout "$limit" cargo test --release -p rvisor-kernel-platform --test arm64_cpu_state -- --nocapture --test-threads=1
 for bench in trap_cost runsc_scoreboard live_handover dirty_pages; do
     for r in $(seq "$runs"); do
-        run "$bench.$r" cargo bench -p rvisor-kernel-platform --bench "$bench"
+        run "$bench.$r" timeout "$limit" cargo bench -p rvisor-kernel-platform --bench "$bench"
     done
 done
-run build_warden cargo build --release -p rvisor-warden
-run fixtures cargo xtask fixtures --arch arm64 --ubuntu
+run build_warden timeout "$limit" cargo build --release -p rvisor-warden
+run fixtures timeout "$limit" cargo xtask fixtures --arch arm64 --ubuntu
 for r in $(seq "$runs"); do
-    run "workloads.$r" cargo xtask bench workloads --warden-bin target/release/rvisor-warden --iters 5
+    run "workloads.$r" timeout "$limit" cargo xtask bench workloads --warden-bin "$warden" --iters 5
 done

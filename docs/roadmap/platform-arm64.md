@@ -7,7 +7,7 @@ Machines the numbers below come from. They are never mixed in one comparison:
 - **Development machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS; Linux arm64 runs in Docker (`rvisor-dev:arm64`: Linux 6.12 LinuxKit, 11 vCPUs, 7.7 GiB, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, Docker's default seccomp filter, no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE). Shared with other agents: every number from it is noisy.
 - **Rented native arm64 machine** (run by the orchestrator on request, issues #14, #474, #526, #537, #1048): 4 vCPUs Arm Neoverse-V1 r1p1 (AWS `m7g.xlarge` 15 GiB in #526/#537; `c7g.xlarge` 8 GiB in #1048), Ubuntu 24.04.5 LTS, Linux 7.0 (`7.0.0-1018-aws`), SVE at 256 bits, PAC, no container, no outer seccomp filter (`Seccomp: 0`), `runsc release-20261123.2`. A VM, not bare metal; no `/dev/kvm`.
 
-Last updated at `main` = `97205658` (2026-12-01, docs refresh after the #1362 roadmap scrum; no arm64 platform code change since `ab11aa40`).
+Last updated at `main` = `97205658` (2026-12-01, docs refresh after the #1362 roadmap scrum; no arm64 platform implementation change since `ab11aa40`).
 
 ---
 
@@ -81,7 +81,7 @@ None — all Phase 2A, Phase 2B, and Phase 2C software PRs (`#565`, `#1009`, `#1
    - `kernel` PR `#1232` wired `SeccompTrapPlatform` live stub handover directly over `RVHO` (`LIVE_STUB_FD_COUNT == 6` matches arm64's single inherited `USER_NOTIF` FD) without requiring a `[contract]` trait in `rvisor-kernel-core`; issue `#953` is closed.
 10. **Next batched native Arm Neoverse-V1 confirmation run (requested in `#1244`, updated to `ab11aa40`):**
     - **Goal:** Batch native confirmation of `live_handover` (#1128), post-#1205/#1270 `PtracePlatform` (`runsc_scoreboard` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`), `dirty_pages` (`cachestat_hybrid` on arm64 Linux 7.0, #1075), and `workloads` row 7 (`bash to first prompt (pty)` — `#422` / `3af7024a`) into one ~8–10 minute rented VM run (`#1244`). The whole run is one command, `bash crates/rvisor-kernel-platform/benches/arm64_native_batch.sh`; a run on the native Arm CI VM class is asked of devex in #1371.
-11. **K1, then K2: arm64 KVM (`src/kvm/arm64.rs`)** *(size: large; hardware-blocked)*
+11. **K1, then K2: arm64 KVM (`src/kvm/arm64.rs`)** *(size: large; numbers hardware-blocked, correctness under emulated EL2 per item 13)*
     - **Goal:** Implement arm64 `KvmPlatform` (K1 host-warden KVM, then evaluate K2) enforcing exact `ARM64_LAYOUT` (Rule H2) so sandboxes can live-migrate between KVM and `SeccompTrapPlatform` arm64 workers.
     - **Blocked on:** see [Hardware this swath still needs](#hardware-this-swath-still-needs) below (arm64 `/dev/kvm` with in-kernel GICv3, and bare-metal arm64 for bare-metal KVM conclusions; #229). Nothing is built; `src/kvm/` has no arm64 module.
 
@@ -154,6 +154,7 @@ Rented hardware is tracked on #229 and the pending native run on #1244. As of th
 
 ### Still open / hardware-gated
 
+- **devex:** #1371 (one run of `benches/arm64_native_batch.sh` on the native Arm CI VM class, for #1244).
 - **kernel:** #417 — still open (`#1157` `06bd522c` was `Part of #417`, enabling the arm64 systrap spinning-sibling test on `main`).
 - **orchestrator:** `#1244` (batched ~8–10 min native Arm Neoverse-V1 confirmation run at `ab11aa40` covering `#1205`+`#1270` `PtracePlatform` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`, `#1128` `live_handover`, `#1075` `dirty_pages`, and `#422` `--tty` `workloads` row 7); arm64 `/dev/kvm` and bare-metal arm64 remain unavailable (#229; see [Hardware this swath still needs](#hardware-this-swath-still-needs)).
 
