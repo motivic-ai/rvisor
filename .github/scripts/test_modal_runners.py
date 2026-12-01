@@ -143,31 +143,28 @@ class ModalPilot(unittest.TestCase):
                     runners.gh("repos/org/repo")
                 self.assertEqual(runners.resume_at, 50 + pause)
 
-    def test_threads_refused_together_ask_for_the_reset_once(self):
-        spent = subprocess.CompletedProcess([], 0, '{"resources":{"core":{"remaining":0,"reset":2800}}}', "")
+    def test_threads_refused_together_ask_for_the_reset_once_however_slow_the_answer(self):
+        spent = subprocess.CompletedProcess([], 0, '{"resources":{"core":{"remaining":0,"reset":1002}}}', "")
         refused = subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded (HTTP 403)")
         self.addCleanup(setattr, runners, "resume_at", 0.0)
         runners.resume_at = 0.0
-        past_the_gate = runners.threading.Barrier(9)
+        past_the_gate = runners.threading.Barrier(9, timeout=10)
+        now = [50.0]
         asked = []
         def run(command, **kwargs):
             if command[1:] == ["api", "rate_limit"]:
                 asked.append(command)
+                now[0] += 30  # longer than the pause it reports
                 return spent
             past_the_gate.wait()
             return refused
-        def call():
-            with self.assertRaises(runners.GitHubUnavailable):
-                runners.gh("repos/org/repo")
         with patch("subprocess.run", side_effect=run), patch("time.time", return_value=1000), \
-             patch("time.monotonic", return_value=50):
-            threads = [runners.threading.Thread(target=call) for _ in range(9)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+             patch("time.monotonic", side_effect=lambda: now[0]), runners.ThreadPoolExecutor(9) as pool:
+            calls = [pool.submit(runners.gh, "repos/org/repo") for _ in range(9)]
+            errors = [call.exception(timeout=20) for call in calls]
+        self.assertEqual([type(error) for error in errors], [runners.GitHubUnavailable] * 9)
         self.assertEqual(len(asked), 1)
-        self.assertEqual(runners.resume_at, 1850)
+        self.assertEqual(runners.resume_at, 85)
 
     def test_a_server_error_does_not_pause_other_calls(self):
         self.addCleanup(setattr, runners, "resume_at", 0.0)
@@ -281,20 +278,21 @@ class ModalPilot(unittest.TestCase):
             self.assertEqual(scan(),([],0))
             self.assertEqual(seen,{})
 
-    def serve(self, scan, future=None, heartbeat=False):
-        args = Mock(repo="org/repo", run=None, heartbeat=heartbeat, restore="filesystem", max_runners=2, shards=False)
+    def serve(self, scan, future=None, heartbeat=None):
+        args = Mock(repo="org/repo", run=None, heartbeat=heartbeat is not None, restore="filesystem", max_runners=2, shards=False)
+        args.images.stat.return_value.st_mtime_ns = 1
         pool = Mock()
         pool.__enter__ = Mock(return_value=pool)
         pool.__exit__ = Mock(return_value=False)
         pool.submit.return_value = future
         beat = Mock()
+        beat.CoordinatorHeartbeat.return_value = heartbeat
         with patch.object(runners,"gh",return_value={"id":9}), patch.object(runners,"queued",side_effect=scan), \
              patch.object(runners,"load_images",return_value=(1,{})), patch.object(runners,"refresh_images",return_value=(1,{})), \
              patch.object(runners,"ThreadPoolExecutor",return_value=pool), patch.dict(sys.modules, {"heartbeat":beat}), \
              patch("time.sleep"):
             with self.assertRaises(KeyboardInterrupt):
                 runners.serve(args, None)
-        return beat.CoordinatorHeartbeat.return_value
 
     def test_a_finished_runner_makes_the_next_scan_read_its_run_again(self):
         job = dict(self.jobs[0], id=81)
@@ -316,8 +314,17 @@ class ModalPilot(unittest.TestCase):
                 self.assertEqual(seen_at_scan[1], {"rvisor-modal-12-1": other})
 
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
-        scan = Mock(side_effect=[runners.GitHubUnavailable("rate limited for another 900 s"), KeyboardInterrupt])
-        self.serve(scan, heartbeat=True).poll_succeeded.assert_not_called()
+        beats = []
+        def scan(*args):
+            beats.append(beat.poll_succeeded.call_count)
+            if len(beats) == 1:
+                raise runners.GitHubUnavailable("rate limited for another 900 s")
+            if len(beats) == 3:
+                raise KeyboardInterrupt
+            return [], None
+        beat = Mock()
+        self.serve(scan, heartbeat=beat)
+        self.assertEqual(beats, [0, 0, 1])
 
     def test_only_a_listing_with_both_linux_jobs_past_the_gate_is_kept(self):
         def listing(*jobs, total=None):

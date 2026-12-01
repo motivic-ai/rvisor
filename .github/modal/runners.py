@@ -70,9 +70,10 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
         if "rate limit" in error.lower() or (status and int(status[1]) == 429):
             with pause:
                 if time.monotonic() >= resume_at:
-                    resume_at = time.monotonic() + quota_wait()
+                    wait = quota_wait()
+                    resume_at = time.monotonic() + wait
             raise GitHubUnavailable(f"GitHub API {path}: {error}")
-        if not status or int(status[1]) in (408, 429) or int(status[1]) >= 500:
+        if not status or int(status[1]) == 408 or int(status[1]) >= 500:
             raise GitHubUnavailable(f"GitHub API {path}: {error}")
         raise RuntimeError(f"GitHub API {path}: {error}")
     return json.loads(result.stdout) if result.stdout.strip() else None
