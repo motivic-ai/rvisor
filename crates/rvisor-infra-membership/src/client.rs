@@ -10,12 +10,15 @@ use rvisor_infra_log::raft::NodeId;
 use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::error::MembershipError;
+use crate::mtls::MembershipMtlsConnector;
 use crate::server::DEFAULT_FRAME_READ_TIMEOUT;
 use crate::types::{
     GroupId, JoinOutcome, Locality, MembershipEvent, RegionState, RegionStatusRecord,
     RenewLeaseOutcome, ReplicaEndpoint, WorkerRecord,
 };
-use crate::wire::{MembershipMessage, TcpFrameReadError, read_tcp_frame_with_deadlines};
+use crate::wire::{
+    MembershipIo, MembershipMessage, TcpFrameReadError, read_tcp_frame_with_deadlines,
+};
 
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -31,7 +34,7 @@ pub struct PingReply {
 
 /// Framed `"RVMB"` TCP RPC client for [`crate::MembershipServer`].
 pub struct MembershipClient {
-    stream: TcpStream,
+    stream: MembershipIo,
     next_corr_id: u64,
     io_timeout: Option<Duration>,
     poisoned: bool,
@@ -45,7 +48,30 @@ impl MembershipClient {
 
     /// Connect to `addr` with an explicit connect and I/O timeout.
     pub fn connect_timeout(addr: SocketAddr, timeout: Duration) -> Result<Self, MembershipError> {
-        let stream = TcpStream::connect_timeout(&addr, timeout)?;
+        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+        let stream = MembershipIo::Plain(tcp);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        Ok(Self {
+            stream,
+            next_corr_id: 1,
+            io_timeout: Some(timeout),
+            poisoned: false,
+        })
+    }
+
+    /// Connect to a [`crate::MembershipServer`] at `addr` over SPIFFE X.509-SVID mTLS 1.3
+    /// using `connector` and TLS SNI `server_name`.
+    pub fn connect_with_mtls(
+        addr: SocketAddr,
+        timeout: Duration,
+        connector: &MembershipMtlsConnector,
+        server_name: &str,
+    ) -> Result<Self, MembershipError> {
+        let (tls_stream, _peer) =
+            connector.connect_timeout_with_server_name(addr, timeout, server_name)?;
+        let stream = MembershipIo::MtlsClient(Box::new(tls_stream));
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
@@ -513,9 +539,9 @@ impl MembershipClient {
     }
 }
 
-/// Active TCP stream receiving server-pushed [`MembershipEvent`] frames.
+/// Active TCP/mTLS stream receiving server-pushed [`MembershipEvent`] frames.
 pub struct RemoteEventStream {
-    stream: TcpStream,
+    stream: MembershipIo,
     frame_read_timeout: Duration,
     poisoned: bool,
 }

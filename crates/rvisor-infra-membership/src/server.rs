@@ -11,11 +11,19 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rvisor_infra_svid::{MtlsServerStream, MtlsTcpAcceptor};
+
 use crate::error::{MembershipError, RpcErrorInfo};
 use crate::events::{MAX_SUBSCRIBER_QUEUE_LEN, RecvSequencedError, SubChannel};
+use crate::mtls::{
+    MembershipMtlsConfig, MembershipMtlsError, MembershipPeerRole, VerifiedMembershipPeer,
+    verify_membership_peer,
+};
 use crate::node::MembershipNode;
 use crate::types::{MembershipEvent, WorkerStatus};
-use crate::wire::{MembershipMessage, read_tcp_frame_with_deadlines, write_membership_frame};
+use crate::wire::{
+    MembershipIo, MembershipMessage, read_tcp_frame_with_deadlines, write_membership_frame,
+};
 
 /// Default upper bound on concurrent client TCP connections accepted by [`MembershipServer`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -62,8 +70,42 @@ impl Default for MembershipServerConfig {
     }
 }
 
+struct ServerMtlsState {
+    acceptor: MtlsTcpAcceptor,
+    trust_domain: String,
+    region: String,
+    allowed_roles: Vec<MembershipPeerRole>,
+}
+
+impl ServerMtlsState {
+    fn from_config(config: MembershipMtlsConfig) -> Result<Self, MembershipMtlsError> {
+        let acceptor = config.build_acceptor()?;
+        Ok(Self {
+            acceptor,
+            trust_domain: config.trust_domain,
+            region: config.region,
+            allowed_roles: config.allowed_roles,
+        })
+    }
+
+    fn accept_stream(
+        &self,
+        tcp: TcpStream,
+    ) -> Result<(MtlsServerStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let stream = self.acceptor.accept(tcp)?;
+        let peer = verify_membership_peer(
+            stream.peer_svid(),
+            &self.trust_domain,
+            &self.region,
+            &self.allowed_roles,
+        )?;
+        Ok((stream, peer))
+    }
+}
+
 struct ServerShared {
     node: Arc<MembershipNode>,
+    mtls: Option<ServerMtlsState>,
     stop: AtomicBool,
     max_connections: usize,
     write_timeout: Option<Duration>,
@@ -147,11 +189,49 @@ impl MembershipServer {
         Self::bind_with_config(bind_addr, node, MembershipServerConfig::default())
     }
 
+    /// Bind an ephemeral loopback address (`127.0.0.1:0`) with default settings and mTLS 1.3.
+    pub fn bind_ephemeral_with_mtls(
+        node: Arc<MembershipNode>,
+        mtls_config: MembershipMtlsConfig,
+    ) -> Result<Self, MembershipError> {
+        Self::bind_with_mtls(
+            "127.0.0.1:0".parse().unwrap(),
+            node,
+            MembershipServerConfig::default(),
+            mtls_config,
+        )
+    }
+
     /// Bind `bind_addr` with explicit [`MembershipServerConfig`].
     pub fn bind_with_config(
         bind_addr: SocketAddr,
         node: Arc<MembershipNode>,
         config: MembershipServerConfig,
+    ) -> Result<Self, MembershipError> {
+        Self::bind_inner(bind_addr, node, config, None)
+    }
+
+    /// Bind `bind_addr` with explicit [`MembershipServerConfig`] and SPIFFE X.509-SVID mTLS 1.3
+    /// transport authentication.
+    ///
+    /// TLS 1.3 handshakes and peer SPIFFE role/region authorization execute inside each
+    /// per-connection handler thread so slow or unauthenticated peers never block the accept
+    /// loop.
+    pub fn bind_with_mtls(
+        bind_addr: SocketAddr,
+        node: Arc<MembershipNode>,
+        config: MembershipServerConfig,
+        mtls_config: MembershipMtlsConfig,
+    ) -> Result<Self, MembershipError> {
+        let mtls = ServerMtlsState::from_config(mtls_config)?;
+        Self::bind_inner(bind_addr, node, config, Some(mtls))
+    }
+
+    fn bind_inner(
+        bind_addr: SocketAddr,
+        node: Arc<MembershipNode>,
+        config: MembershipServerConfig,
+        mtls: Option<ServerMtlsState>,
     ) -> Result<Self, MembershipError> {
         if config.max_connections == 0 {
             return Err(MembershipError::InvalidConfig(
@@ -185,6 +265,7 @@ impl MembershipServer {
 
         let shared = Arc::new(ServerShared {
             node,
+            mtls,
             stop: AtomicBool::new(false),
             max_connections: config.max_connections,
             write_timeout: config.write_timeout,
@@ -384,7 +465,16 @@ fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
     }
 }
 
-fn handle_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
+fn handle_client(tcp: TcpStream, shared: Arc<ServerShared>) {
+    let mut stream = match &shared.mtls {
+        Some(mtls) => match mtls.accept_stream(tcp) {
+            Ok((tls_stream, _peer)) => MembershipIo::MtlsServer(Box::new(tls_stream)),
+            Err(_) => return,
+        },
+        None => MembershipIo::Plain(tcp),
+    };
+    let _ = stream.set_write_timeout(shared.write_timeout);
+
     while !shared.stop.load(Ordering::Acquire) {
         let (hdr, msg) = match read_tcp_frame_with_deadlines(
             &mut stream,
@@ -422,7 +512,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<ServerShared>) {
 }
 
 fn handle_subscribe_stream(
-    stream: &mut TcpStream,
+    stream: &mut MembershipIo,
     correlation_id: u64,
     send_initial_workers: bool,
     shared: &ServerShared,
@@ -538,7 +628,7 @@ fn handle_subscribe_stream(
             Err(RecvSequencedError::Timeout) => {
                 if shared.stop.load(Ordering::Acquire)
                     || sub.dropped_count() > 0
-                    || is_peer_disconnected(stream, shared.write_timeout)
+                    || is_peer_disconnected(stream.tcp_ref(), shared.write_timeout)
                 {
                     break;
                 }

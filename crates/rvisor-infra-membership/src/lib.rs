@@ -21,8 +21,9 @@ pub use client::{MembershipClient, PingReply, RemoteEventStream};
 pub use error::{MembershipError, RpcErrorCode, RpcErrorInfo};
 pub use events::{EventHub, EventSubscription, MAX_SUBSCRIBER_QUEUE_LEN, RecvTimeoutError};
 pub use mtls::{
-    DEFAULT_MEMBERSHIP_MTLS_TIMEOUT, MembershipMtlsConfig, MembershipMtlsConnector,
-    MembershipMtlsError, MembershipMtlsListener, MembershipPeerRole, VerifiedMembershipPeer,
+    DEFAULT_MEMBERSHIP_MTLS_TIMEOUT, DEFAULT_MEMBERSHIP_TLS_SERVER_NAME, MembershipMtlsConfig,
+    MembershipMtlsConnector, MembershipMtlsError, MembershipMtlsListener, MembershipPeerRole,
+    VerifiedMembershipPeer,
 };
 pub use node::MembershipNode;
 pub use server::{

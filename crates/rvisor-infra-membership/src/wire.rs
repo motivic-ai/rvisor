@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_infra_log::raft::NodeId;
+use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream};
 use rvisor_protocol::{JoinRequest, LeaderTerm, LeaseTerm, WireError, WorkerId};
 
 use crate::codec::{
@@ -911,6 +912,67 @@ pub fn read_membership_payload<R: Read>(
     Ok((header, msg))
 }
 
+/// Internal transport stream supporting both plaintext TCP and mTLS 1.3 streams.
+pub(crate) enum MembershipIo {
+    Plain(TcpStream),
+    MtlsServer(Box<MtlsServerStream>),
+    MtlsClient(Box<MtlsClientStream>),
+}
+
+impl MembershipIo {
+    pub(crate) fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::MtlsServer(s) => s.get_ref(),
+            Self::MtlsClient(s) => s.get_ref(),
+        }
+    }
+
+    pub(crate) fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.tcp_ref().set_read_timeout(dur)
+    }
+
+    pub(crate) fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.tcp_ref().set_write_timeout(dur)
+    }
+
+    pub(crate) fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        self.tcp_ref().set_nodelay(nodelay)
+    }
+
+    pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        self.tcp_ref().shutdown(how)
+    }
+}
+
+impl Read for MembershipIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::MtlsServer(s) => s.read(buf),
+            Self::MtlsClient(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for MembershipIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::MtlsServer(s) => s.write(buf),
+            Self::MtlsClient(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::MtlsServer(s) => s.flush(),
+            Self::MtlsClient(s) => s.flush(),
+        }
+    }
+}
+
 /// Error returned by [`read_tcp_frame_with_deadlines`], separating a clean
 /// pre-frame idle timeout (byte 0 never arrived; TCP stream still synchronized)
 /// from fatal mid-frame timeouts/errors that desynchronize the stream.
@@ -924,13 +986,13 @@ pub(crate) enum TcpFrameReadError {
     Fatal(MembershipError),
 }
 
-/// Read one `"RVMB"` frame from a blocking [`TcpStream`] with:
+/// Read one `"RVMB"` frame from a blocking [`MembershipIo`] stream with:
 /// - optional `idle_timeout` waiting for byte 0 of the header, and
 /// - a strict total monotonic `frame_timeout` once byte 0 arrives (covering
 ///   remaining header bytes and the full payload) so 1-byte-per-tick slowloris
 ///   attacks cannot hold connections open indefinitely.
 pub(crate) fn read_tcp_frame_with_deadlines(
-    stream: &mut TcpStream,
+    stream: &mut MembershipIo,
     idle_timeout: Option<Duration>,
     frame_timeout: Duration,
     stop: Option<&AtomicBool>,
@@ -1046,7 +1108,7 @@ fn remaining_frame_slice(
 }
 
 fn read_exact_deadline(
-    stream: &mut TcpStream,
+    stream: &mut MembershipIo,
     buf: &mut [u8],
     frame_deadline: Option<Instant>,
     stop: Option<&AtomicBool>,

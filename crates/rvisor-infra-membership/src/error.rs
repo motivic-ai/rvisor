@@ -6,6 +6,7 @@ use std::io;
 use rvisor_infra_log::raft::{NodeId, RaftError};
 use rvisor_protocol::{LeaderTerm, LeaseTerm, WireError, WorkerId};
 
+use crate::mtls::MembershipMtlsError;
 use crate::types::{DepartureReason, RegionState};
 
 /// Structured error code transmitted in `"RVMB"` RPC replies.
@@ -194,6 +195,8 @@ pub enum MembershipError {
     FrameTooLarge { len: u32, max: u32 },
     /// Underlying socket or filesystem I/O error.
     Io(io::Error),
+    /// SPIFFE X.509-SVID mTLS 1.3 configuration, handshake, or peer authorization error.
+    Mtls(MembershipMtlsError),
     /// Remote RPC server returned an error response.
     Remote {
         code: RpcErrorCode,
@@ -271,6 +274,7 @@ impl fmt::Display for MembershipError {
                 write!(f, "membership frame payload too large: {len} > {max}")
             }
             Self::Io(e) => write!(f, "membership io error: {e}"),
+            Self::Mtls(e) => write!(f, "membership mTLS error: {e}"),
             Self::Remote { code, message, .. } => {
                 write!(f, "membership remote error ({code:?}): {message}")
             }
@@ -284,6 +288,7 @@ impl std::error::Error for MembershipError {
             Self::Raft(e) => Some(e),
             Self::Wire(e) => Some(e),
             Self::Io(e) => Some(e),
+            Self::Mtls(e) => Some(e),
             _ => None,
         }
     }
@@ -292,6 +297,12 @@ impl std::error::Error for MembershipError {
 impl From<io::Error> for MembershipError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl From<MembershipMtlsError> for MembershipError {
+    fn from(err: MembershipMtlsError) -> Self {
+        Self::Mtls(err)
     }
 }
 
