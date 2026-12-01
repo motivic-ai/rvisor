@@ -1734,6 +1734,7 @@ fn repro_decision3_listing_limits_non_context_and_huge_sparse_file() {
         argv: vec!["/bin/sh".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     assert!(matches!(
