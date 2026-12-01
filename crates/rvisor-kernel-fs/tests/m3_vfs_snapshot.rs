@@ -2113,10 +2113,12 @@ fn m3_vfs_snapshot_pty_external_master_cross_validation() {
 fn m3_vfs_snapshot_pty_id_overflow_and_exhaustion() {
     let base = capture_single_pty_pair_snapshot();
 
-    // validate() refuses u64::MAX in pty_next_id, PtySnapshot.id, and ctty_pty_id.
-    let mut bad_next = base.clone();
-    bad_next.pty_next_id = u64::MAX;
-    assert_corrupt_decode_and_restore_no_pty_leak(&bad_next, "pty_next_id == u64::MAX");
+    // An exhausted registry has `pty_next_id == u64::MAX`; its snapshot must decode.
+    let mut exhausted = base.clone();
+    exhausted.pty_next_id = u64::MAX;
+    VfsSnapshot::decode(&exhausted.encode()).expect("exhausted registry decodes");
+
+    // validate() refuses u64::MAX in PtySnapshot.id and ctty_pty_id.
 
     let mut bad_pty_id = base.clone();
     bad_pty_id.ptys[0].id = u64::MAX;
@@ -2234,7 +2236,7 @@ fn m3_vfs_snapshot_pty_validation_invariants_and_decode_ready_bound() {
         .push(PtySlaveRecordSnapshot::Raw(Vec::new()));
     assert_corrupt_decode_and_restore_no_pty_leak(&empty_raw, "empty Raw slave_ready");
 
-    // Duplicate non-zero session across two PTYs refused.
+    // A live system can have two PTYs naming one session (`set_session` does not enforce uniqueness).
     let mut dup_session = base.clone();
     let mut second = dup_session.ptys[0].clone();
     second.id += 1;
@@ -2242,7 +2244,7 @@ fn m3_vfs_snapshot_pty_validation_invariants_and_decode_ready_bound() {
     dup_session.ptys[0].session = 42;
     second.session = 42;
     dup_session.ptys.push(second);
-    assert_corrupt_decode_and_restore_no_pty_leak(&dup_session, "duplicate non-zero session");
+    VfsSnapshot::decode(&dup_session.encode()).expect("two PTYs may name one session");
 
     // Cumulative slave_ready bytes exceeding PTY_BUF_CAPACITY refused in decode() before copying.
     let mut oversized = base.clone();

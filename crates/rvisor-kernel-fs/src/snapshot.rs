@@ -2417,14 +2417,11 @@ impl VfsSnapshot {
         if self.ptys.len() > MAX_PTYS {
             return Err(VfsSnapshotError::Corrupt("too many ptys".to_owned()));
         }
-        if self.pty_next_id == 0 || self.pty_next_id == u64::MAX {
-            return Err(VfsSnapshotError::Corrupt(
-                "pty_next_id must be in 1..u64::MAX".to_owned(),
-            ));
+        if self.pty_next_id == 0 {
+            return Err(VfsSnapshotError::Corrupt("pty_next_id is 0".to_owned()));
         }
         let mut seen_pty_ids = HashSet::with_capacity(self.ptys.len());
         let mut seen_pty_indices = HashSet::with_capacity(self.ptys.len());
-        let mut seen_pty_sessions = HashSet::with_capacity(self.ptys.len());
         for (i, p) in self.ptys.iter().enumerate() {
             if p.id == 0 || p.id == u64::MAX || !seen_pty_ids.insert(p.id) {
                 return Err(VfsSnapshotError::Corrupt(format!(
@@ -2436,12 +2433,6 @@ impl VfsSnapshot {
                 return Err(VfsSnapshotError::Corrupt(format!(
                     "pty {i} duplicate index {}",
                     p.index
-                )));
-            }
-            if p.session != 0 && !seen_pty_sessions.insert(p.session) {
-                return Err(VfsSnapshotError::Corrupt(format!(
-                    "pty {i} duplicate session {}",
-                    p.session
                 )));
             }
             if p.fg_pgrp < 0 {
