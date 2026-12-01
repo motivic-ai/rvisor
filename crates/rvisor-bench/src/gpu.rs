@@ -317,6 +317,30 @@ pub struct WorkloadRow {
     pub rvisor: ColumnStatus,
 }
 
+/// The order in which each measured round ran its columns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColumnOrder {
+    Fixed,
+    Rotated,
+}
+
+impl ColumnOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Rotated => "rotated",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "fixed" => Ok(Self::Fixed),
+            "rotated" => Ok(Self::Rotated),
+            other => Err(format!("unknown column_order `{other}`")),
+        }
+    }
+}
+
 /// Complete 3-column GPU scoreboard report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuScoreboardReport {
@@ -334,6 +358,7 @@ pub struct GpuScoreboardReport {
     pub runsc_wrapper_ms: Option<LatencySummary>,
     pub iters: usize,
     pub warmup: usize,
+    pub column_order: ColumnOrder,
     pub rows: Vec<WorkloadRow>,
     pub all_measured_passed: bool,
 }
@@ -361,14 +386,15 @@ impl GpuScoreboardReport {
             "=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===\n",
         );
         out.push_str(&format!(
-            "host: {}/{} (kernel {}) | binary_version: {} | nvidia driver: {} | iters={} warmup={}\n",
+            "host: {}/{} (kernel {}) | binary_version: {} | nvidia driver: {} | iters={} warmup={} order={}\n",
             self.host_os,
             self.host_arch,
             self.kernel,
             self.binary_version,
             driver,
             self.iters,
-            self.warmup
+            self.warmup,
+            self.column_order.as_str()
         ));
         out.push_str(&format!(
             "runsc: {runsc_hdr} | rvisor-warden: --platform={}\n",
@@ -444,7 +470,7 @@ impl GpuScoreboardReport {
             })
             .collect();
         format!(
-            "{{\"scoreboard\":\"gpu\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"image_source\":{image_src},\"guest_env\":{guest_env},\"timed_intervals\":{timed_intervals},\"runsc_wrapper_ms\":{runsc_wrapper},\"iters\":{},\"warmup\":{},\"all_measured_passed\":{},\"rows\":[{}]}}",
+            "{{\"scoreboard\":\"gpu\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"image_source\":{image_src},\"guest_env\":{guest_env},\"timed_intervals\":{timed_intervals},\"runsc_wrapper_ms\":{runsc_wrapper},\"iters\":{},\"warmup\":{},\"column_order\":\"{}\",\"all_measured_passed\":{},\"rows\":[{}]}}",
             escape_json(&self.binary_version),
             escape_json(&self.host_os),
             escape_json(&self.host_arch),
@@ -453,6 +479,7 @@ impl GpuScoreboardReport {
             escape_json(&self.rvisor_platform),
             self.iters,
             self.warmup,
+            self.column_order.as_str(),
             self.all_measured_passed,
             rows.join(",")
         )
@@ -484,6 +511,10 @@ impl GpuScoreboardReport {
         };
         let iters = obj.req_usize("iters")?;
         let warmup = obj.req_usize("warmup")?;
+        let column_order = match obj.opt_string("column_order")? {
+            Some(s) => ColumnOrder::parse(&s)?,
+            None => ColumnOrder::Fixed,
+        };
         let all_measured_passed = obj.req_bool("all_measured_passed")?;
         let rows_arr = obj.req_array("rows")?;
         let mut rows = Vec::with_capacity(rows_arr.len());
@@ -515,6 +546,7 @@ impl GpuScoreboardReport {
             runsc_wrapper_ms,
             iters,
             warmup,
+            column_order,
             rows,
             all_measured_passed,
         })
@@ -532,6 +564,13 @@ pub fn compare_gpu_reports(
     baseline: &GpuScoreboardReport,
 ) -> String {
     let mut out = String::from("--- GPU Scoreboard Comparison vs Baseline ---\n");
+    if current.column_order != baseline.column_order {
+        out.push_str(&format!(
+            "  column order differs: current {}, baseline {}\n",
+            current.column_order.as_str(),
+            baseline.column_order.as_str()
+        ));
+    }
     let mut compared = 0usize;
     for cur_row in &current.rows {
         let Some(base_row) = baseline
@@ -1109,6 +1148,7 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         runsc_wrapper_ms: LatencySummary::from_samples(&[4.1, 4.3, 4.6]),
         iters: config.iters,
         warmup: config.warmup,
+        column_order: ColumnOrder::Rotated,
         rows,
         all_measured_passed,
     };
@@ -1123,6 +1163,7 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         || !table.contains("runsc wrapper")
         || !table.contains("timed intervals:")
         || !table.contains("guest env:")
+        || !table.contains(" order=rotated\n")
     {
         return Err("self-test render_table missing expected content".to_owned());
     }
@@ -1134,6 +1175,7 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         || parsed.runsc_wrapper_ms != report.runsc_wrapper_ms
         || parsed.guest_env != report.guest_env
         || parsed.timed_intervals != report.timed_intervals
+        || parsed.column_order != report.column_order
     {
         return Err("self-test JSON round-trip mismatch".to_owned());
     }
@@ -2217,6 +2259,7 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
             runsc_wrapper_ms: None,
             iters: config.iters,
             warmup: config.warmup,
+            column_order: ColumnOrder::Rotated,
             rows,
             all_measured_passed: true,
         });
@@ -2422,6 +2465,7 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
         runsc_wrapper_ms,
         iters: config.iters,
         warmup: config.warmup,
+        column_order: ColumnOrder::Rotated,
         rows,
         all_measured_passed,
     })
@@ -4332,6 +4376,7 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
             runsc_wrapper_ms: None,
             iters: 3,
             warmup: 1,
+            column_order: ColumnOrder::Rotated,
             rows: vec![WorkloadRow {
                 workload: GpuWorkload::CudaPlain,
                 native: status.clone(),
@@ -4347,6 +4392,36 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
 
         let diff = compare_gpu_reports(&parsed, &report);
         assert!(diff.contains("wall n/a vs n/a"), "{diff}");
+        assert!(!diff.contains("column order"), "{diff}");
+    }
+
+    #[test]
+    fn report_names_its_column_order_and_compare_flags_a_difference() {
+        let rotated = run_self_test(&GpuBenchConfig::default()).unwrap();
+        assert_eq!(rotated.column_order, ColumnOrder::Rotated);
+        let header = rotated.render_table();
+        let host_line = header.lines().find(|l| l.starts_with("host: ")).unwrap();
+        assert!(host_line.ends_with(" order=rotated"), "{host_line}");
+        let json = rotated.to_json();
+        assert!(json.contains("\"column_order\":\"rotated\""), "{json}");
+        assert_eq!(GpuScoreboardReport::from_json(&json).unwrap(), rotated);
+
+        let saved_before = json.replace("\"column_order\":\"rotated\",", "");
+        let fixed = GpuScoreboardReport::from_json(&saved_before).unwrap();
+        assert_eq!(fixed.column_order, ColumnOrder::Fixed);
+        assert!(fixed.render_table().contains(" order=fixed\n"));
+
+        let line = "  column order differs: current rotated, baseline fixed\n";
+        assert!(compare_gpu_reports(&rotated, &fixed).contains(line));
+        assert!(!compare_gpu_reports(&rotated, &rotated).contains("column order"));
+        assert!(!compare_gpu_reports(&fixed, &fixed).contains("column order"));
+
+        let unknown = json.replace(
+            "\"column_order\":\"rotated\"",
+            "\"column_order\":\"random\"",
+        );
+        let err = GpuScoreboardReport::from_json(&unknown).unwrap_err();
+        assert!(err.contains("column_order"), "{err}");
     }
 
     #[test]
@@ -4775,6 +4850,7 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         assert_eq!(parsed.guest_env, None);
         assert_eq!(parsed.timed_intervals, None);
         assert_eq!(parsed.runsc_wrapper_ms, None);
+        assert_eq!(parsed.column_order, ColumnOrder::Fixed);
         assert_eq!(parsed.rows.len(), 1);
         assert!(parsed.all_measured_passed);
     }
