@@ -352,12 +352,8 @@ class _StopEvent:
         if timeout is not None and timeout <= 0.0:
             return self._flag
         try:
-            if hasattr(select, "poll"):
-                poller = select.poll()
-                poller.register(self._r_fd, select.POLLIN)
-                poller.poll(None if timeout is None else timeout * 1000.0)
-            else:
-                select.select([self._r_fd], [], [], timeout)
+            # select() keeps microseconds; poll() rounds up to a millisecond and would send every tick late.
+            select.select([self._r_fd], [], [], timeout)
         except (OSError, ValueError):
             pass
         return self._flag
