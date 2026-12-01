@@ -133,6 +133,9 @@ pub struct SandboxCompletion {
     /// Residual live frames reported by `ExtentPool::live_frames()` after full teardown
     /// (expected to be `0`).
     pub live_frames_after_teardown: usize,
+    /// Exported `RVIM` root image id when `SandboxFsConfig::export_root_at_exit` was set
+    /// and the guest exited with status 0; `None` otherwise.
+    pub root_export: Option<Result<BlobId, String>>,
 }
 
 /// Allocate a process-wide unique [`VcpuId`] so multiple sandboxes or in-process
@@ -656,6 +659,11 @@ impl RunningSandbox {
         if let Some(image) = &image {
             fs_config.root = RootSource::Rvim(Arc::clone(image));
         }
+        if fs_config.export_root_at_exit && !matches!(fs_config.root, RootSource::Rvim(_)) {
+            return Err(WardenError::Cli(
+                "`export_root_at_exit` requires an RVIM image root".into(),
+            ));
+        }
 
         let quiescence = QuiescenceDomain::new();
         let pool = Arc::new(ExtentPool::with_min_slab_pages(WARDEN_EXTENT_SLAB_PAGES));
@@ -899,6 +907,11 @@ impl RunningSandbox {
         } else {
             RootSource::Empty
         };
+        if fs_override.export_root_at_exit && !matches!(root, RootSource::Rvim(_)) {
+            return Err(WardenError::Cli(
+                "`export_root_at_exit` requires an RVIM image root".into(),
+            ));
+        }
         let content_host: Arc<dyn rvisor_kernel_fs::FileContentHost> =
             Arc::new(WeakMmHost(Arc::downgrade(&mm)));
         let image_root = crate::fs_mount::PreparedImageRoot::new(
@@ -993,6 +1006,7 @@ impl RunningSandbox {
             data_lease_guardian: fs_override.data_lease_guardian,
             data_lease_safety_margin: fs_override.data_lease_safety_margin,
             guest_cgroup_dir: fs_override.guest_cgroup_dir,
+            export_root_at_exit: fs_override.export_root_at_exit,
             ..SandboxFsConfig::default()
         };
 
@@ -1756,6 +1770,15 @@ impl RunningSandbox {
                     }
                     runner_exited.store(true, Ordering::Release);
                     close_teardown_gate(&runner_gate, &mut thread);
+                    // Guest tasks are joined and live snapshots are blocked; export before
+                    // teardown releases the page cache and overlay.
+                    let root_export = if fs.export_root_at_exit()
+                        && matches!(result, Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0)))
+                    {
+                        Some(export_sandbox_root(&fs, &mut thread).map_err(|e| e.to_string()))
+                    } else {
+                        None
+                    };
                     reap_and_destroy_files(
                         &runner_tasks,
                         mm.as_ref(),
@@ -1794,6 +1817,7 @@ impl RunningSandbox {
                         result,
                         stats,
                         live_frames_after_teardown,
+                        root_export,
                     });
                 }) {
                 Ok(handle) => handle,
@@ -2236,6 +2260,7 @@ impl RunningSandbox {
                     )),
                     stats: None,
                     live_frames_after_teardown: 0,
+                    root_export: None,
                 })
             }
         }
@@ -2281,6 +2306,29 @@ fn close_teardown_gate(gate: &RwLock<bool>, thread: &mut RegisteredThread) {
         let mut w = gate.write().unwrap_or_else(|e| e.into_inner());
         *w = false;
     });
+}
+
+fn export_sandbox_root(
+    fs: &SandboxFs,
+    thread: &mut RegisteredThread,
+) -> Result<BlobId, WardenError> {
+    let (Some(efs), Some(rvim)) = (fs.extent_root(), fs.rvim()) else {
+        return Err(WardenError::Internal(
+            "export_root_at_exit requires an RVIM image root".into(),
+        ));
+    };
+    let delta =
+        crate::rootfs::image_delta(efs, thread, rvim.reader(), &crate::fs_mount::MOUNTPOINTS)?;
+    // `ImageDelta` owns its bytes, so blocking blob-store I/O runs offline.
+    let committed = thread.while_offline(|| {
+        rvisor_image::commit_image_delta(
+            rvim.store().as_ref(),
+            rvim.reader(),
+            &delta,
+            &rvisor_image::IngestOptions::default(),
+        )
+    })?;
+    Ok(committed.image_id)
 }
 
 fn destroy_file_contents<P: Platform>(

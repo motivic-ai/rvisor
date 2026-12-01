@@ -148,6 +148,9 @@ pub fn run_control_socket_with_fs_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
+    if let Some(ref path) = args.export_root {
+        crate::rootfs::remove_stale_export_file(path)?;
+    }
     // Bound before the control socket, so a worker that reached the control socket can
     // already connect here to hand over the NIC.
     let nic = args
@@ -248,6 +251,7 @@ where
                 )),
                 stats: None,
                 live_frames_after_teardown: 0,
+                root_export: None,
             });
             let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
         }) {
@@ -380,6 +384,7 @@ where
                     )),
                     stats: None,
                     live_frames_after_teardown: 0,
+                    root_export: None,
                 };
             }
         }
@@ -402,6 +407,25 @@ where
         lease_expired,
         term_state.ending.moved(),
     );
+
+    // Write `--export-root` atomically BEFORE persisting `--exit-journal` or
+    // broadcasting `Exited`, so any observer of either can read the exported id.
+    if let Some(ref path) = args.export_root {
+        match completion.root_export {
+            Some(Ok(image_id)) => {
+                if let Err(err) = crate::rootfs::write_export_id_atomic(path, &image_id) {
+                    eprintln!(
+                        "rvisor-warden: failed to write root export {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+            Some(Err(ref err)) => {
+                eprintln!("rvisor-warden: failed to export root filesystem: {err}");
+            }
+            None => {}
+        }
+    }
 
     // Atomically persist exit journal BEFORE emitting `Exited` so any client or
     // restarting worker inspecting `--exit-journal` upon seeing `Exited` never
@@ -505,6 +529,7 @@ fn start_sandbox_from_manifest(
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+        export_root_at_exit: args.export_root.is_some(),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -537,6 +562,7 @@ where
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
+        export_root_at_exit: args.export_root.is_some(),
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)

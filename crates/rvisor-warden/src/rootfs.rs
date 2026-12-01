@@ -5,8 +5,13 @@
 //! [`export_image_root`] turns what the guest wrote there back into an image.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobId, BlobStore};
 use rvisor_image::{
@@ -51,6 +56,10 @@ impl RvimExtentImageSource {
 
     pub fn reader(&self) -> &ImageReader {
         &self.reader
+    }
+
+    pub fn store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
     }
 
     /// Resolve an `ImageBlobId` handed out by [`ExtentImageSource::file_extents`].
@@ -477,4 +486,84 @@ fn overlay_patches(
         patches.push(OverlayExtentPatch::bytes(start, buf));
     }
     Ok(patches)
+}
+
+/// Remove a stale `--export-root <file>` before launching a sandbox, ignoring `NotFound`.
+pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(WardenError::Io {
+            context: "remove stale root export file",
+            source,
+        }),
+    }
+}
+
+/// Atomically write `id` as a single 66-hex-digit line (`<hex>\n`) to `path` via a
+/// same-directory temp file and rename.
+pub(crate) fn write_export_id_atomic(path: &Path, id: &BlobId) -> Result<(), WardenError> {
+    let file_name = path.file_name().ok_or_else(|| WardenError::Io {
+        context: "write root export file",
+        source: io::Error::new(io::ErrorKind::InvalidInput, "export path has no file name"),
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p).map_err(|source| WardenError::Io {
+                context: "create root export parent directory",
+                source,
+            })?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let line = format!("{}\n", crate::guestfs_bridge::format_blob_id_hex(id));
+    let (mut tmp, tmp_path) =
+        create_unique_temp_file(parent, file_name).map_err(|source| WardenError::Io {
+            context: "create root export temp file",
+            source,
+        })?;
+    let res = (|| -> io::Result<()> {
+        tmp.write_all(line.as_bytes())?;
+        tmp.sync_all()?;
+        drop(tmp);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(source) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WardenError::Io {
+            context: "write root export file",
+            source,
+        });
+    }
+    Ok(())
+}
+
+fn create_unique_temp_file(parent: &Path, target_name: &OsStr) -> io::Result<(fs::File, PathBuf)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(target_name);
+        name.push(format!(".{pid}.{n}.tmp"));
+        let path = parent.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary file",
+    ))
 }

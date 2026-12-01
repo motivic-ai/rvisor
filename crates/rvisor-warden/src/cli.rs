@@ -2,13 +2,13 @@
 //!
 //! Supports three execution modes:
 //! 1. Control-socket supervision mode (worker / Gate G1 contract):
-//!    `rvisor-warden --control-socket <path> --blob-dir <dir> --exit-journal <path>`
+//!    `rvisor-warden --control-socket <path> --blob-dir <dir> --exit-journal <path> [--export-root <file>]`
 //! 2. Direct local execution mode (Issue #6 conformance/benchmark contract):
 //!    `rvisor-warden [--rootfs <dir>] --run <elf-path> [-- <guest-args...>]`
 //! 3. Direct boot from an `RVIM` image served as the guest's `/`:
-//!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [-- <argv...>]`, or with the
+//!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [--export-root <file>] [-- <argv...>]`, or with the
 //!    blobs read through the worker pager:
-//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [-- <argv...>]`
+//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [--export-root <file>] [-- <argv...>]`
 //!
 //! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`);
 //! `--run` also takes `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
@@ -56,6 +56,9 @@ pub struct ControlSocketArgs {
     pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
+    /// Optional `--export-root <file>`: on guest exit status 0, export the `RVIM` root
+    /// overlay back to its blob store and atomically write the resulting `BlobId` hex line.
+    pub export_root: Option<PathBuf>,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -129,6 +132,9 @@ pub struct DirectImageArgs {
     pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
+    /// Optional `--export-root <file>`: on guest exit status 0, export the `RVIM` root
+    /// overlay back to its blob store and atomically write the resulting `BlobId` hex line.
+    pub export_root: Option<PathBuf>,
     /// Guest `argv` (empty: the image's `entrypoint` + `cmd`).
     pub guest_args: Vec<OsString>,
 }
@@ -177,6 +183,7 @@ where
     let mut pager_socket: Option<PathBuf> = None;
     let mut job_id: Option<PathBuf> = None;
     let mut nic_socket: Option<PathBuf> = None;
+    let mut export_root: Option<PathBuf> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -284,6 +291,11 @@ where
                     set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
                     continue;
                 }
+                "--export-root" => {
+                    let val = take_path_value("--export-root", iter.next())?;
+                    set_once(&mut export_root, "--export-root", val)?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -333,6 +345,8 @@ where
             set_once(&mut nic_socket, "--nic-socket", val)?;
         } else if let Some(val) = split_flag_equals(&arg, "--guest-cgroup=") {
             set_once(&mut guest_cgroup, "--guest-cgroup", val)?;
+        } else if let Some(val) = split_flag_equals(&arg, "--export-root=") {
+            set_once(&mut export_root, "--export-root", val)?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -419,6 +433,7 @@ where
             data_namespace,
             guest_cgroup,
             gpus,
+            export_root,
             guest_args,
         }));
     }
@@ -428,6 +443,11 @@ where
             return Err(
                 "`--run` cannot be combined with `--job-dir`, `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
                     .into(),
+            );
+        }
+        if export_root.is_some() {
+            return Err(
+                "`--export-root <file>` is only valid with `--image` or control-socket mode".into(),
             );
         }
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
@@ -540,6 +560,7 @@ where
         data_namespace,
         guest_cgroup,
         gpus,
+        export_root,
     }))
 }
 
@@ -636,13 +657,14 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>] [--export-root <file>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [--export-root <file>] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
      --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
+     --export-root <file> exports the RVIM root overlay on exit status 0 and writes its 66-hex BlobId to <file>\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -692,6 +714,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                export_root: None,
             })
         );
         let WardenCommand::ControlSocket(with_nic) = parse_args([
@@ -1017,6 +1040,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                export_root: None,
                 guest_args: vec![OsString::from("/bin/cat"), OsString::from("/x")],
             })
         );
@@ -1040,6 +1064,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                export_root: None,
                 guest_args: vec![],
             })
         );
@@ -1136,6 +1161,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                export_root: None,
                 guest_args: vec![],
             })
         );
@@ -1218,6 +1244,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                export_root: None,
             })
         );
 
@@ -1419,6 +1446,111 @@ mod tests {
                 "--guest-cgroup",
                 "/sys/fs/cgroup/a/guest",
                 "--guest-cgroup=/sys/fs/cgroup/b/guest",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn root_export_cli_parses_in_image_and_control_modes_and_rejects_elsewhere() {
+        let hex = format!("01{}", "ab".repeat(32));
+
+        let WardenCommand::DirectImage(img) = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir",
+            "/b",
+            "--export-root",
+            "/tmp/exported.id",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(img.export_root, Some(PathBuf::from("/tmp/exported.id")));
+
+        let WardenCommand::DirectImage(img_eq) = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:2",
+            "--export-root=/tmp/exported2.id",
+            "--",
+            "--export-root",
+            "guest-arg",
+        ])
+        .unwrap() else {
+            panic!("expected DirectImage");
+        };
+        assert_eq!(img_eq.export_root, Some(PathBuf::from("/tmp/exported2.id")));
+        assert_eq!(
+            img_eq.guest_args,
+            vec![OsString::from("--export-root"), OsString::from("guest-arg")]
+        );
+
+        let WardenCommand::ControlSocket(ctrl_job) = parse_args([
+            "--job-dir",
+            "/run/rvisor/jobs/job-1",
+            "--blob-dir",
+            "/var/lib/rvisor/blobs",
+            "--export-root",
+            "/run/rvisor/jobs/job-1/export.id",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(
+            ctrl_job.export_root,
+            Some(PathBuf::from("/run/rvisor/jobs/job-1/export.id"))
+        );
+
+        let WardenCommand::ControlSocket(ctrl_sock) = parse_args([
+            "--control-socket=/w.sock",
+            "--blob-dir=/b",
+            "--exit-journal=/j",
+            "--export-root=/e",
+        ])
+        .unwrap() else {
+            panic!("expected ControlSocket");
+        };
+        assert_eq!(ctrl_sock.export_root, Some(PathBuf::from("/e")));
+
+        // Rejected with `--run`, `--rootfs`, alone, empty, missing, or duplicated.
+        assert!(parse_args(["--run", "/bin/guest", "--export-root", "/tmp/out"]).is_err());
+        assert!(
+            parse_args([
+                "--rootfs",
+                "/srv/root",
+                "--run",
+                "/bin/guest",
+                "--export-root=/tmp/out",
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["--rootfs", "/srv/root", "--export-root", "/tmp/out"]).is_err());
+        assert!(parse_args(["--export-root", "/tmp/out"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--export-root"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--export-root", ""]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--export-root="]).is_err());
+        assert!(
+            parse_args([
+                "--image",
+                &hex,
+                "--blob-dir",
+                "/b",
+                "--export-root",
+                "/a",
+                "--export-root=/b",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--job-dir",
+                "/j",
+                "--blob-dir",
+                "/b",
+                "--export-root=/a",
+                "--export-root=/b",
             ])
             .is_err()
         );

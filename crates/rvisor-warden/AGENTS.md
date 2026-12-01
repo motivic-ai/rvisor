@@ -17,8 +17,17 @@ Keep the crate `#![forbid(unsafe_code)]`.
 ## CLI Contract (Used by Black-Box Tests)
 
 ```sh
-rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>
+rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--export-root <file>]
 ```
+
+### Root Export at Exit (`--export-root <file>`)
+
+Accepted with direct `--image` mode and control-socket mode (`--job-dir` / `--control-socket`), rejected with `--run` / `--rootfs`:
+
+- Any stale `<file>` is removed at warden startup before the guest runs.
+- On a normal guest exit with status `0` from an `RVIM` image root, the warden exports the root overlay back into the same blob store (an untouched root exports the base image id) and atomically writes `<66-hex-BlobId>\n` to `<file>` (usable directly as `--image $(cat <file>)`).
+- In control-socket mode, `<file>` is written before `--exit-journal` is atomically renamed into place and before `WardenControlMessage::Exited` is emitted, so any reader observing either sees the file already present.
+- An absent `<file>` means no image was produced (non-zero exit, signal, or export failure). In direct `--image` mode, an export failure after exit `0` logs to stderr and exits non-zero.
 
 ## Needs Merged First
 
