@@ -294,7 +294,7 @@ fn two_stage_build_boots_final_image_verifies_receipt_and_cache_reuse() {
 
     let df_v1 = r#"
 FROM base:test AS builder
-RUN mkdir /out && printf 'built-by-real-guest\n' > /out/artifact.txt
+RUN mkdir -p /out && printf 'built-by-real-guest\n' > /out/artifact.txt
 
 FROM base:test
 COPY --from=builder /out/artifact.txt /app/artifact.txt
@@ -442,7 +442,7 @@ fn isolated_step_store_copy_then_run_and_shared_only_read() {
     let df = r#"
 FROM base:test AS builder
 COPY src/input.txt /src/input.txt
-RUN mkdir /out && /bin/cat /src/input.txt > /out/combined.txt && printf 'processed-by-run\n' >> /out/combined.txt
+RUN mkdir -p /out && /bin/cat /src/input.txt > /out/combined.txt && printf 'processed-by-run\n' >> /out/combined.txt
 
 FROM base:test
 COPY --from=builder /out/combined.txt /app/combined.txt
@@ -859,7 +859,7 @@ RUN echo guest-ready; exec /bin/sleep 60
     // A following build on the exact same stores succeeds.
     let ok_df = r#"
 FROM base:test
-RUN mkdir /out && printf 'after-cancel-ok\n' > /out/ok.txt
+RUN mkdir -p /out && printf 'after-cancel-ok\n' > /out/ok.txt
 "#;
     let ok_spec_id = store_spec(
         &shared,
