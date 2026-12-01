@@ -67,15 +67,23 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::{Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, ObjectKind};
 use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
 
 use crate::functions::{
     FunctionPoolEntry, FunctionPoolRecord, FunctionRevision, MAX_FUNCTION_NAME_LEN,
     MAX_FUNCTION_REVISIONS, StoredRevision, TrackedReplica, validate_function_name,
 };
+
+/// Namespace used in `rvisor-infra-data` for control-plane function pool state.
+pub const FUNCTION_STORE_NAMESPACE: &str = "rvisor.control";
+
+/// Dict name inside [`FUNCTION_STORE_NAMESPACE`] storing encoded function pool entries.
+pub const FUNCTION_STORE_DICT: &str = "functions";
 
 /// Response header attached to `/v1/functions*` and `/v1/internal/functions` read responses
 /// when the backing store is unreachable and the response is served from the local cache.
@@ -86,6 +94,15 @@ pub const FUNCTION_STORE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum compare-and-set retries per mutation before answering `503` with a retryable code.
 pub(crate) const MAX_FUNCTION_CAS_RETRIES: usize = 64;
+
+const DATA_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const DATA_FAILOVER_BUDGET: Duration = Duration::from_millis(2500);
+const DATA_INITIAL_BACKOFF: Duration = Duration::from_millis(15);
+const DATA_MAX_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_ALL_CONNECT_FAIL_ROUNDS: usize = 3;
+const MAX_IDLE_DATA_CLIENTS: usize = 16;
+const DICT_KEYS_PAGE_LIMIT: u32 = 1024;
+const DICT_GET_BATCH_SIZE: usize = 128;
 
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
@@ -591,7 +608,6 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum FunctionBackingError {
     /// The backing store could not be reached or failed a transport/quorum operation.
-    #[allow(dead_code)]
     Unavailable(String),
     /// Compare-and-set did not match the stored bytes; carries the latest bytes observed.
     CasMismatch { current: Option<Vec<u8>> },
@@ -671,6 +687,481 @@ impl FunctionStoreBacking for MemoryFunctionBacking {
             }
         }
         Ok(())
+    }
+}
+
+struct PooledDataClient {
+    addr: String,
+    client: DataClient,
+}
+
+struct DataPoolState {
+    preferred_leader: Option<String>,
+    object_id: Option<u64>,
+    idle: Vec<PooledDataClient>,
+    next_seed_idx: usize,
+}
+
+/// Durable `rvisor-infra-data` backing storing encoded function pool entries in namespace
+/// `rvisor.control`, dict `functions`, keyed by `<tenant_id>/<name>`, with `durable = true`
+/// on every write.
+pub(crate) struct DataFunctionBacking {
+    addrs: Vec<String>,
+    pool: Mutex<DataPoolState>,
+}
+
+impl DataFunctionBacking {
+    pub(crate) fn new(addrs: Vec<String>) -> Self {
+        Self {
+            addrs,
+            pool: Mutex::new(DataPoolState {
+                preferred_leader: None,
+                object_id: None,
+                idle: Vec::new(),
+                next_seed_idx: 0,
+            }),
+        }
+    }
+
+    fn checkout_or_connect(&self) -> Result<PooledDataClient, String> {
+        let candidates = {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref preferred) = guard.preferred_leader {
+                if let Some(pos) = guard.idle.iter().position(|c| &c.addr == preferred) {
+                    return Ok(guard.idle.swap_remove(pos));
+                }
+            } else if let Some(pooled) = guard.idle.pop() {
+                return Ok(pooled);
+            }
+
+            let mut list = Vec::with_capacity(self.addrs.len() + 1);
+            if let Some(ref preferred) = guard.preferred_leader {
+                list.push(preferred.clone());
+            }
+            if !self.addrs.is_empty() {
+                let start = guard.next_seed_idx % self.addrs.len();
+                guard.next_seed_idx = guard.next_seed_idx.wrapping_add(1);
+                for offset in 0..self.addrs.len() {
+                    let addr = &self.addrs[(start + offset) % self.addrs.len()];
+                    if !list.iter().any(|existing| existing == addr) {
+                        list.push(addr.clone());
+                    }
+                }
+            }
+            list
+        };
+
+        if candidates.is_empty() {
+            return Err("no data service addresses configured".to_owned());
+        }
+
+        let mut last_err = String::new();
+        for addr in candidates {
+            match DataClient::connect_str(&addr) {
+                Ok(client) => {
+                    if let Err(err) =
+                        client.set_timeouts(Some(DATA_RPC_TIMEOUT), Some(DATA_RPC_TIMEOUT))
+                    {
+                        last_err = format!("{addr}: {err}");
+                        continue;
+                    }
+                    return Ok(PooledDataClient { addr, client });
+                }
+                Err(err) => {
+                    last_err = format!("{addr}: {err}");
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn return_client(&self, pooled: PooledDataClient) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.preferred_leader = Some(pooled.addr.clone());
+        if guard.idle.len() < MAX_IDLE_DATA_CLIENTS {
+            guard.idle.push(pooled);
+        }
+    }
+
+    fn note_not_leader(&self, failed_addr: &str, leader_addr: &str) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.idle.clear();
+        let trimmed = leader_addr.trim();
+        if !trimmed.is_empty() {
+            guard.preferred_leader = Some(trimmed.to_owned());
+        } else if guard.preferred_leader.as_deref() == Some(failed_addr) {
+            guard.preferred_leader = None;
+        }
+    }
+
+    fn note_transport_failure(&self, failed_addr: &str) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.idle.clear();
+        if guard.preferred_leader.as_deref() == Some(failed_addr) {
+            guard.preferred_leader = None;
+        }
+    }
+
+    fn clear_object_id(&self) {
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.object_id = None;
+    }
+
+    fn ensure_object_id(&self, pooled: &mut PooledDataClient) -> Result<u64, DataError> {
+        if let Some(id) = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .object_id
+        {
+            return Ok(id);
+        }
+        let req = CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            FUNCTION_STORE_NAMESPACE,
+            FUNCTION_STORE_DICT,
+        );
+        let resp = pooled.client.create_or_open(&req)?;
+        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        guard.object_id = Some(resp.object_id);
+        guard.preferred_leader = Some(pooled.addr.clone());
+        Ok(resp.object_id)
+    }
+
+    fn get_with_budget(
+        &self,
+        key: &str,
+        budget: Duration,
+    ) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+        let deadline = Instant::now() + budget;
+        let mut backoff = DATA_INITIAL_BACKOFF;
+        let mut connect_fail_rounds = 0usize;
+
+        loop {
+            let mut pooled = match self.checkout_or_connect() {
+                Ok(c) => {
+                    connect_fail_rounds = 0;
+                    c
+                }
+                Err(err) => {
+                    connect_fail_rounds += 1;
+                    if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
+                        || Instant::now() >= deadline
+                    {
+                        return Err(FunctionBackingError::Unavailable(err));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    continue;
+                }
+            };
+
+            let res = (|| -> Result<Option<Vec<u8>>, DataError> {
+                let object_id = self.ensure_object_id(&mut pooled)?;
+                let mut items = pooled
+                    .client
+                    .dict_get(object_id, &[key.as_bytes()], false)?;
+                Ok(items.pop().flatten().map(|item| item.value))
+            })();
+
+            match res {
+                Ok(val) => {
+                    self.return_client(pooled);
+                    return Ok(val);
+                }
+                Err(DataError::NotFound(_)) => {
+                    self.clear_object_id();
+                    self.return_client(pooled);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "functions dict disappeared".to_owned(),
+                        ));
+                    }
+                }
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
+                    self.note_not_leader(&pooled.addr, &leader_addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "data service has no reachable leader".to_owned(),
+                        ));
+                    }
+                    if !has_hint {
+                        thread::sleep(backoff);
+                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    }
+                }
+                Err(DataError::Draining(msg)) => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(msg));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                }
+                Err(err) if err.outcome_unknown() => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(err.to_string()));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                }
+                Err(err) => {
+                    self.return_client(pooled);
+                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                }
+            }
+        }
+    }
+}
+
+impl FunctionStoreBacking for DataFunctionBacking {
+    fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+        let deadline = Instant::now() + DATA_FAILOVER_BUDGET;
+        let mut backoff = DATA_INITIAL_BACKOFF;
+        let mut connect_fail_rounds = 0usize;
+
+        loop {
+            let mut pooled = match self.checkout_or_connect() {
+                Ok(c) => {
+                    connect_fail_rounds = 0;
+                    c
+                }
+                Err(err) => {
+                    connect_fail_rounds += 1;
+                    if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
+                        || Instant::now() >= deadline
+                    {
+                        return Err(FunctionBackingError::Unavailable(err));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    continue;
+                }
+            };
+
+            let res = (|| -> Result<Vec<(String, Vec<u8>)>, DataError> {
+                let object_id = self.ensure_object_id(&mut pooled)?;
+                let mut all_keys: Vec<Vec<u8>> = Vec::new();
+                let mut cursor = 0u64;
+                loop {
+                    let page = pooled.client.dict_keys(
+                        object_id,
+                        b"",
+                        cursor,
+                        DICT_KEYS_PAGE_LIMIT,
+                        false,
+                    )?;
+                    all_keys.extend(page.keys);
+                    if page.done {
+                        break;
+                    }
+                    cursor = page.next_cursor;
+                }
+
+                let mut out = Vec::with_capacity(all_keys.len());
+                for chunk in all_keys.chunks(DICT_GET_BATCH_SIZE) {
+                    let values = pooled.client.dict_get(object_id, chunk, false)?;
+                    for (raw_key, val_opt) in chunk.iter().zip(values) {
+                        if let Some(item) = val_opt
+                            && let Ok(key_str) = String::from_utf8(raw_key.clone())
+                        {
+                            out.push((key_str, item.value));
+                        }
+                    }
+                }
+                Ok(out)
+            })();
+
+            match res {
+                Ok(items) => {
+                    self.return_client(pooled);
+                    return Ok(items);
+                }
+                Err(DataError::NotFound(_)) => {
+                    self.clear_object_id();
+                    self.return_client(pooled);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "functions dict disappeared".to_owned(),
+                        ));
+                    }
+                }
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
+                    self.note_not_leader(&pooled.addr, &leader_addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "data service has no reachable leader".to_owned(),
+                        ));
+                    }
+                    if !has_hint {
+                        thread::sleep(backoff);
+                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    }
+                }
+                Err(DataError::Draining(msg)) => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(msg));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                }
+                Err(err) if err.outcome_unknown() => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(err.to_string()));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                }
+                Err(err) => {
+                    self.return_client(pooled);
+                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+        self.get_with_budget(key, DATA_FAILOVER_BUDGET)
+    }
+
+    fn cas(
+        &self,
+        key: &str,
+        expected: Option<&[u8]>,
+        new_value: Option<&[u8]>,
+    ) -> Result<(), FunctionBackingError> {
+        let deadline = Instant::now() + DATA_FAILOVER_BUDGET;
+        let mut backoff = DATA_INITIAL_BACKOFF;
+        let mut connect_fail_rounds = 0usize;
+
+        loop {
+            let mut pooled = match self.checkout_or_connect() {
+                Ok(c) => {
+                    connect_fail_rounds = 0;
+                    c
+                }
+                Err(err) => {
+                    connect_fail_rounds += 1;
+                    if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
+                        || Instant::now() >= deadline
+                    {
+                        return Err(FunctionBackingError::Unavailable(err));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    continue;
+                }
+            };
+
+            let object_id = match self.ensure_object_id(&mut pooled) {
+                Ok(id) => id,
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
+                    self.note_not_leader(&pooled.addr, &leader_addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "data service has no reachable leader".to_owned(),
+                        ));
+                    }
+                    if !has_hint {
+                        thread::sleep(backoff);
+                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    }
+                    continue;
+                }
+                Err(DataError::Draining(msg)) => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(msg));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    continue;
+                }
+                Err(err) if err.outcome_unknown() => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(err.to_string()));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    continue;
+                }
+                Err(err) => {
+                    self.return_client(pooled);
+                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                }
+            };
+
+            match pooled
+                .client
+                .dict_cas(object_id, key.as_bytes(), expected, new_value, true)
+            {
+                Ok(resp) => {
+                    self.return_client(pooled);
+                    if resp.swapped {
+                        return Ok(());
+                    }
+                    return Err(FunctionBackingError::CasMismatch {
+                        current: resp.current,
+                    });
+                }
+                Err(DataError::NotFound(_)) => {
+                    self.clear_object_id();
+                    self.return_client(pooled);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "functions dict disappeared".to_owned(),
+                        ));
+                    }
+                }
+                Err(DataError::NotLeader { leader_addr, .. }) => {
+                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
+                    self.note_not_leader(&pooled.addr, &leader_addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(
+                            "data service has no reachable leader".to_owned(),
+                        ));
+                    }
+                    if !has_hint {
+                        thread::sleep(backoff);
+                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                    }
+                }
+                Err(DataError::Draining(msg)) => {
+                    self.note_transport_failure(&pooled.addr);
+                    if Instant::now() >= deadline {
+                        return Err(FunctionBackingError::Unavailable(msg));
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
+                }
+                Err(err) if err.outcome_unknown() => {
+                    // The leader may have committed to Raft quorum before dropping the socket.
+                    // Fail over to the surviving leader and read back to reconcile outcome.
+                    self.note_transport_failure(&pooled.addr);
+                    let actual = self.get_with_budget(key, DATA_FAILOVER_BUDGET)?;
+                    if actual.as_deref() == new_value {
+                        return Ok(());
+                    }
+                    if actual.as_deref() == expected {
+                        return Err(FunctionBackingError::Unavailable(format!(
+                            "data service write failed before commit: {err}"
+                        )));
+                    }
+                    return Err(FunctionBackingError::CasMismatch { current: actual });
+                }
+                Err(err) => {
+                    self.return_client(pooled);
+                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                }
+            }
+        }
     }
 }
 
@@ -1018,5 +1509,134 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, FunctionPoolError::Conflict(_)));
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rvisor-fn-store-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn start_test_data_server(
+        dir: &std::path::Path,
+        endpoint: rvisor_infra_data::ListenEndpoint,
+    ) -> (rvisor_infra_data::DataServerHandle, String) {
+        let log = Arc::new(
+            rvisor_infra_data::LocalWalDataLog::open(
+                dir.join("wal"),
+                rvisor_infra_data::DurabilityMode::WalBuffered,
+            )
+            .unwrap(),
+        );
+        let blobs = Arc::new(rvisor_blob::LocalDirStore::open(dir.join("blobs")).unwrap());
+        let svc = Arc::new(
+            rvisor_infra_data::DataService::open(
+                rvisor_infra_data::DataServiceConfig::default(),
+                log,
+                blobs,
+                Arc::new(rvisor_infra_data::SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let server = rvisor_infra_data::DataServer::bind(endpoint, svc).unwrap();
+        let addr_spec = match server.bound_addr() {
+            rvisor_infra_data::BoundAddress::Tcp(sa) => sa.to_string(),
+            #[cfg(unix)]
+            rvisor_infra_data::BoundAddress::Unix(p) => format!("unix://{}", p.display()),
+        };
+        let handle = server.spawn();
+        (handle, addr_spec)
+    }
+
+    #[test]
+    fn data_backing_persists_shares_and_survives_store_restart() {
+        let dir = TempDirGuard::new("data-share");
+        let (handle, addr) = start_test_data_server(
+            &dir.0,
+            rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
+        );
+
+        let store_a = FunctionPoolStore::with_backing(
+            Arc::new(DataFunctionBacking::new(vec![addr.clone()])),
+            None,
+        );
+        let store_b = FunctionPoolStore::with_backing(
+            Arc::new(DataFunctionBacking::new(vec![addr.clone()])),
+            None,
+        );
+
+        let mut rec = FunctionPoolRecord::new(9, "embed", 77);
+        rec.image = Some("img:v1".to_owned());
+        store_a.create(rec).unwrap();
+
+        assert!(store_b.poll_now());
+        assert_eq!(store_b.get(9, "embed").unwrap().queue_object_id, 77);
+
+        store_b
+            .update(
+                9,
+                "embed",
+                FunctionPoolUpdate {
+                    min_replicas: Some(4),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // A brand-new store (simulated API restart) loads the latest entry at startup.
+        let store_restarted =
+            FunctionPoolStore::with_backing(Arc::new(DataFunctionBacking::new(vec![addr])), None);
+        let loaded = store_restarted.get(9, "embed").unwrap();
+        assert_eq!(loaded.min_replicas, 4);
+        assert!(store_restarted.stale_cache_age_ms().is_none());
+
+        handle.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_backing_starts_degraded_when_down_and_recovers() {
+        let dir = TempDirGuard::new("data-down");
+        let sock_path = dir.0.join("data.sock");
+        let addr_spec = format!("unix://{}", sock_path.display());
+
+        // Start store before the data service exists.
+        let store = FunctionPoolStore::with_backing(
+            Arc::new(DataFunctionBacking::new(vec![addr_spec])),
+            None,
+        );
+        assert!(store.stale_cache_age_ms().is_some());
+        let mut rec = FunctionPoolRecord::new(5, "cold", 88);
+        rec.image = Some("img:v1".to_owned());
+        assert!(matches!(
+            store.create(rec.clone()),
+            Err(FunctionPoolError::Unavailable(_))
+        ));
+
+        // Bring data service up on the socket; poll recovers and mutations succeed.
+        let (handle, _) =
+            start_test_data_server(&dir.0, rvisor_infra_data::ListenEndpoint::Unix(sock_path));
+        assert!(store.poll_now());
+        assert!(store.stale_cache_age_ms().is_none());
+        let created = store.create(rec).unwrap();
+        assert_eq!(created.name, "cold");
+
+        handle.shutdown();
     }
 }
