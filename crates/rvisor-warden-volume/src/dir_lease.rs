@@ -275,7 +275,8 @@ impl DirLeaseManager {
             .unwrap_or(0)
     }
 
-    /// Return canonically sorted root directory inodes that currently hold pending batched ops.
+    /// Return canonically sorted root directory inodes that currently hold pending batched ops
+    /// or have a batch flush in flight.
     pub fn pending_batch_roots(&self) -> Vec<InodeId> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut roots: Vec<InodeId> = st
@@ -283,15 +284,20 @@ impl DirLeaseManager {
             .values()
             .filter(|e| !e.pending_ops.is_empty())
             .map(|e| e.root_dir)
+            .chain(st.flushing_roots.iter().copied())
             .collect();
         roots.sort_unstable();
+        roots.dedup();
         roots
     }
 
-    /// Total pending batched operations queued across all active directory leases.
+    /// Total pending batched operations queued across all active directory leases, including
+    /// operations currently in flight inside a batch flush.
     pub fn total_pending_ops(&self) -> usize {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.leases.values().map(|e| e.pending_ops.len()).sum()
+        let queued: usize = st.leases.values().map(|e| e.pending_ops.len()).sum();
+        let in_flight: usize = st.in_flight_flush_ops.values().copied().sum();
+        queued.saturating_add(in_flight)
     }
 
     /// Monotonic total of unpublished batched directory operations discarded so far.
@@ -339,6 +345,16 @@ impl DirLeaseManager {
         ino_count: u32,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .leases
+            .get(&root_dir)
+            .is_some_and(|existing| existing.epoch >= epoch)
+        {
+            return;
+        }
+        if st.leases.contains_key(&root_dir) {
+            let _ = Self::remove_lease_locked(&mut st, root_dir);
+        }
         let ino_end = ino_start.saturating_add(u64::from(ino_count));
         st.leases.insert(
             root_dir,
@@ -782,7 +798,11 @@ impl DirLeaseManager {
     pub fn begin_flush_batch(&self, dir_inode: InodeId) -> Option<DrainedDirBatch<'_>> {
         let max_ops = self.config.effective_max_batch_ops();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let root_dir = st.dir_to_root.get(&dir_inode).copied()?;
+        let root_dir = st
+            .dir_to_root
+            .get(&dir_inode)
+            .copied()
+            .or_else(|| st.flushing_roots.contains(&dir_inode).then_some(dir_inode))?;
 
         while st.flushing_roots.contains(&root_dir) {
             st = self.flush_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -855,9 +875,13 @@ impl DirLeaseManager {
     /// that were still marked unpublished under it.
     pub fn remove_lease(&self, root_dir: InodeId) -> Vec<InodeId> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_lease_locked(&mut st, root_dir)
+    }
+
+    fn remove_lease_locked(st: &mut DirLeaseState, root_dir: InodeId) -> Vec<InodeId> {
         if let Some(entry) = st.leases.remove(&root_dir) {
             if !entry.pending_ops.is_empty() {
-                Self::record_discarded(&mut st, root_dir, entry.pending_ops.len());
+                Self::record_discarded(st, root_dir, entry.pending_ops.len());
             }
             st.dir_to_root.remove(&root_dir);
             for nested in entry.nested_dirs {

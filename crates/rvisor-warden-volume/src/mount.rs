@@ -629,6 +629,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = cache.inodes.get_mut(&ino) {
                             entry.created_under_dir_lease = None;
+                            entry.unlinked = true;
                         }
                     }
                     if hit_batch_cap {
@@ -652,6 +653,17 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         match resp {
             VolumeResponse::Unit => Ok(()),
             _ => Err(VolumeClientError::UnexpectedResponse("Unit")),
+        }
+    }
+
+    /// Mark `inode` as unlinked or replaced by a rename issued through this mount.
+    ///
+    /// Preserves any cached dirty pages so still-open descriptors continue to read them back,
+    /// while telling [`Self::sync_mount`] that this inode no longer needs publishing.
+    pub fn mark_inode_unlinked(&self, inode: InodeId) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.inodes.get_mut(&inode) {
+            entry.unlinked = true;
         }
     }
 
@@ -847,6 +859,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         let mut total_applied = 0u32;
         let mut first_err: Option<VolumeClientError> = None;
         let mut failed_dir_roots: HashSet<InodeId> = HashSet::new();
+        let mut transport_failed = false;
 
         for root_dir in self.dir_leases.pending_batch_roots() {
             match self.flush_dir_batch(root_dir) {
@@ -855,34 +868,52 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 }
                 Err(err) => {
                     failed_dir_roots.insert(root_dir);
+                    let abort = is_transport_wide_failure(&err);
                     if first_err.is_none() {
                         first_err = Some(err);
+                    }
+                    if abort {
+                        transport_failed = true;
+                        break;
                     }
                 }
             }
         }
 
-        let dirty_inodes: Vec<InodeId> = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids: Vec<InodeId> = cache
-                .inodes
-                .iter()
-                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
+        if !transport_failed {
+            let dirty_inodes: Vec<InodeId> = {
+                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ids: Vec<InodeId> = cache
+                    .inodes
+                    .iter()
+                    .filter_map(|(&ino, entry)| {
+                        (!entry.unlinked && entry.has_dirty_data()).then_some(ino)
+                    })
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
 
-        for inode in dirty_inodes {
-            if let Some(root_dir) = self.dir_leases.unpublished_file_root(inode)
-                && failed_dir_roots.contains(&root_dir)
-            {
-                continue;
-            }
-            if let Err(err) = self.publish_inode_internal(inode, usize::MAX, false)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            for inode in dirty_inodes {
+                if let Some(root_dir) = self.dir_leases.unpublished_file_root(inode)
+                    && failed_dir_roots.contains(&root_dir)
+                {
+                    continue;
+                }
+                match self.publish_inode_internal(inode, usize::MAX, false) {
+                    Ok(_) => {
+                        let _ = self.maybe_release_idle_lease(inode);
+                    }
+                    Err(err) => {
+                        let abort = is_transport_wide_failure(&err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        if abort {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -892,7 +923,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cache
                 .inodes
                 .iter()
-                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .filter_map(|(&ino, entry)| {
+                    (!entry.unlinked && entry.has_dirty_data()).then_some(ino)
+                })
                 .collect()
         };
         let remaining_inodes = remaining_dirty_candidates
@@ -2910,6 +2943,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
         Ok(())
     }
+}
+
+fn is_transport_wide_failure(err: &VolumeClientError) -> bool {
+    err.is_transient_disconnect()
+        || matches!(err, VolumeClientError::Timeout | VolumeClientError::Ring(_))
 }
 
 fn format_unpublished_summary(

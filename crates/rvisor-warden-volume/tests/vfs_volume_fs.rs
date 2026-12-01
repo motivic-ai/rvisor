@@ -20,11 +20,11 @@ use rvisor_protocol::{
 };
 use rvisor_warden_volume::{
     BlobReader, BlobUploader, DirBatchOp, DirEntry, DirLeaseEpoch, DirRecallOutcome, Extent,
-    ExtentDelta, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch, LeaseMode, MountConfig,
-    ROOT_INODE, RecallNotice, RecallOutcome, RecallReason, SessionId, SharedVolumeMount,
-    VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle,
-    VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    VolumeTransport,
+    ExtentConflictPolicy, ExtentDelta, FileKind, HeldLease, InodeAttr, InodeId, LeaseEpoch,
+    LeaseMode, MountConfig, ROOT_INODE, RecallNotice, RecallOutcome, RecallReason, SessionId,
+    SharedVolumeMount, VOLUME_FILE_KIND, VolumeClientError, VolumeFs, VolumeFsConfig,
+    VolumeFsHandle, VolumeFsRegistry, VolumeId, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -628,6 +628,7 @@ impl SharedMockVolumeServer {
                     && r_ino != src_ino
                 {
                     st.inodes.remove(&r_ino);
+                    st.file_leases.remove(&r_ino);
                 }
                 st.inodes
                     .get_mut(&new_parent)
@@ -2608,12 +2609,17 @@ fn classify_request(req: &VolumeRequest) -> RpcTag {
     }
 }
 
+type RequestHook =
+    Arc<dyn Fn(&VolumeRequest) -> Option<Result<VolumeResponse, VolumeClientError>> + Send + Sync>;
+
 struct CheckedTransport {
     server: Arc<SharedMockVolumeServer>,
     rpcs: Mutex<Vec<RpcTag>>,
+    published_inodes: Mutex<Vec<InodeId>>,
     next_fault: Mutex<Option<(RpcTag, VolumeClientError)>>,
     unreachable: AtomicBool,
     next_open_session_revoked: Mutex<Vec<HeldLease>>,
+    hook: Mutex<Option<RequestHook>>,
 }
 
 impl CheckedTransport {
@@ -2621,9 +2627,11 @@ impl CheckedTransport {
         Arc::new(Self {
             server,
             rpcs: Mutex::new(Vec::new()),
+            published_inodes: Mutex::new(Vec::new()),
             next_fault: Mutex::new(None),
             unreachable: AtomicBool::new(false),
             next_open_session_revoked: Mutex::new(Vec::new()),
+            hook: Mutex::new(None),
         })
     }
 
@@ -2639,8 +2647,16 @@ impl CheckedTransport {
         *self.next_open_session_revoked.lock().unwrap() = revoked;
     }
 
+    fn set_hook(&self, hook: Option<RequestHook>) {
+        *self.hook.lock().unwrap() = hook;
+    }
+
     fn take_rpcs(&self) -> Vec<RpcTag> {
         core::mem::take(&mut *self.rpcs.lock().unwrap())
+    }
+
+    fn take_published_inodes(&self) -> Vec<InodeId> {
+        core::mem::take(&mut *self.published_inodes.lock().unwrap())
     }
 }
 
@@ -2659,6 +2675,15 @@ impl VolumeTransport for SharedCheckedTransport {
         );
         let tag = classify_request(&envelope.request);
         self.0.rpcs.lock().unwrap().push(tag);
+        if let VolumeRequest::Publish { inode, .. } = &envelope.request {
+            self.0.published_inodes.lock().unwrap().push(*inode);
+        }
+        let hook = self.0.hook.lock().unwrap().clone();
+        if let Some(hook) = hook
+            && let Some(res) = hook(&envelope.request)
+        {
+            return res;
+        }
         if self.0.unreachable.load(Ordering::Acquire) {
             return Err(VolumeClientError::Disconnected(
                 "service unreachable".into(),
@@ -4371,4 +4396,1041 @@ fn sync_mount_with_nothing_unpublished_sends_no_publish_or_lease_acquire() {
         "sync_mount with nothing unpublished must send no publish or lease acquire, got: {rpcs:?}"
     );
     assert!(handle.take_last_error().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 20: Review fixes for #1723 (unlinked dirty inodes, transport short-circuit,
+//          idle lease release on repair, dir-lease install/in-flight accounting)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn close_failure_repaired_by_unlink_and_recreate_clears_exit_error() {
+    let server = SharedMockVolumeServer::new(2001);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        2001,
+        JobId::new(20, 1),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2001, JobId::new(20, 2));
+
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/out.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd, b"stale-draft")
+        .unwrap();
+
+    transport.set_unreachable(true);
+    assert_eq!(sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd), Err(Errno::EIO));
+
+    // Service returns; guest repairs by unlinking and recreating the file.
+    transport.set_unreachable(false);
+    sb_a.vfs
+        .unlink(&sb_a.thread, sb_a.ctx, b"/vol/out.txt")
+        .unwrap();
+    let fd2 = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/out.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd2, b"fresh-after-unlink")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd2).unwrap();
+
+    assert!(
+        handle.take_last_error().is_none(),
+        "repair via unlink + recreate must leave no exit error"
+    );
+    handle
+        .volume_fs()
+        .sync_mount()
+        .expect("sync_mount must succeed after unlink + recreate repair");
+
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/out.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"fresh-after-unlink");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+}
+
+#[test]
+fn close_failure_repaired_by_temp_file_rename_clears_exit_error() {
+    let server = SharedMockVolumeServer::new(2002);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        2002,
+        JobId::new(20, 3),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2002, JobId::new(20, 4));
+
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/out.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd, b"stale-draft")
+        .unwrap();
+
+    transport.set_unreachable(true);
+    assert_eq!(sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd), Err(Errno::EIO));
+
+    // Service returns; guest repairs by writing a temp file and renaming over the failed one.
+    transport.set_unreachable(false);
+    let tmp_fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/out.txt.tmp",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, tmp_fd, b"fresh-via-rename")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, tmp_fd).unwrap();
+    sb_a.vfs
+        .rename(
+            &sb_a.thread,
+            sb_a.ctx,
+            b"/vol/out.txt.tmp",
+            b"/vol/out.txt",
+            0,
+        )
+        .unwrap();
+
+    assert!(
+        handle.take_last_error().is_none(),
+        "repair via temp-file rename must leave no exit error"
+    );
+    handle
+        .volume_fs()
+        .sync_mount()
+        .expect("sync_mount must succeed after rename-over repair");
+
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/out.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"fresh-via-rename");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+}
+
+#[test]
+fn unlinked_never_published_dir_lease_file_not_counted_after_revocation() {
+    let server = SharedMockVolumeServer::new(2003);
+    let blobs = MockBlobStore::new();
+    let job_a = JobId::new(20, 5);
+    let sb = SandboxVfs::new();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(2003, job_a, PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let dir_epoch = mount.acquire_dir_lease(ROOT_INODE).unwrap();
+    let reg = VolumeFsRegistry::new();
+    let handle = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        mount,
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg,
+    )
+    .unwrap();
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/scratch.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"never-published-bytes")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+    assert_eq!(server.publish_dir_batch_count(), 0);
+
+    // Unlink locally under the directory lease, then revoke the directory lease.
+    sb.vfs
+        .unlink(&sb.thread, sb.ctx, b"/vol/scratch.txt")
+        .unwrap();
+    server.revoke_dir_lease(ROOT_INODE);
+    server.enqueue_dir_recall(job_a, ROOT_INODE, dir_epoch);
+    let outcomes = handle.poll_and_handle_recalls(true).unwrap();
+    assert_eq!(
+        outcomes,
+        vec![RecallOutcome::Dir(DirRecallOutcome::Revoked {
+            dir_inode: ROOT_INODE,
+            epoch: dir_epoch,
+        })]
+    );
+
+    // sync_mount() must not count the unlinked local inode as an unpublished dirty inode.
+    assert_eq!(
+        handle
+            .volume_fs()
+            .sync_mount()
+            .expect("sync_mount must skip locally unlinked dir-lease inode"),
+        0
+    );
+}
+
+#[test]
+fn open_fd_on_unlinked_dirty_file_does_not_fail_sync_mount() {
+    let server = SharedMockVolumeServer::new(2004);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        2004,
+        JobId::new(20, 6),
+        false,
+    );
+
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/open_unlinked.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"still-readable-after-unlink")
+        .unwrap();
+
+    // Unlink while the descriptor stays open.
+    sb.vfs
+        .unlink(&sb.thread, sb.ctx, b"/vol/open_unlinked.txt")
+        .unwrap();
+
+    // Dirty pages must stay readable through the open descriptor.
+    let mut buf = vec![0u8; 64];
+    let n = sb.vfs.pread(&sb.thread, &sb.fds, fd, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"still-readable-after-unlink");
+
+    // sync_mount() at exit must succeed despite the open unlinked dirty file.
+    assert_eq!(
+        handle
+            .volume_fs()
+            .sync_mount()
+            .expect("sync_mount must not fail for an open descriptor on an unlinked dirty file"),
+        0
+    );
+    assert!(handle.take_last_error().is_none());
+
+    // Dirty pages remain readable through the open descriptor after sync_mount().
+    let n2 = sb.vfs.pread(&sb.thread, &sb.fds, fd, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"still-readable-after-unlink");
+}
+
+#[test]
+fn sync_mount_short_circuits_after_transport_failure_and_reports_all_five() {
+    let server = SharedMockVolumeServer::new(2005);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb_a,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        2005,
+        JobId::new(20, 7),
+        false,
+    );
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2005, JobId::new(20, 8));
+
+    let mut fds = Vec::new();
+    for i in 0..5usize {
+        let path = format!("/vol/dirty_{i}.txt");
+        let payload = format!("dirty-payload-{i}");
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path.as_bytes(),
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, payload.as_bytes())
+            .unwrap();
+        fds.push(fd);
+    }
+
+    transport.set_unreachable(true);
+    for fd in fds {
+        assert_eq!(sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd), Err(Errno::EIO));
+    }
+
+    transport.take_rpcs();
+    transport.take_published_inodes();
+
+    let err = handle
+        .volume_fs()
+        .sync_mount()
+        .expect_err("sync_mount must fail while service is unreachable");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("5 dirty inode") && msg.contains("unpublished"),
+        "expected sync_mount error to report all 5 dirty inodes, got: {msg}"
+    );
+
+    let attempted_inodes = transport.take_published_inodes();
+    let distinct: std::collections::BTreeSet<InodeId> = attempted_inodes.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        1,
+        "sync_mount must stop after the first transport-wide failure and make zero publish attempts for the other four inodes, attempted: {attempted_inodes:?}"
+    );
+
+    // Once the service returns, a second sync_mount publishes all five inodes.
+    transport.set_unreachable(false);
+    handle
+        .volume_fs()
+        .sync_mount()
+        .expect("second sync_mount must publish all five inodes once service returns");
+    assert!(handle.take_last_error().is_none());
+
+    for i in 0..5usize {
+        let path = format!("/vol/dirty_{i}.txt");
+        let expected = format!("dirty-payload-{i}");
+        let rfd = sb_b
+            .vfs
+            .open(
+                &sb_b.thread,
+                sb_b.ctx,
+                &sb_b.fds,
+                path.as_bytes(),
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb_b.read_all(rfd), expected.as_bytes());
+        sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+    }
+}
+
+#[test]
+fn sync_mount_continues_past_per_inode_version_conflict() {
+    let server = SharedMockVolumeServer::new(2006);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol", 0o755)
+        .unwrap();
+
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(2006, JobId::new(20, 9), PlacementEpoch(1))
+                .with_extent_conflict_policy(ExtentConflictPolicy::FailClosed),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let reg = VolumeFsRegistry::new();
+    let handle_a = VolumeFs::mount_shared_at(
+        &sb_a.vfs,
+        &sb_a.thread,
+        sb_a.ctx,
+        b"/vol",
+        mount,
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg,
+    )
+    .unwrap();
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2006, JobId::new(20, 10));
+
+    let mut fds = Vec::new();
+    for i in 0..3usize {
+        let path = format!("/vol/c{i}.txt");
+        let payload = format!("conflict-test-{i}");
+        let fd = sb_a
+            .vfs
+            .open(
+                &sb_a.thread,
+                sb_a.ctx,
+                &sb_a.fds,
+                path.as_bytes(),
+                OpenFlags::CREAT | OpenFlags::RDWR,
+                0o644,
+            )
+            .unwrap();
+        sb_a.vfs
+            .write(&sb_a.thread, &sb_a.fds, fd, payload.as_bytes())
+            .unwrap();
+        fds.push(fd);
+    }
+
+    let c0_st = sb_a
+        .vfs
+        .stat(&sb_a.thread, sb_a.ctx, b"/vol/c0.txt")
+        .unwrap();
+    let c0_vol_ino = handle_a.resolve_vol_ino(c0_st.ino).unwrap();
+
+    transport.set_unreachable(true);
+    for fd in fds {
+        assert_eq!(sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd), Err(Errno::EIO));
+    }
+    transport.set_unreachable(false);
+
+    transport.set_hook(Some(Arc::new(move |req| {
+        if let VolumeRequest::Publish { inode, .. } = *req
+            && inode == c0_vol_ino
+        {
+            return Some(Err(VolumeClientError::ExtentVersionConflict {
+                inode,
+                file_offset: 0,
+                expected: 0,
+                actual: 1,
+            }));
+        }
+        None
+    })));
+
+    let err = handle_a
+        .volume_fs()
+        .sync_mount()
+        .expect_err("sync_mount must fail for the conflicting inode");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("1 dirty inode") && !msg.contains("3 dirty inode"),
+        "expected sync_mount to report 1 remaining dirty inode after publishing the other two, got: {msg}"
+    );
+
+    // The other two inodes must have published cleanly despite the conflict on c0.
+    for i in 1..3usize {
+        let path = format!("/vol/c{i}.txt");
+        let expected = format!("conflict-test-{i}");
+        let rfd = sb_b
+            .vfs
+            .open(
+                &sb_b.thread,
+                sb_b.ctx,
+                &sb_b.fds,
+                path.as_bytes(),
+                OpenFlags::RDONLY,
+                0,
+            )
+            .unwrap();
+        assert_eq!(sb_b.read_all(rfd), expected.as_bytes());
+        sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+    }
+}
+
+#[test]
+fn sync_mount_releases_idle_lease_after_repairing_failed_close() {
+    let server = SharedMockVolumeServer::new(2007);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol", 0o755)
+        .unwrap();
+
+    let transport_a = CheckedTransport::new(Arc::clone(&server));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(2007, JobId::new(20, 11), PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport_a)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let reg_a = VolumeFsRegistry::new();
+    let handle_a = VolumeFs::mount_shared_at(
+        &sb_a.vfs,
+        &sb_a.thread,
+        sb_a.ctx,
+        b"/vol",
+        Arc::clone(&mount_a),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg_a,
+    )
+    .unwrap();
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2007, JobId::new(20, 12));
+
+    let fd_a = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/lease_release.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    let st = sb_a
+        .vfs
+        .stat(&sb_a.thread, sb_a.ctx, b"/vol/lease_release.txt")
+        .unwrap();
+    let vol_ino = handle_a.resolve_vol_ino(st.ino).unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd_a, b"repaired-by-sync-mount")
+        .unwrap();
+
+    transport_a.set_unreachable(true);
+    assert_eq!(
+        sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd_a),
+        Err(Errno::EIO)
+    );
+    assert!(
+        mount_a.file_lease(vol_ino).is_some(),
+        "failed close leaves exclusive file lease held locally"
+    );
+
+    transport_a.set_unreachable(false);
+    transport_a.take_rpcs();
+    handle_a
+        .volume_fs()
+        .sync_mount()
+        .expect("sync_mount must publish dirty inode after outage");
+
+    let rpcs = transport_a.take_rpcs();
+    assert!(
+        rpcs.contains(&RpcTag::ReleaseLease),
+        "sync_mount must send ReleaseLease after publishing an idle repaired inode, got: {rpcs:?}"
+    );
+    assert!(
+        mount_a.file_lease(vol_ino).is_none(),
+        "mount must hold no file lease after sync_mount repairs an idle inode"
+    );
+
+    // Second mount can open the file for write at once without LeasePendingRecall (EAGAIN).
+    let fd_b = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/lease_release.txt",
+            OpenFlags::RDWR | OpenFlags::TRUNC,
+            0,
+        )
+        .expect("second mount must open repaired file for write immediately");
+    sb_b.vfs
+        .write(&sb_b.thread, &sb_b.fds, fd_b, b"written-by-b")
+        .unwrap();
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, fd_b).unwrap();
+}
+
+#[test]
+fn dir_lease_install_same_epoch_preserves_pending_batch() {
+    // Two concurrent acquires answered with the SAME epoch, with a create buffered between the
+    // two installs -> create remains in the batch and reaches the service.
+    let server = SharedMockVolumeServer::new(2008);
+    let blobs = MockBlobStore::new();
+    let sb_a = SandboxVfs::new();
+    let sb_b = SandboxVfs::new();
+    sb_a.vfs
+        .mkdir(&sb_a.thread, sb_a.ctx, b"/vol", 0o755)
+        .unwrap();
+
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(2008, JobId::new(20, 13), PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let reg = VolumeFsRegistry::new();
+    let handle_a = VolumeFs::mount_shared_at(
+        &sb_a.vfs,
+        &sb_a.thread,
+        sb_a.ctx,
+        b"/vol",
+        Arc::clone(&mount),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg,
+    )
+    .unwrap();
+    let _handle_b = sb_b.mount_volume(b"/vol", &server, &blobs, 2008, JobId::new(20, 14));
+
+    let both_entered = Arc::new(std::sync::Barrier::new(2));
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let first_grant = Arc::new((
+        Mutex::new(None::<(DirLeaseEpoch, InodeId, u32)>),
+        std::sync::Condvar::new(),
+    ));
+    let release_second: Arc<(Mutex<bool>, std::sync::Condvar)> =
+        Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+    let server_hook = Arc::clone(&server);
+    let barrier_hook = Arc::clone(&both_entered);
+    let idx_hook = Arc::clone(&call_idx);
+    let grant_hook = Arc::clone(&first_grant);
+    let release_hook = Arc::clone(&release_second);
+    let session_id = mount.session_info().session_id;
+    transport.set_hook(Some(Arc::new(move |req| {
+        if let VolumeRequest::AcquireDirLease {
+            dir_inode,
+            reserved_ino_count,
+        } = *req
+        {
+            let my_idx = idx_hook.fetch_add(1, Ordering::AcqRel);
+            barrier_hook.wait();
+            if my_idx == 0 {
+                let resp = server_hook
+                    .handle(VolumeRequestEnvelope {
+                        session_id,
+                        seq: 9999,
+                        request: VolumeRequest::AcquireDirLease {
+                            dir_inode,
+                            reserved_ino_count,
+                        },
+                    })
+                    .unwrap();
+                if let VolumeResponse::DirLeaseGranted {
+                    epoch,
+                    ino_start,
+                    ino_count,
+                } = resp
+                {
+                    *grant_hook.0.lock().unwrap() = Some((epoch, ino_start, ino_count));
+                    grant_hook.1.notify_all();
+                    return Some(Ok(VolumeResponse::DirLeaseGranted {
+                        epoch,
+                        ino_start,
+                        ino_count,
+                    }));
+                }
+                unreachable!();
+            } else {
+                let (epoch, ino_start, ino_count) = {
+                    let mut g = grant_hook.0.lock().unwrap();
+                    while g.is_none() {
+                        g = grant_hook.1.wait(g).unwrap();
+                    }
+                    g.unwrap()
+                };
+                let mut rel = release_hook.0.lock().unwrap();
+                while !*rel {
+                    rel = release_hook.1.wait(rel).unwrap();
+                }
+                return Some(Ok(VolumeResponse::DirLeaseGranted {
+                    epoch,
+                    ino_start,
+                    ino_count,
+                }));
+            }
+        }
+        None
+    })));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let m1 = Arc::clone(&mount);
+    let tx1 = done_tx.clone();
+    let t1 = std::thread::spawn(move || {
+        let ep = m1.acquire_dir_lease(ROOT_INODE).unwrap();
+        let _ = tx1.send(ep);
+        ep
+    });
+    let m2 = Arc::clone(&mount);
+    let tx2 = done_tx;
+    let t2 = std::thread::spawn(move || {
+        let ep = m2.acquire_dir_lease(ROOT_INODE).unwrap();
+        let _ = tx2.send(ep);
+        ep
+    });
+
+    // Wait for whichever thread won the first acquire to finish installing the lease.
+    let epoch_1 = done_rx.recv().unwrap();
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(epoch_1));
+
+    // Buffer a create + write under that dir lease BEFORE the second install arrives.
+    let fd = sb_a
+        .vfs
+        .open(
+            &sb_a.thread,
+            sb_a.ctx,
+            &sb_a.fds,
+            b"/vol/buffered_between_installs.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb_a.vfs
+        .write(&sb_a.thread, &sb_a.fds, fd, b"must-not-be-dropped")
+        .unwrap();
+    sb_a.vfs.close(&sb_a.thread, &sb_a.fds, fd).unwrap();
+
+    // Release the second acquire (answered with the SAME epoch).
+    *release_second.0.lock().unwrap() = true;
+    release_second.1.notify_all();
+    let epoch_2 = done_rx.recv().unwrap();
+    assert_eq!(t1.join().unwrap(), epoch_1);
+    assert_eq!(t2.join().unwrap(), epoch_1);
+    assert_eq!(epoch_2, epoch_1);
+    transport.set_hook(None);
+
+    let applied = handle_a.volume_fs().sync_mount().unwrap();
+    assert_eq!(
+        applied, 1,
+        "same-epoch install_lease must preserve the buffered create in the batch"
+    );
+    assert!(handle_a.take_last_error().is_none());
+
+    let rfd = sb_b
+        .vfs
+        .open(
+            &sb_b.thread,
+            sb_b.ctx,
+            &sb_b.fds,
+            b"/vol/buffered_between_installs.txt",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(sb_b.read_all(rfd), b"must-not-be-dropped");
+    sb_b.vfs.close(&sb_b.thread, &sb_b.fds, rfd).unwrap();
+}
+
+#[test]
+fn dir_lease_install_newer_epoch_over_pending_op_records_discard() {
+    // A NEWER epoch installed over an older epoch that still has a pending op ->
+    // the discarded op is reported by take_last_error().
+    let server = SharedMockVolumeServer::new(2009);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let mount = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(2009, JobId::new(20, 15), PlacementEpoch(1)),
+            SharedCheckedTransport(Arc::clone(&transport)),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let reg = VolumeFsRegistry::new();
+    let handle = VolumeFs::mount_shared_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        Arc::clone(&mount),
+        MountFlags::EMPTY,
+        VolumeFsConfig::default(),
+        reg,
+    )
+    .unwrap();
+
+    let both_entered = Arc::new(std::sync::Barrier::new(2));
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let release_second: Arc<(Mutex<bool>, std::sync::Condvar)> =
+        Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+    let barrier_hook = Arc::clone(&both_entered);
+    let idx_hook = Arc::clone(&call_idx);
+    let release_hook = Arc::clone(&release_second);
+    transport.set_hook(Some(Arc::new(move |req| {
+        if let VolumeRequest::AcquireDirLease { .. } = *req {
+            let my_idx = idx_hook.fetch_add(1, Ordering::AcqRel);
+            barrier_hook.wait();
+            if my_idx != 0 {
+                let mut rel = release_hook.0.lock().unwrap();
+                while !*rel {
+                    rel = release_hook.1.wait(rel).unwrap();
+                }
+            }
+            return None;
+        }
+        None
+    })));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let m1 = Arc::clone(&mount);
+    let tx1 = done_tx.clone();
+    let t1 = std::thread::spawn(move || {
+        let ep = m1.acquire_dir_lease(ROOT_INODE).unwrap();
+        let _ = tx1.send(ep);
+        ep
+    });
+    let m2 = Arc::clone(&mount);
+    let tx2 = done_tx;
+    let t2 = std::thread::spawn(move || {
+        let ep = m2.acquire_dir_lease(ROOT_INODE).unwrap();
+        let _ = tx2.send(ep);
+        ep
+    });
+
+    let epoch_1 = done_rx.recv().unwrap();
+    assert_eq!(mount.dir_lease(ROOT_INODE), Some(epoch_1));
+
+    // Buffer a pending mkdir under the older epoch.
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/lost_by_newer_epoch", 0o755)
+        .unwrap();
+
+    // Release the second acquire, which receives a strictly newer epoch from the server.
+    *release_second.0.lock().unwrap() = true;
+    release_second.1.notify_all();
+    let epoch_2 = done_rx.recv().unwrap();
+    let _ = t1.join().unwrap();
+    let _ = t2.join().unwrap();
+    assert!(epoch_2 > epoch_1);
+    transport.set_hook(None);
+
+    let err = handle
+        .take_last_error()
+        .expect("installing a newer epoch over a pending op must report it in take_last_error()");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("discarded") && msg.contains('1'),
+        "expected discarded error naming 1 op, got: {msg}"
+    );
+}
+
+#[test]
+fn sync_mount_waits_for_in_flight_dir_batch_flush_and_reports_failure() {
+    // Test both transient disconnect failure and stale-epoch revocation while a batch flush
+    // is in flight on another thread.
+    for fail_with_stale_epoch in [false, true] {
+        let vol_id = if fail_with_stale_epoch { 2011 } else { 2010 };
+        let server = SharedMockVolumeServer::new(vol_id);
+        let blobs = MockBlobStore::new();
+        let sb = SandboxVfs::new();
+        sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+
+        let transport = CheckedTransport::new(Arc::clone(&server));
+        let mount = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(vol_id, JobId::new(20, vol_id), PlacementEpoch(1)),
+                SharedCheckedTransport(Arc::clone(&transport)),
+                Arc::clone(&blobs),
+                Arc::clone(&blobs),
+            )
+            .unwrap(),
+        );
+        let reg = VolumeFsRegistry::new();
+        let handle = VolumeFs::mount_shared_at(
+            &sb.vfs,
+            &sb.thread,
+            sb.ctx,
+            b"/vol",
+            Arc::clone(&mount),
+            MountFlags::EMPTY,
+            VolumeFsConfig::default(),
+            reg,
+        )
+        .unwrap();
+
+        // Create /vol/sub before acquiring dir leases so ROOT_INODE (1) < sub_ino.
+        sb.vfs
+            .mkdir(&sb.thread, sb.ctx, b"/vol/sub", 0o755)
+            .unwrap();
+        let sub_st = sb.vfs.stat(&sb.thread, sb.ctx, b"/vol/sub").unwrap();
+        let sub_ino = handle.resolve_vol_ino(sub_st.ino).unwrap();
+        assert!(sub_ino > ROOT_INODE);
+
+        mount.acquire_dir_lease(ROOT_INODE).unwrap();
+        mount.acquire_dir_lease(sub_ino).unwrap();
+
+        // Queue one op under ROOT_INODE and one op under sub_ino.
+        sb.vfs
+            .mkdir(&sb.thread, sb.ctx, b"/vol/root_op", 0o755)
+            .unwrap();
+        sb.vfs
+            .mkdir(&sb.thread, sb.ctx, b"/vol/sub/sub_op", 0o755)
+            .unwrap();
+
+        let t1_entered: Arc<(Mutex<bool>, std::sync::Condvar)> =
+            Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_t1: Arc<(Mutex<bool>, std::sync::Condvar)> =
+            Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let t2_flushed_root: Arc<(Mutex<bool>, std::sync::Condvar)> =
+            Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let t1_hook_returning = Arc::new(AtomicBool::new(false));
+        let first_sub_flush = Arc::new(AtomicBool::new(true));
+
+        let t1_entered_h = Arc::clone(&t1_entered);
+        let release_t1_h = Arc::clone(&release_t1);
+        let t2_root_h = Arc::clone(&t2_flushed_root);
+        let t1_ret_h = Arc::clone(&t1_hook_returning);
+        let first_sub_h = Arc::clone(&first_sub_flush);
+        transport.set_hook(Some(Arc::new(move |req| {
+            if let VolumeRequest::PublishDirBatch { dir_inode, .. } = *req {
+                if dir_inode == sub_ino {
+                    if first_sub_h.swap(false, Ordering::AcqRel) {
+                        *t1_entered_h.0.lock().unwrap() = true;
+                        t1_entered_h.1.notify_all();
+                        let mut rel = release_t1_h.0.lock().unwrap();
+                        while !*rel {
+                            rel = release_t1_h.1.wait(rel).unwrap();
+                        }
+                        t1_ret_h.store(true, Ordering::Release);
+                    }
+                    if fail_with_stale_epoch {
+                        return None; // server had lease revoked -> returns StaleLeaseEpoch
+                    }
+                    return Some(Err(VolumeClientError::Disconnected(
+                        "in-flight batch flush failed".into(),
+                    )));
+                }
+                if dir_inode == ROOT_INODE {
+                    *t2_root_h.0.lock().unwrap() = true;
+                    t2_root_h.1.notify_all();
+                    return None;
+                }
+            }
+            None
+        })));
+
+        // Thread 1 starts flushing sub_ino and pauses inside PublishDirBatch(sub_ino).
+        let m1 = Arc::clone(&mount);
+        let t1 = std::thread::spawn(move || m1.fsync_dir(sub_ino));
+        {
+            let mut entered = t1_entered.0.lock().unwrap();
+            while !*entered {
+                entered = t1_entered.1.wait(entered).unwrap();
+            }
+        }
+
+        // Thread 2 calls sync_mount() while Thread 1 is paused inside PublishDirBatch(sub_ino).
+        // Because ROOT_INODE < sub_ino, Thread 2 flushes ROOT_INODE first (signaling
+        // t2_flushed_root), which proves pending_batch_roots() already ran while Thread 1 was
+        // paused, and then Thread 2 must block on sub_ino until Thread 1 finishes.
+        let vfs_handle = Arc::clone(handle.volume_fs());
+        let t1_ret_obs = Arc::clone(&t1_hook_returning);
+        let t2 = std::thread::spawn(move || {
+            let res = vfs_handle.sync_mount();
+            let saw_t1_finished = t1_ret_obs.load(Ordering::Acquire);
+            (res, saw_t1_finished)
+        });
+
+        {
+            let mut flushed_root = t2_flushed_root.0.lock().unwrap();
+            while !*flushed_root {
+                flushed_root = t2_flushed_root.1.wait(flushed_root).unwrap();
+            }
+        }
+
+        if fail_with_stale_epoch {
+            server.revoke_dir_lease(sub_ino);
+        }
+        *release_t1.0.lock().unwrap() = true;
+        release_t1.1.notify_all();
+
+        let t1_res = t1.join().unwrap();
+        assert!(
+            t1_res.is_err(),
+            "in-flight fsync_dir must fail (stale={fail_with_stale_epoch}), got: {t1_res:?}"
+        );
+
+        let (t2_res, saw_t1_finished) = t2.join().unwrap();
+        assert!(
+            saw_t1_finished,
+            "sync_mount() must not return before the in-flight batch flush finishes (stale={fail_with_stale_epoch})"
+        );
+        let err =
+            t2_res.expect_err("sync_mount() must return the failure of the in-flight batch flush");
+        let msg = err.to_string();
+        if fail_with_stale_epoch {
+            assert!(
+                msg.contains("discarded"),
+                "expected discarded op report on stale-epoch failure, got: {msg}"
+            );
+        } else {
+            assert!(
+                msg.contains("1 batched dir op") && msg.contains("unpublished"),
+                "expected unpublished batched dir op report on disconnect failure, got: {msg}"
+            );
+        }
+    }
 }

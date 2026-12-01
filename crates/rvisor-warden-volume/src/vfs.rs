@@ -250,6 +250,7 @@ trait VolumeMountOps: Send + Sync {
         gid: u32,
     ) -> Result<InodeAttr, VolumeClientError>;
     fn unlink(&self, parent: InodeId, name: &str, is_dir: bool) -> Result<(), VolumeClientError>;
+    fn mark_inode_unlinked(&self, inode: InodeId);
     fn rename(
         &self,
         old_parent: InodeId,
@@ -362,6 +363,10 @@ where
 
     fn unlink(&self, parent: InodeId, name: &str, is_dir: bool) -> Result<(), VolumeClientError> {
         SharedVolumeMount::unlink(self, parent, name, is_dir)
+    }
+
+    fn mark_inode_unlinked(&self, inode: InodeId) {
+        SharedVolumeMount::mark_inode_unlinked(self, inode)
     }
 
     fn rename(
@@ -1686,15 +1691,24 @@ impl FsBacking for VolumeFsBacking {
 
     /// Pure in-memory post-removal bookkeeping (zero volume RPCs under `DentryRow` lock).
     fn on_entry_removed(&self, parent_ino: u64, name: &[u8], child_ino: u64, _is_dir: bool) {
-        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-        guard
-            .local_symlink_names
-            .remove(&(parent_ino, name.to_vec()));
-        if guard.local_symlinks.remove(&child_ino) {
-            return;
+        let removed_vol_ino = {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .local_symlink_names
+                .remove(&(parent_ino, name.to_vec()));
+            if guard.local_symlinks.remove(&child_ino) {
+                return;
+            }
+            let removed_meta = guard.entry_meta.remove(&child_ino);
+            guard.dir_non_empty.remove(&child_ino);
+            removed_meta
+                .map(|m| m.vol_ino)
+                .or_else(|| guard.vfs_to_vol.get(&child_ino).copied())
+                .or_else(|| (child_ino != 0 && child_ino < LOCAL_INO_BASE).then_some(child_ino))
+        };
+        if let Some(vol_ino) = removed_vol_ino {
+            self.state.mount.mark_inode_unlinked(vol_ino);
         }
-        guard.entry_meta.remove(&child_ino);
-        guard.dir_non_empty.remove(&child_ino);
     }
 
     /// Pure in-memory post-rename bookkeeping (zero volume RPCs under `DentryRow` locks).
@@ -1708,51 +1722,65 @@ impl FsBacking for VolumeFsBacking {
         replaced_ino: Option<u64>,
         _is_dir: bool,
     ) {
-        let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(r_ino) = replaced_ino {
-            guard.local_symlinks.remove(&r_ino);
-            guard
-                .local_symlink_names
-                .remove(&(new_parent_ino, new_name.to_vec()));
-            guard.entry_meta.remove(&r_ino);
-            guard.dir_non_empty.remove(&r_ino);
-        }
-        if guard.local_symlinks.contains(&moved_ino) {
-            guard
-                .local_symlink_names
-                .remove(&(old_parent_ino, old_name.to_vec()));
-            guard
-                .local_symlink_names
-                .insert((new_parent_ino, new_name.to_vec()), moved_ino);
-            return;
-        }
-        if let Some((new_parent_vol, attr)) = guard.pending_rename_attrs.remove(&(
-            old_parent_ino,
-            old_name.to_vec(),
-            new_parent_ino,
-            new_name.to_vec(),
-        )) {
-            let matches_moved = guard
-                .vfs_to_vol
-                .get(&moved_ino)
-                .is_none_or(|&existing_vol| existing_vol == attr.inode);
-            if matches_moved {
-                let new_name_str = core::str::from_utf8(new_name)
-                    .unwrap_or_default()
-                    .to_owned();
-                let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
-                guard.link_vfs_to_vol(moved_ino, attr.inode);
-                guard.entry_meta.insert(
-                    moved_ino,
-                    CachedEntryMeta {
-                        inode: prev_inode,
-                        vol_ino: attr.inode,
-                        parent_vol_ino: new_parent_vol,
-                        name: new_name_str,
-                        attr,
-                    },
-                );
+        let replaced_vol_ino = {
+            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            let replaced_vol_ino = if let Some(r_ino) = replaced_ino {
+                let was_local_symlink = guard.local_symlinks.remove(&r_ino);
+                guard
+                    .local_symlink_names
+                    .remove(&(new_parent_ino, new_name.to_vec()));
+                let removed_meta = guard.entry_meta.remove(&r_ino);
+                guard.dir_non_empty.remove(&r_ino);
+                if !was_local_symlink && r_ino != moved_ino {
+                    removed_meta
+                        .map(|m| m.vol_ino)
+                        .or_else(|| guard.vfs_to_vol.get(&r_ino).copied())
+                        .or_else(|| (r_ino != 0 && r_ino < LOCAL_INO_BASE).then_some(r_ino))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if guard.local_symlinks.contains(&moved_ino) {
+                guard
+                    .local_symlink_names
+                    .remove(&(old_parent_ino, old_name.to_vec()));
+                guard
+                    .local_symlink_names
+                    .insert((new_parent_ino, new_name.to_vec()), moved_ino);
+            } else if let Some((new_parent_vol, attr)) = guard.pending_rename_attrs.remove(&(
+                old_parent_ino,
+                old_name.to_vec(),
+                new_parent_ino,
+                new_name.to_vec(),
+            )) {
+                let matches_moved = guard
+                    .vfs_to_vol
+                    .get(&moved_ino)
+                    .is_none_or(|&existing_vol| existing_vol == attr.inode);
+                if matches_moved {
+                    let new_name_str = core::str::from_utf8(new_name)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let prev_inode = guard.entry_meta.get(&moved_ino).and_then(|e| e.inode);
+                    guard.link_vfs_to_vol(moved_ino, attr.inode);
+                    guard.entry_meta.insert(
+                        moved_ino,
+                        CachedEntryMeta {
+                            inode: prev_inode,
+                            vol_ino: attr.inode,
+                            parent_vol_ino: new_parent_vol,
+                            name: new_name_str,
+                            attr,
+                        },
+                    );
+                }
             }
+            replaced_vol_ino
+        };
+        if let Some(vol_ino) = replaced_vol_ino {
+            self.state.mount.mark_inode_unlinked(vol_ino);
         }
     }
 
@@ -2188,10 +2216,8 @@ impl VolumeFs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if state_err.is_some() {
-            return state_err;
-        }
-        self.state.mount.discarded_data_error()
+        let discarded_err = self.state.mount.discarded_data_error();
+        combine_exit_errors(state_err, discarded_err)
     }
 
     /// Return and clear any recorded data-loss or invariant-violation error for this mount.
@@ -2208,12 +2234,7 @@ impl VolumeFs {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         let discarded_err = self.state.mount.take_discarded_data_error();
-        match (state_err, discarded_err) {
-            (Some(a), Some(b)) => Some(VolumeClientError::InconsistentState(format!("{a}; {b}"))),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        combine_exit_errors(state_err, discarded_err)
     }
 
     /// Unmount this filesystem from `vfs` at `mount_path`.
@@ -2225,5 +2246,252 @@ impl VolumeFs {
         mount_path: &[u8],
     ) -> Result<(), Errno> {
         vfs.umount_at(thread, fs_ctx, mount_path)
+    }
+}
+
+fn combine_exit_errors(
+    state_err: Option<VolumeClientError>,
+    discarded_err: Option<VolumeClientError>,
+) -> Option<VolumeClientError> {
+    match (state_err, discarded_err) {
+        (Some(a), Some(b)) => Some(VolumeClientError::InconsistentState(format!("{a}; {b}"))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount::MountConfig;
+    use crate::proto::{RecallNotice, VolumeRequest, VolumeRequestEnvelope, VolumeResponse};
+    use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
+    use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch};
+
+    #[repr(C, align(4096))]
+    #[derive(Clone)]
+    struct AlignedPage([u8; 4096]);
+
+    struct UnitTestHost {
+        next_id: AtomicU64,
+        monotonic_ns: AtomicU64,
+        regions: Mutex<HashMap<RegionId, Box<[AlignedPage]>>>,
+    }
+
+    impl UnitTestHost {
+        fn new() -> Self {
+            Self {
+                next_id: AtomicU64::new(1),
+                monotonic_ns: AtomicU64::new(1_000_000_000),
+                regions: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl Host for UnitTestHost {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        fn alloc_region(&self, len: usize) -> Result<HostRegion, HostError> {
+            if len == 0 {
+                return Err(HostError::InvalidArgument);
+            }
+            let pages = len.div_ceil(4096);
+            let actual_len = pages * 4096;
+            let backing = vec![AlignedPage([0u8; 4096]); pages].into_boxed_slice();
+            let base = backing.as_ptr() as usize;
+            let id = RegionId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            self.regions.lock().unwrap().insert(id, backing);
+            Ok(HostRegion {
+                id,
+                base,
+                len: actual_len,
+            })
+        }
+
+        fn alloc_backing(&self, len: usize) -> Result<HostRegion, HostError> {
+            self.alloc_region(len)
+        }
+
+        fn map_readonly_private(
+            &self,
+            _source_id: u64,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<HostRegion, HostError> {
+            Err(HostError::Unsupported)
+        }
+
+        fn release_region(&self, region: RegionId) -> Result<(), HostError> {
+            self.regions
+                .lock()
+                .unwrap()
+                .remove(&region)
+                .ok_or(HostError::NotFound)?;
+            Ok(())
+        }
+
+        fn discard_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn dirty_pages(
+            &self,
+            _region: RegionId,
+            _page_offset: usize,
+            _page_count: usize,
+            _bitmap_out: &mut [u64],
+        ) -> Result<usize, HostError> {
+            Err(HostError::Unsupported)
+        }
+
+        fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError> {
+            buf.fill(0x5a);
+            Ok(())
+        }
+
+        fn monotonic_nanos(&self) -> u64 {
+            self.monotonic_ns.fetch_add(1_000_000, Ordering::AcqRel)
+        }
+
+        fn boottime_nanos(&self) -> u64 {
+            self.monotonic_nanos()
+        }
+
+        fn realtime_nanos(&self) -> u64 {
+            1_750_000_000_000_000_000u64.saturating_add(self.monotonic_nanos())
+        }
+
+        fn write_console(&self, _bytes: &[u8]) {}
+    }
+
+    fn ensure_unit_host() {
+        static HOST: OnceLock<UnitTestHost> = OnceLock::new();
+        let h = HOST.get_or_init(UnitTestHost::new);
+        let _ = init_host(h);
+    }
+
+    struct StubDirRevokeTransport;
+
+    impl VolumeTransport for StubDirRevokeTransport {
+        fn send_request(
+            &self,
+            envelope: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            match envelope.request {
+                VolumeRequest::OpenSession { .. } => Ok(VolumeResponse::SessionOpened {
+                    session_id: 1,
+                    leader_term: LeaderTerm(1),
+                    revoked_leases: Vec::new(),
+                }),
+                VolumeRequest::AcquireDirLease {
+                    reserved_ino_count, ..
+                } => Ok(VolumeResponse::DirLeaseGranted {
+                    epoch: 1,
+                    ino_start: 100,
+                    ino_count: reserved_ino_count.max(1),
+                }),
+                VolumeRequest::PublishDirBatch {
+                    dir_inode, epoch, ..
+                } => Err(VolumeClientError::StaleLeaseEpoch {
+                    inode: dir_inode,
+                    expected: None,
+                    provided: epoch,
+                }),
+                other => Err(VolumeClientError::Unsupported(format!(
+                    "unexpected request in unit test: {other:?}"
+                ))),
+            }
+        }
+
+        fn drain_recalls(&self) -> Result<Vec<RecallNotice>, VolumeClientError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubBlobs;
+
+    impl BlobUploader for StubBlobs {
+        fn upload_extent_data(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<(BlobId, u32, u32), VolumeClientError> {
+            Err(VolumeClientError::Unsupported("no blob upload".into()))
+        }
+
+        fn sync_durable(&self) -> Result<(), VolumeClientError> {
+            Ok(())
+        }
+    }
+
+    impl BlobReader for StubBlobs {
+        fn read_extent(
+            &self,
+            _blob: &BlobId,
+            _offset: u32,
+            _len: u32,
+        ) -> Result<Vec<u8>, VolumeClientError> {
+            Err(VolumeClientError::Unsupported("no blob read".into()))
+        }
+    }
+
+    #[test]
+    fn last_error_reports_both_recorded_error_and_discarded_dir_ops() {
+        ensure_unit_host();
+        let quiescence = Arc::new(QuiescenceDomain::new());
+        let thread = quiescence.register();
+
+        let mount = Arc::new(
+            SharedVolumeMount::mount(
+                MountConfig::new(42, JobId::new(1, 1), PlacementEpoch(1)),
+                StubDirRevokeTransport,
+                StubBlobs,
+                StubBlobs,
+            )
+            .unwrap(),
+        );
+        mount.acquire_dir_lease(ROOT_INODE).unwrap();
+        mount.mkdir(ROOT_INODE, "lost_dir", 0o755, 0, 0).unwrap();
+        let _ = mount.flush_dir_batch(ROOT_INODE);
+
+        let vol_fs = VolumeFs::new_with_options(
+            Arc::clone(&quiescence),
+            &thread,
+            mount,
+            VolumeFsConfig::compact(),
+            VolumeFsRegistry::new(),
+        )
+        .unwrap();
+
+        vol_fs
+            .state
+            .record_error(VolumeClientError::InconsistentState(
+                "recorded local invariant error".into(),
+            ));
+
+        let peek = vol_fs
+            .last_error()
+            .expect("last_error() must return combined error");
+        let peek_msg = peek.to_string();
+        assert!(
+            peek_msg.contains("recorded local invariant error")
+                && peek_msg.contains("discarded")
+                && peek_msg.contains("; "),
+            "last_error() must report both recorded error and discard joined with '; ', got: {peek_msg}"
+        );
+
+        // Non-destructive: calling last_error() again returns the same combined error.
+        assert_eq!(vol_fs.last_error(), Some(peek.clone()));
+
+        // take_last_error() returns the exact same combined error and clears both.
+        assert_eq!(vol_fs.take_last_error(), Some(peek));
+        assert!(vol_fs.last_error().is_none());
     }
 }
