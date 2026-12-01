@@ -37,3 +37,13 @@ uv run .github/modal/shard_bench.py run --templates ~/.config/rvisor-ci/shards.j
 ```
 
 Width 1 runs the workspace and end-to-end tests in workflow order on one VM per architecture. Larger widths partition workspace tests by identity and allocate six additional VMs to the integration gates when `--split-worker` is set. Every trial checks the executed tests against an independent unpartitioned inventory and verifies all integration gates completed. Output includes elapsed seconds by architecture and total elapsed seconds across its runners. The Arm filesystem template expires after four hours. [Sharding measurements](BENCHMARKS.md#sharding-from-a-built-revision)
+
+To use eight workspace partitions on ordinary GitHub jobs, start the supervisor from a trusted checkout with the compiled main manifest:
+
+```sh
+uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/warm.json --shards
+```
+
+Each existing architecture job receives one JIT registration. After checkout it can request a shard build if its plan selects the whole workspace, all integration gates, and no main-only steps. The supervisor resolves the candidate independently from the GitHub run and the repository’s public PR merge ref. The job compares that SHA to both GitHub’s check SHA and its actual checkout. A separate, credential-free VM fetches the public commit, runs the checks and fixture builds, compiles the tests, and publishes a per-job snapshot. Eight restored VMs run disjoint nextest partitions, and six more run the integration gates. The required check logs include the candidate, coverage digest, gate names and elapsed times. A failing shard fails the architecture job.
+
+Selective plans, main-only workloads, a different workflow digest, and unavailable snapshots take the ordinary native job path. To accept an updated workflow, review the commands and gate coverage in `shard_bench.py` and update the digest in `live_shards.py` together. A controller restart during a build returns the interrupted check to its native steps. The supervisor terminates its active guest VMs when GitHub ends the coordinator job. Omit `--shards` to use a single native VM for every job.

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["modal==1.7.0"]
+# dependencies = ["modal==1.7.0", "PyYAML==6.0.3"]
 # ///
 """Prepare credential-free VM snapshots; provision one GitHub JIT runner per CI job."""
 
@@ -102,7 +102,7 @@ def register(repo, name, label):
     })
 
 
-def provision(repo, app, images, job, arch, label, use_memory=False):
+def provision(repo, app, images, job, arch, label, use_memory=False, shards=False):
     # Only the single-use registration is sent to the guest.
     name = f"rvisor-modal-{job['id']}"
     runner_id = None
@@ -127,6 +127,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False):
         except modal.exception.AlreadyExistsError:
             return  # Once assigned, the next poll can reattach to the existing VM.
     vm_exited = False
+    candidate = workflow = worker = future = owned = None
     try:
         if runner_id is None:
             config = register(repo, name, label)
@@ -161,13 +162,48 @@ def provision(repo, app, images, job, arch, label, use_memory=False):
                                    f"while GitHub job {job['id']} was {current['status']}")
             if not assigned:
                 if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    if shards and isinstance(images.get(arch), dict):
+                        import live_shards
+                        from shard_bench import OwnedGuests
+                        try:
+                            interrupted = (job["status"] == "in_progress" and sb.exec(
+                                "sh", "-c", 'test -d "$1/accepted" && ! test -f "$1/result"',
+                                "sh", live_shards.STATE).wait() == 0)
+                            if interrupted:
+                                live_shards.deliver(sb, "native", "Shard supervisor restarted during this job", send)
+                            elif proposal := live_shards.offer(repo, job, gh):
+                                candidate, workflow = proposal
+                                if not live_shards.publish_offer(sb, candidate):
+                                    candidate = None
+                        except Exception as error:
+                            candidate = None
+                            print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                        if candidate:
+                            owned = OwnedGuests()
+                            worker = ThreadPoolExecutor(max_workers=1)
                     if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
                         raise RuntimeError(f"could not release job {job['id']}")
                     assigned = True
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
-            time.sleep(20 if assigned else 2)
+            if candidate and future is None and live_shards.claim(sb):
+                print(f"Job {job['id']}: sharding public {candidate} on {arch}", flush=True)
+                future = worker.submit(live_shards.execute, repo, app, images, arch, candidate, workflow, owned)
+            if future is not None and future.done():
+                try:
+                    status, message = "passed", future.result()
+                except modal.exception.NotFoundError as error:
+                    status, message = "native", f"Snapshot unavailable: {error}"
+                except Exception as error:
+                    status, message = "failed", str(error)
+                print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
+                live_shards.deliver(sb, status, message, send)
+                candidate = future = None
+            time.sleep(3 if candidate else 20 if assigned else 2)
     finally:
+        if worker is not None:
+            owned.cancel()
+            worker.shutdown(wait=True, cancel_futures=True)
         # An observation or cleanup failure must retain its original diagnostic.
         # A busy JIT registration disappears once GitHub closes the assignment.
         if not vm_exited:
@@ -298,7 +334,7 @@ def serve(args, app):
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
                 if job["id"] not in active and len(active) < args.max_runners:
-                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches)
+                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches, args.shards)
             time.sleep(10)
 
 
@@ -314,6 +350,8 @@ def main():
     p.add_argument("--app", default="rvisor-ci-runners")
     p.add_argument("--repo", default="motivic-ai/rvisor")
     p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")
+    p.add_argument("--shards", action="store_true",
+                   help="offer eight restored workspace partitions and six gate VMs per eligible architecture")
     p.add_argument("--max-runners", type=int, default=2)
     args = p.parse_args()
     if args.max_runners < 1:

@@ -32,12 +32,18 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  coordinator:
+    if: github.event_name != 'workflow_dispatch' && vars.RVISOR_CI_PROVIDER == 'modal' && !contains(github.event.pull_request.labels.*.name, 'ci:modal')
+    uses: ./.github/workflows/ci-coordinator.yml
+
   linux:
+    needs: coordinator
+    if: ${{ !cancelled() }}
     name: Linux (${{ matrix.arch }})
     # The supervisor verifies the runner and job IDs before releasing repository steps.
     runs-on: >-
       ${{ ((github.event_name == 'workflow_dispatch' && inputs.modal) ||
-           (github.event_name != 'workflow_dispatch' && (vars.RVISOR_CI_PROVIDER == 'modal' ||
+           (github.event_name != 'workflow_dispatch' && (needs.coordinator.outputs.fresh == 'true' ||
            contains(github.event.pull_request.labels.*.name, 'ci:modal')))) &&
           format('rvisor-modal-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.arch) ||
           matrix.runner }}
@@ -114,15 +120,52 @@ jobs:
           set -o pipefail
           python3 .github/scripts/ci-plan.py --event | tee -a "$GITHUB_OUTPUT"
 
+      - name: Run full workspace and gates on eight restored partitions
+        id: shards
+        if: >-
+          startsWith(runner.name, 'rvisor-modal-') && github.ref != 'refs/heads/main' &&
+          inputs.main_steps != true && steps.plan.outputs.check == 'true' &&
+          steps.plan.outputs.tests == '--workspace' && steps.plan.outputs.test_filter == '' &&
+          steps.plan.outputs.stack == 'true' && steps.plan.outputs.warden == 'true' &&
+          steps.plan.outputs.gpu == 'true'
+        run: |
+          set -euo pipefail
+          state=/run/rvisor-ci/shards
+          [[ -f "$state/offer" ]] || exit 0
+          [[ "$(cat "$state/offer")" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 0
+          touch /tmp/rvisor-ci-request-shards
+          for ((i=0; i<90; i++)); do
+            [[ -d "$state/accepted" || -f "$state/result" ]] && break
+            sleep 1
+          done
+          if [[ ! -d "$state/accepted" && ! -f "$state/result" ]]; then
+            # Withdraw atomically so a late supervisor cannot start the same suite.
+            if mkdir /tmp/rvisor-ci-shard-claim 2>/dev/null; then exit 0; fi
+          fi
+          echo "Waiting for the credential-free build and restored guest partitions"
+          for ((i=0; i<1200; i++)); do
+            if [[ -f "$state/result" ]]; then
+              sed -e 's/^/shards | /' "$state/result"
+              case "$(head -n 1 "$state/result")" in
+                passed) echo "covered=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                native) exit 0 ;;
+                *) exit 1 ;;
+              esac
+            fi
+            sleep 1
+          done
+          echo 'Timed out waiting for the shard controller' >&2
+          exit 1
+
       - name: Configure low-memory host linker (ld.lld)
-        if: steps.plan.outputs.check != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false')
         run: |
           set -euo pipefail
           source .github/scripts/ci-linker.sh
           configure_ci_linker
 
       - name: Restore compiled dependencies (saved by runs on main)
-        if: steps.plan.outputs.check != 'false' && steps.modal-cache.outputs.warm != 'true'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false' && steps.modal-cache.outputs.warm != 'true')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ startsWith(runner.name, 'rvisor-modal-') && 'ci-modal-debug0' || 'ci-debug0' }}
@@ -130,13 +173,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests != 'none'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
 
       - name: Run repository checks (policies, fmt, check, clippy)
-        if: steps.plan.outputs.check != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false')
         env:
           WARM_BUILD_CACHE: ${{ steps.modal-cache.outputs.warm }}
         run: |
@@ -146,11 +189,11 @@ jobs:
           cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
-        if: steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         run: cargo xtask fixtures --arch all
 
       - name: Verify static busybox fixture runs natively
-        if: steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         run: |
           set -euo pipefail
           case "${{ matrix.arch }}" in
@@ -161,7 +204,7 @@ jobs:
           test "$out" = ok
 
       - name: Restore the pinned Ubuntu base tarball
-        if: steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/*-linux-gnu/ubuntu-base.tar.gz
@@ -169,7 +212,7 @@ jobs:
           restore-keys: ubuntu-base-${{ matrix.arch }}-
 
       - name: Unpack the pinned Ubuntu root filesystem and run its bash
-        if: steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -183,7 +226,7 @@ jobs:
           test "$out" = 24.04
 
       - name: Run default workspace tests (main stays green)
-        if: steps.plan.outputs.tests != 'none'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
         timeout-minutes: 20
         env:
           TEST_FILTER: ${{ steps.plan.outputs.test_filter }}
@@ -221,7 +264,7 @@ jobs:
         run: cargo xtask bench join
 
       - name: Build local stack binaries once (debug profile)
-        if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         run: |
           set -euo pipefail
           bins=(rvisor rvisor-infra-scheduler rvisor-infra-api rvisor-bench rvisor-infra-data rvisor-worker rvisor-warden rvisor-warden-gpuio)
@@ -243,7 +286,7 @@ jobs:
           fi
 
       - name: Run GPU E2E (scripted driver & broker)
-        if: steps.plan.outputs.gpu != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.gpu != 'false')
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -259,13 +302,13 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 timeout 180 python3 e2e/run_gpu_e2e.py --json
 
       - name: Run Python SDK unit tests and e2e self-test
-        if: steps.plan.outputs.stack != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false')
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
           cargo xtask e2e
 
       - name: Verify local stack smoke (sim, strict-g1, and real N1+N2+N3+N5 control plane)
-        if: steps.plan.outputs.stack != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false')
         run: |
           set -euo pipefail
           target/debug/rvisor local smoke --mode sim
@@ -280,7 +323,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 timeout 900 python3 e2e/run_e2e.py --local-stack --local-mode real --worker null --tier g1,rpc,frontend,m5,data,compute,perf --perf-iters 15
 
       - name: Real-worker local stack (rvisor-worker + rvisor-warden) and live real-guest Python E2E
-        if: steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -300,7 +343,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
-        if: steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -339,7 +382,7 @@ jobs:
           PY
 
       - name: Verify arm64 gate fixtures handle SIGTERM and exit 0
-        if: matrix.arch == 'arm64' && steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'arm64' && steps.plan.outputs.warden != 'false')
         run: |
           set -euo pipefail
           verify_sigterm_exit0() {
@@ -386,7 +429,7 @@ jobs:
           done
 
       - name: Verify x86_64 gate fixture handles SIGTERM and exits 0
-        if: matrix.arch == 'x86_64' && steps.plan.outputs.warden != 'false'
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.warden != 'false')
         run: |
           set -euo pipefail
           bin="target/fixtures/x86_64-linux-musl/spinloop"

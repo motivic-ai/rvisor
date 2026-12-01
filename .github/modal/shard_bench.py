@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
+from threading import Lock
 import re
 import subprocess
 import time
@@ -30,19 +31,55 @@ ENV = ["CI=true", "PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "
        "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0", "CARGO_TERM_COLOR=never"]
 
 
+class OwnedGuests:
+    """Terminate just this job's build and restored VMs when GitHub cancels it."""
+    def __init__(self):
+        self.lock = Lock()
+        self.guests = set()
+        self.closed = False
+
+    def add(self, sb):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("GitHub job ended")
+            self.guests.add(sb)
+
+    def remove(self, sb):
+        with self.lock:
+            self.guests.discard(sb)
+
+    def cancel(self):
+        with self.lock:
+            self.closed = True
+            guests = list(self.guests)
+        for sb in guests:
+            try:
+                sb.terminate()
+            except Exception as error:
+                print(f"Cleaning up shard VM: {error}", flush=True)
+
+
 def run_guest(sb, script, *, login=True):
     user = ["tini", "-s", "--", "sudo", "-Hu", "runner", "env", *ENV] if login else []
     proc = sb.exec(*user, "bash", "-seuo", "pipefail", timeout=1200, stderr=modal.stream_type.StreamType.STDOUT)
     send(proc.stdin, "exec 2>&1\n" + script)
-    output = proc.stdout.read()
+    chunks = []
+    size = 0
+    for chunk in proc.stdout:
+        size += len(chunk)
+        if size > 16 * 1024 * 1024:
+            raise RuntimeError("VM command output exceeded 16 MiB")
+        chunks.append(chunk)
+    output = "".join(chunks)
     if code := proc.wait():
         details = [line for line in output.splitlines() if any(word in line for word in ("FAIL", "panicked", "Error:", "error:"))]
         raise RuntimeError(f"VM command exited {code}\n" + "\n".join(details[-12:]) + "\n" + output[-2400:])
     return output
 
 
-def commands(revision, arch):
-    source = subprocess.check_output(["git", "show", revision + ":.github/workflows/ci.yml"], cwd=HERE)
+def commands(revision, arch, *, source=None):
+    if source is None:
+        source = subprocess.check_output(["git", "show", revision + ":.github/workflows/ci.yml"], cwd=HERE)
     steps = yaml.safe_load(source)["jobs"]["linux"]["steps"]
     def step(prefix):
         matches = [s["run"] for s in steps if s.get("name", "").startswith(prefix.replace("ARCH", arch))]
@@ -75,16 +112,19 @@ def reference(sb):
     return {"tests": len(identities), "test_ids_sha256": digest(identities)}
 
 
-def prepare(app, templates, revision, arch):
-    get = commands(revision, arch)
+def prepare(app, templates, revision, arch, *, workflow=None, repo=None, owned=None):
+    get = commands(revision, arch, source=workflow)
+    remote = f"https://github.com/{repo}.git" if repo else "origin"
     started = time.monotonic()
     sb = vm(app, arch, modal.Image.from_id(templates[arch]["filesystem"]), "sleep", "infinity",
             _experimental_enable_snapshot=(arch == "x86_64"))
     try:
+        if owned:
+            owned.add(sb)
         devices(sb)
         head = run_guest(sb, SHELL + f"""
 git -c core.fsmonitor=false -c core.hooksPath=/dev/null update-index -q --really-refresh
-git fetch -q --depth 1 origin {revision}
+git -c credential.helper= fetch -q --depth 1 --no-tags {remote} {revision}
 git checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = {revision}
 mv "$HOME/rvisor-ci-target" target
@@ -102,6 +142,8 @@ export WARM_BUILD_CACHE=true
         return dict(snapshot=snap.object_id, revision=revision, inventory=inventory, prepare_s=time.monotonic()-started,
                     build_s=build_done-started, snapshot_s=time.monotonic()-build_done)
     finally:
+        if owned:
+            owned.remove(sb)
         sb.terminate()
 
 
@@ -145,7 +187,7 @@ def worker_groups(get):
     return groups
 
 
-def lane(app, arch, template, name, width, split_commands):
+def lane(app, arch, template, name, width, split_commands, get, owned=None):
     start = time.monotonic()
     snapshot = template["snapshot"]
     if snapshot.startswith("sn-"):
@@ -154,8 +196,9 @@ def lane(app, arch, template, name, width, split_commands):
         sb = vm(app, arch, modal.Image.from_id(snapshot), "sleep", "infinity")
     tests, gates = set(), {}
     try:
+        if owned:
+            owned.add(sb)
         devices(sb)
-        get = commands(template["revision"], arch)
         if name == "serial" or name.startswith("workspace-"):
             tests = workspace(sb, 1 if name == "serial" else int(name.split("-")[1]), width)
         # Keep the serial control in ci.yml order. The parallel lanes run the same gates.
@@ -171,18 +214,21 @@ def lane(app, arch, template, name, width, split_commands):
                 run_guest(sb, SHELL + "source .github/scripts/ci-linker.sh\nconfigure_ci_linker\n" + get(gate))
                 gates[gate] = time.monotonic()-then
     finally:
+        if owned:
+            owned.remove(sb)
         sb.terminate()
     return name, tests, gates, time.monotonic()-start
 
 
-def trial(app, arch, template, width, split_worker=False):
-    split_commands = worker_groups(commands(template["revision"], arch)) if split_worker and width > 1 else {}
+def trial(app, arch, template, width, split_worker=False, *, workflow=None, owned=None):
+    get = commands(template["revision"], arch, source=workflow)
+    split_commands = worker_groups(get) if split_worker and width > 1 else {}
     gate_lanes = ["control", *split_commands, "other"] if split_commands else list(GROUPS)
     names = ["serial"] if width == 1 else [f"workspace-{i+1}" for i in range(width)] + gate_lanes
     start = time.monotonic()
     covered, gates, times = set(), {}, {}
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
-        jobs = [pool.submit(lane, app, arch, template, name, width, split_commands) for name in names]
+        jobs = [pool.submit(lane, app, arch, template, name, width, split_commands, get, owned) for name in names]
         for future in as_completed(jobs):
             name, tests, gate_times, elapsed = future.result()
             if covered & tests or gates.keys() & gate_times.keys():
