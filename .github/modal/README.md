@@ -25,3 +25,15 @@ uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/warm.json
 ```
 
 The default uses memory on x86-64 and the compiled filesystem on Arm64. In three repeats, median build preparation took 13.5s from memory versus 47.3s from disk on x86-64. The Arm64 ranges overlapped, with medians of 18.7s and 17.8s. Use `--restore memory` or `--restore filesystem` to force one mode on both architectures. [Measurements and reproduction](BENCHMARKS.md) After seven days Modal expires the memory snapshot and the supervisor can use its paired 30-day filesystem snapshot. Refresh from current main to pick up new dependencies, toolchains and workspace artifacts. Each seed is built without a PR checkout, job credentials or a registered listener. [Modal snapshot semantics](https://modal.com/docs/guide/sandbox-snapshots)
+
+### Sharding an ordinary CI run
+
+From a trusted checkout with a compiled main cache, prepare a snapshot of the reviewed public revision and replay its full-workspace pull request workload. Each restore runs on a separate native VM. Only the controller needs a Modal session. The replay uses the gate commands from the requested revision. The required GitHub check jobs continue to use the supervisor above.
+
+```sh
+REVISION=$(git rev-parse HEAD)
+uv run .github/modal/shard_bench.py prepare --warm ~/.config/rvisor-ci/warm.json --templates ~/.config/rvisor-ci/shards.json --revision "$REVISION"
+uv run .github/modal/shard_bench.py run --templates ~/.config/rvisor-ci/shards.json --widths 1 4 8 16 --split-worker --repeats 2
+```
+
+Width 1 runs the workspace and end-to-end tests in workflow order on one VM per architecture. Larger widths partition workspace tests by identity and allocate six additional VMs to the integration gates when `--split-worker` is set. Every trial checks the executed tests against an independent unpartitioned inventory and verifies all integration gates completed. Output includes elapsed seconds by architecture and total elapsed seconds across its runners. The Arm filesystem template expires after four hours. [Sharding measurements](BENCHMARKS.md#sharding-from-a-built-revision)
