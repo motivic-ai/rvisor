@@ -12,13 +12,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rvisor_infra_log::JobState;
 use rvisor_protocol::{
     AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
-    TenantId, TerminateStatus,
+    RequestId, TenantId, TerminateStatus,
 };
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -258,12 +259,15 @@ struct TrackedReplica {
     stopping: bool,
 }
 
+const REPLICA_REQ_ID_DOMAIN: &[u8] = b"rvisor-fn-replica-slot-v1\0";
+
 #[derive(Clone, Debug)]
 struct StoredRevision {
     meta: FunctionRevision,
     replicas: Vec<TrackedReplica>,
     desired_replicas: u32,
     last_sample: Option<QueueSample>,
+    next_replica_slot: u64,
 }
 
 impl StoredRevision {
@@ -273,12 +277,14 @@ impl StoredRevision {
             replicas: Vec::new(),
             desired_replicas: 0,
             last_sample: None,
+            next_replica_slot: 0,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 struct FunctionPoolEntry {
+    generation: u64,
     current: FunctionPoolRecord,
     highest_revision: u64,
     revisions: BTreeMap<u64, StoredRevision>,
@@ -288,10 +294,17 @@ type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
 
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
-#[derive(Default)]
 pub struct FunctionPoolStore {
     records: RwLock<BTreeMap<(TenantId, String), FunctionPoolEntry>>,
     op_locks: Mutex<FunctionOpLockMap>,
+    slot_seed: RequestId,
+    next_pool_gen: AtomicU64,
+}
+
+impl Default for FunctionPoolStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for FunctionPoolStore {
@@ -306,7 +319,12 @@ impl fmt::Debug for FunctionPoolStore {
 impl FunctionPoolStore {
     /// Create an empty function pool store.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            records: RwLock::new(BTreeMap::new()),
+            op_locks: Mutex::new(BTreeMap::new()),
+            slot_seed: generate_request_id(),
+            next_pool_gen: AtomicU64::new(1),
+        }
     }
 
     /// Validate and insert a new function pool record for `(record.tenant_id, record.name)`.
@@ -350,6 +368,7 @@ impl FunctionPoolStore {
             created_at_unix_ms: record.created_at_unix_ms,
         };
         let entry = FunctionPoolEntry {
+            generation: self.next_pool_gen.fetch_add(1, Ordering::Relaxed),
             current: record,
             highest_revision: 1,
             revisions: BTreeMap::from([(1, StoredRevision::new(initial_rev))]),
@@ -458,7 +477,7 @@ impl FunctionPoolStore {
         if let Some(v) = patch.target_concurrency {
             candidate.target_concurrency = v;
             if patch.max_concurrency.is_none() {
-                candidate.max_concurrency = v;
+                candidate.max_concurrency = candidate.max_concurrency.max(v);
             }
         }
         if let Some(v) = patch.max_concurrency {
@@ -651,7 +670,30 @@ impl FunctionPoolStore {
         }
     }
 
-    fn append_revision_replica(
+    fn replica_request_id(
+        &self,
+        pool_gen: u64,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        slot: u64,
+    ) -> RequestId {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(REPLICA_REQ_ID_DOMAIN);
+        ctx.update(&self.slot_seed);
+        ctx.update(&pool_gen.to_le_bytes());
+        ctx.update(&tenant_id.to_le_bytes());
+        ctx.update(&(name.len() as u64).to_le_bytes());
+        ctx.update(name.as_bytes());
+        ctx.update(&revision.to_le_bytes());
+        ctx.update(&slot.to_le_bytes());
+        let digest = ctx.finish();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest.as_ref()[..16]);
+        out
+    }
+
+    fn record_created_replica(
         &self,
         tenant_id: TenantId,
         name: &str,
@@ -663,10 +705,29 @@ impl FunctionPoolStore {
             .get_mut(&(tenant_id, name.to_owned()))
             .and_then(|e| e.revisions.get_mut(&revision))
         {
-            rev.replicas.push(TrackedReplica {
-                job_id,
-                stopping: false,
-            });
+            if !rev.replicas.iter().any(|r| r.job_id == job_id) {
+                rev.replicas.push(TrackedReplica {
+                    job_id,
+                    stopping: false,
+                });
+            }
+            rev.next_replica_slot = rev.next_replica_slot.saturating_add(1);
+        }
+    }
+
+    fn set_revision_desired(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        desired_replicas: u32,
+    ) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev) = guard
+            .get_mut(&(tenant_id, name.to_owned()))
+            .and_then(|e| e.revisions.get_mut(&revision))
+        {
+            rev.desired_replicas = desired_replicas;
         }
     }
 
@@ -966,28 +1027,11 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
     let min_bound = if is_current { pool.min_replicas } else { 0 };
     let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
 
-    // Drop tracked replicas the log shows as exited.
-    let mut live: Vec<(TrackedReplica, Option<bool>)> =
-        Vec::with_capacity(stored_rev.replicas.len());
-    let mut pruned = false;
-    for rep in stored_rev.replicas {
-        let status = match state.backend.query_job(rep.job_id) {
-            Ok(st) => st,
-            Err(err) => return backend_unavailable_response(&err, true),
+    let mut live =
+        match refresh_live_replicas(state, tenant_id, name, revision, stored_rev.replicas) {
+            Ok(live) => live,
+            Err(resp) => return resp,
         };
-        if !status.found || status.state == JobState::Exited {
-            pruned = true;
-            continue;
-        }
-        let is_ready = status.ready || status.state == JobState::Running;
-        live.push((rep, Some(is_ready)));
-    }
-    if pruned {
-        let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
-        state
-            .functions
-            .set_revision_replicas(tenant_id, name, revision, kept);
-    }
 
     let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
 
@@ -997,24 +1041,17 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             Err(resp) => return resp,
         };
         let missing = clamped_desired - active_count;
-        for _ in 0..missing {
-            let now_ms = now_unix_ms();
-            let job_req = build_function_replica_create(pool, spec_digest, now_ms);
-            match submit_routed_create(state, job_req, now_ms) {
-                Ok(job_id) => {
-                    state
-                        .functions
-                        .append_revision_replica(tenant_id, name, revision, job_id);
-                    live.push((
-                        TrackedReplica {
-                            job_id,
-                            stopping: false,
-                        },
-                        Some(false),
-                    ));
-                }
-                Err(resp) => return resp,
-            }
+        if let Err(resp) = spawn_revision_replicas(
+            state,
+            pool,
+            entry.generation,
+            revision,
+            stored_rev.next_replica_slot,
+            spec_digest,
+            missing,
+            &mut live,
+        ) {
+            return resp;
         }
     } else if active_count > clamped_desired {
         let mut to_stop = active_count - clamped_desired;
@@ -1122,9 +1159,97 @@ fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpRe
     Ok(digest)
 }
 
+fn refresh_live_replicas(
+    state: &ApiState,
+    tenant_id: TenantId,
+    name: &str,
+    revision: u64,
+    replicas: Vec<TrackedReplica>,
+) -> Result<Vec<(TrackedReplica, Option<bool>)>, HttpResponse> {
+    let mut live: Vec<(TrackedReplica, Option<bool>)> = Vec::with_capacity(replicas.len());
+    let mut pruned = false;
+    for rep in replicas {
+        let status = state
+            .backend
+            .query_job(rep.job_id)
+            .map_err(|err| backend_unavailable_response(&err, true))?;
+        if !status.found || status.state == JobState::Exited {
+            pruned = true;
+            continue;
+        }
+        let is_ready = status.ready || status.state == JobState::Running;
+        live.push((rep, Some(is_ready)));
+    }
+    if pruned {
+        let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
+        state
+            .functions
+            .set_revision_replicas(tenant_id, name, revision, kept);
+    }
+    Ok(live)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_revision_replicas(
+    state: &ApiState,
+    pool: &FunctionPoolRecord,
+    pool_gen: u64,
+    revision: u64,
+    mut next_slot: u64,
+    spec_digest: Digest,
+    count: u32,
+    live: &mut Vec<(TrackedReplica, Option<bool>)>,
+) -> Result<(), HttpResponse> {
+    let auth = if pool.tenant_id == OPERATOR_TENANT_ID {
+        AuthIdentity::Admin
+    } else {
+        AuthIdentity::Tenant(pool.tenant_id)
+    };
+    for _ in 0..count {
+        let now_ms = now_unix_ms();
+        let request_id = state.functions.replica_request_id(
+            pool_gen,
+            pool.tenant_id,
+            &pool.name,
+            revision,
+            next_slot,
+        );
+        let job_req = build_function_replica_create(pool, spec_digest, request_id, now_ms);
+        let res = submit_routed_create(
+            state,
+            auth,
+            job_req,
+            now_ms,
+            true,
+            None,
+            spec_digest,
+            |_, _, _, _, _| Ok(()),
+        )?;
+        let job_id = res.outcome.job_id;
+        state
+            .functions
+            .record_created_replica(pool.tenant_id, &pool.name, revision, job_id);
+        next_slot = next_slot.saturating_add(1);
+        if !live.iter().any(|(r, _)| r.job_id == job_id) {
+            let is_ready = res
+                .verified_dedup_status
+                .is_some_and(|st| st.ready || st.state == JobState::Running);
+            live.push((
+                TrackedReplica {
+                    job_id,
+                    stopping: false,
+                },
+                Some(is_ready),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_function_replica_create(
     pool: &FunctionPoolRecord,
     spec_digest: Digest,
+    request_id: RequestId,
     now_ms: u64,
 ) -> JobCreateRequest {
     let preemption_outcome = match pool.runtime {
@@ -1143,7 +1268,7 @@ fn build_function_replica_create(
         runtime: pool.runtime,
         shape_class: pool.shape_class,
         tenant_id: pool.tenant_id,
-        request_id: generate_request_id(),
+        request_id,
         manifest_digest: [0u8; 32],
         spec_digest,
         cpu_millis: pool.cpu_millis,
@@ -1405,6 +1530,9 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.queue_age_target_ms = Some(n);
     }
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
     match state.functions.create_entry(rec) {
         Ok(created) => HttpResponse::json(201, "Created", &entry_to_json(&created)),
@@ -1671,6 +1799,9 @@ fn handle_patch_function(
         }
     }
 
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
     match state.functions.update_entry(tenant_id, name, patch) {
         Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
         Err(err) => map_store_error(err),
@@ -1700,10 +1831,57 @@ fn handle_rollback_function(
         return bad_request("`revision` must be >= 1");
     }
 
-    match state.functions.rollback_entry(tenant_id, name, revision) {
-        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
-        Err(err) => map_store_error(err),
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let updated = match state.functions.rollback_entry(tenant_id, name, revision) {
+        Ok(entry) => entry,
+        Err(err) => return map_store_error(err),
+    };
+
+    // Restore min_replicas immediately when rolling back a runnable revision so a preceding
+    // scale-to-0 cannot leave the newly-current revision below its floor.
+    if updated.current.min_replicas > 0
+        && let Some(stored_rev) = updated.revisions.get(&revision)
+        && let Ok(spec_digest) = resolve_revision_spec_digest(&stored_rev.meta)
+    {
+        let mut live = match refresh_live_replicas(
+            state,
+            tenant_id,
+            name,
+            revision,
+            stored_rev.replicas.clone(),
+        ) {
+            Ok(live) => live,
+            Err(resp) => return resp,
+        };
+        let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+        if updated.current.min_replicas > active_count {
+            let missing = updated.current.min_replicas - active_count;
+            if let Err(resp) = spawn_revision_replicas(
+                state,
+                &updated.current,
+                updated.generation,
+                revision,
+                stored_rev.next_replica_slot,
+                spec_digest,
+                missing,
+                &mut live,
+            ) {
+                return resp;
+            }
+        }
+        if stored_rev.desired_replicas < updated.current.min_replicas {
+            state.functions.set_revision_desired(
+                tenant_id,
+                name,
+                revision,
+                updated.current.min_replicas,
+            );
+        }
     }
+
+    HttpResponse::json(200, "OK", &entry_to_json(&updated))
 }
 
 fn handle_retire_revision(
@@ -2224,5 +2402,20 @@ mod tests {
             store.revisions(1, "infer").unwrap().len(),
             MAX_FUNCTION_REVISIONS
         );
+    }
+
+    #[test]
+    fn replica_request_id_is_stable_per_slot_and_unique_per_store() {
+        let store_a = FunctionPoolStore::new();
+        let store_b = FunctionPoolStore::new();
+
+        let id0 = store_a.replica_request_id(1, 7, "infer", 1, 0);
+        assert_eq!(id0, store_a.replica_request_id(1, 7, "infer", 1, 0));
+        assert_ne!(id0, store_a.replica_request_id(1, 7, "infer", 1, 1));
+        assert_ne!(id0, store_a.replica_request_id(1, 7, "infer", 2, 0));
+        assert_ne!(id0, store_a.replica_request_id(1, 8, "infer", 1, 0));
+        assert_ne!(id0, store_a.replica_request_id(1, 7, "other", 1, 0));
+        assert_ne!(id0, store_a.replica_request_id(2, 7, "infer", 1, 0));
+        assert_ne!(id0, store_b.replica_request_id(1, 7, "infer", 1, 0));
     }
 }

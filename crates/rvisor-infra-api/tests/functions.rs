@@ -3,18 +3,21 @@
 //! Integration tests for `/v1/functions*` pool CRUD and `GET /v1/internal/functions`
 //! admin discovery (Roadmap Step 4; Part of #216 / #210 / #538).
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
-use rvisor_infra_log::rpc::WorkerSummary;
-use rvisor_infra_log::{ReadyReport, ShardLog, SharedShardLog};
+use rvisor_infra_log::rpc::{
+    ControlMessage, RpcError, WorkerSummary, read_control_frame, write_control_frame,
+};
+use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, JobKind, JobRuntime, JobTier,
     LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
@@ -1097,9 +1100,15 @@ fn revision_subroutes_methods_validation_auth_and_admin_tenant() {
     assert!(del_body.contains(r#""revision":2"#), "body={del_body}");
 }
 
+struct TerminateGate {
+    arrived: mpsc::Sender<JobId>,
+    release: mpsc::Receiver<()>,
+}
+
 struct MockTerminateWorker {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<TerminateRequest>>>,
+    gates: Arc<Mutex<VecDeque<TerminateGate>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -1111,9 +1120,11 @@ impl MockTerminateWorker {
         listener.set_nonblocking(true).unwrap();
 
         let received = Arc::new(Mutex::new(Vec::new()));
+        let gates: Arc<Mutex<VecDeque<TerminateGate>>> = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let recv_c = Arc::clone(&received);
+        let gates_c = Arc::clone(&gates);
         let stop_c = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
@@ -1140,6 +1151,11 @@ impl MockTerminateWorker {
                             WorkerMessage::decode_frame(&full).expect("decode worker msg");
                         if let WorkerMessage::TerminateRequest(req) = msg {
                             recv_c.lock().unwrap().push(req);
+                            let gate = gates_c.lock().unwrap().pop_front();
+                            if let Some(gate) = gate {
+                                let _ = gate.arrived.send(req.job_id);
+                                let _ = gate.release.recv();
+                            }
                             let reply = WorkerMessage::TerminateResponse(TerminateResponse {
                                 job_id: req.job_id,
                                 status: TerminateStatus::Delivered,
@@ -1161,9 +1177,20 @@ impl MockTerminateWorker {
         Self {
             addr,
             received,
+            gates,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn hold_next_terminate(&self) -> (mpsc::Receiver<JobId>, mpsc::Sender<()>) {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        self.gates.lock().unwrap().push_back(TerminateGate {
+            arrived: arrived_tx,
+            release: release_rx,
+        });
+        (arrived_rx, release_tx)
     }
 
     fn take_received(&self) -> Vec<TerminateRequest> {
@@ -1174,6 +1201,7 @@ impl MockTerminateWorker {
 impl Drop for MockTerminateWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.gates.lock().unwrap().clear();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1951,4 +1979,569 @@ fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
     );
     assert_eq!(st, 501, "body={body}");
     assert!(body.contains("JobKind::Function"), "body={body}");
+}
+
+fn send_notify_written(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&str>,
+    written: mpsc::Sender<()>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to API");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let auth_hdr = auth.map_or(String::new(), |a| format!("Authorization: Bearer {a}\r\n"));
+    let body_str = body.unwrap_or("");
+    let ct_hdr = if body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}{ct_hdr}\
+         Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let _ = written.send(());
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let status = resp
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("numeric status");
+    let (_, resp_body) = resp.split_once("\r\n\r\n").unwrap_or(("", ""));
+    (status, resp_body.to_owned())
+}
+
+fn status_revision_item(body: &str, revision: u64) -> &str {
+    let trimmed = body.trim();
+    let prefix = r#""revisions":["#;
+    let start = trimmed.find(prefix).expect("revisions array") + prefix.len();
+    let arr = trimmed[start..]
+        .strip_suffix("]}")
+        .expect("revisions suffix");
+    let needle = format!(r#""revision":{revision}"#);
+    arr.split("},{")
+        .find(|item| item.contains(&needle))
+        .unwrap_or_else(|| panic!("missing revision {revision} in {body}"))
+}
+
+fn extract_u64_field(item: &str, key: &str) -> u64 {
+    let needle = format!(r#""{key}":"#);
+    let rest = item
+        .split_once(&needle)
+        .unwrap_or_else(|| panic!("missing `{key}` in {item}"))
+        .1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("non-numeric `{key}` in {item}"))
+}
+
+#[test]
+fn rollback_racing_retire_waits_for_retire_and_sees_404() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"race-retire","spec_digest":"{SPEC_HEX_A}","queue_object_id":911,"min_replicas":1,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    assert_eq!(h.scale(1, "race-retire", 1, 2).0, 200);
+    for j in h.log.list_jobs() {
+        h.place_and_ready(j.job_id);
+    }
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/race-retire",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":912}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    let (arrived1, release1) = h.worker.hold_next_terminate();
+    let (arrived2, release2) = h.worker.hold_next_terminate();
+
+    let key_retire = h.key_a.clone();
+    let retire_handle = thread::spawn(move || {
+        send(
+            addr,
+            "DELETE",
+            "/v1/functions/race-retire/revisions/1",
+            Some(&key_retire),
+            None,
+        )
+    });
+
+    // Retire holds the function lock while blocked on the first terminate reply.
+    arrived1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("retire reached first terminate");
+
+    let (rb_sent_tx, rb_sent_rx) = mpsc::channel();
+    let (rb_done_tx, rb_done_rx) = mpsc::channel();
+    let key_rb = h.key_a.clone();
+    let rollback_handle = thread::spawn(move || {
+        let res = send_notify_written(
+            addr,
+            "POST",
+            "/v1/functions/race-retire/rollback",
+            Some(&key_rb),
+            Some(r#"{"revision":1}"#),
+            rb_sent_tx,
+        );
+        let _ = rb_done_tx.send(res);
+    });
+
+    rb_sent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rollback request written");
+    release1.send(()).expect("release first terminate");
+
+    arrived2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("retire reached second terminate");
+    assert!(
+        rb_done_rx.try_recv().is_err(),
+        "rollback must block until retire finishes"
+    );
+    release2.send(()).expect("release second terminate");
+
+    let (retire_st, retire_body) = retire_handle.join().expect("retire thread");
+    rollback_handle.join().expect("rollback thread");
+    let (rb_st, rb_body) = rb_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rollback result");
+
+    assert_eq!(retire_st, 200, "retire body={retire_body}");
+    assert_eq!(rb_st, 404, "rollback body={rb_body}");
+
+    let (st, fn_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/race-retire",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={fn_body}");
+    assert!(fn_body.contains(r#""revision":2"#), "body={fn_body}");
+    assert!(
+        !fn_body.contains(r#""queue_object_id":911"#),
+        "rev 1 must be retired: {fn_body}"
+    );
+}
+
+#[test]
+fn scale_to_zero_racing_rollback_never_leaves_current_below_min_replicas() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"race-scale","spec_digest":"{SPEC_HEX_A}","queue_object_id":921,"min_replicas":2,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    assert_eq!(h.scale(1, "race-scale", 1, 2).0, 200);
+    for j in h.log.list_jobs() {
+        h.place_and_ready(j.job_id);
+    }
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/race-scale",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":922}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    let (arrived1, release1) = h.worker.hold_next_terminate();
+    let (arrived2, release2) = h.worker.hold_next_terminate();
+
+    let scale_handle = thread::spawn(move || {
+        let body = r#"{"tenant_id":1,"name":"race-scale","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1700000000500}}"#;
+        send(
+            addr,
+            "POST",
+            "/v1/internal/functions/scale",
+            Some(ADMIN_KEY),
+            Some(body),
+        )
+    });
+
+    arrived1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scale reached first terminate");
+
+    let (rb_sent_tx, rb_sent_rx) = mpsc::channel();
+    let (rb_done_tx, rb_done_rx) = mpsc::channel();
+    let key_rb = h.key_a.clone();
+    let rollback_handle = thread::spawn(move || {
+        let res = send_notify_written(
+            addr,
+            "POST",
+            "/v1/functions/race-scale/rollback",
+            Some(&key_rb),
+            Some(r#"{"revision":1}"#),
+            rb_sent_tx,
+        );
+        let _ = rb_done_tx.send(res);
+    });
+
+    rb_sent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rollback request written");
+    release1.send(()).expect("release first terminate");
+
+    arrived2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("scale reached second terminate");
+    assert!(
+        rb_done_rx.try_recv().is_err(),
+        "rollback must block until scale finishes"
+    );
+    release2.send(()).expect("release second terminate");
+
+    let (scale_st, scale_body) = scale_handle.join().expect("scale thread");
+    rollback_handle.join().expect("rollback thread");
+    let (rb_st, rb_body) = rb_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rollback result");
+
+    assert_eq!(scale_st, 200, "scale body={scale_body}");
+    assert_eq!(rb_st, 200, "rollback body={rb_body}");
+
+    // Immediately after both calls return (with no follow-up scale post), rev 1 is current
+    // and holds at least min_replicas active replicas.
+    let (st, status_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/race-scale/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_body}");
+    let rev1 = status_revision_item(&status_body, 1);
+    assert!(rev1.contains(r#""current":true"#), "rev1={rev1}");
+    let desired = extract_u64_field(rev1, "desired");
+    let starting = extract_u64_field(rev1, "starting");
+    let ready = extract_u64_field(rev1, "ready");
+    assert!(desired >= 2, "desired below min_replicas: {rev1}");
+    assert!(
+        starting + ready >= 2,
+        "active replicas below min_replicas immediately after race: {rev1}"
+    );
+}
+
+#[test]
+fn patch_target_concurrency_preserves_higher_max_concurrency() {
+    let (api, key_a, _) = start_api();
+    let addr = api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"conc","spec_digest":"{SPEC_HEX_A}","queue_object_id":931,"target_concurrency":2,"max_concurrency":10}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(body.contains(r#""target_concurrency":2"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":10"#), "body={body}");
+
+    // Raising target without naming max_concurrency keeps the higher stored maximum.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/conc",
+        Some(&key_a),
+        Some(r#"{"target_concurrency":4}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""target_concurrency":4"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":10"#), "body={body}");
+
+    // Raising target above stored maximum lifts maximum to the new target.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/conc",
+        Some(&key_a),
+        Some(r#"{"target_concurrency":12}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""target_concurrency":12"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":12"#), "body={body}");
+
+    // Naming max_concurrency below target is refused with 400.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/conc",
+        Some(&key_a),
+        Some(r#"{"target_concurrency":4,"max_concurrency":3}"#),
+    );
+    assert_eq!(st, 400, "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/conc",
+        Some(&key_a),
+        Some(r#"{"target_concurrency":4}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""max_concurrency":12"#), "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/conc",
+        Some(&key_a),
+        Some(r#"{"max_concurrency":3}"#),
+    );
+    assert_eq!(st, 400, "body={body}");
+}
+
+struct DropCreateReplyProxy {
+    addr: SocketAddr,
+    drop_create_reply: Arc<AtomicBool>,
+    dropped_replies: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DropCreateReplyProxy {
+    fn start(upstream: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind log proxy");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_create_reply = Arc::new(AtomicBool::new(false));
+        let dropped_replies = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let drop_bg = Arc::clone(&drop_create_reply);
+        let count_bg = Arc::clone(&dropped_replies);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let drop_c = Arc::clone(&drop_bg);
+                        let count_c = Arc::clone(&count_bg);
+                        let stop_c = Arc::clone(&stop_bg);
+                        conns.push(thread::spawn(move || {
+                            let Ok(mut up) = TcpStream::connect(upstream) else {
+                                return;
+                            };
+                            let _ = client.set_nodelay(true);
+                            let _ = up.set_nodelay(true);
+                            let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = up.set_read_timeout(Some(Duration::from_secs(5)));
+                            while !stop_c.load(Ordering::Acquire) {
+                                let (hdr, msg) = match read_control_frame(&mut client) {
+                                    Ok(pair) => pair,
+                                    Err(RpcError::Io(e))
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                };
+                                let is_create = matches!(msg, ControlMessage::AppendCreate { .. });
+                                if write_control_frame(&mut up, hdr.correlation_id, &msg).is_err() {
+                                    break;
+                                }
+                                let Ok((rhdr, reply)) = read_control_frame(&mut up) else {
+                                    break;
+                                };
+                                if is_create && drop_c.load(Ordering::Acquire) {
+                                    count_c.fetch_add(1, Ordering::AcqRel);
+                                    break;
+                                }
+                                if write_control_frame(&mut client, rhdr.correlation_id, &reply)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        Self {
+            addr,
+            drop_create_reply,
+            dropped_replies,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for DropCreateReplyProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = DropCreateReplyProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"retry-slot","spec_digest":"{SPEC_HEX_A}","queue_object_id":941,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let scale_one = r#"{"tenant_id":1,"name":"retry-slot","revision":1,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000001000}}"#;
+
+    // Intercept AppendCreate: the log commits the job, then the proxy drops the reply.
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, err_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 503, "expected ambiguous backend failure: {err_body}");
+    assert!(proxy.dropped_replies.load(Ordering::Acquire) >= 1);
+    assert_eq!(log.list_jobs().len(), 1, "log applied the first create");
+    let committed_job_id = log.list_jobs()[0].job_id;
+
+    let (st, status_before) = send(
+        addr,
+        "GET",
+        "/v1/functions/retry-slot/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_before}");
+    let rev1_before = status_revision_item(&status_before, 1);
+    assert_eq!(extract_u64_field(rev1_before, "starting"), 0);
+    assert_eq!(extract_u64_field(rev1_before, "ready"), 0);
+
+    // Repeat succeeds with the same slot request id, deduplicating to the existing job.
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, ok_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 200, "retry body={ok_body}");
+    assert!(ok_body.contains(r#""starting":1"#), "retry body={ok_body}");
+    assert_eq!(
+        log.list_jobs().len(),
+        1,
+        "retry must reuse the already-committed job, not create a duplicate"
+    );
+
+    // Confirm the tracked replica is that exact job by marking it ready in the log.
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(committed_job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+    )
+    .expect("append placement");
+    log.report_ready(ReadyReport {
+        job_id: committed_job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: "unix:///tmp/fn-retry-0-1.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    let (st, status_after) = send(
+        addr,
+        "GET",
+        "/v1/functions/retry-slot/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_after}");
+    let rev1_after = status_revision_item(&status_after, 1);
+    assert_eq!(extract_u64_field(rev1_after, "starting"), 0);
+    assert_eq!(extract_u64_field(rev1_after, "ready"), 1);
+
+    // Scaling to 2 advances to the next slot and creates one new job.
+    let scale_two = r#"{"tenant_id":1,"name":"retry-slot","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000002000}}"#;
+    let (st, two_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_two),
+    );
+    assert_eq!(st, 200, "scale_two body={two_body}");
+    assert_eq!(log.list_jobs().len(), 2);
 }
