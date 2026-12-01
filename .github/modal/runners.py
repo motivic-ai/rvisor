@@ -79,10 +79,14 @@ def prepare(args, app):
             images[arch] = sb.snapshot_filesystem(timeout=180, ttl=30 * 86400).object_id
         finally:
             sb.terminate()
-    args.images.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=args.images.parent, delete=False) as out:
+    write_manifest(args.images, images)
+
+
+def write_manifest(path, images):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
         json.dump(images, out)
-    Path(out.name).replace(args.images)
+    Path(out.name).replace(path)
 
 
 def register(repo, name, label):
@@ -98,17 +102,28 @@ def register(repo, name, label):
     })
 
 
-def provision(repo, app, images, job, arch, label):
+def provision(repo, app, images, job, arch, label, use_memory=False):
     # Only the single-use registration is sent to the guest.
     name = f"rvisor-modal-{job['id']}"
     runner_id = None
+    restored_memory = False
     if job["status"] == "in_progress":
         # Recover if the supervisor disconnected between registration and worker release.
         sb = modal.Sandbox.from_name(app.name, name)
         runner_id = job["runner_id"]
     else:
         try:
-            sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
+            template = images[arch]
+            if use_memory and isinstance(template, dict):
+                try:
+                    snapshot = modal.SandboxSnapshot.from_id(template["memory"])
+                    sb = modal.Sandbox._experimental_from_snapshot(snapshot, name=name)
+                    restored_memory = True
+                except modal.exception.NotFoundError:
+                    print(f"Memory snapshot for {arch} expired, using its filesystem snapshot", flush=True)
+            if not restored_memory:
+                image = template["filesystem"] if isinstance(template, dict) else template
+                sb = vm(app, arch, modal.Image.from_id(image), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
         except modal.exception.AlreadyExistsError:
             return  # Once assigned, the next poll can reattach to the existing VM.
     vm_exited = False
@@ -116,7 +131,15 @@ def provision(repo, app, images, job, arch, label):
         if runner_id is None:
             config = register(repo, name, label)
             runner_id = config["runner"]["id"]
-            send(sb.stdin, config["encoded_jit_config"] + "\n")
+            if restored_memory:
+                # Root-owned FIFO exists only in this fork before a job is assigned.
+                handoff = sb.exec("sh", "-ec", 'umask 077; printf "%s" "$1" > /run/rvisor-ci-boot/start; '
+                                  'exec cat > /run/rvisor-ci-boot/jit', "sh", (HERE / "start.sh").read_text())
+                send(handoff.stdin, config["encoded_jit_config"] + "\n")
+                if handoff.wait():
+                    raise RuntimeError(f"could not deliver the JIT registration to job {job['id']}")
+            else:
+                send(sb.stdin, config["encoded_jit_config"] + "\n")
         print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
         started = time.monotonic()
         assigned = False
@@ -228,8 +251,15 @@ def queued(repo, run_id, workflow_id):
 
 def serve(args, app):
     images = json.loads(args.images.read_text())
-    if set(images) != set(ARCHES) or not all(re.fullmatch(r"im-[A-Za-z0-9]+", v) for v in images.values()):
-        raise ValueError("expected one Modal image ID per native architecture")
+    if set(images) != set(ARCHES):
+        raise ValueError("expected one runner template per native architecture")
+    for template in images.values():
+        if isinstance(template, str) and re.fullmatch(r"im-[A-Za-z0-9]+", template):
+            continue
+        if not (isinstance(template, dict) and re.fullmatch(r"im-[A-Za-z0-9]+", template.get("filesystem", ""))
+                and re.fullmatch(r"sn-[A-Za-z0-9]+", template.get("memory", ""))
+                and re.fullmatch("[0-9a-f]{40}", template.get("base", ""))):
+            raise ValueError("invalid runner snapshot manifest")
     workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
         active = {}
@@ -266,7 +296,7 @@ def serve(args, app):
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
                 if job["id"] not in active and len(active) < args.max_runners:
-                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label)
+                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, args.memory)
             time.sleep(10)
 
 
@@ -274,6 +304,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["prepare", "serve"])
     p.add_argument("--images", required=True, type=Path)
+    p.add_argument("--memory", action="store_true", help="resume warm templates from memory when available")
     p.add_argument("--app", default="rvisor-ci-runners")
     p.add_argument("--repo", default="motivic-ai/rvisor")
     p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")

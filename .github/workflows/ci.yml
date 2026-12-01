@@ -76,6 +76,16 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Restore the Modal build cache after checkout
+        id: modal-cache
+        if: startsWith(runner.name, 'rvisor-modal-')
+        run: |
+          if [[ -d "$HOME/rvisor-ci-target" && ! -e target && ! -L target ]]; then
+            mv "$HOME/rvisor-ci-target" target
+            echo "Using compiled artifacts from $(cat "$HOME/rvisor-ci-base")"
+            echo "warm=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Read pinned Rust toolchain from rust-toolchain.toml
         id: toolchain
         run: |
@@ -127,7 +137,7 @@ jobs:
           fi
 
       - name: Restore compiled dependencies (saved by runs on main)
-        if: steps.plan.outputs.check != 'false'
+        if: steps.plan.outputs.check != 'false' && steps.modal-cache.outputs.warm != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ startsWith(runner.name, 'rvisor-modal-') && 'ci-modal-debug0' || 'ci-debug0' }}
