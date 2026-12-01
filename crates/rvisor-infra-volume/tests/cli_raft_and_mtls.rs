@@ -1367,12 +1367,75 @@ fn cli_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
     let g1_client_tls = build_mtls_client_config(
         Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
         TrustBundleStore::new((*g1_bundle).clone()),
-        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+        PeerPolicy::exact(server_id.clone()),
     )
     .unwrap();
 
     let (cert_path, key_path, bundle_path) =
         write_leaf_pem_files(dir.path(), "server", &server_leaf_g1, &authority);
+
+    // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
+    let direct_mat =
+        load_svid_from_pem_files(&cert_path, &key_path, &bundle_path, TRUST_DOMAIN).unwrap();
+    assert!(
+        direct_mat
+            .spawn_pem_reloader(
+                cert_path.clone(),
+                key_path.clone(),
+                bundle_path.clone(),
+                Duration::ZERO,
+            )
+            .is_err(),
+        "Duration::ZERO reload interval must fail closed"
+    );
+    let wrong_leaf_check = authority
+        .issue_leaf(&wrong_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (wc, wk, wb) =
+        write_leaf_pem_files(dir.path(), "wrong-check", &wrong_leaf_check, &authority);
+    assert!(
+        direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
+        "reload_from_pem_files must reject changed SPIFFE identity"
+    );
+
+    // Regression: rotation occurring between `load_svid_from_pem_files` and `spawn_pem_reloader`
+    // must still be picked up on the first poll tick (never masked by a premature fingerprint).
+    {
+        let mut race_auth = new_authority(now);
+        let race_leaf_g1 = race_auth
+            .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let (rc, rk, rb) =
+            write_leaf_pem_files(dir.path(), "race-check", &race_leaf_g1, &race_auth);
+        let race_mat = load_svid_from_pem_files(&rc, &rk, &rb, TRUST_DOMAIN).unwrap();
+        let g1_anchor_der = race_mat.trust_bundle.current().anchors()[0].raw_der.clone();
+
+        // Rotate on disk BEFORE spawning the reloader.
+        race_auth
+            .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+            .unwrap();
+        let race_leaf_g2 = race_auth
+            .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        race_auth.retire_previous_root();
+        let _ = write_leaf_pem_files(dir.path(), "race-check", &race_leaf_g2, &race_auth);
+
+        let _reloader = race_mat
+            .spawn_pem_reloader(rc, rk, rb, Duration::from_millis(15))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let cur = race_mat.trust_bundle.current();
+            if cur.anchors().len() == 1 && cur.anchors()[0].raw_der != g1_anchor_der {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rotation before spawn_pem_reloader was lost"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
     let blob_dir = dir.path().join("blobs");
     let state_dir = dir.path().join("state");
     let addr_file = dir.path().join("client.addr");
@@ -1493,7 +1556,7 @@ fn cli_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
     let g2_client_tls = build_mtls_client_config(
         Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
         TrustBundleStore::new((*g2_bundle).clone()),
-        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+        PeerPolicy::exact(server_id),
     )
     .unwrap();
 

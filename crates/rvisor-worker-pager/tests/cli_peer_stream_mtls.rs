@@ -19,7 +19,7 @@ use rvisor_infra_svid::{
     TwoLoopAuthority, build_mtls_client_config, now_unix_secs,
 };
 use rvisor_worker_pager::peer::{PeerStreamClient, PeerTransferToken};
-use rvisor_worker_pager::{PagerError, build_peer_stream_mtls_configs};
+use rvisor_worker_pager::{PagerError, build_peer_stream_mtls_configs, load_svid_from_pem_files};
 
 const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION: &str = "us-east-1";
@@ -413,16 +413,38 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
         .iter()
         .map(|a| a.raw_der.clone())
         .collect();
-    let (_, g1_client_tls) = build_peer_stream_mtls_configs(
+    let g1_client_tls = build_mtls_client_config(
         Arc::new(RotatingSvidStore::new(&cli_leaf_g1).unwrap()),
         TrustBundleStore::new((*g1_bundle).clone()),
-        TRUST_DOMAIN,
-        REGION,
+        PeerPolicy::exact(server_worker_id.clone()),
     )
     .expect("build G1 client TLS");
 
     let (cert_pem, key_pem, bundle_pem) =
         write_svid_pems(&dir.0, "pager", &srv_leaf_g1, &g1_bundle_ders);
+
+    // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
+    let direct_mat =
+        load_svid_from_pem_files(&cert_pem, &key_pem, &bundle_pem, TRUST_DOMAIN).unwrap();
+    assert!(
+        direct_mat
+            .spawn_pem_reloader(
+                cert_pem.clone(),
+                key_pem.clone(),
+                bundle_pem.clone(),
+                Duration::ZERO,
+            )
+            .is_err(),
+        "Duration::ZERO reload interval must fail closed"
+    );
+    let wrong_leaf_check = authority
+        .issue_leaf(&wrong_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (wc, wk, wb) = write_svid_pems(&dir.0, "wrong-check", &wrong_leaf_check, &g1_bundle_ders);
+    assert!(
+        direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
+        "reload_from_pem_files must reject changed SPIFFE identity"
+    );
     let cache_dir = dir.join("cache");
     let peer_addr_file = dir.join("peer.addr");
 
@@ -537,11 +559,10 @@ fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_ro
         .iter()
         .map(|a| a.raw_der.clone())
         .collect();
-    let (_, g2_client_tls) = build_peer_stream_mtls_configs(
+    let g2_client_tls = build_mtls_client_config(
         Arc::new(RotatingSvidStore::new(&cli_leaf_g2).unwrap()),
         TrustBundleStore::new((*g2_bundle).clone()),
-        TRUST_DOMAIN,
-        REGION,
+        PeerPolicy::exact(server_worker_id),
     )
     .expect("build G2 client TLS");
     let g2_client = PeerStreamClient::new(peer_addr)

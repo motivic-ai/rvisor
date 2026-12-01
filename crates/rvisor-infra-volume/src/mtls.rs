@@ -163,17 +163,6 @@ fn parse_svid_pem_bytes(
     Ok((leaf, trust_bundle_val))
 }
 
-fn read_pem_fingerprint(
-    cert_chain_path: &Path,
-    key_path: &Path,
-    trust_bundle_path: &Path,
-) -> Option<[BlobId; 3]> {
-    let cert = fs::read(cert_chain_path).ok()?;
-    let key = fs::read(key_path).ok()?;
-    let bundle = fs::read(trust_bundle_path).ok()?;
-    Some([hash_data(&cert), hash_data(&key), hash_data(&bundle)])
-}
-
 impl VolumeSvidPemMaterial {
     /// Re-read and validate the PEM certificate chain, private key, and trust bundle from disk,
     /// atomically swapping [`Self::trust_bundle`] and [`Self::resolver`] without restarting any
@@ -233,7 +222,10 @@ impl VolumeSvidPemMaterial {
         let expected_svid_id = self.svid_id.clone();
         let resolver = Arc::clone(&self.resolver);
         let trust_bundle = self.trust_bundle.clone();
-        let mut last_fp = read_pem_fingerprint(&cert_chain_path, &key_path, &trust_bundle_path);
+        // Start with `None` rather than re-reading disk here so a rotation that lands between
+        // `load_svid_from_pem_files` and `spawn_pem_reloader` is never masked by a premature
+        // fingerprint; the first poll caches the verified `[BlobId; 3]` for all subsequent ticks.
+        let mut last_fp: Option<[BlobId; 3]> = None;
         let mut last_err: Option<String> = None;
 
         SvidRotationWorker::spawn(interval, move || {

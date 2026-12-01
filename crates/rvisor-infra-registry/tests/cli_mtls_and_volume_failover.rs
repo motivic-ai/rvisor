@@ -911,6 +911,29 @@ fn cli_registry_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotati
 
     let (cert_path, key_path, bundle_path) =
         write_svid_pems(dir.path(), "reg", &reg_leaf_g1, &authority);
+
+    // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
+    let direct_mat =
+        load_svid_from_pem_files(&cert_path, &key_path, &bundle_path, TRUST_DOMAIN).unwrap();
+    assert!(
+        direct_mat
+            .spawn_pem_reloader(
+                cert_path.clone(),
+                key_path.clone(),
+                bundle_path.clone(),
+                Duration::ZERO,
+            )
+            .is_err(),
+        "Duration::ZERO reload interval must fail closed"
+    );
+    let wrong_leaf_check = authority
+        .issue_leaf(&wrong_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (wc, wk, wb) = write_svid_pems(dir.path(), "wrong-check", &wrong_leaf_check, &authority);
+    assert!(
+        direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
+        "reload_from_pem_files must reject changed SPIFFE identity"
+    );
     let blob_dir = dir.join("blobs");
     let state_dir = dir.join("state");
     let addr_file = dir.join("reg.addr");
