@@ -1354,6 +1354,7 @@ fn run_rvisor_control_socket(
             argv,
             env,
             tty: false,
+            options: Default::default(),
         };
         let (spec_blob, _) = store
             .put_cold_boot_spec(&spec)
