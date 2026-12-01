@@ -8,6 +8,7 @@
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
 pub mod build;
+pub mod context_upload;
 pub mod delta;
 pub mod dockerfile;
 pub mod error;
@@ -29,6 +30,13 @@ pub use build::{
     MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_WORKDIR_BYTES, MIN_BUILD_INDEX_VERSION,
     STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key, ingest_build_context,
     ingest_build_context_with_ignore,
+};
+pub use context_upload::{
+    CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
+    CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
+    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
+    commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
+    listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
 };
 pub use delta::{
     DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,

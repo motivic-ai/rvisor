@@ -1267,18 +1267,27 @@ impl<R: Read> Read for MaybeGzipReader<R> {
 // Mutable Filesystem Tree State (Multi-Layer OCI Semantics)
 // ---------------------------------------------------------------------------
 
-const ROOT_NODE_IDX: usize = 0;
+pub(crate) const ROOT_NODE_IDX: usize = 0;
 
+#[derive(Clone)]
 pub(crate) enum FileContent {
     InMemory(Vec<u8>),
-    Stored { size: u64, slices: Vec<BlobSlice> },
+    Stored {
+        size: u64,
+        slices: Vec<BlobSlice>,
+    },
+    /// Whole file already stored as a single `BlobClass::Data` blob in the store.
+    DataBlob {
+        size: u64,
+        blob_id: BlobId,
+    },
 }
 
 impl FileContent {
     fn size(&self) -> u64 {
         match self {
             Self::InMemory(bytes) => bytes.len() as u64,
-            Self::Stored { size, .. } => *size,
+            Self::Stored { size, .. } | Self::DataBlob { size, .. } => *size,
         }
     }
 }
@@ -1868,6 +1877,8 @@ impl TreeState {
             vec![Vec::new(); ordered_nodes.len()];
         let mut small_dedupe: HashMap<&[u8], usize> = HashMap::new();
         let mut split_dedupe: HashMap<&[u8], Vec<BlobSlice>> = HashMap::new();
+        let mut small_blob_dedupe: HashMap<BlobId, usize> = HashMap::new();
+        let mut split_blob_dedupe: HashMap<BlobId, Vec<BlobSlice>> = HashMap::new();
         let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
         let effective_pack_limit = opts
@@ -1914,6 +1925,58 @@ impl TreeState {
                 }
                 FileContent::Stored { slices, .. } => {
                     file_extents_by_ino[ino_idx] = slices_to_resolved_extents(slices);
+                }
+                FileContent::DataBlob { size, blob_id } => {
+                    let size = *size;
+                    if size == 0 {
+                        continue;
+                    }
+                    if opts.pack_small_files && size <= effective_pack_limit as u64 {
+                        let run_idx = match small_blob_dedupe.get(blob_id) {
+                            Some(&existing) => existing,
+                            None => {
+                                let bytes = store.get(blob_id)?;
+                                if bytes.len() as u64 != size {
+                                    return Err(ImageError::Blob(BlobError::LengthMismatch {
+                                        expected: size,
+                                        actual: bytes.len() as u64,
+                                    }));
+                                }
+                                let run = packer.push(&bytes)?;
+                                small_blob_dedupe.insert(*blob_id, run);
+                                run
+                            }
+                        };
+                        small_file_runs.push((ino_idx, run_idx));
+                    } else if let Some(existing_slices) = split_blob_dedupe.get(blob_id) {
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
+                    } else if size <= opts.blob_cap as u64 {
+                        let slices = vec![BlobSlice {
+                            blob_id: *blob_id,
+                            offset: 0,
+                            len: size as u32,
+                        }];
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_blob_dedupe.insert(*blob_id, slices);
+                    } else {
+                        let cap_u64 = opts.blob_cap as u64;
+                        let chunk_count = usize::try_from(size.div_ceil(cap_u64)).unwrap_or(0);
+                        let mut slices = Vec::with_capacity(chunk_count);
+                        let mut offset = 0u64;
+                        while offset < size {
+                            let chunk_len = ((size - offset) as usize).min(opts.blob_cap);
+                            let chunk = store.get_range(blob_id, offset, chunk_len)?;
+                            let (chunk_id, _) = store.put_data(&chunk)?;
+                            slices.push(BlobSlice {
+                                blob_id: chunk_id,
+                                offset: 0,
+                                len: chunk_len as u32,
+                            });
+                            offset += chunk_len as u64;
+                        }
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_blob_dedupe.insert(*blob_id, slices);
+                    }
                 }
             }
         }
@@ -2400,6 +2463,9 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                             slices,
                         });
                     }
+                    FileContent::DataBlob { .. } => {
+                        unreachable!("read_tar_file_content only returns InMemory or Stored")
+                    }
                 }
             }
             EntryType::Symlink => {
@@ -2742,7 +2808,7 @@ fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, I
     })
 }
 
-fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
+pub(crate) fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -2818,7 +2884,7 @@ fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
     })
 }
 
-fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
