@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use crate::address::{
 };
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
-use crate::location::{LocationCache, LocationEntry, LocationLookup};
+use crate::location::{LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshSet};
 use crate::nic::{NicFrame, NicFrameFlags, NicPort, TxWake, VirtNicFrameHeader};
 use crate::policy::{
     DedicatedIngressIp, DeniedDestination, EgressBlock, EgressDecision, EgressPolicy,
@@ -423,6 +424,8 @@ pub struct MoveInSummary {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct SwitchStats {
     pub local_forwarded_frames: u64,
+    /// Frames forwarded (locally or into the tunnel) allowed only by a shared mesh.
+    pub mesh_forwarded_frames: u64,
     pub tunnel_tx_datagrams: u64,
     /// Sends that handed the transport more than one tunnel datagram ([`SwitchConfig::tunnel_tx_gso`]).
     pub tunnel_tx_batched_sends: u64,
@@ -474,6 +477,7 @@ struct LocalSandbox {
     job_id: JobId,
     tenant_id: TenantId,
     network_id: u64,
+    mesh_ids: MeshSet,
     epoch: PlacementEpoch,
     ipv6: Ipv6Addr,
     lease_deadline_ms: u64,
@@ -495,6 +499,7 @@ struct LocalSandbox {
 
 struct MovingOutEntry {
     network_id: u64,
+    mesh_ids: MeshSet,
     target_worker_id: WorkerId,
     target_addr: SocketAddr,
     target_region_id: u16,
@@ -505,6 +510,7 @@ struct MovingOutEntry {
 struct PendingMoveIn {
     expected_epoch: PlacementEpoch,
     network_id: u64,
+    mesh_ids: MeshSet,
     authorized_source: Option<SocketAddr>,
     buffered: VecDeque<NicFrame>,
     cap: usize,
@@ -750,6 +756,11 @@ impl Switch {
     /// Performs zero host netns/veth setup and returns the sandbox's deterministic
     /// bijective IPv6 address in O(1) time.
     pub fn register_sandbox(&self, reg: SandboxRegistration) -> Result<Ipv6Addr, SwitchError> {
+        if (reg.network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchError::InvalidConfig(
+                "home network_id must not have MESH_ID_BIT set",
+            ));
+        }
         let now = self.clock.now_ms();
         let ipv6 = self.config.address_config.sandbox_ipv6(reg.job_id);
         let policy_digest = reg.egress_policy.digest();
@@ -791,6 +802,7 @@ impl Switch {
             job_id: reg.job_id,
             tenant_id: reg.tenant_id,
             network_id: reg.network_id,
+            mesh_ids: MeshSet::EMPTY,
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
@@ -819,6 +831,27 @@ impl Switch {
         st.moving_out.remove(&reg.job_id);
         self.insert_sandbox(&mut st, sb)?;
         Ok(ipv6)
+    }
+
+    /// Replace a registered sandbox's private mesh memberships.
+    pub fn set_mesh_memberships(&self, job_id: JobId, meshes: MeshSet) -> Result<(), SwitchError> {
+        let mut st = self.state.lock().unwrap();
+        let sb = st
+            .sandboxes
+            .get_mut(&job_id)
+            .ok_or(SwitchError::SandboxNotFound(job_id))?;
+        sb.mesh_ids = meshes;
+        Ok(())
+    }
+
+    /// Read a registered sandbox's current private mesh memberships.
+    pub fn mesh_memberships(&self, job_id: JobId) -> Option<MeshSet> {
+        self.state
+            .lock()
+            .unwrap()
+            .sandboxes
+            .get(&job_id)
+            .map(|sb| sb.mesh_ids)
     }
 
     /// Insert `sb` and hand its TX wake fd to the event loop, which arms it on its next pass.
@@ -1073,11 +1106,13 @@ impl Switch {
                 sb.policy_engine
                     .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
             let net_id = sb.network_id;
+            let mesh_ids = sb.mesh_ids;
 
             st.moving_out.insert(
                 job_id,
                 MovingOutEntry {
                     network_id: net_id,
+                    mesh_ids,
                     target_worker_id,
                     target_addr,
                     target_region_id,
@@ -1093,6 +1128,7 @@ impl Switch {
                     region_id: target_region_id,
                     epoch: new_epoch,
                     network_id: net_id,
+                    mesh_ids,
                 },
                 now,
             );
@@ -1148,14 +1184,21 @@ impl Switch {
     }
 
     /// Target-side cutover preparation: starts buffering inbound frames for
-    /// `(job_id, expected_epoch)` before the target warden attaches.
+    /// `(job_id, expected_epoch)` before the target warden attaches, preserving
+    /// the sandbox's `mesh_ids` so inbound mesh frames are validated and buffered.
     pub fn prepare_move_in(
         &self,
         job_id: JobId,
         expected_epoch: PlacementEpoch,
         network_id: u64,
+        mesh_ids: MeshSet,
         authorized_source: Option<SocketAddr>,
     ) -> Result<(), SwitchError> {
+        if (network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchError::InvalidConfig(
+                "home network_id must not have MESH_ID_BIT set",
+            ));
+        }
         let mut st = self.state.lock().unwrap();
         if st.sandboxes.contains_key(&job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(job_id));
@@ -1165,6 +1208,7 @@ impl Switch {
             PendingMoveIn {
                 expected_epoch,
                 network_id,
+                mesh_ids,
                 authorized_source,
                 buffered: VecDeque::new(),
                 cap: self.config.target_move_buffer_cap,
@@ -1179,6 +1223,11 @@ impl Switch {
         &self,
         reg: SandboxRegistration,
     ) -> Result<MoveInSummary, SwitchError> {
+        if (reg.network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchError::InvalidConfig(
+                "home network_id must not have MESH_ID_BIT set",
+            ));
+        }
         let job_id = reg.job_id;
         let now = self.clock.now_ms();
         let ipv6 = self.config.address_config.sandbox_ipv6(job_id);
@@ -1254,6 +1303,7 @@ impl Switch {
             job_id,
             tenant_id: reg.tenant_id,
             network_id: reg.network_id,
+            mesh_ids: pending.mesh_ids,
             epoch: reg.epoch,
             ipv6,
             lease_deadline_ms: reg.lease_deadline_ms,
@@ -1541,12 +1591,12 @@ impl Switch {
         query_wire: &[u8],
         now: u64,
     ) {
-        let policy = {
+        let (policy, mesh_ids) = {
             let st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get(&src_id) else {
                 return;
             };
-            sb.policy_engine.policy.clone()
+            (sb.policy_engine.policy.clone(), sb.mesh_ids)
         };
 
         let proxy = DnsProxy {
@@ -1555,9 +1605,15 @@ impl Switch {
             upstream: self.upstream_dns.as_ref(),
         };
 
-        let outcome = proxy.handle_query(query_wire, tenant_id, network_id, &policy, now, |id| {
-            self.resolve_sandbox_network(id, now)
-        });
+        let outcome = proxy.handle_query(
+            query_wire,
+            tenant_id,
+            network_id,
+            mesh_ids,
+            &policy,
+            now,
+            |id| self.resolve_sandbox_network(id, now),
+        );
 
         let reply_pkt = build_udp_dns_reply(
             dns_server_ip,
@@ -1596,12 +1652,12 @@ impl Switch {
         raw_pkt: &[u8],
         now: u64,
     ) {
-        let policy = {
+        let (policy, mesh_ids) = {
             let st = self.state.lock().unwrap();
             let Some(sb) = st.sandboxes.get(&src_id) else {
                 return;
             };
-            sb.policy_engine.policy.clone()
+            (sb.policy_engine.policy.clone(), sb.mesh_ids)
         };
 
         let proxy = DnsProxy {
@@ -1625,6 +1681,7 @@ impl Switch {
             &proxy,
             tenant_id,
             network_id,
+            mesh_ids,
             &policy,
             now,
             |id| self.resolve_sandbox_network(id, now),
@@ -1654,22 +1711,22 @@ impl Switch {
         }
     }
 
-    fn resolve_sandbox_network(&self, id: JobId, now: u64) -> Option<u64> {
+    fn resolve_sandbox_network(&self, id: JobId, now: u64) -> Option<(u64, MeshSet)> {
         {
             let st = self.state.lock().unwrap();
             if let Some(sb) = st.sandboxes.get(&id) {
-                return Some(sb.network_id);
+                return Some((sb.network_id, sb.mesh_ids));
             }
             if let Some(m) = st.moving_out.get(&id) {
-                return Some(m.network_id);
+                return Some((m.network_id, m.mesh_ids));
             }
             if let Some(cached) = st.location_cache.get(id, now) {
-                return Some(cached.network_id);
+                return Some((cached.network_id, cached.mesh_ids));
             }
         }
         if let Some(loc) = self.locations.lookup(id) {
             self.state.lock().unwrap().location_cache.upsert(loc, now);
-            return Some(loc.network_id);
+            return Some((loc.network_id, loc.mesh_ids));
         }
         None
     }
@@ -1682,34 +1739,51 @@ impl Switch {
         frame: NicFrame,
         now: u64,
     ) {
+        enum PeerAccess {
+            Denied,
+            Direct,
+            Mesh(u64),
+        }
+
         enum RouteDecision {
             LocalDeliver(Arc<dyn NicPort>),
             TunnelTo {
                 worker_addr: SocketAddr,
                 region_id: u16,
                 epoch: PlacementEpoch,
+                tunnel_network_id: u64,
             },
             DropSilent,
         }
 
         let decision = {
             let mut st = self.state.lock().unwrap();
-            let src_allows_peer = |peer_net: u64, st: &SwitchState| -> bool {
-                if src_network == peer_net {
-                    return true;
-                }
-                st.sandboxes
-                    .get(&src_id)
-                    .is_some_and(|s| s.policy_engine.policy.allows_cross_network(peer_net))
-            };
+            let check_peer =
+                |peer_net: u64, peer_meshes: &MeshSet, st: &SwitchState| -> PeerAccess {
+                    if src_network == peer_net {
+                        return PeerAccess::Direct;
+                    }
+                    let Some(src) = st.sandboxes.get(&src_id) else {
+                        return PeerAccess::Denied;
+                    };
+                    if src.policy_engine.policy.allows_cross_network(peer_net) {
+                        return PeerAccess::Direct;
+                    }
+                    match src.mesh_ids.first_shared(peer_meshes) {
+                        Some(mesh_id) => PeerAccess::Mesh(mesh_id),
+                        None => PeerAccess::Denied,
+                    }
+                };
 
             // Fast path: destination is a local sandbox on this worker!
-            if st.sandboxes.contains_key(&dst_id) {
-                let (dst_net, dst_deadline, dst_nic) = {
-                    let dst = &st.sandboxes[&dst_id];
-                    (dst.network_id, dst.lease_deadline_ms, Arc::clone(&dst.nic))
+            if let Some(dst) = st.sandboxes.get(&dst_id) {
+                let dst_deadline = dst.lease_deadline_ms;
+                let access = if src_network == dst.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(dst.network_id, &dst.mesh_ids, &st)
                 };
-                if !src_allows_peer(dst_net, &st) {
+                if matches!(access, PeerAccess::Denied) {
                     st.stats.cross_tenant_drops += 1;
                     RouteDecision::DropSilent
                 } else if now >= dst_deadline {
@@ -1721,39 +1795,78 @@ impl Switch {
                         st.stats.rate_limited_drops += 1;
                         RouteDecision::DropSilent
                     } else {
+                        let dst_nic = Arc::clone(&dst.nic);
                         st.stats.local_forwarded_frames += 1;
+                        if matches!(access, PeerAccess::Mesh(_)) {
+                            st.stats.mesh_forwarded_frames += 1;
+                        }
                         RouteDecision::LocalDeliver(dst_nic)
                     }
                 }
             } else if let Some(moving) = st.moving_out.get(&dst_id)
                 && now < moving.grace_until_ms
             {
-                let (m_net, addr, reg, ep) = (
-                    moving.network_id,
+                let (addr, reg, ep) = (
                     moving.target_addr,
                     moving.target_region_id,
                     moving.new_epoch,
                 );
-                if !src_allows_peer(m_net, &st) {
-                    st.stats.cross_tenant_drops += 1;
-                    RouteDecision::DropSilent
+                let access = if src_network == moving.network_id {
+                    PeerAccess::Direct
                 } else {
-                    st.stats.move_out_stragglers_forwarded += 1;
-                    RouteDecision::TunnelTo {
+                    check_peer(moving.network_id, &moving.mesh_ids, &st)
+                };
+                match access {
+                    PeerAccess::Denied => {
+                        st.stats.cross_tenant_drops += 1;
+                        RouteDecision::DropSilent
+                    }
+                    PeerAccess::Direct => {
+                        st.stats.move_out_stragglers_forwarded += 1;
+                        RouteDecision::TunnelTo {
+                            worker_addr: addr,
+                            region_id: reg,
+                            epoch: ep,
+                            tunnel_network_id: src_network,
+                        }
+                    }
+                    PeerAccess::Mesh(mesh_id) => {
+                        st.stats.move_out_stragglers_forwarded += 1;
+                        st.stats.mesh_forwarded_frames += 1;
+                        RouteDecision::TunnelTo {
+                            worker_addr: addr,
+                            region_id: reg,
+                            epoch: ep,
+                            tunnel_network_id: mesh_id,
+                        }
+                    }
+                }
+            } else if let Some(cached) = st.location_cache.get_ref(dst_id, now) {
+                let (addr, reg, ep) = (cached.worker_addr, cached.region_id, cached.epoch);
+                let access = if src_network == cached.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(cached.network_id, &cached.mesh_ids, &st)
+                };
+                match access {
+                    PeerAccess::Denied => {
+                        st.stats.cross_tenant_drops += 1;
+                        RouteDecision::DropSilent
+                    }
+                    PeerAccess::Direct => RouteDecision::TunnelTo {
                         worker_addr: addr,
                         region_id: reg,
                         epoch: ep,
-                    }
-                }
-            } else if let Some(cached) = st.location_cache.get(dst_id, now) {
-                if !src_allows_peer(cached.network_id, &st) {
-                    st.stats.cross_tenant_drops += 1;
-                    RouteDecision::DropSilent
-                } else {
-                    RouteDecision::TunnelTo {
-                        worker_addr: cached.worker_addr,
-                        region_id: cached.region_id,
-                        epoch: cached.epoch,
+                        tunnel_network_id: src_network,
+                    },
+                    PeerAccess::Mesh(mesh_id) => {
+                        st.stats.mesh_forwarded_frames += 1;
+                        RouteDecision::TunnelTo {
+                            worker_addr: addr,
+                            region_id: reg,
+                            epoch: ep,
+                            tunnel_network_id: mesh_id,
+                        }
                     }
                 }
             } else {
@@ -1764,18 +1877,30 @@ impl Switch {
                 };
                 let mut st = self.state.lock().unwrap();
                 st.location_cache.upsert(loc, now);
-                let allowed = src_network == loc.network_id
-                    || st.sandboxes.get(&src_id).is_some_and(|s| {
-                        s.policy_engine.policy.allows_cross_network(loc.network_id)
-                    });
-                if !allowed {
-                    st.stats.cross_tenant_drops += 1;
-                    RouteDecision::DropSilent
+                let access = if src_network == loc.network_id {
+                    PeerAccess::Direct
                 } else {
-                    RouteDecision::TunnelTo {
+                    check_peer(loc.network_id, &loc.mesh_ids, &st)
+                };
+                match access {
+                    PeerAccess::Denied => {
+                        st.stats.cross_tenant_drops += 1;
+                        RouteDecision::DropSilent
+                    }
+                    PeerAccess::Direct => RouteDecision::TunnelTo {
                         worker_addr: loc.worker_addr,
                         region_id: loc.region_id,
                         epoch: loc.epoch,
+                        tunnel_network_id: src_network,
+                    },
+                    PeerAccess::Mesh(mesh_id) => {
+                        st.stats.mesh_forwarded_frames += 1;
+                        RouteDecision::TunnelTo {
+                            worker_addr: loc.worker_addr,
+                            region_id: loc.region_id,
+                            epoch: loc.epoch,
+                            tunnel_network_id: mesh_id,
+                        }
                     }
                 }
             }
@@ -1795,6 +1920,7 @@ impl Switch {
                 worker_addr,
                 region_id,
                 epoch,
+                tunnel_network_id,
             } => {
                 // Inner TCP GSO segmentation before UDP tunnel encapsulation!
                 let segments = segment_tcp_gso(&frame);
@@ -1806,7 +1932,7 @@ impl Switch {
                         worker_addr,
                         TunnelMessageType::Data,
                         TunnelFlags::NONE,
-                        src_network,
+                        tunnel_network_id,
                         dst_id,
                         region_id,
                         epoch,
@@ -2086,7 +2212,8 @@ impl Switch {
                 target_worker_id: WorkerId,
                 target_region_id: u16,
                 new_epoch: PlacementEpoch,
-                network_id: u64,
+                data_network_id: u64,
+                home_network_id: u64,
                 payload: Vec<u8>,
             },
         }
@@ -2108,8 +2235,9 @@ impl Switch {
                         .policy_engine
                         .policy
                         .allows_cross_network(header.network_id)
+                    && !sb.mesh_ids.contains(header.network_id)
                 {
-                    // Destination switch ALWAYS re-validates network_id == dst.network_id!
+                    // Destination switch ALWAYS re-validates network_id!
                     st.stats.cross_tenant_drops += 1;
                     RxAction::Handled
                 } else if now >= sb.lease_deadline_ms {
@@ -2152,6 +2280,7 @@ impl Switch {
                     && !is_dedicated_ingress
                     && !is_egress_return
                     && header.network_id != pending.network_id
+                    && !pending.mesh_ids.contains(header.network_id)
                 {
                     st.stats.cross_tenant_drops += 1;
                 } else if pending.buffered.len() < pending.cap {
@@ -2179,16 +2308,27 @@ impl Switch {
                     && !is_dedicated_ingress
                     && !is_egress_return
                     && header.network_id != moving.network_id
+                    && !moving.mesh_ids.contains(header.network_id)
                 {
                     st.stats.cross_tenant_drops += 1;
                     RxAction::Handled
                 } else {
+                    let data_network_id = if !is_control
+                        && !is_dedicated_ingress
+                        && !is_egress_return
+                        && moving.mesh_ids.contains(header.network_id)
+                    {
+                        header.network_id
+                    } else {
+                        moving.network_id
+                    };
                     let act = RxAction::ForwardStraggler {
                         target_addr: moving.target_addr,
                         target_worker_id: moving.target_worker_id,
                         target_region_id: moving.target_region_id,
                         new_epoch: moving.new_epoch,
-                        network_id: moving.network_id,
+                        data_network_id,
+                        home_network_id: moving.network_id,
                         payload,
                     };
                     st.stats.move_out_stragglers_forwarded += 1;
@@ -2205,7 +2345,8 @@ impl Switch {
             target_worker_id,
             target_region_id,
             new_epoch,
-            network_id,
+            data_network_id,
+            home_network_id,
             payload,
         } = action
         {
@@ -2223,7 +2364,7 @@ impl Switch {
                 target_addr,
                 TunnelMessageType::Data,
                 fwd_flags,
-                network_id,
+                data_network_id,
                 dst_id,
                 target_region_id,
                 new_epoch,
@@ -2243,7 +2384,7 @@ impl Switch {
                     peer_addr,
                     TunnelMessageType::Moved,
                     TunnelFlags::NONE,
-                    network_id,
+                    home_network_id,
                     dst_id,
                     header.src_region_id,
                     new_epoch,
@@ -2307,6 +2448,10 @@ impl Switch {
         &self.config.policy_token_key
     }
 
+    pub(crate) fn tunnel_handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        self.transport.handover_socket()
+    }
+
     pub(crate) fn clock_now_ms(&self) -> u64 {
         self.clock.now_ms()
     }
@@ -2328,6 +2473,7 @@ impl Switch {
                     job_id: sb.job_id,
                     tenant_id: sb.tenant_id,
                     network_id: sb.network_id,
+                    mesh_ids: sb.mesh_ids,
                     epoch: sb.epoch,
                     remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
                     egress_blocks: sb.egress_blocks.clone(),
@@ -2379,6 +2525,7 @@ impl Switch {
             };
             deltas.push(UpgradeSandboxCommitDelta {
                 job_id: sb.job_id,
+                mesh_ids: sb.mesh_ids,
                 remaining_lease_ms: sb.lease_deadline_ms.saturating_sub(now),
                 sealed_state_token,
                 shm_cursors,
@@ -2440,6 +2587,7 @@ pub(crate) struct UpgradeSandboxSnapshot {
     pub(crate) job_id: JobId,
     pub(crate) tenant_id: TenantId,
     pub(crate) network_id: u64,
+    pub(crate) mesh_ids: MeshSet,
     pub(crate) epoch: PlacementEpoch,
     pub(crate) remaining_lease_ms: u64,
     pub(crate) egress_blocks: Vec<EgressBlock>,
@@ -2457,6 +2605,7 @@ pub(crate) struct UpgradePrepareSnapshot {
 
 pub(crate) struct UpgradeSandboxCommitDelta {
     pub(crate) job_id: JobId,
+    pub(crate) mesh_ids: MeshSet,
     pub(crate) remaining_lease_ms: u64,
     pub(crate) sealed_state_token: Vec<u8>,
     pub(crate) shm_cursors: Option<(u64, u64)>,

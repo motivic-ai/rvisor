@@ -6,7 +6,8 @@
 //! Verifies backward compatibility and corruption/version rejection across:
 //! - Committed golden `RVSM` `SnapshotManifest` wire fixtures (v1 no-tasks,
 //!   v1 with-tasks rejection, v2 live task + inline `parent_manifest` GC
-//!   independence per Issue #100, v99 future version rejection).
+//!   independence per Issue #100, v3 image-root manifest + pre-v3/validation
+//!   rejection, v99 future version rejection).
 //! - Deterministic `table_schema_digest` stability, `TableImageIndex`
 //!   `IndexEnvelope::refs` GC-rooting, and multi-hop `SchemaRegistry` upgrades
 //!   (`v1 -> v2 -> v3`) preserving `ColumnUpgradePlan::DirectFromSource`.
@@ -30,11 +31,13 @@ use rvisor_kernel_task::{
     TASK_COMM_LEN, TaskFpState, TaskGeneralRegs, TaskPrivateState,
 };
 use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm, HostArch, JobId};
+use rvisor_warden_snapshot::extent_tree::OBJECT_NS_IMAGE_FILE;
 use rvisor_warden_snapshot::{
     CapturedTaskState, FileContentDesc, FsRootRef, MIN_SNAPSHOT_MANIFEST_VERSION, MemorySpaceDesc,
-    MigrationRowView, MultiHopSchemaStep, SNAPSHOT_MANIFEST_MAGIC, SavedClocks, SchemaRegistry,
-    SnapshotError, SnapshotManifest, SnapshotMode, SnapshotParts, TableImageIndex, TableImageRef,
-    TablePersistMode, VmaSnapshotDesc, table_schema_digest,
+    MigrationRowView, MultiHopSchemaStep, RVIM_FS_KIND, SNAPSHOT_MANIFEST_MAGIC,
+    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SchemaRegistry, SnapshotError, SnapshotManifest,
+    SnapshotMode, SnapshotParts, TableImageIndex, TableImageRef, TablePersistMode, VmaSnapshotDesc,
+    table_schema_digest,
 };
 
 // ---------------------------------------------------------------------------
@@ -285,6 +288,186 @@ fn expected_v2_live_task_manifest() -> SnapshotManifest {
         guest_cpu: None,
         guestfs_state: None,
     }
+}
+
+const V3_IMAGE_FILE_INODE: u32 = 42;
+const V3_IMAGE_FILE_OBJECT_ID: u64 = OBJECT_NS_IMAGE_FILE | (V3_IMAGE_FILE_INODE as u64);
+
+fn expected_v3_image_root_manifest() -> SnapshotManifest {
+    let mut general_regs = TaskGeneralRegs {
+        x: [0u64; 31],
+        sp: 0x7fff_ff00_1ff0,
+        pc: 0x0040_2040,
+        pstate: 0x0000_0246,
+        tpidr_el0: 0x0070_2000,
+        orig_x0: 0,
+    };
+    general_regs.x[0] = 0x2233_4455_6677_8899;
+    general_regs.x[1] = 0xDEAD_BEEF_CAFE_BABE;
+
+    let mut fp_state = TaskFpState {
+        vregs: [[0u64; 2]; 32],
+        fpsr: 0x0000_1F80,
+        fpcr: 0x0000_037F,
+        reserved: [0, 0],
+    };
+    fp_state.vregs[0] = [0x2021_2223_2425_2627, 0x2829_2A2B_2C2D_2E2F];
+
+    let restart_record = RestartRecord {
+        pinned_fd0: Handle::from_raw_parts(4, 1),
+        pinned_fd1: Handle::from_raw_parts(0, 0),
+        pinned_wait_queue: Handle::from_raw_parts(6, 1),
+        pinned_aux: 0x43,
+        bytes_transferred: 0,
+        deadline_nanos: 10_987_654_321,
+        syscall_nr: 35,
+        saved_sigmask: 1 << 9,
+        args: [0x7fff_1000, 0, 0, 0, 0, 0],
+        clock_id: 1,
+        flags: 0,
+        restart_kind: 1,
+        phase: 0,
+    };
+
+    let mut private_state = TaskPrivateState::initial();
+    private_state.clear_child_tid = 0x0070_2100;
+    private_state.sigaltstack_sp = 0x1000_0000;
+    private_state.sigaltstack_size = 0x8000;
+    private_state.blocked_mask = 1 << 9;
+
+    let mut limits = [RLimit::default(); RLIM_NLIMITS];
+    limits[7] = RLimit {
+        cur: 4096,
+        max: 4096,
+    };
+    let mut comm = [0u8; TASK_COMM_LEN];
+    comm[..8].copy_from_slice(b"u2-image");
+
+    let mut pending_fields = [0u8; 112];
+    pending_fields[0] = 0xA5;
+    let process = ProcessSnapshotState {
+        actions: vec![(
+            15,
+            PlainSigAction {
+                handler: 0x0040_2200,
+                flags: 0x0C00_0000,
+                restorer: 0x0040_2280,
+                mask: 0,
+            },
+        )],
+        task_pending: vec![QueuedSigInfo {
+            signo: 10,
+            errno: 0,
+            code: 0,
+            _pad: 0,
+            fields: pending_fields,
+        }],
+        group_pending: Vec::new(),
+        limits,
+        dumpable: 1,
+        comm,
+        pdeathsig: 0,
+        child_subreaper: false,
+        next_tid: 2,
+    };
+
+    SnapshotManifest {
+        format_version: SNAPSHOT_MANIFEST_VERSION,
+        schema_epoch: 3,
+        min_build: 1,
+        arch: HostArch::X86_64,
+        job_id: JobId::new(3003, 107),
+        parts: SnapshotParts::FS_AND_MEMORY,
+        mode: SnapshotMode::Delta,
+        durable: true,
+        family_id: 99,
+        parent_manifest: Some(det_blob(BlobClass::Index, 0xBB)),
+        sandbox_epoch: 7,
+        saved_clocks: SavedClocks {
+            monotonic_ns: 3_456_789_012,
+            realtime_ns: 1_700_000_010_000_000_000,
+            boottime_ns: 3_456_789_012,
+        },
+        table_entries: vec![TableImageRef {
+            table_name: "u2_compat_table".into(),
+            kind_id: 7,
+            schema_version: 3,
+            schema_digest: GOLDEN_SCHEMA_DIGEST_V3,
+            persist_mode: TablePersistMode::Delta,
+            image_blob: det_blob(BlobClass::Index, 0x77),
+        }],
+        memory_tree_root: Some(det_blob(BlobClass::Index, 0x88)),
+        memory_spaces: vec![MemorySpaceDesc {
+            object_id: 1,
+            brk_start: 0x0060_0000,
+            brk_current: 0x0060_8000,
+            vmas: vec![
+                VmaSnapshotDesc {
+                    start: 0x0040_0000,
+                    len: 0x0000_4000,
+                    prot: 0x5,
+                    kind: 6,
+                    flags: 0x41,
+                    file_object_id: Some(V3_IMAGE_FILE_OBJECT_ID),
+                    file_offset: 0,
+                },
+                VmaSnapshotDesc {
+                    start: 0x0070_0000,
+                    len: 0x0000_2000,
+                    prot: 0x3,
+                    kind: 1,
+                    flags: 0x5,
+                    file_object_id: None,
+                    file_offset: 0,
+                },
+            ],
+        }],
+        file_contents: Vec::new(),
+        fs_roots: vec![FsRootRef {
+            mount_path: "/".into(),
+            fs_kind: RVIM_FS_KIND.into(),
+            root_blob: det_blob(BlobClass::Index, 0x99),
+            lease_epoch: 0,
+        }],
+        gpu_meta: None,
+        transient_secrets: None,
+        live_tasks: vec![CapturedTaskState {
+            tid: 1,
+            tgid: 1,
+            address_space_object_id: 1,
+            general_regs,
+            fp_state,
+            restart_record,
+            private_state,
+            process,
+        }],
+        guest_cpu: None,
+        guestfs_state: None,
+    }
+}
+
+/// Replace an exact byte sequence that appears once in `base.payload` with a
+/// same-length replacement and re-encode the `IndexEnvelope`.
+fn patch_rvsm_payload_once(base: &IndexEnvelope, needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), replacement.len());
+    let matches: Vec<usize> = base
+        .payload
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == needle).then_some(i))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one match for needle in RVSM payload, found {}",
+        matches.len()
+    );
+    let mut payload = base.payload.clone();
+    let pos = matches[0];
+    payload[pos..pos + replacement.len()].copy_from_slice(replacement);
+    IndexEnvelope::new(IndexKind::Manifest, base.refs.clone(), payload)
+        .encode()
+        .expect("encode patched IndexEnvelope")
 }
 
 /// Patch the 2-byte little-endian `format_version` (bytes `4..6`) and optional
@@ -752,6 +935,299 @@ fn u2_corpus_v2_live_task_loads_and_roundtrips_with_inline_parent() {
     assert_eq!(re_wire, raw, "re-encoded v2 manifest wire bytes must match");
     let reloaded = SnapshotManifest::load(&store, &re_id).expect("reload re-committed manifest");
     assert_eq!(reloaded, loaded);
+}
+
+#[test]
+fn u2_corpus_v3_image_root_loads_and_roundtrips_with_inline_parent() {
+    let expected = expected_v3_image_root_manifest();
+    let raw = load_or_regen_fixture("manifest_v3_image_root.bin", || {
+        expected.encode().expect("encode v3 image-root manifest")
+    });
+
+    let dir = TempDirGuard::new("rvisor-u2-v3-image-root");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let blob_id = store_raw_manifest_envelope(&store, &raw);
+
+    // Verify RVSM header and Issue #100 GC independence: parent_manifest is inline
+    // and NEVER in IndexEnvelope::refs, while memory_tree_root, table image, and
+    // RVIM fs root are GC-rooted in IndexEnvelope::refs.
+    let env = store.get_index(&blob_id).expect("get_index v3 manifest");
+    assert_eq!(&env.payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
+    let wire_ver = u16::from_le_bytes([env.payload[4], env.payload[5]]);
+    assert_eq!(wire_ver, SNAPSHOT_MANIFEST_VERSION);
+    let parent_id = expected
+        .parent_manifest
+        .expect("v3 corpus has inline parent_manifest");
+    assert!(
+        !env.refs.contains(&parent_id),
+        "parent_manifest {parent_id:?} must NOT appear in IndexEnvelope::refs (Issue #100)"
+    );
+    assert!(
+        env.refs
+            .contains(&expected.memory_tree_root.expect("memory_tree_root")),
+        "memory_tree_root must be GC-rooted in IndexEnvelope::refs"
+    );
+    assert!(
+        env.refs.contains(&expected.table_entries[0].image_blob),
+        "table_entries[0].image_blob must be GC-rooted in IndexEnvelope::refs"
+    );
+    assert!(
+        env.refs.contains(&expected.fs_roots[0].root_blob),
+        "RVIM fs_root.root_blob must be GC-rooted in IndexEnvelope::refs"
+    );
+    assert_eq!(
+        env.refs.len(),
+        3,
+        "v3 fixture refs should contain exactly memory_tree_root, table image, and RVIM root"
+    );
+
+    // Decode via SnapshotManifest::load and verify exact manifest equality.
+    let loaded =
+        SnapshotManifest::load(&store, &blob_id).expect("v3 image-root manifest must load on HEAD");
+    assert_eq!(loaded, expected);
+    assert_eq!(loaded.format_version, SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(loaded.parent_manifest, Some(parent_id));
+    assert_eq!(loaded.fs_roots.len(), 1);
+    assert_eq!(loaded.fs_roots[0].fs_kind, RVIM_FS_KIND);
+    assert_eq!(
+        loaded.memory_spaces[0].vmas[0].file_object_id,
+        Some(V3_IMAGE_FILE_OBJECT_ID)
+    );
+    assert_eq!(loaded.live_tasks.len(), 1);
+    assert_eq!(loaded.live_tasks[0].general_regs.pc, 0x0040_2040);
+
+    // Re-encode via SnapshotManifest::commit and SnapshotManifest::encode and assert
+    // exact BlobId and byte-identical wire equality.
+    let (re_id, _) = loaded.commit(&store).expect("re-commit v3 manifest");
+    assert_eq!(re_id, blob_id, "re-committed manifest BlobId must match");
+    let re_wire = loaded.encode().expect("re-encode v3 manifest");
+    assert_eq!(re_wire, raw, "re-encoded v3 manifest wire bytes must match");
+    let reloaded = SnapshotManifest::load(&store, &re_id).expect("reload re-committed manifest");
+    assert_eq!(reloaded, loaded);
+}
+
+#[test]
+fn u2_corpus_v3_downgraded_to_v2_or_v1_rejected() {
+    let raw_v3 = fs::read(corpus_dir().join("manifest_v3_image_root.bin"))
+        .expect("read committed manifest_v3_image_root.bin");
+    let env_v3 = IndexEnvelope::decode(&raw_v3).expect("decode v3 IndexEnvelope");
+
+    // 1. Presenting the exact committed v3 image-root payload under version 2 must be
+    //    refused so image-file VMAs cannot be misread under pre-v3 semantics.
+    let raw_v2 = patch_rvsm_header(&env_v3, 2, 0, &[]);
+    let err_decode = SnapshotManifest::decode(&raw_v2)
+        .expect_err("image-file VMA presented under version 2 must be rejected");
+    assert!(
+        matches!(
+            &err_decode,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "expected image-root validation error for downgraded v2 payload, got {err_decode:?}"
+    );
+
+    let dir = TempDirGuard::new("rvisor-u2-v3-downgraded-v2");
+    let store = LocalDirStore::open(dir.path()).expect("open LocalDirStore");
+    let id_v2 = store_raw_manifest_envelope(&store, &raw_v2);
+    let err_load = SnapshotManifest::load(&store, &id_v2)
+        .expect_err("loading downgraded v2 image-root manifest from store must fail");
+    assert!(
+        matches!(
+            &err_load,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "expected image-root validation error on store load, got {err_load:?}"
+    );
+
+    // 2. Version 1 with zero live tasks (so the v1 live-task check does not fire first)
+    //    and an image-file VMA must also be refused by the pre-v3 image-file rule.
+    let mut no_tasks_v3 = expected_v3_image_root_manifest();
+    no_tasks_v3.live_tasks.clear();
+    let no_tasks_env = no_tasks_v3
+        .to_envelope()
+        .expect("encode v3 no-tasks image-root envelope");
+    let raw_v1 = patch_rvsm_header(&no_tasks_env, MIN_SNAPSHOT_MANIFEST_VERSION, 0, &[]);
+    let err_v1 = SnapshotManifest::decode(&raw_v1)
+        .expect_err("image-file VMA presented under version 1 must be rejected");
+    assert!(
+        matches!(
+            &err_v1,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "expected image-root validation error for downgraded v1 payload, got {err_v1:?}"
+    );
+}
+
+#[test]
+fn u2_corpus_v3_image_file_without_rvim_root_rejected() {
+    // 1. Struct validation & encode refuse a v3 manifest with an image-file VMA
+    //    when fs_roots is empty or contains only a non-RVIM filesystem kind.
+    let mut empty_roots = expected_v3_image_root_manifest();
+    empty_roots.fs_roots.clear();
+    let err_empty = empty_roots
+        .validate()
+        .expect_err("v3 image-file VMA with empty fs_roots must fail validate()");
+    assert!(
+        matches!(
+            &err_empty,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected error for empty fs_roots: {err_empty:?}"
+    );
+    assert!(empty_roots.encode().is_err());
+
+    let mut wrong_kind = expected_v3_image_root_manifest();
+    wrong_kind.fs_roots[0].fs_kind = "extentfs".into();
+    let err_kind = wrong_kind
+        .validate()
+        .expect_err("v3 image-file VMA without RVIM_FS_KIND root must fail validate()");
+    assert!(
+        matches!(
+            &err_kind,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected error for non-RVIM fs_kind: {err_kind:?}"
+    );
+    assert!(wrong_kind.encode().is_err());
+
+    // 2. Wire decode path: replacing "image_rvim" with a same-length non-RVIM kind
+    //    in the committed v3 fixture envelope must be refused on decode.
+    let raw_v3 = fs::read(corpus_dir().join("manifest_v3_image_root.bin"))
+        .expect("read committed manifest_v3_image_root.bin");
+    let env_v3 = IndexEnvelope::decode(&raw_v3).expect("decode v3 IndexEnvelope");
+    let raw_wrong_kind = patch_rvsm_payload_once(&env_v3, RVIM_FS_KIND.as_bytes(), b"extentfs__");
+    let err_decode = SnapshotManifest::decode(&raw_wrong_kind)
+        .expect_err("v3 wire payload with image-file VMA and non-RVIM root must be rejected");
+    assert!(
+        matches!(
+            &err_decode,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected decode error for non-RVIM root: {err_decode:?}"
+    );
+}
+
+#[test]
+fn u2_corpus_v3_invalid_image_inodes_rejected() {
+    let raw_v3 = fs::read(corpus_dir().join("manifest_v3_image_root.bin"))
+        .expect("read committed manifest_v3_image_root.bin");
+    let env_v3 = IndexEnvelope::decode(&raw_v3).expect("decode v3 IndexEnvelope");
+    let orig_oid_bytes = V3_IMAGE_FILE_OBJECT_ID.to_le_bytes();
+
+    // 1. Zero inode (`OBJECT_NS_IMAGE_FILE | 0`) is invalid even under v3 + RVIM root.
+    let zero_ino_oid = OBJECT_NS_IMAGE_FILE;
+    let mut zero_manifest = expected_v3_image_root_manifest();
+    zero_manifest.memory_spaces[0].vmas[0].file_object_id = Some(zero_ino_oid);
+    let err_zero_struct = zero_manifest
+        .validate()
+        .expect_err("image-file VMA with inode 0 must fail validate()");
+    assert!(
+        matches!(
+            &err_zero_struct,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected struct error for inode 0: {err_zero_struct:?}"
+    );
+    let raw_zero_ino =
+        patch_rvsm_payload_once(&env_v3, &orig_oid_bytes, &zero_ino_oid.to_le_bytes());
+    let err_zero_decode = SnapshotManifest::decode(&raw_zero_ino)
+        .expect_err("wire payload with image-file inode 0 must be rejected");
+    assert!(
+        matches!(
+            &err_zero_decode,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected decode error for inode 0: {err_zero_decode:?}"
+    );
+
+    // 2. Inode exceeding u32::MAX (`OBJECT_NS_IMAGE_FILE | (1 << 32)`) is invalid.
+    let overflow_ino_oid = OBJECT_NS_IMAGE_FILE | (u64::from(u32::MAX) + 1);
+    let mut overflow_manifest = expected_v3_image_root_manifest();
+    overflow_manifest.memory_spaces[0].vmas[0].file_object_id = Some(overflow_ino_oid);
+    let err_overflow_struct = overflow_manifest
+        .validate()
+        .expect_err("image-file VMA with inode > u32::MAX must fail validate()");
+    assert!(
+        matches!(
+            &err_overflow_struct,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected struct error for inode > u32::MAX: {err_overflow_struct:?}"
+    );
+    let raw_overflow_ino =
+        patch_rvsm_payload_once(&env_v3, &orig_oid_bytes, &overflow_ino_oid.to_le_bytes());
+    let err_overflow_decode = SnapshotManifest::decode(&raw_overflow_ino)
+        .expect_err("wire payload with image-file inode > u32::MAX must be rejected");
+    assert!(
+        matches!(
+            &err_overflow_decode,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains("invalid image inode reference or missing image root")
+        ),
+        "unexpected decode error for inode > u32::MAX: {err_overflow_decode:?}"
+    );
+
+    // 3. Boundary maximum valid u32 inode (`OBJECT_NS_IMAGE_FILE | u32::MAX`) round-trips cleanly.
+    let mut max_ino_manifest = expected_v3_image_root_manifest();
+    max_ino_manifest.memory_spaces[0].vmas[0].file_object_id =
+        Some(OBJECT_NS_IMAGE_FILE | u64::from(u32::MAX));
+    let wire_max = max_ino_manifest
+        .encode()
+        .expect("v3 manifest with max u32 image inode must encode");
+    let decoded_max = SnapshotManifest::decode(&wire_max)
+        .expect("v3 manifest with max u32 image inode must decode");
+    assert_eq!(decoded_max, max_ino_manifest);
+}
+
+#[test]
+fn u2_corpus_v3_version_bounds_and_optional_image_root() {
+    let raw_v3 = fs::read(corpus_dir().join("manifest_v3_image_root.bin"))
+        .expect("read committed manifest_v3_image_root.bin");
+    let env_v3 = IndexEnvelope::decode(&raw_v3).expect("decode v3 IndexEnvelope");
+
+    // 1. Version 4 (`SNAPSHOT_MANIFEST_VERSION + 1`) is rejected cleanly.
+    let next_ver = SNAPSHOT_MANIFEST_VERSION + 1;
+    let raw_v4 = patch_rvsm_header(&env_v3, next_ver, 0, &[]);
+    let err_v4 = SnapshotManifest::decode(&raw_v4)
+        .expect_err("version above SNAPSHOT_MANIFEST_VERSION must be rejected");
+    assert!(
+        matches!(
+            &err_v4,
+            SnapshotError::InvalidManifest(msg)
+                if msg.contains(&format!("version {next_ver}"))
+        ),
+        "expected InvalidManifest mentioning version {next_ver}, got {err_v4:?}"
+    );
+
+    // 2. Version 3 with no RVIM root and no image-file VMAs is valid and round-trips.
+    let mut v3_no_image = expected_v2_live_task_manifest();
+    v3_no_image.format_version = SNAPSHOT_MANIFEST_VERSION;
+    let wire_no_image = v3_no_image
+        .encode()
+        .expect("v3 manifest without image root or image VMAs must encode");
+    assert_eq!(
+        SnapshotManifest::decode(&wire_no_image).expect("decode v3 non-image manifest"),
+        v3_no_image
+    );
+
+    // 3. Version 3 with an RVIM root and no image-file VMAs is valid and round-trips.
+    let mut v3_rvim_no_image_vma = expected_v3_image_root_manifest();
+    v3_rvim_no_image_vma.memory_spaces[0].vmas.remove(0);
+    let wire_rvim_only = v3_rvim_no_image_vma
+        .encode()
+        .expect("v3 manifest with RVIM root and anonymous VMAs only must encode");
+    assert_eq!(
+        SnapshotManifest::decode(&wire_rvim_only).expect("decode v3 RVIM-only manifest"),
+        v3_rvim_no_image_vma
+    );
 }
 
 #[test]

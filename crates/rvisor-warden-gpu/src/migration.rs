@@ -1068,7 +1068,10 @@ impl GpuMigrationSource {
     ///
     /// Refuses with [`GpuMigrationError::Fenced`] if a lease fence fired, and
     /// refuses with [`GpuMigrationError::InvalidTransition`] if already committed
-    /// (preventing split-brain execution).
+    /// (preventing split-brain execution). If resuming a frozen source fails, the
+    /// world stays stopped and the proxy gate stays closed; the caller retries, or
+    /// fences the proxy gate, which wakes any guest call waiting on it, and then
+    /// terminates the sandbox.
     pub fn abort_and_resume_source<'s, B: BrokerTransport>(
         &mut self,
         proxy: &NvidiaProxy<B>,
@@ -1567,9 +1570,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, GpuMigrationError::PinnedRangeInvalid(_)));
         // Because automatic rollback failed, state must stay FrozenCheckpointed with
-        // cached image so caller can retry abort_and_resume_source instead of wedging!
+        // cached image, stopped world, and armed gate so caller can retry or terminate.
         assert_eq!(source.phase(), GpuMigrationPhase::FrozenCheckpointed);
         assert!(source.frozen_image.is_some());
+        assert!(ctrl.is_world_stopped());
+        assert_eq!(proxy.gate().state(), GateState::Armed);
 
         // Clear fault latch on ctrl and recover via abort_and_resume_source.
         let _ = ctrl.drain_device_mapping_faults();

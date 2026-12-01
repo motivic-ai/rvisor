@@ -29,8 +29,133 @@ SUDO=""
 [ "$(id -u)" != 0 ] && SUDO="sudo -n"
 RUNSC=${RUNSC:-$(command -v runsc || true)}
 RUNSC_ID=""
+CKPT_TARGET_PID=""
+CKPT_TARGET_PGID=""
+CKPT_TARGET_APP_PID=""
+CKPT_HOLD_FD=""
+RUN_CHILD_PID=""
+RUN_CHILD_PGID=""
+NVENV=()
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+close_ckpt_hold() {
+    if [ -n "$CKPT_HOLD_FD" ]; then
+        exec {CKPT_HOLD_FD}>&- 2>/dev/null || true
+        CKPT_HOLD_FD=""
+    fi
+}
+
+signal_ckpt_target() {
+    local sig=$1
+    if [ -n "$CKPT_TARGET_PGID" ]; then
+        kill "-$sig" -- "-$CKPT_TARGET_PGID" 2>/dev/null || true
+    elif [ -n "$CKPT_TARGET_PID" ]; then
+        kill "-$sig" "$CKPT_TARGET_PID" 2>/dev/null || true
+    fi
+}
+
+ckpt_target_alive() {
+    if [ -n "$CKPT_TARGET_PGID" ]; then
+        kill -0 -- "-$CKPT_TARGET_PGID" 2>/dev/null && return 0
+    fi
+    [ -n "$CKPT_TARGET_PID" ] && kill -0 "$CKPT_TARGET_PID" 2>/dev/null
+}
+
+recover_ckpt_target() {
+    local app_pid=$1
+    [ -n "$app_pid" ] || return 0
+    have cuda-checkpoint || return 0
+    if [ -n "$CKPT_TARGET_PGID" ]; then
+        local pgid
+        pgid=$(ps -o pgid= -p "$app_pid" 2>/dev/null | tr -d ' ')
+        [ "$pgid" = "$CKPT_TARGET_PGID" ] || return 0
+    elif [ -n "$CKPT_TARGET_PID" ]; then
+        kill -0 "$CKPT_TARGET_PID" 2>/dev/null || return 0
+    else
+        return 0
+    fi
+    local state
+    state=$(timeout 10 env "${NVENV[@]}" cuda-checkpoint --get-state --pid "$app_pid" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    case "$state" in
+        *checkpoint*)
+            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
+            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
+            ;;
+        *lock*)
+            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
+            ;;
+        *running*)
+            ;;
+        *)
+            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
+            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
+            ;;
+    esac
+}
+
+stop_ckpt_target() {
+    local grace=${1:-0}
+    close_ckpt_hold
+    [ -n "$CKPT_TARGET_PID" ] || return 0
+    if [ "$grace" -gt 0 ]; then
+        local i
+        for i in $(seq "$grace"); do
+            ckpt_target_alive || break
+            sleep 1
+        done
+    fi
+    if ckpt_target_alive; then
+        recover_ckpt_target "$CKPT_TARGET_APP_PID"
+        if [ "$grace" -gt 0 ]; then
+            local i
+            for i in $(seq 5); do
+                ckpt_target_alive || break
+                sleep 0.2
+            done
+        fi
+    fi
+    if ckpt_target_alive; then
+        signal_ckpt_target TERM
+        local i
+        for i in $(seq 10); do
+            ckpt_target_alive || break
+            sleep 0.1
+        done
+        if ckpt_target_alive; then
+            signal_ckpt_target KILL
+        fi
+    fi
+    local tpid=$CKPT_TARGET_PID
+    CKPT_TARGET_PID=""
+    CKPT_TARGET_PGID=""
+    CKPT_TARGET_APP_PID=""
+    wait "$tpid" 2>/dev/null
+}
+
 # Also on Ctrl-C or a kill: the sandbox, runsc's netns mount and its root-owned files.
 cleanup() {
+    trap '' INT TERM
+    close_ckpt_hold
+    if [ -n "$RUN_CHILD_PID" ]; then
+        if jobs -p 2>/dev/null | grep -qx "$RUN_CHILD_PID"; then
+            if [ -n "$RUN_CHILD_PGID" ]; then
+                kill -TERM -- "-$RUN_CHILD_PGID" 2>/dev/null || true
+                sleep 0.2
+                kill -KILL -- "-$RUN_CHILD_PGID" 2>/dev/null || true
+            else
+                kill -TERM "$RUN_CHILD_PID" 2>/dev/null || true
+                sleep 0.2
+                kill -KILL "$RUN_CHILD_PID" 2>/dev/null || true
+            fi
+            wait "$RUN_CHILD_PID" 2>/dev/null || true
+        fi
+        RUN_CHILD_PID=""
+        RUN_CHILD_PGID=""
+    fi
+    if [ -n "$CKPT_TARGET_PID" ]; then
+        stop_ckpt_target 0 || true
+    fi
     if [ -d "$WORK/runsc" ]; then
         # shellcheck disable=SC2086 # $SUDO is empty or "sudo -n"
         [ -n "$RUNSC_ID" ] && $SUDO timeout 30 "$RUNSC" --root "$WORK/runsc/root" delete -force "$RUNSC_ID" >/dev/null 2>&1
@@ -65,7 +190,7 @@ section() { printf '\n######## %s ########\n' "$1"; }
 
 # run LABEL TIMEOUT_S CMD...: prints the command, its output, exit status and wall time.
 run() {
-    local label=$1 secs=$2 t0 t1 rc left
+    local label=$1 secs=$2 t0 t1 rc left cmd_pid
     shift 2
     left=$((BUDGET_END - $(date +%s)))
     if [ "$left" -lt 5 ]; then
@@ -84,8 +209,20 @@ run() {
     [ -n "${HOME:-}" ] && [ "$HOME" != / ] && shown=${shown//"$HOME"/\$HOME}
     printf -- '--- %s\n$ %s\n' "$label" "$shown"
     t0=$(date +%s%N)
-    timeout -k 10 "$secs" "$@" 2>&1
+    if have setsid; then
+        setsid timeout -k 10 "$secs" "$@" 2>&1 &
+        cmd_pid=$!
+        RUN_CHILD_PGID=$cmd_pid
+    else
+        timeout -k 10 "$secs" "$@" 2>&1 &
+        cmd_pid=$!
+        RUN_CHILD_PGID=""
+    fi
+    RUN_CHILD_PID=$cmd_pid
+    wait "$cmd_pid"
     rc=$?
+    RUN_CHILD_PID=""
+    RUN_CHILD_PGID=""
     t1=$(date +%s%N)
     [ "$rc" -eq 124 ] && echo "(timed out after ${secs}s)"
     printf -- '--- %s: exit=%d wall_ms=%d\n' "$label" "$rc" $(((t1 - t0) / 1000000))
@@ -93,7 +230,10 @@ run() {
     return "$rc"
 }
 
-have() { command -v "$1" >/dev/null 2>&1; }
+STRACE_ARGS=(-f -y -qq -e trace=ioctl)
+if have strace && strace --help 2>&1 | grep -q -- '--kill-on-exit'; then
+    STRACE_ARGS+=(--kill-on-exit)
+fi
 
 section "native_gpu_trace.sh"
 echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -185,22 +325,40 @@ if [ "$HAVE_NV" = 1 ]; then
     else
         echo "TORCH_PYTHON has no CUDA-enabled torch: torch_work not recorded"
     fi
+    CKPT_SKIP=""
+    if ! have cuda-checkpoint; then
+        CKPT_SKIP="cuda-checkpoint not found on PATH"
+    elif [ -z "$CUDA_HOME" ] || [ ! -f "$CUDA_HOME/include/cuda.h" ] || [ ! -d "$CUDA_HOME/lib64/stubs" ]; then
+        CKPT_SKIP="CUDA toolkit headers/stubs not found"
+    else
+        have "$NVCC" && run "nvcc -ptx ckpt_kernel.cu" 60 "$NVCC" -ptx \
+            -o "$WORK/ckpt_kernel.ptx" "$TOOLS/native_gpu_probe/ckpt_kernel.cu"
+        CKPT_FLAGS=(-O2 -I"$CUDA_HOME/include" -L"$CUDA_HOME/lib64/stubs")
+        if ! run "cc ckpt.c" 60 cc "${CKPT_FLAGS[@]}" -o "$WORK/ckpt" \
+            "$TOOLS/native_gpu_probe/ckpt.c" -lcuda -ldl -lpthread; then
+            run "cc ckpt.c -DNO_CUSTOM_STORAGE (fallback)" 60 cc "${CKPT_FLAGS[@]}" \
+                -DNO_CUSTOM_STORAGE -o "$WORK/ckpt" \
+                "$TOOLS/native_gpu_probe/ckpt.c" -lcuda -ldl -lpthread \
+                || CKPT_SKIP="ckpt.c failed to build"
+        fi
+    fi
 fi
 
 LABELS=()
 # record NAME TIMEOUT_S CMD...: runs CMD under the recorder (and strace when present);
 # the program's own output and the raw trace stay in $TRACE_DIR.
 record() {
-    local name=$1 secs=$2 trace="$TRACE_DIR/$1.trace" n=0 sn=0 sa=0
+    local name=$1 secs=$2 trace="$TRACE_DIR/$1.trace" n=0 sn=0 sa=0 rc=0
     shift 2
     local cmd=(env "${NVENV[@]}" "NVTRACE_OUT=$trace" ${NVTRACE_PATHS:+"NVTRACE_PATHS=$NVTRACE_PATHS"}
         "LD_PRELOAD=$WORK/libnvtrace.so" "$@")
-    have strace && cmd=(strace -f -y -qq -e trace=ioctl -o "$TRACE_DIR/$name.strace" "${cmd[@]}")
+    have strace && cmd=(strace "${STRACE_ARGS[@]}" -o "$TRACE_DIR/$name.strace" "${cmd[@]}")
     rm -f "$trace"
     run "record $name" "$secs" sh -c 'out=$0; exec "$@" > "$out" 2>&1' "$TRACE_DIR/$name.out" "${cmd[@]}"
+    rc=$?
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out)"
     grep -m1 -E '^(cuda_[a-z]+|torch_work|nv_trace_selftest): ' "$TRACE_DIR/$name.out"
-    [ -s "$trace" ] || { echo "record $name: no trace written"; return 1; }
+    [ -s "$trace" ] || { echo "record $name: no trace written"; return $((rc != 0 ? rc : 1)); }
     n=$(grep -c '^I ' "$trace")
     if [ -f "$TRACE_DIR/$name.strace" ]; then
         sa=$(grep -c -E '(^| )ioctl\(' "$TRACE_DIR/$name.strace")
@@ -211,11 +369,123 @@ record() {
     fi
     echo "raw trace: $(stat -c %s "$trace") bytes, sha256 $(sha256sum "$trace" | cut -d' ' -f1)"
     LABELS+=("$name")
+    return "$rc"
+}
+
+# record_checkpoint: records ckpt.c in hold mode (ckpt-target) across a full
+# lock/checkpoint/restore/unlock cycle driven by cuda-checkpoint (ckpt-caller).
+record_checkpoint() {
+    local left=$((BUDGET_END - $(date +%s)))
+    if [ "$left" -lt 30 ]; then
+        echo "--- checkpoint traces: skipped (TRACE_BUDGET_S exhausted)"
+        SUMMARY+=("record ckpt-target: skipped (budget)" "record ckpt-caller: skipped (budget)")
+        return 125
+    fi
+    local trace="$TRACE_DIR/ckpt-target.trace" out="$TRACE_DIR/ckpt-target.out"
+    local strace_out="$TRACE_DIR/ckpt-target.strace" fifo="$WORK/ckpt-hold.in"
+    local state_file="$WORK/ckpt-caller.state"
+    local ptx="" line="" pid="" rc=0 t0 t1 n=0 sn=0 sa=0
+    local ready_secs=${CKPT_READY_TIMEOUT_S:-60}
+    [ -f "$WORK/ckpt_kernel.ptx" ] && ptx="$WORK/ckpt_kernel.ptx"
+    rm -f "$trace" "$out" "$strace_out" "$fifo" "$state_file"
+    mkfifo "$fifo" || return 1
+    local tcmd=(env "${NVENV[@]}" ${ptx:+"CKPT_PTX=$ptx"} "NVTRACE_OUT=$trace"
+        "LD_PRELOAD=$WORK/libnvtrace.so" "$WORK/ckpt" hold 64)
+    have strace && tcmd=(strace "${STRACE_ARGS[@]}" -o "$strace_out" "${tcmd[@]}")
+    printf -- '--- record ckpt-target\n'
+    t0=$(date +%s%N)
+    if have setsid; then
+        setsid "${tcmd[@]}" <"$fifo" >"$out" 2>&1 &
+        CKPT_TARGET_PID=$!
+        CKPT_TARGET_PGID=$CKPT_TARGET_PID
+    else
+        "${tcmd[@]}" <"$fifo" >"$out" 2>&1 &
+        CKPT_TARGET_PID=$!
+        CKPT_TARGET_PGID=""
+    fi
+    exec {CKPT_HOLD_FD}>"$fifo"
+    for _ in $(seq "$ready_secs"); do
+        line=$(grep -m1 '^READY ' "$out" 2>/dev/null) && break
+        kill -0 "$CKPT_TARGET_PID" 2>/dev/null || break
+        sleep 1
+    done
+    local caller_ok=0 caller_rc=0 caller_state="" failed_action="" target_note=""
+    local labels_before=${#LABELS[@]}
+    if [ -n "$line" ]; then
+        echo "ckpt-target: $line"
+        pid=${line#READY pid=}
+        pid=${pid%% *}
+        [[ "$pid" =~ ^[0-9]+$ ]] && CKPT_TARGET_APP_PID=$pid
+        record ckpt-caller 240 sh -c '
+            state_file=$1
+            pid=$2
+            for a in lock checkpoint restore unlock; do
+                printf "%s\n" "$a" > "$state_file"
+                echo "cuda-checkpoint: action=$a"
+                cuda-checkpoint --action "$a" --pid "$pid" || exit $?
+            done
+            printf "done\n" > "$state_file"
+        ' _ "$state_file" "$pid"
+        caller_rc=$?
+        caller_state=$(cat "$state_file" 2>/dev/null || true)
+        if [ "$caller_rc" -eq 0 ] && [ "$caller_state" = "done" ]; then
+            caller_ok=1
+        else
+            failed_action=${caller_state:-startup}
+            [ "$failed_action" = "done" ] && failed_action="trace"
+            echo "record ckpt-caller: failed at action=$failed_action (exit=$caller_rc)"
+            if [ "${#SUMMARY[@]}" -gt 0 ] && [[ "${SUMMARY[-1]}" == "record ckpt-caller: exit="* ]]; then
+                SUMMARY[-1]="record ckpt-caller: failed at $failed_action (exit=$caller_rc)"
+            fi
+            recover_ckpt_target "$CKPT_TARGET_APP_PID"
+        fi
+        if [ "$caller_ok" = 1 ]; then
+            (printf 'verify\n' >&"$CKPT_HOLD_FD") 2>/dev/null || true
+            for _ in $(seq 60); do
+                grep -q '^VERIFY ' "$out" 2>/dev/null && break
+                kill -0 "$CKPT_TARGET_PID" 2>/dev/null || break
+                sleep 1
+            done
+        fi
+    else
+        target_note=" (no READY)"
+        echo "record ckpt-target: target did not report READY"
+    fi
+    stop_ckpt_target "$([ -n "$line" ] && echo 10 || echo 0)"
+    rc=$?
+    t1=$(date +%s%N)
+    printf -- '--- record ckpt-target: exit=%d%s wall_ms=%d\n' "$rc" "$target_note" $(((t1 - t0) / 1000000))
+    SUMMARY+=("record ckpt-target: exit=$rc$target_note")
+    echo "program output: $(wc -l < "$out") lines (kept in \$TRACE_DIR/ckpt-target.out)"
+    grep -m1 '^VERIFY ' "$out"
+    if [ ! -s "$trace" ]; then
+        echo "record ckpt-target: no trace written"
+        return 1
+    fi
+    n=$(grep -c '^I ' "$trace")
+    if [ -f "$strace_out" ]; then
+        sa=$(grep -c -E '(^| )ioctl\(' "$strace_out")
+        sn=$(grep -c -E "(^| )ioctl\([0-9]+<(${STRACE_PATHS:-/dev/nvidia})" "$strace_out")
+        echo "cross-check ckpt-target: recorder ioctls=$n; strace ioctls on the recorded nodes=$sn (all ioctls=$sa); missed by the recorder=$((sn - n))"
+    else
+        echo "cross-check ckpt-target: recorder ioctls=$n; strace absent"
+    fi
+    echo "raw trace: $(stat -c %s "$trace") bytes, sha256 $(sha256sum "$trace" | cut -d' ' -f1)"
+    if [ "${#LABELS[@]}" -gt "$labels_before" ] && [ "${LABELS[-1]}" = "ckpt-caller" ]; then
+        # Keep ckpt-target before ckpt-caller in the audit table.
+        LABELS=("${LABELS[@]:0:${#LABELS[@]}-1}" ckpt-target ckpt-caller)
+    else
+        LABELS+=(ckpt-target)
+    fi
 }
 
 section "record"
 ALIASES=()
 if [ "$SELF_TEST" = 1 ]; then
+    if have python3; then
+        run "extract_gvisor_nvproxy --self-test" 30 \
+            python3 "$TOOLS/native_gpu_trace/extract_gvisor_nvproxy.py" --self-test || STATUS=1
+    fi
     # Stand-in devices: every ioctl fails, and the recorder must still log each one.
     export NVTRACE_PATHS=/dev/null:/dev/zero:/dev/full
     STRACE_PATHS='/dev/null|/dev/zero|/dev/full'
@@ -238,6 +508,11 @@ if [ "$HAVE_NV" = 1 ]; then
         [ -x "$WORK/$p" ] && record "$p" 120 "$WORK/$p"
     done
     [ "${TORCH:-0}" = 1 ] && record torch_work 300 "$TORCH_PYTHON" -B "$WORK/torch_work.py"
+    if [ -n "${CKPT_SKIP:-}" ]; then
+        echo "checkpoint traces skipped: $CKPT_SKIP"
+    else
+        record_checkpoint
+    fi
 fi
 
 # record_runsc NAME TIMEOUT_S CMD...: CMD under the recorder inside runsc --nvproxy
@@ -287,6 +562,10 @@ EOF
     # shellcheck disable=SC2086
     $SUDO timeout 30 "$RUNSC" --root "$rw/root" delete -force "$id" >/dev/null 2>&1
     RUNSC_ID=""
+    # Some runsc releases take ownership of the file they are given as stdout.
+    # shellcheck disable=SC2086
+    [ -e "$TRACE_DIR/$name.out" ] || { echo "record $name: no program output"; return 1; }
+    [ -n "$SUDO" ] && $SUDO chown -h -- "$(id -u):$(id -g)" "$TRACE_DIR/$name.out"
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out); exit=$rc"
     grep -m1 -E '^(cuda_[a-z]+|torch_work): ' "$TRACE_DIR/$name.out"
     # The out directory is root's and private; still, never follow a link out of it.

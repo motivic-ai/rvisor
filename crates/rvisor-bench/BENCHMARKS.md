@@ -3061,3 +3061,783 @@ All eight guests in each cohort remained live through the last marker. Each proc
 | rvisor | 6.84 (6.09–27.48) | 118.53 (105.70–127.50) |
 | firecracker-128 | 707.16 (677.70–718.73) | 1.43 (1.41–1.44) |
 | firecracker-512 | 720.33 (711.64–731.44) | 1.39 (1.38–1.39) |
+
+## Three-column GPU scoreboard on a native NVIDIA host (`cargo xtask bench gpu`, gpu roadmap Steps 10 and 16)
+
+The first run of the committed GPU scoreboard with all three columns measured: the same guest files under
+`runsc --nvproxy` and under `rvisor-warden` with its per-sandbox `rvisor-warden-gpuio` broker, beside the host binaries
+run natively. The benchmark assembles the guest image itself (the workloads, their library closure, the NVIDIA
+userspace matching the loaded module) and starts `runsc` through `sudo -n`.
+
+- **Command (3 back-to-back invocations):** `cargo xtask bench gpu --require-gpu --iters 5` (default `--warmup 1`; the
+  three columns alternate within each iteration)
+- **Commit:** `d0fc0a839f2e61eaaf17f497e167200de9e33925` (branch `gpu/bench-gpu-self-image`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile); CUDA
+  toolkit 13.4 (`nvcc` 13.4.92) for the two CUDA programs; `runsc release-20261123.2`, `--platform=systrap`;
+  `rvisor-warden --platform=systrap`
+- **Machine:** a shared x86-64 cloud virtual machine: 32 vCPUs (AMD EPYC 7R13), 248 GiB RAM, one NVIDIA L40S
+  (46,068 MiB), Ubuntu 24.04.5, Linux 7.0.0, NVIDIA open kernel module and userspace 615.71.09, no `/dev/kvm`. Other
+  builds ran on the host during the runs (1-minute load average 10.6 before, 7.1 after). Not bare metal: same-run
+  differences and spreads are the result.
+- **What each column times** (the report prints it): native, spawn to exit of the host binary. `runsc`: `sudo -n`,
+  `timeout`, then `runsc run` to exit; `runsc delete` is outside. `rvisor-warden`: the broker's spawn and socket
+  readiness, then the warden from start to exit; the broker's teardown is outside. The image is assembled and imported
+  once, outside every interval. Both guests get an empty environment.
+- **The `sudo -n -- timeout -k 5 120 true` wrapper alone**, measured interleaved in the same run: median 26.00 to
+  26.03 ms across the invocations (22.84–28.14 ms over all runs). It is inside the `runsc` column and is not
+  subtracted from anything below.
+
+### Spread across the 3 invocations (wall ms, median `min .. max` across invocations; 5 measured runs per cell per invocation)
+
+| workload | native Linux | `runsc --nvproxy` (wrapper included) | `rvisor-warden` (broker start included) | correct |
+|---|---:|---:|---:|---|
+| `nvidia-smi` | `24.93 .. 26.00` | `94.49 .. 100.80` | `70.96 .. 76.54` | 15/15 in every column; guest UUID isolation `ok` |
+| `cuda_plain` | `326.07 .. 346.22` | `426.19 .. 458.11` | `491.40 .. 524.15` | 15/15 in every column |
+| `cuda_uvm` | `321.88 .. 334.73` | `457.72 .. 466.44` | `505.33 .. 524.57` | 15/15 in every column |
+
+### What Is Decided vs Open
+
+- **Decided: the rvisor sandbox path runs unmodified `nvidia-smi`, plain CUDA and unified-memory CUDA correctly on a
+  native R615 host.** All 135 measured runs pass, and `nvidia-smi` inside `rvisor-warden` reports the guest UUID, not
+  the host's. This is the hardware half of gpu roadmap Step 10 on this host for its three default workloads.
+- **`nvidia-smi`: nothing is decided between `rvisor-warden` and `runsc`.** The `rvisor-warden` interval is 22.1 to
+  28.7 ms shorter between medians of the same invocation, and the `runsc` interval carries a wrapper measured at 26 ms.
+  The difference is the size of the wrapper. Against native, `rvisor-warden` costs 45 to 52 ms for a 25 ms program.
+- **The two CUDA programs: `rvisor-warden`'s median is above `runsc`'s in every invocation; the size is not decided.**
+  Between medians of the same invocation the difference is 33 to 83 ms (`cuda_plain`) and 47 to 67 ms (`cuda_uvm`),
+  with the wrapper counted against `runsc`. Across invocations the two columns' medians do not overlap (`cuda_plain`:
+  `runsc` at most 458.11, `rvisor-warden` at least 491.40; `cuda_uvm`: 466.44 and 505.33). The per-run ranges within
+  an invocation overlap in two of three invocations for each program, and each cell is 5 runs on a shared host, so
+  this points at work to do and fixes no number. Against native, `rvisor-warden` costs 159 to 178 ms (`cuda_plain`)
+  and 171 to 200 ms (`cuda_uvm`).
+- **Open: where that time goes.** This scoreboard reports one wall time per run. It does not split broker start,
+  warden start, image mount and device calls. The interposed split in `crates/rvisor-warden-gpu/BENCHMARKS.md`
+  measures the proxy and ring without the rvisor kernel and is not a breakdown of this column. Nothing is decided here
+  about per-call cost or the ring's spin budget.
+- **Open: `runsc` without a `sudo` wrapper.** Timing from inside the privileged boundary, or a run as root, would
+  remove the wrapper from the comparison instead of reporting it beside it.
+
+### Not Measured Here
+
+- `torch_work` (no CUDA-enabled PyTorch on this host), `--cold`, and `runsc` or rvisor on KVM (no `/dev/kvm`).
+- `cargo xtask bench gpu-snapshot`: its native mode expects probe programs that are not committed and does not drive
+  a snapshot, so no live snapshot, clone or handover number exists.
+- Bare metal, arm64, a second GPU, MIG.
+- After the three invocations nothing was left behind: no benchmark directory under the temp dir, no mount under it,
+  no benchmark, warden or workload process (checked by listing).
+
+<details>
+<summary>Raw output from the 3 back-to-back invocations, verbatim except that the checkout's absolute path is replaced by `<checkout>` (commit d0fc0a83, click to expand)</summary>
+
+```text
+######## invocation 1 2026-12-01T12:53:59Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+   Compiling rvisor-kernel-platform v0.1.0 (<checkout>/crates/rvisor-kernel-platform)
+   Compiling rvisor-blob v0.1.0 (<checkout>/crates/rvisor-blob)
+   Compiling rvisor-kernel-net v0.1.0 (<checkout>/crates/rvisor-kernel-net)
+   Compiling rvisor-warden-guestfs v0.1.0 (<checkout>/crates/rvisor-warden-guestfs)
+   Compiling rvisor-warden-gpu v0.1.0 (<checkout>/crates/rvisor-warden-gpu)
+   Compiling rvisor-warden-data v0.1.0 (<checkout>/crates/rvisor-warden-data)
+   Compiling rvisor-image v0.1.0 (<checkout>/crates/rvisor-image)
+   Compiling rvisor-worker-pager v0.1.0 (<checkout>/crates/rvisor-worker-pager)
+   Compiling rvisor-warden-snapshot v0.1.0 (<checkout>/crates/rvisor-warden-snapshot)
+   Compiling rvisor-kernel-sys v0.1.0 (<checkout>/crates/rvisor-kernel-sys)
+   Compiling rvisor-worker-switch v0.1.0 (<checkout>/crates/rvisor-worker-switch)
+   Compiling rvisor-warden v0.1.0 (<checkout>/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 18.27s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.02 ms [22.84–27.15] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 25.93 ms [24.86–26.02]; 5/5 PASS | 94.49 ms [90.09–97.68]; 5/5 PASS | 70.96 ms [69.94–72.16]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 346.22 ms [324.94–347.59]; 5/5 PASS | 440.81 ms [413.79–481.45]; 5/5 PASS | 524.15 ms [474.10–542.49]; 5/5 PASS |
+| `cuda_uvm` | 334.73 ms [302.63–360.49]; 5/5 PASS | 458.66 ms [395.75–478.72]; 5/5 PASS | 505.33 ms [459.43–538.08]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 2 2026-12-01T12:54:38Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.03 ms [24.93–27.06] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 24.93 ms [23.93–26.06]; 5/5 PASS | 98.63 ms [93.07–99.60]; 5/5 PASS | 76.54 ms [72.03–78.72]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 332.78 ms [289.20–355.04]; 5/5 PASS | 458.11 ms [399.26–495.14]; 5/5 PASS | 491.40 ms [470.85–585.18]; 5/5 PASS |
+| `cuda_uvm` | 324.17 ms [290.91–367.19]; 5/5 PASS | 457.72 ms [397.37–479.25]; 5/5 PASS | 524.57 ms [494.47–532.85]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 3 2026-12-01T12:54:58Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.00 ms [24.99–28.14] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 26.00 ms [24.92–26.02]; 5/5 PASS | 100.80 ms [97.20–102.92]; 5/5 PASS | 72.14 ms [72.09–74.32]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 326.07 ms [307.74–353.07]; 5/5 PASS | 426.19 ms [416.41–457.63]; 5/5 PASS | 498.08 ms [465.81–552.69]; 5/5 PASS |
+| `cuda_uvm` | 321.88 ms [285.25–344.39]; 5/5 PASS | 466.44 ms [436.46–491.20]; 5/5 PASS | 518.29 ms [491.06–578.18]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+
+## Dashboard read path before pagination: the full sandbox list under churn (`dashboard_load/grid.sh`)
+
+What a dashboard that polls `GET /v1/frontend/sandboxes` costs the control plane before the list is paged, across
+live resources, exited history, viewers and write rate. The stack is `rvisor local up --mode real --worker null`, so
+jobs are placed and recorded and no guest runs. This is the "before" row for the paged list (#1442), which merged
+after the stack commit measured here.
+
+- **Command:** `crates/rvisor-bench/dashboard_load/grid.sh <release binaries> <output directory>` (nine cells, three
+  runs each, a fresh stack per run, 60 s measured per run). Each run is one `load.py` invocation with
+  `--duration 60 --interval 2 --detail-per-poll 2 --burst-factor 10 --burst-seconds 5 --check-viewers 2
+  --seed-concurrency 64 --churn-concurrency 64 --seed <run>` and the cell's `--resources`, `--viewers`,
+  `--event-rate` and `--history`. The tables below are `report.py` over the 27 output files.
+- **Commits:** harness `3e7cc562` (branch `devex/dashboard-load`) for the 27 runs; stack binaries built from `main`
+  at `849b0a24`, which is older than the harness branch point and has the unpaged list. The grid ran from an earlier
+  copy of `grid.sh` with the same cells and the same `load.py` arguments; the committed one takes its directories as
+  arguments, can run a subset of cells, and stops the load and the stack on a signal. The raw output was produced by
+  `report.py` as committed with this record, which adds the "by half" line and changes no other number. The
+  committed `grid.sh` was run for one cell and interrupted once; no number here is from those runs.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo build --release` of `rvisor`,
+  `rvisor-infra-api`, `rvisor-infra-scheduler`, `rvisor-infra-data` and `rvisor-bench` (the null worker); Python 3.12.3.
+- **Machine:** a shared x86-64 cloud virtual machine: 192 vCPUs (Intel Xeon 6975P-C, 2 threads per core), 371 GiB
+  RAM, Ubuntu 24.04.5, Linux 7.0.0, ext4 on NVMe. Stack and harness on the same machine over loopback. Other leads'
+  builds ran on it during the grid: the 1-minute load average at the start of a run was between 1.5 and 15.6. Not
+  bare metal; the spread between the three runs is part of the result.
+
+### Two regimes in every run with a burst
+
+The 100 events/s cells carry a 5 s burst at 1,000 events/s that starts at the middle of the minute. This stack
+completes at most about 200 creates and terminates per second, and the harness queues what it cannot send, so the
+burst's 5,000 events are not worked off by the end of the run: those runs complete 7,892 to 8,881 of 10,500 intended
+events (6,543 in `res-100k` run 2), and their whole second half is spent with a write backlog. `rate-10` works its
+burst off (1,050 of 1,050). `rate-1000` is backlogged from the start. A whole-window median therefore mixes two
+regimes, and the first table splits each run at the middle of the window. Every cell is `min .. max` over the
+three runs; latencies are milliseconds from the moment the request was sent.
+
+| cell | live / exited / viewers / events per s | list p50, first half | list p50, second half | detail p50, first half | detail p50, second half |
+|---|---|---:|---:|---:|---:|
+| `res-1k` | 1,000 / 0 / 10 / 100 | `4 .. 4` | `140 .. 176` | `0.6 .. 0.7` | `145 .. 178` |
+| `base` | 10,000 / 0 / 10 / 100 | `18 .. 136` | `158 .. 169` | `0.4 .. 116.9` | `141 .. 153` |
+| `res-100k` | 100,000 / 0 / 10 / 100 | `187 .. 232` | `341 .. 447` | `0.4 .. 8.3` | `145 .. 201` |
+| `view-1` | 10,000 / 0 / 1 / 100 | `16 .. 19` | `122 .. 141` | `0.2 .. 0.5` | `111 .. 176` |
+| `view-100` | 10,000 / 0 / 100 / 100 | `18 .. 175` | `197 .. 203` | `0.3 .. 152.4` | `165 .. 172` |
+| `rate-10` | 10,000 / 0 / 10 / 10 | `14 .. 15` | `15 .. 16` | `0.2 .. 0.2` | `0.2 .. 0.2` |
+| `rate-1000` | 10,000 / 0 / 10 / 1,000 | `148 .. 176` | `150 .. 171` | `134.3 .. 163.3` | `137 .. 141` |
+| `hist-10k` | 10,000 / 10,000 / 10 / 100 | `41 .. 42` | `179 .. 210` | `0.3 .. 0.4` | `139 .. 150` |
+| `hist-100k` | 10,000 / 100,000 / 10 / 100 | `331 .. 355` | `523 .. 526` | `0.8 .. 5.4` | `172 .. 190` |
+
+Two runs were in the slow regime from the start and account for the upper ends in their rows: `base` run 1 (first
+half: list 136 ms, detail 117 ms) and `view-100` run 1 (175 ms and 152 ms). The other two runs of each have 18 to
+19 ms and 0.3 to 0.4 ms. Neither had a seeding retry, and what backlogged them early is not known.
+
+### Whole-window figures
+
+"From intended send" adds the time a poll waited behind the same viewer's previous poll (one connection per
+viewer, 2 s interval). With the second half backlogged, the p50 and p99 columns here describe the mixture.
+
+| cell | live / exited / viewers / events per s | list p50 | list p99 | list p99 from intended send | detail p50 | detail p99 | list body MB | list MB per viewer-minute |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `res-1k` | 1,000 / 0 / 10 / 100 | `8 .. 12` | `593 .. 836` | `595 .. 838` | `5 .. 8` | `572 .. 814` | `0.59 .. 0.62` | `18 .. 19` |
+| `base` | 10,000 / 0 / 10 / 100 | `87 .. 148` | `953 .. 1818` | `1026 .. 6760` | `100 .. 131` | `1001 .. 1639` | `2.12 .. 2.13` | `64 .. 64` |
+| `res-100k` | 100,000 / 0 / 10 / 100 | `253 .. 302` | `747 .. 2390` | `748 .. 4929` | `18 .. 102` | `646 .. 2498` | `17.36 .. 17.43` | `477 .. 523` |
+| `view-1` | 10,000 / 0 / 1 / 100 | `24 .. 29` | `372 .. 586` | `373 .. 587` | `3 .. 80` | `502 .. 663` | `2.11 .. 2.12` | `63 .. 64` |
+| `view-100` | 10,000 / 0 / 100 / 100 | `25 .. 188` | `656 .. 2270` | `657 .. 6558` | `4 .. 162` | `636 .. 1723` | `2.09 .. 2.12` | `63 .. 64` |
+| `rate-10` | 10,000 / 0 / 10 / 10 | `15 .. 16` | `22 .. 23` | `23 .. 25` | `0 .. 0` | `1 .. 4` | `1.74 .. 1.74` | `52 .. 52` |
+| `rate-1000` | 10,000 / 0 / 10 / 1,000 | `155 .. 168` | `582 .. 1116` | `585 .. 3125` | `136 .. 153` | `672 .. 1163` | `2.28 .. 2.43` | `68 .. 73` |
+| `hist-10k` | 10,000 / 10,000 / 10 / 100 | `54 .. 62` | `633 .. 655` | `635 .. 655` | `7 .. 8` | `565 .. 689` | `4.59 .. 4.60` | `138 .. 138` |
+| `hist-100k` | 10,000 / 100,000 / 10 / 100 | `409 .. 455` | `1025 .. 1668` | `1380 .. 2029` | `39 .. 112` | `657 .. 701` | `26.83 .. 26.84` | `805 .. 805` |
+
+| cell | churn intended per s | churn achieved per s | list send lateness p99 ms | harness CPU core-s per 60 s |
+|---|---:|---:|---:|---:|
+| `res-1k` | 175 | `132 .. 147` | `2 .. 2` | `4.3 .. 5.0` |
+| `base` | 175 | `143 .. 146` | `304 .. 6000` | `6.0 .. 6.2` |
+| `res-100k` | 175 | `109 .. 145` | `91 .. 3231` | `18.5 .. 21.4` |
+| `view-1` | 175 | `142 .. 148` | `11 .. 23` | `4.7 .. 4.8` |
+| `view-100` | 175 | `135 .. 140` | `9 .. 5942` | `14.3 .. 15.0` |
+| `rate-10` | 18 | `18 .. 18` | `2 .. 2` | `2.0 .. 2.2` |
+| `rate-1000` | 1750 | `170 .. 202` | `12 .. 2873` | `7.5 .. 8.9` |
+| `hist-10k` | 175 | `143 .. 146` | `18 .. 20` | `7.9 .. 8.3` |
+| `hist-100k` | 175 | `132 .. 139` | `398 .. 913` | `24.6 .. 25.1` |
+
+Intended churn is the average over the minute with the burst (100 events/s gives 175).
+
+### Correctness in the same runs
+
+- No sandbox list request and no detail request failed in any of the 27 runs; one worker list request failed, in
+  `res-100k` run 2. Of the list responses checked for consistency (60 per run; 30 in the `view-1` runs and 56 in
+  `res-100k` run 2), none had a duplicate `job_id` and none missed a sandbox it had to contain.
+- Churn calls that failed: 2 in `base` run 1 and 4 in `res-100k` run 2. Completed churn calls per run were between
+  1,050 (`rate-10`) and 12,116.
+- Seeding at 64 concurrent creates retried calls in 5 of 27 runs (33, 116, 74, 64 and 1 retries; the count covers
+  `503` answers and transport errors alike); every seed completed.
+- `res-100k` run 2 is the one run that is not clean: 25 of 300 polls were dropped because the viewer was still
+  waiting when their time came, and `load.py` exited 1 at cleanup with one create left in doubt (its measurement
+  records are complete, and every sandbox it knew of was terminated: 103,273 of 103,273). The likely cause is that
+  an in-doubt create is resolved by re-sending the request, and the API's five-minute request deadline had passed
+  by the time the long terminate phase reached it; the harness does not log why the resolution failed, so this is
+  not established. Resolving in-doubt creates before the terminate phase, and logging the failure, is a harness
+  follow-up.
+- During about the first minute of `res-1k` run 1, a second stack of the same kind, idle, was running on the machine.
+
+### What Is Decided vs Open
+
+- **Decided: the dashboard does not poll the full list.** By differences between cells with the same churn, one
+  list response carries about 170 bytes per live sandbox (168 and 170) and about 247 bytes per exited one (247 and
+  248). A viewer polling every 2 s reads 52 MB a minute for 10,000 live sandboxes alone (`rate-10`), 64 MB with the
+  exited entries a minute of churn leaves behind (`base`), and 523 MB at 100,000 (the two `res-100k` runs without
+  dropped polls). The byte counts barely move between runs; this does not rest on the latency spread. The dashboard
+  reads the paged list (#1442).
+- **Decided: exited sandboxes have to leave the default list or be paged.** Every exited sandbox was still in the
+  first list response (10,000 of 10,000 and 100,000 of 100,000). With 100,000 of them retained beside 10,000 live
+  sandboxes, the median list read before the burst is 331 to 355 ms, against 18 to 19 ms for the same 10,000 live
+  sandboxes without them (the two `base` runs that were not slow from the start) and 41 to 42 ms with 10,000.
+- **Observed, within each run: while writes are backlogged, every read takes about 150 ms.** In the first half a
+  read of one sandbox (a 408-byte response) has a median of 0.2 to 0.7 ms in 17 of the 24 runs that are not
+  `rate-1000`, 0.9 to 8.3 ms in five runs of the two cells with 100,000 or more entries, and above 100 ms in the two
+  runs that were slow from the start; in the second half it is 111 to 201 ms in every run with a burst, and so is
+  `rate-1000` throughout. The list of 1,000 sandboxes goes from 4 ms to 140 to 176 ms the same way. `rate-10`,
+  which never backlogs, stays at 14 to 16 ms and 0.2 ms in both halves. The comparison is inside one run on one stack, so it does not depend on the
+  spread between runs. Where the 150 ms comes from is control's to find; the harness does not look inside the API.
+- **Observed: the write path levels off near 200 events per second here.** Asked for 1,750 creates and terminates
+  per second at 64 concurrent, the stack completed 170 to 202; the cells asked for 175 on average completed 132 to
+  148 (109 in `res-100k` run 2). This is one API process and one log on one machine with null workers, and says
+  nothing about a deployed region.
+- **Observed, not decided: no viewer effect on the median up to 100 viewers.** Before the burst the list median at
+  10,000 sandboxes is 16 to 19 ms with 1, 10 and 100 viewers in seven of nine runs; the other two are the runs that
+  were slow from the start. Setting two runs aside after the fact is a judgement, so this is not a decision.
+- **Nothing is decided from the p99 columns.** They are the backlogged half of each run. The harness was not short
+  of CPU (at most 25.1 core-seconds per 60 s, in several threads), so the lateness is polls waiting behind slow
+  responses, not the load generator.
+- **Open: the same grid against the paged route, and a grid whose burst the stack can work off.** `load.py` reads
+  the unpaged route only; the "after" row needs a paging mode in the harness and stack binaries from a commit with
+  #1442. A burst sized to the stack (or none) would give a clean steady-state row for each cell.
+
+### Not Measured Here
+
+- Browser cost (parsing, reconciliation, layout); that is the browser pass that follows this harness.
+- A real worker, a second machine, a network between viewer and API, TLS, or arm64.
+- One million exited sandboxes (the README's proposed grid names it; this grid stops at 100,000).
+- More than three runs per cell, or runs on an idle machine.
+
+<details>
+<summary>Raw `report.py` output for the 27 runs (harness 3e7cc562, stack 849b0a24, click to expand)</summary>
+
+```text
+=== grid/base.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   147.62  1052.11  1817.77  2951.35   174.28  5430.97  6759.70  7649.98    30.0  2120345.3  2727039  63610358.0
+workers_list    300    0   139.94   779.04  2247.93  3027.45        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  595    0   131.09   760.78  1638.72  4034.33        -        -        -        -    59.5      408.0      410     24278.7
+list send lateness ms p50=1.53 p99=5999.54 max=6342.62; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=136.13 / 168.85, workers_list=126.67 / 155.56, sandbox_detail=116.92 / 146.10
+dropped_polls: 0
+harness: cpu 6.00 core-s over 60.00 s (10.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.20/s (8592 ok, 2 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14297/14297, remaining=0, in_doubt=0, errors=0)
+
+=== grid/base.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    86.53   455.93   952.77  1371.17    87.71   526.42  1025.72  1371.50    30.0  2116898.1  2726110  63506941.9
+workers_list    298    0    92.75   459.46  1004.53  1209.96        -        -        -        -    29.8     2682.0     2682     79923.6
+sandbox_detail  593    0    99.59   462.07  1001.40  1454.53        -        -        -        -    59.3      408.2      410     24203.4
+list send lateness ms p50=1.60 p99=304.07 max=849.23; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=18.75 / 158.24, workers_list=0.78 / 167.37, sandbox_detail=0.38 / 152.95
+dropped_polls: 0
+harness: cpu 6.07 core-s over 60.00 s (10.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=142.85/s (8571 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14286/14286, remaining=0, in_doubt=0, errors=0)
+
+=== grid/base.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   124.55   603.53  1303.35  2433.64   127.30  1453.51  2679.17  3314.22    30.0  2126134.5  2755523  63784035.2
+workers_list    299    0   117.96   456.43  1994.03  2838.48        -        -        -        -    29.9     2682.0     2682     80191.8
+sandbox_detail  597    0   107.63   412.20  1088.00  4266.86        -        -        -        -    59.7      408.2      410     24368.0
+list send lateness ms p50=1.49 p99=2560.57 max=2919.00; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.63 / 163.08, workers_list=0.70 / 148.57, sandbox_detail=0.42 / 141.03
+dropped_polls: 0
+harness: cpu 6.22 core-s over 60.00 s (10.4% of one core)
+seeding: retries=74 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.85/s (8751 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14376/14376, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.1.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   454.63   924.49  1667.81  2473.72   480.11  1207.65  2028.52  2486.00    30.0  26830706.4  27373492  804921192.6
+workers_list    297    0   113.21   502.01   686.64   783.23        -        -        -        -    29.7      2682.0      2682      79655.4
+sandbox_detail  591    0   112.13   505.31   701.18  1061.56        -        -        -        -    59.1       412.0       412      24349.2
+list send lateness ms p50=1.72 p99=913.26 max=1417.44; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=354.92 / 526.02, workers_list=4.77 / 191.15, sandbox_detail=5.44 / 189.68
+dropped_polls: 0
+harness: cpu 24.83 core-s over 60.00 s (41.4% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=132.38/s (7943 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=113972/113972, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.2.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   426.69   841.85  1024.99  1513.67   433.70  1025.14  1525.72  2370.83    30.0  26834678.1  27393577  805040344.0
+workers_list    297    0    50.93   475.54   713.46  2265.30        -        -        -        -    29.7      2682.0      2682      79655.4
+sandbox_detail  590    0    45.19   428.05   656.61  1337.97        -        -        -        -    59.0       411.8       412      24298.1
+list send lateness ms p50=1.59 p99=856.75 max=1923.78; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=333.04 / 526.22, workers_list=0.94 / 189.54, sandbox_detail=3.70 / 171.94
+dropped_polls: 0
+harness: cpu 25.07 core-s over 60.00 s (41.8% of one core)
+seeding: retries=1 failures=0
+churn: intended=175.00/s (10500 events), achieved=133.78/s (8027 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=114014/114014, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-100k.3.jsonl ===
+params: resources=10000 history=100000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   409.00   857.13  1084.24  1474.80   439.41   925.58  1380.22  1512.47    30.0  26842490.7  27427434  805274722.0
+workers_list    298    0    52.71   450.30   812.21   875.54        -        -        -        -    29.8      2682.0      2682      79923.6
+sandbox_detail  593    0    39.29   434.76   668.71   805.93        -        -        -        -    59.3       411.8       501      24420.7
+list send lateness ms p50=1.64 p99=397.60 max=867.84; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=331.00 / 522.59, workers_list=0.76 / 193.39, sandbox_detail=0.85 / 177.17
+dropped_polls: 0
+harness: cpu 24.57 core-s over 60.00 s (41.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.43/s (8366 ok, 0 failed)
+exited_entries_first_list: 100000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=114183/114183, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.1.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    57.51   403.30   638.01   788.59    59.05   404.62   638.62   790.14    30.0  4599950.5  5210163  137998515.3
+workers_list    299    0     7.34   357.41   539.08   919.77        -        -        -        -    29.9     2682.0     2682      80191.8
+sandbox_detail  596    0     7.56   376.21   688.91   800.65        -        -        -        -    59.6      410.0      410      24436.0
+list send lateness ms p50=1.78 p99=18.84 max=40.55; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.35 / 178.68, workers_list=0.84 / 148.81, sandbox_detail=0.37 / 148.07
+dropped_polls: 0
+harness: cpu 8.27 core-s over 60.00 s (13.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.75/s (8745 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24373/24373, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.2.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    62.09   514.00   654.58   850.52    66.06   514.67   655.40   852.08    30.0  4594146.3  5201545  137824389.1
+workers_list    299    0     5.79   416.38   669.21   912.97        -        -        -        -    29.9     2682.0     2682      80191.8
+sandbox_detail  596    0     7.44   404.91   604.66   819.10        -        -        -        -    59.6      410.0      410      24436.0
+list send lateness ms p50=1.59 p99=19.71 max=29.81; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.64 / 210.37, workers_list=0.81 / 152.77, sandbox_detail=0.42 / 150.22
+dropped_polls: 0
+harness: cpu 8.00 core-s over 60.00 s (13.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.05/s (8583 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24292/24292, remaining=0, in_doubt=0, errors=0)
+
+=== grid/hist-10k.3.jsonl ===
+params: resources=10000 history=10000 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  -----------
+sandboxes_list  300    0    54.49   386.95   633.31   739.74    56.50   387.84   634.53   740.65    30.0  4601065.7  5212968  138031971.0
+workers_list    300    0     3.82   441.90   667.08   878.95        -        -        -        -    30.0     2682.0     2682      80460.0
+sandbox_detail  596    0     7.98   384.26   565.32   752.32        -        -        -        -    59.6      409.9      410      24429.7
+list send lateness ms p50=1.90 p99=17.90 max=22.22; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=40.77 / 207.75, workers_list=0.61 / 148.28, sandbox_detail=0.33 / 138.68
+dropped_polls: 0
+harness: cpu 7.88 core-s over 60.00 s (13.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=146.23/s (8774 ok, 0 failed)
+exited_entries_first_list: 10000
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=24387/24387, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    15.51    19.09    22.51   222.90    17.57    21.13    23.79   224.50    30.0  1740357.0  1807488  52210708.8
+workers_list    300    0     0.55     1.02     4.69    32.77        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.18     0.74     3.82    30.62        -        -        -        -    60.0      407.8      410     24470.2
+list send lateness ms p50=2.05 p99=2.16 max=17.72; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=15.15 / 15.98, workers_list=0.57 / 0.53, sandbox_detail=0.18 / 0.19
+dropped_polls: 0
+harness: cpu 2.18 core-s over 60.00 s (3.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    15.59    20.09    22.75    35.05    17.68    21.80    24.59    47.63    30.0  1740358.6  1807488  52210757.2
+workers_list    300    0     0.50     1.11     1.81     3.23        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.18     0.56     0.79     4.06        -        -        -        -    60.0      407.9      410     24471.0
+list send lateness ms p50=2.06 p99=2.22 max=12.57; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.67 / 16.39, workers_list=0.48 / 0.52, sandbox_detail=0.17 / 0.18
+dropped_polls: 0
+harness: cpu 2.17 core-s over 60.00 s (3.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-10.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=10.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0    14.70    16.68    21.97    23.82    16.80    18.87    23.20    39.61    30.0  1740361.3  1807488  52210838.3
+workers_list    300    0     0.45     0.72     0.89     2.76        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  600    0     0.17     0.39     0.66     4.11        -        -        -        -    60.0      407.9      410     24472.0
+list send lateness ms p50=2.07 p99=2.29 max=16.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.12 / 15.15, workers_list=0.45 / 0.43, sandbox_detail=0.17 / 0.17
+dropped_polls: 0
+harness: cpu 2.01 core-s over 60.00 s (3.4% of one core)
+seeding: retries=0 failures=0
+churn: intended=17.50/s (1050 events), achieved=17.50/s (1050 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=10525/10525, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.1.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   154.68   428.32   582.36   910.56   156.53   430.53   584.61   911.66    30.0  2425646.9  3168151  72769407.6
+workers_list    299    0   146.03   487.71   631.19   697.87        -        -        -        -    29.9     2682.0     2682     80191.8
+sandbox_detail  595    0   137.00   435.58   688.32   874.87        -        -        -        -    59.5      408.4      410     24298.8
+list send lateness ms p50=1.35 p99=13.62 max=42.14; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=147.53 / 170.86, workers_list=147.77 / 139.42, sandbox_detail=136.25 / 137.32
+dropped_polls: 0
+harness: cpu 8.91 core-s over 60.00 s (14.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=201.93/s (12116 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=16058/16058, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.2.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   168.17   638.83  1115.97  2769.97   179.23  2010.06  3125.37  3406.04    30.0  2281314.8  2921677  68439445.1
+workers_list    300    0   149.39   667.49  1605.39  2807.25        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  598    0   152.85   620.06  1163.38  2102.78        -        -        -        -    59.8      408.3      410     24415.4
+list send lateness ms p50=1.25 p99=2873.41 max=3132.03; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=176.15 / 155.15, workers_list=164.58 / 144.06, sandbox_detail=163.31 / 140.72
+dropped_polls: 0
+harness: cpu 7.55 core-s over 60.00 s (12.6% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=170.33/s (10220 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=15110/15110, remaining=0, in_doubt=0, errors=0)
+
+=== grid/rate-1000.3.jsonl ===
+params: resources=10000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=1000.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  300    0   156.49   447.25   644.37  1123.13   157.84   448.90   645.53  1124.93    30.0  2412558.1  3153782  72376741.7
+workers_list    300    0   140.89   435.23   638.63   898.31        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  599    0   136.10   443.17   672.13  1201.96        -        -        -        -    59.9      408.1      410     24443.9
+list send lateness ms p50=1.33 p99=11.78 max=36.20; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=161.70 / 150.47, workers_list=147.06 / 136.49, sandbox_detail=134.26 / 139.17
+dropped_polls: 0
+harness: cpu 7.98 core-s over 60.00 s (13.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=1750.00/s (105000 events), achieved=200.88/s (12053 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=16027/16027, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-100k.1.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   301.69   897.83  1200.73  1946.74   321.71  1176.83  2197.15  3204.99    30.0  17430677.4  18044115  522920322.0
+workers_list    297    0   104.50   562.29  1018.70  1832.12        -        -        -        -    29.7      2690.0      2690      79893.0
+sandbox_detail  594    0   101.76   475.66  1011.83  2150.79        -        -        -        -    59.4       409.9       412      24347.4
+list send lateness ms p50=1.70 p99=1873.60 max=2615.11; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=231.78 / 365.56, workers_list=11.16 / 143.95, sandbox_detail=8.34 / 144.88
+dropped_polls: 0
+harness: cpu 21.37 core-s over 60.00 s (35.6% of one core)
+seeding: retries=33 failures=0
+churn: intended=175.00/s (10500 events), achieved=144.95/s (8697 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=104349/104349, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-100k.2.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  275    0   272.30   845.98  2389.64  2694.34   283.28  1142.75  4928.89  5845.79    27.5  17355319.6  17783355  477271288.4
+workers_list    274    1    28.11   619.72  2426.74  5090.38        -        -        -        -    27.4      2681.2      2690      73465.5
+sandbox_detail  538    0    18.32   729.42  2497.93  4876.78        -        -        -        -    53.8       409.8       412      22048.4
+list send lateness ms p50=1.85 p99=3231.11 max=4526.97; list reads checked=56
+act_p50 ms by half of the window (first / second): sandboxes_list=201.08 / 446.78, workers_list=4.67 / 209.32, sandbox_detail=4.18 / 201.06
+dropped_polls: 25
+harness: cpu 18.52 core-s over 60.00 s (30.9% of one core)
+seeding: retries=116 failures=0
+churn: intended=175.00/s (10500 events), achieved=109.05/s (6543 ok, 4 failed)
+exited_entries_first_list: 2
+violations: duplicate=0, missing=0
+cleanup: incomplete (terminated=103273/103273, remaining=0, in_doubt=1, errors=1)
+
+=== grid/res-100k.3.jsonl ===
+params: resources=100000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm      mean_B     max_B         B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ----------  --------  -----------
+sandboxes_list  300    0   252.51   589.78   747.32   981.91   267.11   620.89   748.22   984.92    30.0  17418529.8  17993770  522555893.6
+workers_list    299    0    21.72   432.33   825.95   907.94        -        -        -        -    29.9      2690.0      2690      80431.0
+sandbox_detail  592    0    25.17   427.33   645.65   913.66        -        -        -        -    59.2       409.8       412      24263.0
+list send lateness ms p50=1.72 p99=90.67 max=111.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=186.63 / 341.02, workers_list=1.01 / 159.05, sandbox_detail=0.39 / 164.49
+dropped_polls: 0
+harness: cpu 19.29 core-s over 60.00 s (32.2% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=138.02/s (8281 ok, 0 failed)
+exited_entries_first_list: 4
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=104141/104141, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.1.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0     8.23   360.82   593.24   894.69    10.29   361.83   594.53   896.83    30.0  608284.6  1209973  18248537.5
+workers_list    298    0     9.92   393.87   806.09   999.77        -        -        -        -    29.8    2674.0     2674     79685.2
+sandbox_detail  595    0     5.07   383.32   607.77   949.30        -        -        -        -    59.5     405.7      408     24136.3
+list send lateness ms p50=1.54 p99=2.18 max=12.85; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.26 / 145.09, workers_list=3.34 / 158.60, sandbox_detail=0.66 / 160.46
+dropped_polls: 0
+harness: cpu 4.88 core-s over 60.00 s (8.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=143.30/s (8598 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=5299/5299, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.2.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0    12.26   493.89   836.49  1108.90    13.75   496.81   838.19  1109.98    30.0  585795.7  1123406  17573872.1
+workers_list    299    0    23.65   457.31   957.34  2478.91        -        -        -        -    29.9    2674.0     2674     79952.6
+sandbox_detail  592    0     8.41   449.46   814.11  1217.85        -        -        -        -    59.2     406.5      497     24064.8
+list send lateness ms p50=1.69 p99=2.44 max=179.27; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.39 / 175.68, workers_list=3.65 / 167.41, sandbox_detail=0.56 / 178.35
+dropped_polls: 0
+harness: cpu 4.29 core-s over 60.00 s (7.2% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=131.53/s (7892 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=4946/4946, remaining=0, in_doubt=0, errors=0)
+
+=== grid/res-1k.3.jsonl ===
+params: resources=1000 history=0 viewers=10 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route             n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm    mean_B    max_B        B/vm
+--------------  ---  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  --------  -------  ----------
+sandboxes_list  300    0    12.26   370.72   608.68   759.99    13.39   371.85   609.92   760.91    30.0  620254.9  1237744  18607646.4
+workers_list    299    0    15.41   399.94   599.79   891.00        -        -        -        -    29.9    2674.0     2674     79952.6
+sandbox_detail  596    0     4.66   346.87   571.58   668.31        -        -        -        -    59.6     406.4      495     24222.9
+list send lateness ms p50=1.74 p99=2.38 max=9.60; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.42 / 139.67, workers_list=3.64 / 145.41, sandbox_detail=0.64 / 144.51
+dropped_polls: 0
+harness: cpu 4.98 core-s over 60.00 s (8.3% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=146.85/s (8811 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=5406/5406, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.1.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    24.00   238.00   481.97   481.97    25.24   239.33   493.20   493.20    30.0  2110578.5  2698074  63317354.0
+workers_list    30    0     2.94   300.49   346.33   346.33        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0    80.44   313.65   662.98   662.98        -        -        -        -    60.0      408.2      410     24490.0
+list send lateness ms p50=1.62 p99=11.23 max=11.23; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=17.58 / 138.68, workers_list=0.53 / 144.14, sandbox_detail=0.35 / 176.46
+dropped_polls: 0
+harness: cpu 4.68 core-s over 60.00 s (7.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=145.08/s (8705 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14353/14353, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.2.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    29.32   444.94   585.74   585.74    31.36   445.39   587.19   587.19    30.0  2107647.6  2679064  63229428.0
+workers_list    30    0    31.66   293.39   351.43   351.43        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0    11.87   402.50   527.68   527.68        -        -        -        -    60.0      408.2      410     24492.0
+list send lateness ms p50=1.73 p99=19.94 max=19.94; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=18.61 / 121.72, workers_list=1.01 / 141.53, sandbox_detail=0.46 / 110.54
+dropped_polls: 0
+harness: cpu 4.84 core-s over 60.00 s (8.1% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=142.33/s (8540 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14270/14270, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-1.3.jsonl ===
+params: resources=10000 history=0 viewers=1 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route            n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  --  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  30    0    24.28   310.48   371.63   371.63    24.61   311.87   372.85   372.85    30.0  2117687.1  2717236  63530613.0
+workers_list    30    0     3.49   336.64   415.32   415.32        -        -        -        -    30.0     2682.0     2682     80460.0
+sandbox_detail  60    0     2.93   413.60   502.09   502.09        -        -        -        -    60.0      408.1      410     24488.0
+list send lateness ms p50=1.39 p99=22.77 max=22.77; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=16.19 / 141.31, workers_list=0.52 / 128.80, sandbox_detail=0.18 / 131.53
+dropped_polls: 0
+harness: cpu 4.77 core-s over 60.00 s (8.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=148.02/s (8881 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14441/14441, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.1.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=1
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0   187.71  1049.36  2270.03  4573.63   234.84  4924.27  6558.38  8329.79    30.0  2091732.7  2672593  62751981.4
+workers_list    2992    0   167.60   821.65  1857.66  4555.34        -        -        -        -    29.9     2682.0     2682     80245.4
+sandbox_detail  5949    0   161.66   818.90  1722.89  4046.07        -        -        -        -    59.5      407.8      497     24262.0
+list send lateness ms p50=1.59 p99=5941.56 max=7807.45; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=175.36 / 197.77, workers_list=164.48 / 170.77, sandbox_detail=152.40 / 168.04
+dropped_polls: 0
+harness: cpu 15.01 core-s over 60.00 s (25.0% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=134.63/s (8078 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14039/14039, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.2.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=2
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0    25.79   430.26   666.11  1115.70    28.58   433.74   667.58  1116.77    30.0  2120277.2  2705457  63608316.8
+workers_list    2993    0     4.48   409.39   664.11  1340.78        -        -        -        -    29.9     2682.0     2682     80272.3
+sandbox_detail  5961    0     4.05   409.37   672.63  1824.88        -        -        -        -    59.6      408.0      410     24321.9
+list send lateness ms p50=1.99 p99=10.82 max=334.19; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.65 / 197.32, workers_list=0.57 / 176.53, sandbox_detail=0.30 / 171.77
+dropped_polls: 0
+harness: cpu 14.49 core-s over 60.00 s (24.2% of one core)
+seeding: retries=64 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.63/s (8378 ok, 0 failed)
+exited_entries_first_list: 1
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14189/14189, remaining=0, in_doubt=0, errors=0)
+
+=== grid/view-100.3.jsonl ===
+params: resources=10000 history=0 viewers=100 duration=60.0s interval=2.0s detail=2 event_rate=100.0/s burst=10.0x/5.0s seed=3
+latencies in ms (act = actual-send, int = intended-send); vm = viewer-minute
+route              n  err  act_p50  act_p95  act_p99  act_max  int_p50  int_p95  int_p99  int_max  req/vm     mean_B    max_B        B/vm
+--------------  ----  ---  -------  -------  -------  -------  -------  -------  -------  -------  ------  ---------  -------  ----------
+sandboxes_list  3000    0    25.31   457.58   656.16  1528.22    27.38   459.43   657.14  1528.92    30.0  2120348.6  2705724  63610458.2
+workers_list    2994    0     4.23   421.07   641.53  1266.87        -        -        -        -    29.9     2682.0     2682     80299.1
+sandbox_detail  5964    0     3.70   421.01   635.71  1176.32        -        -        -        -    59.6      408.0      499     24335.0
+list send lateness ms p50=1.46 p99=9.05 max=298.66; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.84 / 202.55, workers_list=0.59 / 169.58, sandbox_detail=0.32 / 165.43
+dropped_polls: 0
+harness: cpu 14.26 core-s over 60.00 s (23.8% of one core)
+seeding: retries=0 failures=0
+churn: intended=175.00/s (10500 events), achieved=139.17/s (8350 ok, 0 failed)
+exited_entries_first_list: 0
+violations: duplicate=0, missing=0
+cleanup: ok (terminated=14175/14175, remaining=0, in_doubt=0, errors=0)
+```
+
+</details>

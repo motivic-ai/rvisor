@@ -1871,7 +1871,6 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     let wakeup = Arc::new(ApiReplicaWakeup::new(
         api_client_cfg.clone(),
         Arc::clone(&api_dir),
-        Duration::from_secs(5),
     ));
     let coord = Arc::new(ScaleFromZeroCoordinator::new(
         ScaleFromZeroConfig {

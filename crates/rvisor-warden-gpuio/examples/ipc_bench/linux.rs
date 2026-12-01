@@ -17,14 +17,24 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::fs;
+use std::hint::black_box;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use rvisor_warden_gpuio::ring::{DEFAULT_SPIN_BUDGET_NS, SPIN_CLOCK_STRIDE};
+use rvisor_warden_gpuio::{
+    BrokerClient, BrokerConfig, BrokerFd, BrokerServer, FnExecutor, IoctlJobRequest, IoctlResult,
+    IoctlRing,
+};
 
 const PAYLOAD_SIZES: &[usize] = &[64, 4 * 1024, 64 * 1024, 1024 * 1024];
 const CONCURRENCY_LEVELS: &[usize] = &[1, 4, 8, 16];
@@ -570,11 +580,52 @@ fn has_queued_work(hdr: &ShmRingHeader) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum SpinMode {
+    Iters(u32),
+    Time(Duration),
+}
+
+#[inline]
+fn spin_until(mode: SpinMode, mut stop: impl FnMut() -> bool) -> bool {
+    match mode {
+        SpinMode::Iters(n) => {
+            for _ in 0..n {
+                if stop() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            false
+        }
+        SpinMode::Time(budget) => {
+            if budget.is_zero() {
+                return false;
+            }
+            if stop() {
+                return true;
+            }
+            let start = Instant::now();
+            let mut iter = 0u32;
+            loop {
+                std::hint::spin_loop();
+                if stop() {
+                    return true;
+                }
+                iter = iter.wrapping_add(1);
+                if iter & (SPIN_CLOCK_STRIDE - 1) == 0 && start.elapsed() >= budget {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 fn bench_shm_futex(
     arena: &Arc<ShmRegion>,
     payload_size: usize,
     concurrency: usize,
-    spin_iters: u32,
+    spin: SpinMode,
 ) -> BenchResult {
     let ring_size = std::mem::size_of::<ShmRingHeader>();
     let ring_shm = Arc::new(ShmRegion::new("gpuio_bench_ring", ring_size).unwrap());
@@ -638,15 +689,9 @@ fn bench_shm_futex(
                         if hdr.shutdown.load(Ordering::SeqCst) != 0 {
                             break;
                         }
-                        let mut spun = false;
-                        for _ in 0..spin_iters {
-                            if has_queued_work(hdr) || hdr.shutdown.load(Ordering::SeqCst) != 0 {
-                                spun = true;
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
-                        if spun {
+                        if spin_until(spin, || {
+                            has_queued_work(hdr) || hdr.shutdown.load(Ordering::SeqCst) != 0
+                        }) {
                             continue;
                         }
                         let seq_word = hdr.submit_seq.load(Ordering::SeqCst);
@@ -743,14 +788,11 @@ fn bench_shm_futex(
                             futex_wake(&hdr.submit_seq, 1);
                         }
 
-                        for _ in 0..spin_iters {
-                            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                                let st = slot.status.load(Ordering::Relaxed);
-                                slot.state.store(SLOT_IDLE, Ordering::Release);
-                                hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
-                                return st;
-                            }
-                            std::hint::spin_loop();
+                        if spin_until(spin, || slot.state.load(Ordering::Acquire) == SLOT_DONE) {
+                            let st = slot.status.load(Ordering::Relaxed);
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                            hdr.free_bitmap.fetch_or(slot_mask, Ordering::Release);
+                            return st;
                         }
                         loop {
                             if slot.state.load(Ordering::Acquire) == SLOT_DONE {
@@ -985,7 +1027,501 @@ fn fmt_size(sz: usize) -> String {
     }
 }
 
+const DEFAULT_BUDGETS_US: &[u64] = &[2, 5, 10, 20, 50, 100, 200];
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> io::Result<Self> {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-ipc-bench-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_schedstat_ns(path: &str) -> u64 {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    text.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn thread_cpu_ns() -> u64 {
+    read_schedstat_ns("/proc/thread-self/schedstat")
+}
+
+fn process_cpu_ns(pid: u32) -> u64 {
+    let dir = format!("/proc/{pid}/task");
+    let mut sum = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("schedstat");
+            if let Ok(text) = fs::read_to_string(&path)
+                && let Some(ns) = text
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                sum = sum.saturating_add(ns);
+            }
+        }
+    }
+    sum
+}
+
+fn parse_u64_list(raw: &str) -> Vec<u64> {
+    raw.split(',')
+        .map(|s| s.trim().parse::<u64>().expect("valid u64 budget"))
+        .collect()
+}
+
+fn run_clock_cost() {
+    const ITERS: u64 = 1_000_000;
+    const ROUNDS: usize = 5;
+    let atom = AtomicU32::new(0);
+
+    println!("clock_cost iters={ITERS} rounds={ROUNDS}");
+    for r in 1..=ROUNDS {
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            black_box(Instant::now());
+        }
+        let clock_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let _ = black_box(atom.load(Ordering::Acquire));
+            std::hint::spin_loop();
+        }
+        let spin_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        println!("round={r} instant_now_ns={clock_ns:.2} spin_iter_ns={spin_ns:.2}");
+    }
+
+    println!("\nstride_sweep iters={ITERS}");
+    println!("{:<8} {:>12} {:>14}", "stride", "ns/iter", "ns/stride");
+    let huge = Duration::from_secs(3600);
+    for &stride in &[1u32, 4, 8, 16, 32, 64, 128] {
+        let mask = stride - 1;
+        let t0 = Instant::now();
+        let mut iter = 0u32;
+        for _ in 0..ITERS {
+            std::hint::spin_loop();
+            if black_box(atom.load(Ordering::Acquire)) != 0 {
+                break;
+            }
+            iter = iter.wrapping_add(1);
+            if (iter & mask) == 0 && t0.elapsed() >= huge {
+                break;
+            }
+        }
+        let ns_per_iter = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+        println!(
+            "{:<8} {:>12.2} {:>14.1}",
+            stride,
+            ns_per_iter,
+            ns_per_iter * f64::from(stride)
+        );
+    }
+}
+
+fn spawn_fn_broker(socket: &Path, workers: usize) -> ChildGuard {
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = Command::new(exe)
+        .args([
+            "--fn-broker-child",
+            &socket.to_string_lossy(),
+            &workers.to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fn broker");
+    let mut guard = ChildGuard(Some(child));
+    let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read READY");
+    assert!(
+        line.starts_with("READY"),
+        "fn broker failed to start: {line:?}"
+    );
+    guard
+}
+
+fn run_fn_broker_child(socket: &str, workers: usize) {
+    let mut cfg = BrokerConfig::new(socket);
+    cfg.workers = workers;
+    cfg.arena_base = 0x0000_3950_0000_0000;
+    cfg.arena_size = 4 * 1024 * 1024;
+    let server = BrokerServer::bind_with_executor(
+        cfg,
+        Arc::new(FnExecutor(|_fd: i32, req: u64, _block: &mut [u8]| {
+            if req > 0 {
+                let t0 = Instant::now();
+                let wait = Duration::from_nanos(req);
+                while t0.elapsed() < wait {
+                    std::hint::spin_loop();
+                }
+            }
+            Ok(0)
+        })),
+    )
+    .expect("bind fn broker");
+    println!("READY");
+    let _ = io::stdout().flush();
+    let _ = server.run();
+}
+
+fn run_ring_bench_child(label: &str) {
+    let dir = TempDir::new("ring-bench").expect("tempdir");
+    let socket = dir.0.join("broker.sock");
+    let _broker = spawn_fn_broker(&socket, 8);
+    let client = BrokerClient::connect(&socket).expect("connect broker");
+    let (r, _w) = io::pipe().expect("pipe");
+    let r = OwnedFd::from(r);
+    let bfd = client.import_fd(r.as_fd()).expect("import fd");
+
+    for &(delay_us, iters) in &[(0u64, 4_000usize), (8u64, 2_000usize), (25u64, 1_000usize)] {
+        let delay_ns = delay_us * 1000;
+        for _ in 0..200 {
+            client.ioctl(bfd, delay_ns, 0, 0).expect("warmup ioctl");
+        }
+        let mut lats = Vec::with_capacity(iters);
+        let t_all = Instant::now();
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            client.ioctl(bfd, delay_ns, 0, 0).expect("timed ioctl");
+            lats.push(t0.elapsed().as_nanos() as u64);
+        }
+        let stats = compute_stats(lats, t_all.elapsed().as_secs_f64(), 64);
+        println!(
+            "{:<12} {:>7} {:>10.2} {:>10.2} {:>10.2} {:>10.0}",
+            label,
+            format!("{delay_us}us"),
+            stats.p50_us,
+            stats.p95_us,
+            stats.p99_us,
+            stats.ops_per_sec
+        );
+    }
+}
+
+fn run_spin_sweep(budgets_us: &[u64]) {
+    let arena = Arc::new(ShmRegion::new("gpuio_bench_arena", ARENA_SIZE).unwrap());
+    println!("spin_sweep_shm_futex payload=64B stride={SPIN_CLOCK_STRIDE}");
+    println!(
+        "{:<12} {:>5} {:>10} {:>10} {:>10} {:>12}",
+        "budget", "conc", "p50_us", "p95_us", "p99_us", "ops/s"
+    );
+    let mut modes: Vec<(String, SpinMode)> = vec![("iters=256".into(), SpinMode::Iters(256))];
+    for &us in budgets_us {
+        modes.push((format!("{us}us"), SpinMode::Time(Duration::from_micros(us))));
+    }
+    for &conc in &[1usize, 4usize] {
+        for (label, mode) in &modes {
+            let r = bench_shm_futex(&arena, 64, conc, *mode);
+            println!(
+                "{:<12} {:>5} {:>10.2} {:>10.2} {:>10.2} {:>12.0}",
+                label, conc, r.p50_us, r.p95_us, r.p99_us, r.ops_per_sec
+            );
+        }
+    }
+
+    println!("\nspin_sweep_ioctl_ring two_process_broker stride={SPIN_CLOCK_STRIDE}");
+    println!(
+        "{:<12} {:>7} {:>10} {:>10} {:>10} {:>10}",
+        "budget", "work", "p50_us", "p95_us", "p99_us", "ops/s"
+    );
+    let exe = std::env::current_exe().expect("current_exe");
+    let cases: Vec<(String, Option<u64>)> = std::iter::once(("iters=256".to_string(), None))
+        .chain(
+            budgets_us
+                .iter()
+                .map(|&us| (format!("{us}us"), Some(us * 1000))),
+        )
+        .collect();
+    for (label, ns) in cases {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--ring-bench-child", &label])
+            .env_remove("RVISOR_GPUIO_SPIN")
+            .env_remove("RVISOR_GPUIO_SPIN_NS");
+        match ns {
+            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
+            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
+        };
+        let status = cmd.status().expect("run ring-bench-child");
+        assert!(status.success(), "ring-bench-child failed for {label}");
+    }
+}
+
+fn run_broker_idle_child(socket: &str) {
+    let args = [
+        "--socket".to_string(),
+        socket.to_string(),
+        "--workers".to_string(),
+        "8".to_string(),
+        "--allow-prefix".to_string(),
+        "/dev".to_string(),
+        "--arena-base".to_string(),
+        format!("{:#x}", 0x0000_3960_0000_0000u64),
+        "--arena-size".to_string(),
+        (4 * 1024 * 1024).to_string(),
+    ];
+    let rc = rvisor_warden_gpuio::run_broker_cli(args);
+    std::process::exit(rc);
+}
+
+fn run_idle_cost_child(label: &str, budget_ns: u64, waits: usize, idle_ms: u64) {
+    let gap =
+        Duration::from_nanos(budget_ns).max(Duration::from_micros(500)) + Duration::from_millis(1);
+    let warmup = 4usize;
+
+    // 1. Worker CPU time per full-budget wait (spin + futex sleep + wake).
+    let ring = Arc::new(IoctlRing::create().expect("create ring"));
+    let wr = Arc::clone(&ring);
+    let worker = thread::spawn(move || {
+        let mut c0 = 0u64;
+        for i in 0..(warmup + waits) {
+            if i == warmup {
+                c0 = thread_cpu_ns();
+            }
+            loop {
+                if let Some(job) = wr.try_claim() {
+                    job.complete(Ok(IoctlResult { ret: 0 }));
+                    break;
+                }
+                wr.wait_for_work(|| false);
+            }
+        }
+        thread_cpu_ns().saturating_sub(c0)
+    });
+    for i in 0..(warmup + waits) {
+        if i >= warmup {
+            thread::sleep(gap);
+        }
+        ring.submit_and_wait(IoctlJobRequest::plain(BrokerFd(1), i as u64, 0, 0))
+            .expect("worker idle job");
+    }
+    let worker_cpu_us = worker.join().expect("worker join") as f64 / waits as f64 / 1000.0;
+
+    // 2. Client CPU time per full-budget wait (slow ioctl outlasts spin budget).
+    let ring2 = Arc::new(IoctlRing::create().expect("create ring2"));
+    let wr2 = Arc::clone(&ring2);
+    let slow_worker = thread::spawn(move || {
+        for i in 0..(warmup + waits) {
+            loop {
+                if let Some(job) = wr2.try_claim() {
+                    if i >= warmup {
+                        thread::sleep(gap);
+                    }
+                    job.complete(Ok(IoctlResult { ret: 0 }));
+                    break;
+                }
+                wr2.wait_for_work(|| false);
+            }
+        }
+    });
+    for i in 0..warmup {
+        ring2
+            .submit_and_wait(IoctlJobRequest::plain(BrokerFd(1), i as u64, 0, 0))
+            .expect("client warmup");
+    }
+    let c0 = thread_cpu_ns();
+    for i in 0..waits {
+        ring2
+            .submit_and_wait(IoctlJobRequest::plain(
+                BrokerFd(1),
+                (i + warmup) as u64,
+                0,
+                0,
+            ))
+            .expect("client idle job");
+    }
+    let c1 = thread_cpu_ns();
+    slow_worker.join().expect("slow worker join");
+    let client_cpu_us = c1.saturating_sub(c0) as f64 / waits as f64 / 1000.0;
+
+    // 3. Idle 8-worker broker process CPU time over `idle_ms` after warmup and settle.
+    let dir = TempDir::new("idle-broker").expect("tempdir");
+    let socket = dir.0.join("broker.sock");
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = Command::new(exe)
+        .args(["--broker-idle-child", &socket.to_string_lossy()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn idle broker");
+    let mut guard = ChildGuard(Some(child));
+    let broker_pid = guard.0.as_ref().unwrap().id();
+    let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read READY");
+    assert!(line.starts_with("READY"), "idle broker failed: {line:?}");
+
+    let client = BrokerClient::connect(&socket).expect("connect idle broker");
+    let (r, mut w) = io::pipe().expect("pipe");
+    w.write_all(b"x").expect("write pipe");
+    let r = OwnedFd::from(r);
+    let bfd = client.import_fd(r.as_fd()).expect("import pipe");
+    let lease = client.arena().alloc(4).expect("alloc lease");
+    const FIONREAD: u64 = 0x541b;
+    for _ in 0..16 {
+        client
+            .ioctl_with_lease(bfd, FIONREAD, &lease)
+            .expect("warmup fionread");
+    }
+    thread::sleep(Duration::from_millis(50));
+    let b0 = process_cpu_ns(broker_pid);
+    thread::sleep(Duration::from_millis(idle_ms));
+    let b1 = process_cpu_ns(broker_pid);
+    drop(lease);
+    drop(client);
+    drop(guard);
+
+    let idle_cpu_us = b1.saturating_sub(b0) as f64 / 1000.0;
+    let idle_pct = idle_cpu_us / (idle_ms as f64 * 10.0);
+    println!(
+        "{:<12} {:>16.2} {:>16.2} {:>15.1} {:>9.4}%",
+        label, worker_cpu_us, client_cpu_us, idle_cpu_us, idle_pct
+    );
+}
+
+fn run_idle_cost(budgets_us: &[u64], waits: usize, idle_ms: u64) {
+    println!("idle_cost waits={waits} idle_ms={idle_ms} workers=8 stride={SPIN_CLOCK_STRIDE}");
+    println!(
+        "{:<12} {:>16} {:>16} {:>15} {:>10}",
+        "budget", "worker_cpu_us", "client_cpu_us", "idle_cpu_us", "idle_cpu%"
+    );
+    let exe = std::env::current_exe().expect("current_exe");
+    let cases: Vec<(String, Option<u64>)> = std::iter::once(("iters=256".to_string(), None))
+        .chain(
+            budgets_us
+                .iter()
+                .map(|&us| (format!("{us}us"), Some(us * 1000))),
+        )
+        .collect();
+    for (label, ns) in cases {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--idle-cost-child",
+            &label,
+            &ns.unwrap_or(0).to_string(),
+            &waits.to_string(),
+            &idle_ms.to_string(),
+        ])
+        .env_remove("RVISOR_GPUIO_SPIN")
+        .env_remove("RVISOR_GPUIO_SPIN_NS");
+        match ns {
+            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
+            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
+        };
+        let status = cmd.status().expect("run idle-cost-child");
+        assert!(status.success(), "idle-cost-child failed for {label}");
+    }
+}
+
 pub(crate) fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "--fn-broker-child" => {
+                run_fn_broker_child(&args[1], args[2].parse().expect("workers"));
+                return;
+            }
+            "--ring-bench-child" => {
+                run_ring_bench_child(&args[1]);
+                return;
+            }
+            "--broker-idle-child" => {
+                run_broker_idle_child(&args[1]);
+                return;
+            }
+            "--idle-cost-child" => {
+                run_idle_cost_child(
+                    &args[1],
+                    args[2].parse().expect("budget_ns"),
+                    args[3].parse().expect("waits"),
+                    args[4].parse().expect("idle_ms"),
+                );
+                return;
+            }
+            "--clock-cost" => {
+                run_clock_cost();
+                return;
+            }
+            "--spin-sweep" => {
+                let mut budgets = DEFAULT_BUDGETS_US.to_vec();
+                let mut i = 1;
+                while i < args.len() {
+                    if args[i] == "--budgets-us" {
+                        budgets = parse_u64_list(&args[i + 1]);
+                        i += 2;
+                    } else {
+                        panic!("unknown argument: {}", args[i]);
+                    }
+                }
+                run_spin_sweep(&budgets);
+                return;
+            }
+            "--idle-cost" => {
+                let mut budgets = DEFAULT_BUDGETS_US.to_vec();
+                let mut waits = 200usize;
+                let mut idle_ms = 1000u64;
+                let mut i = 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--budgets-us" => {
+                            budgets = parse_u64_list(&args[i + 1]);
+                            i += 2;
+                        }
+                        "--waits" => {
+                            waits = args[i + 1].parse().expect("waits");
+                            i += 2;
+                        }
+                        "--idle-ms" => {
+                            idle_ms = args[i + 1].parse().expect("idle_ms");
+                            i += 2;
+                        }
+                        other => panic!("unknown argument: {other}"),
+                    }
+                }
+                run_idle_cost(&budgets, waits, idle_ms);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let time_budget_ns = std::env::var("RVISOR_GPUIO_SPIN_NS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SPIN_BUDGET_NS);
     let arena = Arc::new(ShmRegion::new("gpuio_bench_arena", ARENA_SIZE).unwrap());
 
     println!(
@@ -1022,7 +1558,7 @@ pub(crate) fn run() {
                 r_uds_pool.mib_per_sec
             );
 
-            let r_futex_pure = bench_shm_futex(&arena, payload, conc, 0);
+            let r_futex_pure = bench_shm_futex(&arena, payload, conc, SpinMode::Iters(0));
             println!(
                 "{:<18} {:>8} {:>5} {:>10.2} {:>10.2} {:>10.2} {:>12.0} {:>12.1}",
                 "shm_futex_pure",
@@ -1035,7 +1571,7 @@ pub(crate) fn run() {
                 r_futex_pure.mib_per_sec
             );
 
-            let r_futex_spin = bench_shm_futex(&arena, payload, conc, 256);
+            let r_futex_spin = bench_shm_futex(&arena, payload, conc, SpinMode::Iters(256));
             println!(
                 "{:<18} {:>8} {:>5} {:>10.2} {:>10.2} {:>10.2} {:>12.0} {:>12.1}",
                 "shm_futex_spin",
@@ -1046,6 +1582,24 @@ pub(crate) fn run() {
                 r_futex_spin.p99_us,
                 r_futex_spin.ops_per_sec,
                 r_futex_spin.mib_per_sec
+            );
+
+            let r_futex_time = bench_shm_futex(
+                &arena,
+                payload,
+                conc,
+                SpinMode::Time(Duration::from_nanos(time_budget_ns)),
+            );
+            println!(
+                "{:<18} {:>8} {:>5} {:>10.2} {:>10.2} {:>10.2} {:>12.0} {:>12.1}",
+                "shm_futex_time",
+                fmt_size(payload),
+                conc,
+                r_futex_time.p50_us,
+                r_futex_time.p95_us,
+                r_futex_time.p99_us,
+                r_futex_time.ops_per_sec,
+                r_futex_time.mib_per_sec
             );
 
             let r_copy = bench_uds_copy(payload, conc);

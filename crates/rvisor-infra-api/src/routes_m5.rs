@@ -3,8 +3,13 @@
 //! display routes.
 
 use rvisor_infra_log::JobState;
+use rvisor_infra_log::rpc::JobSummary;
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::cursor::{
+    CursorScope, CursorToken, DEFAULT_PAGE_LIMIT, NextCursor, PageMode, paginate_jobs, parse_limit,
+    parse_state_filter,
+};
 use crate::directory::{
     BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
@@ -52,7 +57,7 @@ pub(crate) fn dispatch_frontend(
     }
 
     if req.path == "/v1/frontend/sandboxes" {
-        return handle_frontend_list_sandboxes(auth, state);
+        return handle_frontend_list_sandboxes(req, auth, state);
     }
     if let Some(id_str) = req.path.strip_prefix("/v1/frontend/sandboxes/") {
         if id_str.is_empty() || id_str.contains('/') {
@@ -85,7 +90,118 @@ pub(crate) fn dispatch_frontend(
     )
 }
 
-fn handle_frontend_list_sandboxes(auth: AuthIdentity, state: &ApiState) -> HttpResponse {
+/// List sandboxes on the read-only frontend surface, with optional cursor/watermark pagination.
+///
+/// Without `limit`, `cursor`, or `after`, returns the legacy envelope (`sandboxes` and `summary`);
+/// an optional `state` parameter still filters `sandboxes` and `summary` counts only the filtered
+/// set.
+///
+/// A job is listed by its state when its page is read. With a `state` filter a job that changes
+/// state mid-walk may be missed or repeated; only the unfiltered walk is exact.
+fn handle_frontend_list_sandboxes(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let state_filter = match req.query_param("state") {
+        Some(raw) => match parse_state_filter(raw) {
+            Ok(st) => Some(st),
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => None,
+    };
+
+    let limit_param = req.query_param("limit");
+    let cursor_param = req.query_param("cursor");
+    let after_param = req.query_param("after");
+    let paginated = limit_param.is_some() || cursor_param.is_some() || after_param.is_some();
+
+    if !paginated {
+        let mut jobs = match state.backend.list_jobs() {
+            Ok(j) => j,
+            Err(err) => return backend_unavailable_response(&err, true),
+        };
+        if let AuthIdentity::Tenant(tid) = auth {
+            jobs.retain(|j| j.tenant_id == tid);
+        }
+        if let Some(st) = state_filter {
+            jobs.retain(|j| j.state == st);
+        }
+
+        let mut pending = 0u64;
+        let mut placed = 0u64;
+        let mut running = 0u64;
+        let mut exited = 0u64;
+        let mut items = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            match job.state {
+                JobState::Pending => pending += 1,
+                JobState::Placed => placed += 1,
+                JobState::Running => running += 1,
+                JobState::Exited => exited += 1,
+            }
+            items.push(frontend_sandbox_to_json(job));
+        }
+
+        let mut summary = JsonObject::new();
+        summary.insert("total".into(), JsonValue::from(jobs.len() as u64));
+        summary.insert("pending".into(), JsonValue::from(pending));
+        summary.insert("placed".into(), JsonValue::from(placed));
+        summary.insert("running".into(), JsonValue::from(running));
+        summary.insert("exited".into(), JsonValue::from(exited));
+        summary.insert(
+            "shard_count".into(),
+            JsonValue::from(u64::from(state.backend.shard_count())),
+        );
+
+        let mut obj = JsonObject::new();
+        obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
+        obj.insert("sandboxes".into(), JsonValue::Array(items));
+        obj.insert("summary".into(), JsonValue::Object(summary));
+        return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+    }
+
+    if cursor_param.is_some() && after_param.is_some() {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "cannot specify both `cursor` and `after`",
+        );
+    }
+
+    let limit = match limit_param {
+        Some(raw) => match parse_limit(raw) {
+            Ok(n) => n,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        },
+        None => DEFAULT_PAGE_LIMIT,
+    };
+
+    let scope = CursorScope::from(auth);
+    let mode = if let Some(raw) = cursor_param {
+        match CursorToken::decode_backward(raw, scope, state_filter) {
+            Ok(tok) => PageMode::Backward(tok),
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
+            }
+        }
+    } else if let Some(raw) = after_param {
+        match CursorToken::decode_watermark(raw, scope, state_filter) {
+            Ok(tok) => PageMode::Forward(tok),
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
+            }
+        }
+    } else {
+        PageMode::FirstBackward
+    };
+
     let mut jobs = match state.backend.list_jobs() {
         Ok(j) => j,
         Err(err) => return backend_unavailable_response(&err, true),
@@ -94,41 +210,43 @@ fn handle_frontend_list_sandboxes(auth: AuthIdentity, state: &ApiState) -> HttpR
         jobs.retain(|j| j.tenant_id == tid);
     }
 
-    let mut pending = 0u64;
-    let mut placed = 0u64;
-    let mut running = 0u64;
-    let mut exited = 0u64;
-    let mut items = Vec::with_capacity(jobs.len());
-    for job in &jobs {
-        match job.state {
-            JobState::Pending => pending += 1,
-            JobState::Placed => placed += 1,
-            JobState::Running => running += 1,
-            JobState::Exited => exited += 1,
+    let page = match paginate_jobs(jobs, scope, state_filter, mode, limit) {
+        Ok(page) => page,
+        Err(msg) => {
+            return HttpResponse::error(
+                true,
+                503,
+                "Service Unavailable",
+                "cursor_unavailable",
+                msg,
+            );
         }
-        let mut val = job_summary_to_json(job);
-        if let JsonValue::Object(ref mut map) = val {
-            map.insert("tenant_id".into(), JsonValue::from(job.tenant_id));
-        }
-        items.push(val);
-    }
-
-    let mut summary = JsonObject::new();
-    summary.insert("total".into(), JsonValue::from(jobs.len() as u64));
-    summary.insert("pending".into(), JsonValue::from(pending));
-    summary.insert("placed".into(), JsonValue::from(placed));
-    summary.insert("running".into(), JsonValue::from(running));
-    summary.insert("exited".into(), JsonValue::from(exited));
-    summary.insert(
-        "shard_count".into(),
-        JsonValue::from(u64::from(state.backend.shard_count())),
-    );
+    };
+    let items: Vec<JsonValue> = page.items.iter().map(frontend_sandbox_to_json).collect();
 
     let mut obj = JsonObject::new();
     obj.insert("surface".into(), JsonValue::from("frontend_readonly_v1"));
     obj.insert("sandboxes".into(), JsonValue::Array(items));
-    obj.insert("summary".into(), JsonValue::Object(summary));
+    obj.insert("limit".into(), JsonValue::from(page.limit as u64));
+    match page.next_cursor {
+        NextCursor::More(tok) => {
+            obj.insert("next_cursor".into(), JsonValue::from(tok));
+        }
+        NextCursor::Done => {
+            obj.insert("next_cursor".into(), JsonValue::Null);
+        }
+        NextCursor::Omitted => {}
+    }
+    obj.insert("watermark".into(), JsonValue::from(page.watermark));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+fn frontend_sandbox_to_json(job: &JobSummary) -> JsonValue {
+    let mut val = job_summary_to_json(job);
+    if let JsonValue::Object(ref mut map) = val {
+        map.insert("tenant_id".into(), JsonValue::from(job.tenant_id));
+    }
+    val
 }
 
 fn handle_frontend_get_sandbox(id_str: &str, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
@@ -1943,6 +2061,28 @@ fn parse_ingress_target_json(
                 Some(v) => parse_json_u32(v, "drain_timeout_ms")?,
                 None => 10_000,
             };
+            let hold_timeout_ms = match get_non_null(target_obj, "hold_timeout_ms") {
+                Some(v) => {
+                    let ms = v.as_u64().ok_or_else(|| {
+                        "`hold_timeout_ms` must be a positive unsigned integer".to_owned()
+                    })?;
+                    if ms == 0 {
+                        return Err("`hold_timeout_ms` must be greater than zero".to_owned());
+                    }
+                    Some(ms)
+                }
+                None => None,
+            };
+            let max_held = match get_non_null(target_obj, "max_held") {
+                Some(v) => {
+                    let n = parse_json_u32(v, "max_held")?;
+                    if n == 0 {
+                        return Err("`max_held` must be greater than zero".to_owned());
+                    }
+                    Some(n)
+                }
+                None => None,
+            };
             let mut replicas = Vec::new();
             if let Some(arr) = get_non_null(target_obj, "replicas") {
                 let items = arr
@@ -1983,6 +2123,8 @@ fn parse_ingress_target_json(
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
+                hold_timeout_ms,
+                max_held,
                 replicas,
                 auth_mode,
             })
@@ -2201,6 +2343,8 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             balancing_policy,
             scale_from_zero,
             drain_timeout_ms,
+            hold_timeout_ms,
+            max_held,
             replicas,
             auth_mode,
         } => {
@@ -2221,6 +2365,12 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
                 "drain_timeout_ms".into(),
                 JsonValue::from(*drain_timeout_ms),
             );
+            if let Some(ms) = hold_timeout_ms {
+                obj.insert("hold_timeout_ms".into(), JsonValue::from(*ms));
+            }
+            if let Some(max) = max_held {
+                obj.insert("max_held".into(), JsonValue::from(*max));
+            }
             let reps: Vec<JsonValue> = replicas
                 .iter()
                 .map(|r| {

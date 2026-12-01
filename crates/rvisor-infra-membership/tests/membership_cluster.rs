@@ -1714,16 +1714,43 @@ fn install_snapshot_on_lagging_follower_disconnects_subscriber_and_fires_departu
     let w2 = leader
         .join(make_join_request("w-snap-live", 21_002, false, 2))
         .expect("join w2");
-    leader.compact().expect("compact leader");
-    assert!(leader.snapshot_index() > 0);
     let target_idx = w2.raft_index;
+    leader.compact().expect("compact leader");
+    assert!(
+        leader.snapshot_index() >= target_idx,
+        "leader snapshot_index ({}) should cover target_idx ({target_idx})",
+        leader.snapshot_index()
+    );
+    // Compact the other healthy voter too so a leader change before heal cannot
+    // catch up the partitioned follower from an uncompacted log via AppendEntries.
+    let other_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader.node_id() && id != follower_id)
+        .expect("other healthy voter");
+    cluster.wait_all_applied(&[other_id], target_idx, Duration::from_secs(5));
+    cluster.nodes[&other_id]
+        .compact()
+        .expect("compact healthy follower");
+    assert!(
+        cluster.nodes[&other_id].snapshot_index() >= target_idx,
+        "healthy follower snapshot_index ({}) should cover target_idx ({target_idx})",
+        cluster.nodes[&other_id].snapshot_index()
+    );
 
     // 3. Heal follower -> follower receives InstallSnapshot!
     follower.set_partitioned(false);
     cluster.wait_all_applied(&[follower_id], target_idx, Duration::from_secs(5));
+    // `RaftNode::applied_index()` advances immediately when `on_install_snapshot` restores
+    // the snapshot in memory, while `snapshot_index()` publishes `persisted_snapshot_index()`
+    // asynchronously once the WAL writer acknowledges `raft.snap` persistence.
+    let snap_deadline = Instant::now() + Duration::from_secs(5);
+    while follower.snapshot_index() < target_idx && Instant::now() < snap_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
-        follower.snapshot_index() > 0,
-        "lagging follower should have installed compacted snapshot"
+        follower.snapshot_index() >= target_idx,
+        "lagging follower should have installed compacted snapshot >= {target_idx} (got {})",
+        follower.snapshot_index()
     );
 
     // Existing TCP subscriber on follower MUST be disconnected so it reconnects to resync!

@@ -18,8 +18,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
 --all-targets -- -D warnings`) green on macOS development hosts:
 
 - **Portable across Unix hosts (including macOS arm64):**
-  - `protocol` — versioned little-endian wire framing, request/response codec, protocol version
-    negotiation (`N` and `N - 1`), and protocol constants/types.
+  - `protocol` — single-version little-endian wire framing (`PROTOCOL_VERSION`), request/response
+    codec, and protocol constants/types.
   - `error` — `BrokerError`, `BrokerErrorCode`, and `Result`.
   - `cli` — `BrokerConfig`, `CliOptions`, `USAGE`, `parse_cli_args`, `run_broker`, and
     `run_broker_cli` (used by both the standalone `rvisor-warden-gpuio` binary and
@@ -31,7 +31,7 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
   - `ring` — per-epoch lock-free Vyukov submission ring + 64-bit completion bitmap + cross-process
     `SYS_futex` wakeup (`IoctlRing`, `IoctlJobRequest`).
   - `poll` — generation-tokened edge-triggered `epoll` poll monitor (`PollMonitor`); writes a
-    byte to the `Active` warden's `PollNotifier` pipe (protocol 4 and later) per latch.
+    byte to the `Active` warden's `PollNotifier` pipe per latch.
   - `server` — multi-threaded broker server, bounded ioctl worker pool, `IoctlExecutor`,
     `RealIoctlExecutor`, and two-phase `Standby`/`CommitActive` upgrade state (`BrokerServer`,
     `BrokerShutdownHandle`).
@@ -109,8 +109,7 @@ crates/rvisor-warden-gpu/tools/native_gpu_probe.sh --self-test
 
 The broker stays ABI-agnostic. A warden that needs a broker descriptor or a pointer to a nested
 struct inside an ioctl block sends up to `MAX_IOCTL_PATCHES` (2) `IoctlPatch`es with the ioctl
-(`IOCTL_FLAG_PATCHED`, protocol `>= 3`, carried in the ring slot's former padding and in the UDS
-`Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
+(`IOCTL_FLAG_PATCHED`, carried in the ring slot's former padding and in the UDS `Ioctl` frame). The broker validates them (descriptor in its table, aligned in-block offsets, no
 overlap, relocated pointer inside the block), copies the block into a per-worker scratch buffer
 that ends at a `PROT_NONE` guard page, applies the patches there, runs the ioctl on the copy,
 restores the patched bytes and copies the block back. Patched fields are input-only. Every pointer
@@ -125,9 +124,12 @@ lease.
 Its OS-descriptor region backing (`standin.rs`) exists only because a native process's memory
 is not region-backed; rvisor's guest memory is. `tests/nv_interpose.rs` keeps it alive in CI.
 
-Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN` (ring spin
-iterations before the futex, both sides, read once per process; default 256; an operator value of
-`u32::MAX` makes waiting threads busy-spin), `ring::set_thread_ring_timing` /
+Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN_NS` (how long
+both sides of the ring spin before the futex, in nanoseconds, read once per process; the default is
+`ring::DEFAULT_SPIN_BUDGET_NS`, 20 us), `RVISOR_GPUIO_SPIN` (spin a count of iterations instead,
+which is what the ring did before; `u32::MAX` makes waiting threads busy-spin;
+`RVISOR_GPUIO_SPIN_NS` wins when both are set),
+`ring::set_thread_ring_timing` /
 `ring::take_thread_ring_ns` (per-thread time from ring submission to completion; off by default so
 the normal hot path pays one TLS load and zero clock reads), and the interposer's
 `RVISOR_NV_PASSTHROUGH` and `RVISOR_NV_BROKER_CPU`. What they measured is in

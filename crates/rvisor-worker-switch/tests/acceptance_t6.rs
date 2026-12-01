@@ -15,16 +15,16 @@ use rvisor_worker_switch::{
     DNS_TYPE_HTTPS, DNS_TYPE_SVCB, DedicatedIngressIp, DnsMessage, DnsRecord,
     EDNS0_UDP_PAYLOAD_SIZE, EgressBlock, EgressPolicy, ExportedVerdict, FlowKey,
     ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
-    IpCidr, LocationEntry, ManualClock, MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicFrame,
-    NicFrameFlags, NicHello, NicPort, NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
-    RateLimits, SandboxRegistration, StateTokenError, Switch, SwitchConfig, SwitchError,
-    TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, UnixNicConnection,
-    UnixNicListener, VirtNicFrameHeader, WardenNicHandle, aead_open, aead_seal, build_dns_query,
-    build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet,
-    build_svcb_rdata, build_tls_client_hello, chacha20_block, chacha20_xor_in_place,
-    encode_tunnel_datagram, format_sandbox_internal_name, hmac_sha256, parse_ip_packet,
-    parse_ip_packet_with_gso, poly1305_mac, run_cli, segment_tcp_gso, sha256, svcb_rdata_has_ech,
-    tcp_flags, verify_ipv4_header_checksum, verify_tcp_checksum,
+    IpCidr, LocationEntry, ManualClock, MeshSet, MockUpstreamResolver, NIC_PROTOCOL_VERSION,
+    NicFrame, NicFrameFlags, NicHello, NicPort, NonceGenerator, RCODE_NOERROR, RCODE_NXDOMAIN,
+    RCODE_REFUSED, RateLimits, SandboxRegistration, StateTokenError, Switch, SwitchConfig,
+    SwitchError, TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport,
+    UnixNicConnection, UnixNicListener, VirtNicFrameHeader, WardenNicHandle, aead_open, aead_seal,
+    build_dns_query, build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_tcp_packet,
+    build_ipv6_udp_packet, build_svcb_rdata, build_tls_client_hello, chacha20_block,
+    chacha20_xor_in_place, encode_tunnel_datagram, format_sandbox_internal_name, hmac_sha256,
+    parse_ip_packet, parse_ip_packet_with_gso, poly1305_mac, run_cli, segment_tcp_gso, sha256,
+    svcb_rdata_has_ech, tcp_flags, verify_ipv4_header_checksum, verify_tcp_checksum,
 };
 
 static TEMP_CTR: AtomicUsize = AtomicUsize::new(0);
@@ -154,6 +154,7 @@ impl TestCluster {
             region_id: sw.region_id(),
             epoch,
             network_id,
+            mesh_ids: MeshSet::EMPTY,
         });
         (ipv6, warden)
     }
@@ -1858,6 +1859,7 @@ fn l4_live_migration_cutover_zero_double_delivery_and_worker_eviction() {
             moving_id,
             PlacementEpoch(2),
             55,
+            MeshSet::EMPTY,
             Some(sw_src.local_tunnel_addr()),
         )
         .unwrap();

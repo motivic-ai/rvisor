@@ -6,6 +6,7 @@
 # raw report: per cell and run the exit status, correctness, wall time and per-ioctl cost.
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh 2>&1 | tee scoreboard.txt
+#   crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh --self-test
 #
 # Per-ioctl numbers come from one recorder format: the C shim of native_gpu_trace.sh in
 # statistics mode (NVTRACE_STATS) for the native and runsc cells, and nv_interpose's own
@@ -16,6 +17,8 @@
 # runsc and root or passwordless sudo for the runsc cells. Env: CUDA_HOME, RUNSC;
 # SCOREBOARD_RUNS (default 3); SCOREBOARD_BUDGET_S (default 1800), a hard ceiling;
 # SCOREBOARD_COLD=1: do not hold the GPU open between cells;
+# SCOREBOARD_SPLIT=1: add passthrough, interposed-spin (SPLIT_SPIN), optional
+# interposed-ns-<ns> (comma-separated SPLIT_SPIN_NS), and interposed-pinned;
 # TORCH_PYTHON, a python with a CUDA-enabled torch (a venv's bin/python), adds the
 # tools/native_gpu_probe/torch_work.py row (nothing is installed);
 # NVIDIA_USERSPACE_ROOT, a directory of <version>/ trees unpacked from NVIDIA's .run
@@ -63,8 +66,119 @@ BUDGET_END=$(($(date +%s) + ${SCOREBOARD_BUDGET_S:-1800}))
 RUNS=${SCOREBOARD_RUNS:-3}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
 SUMMARY=()
+SELF_TEST=0
+[ "${1:-}" = "--self-test" ] && SELF_TEST=1
 
 section() { printf '\n######## %s ########\n' "$1"; }
+
+build_columns() {
+    COLUMNS=(native runsc-systrap runsc-kvm interposed)
+    SPLIT_COLS=()
+    if [ "${SCOREBOARD_SPLIT:-0}" = 1 ]; then
+        SPLIT_COLS=(passthrough interposed-spin)
+        if [ -n "${SPLIT_SPIN_NS:-}" ]; then
+            local _ns_list _ns
+            IFS=',' read -ra _ns_list <<< "$SPLIT_SPIN_NS"
+            for _ns in "${_ns_list[@]}"; do
+                [ -n "$_ns" ] && SPLIT_COLS+=("interposed-ns-$_ns")
+            done
+        fi
+        SPLIT_COLS+=(interposed-pinned)
+        COLUMNS+=("${SPLIT_COLS[@]}")
+    fi
+}
+
+column_variant() {
+    local col=$1
+    VARIANT=()
+    case $col in
+        passthrough) VARIANT=("RVISOR_NV_PASSTHROUGH=1") ;;
+        interposed-spin) VARIANT=("RVISOR_GPUIO_SPIN=$SPLIT_SPIN") ;;
+        interposed-ns-*) VARIANT=("RVISOR_GPUIO_SPIN_NS=${col#interposed-ns-}") ;;
+        interposed-pinned) VARIANT=("RVISOR_NV_BROKER_CPU=$LAST_CPU" taskset -c "0-$((LAST_CPU - 1))") ;;
+    esac
+}
+
+print_scoreboard() {
+    awk '
+        function val(k,   f) { for (f = 1; f <= NF; f++) if (index($f, k "=") == 1) return substr($f, length(k) + 2) }
+        function med(list,   n, a, i, j, t) {
+            n = split(list, a, " ")
+            for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
+            return n ? sprintf("%s [%s-%s]", a[int((n + 1) / 2)], a[1], a[n]) : "-"
+        }
+        {
+            k = val("workload") SUBSEP val("column")
+            if (!(val("workload") in seenw)) { seenw[val("workload")] = 1; ws[++nw] = val("workload") }
+            if (!(val("column") in seenc)) { seenc[val("column")] = 1; cs[++nc] = val("column") }
+            runs[k]++; ok[k] += val("correct") == "yes"
+            if (val("correct") == "yes") { wall[k] = wall[k] " " val("wall_ms"); io[k] = io[k] " " val("ioctl_us"); cnt[k] = cnt[k] " " val("ioctls") }
+        }
+        END {
+            printf "%-11s %-20s %-6s %-22s %-10s %s\n", "workload", "column", "ok", "wall_ms", "ioctls", "ioctl_us"
+            for (a = 1; a <= nw; a++) for (b = 1; b <= nc; b++) {
+                k = ws[a] SUBSEP cs[b]
+                if (!runs[k]) continue
+                split(med(cnt[k]), c, " ")
+                printf "%-11s %-20s %d/%-4d %-22s %-10s %s\n", ws[a], cs[b], ok[k], runs[k], med(wall[k]), c[1], med(io[k])
+            }
+        }' "$1" 2>/dev/null
+}
+
+print_split_summary() {
+    local kinds_file=$1 w col
+    for w in "${WORKLOADS[@]}"; do
+        for col in interposed "${SPLIT_COLS[@]}"; do
+            awk -v w="workload=$w" -v c="column=$col" '
+                function med(list,   n, a, i, j, t) {
+                    n = split(list, a, " ")
+                    for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
+                    return a[int((n + 1) / 2)]
+                }
+                function val(f,   kv) { split(f, kv, "="); return kv[2] }
+                $3 != w { next }
+                $2 == "column=native" { k = $5 " " $6 " " $7; nat[k] = nat[k] " " val($9) }
+                $2 == c { k = $5 " " $6 " " $7; tot[k] = tot[k] " " val($9); ring[k] = ring[k] " " val($13); cnt[k] = val($8) }
+                END {
+                    for (k in tot) if (k in nat) { T += med(tot[k]); R += med(ring[k]); N += med(nat[k]); n += cnt[k] }
+                    if (n) printf "%-11s %-20s calls=%d call=%.1f ring=%.1f driver=%.1f proxy=%.1f hop=%.1f\n", substr(w, 10), substr(c, 8), n, T / 1e6, R / 1e6, N / 1e6, (T - R) / 1e6, (R - N) / 1e6
+                }' "$kinds_file" 2>/dev/null
+        done
+    done
+}
+
+if [ "$SELF_TEST" = 1 ]; then
+    section "native_gpu_scoreboard.sh --self-test"
+    SPLIT_SPIN=4096
+    LAST_CPU=1
+    SCOREBOARD_SPLIT=0 SPLIT_SPIN_NS="" build_columns
+    [ "${COLUMNS[*]}" = "native runsc-systrap runsc-kvm interposed" ] || { echo "FAIL default columns: ${COLUMNS[*]}"; exit 1; }
+    SCOREBOARD_SPLIT=1 SPLIT_SPIN_NS="10000,50000" build_columns
+    [ "${COLUMNS[*]}" = "native runsc-systrap runsc-kvm interposed passthrough interposed-spin interposed-ns-10000 interposed-ns-50000 interposed-pinned" ] || { echo "FAIL split columns: ${COLUMNS[*]}"; exit 1; }
+    column_variant interposed-spin
+    [ "${VARIANT[*]}" = "RVISOR_GPUIO_SPIN=4096" ] || { echo "FAIL interposed-spin variant: ${VARIANT[*]}"; exit 1; }
+    column_variant interposed-ns-10000
+    [ "${VARIANT[*]}" = "RVISOR_GPUIO_SPIN_NS=10000" ] || { echo "FAIL interposed-ns-10000 variant: ${VARIANT[*]}"; exit 1; }
+    column_variant interposed
+    [ "${#VARIANT[@]}" -eq 0 ] || { echo "FAIL interposed variant: ${VARIANT[*]}"; exit 1; }
+    cat > "$WORK/cells.txt" <<'EOF'
+column=native workload=nvidia-smi run=1 correct=yes wall_ms=50 ioctls=40 ioctl_us=2000
+column=interposed workload=nvidia-smi run=1 correct=yes wall_ms=60 ioctls=40 ioctl_us=3500
+column=interposed-ns-10000 workload=nvidia-smi run=1 correct=yes wall_ms=52 ioctls=40 ioctl_us=2200
+EOF
+    cat > "$WORK/kinds" <<'EOF'
+K column=native workload=nvidia-smi run=1 ctl 0x2a 0x1 count=40 total_ns=2000000 p50_ns=50000 p95_ns=60000 p99_ns=70000 ring_ns=0
+K column=interposed workload=nvidia-smi run=1 ctl 0x2a 0x1 count=40 total_ns=3500000 p50_ns=80000 p95_ns=90000 p99_ns=100000 ring_ns=3000000
+K column=interposed-ns-10000 workload=nvidia-smi run=1 ctl 0x2a 0x1 count=40 total_ns=2200000 p50_ns=55000 p95_ns=65000 p99_ns=75000 ring_ns=2100000
+EOF
+    WORKLOADS=(nvidia-smi)
+    out=$(print_scoreboard "$WORK/cells.txt")
+    echo "$out" | grep -q 'interposed-ns-10000' || { echo "FAIL scoreboard output: $out"; exit 1; }
+    split_out=$(print_split_summary "$WORK/kinds")
+    echo "$split_out" | grep -q 'interposed-ns-10000.*hop=0.1' || { echo "FAIL split output: $split_out"; exit 1; }
+    echo "native_gpu_scoreboard.sh --self-test: PASS"
+    exit 0
+fi
 
 left() { echo $((BUDGET_END - $(date +%s))); }
 
@@ -206,14 +320,16 @@ chmod -R a+rX "$WORK"
 QUERY=--query-gpu=index,name,uuid,pci.bus_id
 WORKLOADS=(nvidia-smi cuda_plain cuda_uvm)
 [ -n "$TORCH_VENV" ] && WORKLOADS+=(torch_work)
-COLUMNS=(native runsc-systrap runsc-kvm interposed)
 # SCOREBOARD_SPLIT=1: interposed variants that split its overhead. `passthrough`: the same
 # hooks, no proxy, the driver called directly (interposition alone). `interposed-spin`: both
-# ring sides spin SPLIT_SPIN iterations before sleeping on the futex (default 256).
+# ring sides spin SPLIT_SPIN iterations before sleeping on the futex (`interposed` itself uses
+# the ring's default, a time budget).
+# `interposed-ns-<ns>`: comma-separated nanosecond budgets from SPLIT_SPIN_NS.
 # `interposed-pinned`: the broker on the last CPU, the program on the others.
 SPLIT_SPIN=${SPLIT_SPIN:-262144}
+SPLIT_SPIN_NS=${SPLIT_SPIN_NS:-}
 LAST_CPU=$(($(nproc) - 1))
-[ "${SCOREBOARD_SPLIT:-0}" = 1 ] && COLUMNS+=(passthrough interposed-spin interposed-pinned)
+build_columns
 
 # argv WORKLOAD COLUMN: the workload's command line as that column sees it.
 argv() {
@@ -298,15 +414,11 @@ cell() {
     # shellcheck disable=SC2046 # argv is split on purpose
     case $col in
         native) set -- env "${host_env[@]}" "NVTRACE_STATS=$dir/st" "LD_PRELOAD=$WORK/libnvtrace.so" $(argv "$w" "$col") ;;
-        interposed | passthrough | interposed-spin | interposed-pinned)
-            local variant=()
-            case $col in
-                passthrough) variant=("RVISOR_NV_PASSTHROUGH=1") ;;
-                interposed-spin) variant=("RVISOR_GPUIO_SPIN=$SPLIT_SPIN") ;;
-                interposed-pinned) variant=("RVISOR_NV_BROKER_CPU=$LAST_CPU" taskset -c "0-$((LAST_CPU - 1))") ;;
-            esac
-            set -- env "${host_env[@]}" "RVISOR_NV_BROKER=$BROKER" "RVISOR_NV_STATS=$dir/st" \
-                "RVISOR_NV_LOG=$dir/log" "LD_PRELOAD=$INTERPOSER" "${variant[@]}" $(argv "$w" "$col") ;;
+        interposed | passthrough | interposed-spin | interposed-ns-* | interposed-pinned)
+            column_variant "$col"
+            set -- env -u RVISOR_GPUIO_SPIN -u RVISOR_GPUIO_SPIN_NS "${host_env[@]}" \
+                "RVISOR_NV_BROKER=$BROKER" "RVISOR_NV_STATS=$dir/st" \
+                "RVISOR_NV_LOG=$dir/log" "LD_PRELOAD=$INTERPOSER" "${VARIANT[@]}" $(argv "$w" "$col") ;;
         runsc-*)
             id="rvisor-scoreboard-$$-$w-$i"
             ACTIVE_RUNSC_ID="$id"
@@ -389,29 +501,7 @@ fi
 
 section "scoreboard"
 echo "wall_ms and ioctl_us: median [min-max] over the runs; ok: correct runs / runs"
-awk '
-    function val(k,   f) { for (f = 1; f <= NF; f++) if (index($f, k "=") == 1) return substr($f, length(k) + 2) }
-    function med(list,   n, a, i, j, t) {
-        n = split(list, a, " ")
-        for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
-        return n ? sprintf("%s [%s-%s]", a[int((n + 1) / 2)], a[1], a[n]) : "-"
-    }
-    {
-        k = val("workload") SUBSEP val("column")
-        if (!(val("workload") in seenw)) { seenw[val("workload")] = 1; ws[++nw] = val("workload") }
-        if (!(val("column") in seenc)) { seenc[val("column")] = 1; cs[++nc] = val("column") }
-        runs[k]++; ok[k] += val("correct") == "yes"
-        if (val("correct") == "yes") { wall[k] = wall[k] " " val("wall_ms"); io[k] = io[k] " " val("ioctl_us"); cnt[k] = cnt[k] " " val("ioctls") }
-    }
-    END {
-        printf "%-11s %-14s %-6s %-22s %-10s %s\n", "workload", "column", "ok", "wall_ms", "ioctls", "ioctl_us"
-        for (a = 1; a <= nw; a++) for (b = 1; b <= nc; b++) {
-            k = ws[a] SUBSEP cs[b]
-            if (!runs[k]) continue
-            split(med(cnt[k]), c, " ")
-            printf "%-11s %-14s %d/%-4d %-22s %-10s %s\n", ws[a], cs[b], ok[k], runs[k], med(wall[k]), c[1], med(io[k])
-        }
-    }' "$WORK/cells.txt" 2>/dev/null
+print_scoreboard "$WORK/cells.txt"
 
 section "hot ioctl kinds"
 echo "per workload the five kinds with the most native time; p50/p99 in us, median [min-max] over correct and failed runs alike"
@@ -432,7 +522,7 @@ for w in "${WORKLOADS[@]}"; do
                     for (f = 8; f <= NF; f++) { split($f, kv, "="); v[kv[1]] = kv[2] }
                     n++; cnt = cnt " " v["count"]; p50 = p50 " " v["p50_ns"]; p99 = p99 " " v["p99_ns"]
                 }
-                END { if (n) printf "  %-26s %-14s count=%s p50_us=%s p99_us=%s\n", k, substr(c, 8), substr(cnt, 2), med(p50), med(p99) }
+                END { if (n) printf "  %-26s %-20s count=%s p50_us=%s p99_us=%s\n", k, substr(c, 8), substr(cnt, 2), med(p50), med(p99) }
             ' "$WORK/kinds"
         done
     done <<< "$hot"
@@ -466,28 +556,12 @@ done
 
 if [ "${SCOREBOARD_SPLIT:-0}" = 1 ]; then
     section "split of the interposed time"
+    echo "SPLIT_SPIN=$SPLIT_SPIN (interposed-spin)${SPLIT_SPIN_NS:+ SPLIT_SPIN_NS=$SPLIT_SPIN_NS (interposed-ns-*)}"
     echo "per workload and interposed column, summed over the kinds it shares with native (median"
     echo "over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission"
     echo "to completion; driver = the native column's time for the same kinds; proxy = call - ring;"
     echo "hop = ring - driver (the broker's hop, its staging and the driver call there)"
-    for w in "${WORKLOADS[@]}"; do
-        for col in interposed interposed-spin interposed-pinned passthrough; do
-            awk -v w="workload=$w" -v c="column=$col" '
-                function med(list,   n, a, i, j, t) {
-                    n = split(list, a, " ")
-                    for (i = 2; i <= n; i++) for (j = i; j > 1 && a[j - 1] + 0 > a[j] + 0; j--) { t = a[j]; a[j] = a[j - 1]; a[j - 1] = t }
-                    return a[int((n + 1) / 2)]
-                }
-                function val(f,   kv) { split(f, kv, "="); return kv[2] }
-                $3 != w { next }
-                $2 == "column=native" { k = $5 " " $6 " " $7; nat[k] = nat[k] " " val($9) }
-                $2 == c { k = $5 " " $6 " " $7; tot[k] = tot[k] " " val($9); ring[k] = ring[k] " " val($13); cnt[k] = val($8) }
-                END {
-                    for (k in tot) if (k in nat) { T += med(tot[k]); R += med(ring[k]); N += med(nat[k]); n += cnt[k] }
-                    if (n) printf "%-11s %-18s calls=%d call=%.1f ring=%.1f driver=%.1f proxy=%.1f hop=%.1f\n", substr(w, 10), substr(c, 8), n, T / 1e6, R / 1e6, N / 1e6, (T - R) / 1e6, (R - N) / 1e6
-                }' "$WORK/kinds" 2>/dev/null
-        done
-    done
+    print_split_summary "$WORK/kinds"
 fi
 
 section "summary"

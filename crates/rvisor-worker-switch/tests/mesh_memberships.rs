@@ -1,0 +1,732 @@
+#![forbid(unsafe_code)]
+
+//! Integration tests for private mesh memberships in `rvisor-worker-switch`.
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_worker_switch::{
+    DNS_TYPE_AAAA, DnsMessage, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory,
+    InMemoryNicPort, LocationEntry, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, ManualClock, MeshSet,
+    MeshSetError, MockUpstreamResolver, NicFrame, RCODE_NOERROR, RCODE_NXDOMAIN, RateLimits,
+    SandboxRegistration, Switch, SwitchConfig, SwitchError, TransportMeta, UdpTunnelTransport,
+    WardenNicHandle, build_dns_query, build_ipv6_udp_packet, format_sandbox_internal_name,
+    parse_ip_packet,
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct MeshCluster {
+    locations: Arc<InMemoryLocationDirectory>,
+    aliases: Arc<InMemoryAliasDirectory>,
+    upstream: Arc<MockUpstreamResolver>,
+    clock: Arc<ManualClock>,
+    inter_region_key: [u8; 32],
+    policy_token_key: [u8; 32],
+}
+
+impl MeshCluster {
+    fn new() -> Self {
+        Self {
+            locations: Arc::new(InMemoryLocationDirectory::new()),
+            aliases: Arc::new(InMemoryAliasDirectory::new()),
+            upstream: Arc::new(MockUpstreamResolver::new()),
+            clock: Arc::new(ManualClock::new(1_000)),
+            inter_region_key: [0x3Cu8; 32],
+            policy_token_key: [0xA5u8; 32],
+        }
+    }
+
+    fn spawn_switch(&self, worker_id: u64, region_id: u16) -> Switch {
+        let cfg = SwitchConfig::new(
+            worker_id,
+            region_id,
+            self.inter_region_key,
+            self.policy_token_key,
+        );
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let transport = Arc::new(UdpTunnelTransport::bind(bind_addr).expect("bind 127.0.0.1:0"));
+        Switch::new(
+            cfg,
+            transport,
+            Arc::clone(&self.locations) as Arc<dyn rvisor_worker_switch::LocationLookup>,
+            Arc::clone(&self.aliases) as Arc<dyn rvisor_worker_switch::AliasDirectory>,
+            Arc::clone(&self.upstream) as Arc<dyn rvisor_worker_switch::UpstreamResolver>,
+            Arc::clone(&self.clock) as Arc<dyn rvisor_worker_switch::MonotonicClock>,
+            None,
+        )
+        .expect("create switch")
+    }
+
+    fn register(
+        &self,
+        sw: &Switch,
+        job_id: JobId,
+        tenant_id: u64,
+        network_id: u64,
+        mesh_ids: MeshSet,
+    ) -> (Ipv6Addr, WardenNicHandle) {
+        let (port, warden) = InMemoryNicPort::pair(256);
+        let ipv6 = sw
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id,
+                network_id,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port),
+                imported_state: None,
+            })
+            .expect("register sandbox");
+        if !mesh_ids.is_empty() {
+            sw.set_mesh_memberships(job_id, mesh_ids)
+                .expect("set_mesh_memberships");
+        }
+        self.locations.upsert(LocationEntry {
+            job_id,
+            worker_id: sw.worker_id(),
+            worker_addr: sw.local_tunnel_addr(),
+            region_id: sw.region_id(),
+            epoch: PlacementEpoch(1),
+            network_id,
+            mesh_ids,
+        });
+        (ipv6, warden)
+    }
+}
+
+fn poll_until(what: &str, switches: &[&Switch], mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        let mut work = 0usize;
+        for sw in switches {
+            work += sw.poll_once();
+        }
+        if work == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn send_udp_v6(warden: &WardenNicHandle, src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) {
+    let pkt = build_ipv6_udp_packet(src, dst, 4000, 5000, payload);
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send");
+}
+
+fn recv_one(warden: &WardenNicHandle) -> Option<NicFrame> {
+    let mut out = Vec::new();
+    warden.rx_recv_batch(&mut out, 1);
+    out.into_iter().next()
+}
+
+fn query_dns_aaaa(
+    sw: &Switch,
+    warden: &WardenNicHandle,
+    src_ip: Ipv6Addr,
+    txid: u16,
+    name: &str,
+) -> DnsMessage {
+    let dns_ip = sw.address_config().dns_ipv6;
+    let query = build_dns_query(txid, name, DNS_TYPE_AAAA);
+    let pkt = build_ipv6_udp_packet(src_ip, dns_ip, 53000 + txid, 53, &query);
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("tx_send");
+
+    let mut reply = None;
+    poll_until("DNS reply", &[sw], || {
+        reply = recv_one(warden);
+        reply.is_some()
+    });
+    let frame = reply.unwrap();
+    let parsed = parse_ip_packet(&frame.payload).expect("valid IPv6 DNS reply");
+    assert_eq!(parsed.src_ip, IpAddr::V6(dns_ip));
+    let TransportMeta::Udp {
+        src_port: 53,
+        payload_offset,
+        payload_len,
+        ..
+    } = parsed.transport
+    else {
+        panic!("expected UDP/53 reply");
+    };
+    DnsMessage::parse(&frame.payload[payload_offset..payload_offset + payload_len])
+        .expect("valid DNS wire reply")
+}
+
+#[test]
+fn same_switch_shared_mesh_forwards_and_counts() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let job_a = JobId::new(1, 1);
+    let job_b = JobId::new(1, 2);
+    let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, MeshSet::EMPTY);
+    let (ip_b, warden_b) = cluster.register(&sw, job_b, 2, 20, MeshSet::EMPTY);
+
+    assert_eq!(sw.mesh_memberships(job_a), Some(MeshSet::EMPTY));
+    assert_eq!(sw.mesh_memberships(JobId::new(9, 9)), None);
+    assert!(matches!(
+        sw.set_mesh_memberships(JobId::new(9, 9), MeshSet::EMPTY),
+        Err(SwitchError::SandboxNotFound(_))
+    ));
+
+    // Different home networks and no shared mesh -> dropped and counted in cross_tenant_drops.
+    send_udp_v6(&warden_a, ip_a, ip_b, b"blocked");
+    sw.poll_once();
+    assert!(recv_one(&warden_b).is_none());
+    let st = sw.stats();
+    assert_eq!(st.cross_tenant_drops, 1);
+    assert_eq!(st.local_forwarded_frames, 0);
+    assert_eq!(st.mesh_forwarded_frames, 0);
+
+    // Join both sandboxes to the same mesh -> frames flow and counters rise.
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 1]).unwrap();
+    sw.set_mesh_memberships(job_a, mesh).unwrap();
+    sw.set_mesh_memberships(job_b, mesh).unwrap();
+    assert_eq!(sw.mesh_memberships(job_a), Some(mesh));
+
+    send_udp_v6(&warden_a, ip_a, ip_b, b"hello-mesh");
+    sw.poll_once();
+    let got_b = recv_one(&warden_b).expect("B must receive frame via shared mesh");
+    assert!(got_b.payload.ends_with(b"hello-mesh"));
+
+    send_udp_v6(&warden_b, ip_b, ip_a, b"reply-mesh");
+    sw.poll_once();
+    let got_a = recv_one(&warden_a).expect("A must receive reply via shared mesh");
+    assert!(got_a.payload.ends_with(b"reply-mesh"));
+
+    let st = sw.stats();
+    assert_eq!(st.local_forwarded_frames, 2);
+    assert_eq!(st.mesh_forwarded_frames, 2);
+    assert_eq!(st.cross_tenant_drops, 1);
+}
+
+#[test]
+fn multi_mesh_hub_reaches_both_spokes_but_spokes_are_isolated() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let mesh_a = MESH_ID_BIT | 10;
+    let mesh_b = MESH_ID_BIT | 20;
+
+    let (ip_hub, warden_hub) = cluster.register(
+        &sw,
+        JobId::new(1, 1),
+        1,
+        10,
+        MeshSet::new(&[mesh_a, mesh_b]).unwrap(),
+    );
+    let (ip_a, warden_a) = cluster.register(
+        &sw,
+        JobId::new(1, 2),
+        2,
+        20,
+        MeshSet::new(&[mesh_a]).unwrap(),
+    );
+    let (ip_b, warden_b) = cluster.register(
+        &sw,
+        JobId::new(1, 3),
+        3,
+        30,
+        MeshSet::new(&[mesh_b]).unwrap(),
+    );
+
+    // Hub reaches peer A and peer B, and both reach Hub.
+    send_udp_v6(&warden_hub, ip_hub, ip_a, b"hub->a");
+    send_udp_v6(&warden_hub, ip_hub, ip_b, b"hub->b");
+    send_udp_v6(&warden_a, ip_a, ip_hub, b"a->hub");
+    send_udp_v6(&warden_b, ip_b, ip_hub, b"b->hub");
+    sw.poll_once();
+
+    assert!(recv_one(&warden_a).unwrap().payload.ends_with(b"hub->a"));
+    assert!(recv_one(&warden_b).unwrap().payload.ends_with(b"hub->b"));
+    assert!(recv_one(&warden_hub).is_some());
+    assert!(recv_one(&warden_hub).is_some());
+    assert_eq!(sw.stats().mesh_forwarded_frames, 4);
+    assert_eq!(sw.stats().cross_tenant_drops, 0);
+
+    // Peer A and Peer B do not share a mesh and must not reach each other.
+    send_udp_v6(&warden_a, ip_a, ip_b, b"a->b-nope");
+    send_udp_v6(&warden_b, ip_b, ip_a, b"b->a-nope");
+    sw.poll_once();
+
+    assert!(recv_one(&warden_a).is_none());
+    assert!(recv_one(&warden_b).is_none());
+    assert_eq!(sw.stats().cross_tenant_drops, 2);
+}
+
+#[test]
+fn two_switch_tunnel_shared_mesh_and_destination_revalidation() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 42]).unwrap();
+    let job_a = JobId::new(1, 10);
+    let job_b = JobId::new(1, 20);
+    let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 100, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw2, job_b, 2, 200, mesh);
+
+    // Cross-switch delivery over the shared mesh.
+    send_udp_v6(&warden_a, ip_a, ip_b, b"tunnel-mesh-ok");
+    let mut got = None;
+    poll_until("cross-switch mesh delivery", &[&sw1, &sw2], || {
+        got = recv_one(&warden_b);
+        got.is_some()
+    });
+    assert!(got.unwrap().payload.ends_with(b"tunnel-mesh-ok"));
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 1);
+    assert_eq!(sw2.stats().cross_tenant_drops, 0);
+
+    // Remove destination's mesh membership on sw2 ONLY; sw1's location cache still believes
+    // the mesh is shared and sends the frame into the tunnel, so sw2 MUST re-validate and drop.
+    sw2.set_mesh_memberships(job_b, MeshSet::EMPTY).unwrap();
+    send_udp_v6(&warden_a, ip_a, ip_b, b"tunnel-mesh-revoked");
+    poll_until("destination cross-tenant drop", &[&sw1, &sw2], || {
+        sw2.stats().cross_tenant_drops == 1
+    });
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 2);
+    assert!(recv_one(&warden_b).is_none());
+}
+
+#[test]
+fn removing_membership_stops_delivery_in_both_directions() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 7]).unwrap();
+    let job_a = JobId::new(1, 1);
+    let job_b = JobId::new(1, 2);
+    let (ip_a, warden_a) = cluster.register(&sw, job_a, 1, 10, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw, job_b, 2, 20, mesh);
+
+    // Works in both directions initially.
+    send_udp_v6(&warden_a, ip_a, ip_b, b"before-ab");
+    send_udp_v6(&warden_b, ip_b, ip_a, b"before-ba");
+    sw.poll_once();
+    assert!(recv_one(&warden_b).unwrap().payload.ends_with(b"before-ab"));
+    assert!(recv_one(&warden_a).unwrap().payload.ends_with(b"before-ba"));
+
+    // Remove A's membership; neither direction may deliver now.
+    sw.set_mesh_memberships(job_a, MeshSet::EMPTY).unwrap();
+    send_udp_v6(&warden_a, ip_a, ip_b, b"after-ab");
+    send_udp_v6(&warden_b, ip_b, ip_a, b"after-ba");
+    sw.poll_once();
+
+    assert!(recv_one(&warden_b).is_none());
+    assert!(recv_one(&warden_a).is_none());
+    assert_eq!(sw.stats().cross_tenant_drops, 2);
+}
+
+#[test]
+fn mesh_dns_job_id_and_alias_resolution() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let mesh_1 = MESH_ID_BIT | 100;
+    let mesh_2 = MESH_ID_BIT | 200;
+    let job_a = JobId::new(2, 11);
+    let job_b = JobId::new(2, 22);
+    let job_c = JobId::new(2, 33);
+
+    let (ip_a, warden_a) =
+        cluster.register(&sw, job_a, 1, 10, MeshSet::new(&[mesh_1, mesh_2]).unwrap());
+    let (ip_b, _warden_b) = cluster.register(&sw, job_b, 1, 20, MeshSet::new(&[mesh_1]).unwrap());
+    let (ip_c, warden_c) = cluster.register(&sw, job_c, 1, 30, MeshSet::EMPTY);
+
+    cluster.aliases.set_alias(1, mesh_1, "db", job_b);
+    cluster.aliases.set_alias(1, 10, "home-wins", job_a);
+    cluster.aliases.set_alias(1, mesh_1, "home-wins", job_b);
+    cluster.aliases.set_alias(1, mesh_1, "order-test", job_b);
+    cluster.aliases.set_alias(1, mesh_2, "order-test", job_c);
+
+    let job_b_name = format_sandbox_internal_name(job_b);
+
+    // Member A resolves B by job-id label and by mesh alias.
+    let resp_id = query_dns_aaaa(&sw, &warden_a, ip_a, 1, &job_b_name);
+    assert_eq!(resp_id.rcode(), RCODE_NOERROR);
+    assert_eq!(resp_id.answers.len(), 1);
+    assert_eq!(resp_id.answers[0].rdata, ip_b.octets());
+
+    let resp_alias = query_dns_aaaa(&sw, &warden_a, ip_a, 2, "db.rvisor.internal");
+    assert_eq!(resp_alias.rcode(), RCODE_NOERROR);
+    assert_eq!(resp_alias.answers.len(), 1);
+    assert_eq!(resp_alias.answers[0].rdata, ip_b.octets());
+
+    // Home alias takes precedence over mesh alias, and earlier mesh wins over later mesh.
+    let resp_home = query_dns_aaaa(&sw, &warden_a, ip_a, 3, "home-wins.rvisor.internal");
+    assert_eq!(resp_home.rcode(), RCODE_NOERROR);
+    assert_eq!(resp_home.answers[0].rdata, ip_a.octets());
+
+    let resp_order = query_dns_aaaa(&sw, &warden_a, ip_a, 4, "order-test.rvisor.internal");
+    assert_eq!(resp_order.rcode(), RCODE_NOERROR);
+    assert_eq!(resp_order.answers[0].rdata, ip_b.octets());
+
+    // Non-member C receives the exact same negative answer (NXDOMAIN, no answers) as for an
+    // unknown name, for both job-id label and mesh alias.
+    let resp_unknown = query_dns_aaaa(&sw, &warden_c, ip_c, 5, "unknown.rvisor.internal");
+    assert_eq!(resp_unknown.rcode(), RCODE_NXDOMAIN);
+    assert!(resp_unknown.answers.is_empty());
+
+    let resp_c_id = query_dns_aaaa(&sw, &warden_c, ip_c, 6, &job_b_name);
+    assert_eq!(resp_c_id.rcode(), resp_unknown.rcode());
+    assert_eq!(resp_c_id.answers.len(), resp_unknown.answers.len());
+
+    let resp_c_alias = query_dns_aaaa(&sw, &warden_c, ip_c, 7, "db.rvisor.internal");
+    assert_eq!(resp_c_alias.rcode(), resp_unknown.rcode());
+    assert_eq!(resp_c_alias.answers.len(), resp_unknown.answers.len());
+}
+
+#[test]
+fn disjoint_id_space_and_mesh_set_validation() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let (port, _warden) = InMemoryNicPort::pair(64);
+    let err = sw
+        .register_sandbox(SandboxRegistration {
+            job_id: JobId::new(1, 1),
+            tenant_id: 1,
+            network_id: MESH_ID_BIT | 1,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .expect_err("register_sandbox must reject network_id with MESH_ID_BIT set");
+    assert!(matches!(err, SwitchError::InvalidConfig(_)));
+
+    let err_prep = sw
+        .prepare_move_in(
+            JobId::new(1, 2),
+            PlacementEpoch(2),
+            MESH_ID_BIT | 2,
+            MeshSet::EMPTY,
+            None,
+        )
+        .expect_err("prepare_move_in must reject network_id with MESH_ID_BIT set");
+    assert!(matches!(err_prep, SwitchError::InvalidConfig(_)));
+
+    let (port2, _warden2) = InMemoryNicPort::pair(64);
+    let err_attach = sw
+        .attach_moved_sandbox(SandboxRegistration {
+            job_id: JobId::new(1, 2),
+            tenant_id: 1,
+            network_id: MESH_ID_BIT | 2,
+            epoch: PlacementEpoch(2),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port2),
+            imported_state: None,
+        })
+        .expect_err("attach_moved_sandbox must reject network_id with MESH_ID_BIT set");
+    assert!(matches!(err_attach, SwitchError::InvalidConfig(_)));
+
+    // MeshSet::new rejects 9 ids, duplicates, and ids without MESH_ID_BIT.
+    let nine: Vec<u64> = (0..=MAX_MESH_MEMBERSHIPS as u64)
+        .map(|i| MESH_ID_BIT | i)
+        .collect();
+    assert_eq!(
+        MeshSet::new(&nine),
+        Err(MeshSetError::TooMany {
+            count: 9,
+            max: MAX_MESH_MEMBERSHIPS,
+        })
+    );
+
+    let m = MESH_ID_BIT | 5;
+    assert_eq!(MeshSet::new(&[m, m]), Err(MeshSetError::Duplicate(m)));
+    assert_eq!(MeshSet::new(&[123]), Err(MeshSetError::MissingMeshBit(123)));
+}
+
+#[test]
+fn move_cutover_carries_mesh_memberships_across_stragglers_and_move_in() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 55]).unwrap();
+    let job_a = JobId::new(1, 1);
+    let job_b = JobId::new(1, 2);
+
+    let (ip_a, warden_a) = cluster.register(&sw1, job_a, 1, 10, mesh);
+    let (ip_b, _warden_b1) = cluster.register(&sw1, job_b, 2, 20, mesh);
+
+    // Prepare move-in for B on sw2 with its mesh set, then move B out of sw1.
+    sw2.prepare_move_in(
+        job_b,
+        PlacementEpoch(2),
+        20,
+        mesh,
+        Some(sw1.local_tunnel_addr()),
+    )
+    .expect("prepare_move_in");
+    let move_out = sw1
+        .begin_move_out(job_b, 0, 2, sw2.local_tunnel_addr(), 1, PlacementEpoch(2))
+        .expect("begin_move_out");
+
+    // Local peer A on sw1 sends a frame while B is moving out (exercising the moving-out
+    // source branch and sw2's pending_move_in mesh check).
+    send_udp_v6(&warden_a, ip_a, ip_b, b"straggler-mesh");
+    poll_until("move-in mesh frame buffered", &[&sw1, &sw2], || {
+        sw2.stats().move_in_buffered_frames == 1
+    });
+    assert_eq!(sw1.stats().move_out_stragglers_forwarded, 1);
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 1);
+
+    let (port_b2, warden_b2) = InMemoryNicPort::pair(256);
+    let summary = sw2
+        .attach_moved_sandbox(SandboxRegistration {
+            job_id: job_b,
+            tenant_id: 2,
+            network_id: 20,
+            epoch: PlacementEpoch(2),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port_b2),
+            imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+                move_out.sealed_state_token,
+            )),
+        })
+        .expect("attach_moved_sandbox");
+    assert_eq!(summary.delivered_buffered_frames, 1);
+    assert_eq!(sw2.mesh_memberships(job_b), Some(mesh));
+
+    let got = recv_one(&warden_b2).expect("buffered mesh frame delivered on attach");
+    assert!(got.payload.ends_with(b"straggler-mesh"));
+}
+
+#[test]
+fn three_switch_remote_straggler_preserves_mesh_id_for_target_revalidation() {
+    fn run_case(target_keeps_mesh: bool) {
+        let cluster = MeshCluster::new();
+        let sw1 = cluster.spawn_switch(1, 1);
+        let sw2 = cluster.spawn_switch(2, 1);
+        let sw3 = cluster.spawn_switch(3, 1);
+
+        let mesh = MeshSet::new(&[MESH_ID_BIT | 77]).unwrap();
+        let job_moving = JobId::new(1, 100);
+        let job_peer = JobId::new(1, 200);
+
+        let (ip_moving, warden_moving1) = cluster.register(&sw1, job_moving, 2, 20, mesh);
+        let (ip_peer, warden_peer) = cluster.register(&sw3, job_peer, 1, 10, mesh);
+
+        // Warm up sw3's location cache so it holds a stale entry pointing to sw1.
+        send_udp_v6(&warden_peer, ip_peer, ip_moving, b"warmup-before-move");
+        let mut warmup = None;
+        poll_until("warmup mesh frame on sw1", &[&sw3, &sw1], || {
+            warmup = recv_one(&warden_moving1);
+            warmup.is_some()
+        });
+        assert!(warmup.unwrap().payload.ends_with(b"warmup-before-move"));
+        assert_eq!(
+            sw3.cached_location(job_moving)
+                .expect("sw3 cached job_moving at sw1")
+                .worker_id,
+            sw1.worker_id()
+        );
+
+        // Move job_moving from sw1 to sw2 at PlacementEpoch(2).
+        let target_meshes = if target_keeps_mesh {
+            mesh
+        } else {
+            MeshSet::EMPTY
+        };
+        sw2.prepare_move_in(
+            job_moving,
+            PlacementEpoch(2),
+            20,
+            target_meshes,
+            Some(sw1.local_tunnel_addr()),
+        )
+        .expect("prepare_move_in on sw2");
+        let move_out = sw1
+            .begin_move_out(
+                job_moving,
+                0,
+                sw2.worker_id(),
+                sw2.local_tunnel_addr(),
+                sw2.region_id(),
+                PlacementEpoch(2),
+            )
+            .expect("begin_move_out on sw1");
+
+        let (port_moving2, warden_moving2) = InMemoryNicPort::pair(256);
+        let summary = sw2
+            .attach_moved_sandbox(SandboxRegistration {
+                job_id: job_moving,
+                tenant_id: 2,
+                network_id: 20,
+                epoch: PlacementEpoch(2),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(port_moving2),
+                imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+                    move_out.sealed_state_token,
+                )),
+            })
+            .expect("attach_moved_sandbox on sw2");
+        assert_eq!(summary.delivered_buffered_frames, 0);
+        assert_eq!(sw2.mesh_memberships(job_moving), Some(target_meshes));
+
+        // Peer on sw3 still has sw1 cached; sw3 sends over the tunnel to sw1, and sw1
+        // forwards the straggler to sw2 via process_tunnel_datagram Case C preserving
+        // header.network_id = mesh_id (NOT rewriting it to moving.network_id = 20).
+        send_udp_v6(&warden_peer, ip_peer, ip_moving, b"remote-straggler-mesh");
+
+        if target_keeps_mesh {
+            let mut got = None;
+            poll_until(
+                "remote straggler mesh delivery on sw2",
+                &[&sw3, &sw1, &sw2],
+                || {
+                    got = recv_one(&warden_moving2);
+                    got.is_some()
+                },
+            );
+            assert!(got.unwrap().payload.ends_with(b"remote-straggler-mesh"));
+            assert_eq!(sw1.stats().move_out_stragglers_forwarded, 1);
+            assert_eq!(sw2.stats().cross_tenant_drops, 0);
+        } else {
+            // If sw1 had rewritten data_network_id to home network 20, sw2 would accept and
+            // deliver this frame instead of dropping it with cross_tenant_drops += 1.
+            poll_until(
+                "remote straggler mesh drop on sw2",
+                &[&sw3, &sw1, &sw2],
+                || sw2.stats().cross_tenant_drops == 1,
+            );
+            assert_eq!(sw1.stats().move_out_stragglers_forwarded, 1);
+            assert!(recv_one(&warden_moving2).is_none());
+        }
+    }
+
+    run_case(true);
+    run_case(false);
+}
+
+#[test]
+fn pending_move_in_drops_unshared_mesh_frame_without_buffering() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+
+    let mesh_old = MeshSet::new(&[MESH_ID_BIT | 61]).unwrap();
+    let mesh_new = MeshSet::new(&[MESH_ID_BIT | 60]).unwrap();
+    let job_peer = JobId::new(1, 10);
+    let job_target = JobId::new(1, 20);
+
+    let (ip_peer, warden_peer) = cluster.register(&sw1, job_peer, 1, 10, mesh_old);
+    let (ip_target, _warden_target1) = cluster.register(&sw1, job_target, 2, 20, mesh_old);
+
+    // Prepare move-in on sw2 with a different mesh set (does NOT contain mesh_old).
+    sw2.prepare_move_in(
+        job_target,
+        PlacementEpoch(2),
+        20,
+        mesh_new,
+        Some(sw1.local_tunnel_addr()),
+    )
+    .expect("prepare_move_in");
+    let move_out = sw1
+        .begin_move_out(
+            job_target,
+            0,
+            sw2.worker_id(),
+            sw2.local_tunnel_addr(),
+            sw2.region_id(),
+            PlacementEpoch(2),
+        )
+        .expect("begin_move_out");
+
+    // Peer sends a frame carrying mesh_old to sw2's pending_move_in slot.
+    send_udp_v6(&warden_peer, ip_peer, ip_target, b"unshared-mesh-pending");
+    poll_until("pending_move_in cross-tenant drop", &[&sw1, &sw2], || {
+        sw2.stats().cross_tenant_drops == 1
+    });
+    assert_eq!(sw1.stats().move_out_stragglers_forwarded, 1);
+    assert_eq!(sw2.stats().move_in_buffered_frames, 0);
+
+    let (port_target2, warden_target2) = InMemoryNicPort::pair(256);
+    let summary = sw2
+        .attach_moved_sandbox(SandboxRegistration {
+            job_id: job_target,
+            tenant_id: 2,
+            network_id: 20,
+            epoch: PlacementEpoch(2),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port_target2),
+            imported_state: Some(rvisor_worker_switch::ImportedSandboxState::SealedToken(
+                move_out.sealed_state_token,
+            )),
+        })
+        .expect("attach_moved_sandbox");
+    assert_eq!(summary.delivered_buffered_frames, 0);
+    assert_eq!(sw2.mesh_memberships(job_target), Some(mesh_new));
+    assert!(recv_one(&warden_target2).is_none());
+}
+
+#[test]
+fn same_home_network_with_shared_mesh_keeps_mesh_counter_zero() {
+    let cluster = MeshCluster::new();
+    let sw1 = cluster.spawn_switch(1, 1);
+    let sw2 = cluster.spawn_switch(2, 1);
+
+    let mesh = MeshSet::new(&[MESH_ID_BIT | 88]).unwrap();
+    let (ip_a, warden_a) = cluster.register(&sw1, JobId::new(1, 1), 1, 10, mesh);
+    let (ip_b, warden_b) = cluster.register(&sw1, JobId::new(1, 2), 1, 10, mesh);
+    let (ip_c, warden_c) = cluster.register(&sw2, JobId::new(1, 3), 1, 10, mesh);
+
+    // Same-switch exchange on identical home network uses direct fast path.
+    send_udp_v6(&warden_a, ip_a, ip_b, b"same-home-local");
+    send_udp_v6(&warden_b, ip_b, ip_a, b"same-home-reply");
+    sw1.poll_once();
+    assert!(
+        recv_one(&warden_b)
+            .expect("B receives local frame")
+            .payload
+            .ends_with(b"same-home-local")
+    );
+    assert!(
+        recv_one(&warden_a)
+            .expect("A receives local reply")
+            .payload
+            .ends_with(b"same-home-reply")
+    );
+    assert_eq!(sw1.stats().local_forwarded_frames, 2);
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+    assert_eq!(sw1.stats().cross_tenant_drops, 0);
+
+    // Cross-switch exchange on identical home network also uses direct home-network path.
+    send_udp_v6(&warden_a, ip_a, ip_c, b"same-home-tunnel");
+    let mut got_c = None;
+    poll_until("same-home tunnel delivery", &[&sw1, &sw2], || {
+        got_c = recv_one(&warden_c);
+        got_c.is_some()
+    });
+    assert!(got_c.unwrap().payload.ends_with(b"same-home-tunnel"));
+    assert_eq!(sw1.stats().mesh_forwarded_frames, 0);
+    assert_eq!(sw2.stats().cross_tenant_drops, 0);
+}

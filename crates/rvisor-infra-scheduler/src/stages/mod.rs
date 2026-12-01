@@ -157,8 +157,8 @@ pub fn run_builtin_stages(ctx: &StageContext<'_>) -> Result<(), FilterReject> {
     // Exhaustive match on `JobKind` (no wildcard) so future variants fail to compile
     // until explicitly handled by placement guardrails.
     match ctx.request.kind {
-        JobKind::Sandbox => {}
-        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+        JobKind::Sandbox | JobKind::Function => {}
+        JobKind::ImageBuild | JobKind::Workflow => {
             return Err(FilterReject::UnsupportedJobKind);
         }
     }

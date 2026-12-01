@@ -14,7 +14,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use rvisor_protocol::{
-    Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId, TenantId,
+    BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementRecord, ShardId,
+    TenantId,
 };
 
 use crate::error::LogError;
@@ -61,7 +62,10 @@ pub(crate) enum WalPayload {
         request: JobCreateRequest,
     },
     Placement(PlacementRecord),
-    Exit(ExitRecord),
+    Exit {
+        record: ExitRecord,
+        result: Option<BlobId>,
+    },
     TermAdvance(LeaderTerm),
     /// Kind 5. An N-1 binary refuses a WAL holding one as corruption: no downgrade after the
     /// first owner record (rollout rule at `ShardCommand::ManifestOwner`).
@@ -464,11 +468,23 @@ fn encode_wal_frame(
             out[payload_start..payload_start + PlacementRecord::WIRE_LEN].copy_from_slice(&p_bytes);
             PlacementRecord::WIRE_LEN
         }
-        WalPayload::Exit(e) => {
+        WalPayload::Exit { record, result } => {
             out[body_start + 8] = WAL_KIND_EXIT;
-            let e_bytes = e.encode()?;
+            let e_bytes = record.encode()?;
             out[payload_start..payload_start + ExitRecord::WIRE_LEN].copy_from_slice(&e_bytes);
-            ExitRecord::WIRE_LEN
+            match result {
+                None => {
+                    out[payload_start + ExitRecord::WIRE_LEN] = 0;
+                    ExitRecord::WIRE_LEN + 1
+                }
+                Some(blob) => {
+                    out[payload_start + ExitRecord::WIRE_LEN] = 1;
+                    out[payload_start + ExitRecord::WIRE_LEN + 1
+                        ..payload_start + ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN]
+                        .copy_from_slice(&blob.to_bytes());
+                    ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN
+                }
+            }
         }
         WalPayload::TermAdvance(term) => {
             out[body_start + 8] = WAL_KIND_TERM_ADVANCE;
@@ -553,13 +569,45 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::Placement(PlacementRecord::decode(payload_bytes)?)
         }
         WAL_KIND_EXIT => {
-            if payload_bytes.len() != ExitRecord::WIRE_LEN {
+            if payload_bytes.len() < ExitRecord::WIRE_LEN + 1 {
                 return Err(LogError::Corruption(format!(
-                    "WAL exit payload length mismatch: got {}",
+                    "WAL exit payload too short: got {}",
                     payload_bytes.len()
                 )));
             }
-            WalPayload::Exit(ExitRecord::decode(payload_bytes)?)
+            let record = ExitRecord::decode(&payload_bytes[..ExitRecord::WIRE_LEN])?;
+            let result = match payload_bytes[ExitRecord::WIRE_LEN] {
+                0 => {
+                    if payload_bytes.len() != ExitRecord::WIRE_LEN + 1 {
+                        return Err(LogError::Corruption(format!(
+                            "WAL exit payload length mismatch: expected {}, got {}",
+                            ExitRecord::WIRE_LEN + 1,
+                            payload_bytes.len()
+                        )));
+                    }
+                    None
+                }
+                1 => {
+                    let expected = ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN;
+                    if payload_bytes.len() != expected {
+                        return Err(LogError::Corruption(format!(
+                            "WAL exit payload length mismatch: expected {expected}, got {}",
+                            payload_bytes.len()
+                        )));
+                    }
+                    Some(BlobId::from_bytes(
+                        payload_bytes[ExitRecord::WIRE_LEN + 1..expected]
+                            .try_into()
+                            .unwrap(),
+                    ))
+                }
+                v => {
+                    return Err(LogError::Corruption(format!(
+                        "WAL exit invalid result presence byte: {v}"
+                    )));
+                }
+            };
+            WalPayload::Exit { record, result }
         }
         WAL_KIND_TERM_ADVANCE => {
             if payload_bytes.len() != 8 {
@@ -874,5 +922,99 @@ mod tests {
         let decoded_rem =
             decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..rem_len]).expect("decode remove");
         assert_eq!(decoded_rem, removed);
+    }
+
+    #[test]
+    fn wal_exit_round_trip_and_strict_length_bounds() {
+        use rvisor_protocol::{
+            Attempt, BlobClass, BlobTag, ExitReason, HashAlgorithm, PlacementEpoch, RECORD_VERSION,
+        };
+
+        let record = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: JobId::new(2, 9),
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: 1_234,
+        };
+        let blob = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0x5A; 32],
+        );
+
+        let mut frame = [0u8; STACK_FRAME_CAP];
+
+        let none_rec = WalRecord {
+            log_index: 1,
+            payload: WalPayload::Exit {
+                record,
+                result: None,
+            },
+        };
+        let none_len = encode_wal_frame(&none_rec, &mut frame).unwrap();
+        assert_eq!(
+            none_len,
+            WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + ExitRecord::WIRE_LEN + 1
+        );
+        let none_body = &frame[WAL_FRAME_PREFIX_LEN..none_len];
+        assert_eq!(decode_wal_body(none_body).unwrap(), none_rec);
+
+        // Truncated (missing presence byte) and over-long (trailing byte) for None are refused.
+        assert!(matches!(
+            decode_wal_body(&none_body[..none_body.len() - 1]),
+            Err(LogError::Corruption(_))
+        ));
+        let mut overlong_none = none_body.to_vec();
+        overlong_none.push(0);
+        assert!(matches!(
+            decode_wal_body(&overlong_none),
+            Err(LogError::Corruption(_))
+        ));
+
+        // Invalid presence discriminant is refused.
+        let mut bad_disc = none_body.to_vec();
+        *bad_disc.last_mut().unwrap() = 2;
+        assert!(matches!(
+            decode_wal_body(&bad_disc),
+            Err(LogError::Corruption(_))
+        ));
+
+        let some_rec = WalRecord {
+            log_index: 2,
+            payload: WalPayload::Exit {
+                record,
+                result: Some(blob),
+            },
+        };
+        let some_len = encode_wal_frame(&some_rec, &mut frame).unwrap();
+        assert_eq!(
+            some_len,
+            WAL_FRAME_PREFIX_LEN
+                + WAL_BODY_HEADER_LEN
+                + ExitRecord::WIRE_LEN
+                + 1
+                + BlobId::WIRE_LEN
+        );
+        let some_body = &frame[WAL_FRAME_PREFIX_LEN..some_len];
+        assert_eq!(decode_wal_body(some_body).unwrap(), some_rec);
+
+        // Truncated (presence=1 with no blob, or 1 byte short) and over-long are refused.
+        assert!(matches!(
+            decode_wal_body(&some_body[..WAL_BODY_HEADER_LEN + ExitRecord::WIRE_LEN + 1]),
+            Err(LogError::Corruption(_))
+        ));
+        assert!(matches!(
+            decode_wal_body(&some_body[..some_body.len() - 1]),
+            Err(LogError::Corruption(_))
+        ));
+        let mut overlong_some = some_body.to_vec();
+        overlong_some.push(0);
+        assert!(matches!(
+            decode_wal_body(&overlong_some),
+            Err(LogError::Corruption(_))
+        ));
     }
 }

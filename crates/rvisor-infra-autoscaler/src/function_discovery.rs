@@ -215,6 +215,7 @@ pub struct DiscoveredFunction {
     pub tier: JobTier,
     pub runtime: JobRuntime,
     pub target_concurrency: u32,
+    pub max_concurrency: u32,
     pub min_replicas: u32,
     pub max_replicas: u32,
     pub buffer_replicas: u32,
@@ -911,6 +912,12 @@ fn parse_discovered_function(
     let runtime = parse_job_runtime(&runtime_str, index)?;
 
     let target_concurrency = req_u32(obj, "target_concurrency", index)?;
+    let max_concurrency = req_u32(obj, "max_concurrency", index)?;
+    if max_concurrency < target_concurrency {
+        return Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].max_concurrency ({max_concurrency}) must be >= target_concurrency ({target_concurrency})"
+        )));
+    }
     let min_replicas = req_u32(obj, "min_replicas", index)?;
     let max_replicas = req_u32(obj, "max_replicas", index)?;
     let buffer_replicas = req_u32(obj, "buffer_replicas", index)?;
@@ -935,6 +942,7 @@ fn parse_discovered_function(
         tier,
         runtime,
         target_concurrency,
+        max_concurrency,
         min_replicas,
         max_replicas,
         buffer_replicas,
