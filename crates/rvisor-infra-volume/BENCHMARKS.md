@@ -493,11 +493,22 @@ Directly from the benchmark header lines:
 
 - **TTO sampling:** Head-polling per writer. The cheapest metadata/header check skips to the newest published record; only records first seen while polling at the head are timed.
 - **TTO scope (`tto_ms` vs `same_p50/p99`):** `tto_ms` and `neg_tto` include cross-host observations only (`writer_host != observer_host`); `same_p50/p99` reports same-host p50 and p99. For `R=1` (`0/1`) with `W>=2`, writers on `hostB` have no cross-host observer (see per-host `W` and `R` counts `hostA/hostB`).
-- **`skipped`:** Count of skipped records across all repetitions; skipped records are not timed.
+- **`skipped`:** Count of skipped records across all repetitions; skipped records are not timed. The count sums cross-host and same-host observers, while `tto_ms` and `neg_tto` are cross-host only.
 - **`neg_tto`:** Count of negative cross-host time-to-observe values. `close` and `unlock` publish extents before releasing the lease or lock in a second RPC, so a `READ_ONLY` observer can read a record before the writer's call returns; `neg_tto` counts negative values from that ordering or cross-host clock offset.
 - **Clock model:** `tto_ms` uses uncorrected wall clocks on remote peers, with peer-minus-driver offsets measured at start and finish of each run (`offset ± min_rtt/2`).
 - **Log commit stats (`wal_c/s`):** WAL commits/s from `VolumeRequest::GetVolumeInfo.log_index` delta.
 - **Verification:** The post-point verifier checks whole-body checksums on every acknowledged record (4 KiB pages: all 4096 B; large files: every 1 MiB chunk with per-chunk index and whole-chunk checksum; subpage slots and counter: all bytes); corrupt writer reads under the lock fail verification.
+
+### Where time-to-observe does not measure visibility
+
+Found by the second independent review of the benchmark code at `1ebaa370`, after these runs. The observers of two scenarios do not sample at the head once there are several writers, so those rows are not visibility latency. The runs were not repeated; the raw output is unchanged and the rows are marked here instead.
+
+- **`hot_file_disjoint_extents`, every row with two or more writers:** `tto_ms` and `same_p50/p99` (`96–116 ms` at p50) are not head-polled visibility. Before polling a writer the observer re-reads that writer's four slots one after another from one `open` of the shared file, which with several writers is four object-store reads; the writer publishes its next record during those reads, so the observer finds it already present on its first check and the sample includes the time spent priming (about 80 ms of it, by the reviewer's reading of the code and of the `svc_cpu` and `r_cpu` drop between the one-writer and two-writer rows). Only the one-writer rows of this scenario measure head-polled visibility.
+- **`disjoint_files (large)`, rows with four or more writers:** the observer lists the directory and then visits all writers in turn, with up to two `open` calls and one object-store read per writer, so `tto_ms` includes the observer's own scan of all writers under a busy service, not only the visibility of one file.
+- **`disjoint_files (large)` rows printed as `n/a (0 observed)` with `skipped = 0`** (16 writers with one or two readers, both runs): the observer's priming loop at the start of the window has no deadline check and used the whole window. Files were published in those windows; nothing was sampled.
+- **A repetition with no sample is left out of the percentile and of its `[min..max]`.** Run 1 `disjoint_files (large)` at `W=16, R=4` (`472.09/472.09/472.09[472.09..472.09]`, `same_p50/p99 = 400.47/400.47`) is one cross-host sample and one same-host sample from one of the three repetitions, not three repetitions that agree.
+
+Rows that do sample at the head: all of `disjoint_files (small)`, `hot_extent_subpage`, `locked_counter` and `lease_handoff`, the one-writer rows of `hot_file_disjoint_extents`, and `disjoint_files (large)` with one or two writers. Their floor is one metadata request plus one read of a 4 KiB extent from the object store. In `disjoint_files (small)` an observer waits at most 400 ms for a writer's next record before moving on, so a writer stalled longer than that is skipped, not timed.
 
 ### Verbatim Raw Output — Run 1 (`s3` Blobs, Local NVMe Service Log)
 
@@ -762,6 +773,8 @@ S3 cleanup:        deleted 72322 object(s) under run prefix
   - **Run 1 vs Run 2:** Run 1 held `29.6–31.4 ops/s` (`wal_c/s = 89.2–122.8`) across all rows, whereas Run 2 held `21.2–24.6 ops/s` (`wal_c/s = 68.2–98.4`).
 
 #### Time-to-Observe (Cross-Host vs Same-Host), `skipped`, `neg_tto`, and Clock Offsets
+
+Read this table with "Where time-to-observe does not measure visibility" above: the `hot_file_disjoint_extents` rows at `W=16` and the `disjoint_files (large)` rows at `W=8` and `W=16` are not visibility latency, and the `W=16, R=4` large-file row is a single sample.
 
 Table of cross-host `tto_ms` (p50 and p99 with `[min..max]` across repetitions), same-host `same_p50/p99`, `skipped`, and `neg_tto` at `W=1, R=2` and at the best `W` (`R=2`, plus `W=16, R=4` and `W=16, R=16` for Run 1 `disjoint_files (large)` where `W=16, R=2` recorded `0 observed`):
 
