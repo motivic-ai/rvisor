@@ -1055,28 +1055,41 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
     }
     let exit_client = global.build_exit_client()?;
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
-    let info = client.create_sandbox(&req).map_err(CliExit::from_sdk)?;
-    let ephemeral = shell::Ephemeral::new(exit_client, info.job_id);
-    if let Some(signal) = signals.exit_signal() {
-        ephemeral.terminate();
-        return Ok(128 + signal);
-    }
     let options = AttachOptions {
         offset: 0,
         kill_on_close: true,
         heartbeat_timeout,
     };
-    if direct_ticket && let Err(err) = negotiate_direct_ticket(&client, info.job_id, &options) {
+    let (id, attached) = if direct_ticket {
+        (
+            client
+                .create_sandbox(&req)
+                .map_err(CliExit::from_sdk)?
+                .job_id,
+            None,
+        )
+    } else {
+        client
+            .create_with_console(&req, &options)
+            .map_err(CliExit::from_sdk)?
+    };
+    let ephemeral = shell::Ephemeral::new(exit_client, id);
+    if let Some(signal) = signals.exit_signal() {
+        ephemeral.terminate();
+        return Ok(128 + signal);
+    }
+    if direct_ticket && let Err(err) = negotiate_direct_ticket(&client, id, &options) {
         ephemeral.terminate();
         return Err(err);
     }
     shell::interact(
         &client,
-        info.job_id,
+        id,
         &options,
         raw,
         signals,
         Some(ephemeral),
+        attached,
     )
     .map_err(CliExit::from_console)
 }
@@ -1131,7 +1144,7 @@ fn cmd_attach(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> 
     }
     let signals = shell::Signals::install().map_err(|e| CliExit::err(e.to_string()))?;
     let raw = !no_tty && shell::stdin_is_tty();
-    shell::interact(&client, id, &options, raw, signals, None).map_err(CliExit::from_console)
+    shell::interact(&client, id, &options, raw, signals, None, None).map_err(CliExit::from_console)
 }
 
 fn parse_attach_ticket_args(
