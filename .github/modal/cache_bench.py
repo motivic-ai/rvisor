@@ -13,14 +13,14 @@ import time
 
 import modal
 
-from runners import ARCHES, vm
+from runners import ARCHES, HERE, vm
 
 PROJECT = "/home/runner/actions/_work/rvisor/rvisor"
 REPO = "https://github.com/motivic-ai/rvisor.git"
-GUEST = """
-import json, os, pathlib, subprocess, sys, time
+GUEST = r"""
+import json, os, pathlib, subprocess, sys, tempfile, time
 
-repo, base, revision, project = sys.argv[1:]
+repo, revision, project, linker = sys.argv[1:]
 path = pathlib.Path(project)
 path.mkdir(parents=True, exist_ok=True)
 os.chdir(path)
@@ -34,9 +34,14 @@ t = time.monotonic()
 if not (path / ".git").exists():
     run("git", "init", "-q")
     run("git", "remote", "add", "origin", repo)
-    checkout(base)
-if revision != base:
-    checkout(revision)
+checkout(revision)
+assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == revision
+with tempfile.NamedTemporaryFile() as settings:
+    subprocess.run(["bash", "-ec", linker + "\nconfigure_ci_linker"], check=True,
+                   stdout=subprocess.DEVNULL, env={**os.environ, "GITHUB_ENV": settings.name})
+    for line in settings.read().decode().splitlines():
+        name, value = line.split("=", 1)
+        os.environ[name] = value
 checked_out = time.monotonic()
 run("cargo", "xtask", "check")
 checked = time.monotonic()
@@ -46,12 +51,12 @@ print(json.dumps(dict(checkout_s=checked_out-t, check_s=checked-checked_out, com
 """
 
 
-def build(sandbox, base, revision):
+def build(sandbox, revision):
     proc = sandbox.exec("sudo", "-Hu", "runner", "env",
                         "PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
                         "CARGO_TARGET_DIR=" + PROJECT + "/target", "CARGO_BUILD_JOBS=8",
                         "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0",
-                        "python3", "-c", GUEST, REPO, base, revision, PROJECT, timeout=1200)
+                        "python3", "-c", GUEST, REPO, revision, PROJECT, (HERE.parent / "scripts/ci-linker.sh").read_text(), timeout=1200)
     stdout = proc.stdout.read()
     if proc.wait():
         raise RuntimeError(proc.stderr.read()[-2500:])
@@ -67,7 +72,7 @@ def experiment(args, app, arch, image):
 
     seed = create(image, memory=True)
     try:
-        row(mode="seed", **build(seed, args.base, args.base))
+        row(mode="seed", **build(seed, args.base))
         start = time.monotonic()
         disk = seed.snapshot_filesystem(timeout=300, ttl=86400)
         row(mode="save-filesystem", seconds=time.monotonic()-start)
@@ -91,7 +96,7 @@ def experiment(args, app, arch, image):
                 if hello.wait():
                     raise RuntimeError("VM readiness probe failed")
                 ready = time.monotonic()
-                timings = build(sandbox, args.base, args.revision)
+                timings = build(sandbox, args.revision)
                 row(mode=mode, iteration=iteration+1, hardware=hardware, ready_s=ready-start,
                     total_s=time.monotonic()-start, **timings)
             finally:

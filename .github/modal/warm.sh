@@ -5,8 +5,12 @@ repo=$1
 project=${repo#*/}
 workspace="$HOME/actions/_work/$project/$project"
 mkdir -p "$(dirname "$workspace")"
-git clone --depth 1 --single-branch --branch main --no-tags "https://github.com/$repo" "$workspace"
+git init -q "$workspace"
 cd "$workspace"
+git remote add origin "https://github.com/$repo"
+git fetch -q --depth 1 --no-tags origin "$2"
+git checkout -q --detach FETCH_HEAD
+configure_ci_linker
 export CARGO_TARGET_DIR="$workspace/target"
 cargo xtask check
 cargo nextest run --workspace --no-run

@@ -113,28 +113,8 @@ jobs:
         if: steps.plan.outputs.check != 'false'
         run: |
           set -euo pipefail
-          tmp=$(mktemp)
-          trap 'rm -f "$tmp"' EXIT
-          ld_ver=$(echo 'fn main(){}' | rustc - -C link-arg=-Wl,--version -o "$tmp" 2>&1 || true)
-          echo "$ld_ver" | head -n 5
-          if echo "$ld_ver" | grep -qi 'lld'; then
-            echo "Default host linker is already lld"
-          else
-            sysroot=$(rustc --print sysroot)
-            host=$(rustc -vV | awk '/^host:/ { print $2 }')
-            gcc_ld_dir="$sysroot/lib/rustlib/$host/bin/gcc-ld"
-            triple_env="CARGO_TARGET_$(echo "$host" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
-            if [ -x "$gcc_ld_dir/ld.lld" ]; then
-              echo "Enabling bundled ld.lld via $triple_env"
-              echo "$triple_env=-C link-arg=-B$gcc_ld_dir -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            elif command -v ld.lld >/dev/null 2>&1; then
-              echo "Enabling system ld.lld via $triple_env"
-              echo "$triple_env=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            else
-              echo "ld.lld unavailable; keeping default linker and capping build jobs to 1"
-              echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
-            fi
-          fi
+          source .github/scripts/ci-linker.sh
+          configure_ci_linker
 
       - name: Restore compiled dependencies (saved by runs on main)
         if: steps.plan.outputs.check != 'false' && steps.modal-cache.outputs.warm != 'true'

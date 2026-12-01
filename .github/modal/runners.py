@@ -132,9 +132,10 @@ def provision(repo, app, images, job, arch, label, use_memory=False):
             config = register(repo, name, label)
             runner_id = config["runner"]["id"]
             if restored_memory:
-                # Root-owned FIFO exists only in this fork before a job is assigned.
+                # Publish the one-use configuration atomically in this fork.
                 handoff = sb.exec("sh", "-ec", 'umask 077; printf "%s" "$1" > /run/rvisor-ci-boot/start; '
-                                  'exec cat > /run/rvisor-ci-boot/jit', "sh", (HERE / "start.sh").read_text())
+                                  'cat > /run/rvisor-ci-boot/pending; mv /run/rvisor-ci-boot/pending /run/rvisor-ci-boot/ready',
+                                  "sh", (HERE / "start.sh").read_text(), timeout=30)
                 send(handoff.stdin, config["encoded_jit_config"] + "\n")
                 if handoff.wait():
                     raise RuntimeError(f"could not deliver the JIT registration to job {job['id']}")
