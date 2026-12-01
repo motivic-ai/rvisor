@@ -35,6 +35,7 @@ mod rpc_edge;
 pub mod service_auth;
 pub mod spec;
 pub mod tenancy;
+mod tunnels;
 mod worker_rpc;
 pub mod workflows;
 
@@ -57,9 +58,9 @@ pub use directory::{
     CertificateMetadata, CustomDomainRecord, DEFAULT_APPS_DOMAIN, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
-    MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
-    PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaAddress, ReplicaEndpoint, ReplicaState,
-    TenantAliasDirectory,
+    MAX_RELEASED_LABELS_PER_TENANT, MAX_TUNNELS_PER_JOB, PLATFORM_WILDCARD_CERT_ID,
+    PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaAddress,
+    ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,

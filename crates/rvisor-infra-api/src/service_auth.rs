@@ -329,6 +329,67 @@ impl ServiceTokenStore {
         owned
     }
 
+    /// Atomically revoke every token scoped to `service_id` for `tenant_id` and issue a
+    /// fresh one, leaving one live token for that service.
+    pub fn replace_service_token(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+        label: &str,
+    ) -> Result<IssuedServiceToken, ServiceAuthError> {
+        let label = label.trim();
+        if label.len() > MAX_SERVICE_TOKEN_LABEL_LEN || label.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(ServiceAuthError::InvalidInput(format!(
+                "label must be at most {MAX_SERVICE_TOKEN_LABEL_LEN} bytes without control characters"
+            )));
+        }
+        let mut rand = [0u8; 12 + 32 + 16];
+        fill_random_bytes(&mut rand).map_err(ServiceAuthError::RngFailed)?;
+        let token_id = encode_hex(&rand[..12]);
+        let token = format!(
+            "{SERVICE_TOKEN_PREFIX}{token_id}.{}",
+            encode_hex(&rand[12..44])
+        );
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&rand[44..]);
+        let metadata = ServiceTokenMetadata {
+            token_id: token_id.clone(),
+            tenant_id,
+            scope: ServiceTokenScope::Service(service_id.to_owned()),
+            label: label.to_owned(),
+            created_at_unix_ms: now_unix_ms(),
+        };
+        let stored = StoredToken {
+            metadata: metadata.clone(),
+            salt,
+            hash: service_token_hash(&salt, &token),
+        };
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let doomed: Vec<String> = guard
+            .of_tenant(tenant_id)
+            .filter(
+                |t| matches!(&t.metadata.scope, ServiceTokenScope::Service(s) if s == service_id),
+            )
+            .map(|t| t.metadata.token_id.clone())
+            .collect();
+        let count = guard.tenants.get(&tenant_id).map_or(0, |t| t.ids.len());
+        if count.saturating_sub(doomed.len()) >= MAX_SERVICE_TOKENS_PER_TENANT {
+            return Err(ServiceAuthError::TooManyTokens(tenant_id));
+        }
+        if guard.tokens.contains_key(&token_id) {
+            return Err(ServiceAuthError::RngFailed(
+                "service token id collision".to_owned(),
+            ));
+        }
+        for id in &doomed {
+            guard.remove(id);
+        }
+        guard.insert(token_id, stored);
+        Ok(IssuedServiceToken { metadata, token })
+    }
+
     /// Drop every token scoped to a service that no longer exists.
     pub fn revoke_service(&self, tenant_id: TenantId, service_id: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());

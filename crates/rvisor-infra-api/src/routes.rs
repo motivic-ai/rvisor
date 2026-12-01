@@ -47,6 +47,7 @@ use crate::tenancy::{
     AuthIdentity, QuotaDenial, QuotaReservation, TenantRegistry, constant_time_eq, encode_hex,
     fill_random_bytes, salted_key_hash, scope_request_id_for_tenant,
 };
+use crate::tunnels;
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
 pub(crate) const DEFAULT_TENANT_ID: u64 = 1;
@@ -298,6 +299,11 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
             return HttpResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
         }
         if let Some((id_str, action)) = rest.split_once('/') {
+            if action == "tunnels" || action.starts_with("tunnels/") {
+                return tunnels::dispatch_sandbox_tunnels(
+                    id_str, action, req, auth, state, wants_json,
+                );
+            }
             if action.contains('/') {
                 return HttpResponse::error(
                     wants_json,

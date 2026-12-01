@@ -139,6 +139,10 @@ impl HttpResponse {
         }
     }
 
+    pub(crate) fn no_content() -> Self {
+        Self::bytes(204, "No Content", "", Vec::new())
+    }
+
     pub(crate) fn switching_protocols(protocol: &'static str, upgrade: ConsoleUpgrade) -> Self {
         Self {
             upgrade: Some(Box::new(upgrade)),
@@ -1123,14 +1127,18 @@ fn write_response<W: Write>(
 ) -> io::Result<()> {
     let conn = if keep_alive { "keep-alive" } else { "close" };
     let mut head = String::with_capacity(192);
-    let _ = write!(
-        head,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len(),
-    );
+    if resp.status == 204 {
+        let _ = write!(head, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    } else {
+        let _ = write!(
+            head,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+            resp.status,
+            resp.reason,
+            resp.content_type,
+            resp.body.len(),
+        );
+    }
     let mut has_binary_version = false;
     for (name, value) in &resp.extra_headers {
         if name.eq_ignore_ascii_case("x-rvisor-binary-version") {
@@ -1147,7 +1155,7 @@ fn write_response<W: Write>(
     }
     let _ = write!(head, "Connection: {conn}\r\n\r\n");
     write_all_retry(writer, head.as_bytes())?;
-    if !head_only && !resp.body.is_empty() {
+    if resp.status != 204 && !head_only && !resp.body.is_empty() {
         write_all_retry(writer, &resp.body)?;
     }
     writer.flush()

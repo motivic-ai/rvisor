@@ -41,6 +41,13 @@ pub const PLATFORM_WILDCARD_TENANT_ID: TenantId = 0;
 /// Default certificate ID assigned to the platform `*.<apps-domain>` wildcard cert.
 pub const PLATFORM_WILDCARD_CERT_ID: u64 = 1;
 
+/// Maximum number of tunnels one sandbox job may own at a time.
+pub const MAX_TUNNELS_PER_JOB: usize = 16;
+
+const TUNNEL_LABEL_LEN: usize = 20;
+const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const MAX_TUNNEL_LABEL_ATTEMPTS: usize = 8;
+
 const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_NAME_LEN: usize = 253;
 
@@ -712,8 +719,35 @@ struct IngressDirectoryInner {
     acme_http01: HashMap<(String, String), AcmeHttp01Challenge>,
     /// `service_id -> hosts` of its replica-pool routes; mirrors `routes`.
     service_hosts: HashMap<String, BTreeSet<String>>,
+    /// `job_id -> (port -> hostname)` for routes owned by a sandbox job; mirrors `routes`.
+    job_tunnels: BTreeMap<JobId, BTreeMap<u16, String>>,
     /// Platform labels freed by a delete, held for their last owner (see [`ReleasedLabels`]).
     released: ReleasedLabels,
+}
+
+/// Summary of one job-owned tunnel route stored in [`IngressDirectory`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct JobTunnelRecord {
+    pub(crate) hostname: String,
+    pub(crate) service_id: String,
+    pub(crate) tenant_id: TenantId,
+    pub(crate) port: u16,
+    pub(crate) auth_mode: ServiceAuthMode,
+}
+
+/// Result of [`IngressDirectory::create_or_get_job_tunnel`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum JobTunnelCreateOutcome {
+    Created(JobTunnelRecord),
+    Existing(JobTunnelRecord),
+}
+
+/// Errors returned by job-tunnel mutations on [`IngressDirectory`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum JobTunnelError {
+    AuthModeConflict,
+    TooManyTunnels,
+    RngFailed(String),
 }
 
 /// How long a deleted platform label stays reserved for the tenant that last held it.
@@ -911,6 +945,7 @@ impl IngressDirectory {
                 routes: BTreeMap::new(),
                 acme_http01: HashMap::new(),
                 service_hosts: HashMap::new(),
+                job_tunnels: BTreeMap::new(),
                 released: ReleasedLabels::default(),
             })),
             version_signal: Arc::new(VersionSignal::new(1)),
@@ -1449,6 +1484,172 @@ impl IngressDirectory {
             guard.acme_http01.retain(|(h, _), _| h != &host);
         }
         Ok(removed)
+    }
+
+    /// Create or return the existing tunnel route owned by `job_id` for `port`.
+    ///
+    /// Idempotent per `(job_id, port)` when `auth_mode` matches; refuses an `auth_mode`
+    /// change with [`JobTunnelError::AuthModeConflict`] and caps tunnels per job at
+    /// [`MAX_TUNNELS_PER_JOB`].
+    pub(crate) fn create_or_get_job_tunnel(
+        &self,
+        job_id: JobId,
+        tenant_id: TenantId,
+        network_id: u64,
+        port: u16,
+        auth_mode: ServiceAuthMode,
+        has_placement: bool,
+    ) -> Result<JobTunnelCreateOutcome, JobTunnelError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(host) = guard.job_tunnels.get(&job_id).and_then(|m| m.get(&port))
+            && let Some(rec) = guard.routes.get(host)
+            && let IngressTarget::ReplicaPool {
+                service_id,
+                auth_mode: existing_mode,
+                ..
+            } = &rec.target
+        {
+            if *existing_mode != auth_mode {
+                return Err(JobTunnelError::AuthModeConflict);
+            }
+            return Ok(JobTunnelCreateOutcome::Existing(JobTunnelRecord {
+                hostname: rec.hostname.clone(),
+                service_id: service_id.clone(),
+                tenant_id: rec.tenant_id,
+                port,
+                auth_mode: *existing_mode,
+            }));
+        }
+
+        if guard.job_tunnels.get(&job_id).map_or(0, BTreeMap::len) >= MAX_TUNNELS_PER_JOB {
+            return Err(JobTunnelError::TooManyTunnels);
+        }
+
+        let now = Instant::now();
+        let mut chosen: Option<(String, String)> = None;
+        for _ in 0..MAX_TUNNEL_LABEL_ATTEMPTS {
+            let mut raw = [0u8; TUNNEL_LABEL_LEN];
+            fill_random_bytes(&mut raw).map_err(JobTunnelError::RngFailed)?;
+            let mut label = String::with_capacity(TUNNEL_LABEL_LEN);
+            for b in raw {
+                label.push(BASE32_LOWER[(b & 0x1f) as usize] as char);
+            }
+            let host = format!("{label}.{}", guard.apps_domain);
+            let service_id = format!("tunnel-{label}");
+            if !guard.routes.contains_key(&host)
+                && guard.released.holder(&host, now).is_none()
+                && !guard.service_hosts.contains_key(&service_id)
+                && !is_reserved_control_domain(&host, &guard.reserved_domains)
+            {
+                chosen = Some((host, service_id));
+                break;
+            }
+        }
+        let Some((host, service_id)) = chosen else {
+            return Err(JobTunnelError::RngFailed(
+                "failed to allocate unique tunnel hostname".to_owned(),
+            ));
+        };
+
+        let replicas = if has_placement {
+            vec![ReplicaEndpoint {
+                job_id,
+                address: ReplicaAddress::Port(port),
+                state: ReplicaState::Ready,
+                reported_load_score: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let ver = guard.directory_version.bump(&self.version_signal);
+        let rec = IngressRouteRecord {
+            hostname: host.clone(),
+            tenant_id,
+            domain_kind: DomainKind::PlatformWildcard,
+            exposure_mode: ExposureMode::SharedProxy,
+            target: IngressTarget::ReplicaPool {
+                service_id: service_id.clone(),
+                tenant_id,
+                network_id,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: false,
+                drain_timeout_ms: 10_000,
+                hold_timeout_ms: None,
+                max_held: None,
+                replicas,
+                auth_mode,
+            },
+            cert_id: None,
+            owner_job_id: Some(job_id),
+            version: ver,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        let inner = &mut *guard;
+        inner.released.forget(&host);
+        index_route(&mut inner.service_hosts, &rec, true);
+        inner.routes.insert(host.clone(), rec);
+        inner
+            .job_tunnels
+            .entry(job_id)
+            .or_default()
+            .insert(port, host.clone());
+
+        Ok(JobTunnelCreateOutcome::Created(JobTunnelRecord {
+            hostname: host,
+            service_id,
+            tenant_id,
+            port,
+            auth_mode,
+        }))
+    }
+
+    /// Return all tunnels currently owned by `job_id`, ordered by ascending port.
+    pub(crate) fn list_job_tunnels(&self, job_id: JobId) -> Vec<JobTunnelRecord> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ports) = guard.job_tunnels.get(&job_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ports.len());
+        for (&port, host) in ports {
+            if let Some(rec) = guard.routes.get(host)
+                && let IngressTarget::ReplicaPool {
+                    service_id,
+                    auth_mode,
+                    ..
+                } = &rec.target
+            {
+                out.push(JobTunnelRecord {
+                    hostname: rec.hostname.clone(),
+                    service_id: service_id.clone(),
+                    tenant_id: rec.tenant_id,
+                    port,
+                    auth_mode: *auth_mode,
+                });
+            }
+        }
+        out
+    }
+
+    /// Delete one tunnel owned by `job_id` for `port`, returning the removed route if any.
+    ///
+    /// Releases the platform label through `ReleasedLabels` and bumps the directory version
+    /// only when a route was removed.
+    pub(crate) fn delete_job_tunnel(&self, job_id: JobId, port: u16) -> Option<IngressRouteRecord> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let host = {
+            let ports = guard.job_tunnels.get_mut(&job_id)?;
+            let host = ports.remove(&port)?;
+            if ports.is_empty() {
+                guard.job_tunnels.remove(&job_id);
+            }
+            host
+        };
+        let removed = remove_route_locked(&mut guard, &host);
+        if removed.is_some() {
+            guard.directory_version.bump(&self.version_signal);
+        }
+        removed
     }
 
     /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
