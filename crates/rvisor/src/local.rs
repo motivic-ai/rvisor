@@ -674,15 +674,6 @@ impl LocalStack {
         opts: &LocalUpOptions,
         shutdown: Option<&AtomicBool>,
     ) -> Result<Self, String> {
-        if let Some(ref pid_file) = opts.pid_file
-            && let Err(e) = fs::remove_file(pid_file)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!(
-                "failed to remove stale pid file `{}`: {e}",
-                pid_file.display()
-            ));
-        }
         if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Err("interrupted by shutdown signal before startup".to_owned());
         }
@@ -3282,28 +3273,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_stack_removes_stale_pid_file_and_writes_pid_before_env() {
+    fn local_stack_writes_pid_before_env_and_leaves_another_stacks_pid_file() {
         let tmp = TempDirGuard::new("rvisor-pid-file-order").expect("temp dir");
-        let stale_pid = tmp.path().join("stale.pids");
-        fs::write(&stale_pid, "{\"name\": \"old\", \"pid\": 99999}\n").expect("write stale pid");
+        let other_pid = tmp.path().join("other.pids");
+        let other_text = "{\"name\": \"old\", \"pid\": 99999}\n";
+        fs::write(&other_pid, other_text).expect("write other pid file");
 
-        // Failed start must still clear a stale pid file.
+        // A start that fails may be a second invocation beside a live stack: the file stays.
         let fail_opts = LocalUpOptions {
             mode: LocalMode::Real,
             bin_dir: Some(tmp.path().join("empty-bin")),
-            pid_file: Some(stale_pid.clone()),
+            pid_file: Some(other_pid.clone()),
             startup_timeout: Duration::from_secs(1),
             ..LocalUpOptions::default()
         };
         assert!(LocalStack::start(&fail_opts).is_err());
-        assert!(
-            !stale_pid.exists(),
-            "expected stale pid file to be removed on failed start"
+        assert_eq!(
+            fs::read_to_string(&other_pid).expect("read other pid file"),
+            other_text
         );
 
         // If --pid-file write fails, --env-file must not have been written yet.
-        // A 248-byte filename is valid for remove_file (NotFound), while write_file_atomic's
-        // `.name.tmp.<pid>.<seq>` exceeds NAME_MAX (255) and fails deterministically.
+        // With a 248-byte filename write_file_atomic's `.name.tmp.<pid>.<seq>` exceeds
+        // NAME_MAX (255) and fails deterministically.
         let env_file = tmp.path().join("stack.env");
         let long_pid = tmp.path().join("p".repeat(248));
         let order_opts = LocalUpOptions {

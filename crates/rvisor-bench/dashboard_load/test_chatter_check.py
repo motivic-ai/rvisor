@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zlib
 
-from chatter_check import DELAY_BUCKET_RESOLUTION, MAX_CARRY_BYTES, ChatterChecker
+from chatter_check import DELAY_BUCKET_RESOLUTION, MAX_CARRY_BYTES, ChatterChecker, _DelayHistogram
 
 
 def format_chatter_line(
@@ -267,6 +267,13 @@ class ChatterCheckerTests(unittest.TestCase):
         # Line 2 is accepted (the bogus 999 was not taken as the sequence); line 3 is not.
         self.assertEqual(summary["violations"]["seq_mismatch"]["count"], 1)
         self.assertEqual(summary["violations"]["seq_mismatch"]["samples"][0]["expected_seq"], 3)
+
+        # The bad line still counts as one line: a good line from elsewhere placed exactly after it is caught.
+        elsewhere = format_chatter_line(42, line2_off, 2_000_000, 1_700_000_000_020, b"clean line 42")
+        checker = ChatterChecker()
+        checker.feed(0, stream[:start1] + bogus + elsewhere)
+        summary = checker.summary()
+        self.assertEqual(summary["violations"]["seq_mismatch"]["samples"][0]["expected_seq"], 2)
 
     def test_fragment_after_gap_that_parses_as_line_caught_by_checksum(self) -> None:
         stream, spans = make_stream(8)
@@ -529,6 +536,75 @@ class ChatterCheckerTests(unittest.TestCase):
         self.assertLessEqual(d2["p50"], d2["p99"])
         self.assertLessEqual(d2["p99"], d2["max"])
 
+    def test_bytes_after_a_gap_that_never_reach_a_newline_are_an_unterminated_tail(self) -> None:
+        stream, spans = make_stream(6)
+        cut = spans[3][0] + 5
+        for tail, complete, violations in ((b"", True, 0), (b"half a line", True, 1), (b"half a line", False, 0)):
+            checker = ChatterChecker()
+            checker.feed(0, stream[: spans[2][0]])
+            checker.gap(spans[2][0], cut)
+            if tail:
+                checker.feed(cut, tail)
+            checker.finish(complete=complete)
+            summary = checker.summary()
+            self.assertEqual(summary["violations_total"], violations, summary)
+            self.assertEqual(summary["unterminated_bytes"], len(tail))
+            if violations:
+                sample = summary["violations"]["unterminated"]["samples"][0]
+                self.assertEqual((sample["offset"], sample["length"]), (cut, len(tail)))
+
+        # A second gap after such bytes means they were not the end of the stream.
+        checker = ChatterChecker()
+        checker.feed(0, stream[: spans[2][0]])
+        checker.gap(spans[2][0], cut)
+        checker.feed(cut, b"half")
+        checker.gap(cut + 4, spans[5][0])
+        checker.feed(spans[5][0], stream[spans[5][0] :])
+        checker.finish(complete=True)
+        self.assertTrue(checker.summary()["ok"], checker.summary())
+
+        # Also when that second gap runs to the end of the stream.
+        checker = ChatterChecker()
+        checker.feed(0, stream[: spans[2][0]])
+        checker.gap(spans[2][0], cut)
+        checker.feed(cut, b"half")
+        checker.gap(cut + 4, len(stream))
+        checker.finish(complete=True)
+        self.assertTrue(checker.summary()["ok"], checker.summary())
+
+    def test_checksum_field_must_be_eight_lower_case_hex_digits(self) -> None:
+        stream, spans = make_stream(3)
+        start, length = spans[1]
+        line = stream[start : start + length]
+        for damaged in (line[:-9] + line[-9:].upper(), line[:-2] + b"\n", line[:-9] + b"zzzzzzzz\n"):
+            checker = ChatterChecker()
+            checker.feed(0, stream[:start] + damaged)
+            summary = checker.summary()
+            self.assertEqual(summary["violations"]["parse_error"]["count"], 1, damaged)
+            self.assertNotIn("checksum_mismatch", summary["violations"])
+
+    def test_a_carried_line_is_bounded_when_its_newline_comes_in_a_later_run(self) -> None:
+        for extra, kinds in ((0, {"parse_error"}), (1, {"parse_error"})):
+            checker = ChatterChecker()
+            checker.feed(0, b"x" * MAX_CARRY_BYTES)
+            checker.feed(MAX_CARRY_BYTES, b"y" * extra + b"\n")
+            summary = checker.summary()
+            self.assertEqual(set(summary["violations"]), kinds)
+            reason = summary["violations"]["parse_error"]["samples"][0].get("reason")
+            self.assertEqual(reason == "carry_limit_exceeded", extra == 1, summary)
+
+    def test_delay_buckets_are_exact_at_their_edges(self) -> None:
+        for samples, p50, p99 in (
+            ([9_999, 9_999, 9_999], 9_999, 9_999),
+            ([10_050, 10_150, 10_250], 10_100, 10_200),
+            ([99_950, 100_000, 100_999, 101_000], 100_000, 101_000),
+            ([3_599_999, 3_600_000, 4_000_000], 3_600_000, 3_600_000),  # everything from an hour up is one bucket
+        ):
+            hist = _DelayHistogram()
+            for value in samples:
+                hist.add(value)
+            self.assertEqual((hist.percentile(50), hist.percentile(99)), (p50, p99), samples)
+
     def test_violations_capped_at_five_samples(self) -> None:
         checker = ChatterChecker()
         off = 0
@@ -601,13 +677,14 @@ class ChatterCheckerTests(unittest.TestCase):
             self.assertTrue(parsed_slice["ok"], parsed_slice)
             self.assertEqual(parsed_slice["lines"], 20)
 
+            # A file carries no offsets of its own, so the command line takes a number only.
             res_any = subprocess.run(
                 [sys.executable, script, "--from-offset=any", good_path],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(res_any.returncode, 0, res_any.stderr)
+            self.assertEqual(res_any.returncode, 2, res_any.stderr)
 
             res_invalid = subprocess.run(
                 [sys.executable, script, "--from-offset", "-1", good_path],

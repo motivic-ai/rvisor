@@ -140,6 +140,7 @@ class ChatterChecker:
 
         self._started: bool = start_offset is not None
         self._discarding_partial: bool = start_offset is not None and start_offset > 0
+        self._discarded_tail: int = 0
         self._pending_gap: tuple[int, int] | None = None
         self._carry: bytearray = bytearray()
         self._carry_start: int | None = None
@@ -156,6 +157,7 @@ class ChatterChecker:
             samples.append(detail)
 
     def _drop_carry(self) -> None:
+        self._discarded_tail = 0
         if self._carry:
             self.discarded_partial_bytes += len(self._carry)
             self._carry.clear()
@@ -278,9 +280,11 @@ class ChatterChecker:
             nl = raw.find(b"\n")
             if nl == -1:
                 self.discarded_partial_bytes += len(raw)
+                self._discarded_tail += len(raw)
                 self.expected_offset = offset + len(raw)
                 return
             self.discarded_partial_bytes += nl + 1
+            self._discarded_tail = 0
             self._discarding_partial = False
             pos = nl + 1
 
@@ -353,6 +357,17 @@ class ChatterChecker:
         `complete=False`, leftover bytes are only counted in
         `unterminated_bytes`.
         """
+        if self._discarded_tail:
+            self.unterminated_bytes += self._discarded_tail
+            if complete:
+                assert self.expected_offset is not None
+                self._record_violation(
+                    "unterminated",
+                    offset=self.expected_offset - self._discarded_tail,
+                    length=self._discarded_tail,
+                    line="",
+                )
+            self._discarded_tail = 0
         if not self._carry:
             return
         leftover = len(self._carry)
@@ -403,8 +418,9 @@ class ChatterChecker:
                 expected=f"{expected_crc:08x}",
                 got=crc_raw.decode("ascii"),
             )
-            # Its fields cannot be trusted either; the next good line sets the sequence again.
-            self._last_seq = None
+            # Its own fields cannot be trusted, but it is one line: the next must follow the last good one by two.
+            if self._last_seq is not None:
+                self._last_seq += 1
             return
 
         seq = int(parts[0])
@@ -465,10 +481,10 @@ class ChatterChecker:
 def check_file(
     path: str,
     chunk_size: int = 65536,
-    start_offset: int | None = 0,
+    start_offset: int = 0,
 ) -> ChatterChecker:
     checker = ChatterChecker(start_offset=start_offset)
-    offset = 0 if start_offset is None else start_offset
+    offset = start_offset
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(chunk_size)
@@ -480,18 +496,16 @@ def check_file(
     return checker
 
 
-def _parse_from_offset(raw: str) -> int | None:
-    if raw == "any":
-        return None
+def _parse_from_offset(raw: str) -> int:
     if raw.isascii() and raw.isdigit():
         return int(raw)
-    raise ValueError(f"invalid --from-offset `{raw}`: expected non-negative integer or `any`")
+    raise ValueError(f"invalid --from-offset `{raw}`: expected a non-negative integer")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    usage = "usage: chatter_check.py [--from-offset N|any] FILE"
-    start_offset: int | None = 0
+    usage = "usage: chatter_check.py [--from-offset N] FILE"
+    start_offset = 0
     positional: list[str] = []
 
     i = 0
