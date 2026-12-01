@@ -112,17 +112,18 @@ The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one curre
 
 | Lane | What control owes | Where |
 |---|---|---|
-| Image build admission | `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); a per-job result record and GC root in the shard log; scheduler admission and placement by architecture; worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1407`); `POST /v1/image-builds`, context upload and named cache with project and environment checks | `#1366` |
-| Function pools | One queue per revision with rollback (`#1408`, merged); admission of `JobKind::Function` replicas; cold admission (`POST /v1/functions/<name>/admissions`), pool status, `max_concurrency`; the autoscaler posts decisions and retires drained revisions | `#1384`, `#1369` |
+| Image build admission | Merged: `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); the result kept with the exit and exposed as a GC root in the shard log (`#1464`). Open: scheduler admission and worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1599`). Not started: `POST /v1/image-builds`, context upload and named cache with project and environment checks, which wait for the owner's approval of the route | `#1366`, `#1477` |
+| Function pools | Merged: one queue per revision with rollback (`#1408`); replicas as `JobKind::Function` jobs with a scale route and pool status (`#1505`); the autoscaler daemon posts decisions and retires drained revisions (`#1574`). Not started: cold admission (`POST /v1/functions/<name>/admissions`), `max_concurrency`, Function definitions in the data service so they survive an API restart and are shared by two API processes (`#1555`), Server pools on the same pool record (`#1375`) | `#1384`, `#1369`, `#1555` |
 | Access | Organization, project, environment; "tenant" retired; grants per user, environment, resource and action; `environment_id` in the create record's reserved bytes; the rename series | `#1379` |
-| Dashboard reads | Cursor and watermark paging of the job list (`#1442`), then the range read pushed into the shard log, then project-scoped routes | `#1364`, `#1379` |
-| Network | Bounded read of the spec's `net_policy` section in the worker before NIC attach; `"wait": false` on the ingress wake; a long-poll on `directory_version`; per-service hold settings on `ReplicaPool` | `#1374`, `#1375`, `#1378` |
-| Cross-host dataplane | One tunnel key per cluster from the scheduler (today every join gets its own); `tunnel_addr` in `JoinRequest`; `GET /v1/internal/locations/<job_id>` | `#1421` |
+| Dashboard reads | Merged: cursor and watermark paging of the job list (`#1442`). Not started: the range read pushed into the shard log (a page still reads every job), retention for exited jobs, group commit in the single-node log so reads do not wait on per-record sync (`#1588`), a CPU and memory series per job attempt in the worker (`#1543`), then project-scoped routes | `#1364`, `#1379`, `#1543`, `#1588` |
+| Network | Merged: `"wait": false` on the ingress wake, a long-poll on the directory version and hold settings (`#1530`). In progress: tunnels owned by a job (`#1478`). Not started: bounded read of the spec's `net_policy` section in the worker before NIC attach (after storage's `#1447`), mesh ids in the create record (`#1479`) | `#1374`, `#1375`, `#1378`, `#1478`, `#1479` |
+| Cross-host dataplane | Merged: one tunnel key per scheduler (`#1519`). Not started: `tunnel_addr` in `JoinRequest`; `GET /v1/internal/locations/<job_id>` | `#1421`, `#1557` |
 | Worker frame codec | One layout: remove the per-feature version constants, the version range and every branch on a negotiated version (about 400 uses in 13 crates) | `#1430`, `#1405` |
-| Live exec | Review of the kernel-authored contract; the worker side needs a replay guard before it queues | `#1350` |
+| Live exec | Reviewed and approved by control at `7d2911b4` (replay guard, API and per-job slot caps, exec under `PROTOCOL_VERSION`). Control's follow-ups after it merges: one shared budget for long-held API requests, and the replay cache's share per job | `#1350` |
+| Usage metering | Proposal stage: attribution record, cumulative usage points from the worker with a local spool, attempt totals in the exit record, allocation intervals written by the log, and a benchmark with failure runs before any rollup code | `#1571` |
 | Vivid | Review the runtime byte when platform-x86 proposes it; worker dispatch for the new runtime | `#1381` |
 
-Known flaky test owned by control: `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`).
+The flaky `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`) was fixed in `#1492`; control knows of no flaky test of its own at `361cc803`.
 
 ---
 
