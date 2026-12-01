@@ -227,6 +227,89 @@ pub enum Error {
     },
     /// Failed to spawn a vCPU or device worker thread.
     ThreadSpawn(io::ErrorKind),
+    /// Attempted an FDT property or `end_node` operation when no node was open.
+    FdtNoOpenNode,
+    /// Attempted to add an FDT property after a child node of the same parent.
+    FdtPropertyAfterChild,
+    /// Attempted to finish an FDT while one or more nodes remained open.
+    FdtUnclosedNode,
+    /// Attempted to finish an FDT with no root node.
+    FdtMissingRoot,
+    /// Attempted to open a second FDT root node after the root node was closed.
+    FdtMultipleRoots,
+    /// An FDT node or property name was invalid (empty non-root/property name, non-empty root
+    /// name, or contained NUL or `/`).
+    FdtInvalidName,
+    /// An FDT string property value contained an interior NUL byte.
+    FdtStringContainsNul,
+    /// FDT blob size exceeded the configured maximum.
+    FdtTooLarge {
+        /// Required FDT size in bytes.
+        size: usize,
+        /// Configured maximum FDT size in bytes.
+        max: usize,
+    },
+    /// Guest RAM base address for an arm64 `Image` was not aligned to 2 MiB.
+    ImageBaseNotAligned {
+        /// Supplied guest RAM base address.
+        base: u64,
+        /// Required byte alignment.
+        align: u64,
+    },
+    /// arm64 `Image` file ended before its 64-byte header or payload finished.
+    ImageTruncated,
+    /// arm64 `Image` header did not contain the `ARM\x64` (`0x644d5241`) magic value.
+    ImageBadMagic,
+    /// arm64 `Image` header declared a big-endian kernel (`flags` bit 0 set).
+    ImageBigEndian,
+    /// arm64 `Image` header declared `image_size == 0`.
+    ImageZeroSize,
+    /// arm64 `Image` file length exceeded the header's `image_size`.
+    ImageFileExceedsImageSize {
+        /// Actual image file length in bytes.
+        file_len: u64,
+        /// Header `image_size` in bytes.
+        image_size: u64,
+    },
+    /// arm64 `Image` header `text_offset` was not strictly below 2 MiB.
+    ImageTextOffsetTooLarge {
+        /// Header `text_offset` value.
+        text_offset: u64,
+        /// Exclusive upper limit in bytes (2 MiB).
+        limit: u64,
+    },
+    /// A vCPU MPIDR had bits set outside the affinity fields (`0xff_00ff_ffff`).
+    InvalidMpidr {
+        /// Supplied MPIDR value.
+        mpidr: u64,
+    },
+    /// Two vCPUs were given the same MPIDR affinity value.
+    DuplicateMpidr {
+        /// Repeated MPIDR value.
+        mpidr: u64,
+    },
+    /// A virtio-mmio device base address lay outside the layout's virtio window or was not
+    /// slot-aligned.
+    InvalidVirtioDeviceAddress {
+        /// Supplied guest physical base address.
+        addr: u64,
+    },
+    /// Two virtio-mmio devices were configured at the same base address.
+    DuplicateVirtioDeviceAddress {
+        /// Repeated guest physical base address.
+        addr: u64,
+    },
+    /// A virtio-mmio device SPI number was out of range (`>= 96`, the vGICv3's SPI count) or
+    /// conflicted with the UART SPI.
+    InvalidVirtioDeviceSpi {
+        /// Supplied SPI number.
+        spi: u32,
+    },
+    /// Two virtio-mmio devices were configured with the same SPI number.
+    DuplicateVirtioDeviceSpi {
+        /// Repeated SPI number.
+        spi: u32,
+    },
 }
 
 impl fmt::Display for Error {
@@ -374,6 +457,66 @@ impl fmt::Display for Error {
                 "kernel end {end:#x} exceeds boot identity-map limit {limit:#x}"
             ),
             Self::ThreadSpawn(kind) => write!(f, "failed to spawn worker thread: {kind:?}"),
+            Self::FdtNoOpenNode => write!(f, "FDT operation requires an open node"),
+            Self::FdtPropertyAfterChild => {
+                write!(
+                    f,
+                    "FDT property cannot follow a child node of the same parent"
+                )
+            }
+            Self::FdtUnclosedNode => write!(f, "FDT finished with unclosed nodes"),
+            Self::FdtMissingRoot => write!(f, "FDT finished without a root node"),
+            Self::FdtMultipleRoots => write!(f, "FDT cannot contain more than one root node"),
+            Self::FdtInvalidName => write!(f, "invalid FDT node or property name"),
+            Self::FdtStringContainsNul => {
+                write!(f, "FDT string property value must not contain NUL")
+            }
+            Self::FdtTooLarge { size, max } => {
+                write!(f, "FDT size {size} exceeds maximum {max}")
+            }
+            Self::ImageBaseNotAligned { base, align } => {
+                write!(
+                    f,
+                    "arm64 Image RAM base {base:#x} is not aligned to {align:#x}"
+                )
+            }
+            Self::ImageTruncated => write!(f, "arm64 Image is truncated"),
+            Self::ImageBadMagic => write!(f, "arm64 Image has invalid magic"),
+            Self::ImageBigEndian => write!(f, "big-endian arm64 Image is not supported"),
+            Self::ImageZeroSize => write!(f, "arm64 Image header has image_size == 0"),
+            Self::ImageFileExceedsImageSize {
+                file_len,
+                image_size,
+            } => write!(
+                f,
+                "arm64 Image file length {file_len:#x} exceeds header image_size {image_size:#x}"
+            ),
+            Self::ImageTextOffsetTooLarge { text_offset, limit } => write!(
+                f,
+                "arm64 Image text_offset {text_offset:#x} is not below {limit:#x}"
+            ),
+            Self::InvalidMpidr { mpidr } => {
+                write!(
+                    f,
+                    "MPIDR {mpidr:#x} has bits set outside the affinity fields"
+                )
+            }
+            Self::DuplicateMpidr { mpidr } => {
+                write!(f, "duplicate vCPU MPIDR {mpidr:#x}")
+            }
+            Self::InvalidVirtioDeviceAddress { addr } => write!(
+                f,
+                "virtio-mmio device address {addr:#x} is outside the layout window or misaligned"
+            ),
+            Self::DuplicateVirtioDeviceAddress { addr } => {
+                write!(f, "duplicate virtio-mmio device address {addr:#x}")
+            }
+            Self::InvalidVirtioDeviceSpi { spi } => {
+                write!(f, "invalid or conflicting virtio-mmio SPI {spi}")
+            }
+            Self::DuplicateVirtioDeviceSpi { spi } => {
+                write!(f, "duplicate virtio-mmio SPI {spi}")
+            }
         }
     }
 }
