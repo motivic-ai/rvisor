@@ -1,7 +1,7 @@
-# Kernel Swath Roadmap (Phase 2 Complete -> Phase 3)
+# Kernel Swath Roadmap
 
 Owns: `rvisor-kernel-table`, `rvisor-kernel-frames`, `rvisor-kernel-task`, `rvisor-kernel-mm`, `rvisor-kernel-fs`, `rvisor-kernel-sys`, `rvisor-warden`, `rvisor-warden-control`, `rvisor-warden-guestfs`, `rvisor-warden-snapshot`.
-Baseline `origin/main` for this refresh: `397293e2` (2026-12-01; all Priority 0 backlog PRs and Phase 2 Steps 1–6 software deliverables merged on `main`).
+Last updated at `main` = `529db1ea` (2026-12-01, after the roadmap scrum on `#1362`; work stretch opened by `#1363`). "State on `main`" below is as of `397293e2`; "Since `397293e2`" lists what landed after it.
 
 ---
 
@@ -18,6 +18,16 @@ Baseline `origin/main` for this refresh: `397293e2` (2026-12-01; all Priority 0 
 - **Snapshot & M8/M11 Engine (`rvisor-warden-snapshot`, PR #187, #467, #622, #660, #671, #682, #785, #922, #1142, #1162, #1232):** Full/Delta STW snapshot engine, persistent CoW `ExtentTree` (Issue #100 parent-independent GC), false-dirt filtering, `BlobProfile` + contiguous `WarmPageCache`, post-restore warm bulk-mapping (`RestoreOptions::bulk_map_preloaded = true`, #622), `RestoreMode::{Resume, Clone}`, `SchemaRegistry`, `PassScheduler`, snapshot fidelity (#467), manifest `guest_cpu` compatibility & x86-64 CPU baseline + arm64 PAC capture guard (#682, #1083), S3 + NVMe parameter sweep harness (#660), M8 live blue-green handover `RVHO` (#671, #785) with network standby handover (#922), GPU handover (#1163, #1190), and dual-arch `SeccompTrapPlatform` live stub descriptor handover (#1232, Closes #953), M8 U4 add-then-switch schema lifecycle & U8 offline zero-copy template upgrade (#1142), and M11 live-migration L1 transient peer-range protocol, chained residue tracker, and L3 pre-copy controller (#1162).
 - **Warden (`rvisor-warden`, PR #163, #187, #217, #265, #269, #273, #276, #299, #422, #430, #489, #500, #551, #582, #594, #601, #612, #623, #633, #640, #652, #673, #715, #902, #988, #1083, #1101, #1104, #1120, #1144, #1154, #1163, #1169, #1175, #1190, #1214, #1222, #1232, #1250):** Direct (`--run`, `--rootfs`, `--image`, `--tty`, `--nic-socket`, `--guest-cgroup`, `--data-*`) and control-socket modes (`--job-dir`, `--control-socket`, `--blob-dir`, `--pager-socket`, `--exit-journal`), `SeccompTrapPlatform` default on both x86-64 and arm64, KVM x86-64 AVX/AVX2/AVX-512 XSAVE pass-through (#715), stock Ubuntu 24.04 userland (`bash`, `coreutils`, `dpkg`, `apt-get`, TLS 1.3 HTTPS, #430, #902, #1175), `RVPT0001` + `RVFS0001` + `console_fds_v1` + `proc_meta_v1` + `/proc/self/{comm,cmdline,exe,limits}` + `/run/rvisor` + GPU `FsSnapshotGuard` wired into live snapshot/restore (#1144, #1169, #1222, #1250), nested host cgroup v2 `/sys/fs/cgroup` bridge (#1214), M3 idle warden pool benchmark (#640), M4 pager pin-set & mapping budget (#673), and Layer 2 switch goodput fix (#1101).
 - **Docs (`docs/swaths/kernel.md`):** Refreshed alongside this roadmap at `397293e2`.
+
+---
+
+## Since `397293e2`
+
+- **Per-task `S` and `T` states in `/proc/<pid>/[task/<tid>/]{stat,status}` (#1320):** closes the `futex_test` tail named in the previous candidates list.
+- **`RLIMIT_AS` in `mmap`/`brk`, `SIGXFSZ` siginfo (#1334):** Tier 0 at 9/9.
+- **Checkpoint of image-backed sandboxes (#1351):** a live snapshot of a sandbox whose root is an `RVIM` image now carries the copy-up overlay, mapped files and linked descriptors. This was the `ExtentFs` half of the "live `RVFS0001` snapshot" candidate; `--tty` PTY state is still refused.
+- **`/run/rvisor/ready` (#1418):** a sticky guest node (`0`, then `1` once the guest writes `1`), `GuestFs::is_ready` and `GuestFs::set_ready_sink` for the warden, carried across snapshot and restore. The `/run/rvisor` snapshot state has one layout, version 2; version 1 is refused (rvisor-owned formats may break before the first release, `#1430`).
+- **Root export at guest exit (#1433):** `--export-root <file>` commits the root's delta as a new `RVIM` image when the guest's status is 0 and writes its id by rename before the exit journal; `--export-blob-dir`, `--env`, `--cwd`; direct-mode warden failures exit with status 125. Storage's build `StepRunner` adapter runs on it (`#1370`, closed).
 
 ---
 
@@ -41,16 +51,27 @@ All 8 pre-Phase-2 kernel backlog PRs landed cleanly on `main`:
 
 ---
 
-## Phase 3 Candidates (Ready When Prioritized / Unblocked)
+## Next Steps
 
-1. **Close `#417` (STW vCPU-stopped proof):** Coordinate `[contract]` update with platform so `Platform::run` / `kick_vcpu` proves a vCPU is stopped in STW, emptying the last row of the known-losses table in `docs/swaths/kernel.md`.
-2. **Real hardware benchmark runs (`#229`):**
-   - Run `#660`'s `s3_nvme_param_sweep` against real NVMe + AWS S3 (`RVISOR_S3_BUCKET`) to fill the empty AWS S3 column in `crates/rvisor-warden-snapshot/BENCHMARKS.md` and settle WAN S3 `blob_cap`/`fetch_unit`.
-   - Run quiet bare-metal x86-64 & arm64 non-nested KVM + `runsc` three-column runtime, `shell_runsc_bench`, `snapshot_runsc_bench`, and 64-thread `spike1`/`signal_lock`/`task_model` runs.
-3. **Post-Phase-2 three-column conformance matrix & targeted tails:**
-   - Re-run the full three-column (`native | runsc | rvisor`) Tier 0/1/2 conformance suite on `main` (`397293e2+`) and record updated totals in `crates/rvisor-conformance/BENCHMARKS.md`.
-   - Small high-value tails: `/proc/self/task/<tid>/stat` `'S'` sleeping state (closes the final 2/67 subtests in `futex_test` -> 67/67), live `RVFS0001` snapshot support for `ExtentFs` copy-up overlays and `--tty` PTY state, and `#338` (`Ready` vs guest `SIGTERM` handler coordination with control).
-4. **Green-thread fixed worker pool in `rvisor-warden` & syscall-site patching invalidation hook (`#360`):** Triggered when high-concurrency guests exceed `N > 64` parked threads (`#591`) or platform adds binary syscall-site patching (`#360`).
+The scrum on `#1362` gave this swath the filesystem export at guest exit for staged image builds, the warden half of shared Volumes, the kernel half of `#338`, and the reviews of the image-root checkpoint and bounded packing. Items 1 to 4 are that work, in the order they join other swaths. Items 5 to 8 are independent.
+
+1. **Staged images: the `RUN` step's warden.**
+   - **1a. Export at exit (#1433, merged).** See above. The export runs only after every guest task has been joined and with no snapshot in flight; `--export-blob-dir` reads fall through to the base store, writes stay in the directory, and nothing is promoted.
+   - **1b. Read `ColdBootOptions` from the spec (`#1378`; written, waits for `#1447` on `main`).** The warden applies `cwd` and `export_root` and refuses `user`, `net_policy` and `volume_mounts` by name. In control-socket mode the spec decides whether the root is exported (a warden from the pre-started pool runs before its job is known), `--export-root` only names the file, and `--job-dir` defaults it to `<job-dir>/root-export.id`. The rule, agreed with storage: each option's enforcer refuses what it cannot honour, and a reader that is not the enforcer passes an option on only when the enforcer is certain to see it; so `net_policy` moves from refused to passed when the worker enforces it.
+   - **1c. Fresh warden per `RUN` against a reused one.** A committed bench after 1a is on `main`; the scrum proposed a fresh warden per uncached `RUN`, and this measures what that costs.
+   - **1d. `user`.** The last spec option without an implementation.
+   - **1e. What the first real builds find.** `mkdir("/")` returned `EBUSY`, which broke `mkdir -p` (`#1452`; fixed by #1469, in the merge queue). Storage's join test in `crates/rvisor-warden/tests/` (#1454) is reviewed here.
+2. **Shared Volumes in a guest.**
+   - **2a. Direct mount (#1484, open).** `--volume <volume-id>,<guest-path>[,ro]` mounts a volume at cold boot over the sandbox's pager session: `VolumeFs` in the guest's `Vfs`, `SharedVolumeMount` over `RelayVolumeTransport`, extent data through the same session. Two wardens against a real `rvisor-infra-volume` process write, read back, unlink and append concurrently. A live snapshot is refused while a volume is mounted.
+   - **2b. What the real-guest tests found (`#1465`, with storage).** `rename` fails with `EIO`; a lease held elsewhere surfaces as `EAGAIN`; `flock` and `fcntl` locks do not cross mounts; the warden polls for lease recalls every 25 ms, which is interim. Kernel owes a hook in `rvisor-kernel-fs` that lets a filesystem take over file locks for its files; its shape waits on storage's answer.
+   - **2c. `volume_mounts` from the spec**, after 1b and 2a, with `VolumeMountSpec` as the warden's own mount description.
+   - **2d. Snapshot and restore with a volume mounted** (`VolumeMountSnapshot`), after 2b.
+3. **`#338`, application readiness.** The node is on `main` (#1418). How the warden tells the worker is undecided (`#1437`): recommended is a new `WardenControlMessage::GuestReady`, a `[contract]` change; the alternative, holding `Ready`, was written and withdrawn after review found that `Ready` could follow a requested termination and that the worker treats `Exited` before `Ready` and a reattach during the wait differently from what the hold needs.
+4. **Checkpoint memory (#1352, open, approved).** Snapshot pages are streamed into bounded packs instead of being gathered first. The measurement behind it is recorded as interim in `crates/rvisor-warden-snapshot/BENCHMARKS.md`; settling it needs the committed driver run on a quiet host.
+5. **Process creation cost (`#1416`, `#1483`).** One `fork` + `execve` + `exit` + `wait4` costs 3.4 to 4.4 ms in a guest on x86-64 against 0.3 ms natively. A profile (interim: its per-phase split came from uncommitted probes) puts about two thirds of it, under the seccomp-trap backend, in creating and reaping two host stub processes per iteration, a fifth in 31 guest page faults, and under a tenth in the kernel crates. Platform has the stub cost and an x86-64 destroy-path bug (`#1483`). Kernel has, in order: a committed `process_churn` bench in `rvisor-warden` (being written); reuse of the host thread and vCPU of an exited task in `WardenSpawner`; fewer faults on `fork` and `execve` (map what is certain to be touched, batch the parent's protects, which needs a batched `Platform::protect`).
+6. **Extended FP state (`#1382`), after #1352.** `TaskFpState` stays 528 bytes; the bytes above 512 and the feature mask travel in `RVPT0001` and the manifest, and `fork` copies them. Whether they live in a fixed column or a side buffer is measured. Platform-x86 owes the tests on all three backends.
+7. **`--tty` PTY state in a live snapshot (being written).** Pty state in `RVFS0001` and the console pty rebuilt on restore; the remaining refusal in `FsSnapshotGuard` besides Volumes.
+8. **Carried over.** `#417` (a `Platform::run` return does not prove the vCPU stopped; `[contract]` with platform). `#360` (syscall-site patching invalidation hook, when platform patches). The three-column conformance matrix re-run on current `main`. The hardware runs under `#229` listed at the end of this file. The green-thread worker pool for guests above 64 parked threads (`#591`).
 
 ---
 
@@ -74,9 +95,14 @@ All 8 pre-Phase-2 kernel backlog PRs landed cleanly on `main`:
 - **Pre-started warden pool vs fresh spawn (M3 Decision 2, #640) -> small per-worker pool (4–16 idle wardens) with fresh-spawn fallback:** Settled by `crates/rvisor-warden/BENCHMARKS.md` (`warden_spawn_vs_pool` at `a51b8051`: saves `0.99–1.34 ms` p50 (`24–31%`) and `~2.0 ms` p95 (`37–38%`) at `~512 KiB` PSS per idle warden).
 - **x86-64 full XSAVE across signals (#466):** Accepted on `main` (`crates/rvisor-warden/BENCHMARKS.md` `signal_cost`: systrap within noise, ptrace `+~10 µs` accepted for correctness).
 - **Guest vDSO (`#297`, `#1051`, `#1107`, `#1151`):** `clock_gettime` served from vvar without trapping (`crates/rvisor-warden/BENCHMARKS.md` `vdso_clock` & `crates/rvisor-kernel-sys/BENCHMARKS.md`).
+- **The exported image id of a build step is a file, not a control message (`#1370`):** the fixed-size exit record and `rvisor-protocol` stay as they are; the worker's adapter reads the file after the warden exits. Export only on status 0; a failed export is the warden's failure (status 125 in direct mode), never a silent success.
+- **A sandbox that mounts a Volume uses the reconnecting pager store; one that does not keeps the plain one:** the volume relay and the blob reads must share one pager session per job, and the switch for every sandbox was not measured.
 
 ### Open / Pending Real Hardware
 
+- **How guest readiness reaches the worker (`#1437`):** waits on the orchestrator. See Next Steps 3.
+- **Lease-recall driving for a mounted Volume (`#1465`):** 25 ms polling per sandbox is interim; a blocking or pushed recall would make an idle sandbox free.
+- **Bounded snapshot packing (#1352):** interim until re-measured, see Next Steps 4.
 - **Blob cap (`2/4/8/16 MiB`) & fetch unit (`64 KiB..1 MiB`) over real WAN S3 + NVMe (M3 Decision 3 / M4):** Sweep harness landed in `#660` (`crates/rvisor-warden-snapshot/BENCHMARKS.md` has `LocalDirStore` + loopback `MockS3` numbers; AWS S3 column awaits real bucket + NVMe hardware run under `#229`).
 - **Owner product/security questions still open:** (a) image-local IDs vs raw table images for F2/F4 (proceeding with image-local IDs); (b) lazy zeroing of `MADV_WIPEONFORK` memory on clone (M3 Decision 1); (c) strict transparent STW restarts vs guest-visible short transfers on blocking syscalls (currently full `RestartRecord`).
 
@@ -108,9 +134,12 @@ All 8 pre-Phase-2 kernel backlog PRs landed cleanly on `main`:
 
 ## Asked of Others & Hardware Runs
 
-### Remaining Cross-Swath / Parked Items
-- **platform:** `#417` (`[contract]` + runtime proof that vCPUs are stopped inside STW); `#360` (future syscall-site patching invalidation hook if/when platform introduces binary patching).
-- **control:** `#338` (worker create without spec digest & `Ready` preceding guest `SIGTERM` handler).
+### Asked of Others
+- **orchestrator:** the readiness delivery decision (`#1437`).
+- **storage:** the four Volume findings (`#1465`); review of the enforcer wording on `ColdBootOptions` (`#1378`).
+- **devex:** sign-off on the fixture lines of #1484 (`#1485`); an `--image` variant of the Ubuntu-root rows in `rvisor-bench` workloads, since `--rootfs` copies the host tree at every boot and is not what a sandbox created from an image pays (`#1416`).
+- **control:** exposing guest readiness on create once `#1437` is settled (`#338`); an exit-record field for a failed final Volume publish when control-socket mode has a consumer (`[contract]`, not yet proposed).
+- **platform:** the stub-process cost of `fork` and `execve`, a batched `protect`, and the x86-64 `destroy_address_space` fix (`#1483`); `#417`, `#360` as above; the extended-FP tests on three backends (`#1382`).
 
 ### Hardware Requests (`#229`, closed fleet runs `#526`, `#533`, `#537`, `#550`, `#710`)
 - **Done:** Native arm64 Linux 7.0 (`#252`, Neoverse-V1 4-vCPU: `UFFD_FEATURE_WP_ASYNC`/`PAGEMAP_SCAN`, `spike1`, `signal_lock`) and arm64 `vdso_clock` (`#1051`). Fleet hardware runs `#526` (S3/NVMe storage), `#533` (arm64 bare-metal platform), `#537` (x86-64 bare-metal platform), `#550` (multi-node control/network), and `#710` (GPU) have completed for peer swaths.
