@@ -173,7 +173,7 @@ fn attach_live_sandbox(
         WardenShmNicHandle::attach_from_peer_default(&stream).expect("attach shm nic handle")
     });
 
-    net.attach(job_id, None, epoch, lease_deadline, &sock_path, me)
+    net.attach(job_id, None, epoch, lease_deadline, &sock_path, me, None)
         .expect("WorkerNet::attach");
     let handle = accept_thread.join().expect("join warden accept thread");
 

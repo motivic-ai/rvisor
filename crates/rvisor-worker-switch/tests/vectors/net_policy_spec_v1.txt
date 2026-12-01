@@ -1,0 +1,107 @@
+# Golden wire vectors for NetPolicySpec v1 ("RVNP").
+# Format:
+#   accept <hex>
+#   reject <NetPolicySpecErrorVariant> <hex>
+
+# --- Accepted specs ---
+
+# Empty default-deny, HTTP Host on port 80 disabled
+accept 52564e500100010000000000
+
+# Empty default-deny, HTTP Host on port 80 enabled (NetPolicySpec::default)
+accept 52564e500100010100000000
+
+# Empty default-allow, HTTP Host on port 80 disabled
+accept 52564e500100000000000000
+
+# Single IPv4 CIDR allow rule (203.0.113.0/24, any proto, all ports)
+accept 52564e50010001000100000004cb0071001800000000ffff
+
+# Single IPv6 CIDR allow rule (2001:db8::/32, any proto, all ports)
+accept 52564e5001000100010000000620010db80000000000000000000000002000000000ffff
+
+# CIDR rules exercising any, tcp, udp, and icmp across IPv4 and IPv6
+accept 52564e50010001000400000004cb0071001801000000ffff04c63364072002010000ffff0620010db80000000000000000000000002003000000ffff06000000000000000000000000000000000000010000ffff
+
+# CIDR rules with destination port ranges (single port 443, range 8000..=8080, all ports)
+accept 52564e50010001000300000004cb007100180100bb01bb0104c6336400180200401f901f0620010db80000000000000000000000003000010000ffff
+
+# Exact domain rules (allow api.example.com, deny blocked.example.com), HTTP flag off
+accept 52564e500100010000000200000f6170692e6578616d706c652e636f6d0113626c6f636b65642e6578616d706c652e636f6d
+
+# Wildcard domain rules (allow *.example.com, deny *.bad-1.example.com), HTTP flag on
+accept 52564e500100010100000200000d2a2e6578616d706c652e636f6d01132a2e6261642d312e6578616d706c652e636f6d
+
+# Combined policy: default-deny, HTTP flag on, IPv4/IPv6 CIDR rules with ports, exact and wildcard domains
+accept 52564e50010001010400020004cb007100180100bb01bb0104c6336407200201350035000620010db80000000000000000000000002003000000ffff0600000000000000000000000000000000000001401f901f000f6170692e6578616d706c652e636f6d01132a2e6261642d312e6578616d706c652e636f6d
+
+# --- Rejected specs ---
+
+# Truncated header (only 4-byte magic)
+reject TooShort 52564e50
+
+# Header declares 1 CIDR rule but payload ends mid-rule
+reject TooShort 52564e50010001000100000004cb0071001800000000ff
+
+# Invalid magic bytes (XVNP instead of RVNP)
+reject InvalidMagic 58564e500100010000000000
+
+# Unsupported format version 2
+reject UnsupportedVersion 52564e500200010000000000
+
+# Reserved flag bit 0x02 set
+reject ReservedFlagsSet 52564e500100010200000000
+
+# Invalid default action byte 2
+reject InvalidAction 52564e500100020000000000
+
+# Invalid CIDR address family byte 5
+reject InvalidAddressFamily 52564e50010001000100000005cb0071001800000000ffff
+
+# Invalid CIDR protocol byte 4
+reject InvalidProto 52564e50010001000100000004cb0071001804000000ffff
+
+# CIDR rule count 129 exceeds max 128
+reject TooManyCidrRules 52564e500100010081000000
+
+# Domain rule count 65 exceeds max 64
+reject TooManyDomainRules 52564e500100010000004100
+
+# IPv4 CIDR prefix length 33 exceeds 32
+reject InvalidPrefixLen 52564e50010001000100000004cb0071002100000000ffff
+
+# IPv6 CIDR prefix length 129 exceeds 128
+reject InvalidPrefixLen 52564e5001000100010000000620010db80000000000000000000000008100000000ffff
+
+# Non-canonical IPv4 CIDR 203.0.113.1/24 (host bits set)
+reject NonCanonicalCidr 52564e50010001000100000004cb0071011800000000ffff
+
+# Non-canonical IPv6 CIDR 2001:db8::1/64 (host bits set)
+reject NonCanonicalCidr 52564e5001000100010000000620010db80000000000000000000000014000000000ffff
+
+# Invalid port range lo=444 > hi=443
+reject InvalidPortRange 52564e50010001000100000004cb007100180100bc01bb01
+
+# ICMP CIDR rule with non-ALL port range 80..=80
+reject PortsNotAllowedForIcmp 52564e50010001000100000004cb00710018030050005000
+
+# Empty domain pattern (length 0)
+reject EmptyDomainPattern 52564e5001000100000001000000
+
+# Domain pattern length 254 exceeds max 253
+reject DomainPatternTooLong 52564e50010001000000010000fe6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612e6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161
+
+# Non-ASCII domain pattern (UTF-8)
+reject NonAsciiDomainPattern 52564e500100010000000100000cc3a978616d706c652e636f6d
+
+# Uppercase ASCII domain pattern (Api.example.com)
+reject UppercaseDomainPattern 52564e500100010000000100000f4170692e6578616d706c652e636f6d
+
+# Invalid domain pattern (*.-bad.example.com, leading hyphen)
+reject InvalidDomainPattern 52564e50010001000000010000122a2e2d6261642e6578616d706c652e636f6d
+
+# Domain rules with default_action=Allow
+reject DomainRulesRequireDefaultDeny 52564e500100000000000100000b6578616d706c652e636f6d
+
+# Valid empty spec with 1 trailing byte
+reject TrailingBytes 52564e50010001000000000000
