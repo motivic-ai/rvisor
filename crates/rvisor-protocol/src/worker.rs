@@ -380,7 +380,8 @@ pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
     /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
-    /// the final image. On the wire from [`EXIT_RESULT_PROTOCOL_VERSION`], omitted when zero.
+    /// the build result index, whose references are the final image and then the build index.
+    /// On the wire from [`EXIT_RESULT_PROTOCOL_VERSION`], omitted when zero.
     pub result: BlobId,
 }
 

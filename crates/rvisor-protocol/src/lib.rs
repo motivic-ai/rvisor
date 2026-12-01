@@ -80,9 +80,10 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
 /// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
 /// layout. Version 3 also adds [`SpawnSource::ImageBuild`] (source tag 3 of a spawn item) and
-/// the optional trailing 33-byte `ExitReport::result` blob (omitted when zero). `tenant_id` and
-/// the console messages joined version 3 before any release; a build from between #327 and them
-/// does not interoperate at version 3 with a build that has them.
+/// the optional trailing 33-byte `ExitReport::result` blob (omitted when zero). `tenant_id`, the
+/// console messages and these two joined version 3 before any release; a build from before any
+/// of them does not interoperate at version 3 with a build that has it, so workers are replaced
+/// before the control plane sends what they cannot read.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it
