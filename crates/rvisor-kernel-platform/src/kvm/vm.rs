@@ -181,6 +181,10 @@ impl Vm {
         self.fd.as_raw_fd()
     }
 
+    pub(super) fn check_extension(&self, cap: c_long) -> c_long {
+        kvm_ioctl(self.fd.as_raw_fd(), KVM_CHECK_EXTENSION, cap).unwrap_or(0)
+    }
+
     pub(super) fn ram_slots_handle(&self) -> RamSlots {
         Arc::clone(&self.ram_slots)
     }

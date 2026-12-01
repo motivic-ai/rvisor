@@ -11,33 +11,53 @@ use rvisor_kernel_arch::x86_64::FpState;
 // KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)
 // ---------------------------------------------------------------------------
 
+pub(super) const KVM_GET_MSR_INDEX_LIST: c_long = 0xc004_ae02;
 pub(super) const KVM_GET_SUPPORTED_CPUID: c_long = 0xc008_ae05;
 
 pub(super) const KVM_SET_TSS_ADDR: c_long = 0xae47;
 pub(super) const KVM_SET_IDENTITY_MAP_ADDR: c_long = 0x4008_ae48;
 pub(super) const KVM_CREATE_IRQCHIP: c_long = 0xae60;
+pub(super) const KVM_GET_IRQCHIP: c_long = 0xc208_ae62;
+pub(super) const KVM_SET_IRQCHIP: c_long = 0x8208_ae63;
 pub(super) const KVM_CREATE_PIT2: c_long = 0x4040_ae77;
+pub(super) const KVM_SET_CLOCK: c_long = 0x4030_ae7b;
+pub(super) const KVM_GET_CLOCK: c_long = 0x8030_ae7c;
+pub(super) const KVM_GET_PIT2: c_long = 0x8070_ae9f;
+pub(super) const KVM_SET_PIT2: c_long = 0x4070_aea0;
 
 pub(super) const KVM_PIT_SPEAKER_DUMMY: u32 = 1;
+pub(super) const KVM_CLOCK_REALTIME: u32 = 1 << 2;
+pub(super) const KVM_IRQCHIP_PIC_MASTER: u32 = 0;
+pub(super) const KVM_IRQCHIP_PIC_SLAVE: u32 = 1;
+pub(super) const KVM_IRQCHIP_IOAPIC: u32 = 2;
 
 pub(super) const KVM_GET_REGS: c_long = 0x8090_ae81;
 pub(super) const KVM_SET_REGS: c_long = 0x4090_ae82;
 pub(super) const KVM_GET_SREGS: c_long = 0x8138_ae83;
 pub(super) const KVM_SET_SREGS: c_long = 0x4138_ae84;
+pub(super) const KVM_GET_MSRS: c_long = 0xc008_ae88;
 pub(super) const KVM_SET_MSRS: c_long = 0x4008_ae89;
 pub(super) const KVM_GET_FPU: c_long = 0x81a0_ae8c;
 pub(super) const KVM_SET_FPU: c_long = 0x41a0_ae8d;
+pub(super) const KVM_GET_LAPIC: c_long = 0x8400_ae8e;
+pub(super) const KVM_SET_LAPIC: c_long = 0x4400_ae8f;
 pub(super) const KVM_SET_CPUID2: c_long = 0x4008_ae90;
-pub(super) const KVM_GET_XSAVE: c_long = 0x9000_aea4;
-pub(super) const KVM_SET_XSAVE: c_long = 0x5000_aea5;
-pub(super) const KVM_SET_XCRS: c_long = 0x4188_aea7;
 pub(super) const KVM_GET_VCPU_EVENTS: c_long = 0x8040_ae9f;
 pub(super) const KVM_SET_VCPU_EVENTS: c_long = 0x4040_aea0;
+pub(super) const KVM_GET_DEBUGREGS: c_long = 0x8080_aea1;
+pub(super) const KVM_SET_DEBUGREGS: c_long = 0x4080_aea2;
+pub(super) const KVM_GET_XSAVE: c_long = 0x9000_aea4;
+pub(super) const KVM_SET_XSAVE: c_long = 0x5000_aea5;
+pub(super) const KVM_GET_XCRS: c_long = 0x8188_aea6;
+pub(super) const KVM_SET_XCRS: c_long = 0x4188_aea7;
+pub(super) const KVM_GET_XSAVE2: c_long = 0x9000_aecf;
 
 pub(super) const KVM_CAP_EXT_CPUID: c_long = 7;
+pub(super) const KVM_CAP_ADJUST_CLOCK: c_long = 39;
 pub(super) const KVM_CAP_XSAVE: c_long = 55;
 pub(super) const KVM_CAP_XCRS: c_long = 56;
 pub(super) const KVM_CAP_SYNC_REGS: c_long = 74;
+pub(super) const KVM_CAP_XSAVE2: c_long = 208;
 
 pub(super) const KVM_VCPU_TSC_CTRL: u32 = 0;
 pub(super) const KVM_VCPU_TSC_OFFSET: u64 = 0;
@@ -246,6 +266,83 @@ pub(super) struct KvmPitConfig {
     pub(super) pad: [u32; 15],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmClockData {
+    pub(super) clock: u64,
+    pub(super) flags: u32,
+    pub(super) pad0: u32,
+    pub(super) realtime: u64,
+    pub(super) host_tsc: u64,
+    pub(super) pad: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmPitChannelState {
+    pub(super) count: u32,
+    pub(super) latched_count: u16,
+    pub(super) count_latched: u8,
+    pub(super) status_latched: u8,
+    pub(super) status: u8,
+    pub(super) read_state: u8,
+    pub(super) write_state: u8,
+    pub(super) write_latch: u8,
+    pub(super) rw_mode: u8,
+    pub(super) mode: u8,
+    pub(super) bcd: u8,
+    pub(super) gate: u8,
+    pub(super) count_load_time: i64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmPitState2 {
+    pub(super) channels: [KvmPitChannelState; 3],
+    pub(super) flags: u32,
+    pub(super) reserved: [u32; 9],
+}
+
+#[repr(C, align(8))]
+#[derive(Copy, Clone)]
+pub(super) struct KvmIrqchip {
+    pub(super) chip_id: u32,
+    pub(super) pad: u32,
+    pub(super) chip: [u8; 512],
+}
+
+impl Default for KvmIrqchip {
+    fn default() -> Self {
+        Self {
+            chip_id: 0,
+            pad: 0,
+            chip: [0; 512],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(super) struct KvmLapicState {
+    pub(super) regs: [u8; 1024],
+}
+
+impl Default for KvmLapicState {
+    fn default() -> Self {
+        Self { regs: [0; 1024] }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmDebugregs {
+    pub(super) db: [u64; 4],
+    pub(super) dr6: u64,
+    pub(super) dr7: u64,
+    pub(super) flags: u64,
+    pub(super) reserved: [u64; 9],
+}
+
 const _: () = {
     assert!(core::mem::size_of::<KvmRegs>() == 144);
     assert!(core::mem::size_of::<KvmSegment>() == 24);
@@ -257,4 +354,11 @@ const _: () = {
     assert!(core::mem::size_of::<KvmMsrEntry>() == 16);
     assert!(core::mem::size_of::<KvmCpuidEntry2>() == 40);
     assert!(core::mem::size_of::<KvmPitConfig>() == 64);
+    assert!(core::mem::size_of::<KvmClockData>() == 48);
+    assert!(core::mem::size_of::<KvmPitChannelState>() == 24);
+    assert!(core::mem::size_of::<KvmPitState2>() == 112);
+    assert!(core::mem::size_of::<KvmIrqchip>() == 520);
+    assert!(core::mem::align_of::<KvmIrqchip>() == 8);
+    assert!(core::mem::size_of::<KvmLapicState>() == 1024);
+    assert!(core::mem::size_of::<KvmDebugregs>() == 128);
 };

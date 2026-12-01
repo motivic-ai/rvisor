@@ -71,6 +71,31 @@ pub trait MachineArch {
     /// The interrupt line number to pass to `Vm::irqfd` for the
     /// `device_index`-th device.
     fn irq_line(chip: &Self::IrqChip, device_index: u32) -> Option<u32>;
+
+    /// Versioned byte encoding of the configuration `build` takes. The monitor
+    /// stores this beside the saved state and builds the destination machine
+    /// from it.
+    fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>);
+
+    /// Decodes a configuration produced by [`Self::encode_config`].
+    fn decode_config(
+        bytes: &[u8],
+    ) -> Result<(Self::VmConfig, Vec<Self::VcpuConfig>), PlatformError>;
+
+    /// Every vCPU must be out of `run`. Writes whatever the interrupt
+    /// controller keeps in guest RAM, so that the last pass over dirty RAM sees
+    /// it. Nothing to do on x86-64.
+    fn flush_to_guest_ram(m: &Machine<Self>) -> Result<(), PlatformError>;
+
+    /// Every vCPU must be out of `run`. Appends one versioned blob: the
+    /// configuration, then clock, interrupt controller and vCPU state in the
+    /// order this ISA needs.
+    fn save(m: &Machine<Self>, out: &mut Vec<u8>) -> Result<(), PlatformError>;
+
+    /// Called once, on a freshly built machine whose vCPUs have never entered
+    /// the guest. Refuses, before setting anything, a blob whose recorded
+    /// configuration differs from `m.config`.
+    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError>;
 }
 
 mod exclusive {
@@ -160,6 +185,11 @@ enum PendingRead {
     },
 }
 
+struct VcpuState {
+    pending_read: Option<PendingRead>,
+    settled: bool,
+}
+
 struct VcpuKickState {
     run_tid: AtomicI32,
     kick_pending: AtomicBool,
@@ -171,14 +201,20 @@ struct VcpuKickState {
 }
 
 pub(super) struct VcpuGuard<'a> {
-    _guard: exclusive::ExclusiveGuard<'a, Option<PendingRead>>,
+    _guard: exclusive::ExclusiveGuard<'a, VcpuState>,
     fd: RawFd,
+    settled: bool,
 }
 
 impl VcpuGuard<'_> {
     #[inline]
     pub(super) fn as_raw_fd(&self) -> RawFd {
         self.fd
+    }
+
+    #[inline]
+    pub(super) fn is_settled(&self) -> bool {
+        self.settled
     }
 }
 
@@ -187,7 +223,7 @@ pub struct VcpuFd {
     fd: OwnedFd,
     index: u32,
     kick: Arc<VcpuKickState>,
-    exclusive: exclusive::VcpuExclusive<Option<PendingRead>>,
+    exclusive: exclusive::VcpuExclusive<VcpuState>,
     has_run: AtomicBool,
 }
 
@@ -208,19 +244,24 @@ impl VcpuFd {
                 run,
                 _ram_slots: ram_slots,
             }),
-            exclusive: exclusive::VcpuExclusive::new(None),
+            exclusive: exclusive::VcpuExclusive::new(VcpuState {
+                pending_read: None,
+                settled: true,
+            }),
             has_run: AtomicBool::new(false),
         }
     }
 
     pub(super) fn lock(&self) -> Result<VcpuGuard<'_>, PlatformError> {
-        let guard = self
+        let mut guard = self
             .exclusive
             .try_lock()
             .ok_or(PlatformError::InvalidArgument)?;
+        let settled = guard.get_mut().settled;
         Ok(VcpuGuard {
             _guard: guard,
             fd: self.fd.as_raw_fd(),
+            settled,
         })
     }
 
@@ -256,9 +297,10 @@ impl VcpuFd {
             .try_lock_for_run()
             .ok_or(PlatformError::InvalidArgument)?;
 
-        if guard.get_mut().is_some() {
+        if guard.get_mut().pending_read.is_some() {
             return Err(PlatformError::InvalidArgument);
         }
+        guard.get_mut().settled = false;
 
         if self.kick.kick_pending.swap(false, Ordering::SeqCst) {
             self.kick.run.immediate_exit().store(0, Ordering::SeqCst);
@@ -309,15 +351,72 @@ impl VcpuFd {
         }
         self.kick.run_tid.store(0, Ordering::SeqCst);
 
+        self.decode_exit(exit_reason, guard.get_mut())
+    }
+
+    /// Brings a vCPU that is out of `run` to an instruction boundary. Call when
+    /// the machine is parked, before `flush_to_guest_ram` and the last pass
+    /// over dirty RAM.
+    /// `Ok(None)`: at a boundary. `Ok(Some(exit))`: finishing the pending
+    /// instruction produced a further exit, which the caller handles like any
+    /// other and then settles again.
+    pub fn settle(&self) -> Result<Option<VmExit>, PlatformError> {
+        let mut guard = self
+            .exclusive
+            .try_lock()
+            .ok_or(PlatformError::InvalidArgument)?;
+
+        if guard.get_mut().pending_read.is_some() {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        if !self.has_run() || guard.get_mut().settled {
+            return Ok(None);
+        }
+
+        self.kick.run.immediate_exit().store(1, Ordering::SeqCst);
+        // SAFETY: `self.fd` is a valid KVM vCPU descriptor, `immediate_exit` is
+        // set to `1`, and holding `guard` guarantees exclusive execution of
+        // `KVM_RUN` on this vCPU.
+        let rc = unsafe {
+            syscall(
+                crate::sys::SYS_IOCTL as c_long,
+                self.fd.as_raw_fd() as c_long,
+                KVM_RUN,
+                0 as c_long,
+            )
+        };
+        self.kick.run.immediate_exit().store(0, Ordering::SeqCst);
+
+        if rc < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                guard.get_mut().settled = true;
+                return Ok(None);
+            }
+            return Err(errno_to_platform_error(err));
+        }
+
+        let exit_reason = self.kick.run.exit_reason();
+        let exit = self.decode_exit(exit_reason, guard.get_mut())?;
+        Ok(Some(exit))
+    }
+
+    fn decode_exit(
+        &self,
+        exit_reason: u32,
+        state: &mut VcpuState,
+    ) -> Result<VmExit, PlatformError> {
         let base = self.kick.run.base();
         match exit_reason {
+            KVM_EXIT_INTR => Ok(VmExit::Interrupted),
             KVM_EXIT_MMIO => {
                 // SAFETY: `RunPage::map` guarantees `size >= KVM_RUN_MIN_MMAP_SIZE`
                 // (`53`), covering `mmio.phys_addr` (32..40), `mmio.data` (40..48),
-                // `mmio.len` (48..52), and `mmio.is_write` (52..53). Holding `guard`
-                // guarantees exclusive access to the `kvm_run` page (apart from
-                // the atomic `immediate_exit` byte), so KVM is not concurrently
-                // running this vCPU.
+                // `mmio.len` (48..52), and `mmio.is_write` (52..53). Caller holds
+                // `ExclusiveGuard` guaranteeing exclusive access to the `kvm_run`
+                // page (apart from the atomic `immediate_exit` byte), so KVM is not
+                // concurrently running this vCPU.
                 let (addr, raw_len, is_write) = unsafe {
                     (
                         core::ptr::read_volatile((base + KVM_RUN_OFF_MMIO_PHYS_ADDR) as *const u64),
@@ -334,7 +433,7 @@ impl VcpuFd {
                 if write {
                     for (i, slot) in data.iter_mut().take(len as usize).enumerate() {
                         // SAFETY: `KVM_RUN_OFF_MMIO_DATA + i < 48 <= KVM_RUN_MIN_MMAP_SIZE`,
-                        // and holding `guard` guarantees exclusive access to `kvm_run`.
+                        // and caller holds `ExclusiveGuard` on this vCPU.
                         *slot = unsafe {
                             core::ptr::read_volatile(
                                 (base + KVM_RUN_OFF_MMIO_DATA + i) as *const u8,
@@ -342,7 +441,7 @@ impl VcpuFd {
                         };
                     }
                 } else {
-                    *guard.get_mut() = Some(PendingRead::Mmio { len });
+                    state.pending_read = Some(PendingRead::Mmio { len });
                 }
                 Ok(VmExit::Mmio {
                     addr,
@@ -355,10 +454,10 @@ impl VcpuFd {
             KVM_EXIT_IO => {
                 // SAFETY: `RunPage::map` guarantees `size >= KVM_RUN_MIN_MMAP_SIZE`
                 // (`53`), covering `io.direction` (32), `io.size` (33), `io.port` (34..36),
-                // `io.count` (36..40), and `io.data_offset` (40..48). Holding `guard`
-                // guarantees exclusive access to the `kvm_run` page (apart from
-                // the atomic `immediate_exit` byte), so KVM is not concurrently
-                // running this vCPU.
+                // `io.count` (36..40), and `io.data_offset` (40..48). Caller holds
+                // `ExclusiveGuard` guaranteeing exclusive access to the `kvm_run` page
+                // (apart from the atomic `immediate_exit` byte), so KVM is not
+                // concurrently running this vCPU.
                 let (direction, size, port, count, data_offset) = unsafe {
                     (
                         core::ptr::read_volatile((base + KVM_RUN_OFF_IO_DIRECTION) as *const u8),
@@ -387,13 +486,13 @@ impl VcpuFd {
                     for (i, slot) in data.iter_mut().take(size as usize).enumerate() {
                         // SAFETY: `validate_pio_range` checked `KVM_RUN_MIN_MMAP_SIZE <= data_off`
                         // and `data_off + size <= self.kick.run.size()`, staying disjoint from
-                        // decoded header fields and `immediate_exit`; holding `guard` guarantees
-                        // exclusive access to `kvm_run`.
+                        // decoded header fields and `immediate_exit`; caller holds
+                        // `ExclusiveGuard` on this vCPU.
                         *slot =
                             unsafe { core::ptr::read_volatile((base + data_off + i) as *const u8) };
                     }
                 } else {
-                    *guard.get_mut() = Some(PendingRead::Pio {
+                    state.pending_read = Some(PendingRead::Pio {
                         data_offset: data_off,
                         size,
                     });
@@ -409,7 +508,7 @@ impl VcpuFd {
             KVM_EXIT_SHUTDOWN => Ok(VmExit::SystemEvent(SystemEvent::Crash)),
             KVM_EXIT_SYSTEM_EVENT => {
                 // SAFETY: `KVM_RUN_OFF_SYSTEM_EVENT_TYPE + 4 == 36 <= KVM_RUN_MIN_MMAP_SIZE`,
-                // and holding `guard` guarantees exclusive access to `kvm_run`.
+                // and caller holds `ExclusiveGuard` on this vCPU.
                 let event_type = unsafe {
                     core::ptr::read_volatile((base + KVM_RUN_OFF_SYSTEM_EVENT_TYPE) as *const u32)
                 };
@@ -425,7 +524,7 @@ impl VcpuFd {
             KVM_EXIT_DIRTY_RING_FULL => Ok(VmExit::DirtyRingFull),
             KVM_EXIT_FAIL_ENTRY => {
                 // SAFETY: `KVM_RUN_OFF_FAIL_ENTRY_REASON + 8 == 40 <= KVM_RUN_MIN_MMAP_SIZE`,
-                // and holding `guard` guarantees exclusive access to `kvm_run`.
+                // and caller holds `ExclusiveGuard` on this vCPU.
                 let reason = unsafe {
                     core::ptr::read_volatile((base + KVM_RUN_OFF_FAIL_ENTRY_REASON) as *const u64)
                 };
@@ -433,7 +532,7 @@ impl VcpuFd {
             }
             KVM_EXIT_INTERNAL_ERROR => {
                 // SAFETY: `KVM_RUN_OFF_INTERNAL_SUBERROR + 4 == 36 <= KVM_RUN_MIN_MMAP_SIZE`,
-                // and holding `guard` guarantees exclusive access to `kvm_run`.
+                // and caller holds `ExclusiveGuard` on this vCPU.
                 let suberror = unsafe {
                     core::ptr::read_volatile((base + KVM_RUN_OFF_INTERNAL_SUBERROR) as *const u32)
                 };
@@ -451,7 +550,10 @@ impl VcpuFd {
             .exclusive
             .try_lock()
             .ok_or(PlatformError::InvalidArgument)?;
-        let pending = (*guard.get_mut()).ok_or(PlatformError::InvalidArgument)?;
+        let pending = guard
+            .get_mut()
+            .pending_read
+            .ok_or(PlatformError::InvalidArgument)?;
         let base = self.kick.run.base();
         match pending {
             PendingRead::Mmio { len } => {
@@ -488,7 +590,7 @@ impl VcpuFd {
                 }
             }
         }
-        *guard.get_mut() = None;
+        guard.get_mut().pending_read = None;
         Ok(())
     }
 

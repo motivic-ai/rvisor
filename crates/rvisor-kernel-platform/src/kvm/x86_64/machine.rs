@@ -9,6 +9,9 @@ use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
 use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
 use super::cpuid::{query_supported_cpuid, set_vcpu_cpuid};
+use super::machine_state::{
+    decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save,
+};
 use super::uapi::{
     KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS, KVM_PIT_SPEAKER_DUMMY,
     KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS, KVM_SET_TSS_ADDR, KvmPitConfig,
@@ -32,7 +35,7 @@ pub struct X86_64VcpuConfig;
 /// Handle representing the in-kernel x86-64 interrupt controller (PIC + IOAPIC + LAPIC + PIT2).
 #[derive(Debug)]
 pub struct X86_64IrqChip {
-    _private: (),
+    pub(super) save_msrs: Vec<u32>,
 }
 
 /// Initial boot register state for an x86-64 KVM vCPU.
@@ -125,6 +128,7 @@ impl MachineArch for X86_64 {
 
         let mmap_size = kvm.vcpu_mmap_size()?;
         let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
+        let save_msrs = query_save_msrs(kvm.as_raw_fd())?;
 
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
@@ -152,7 +156,7 @@ impl MachineArch for X86_64 {
 
         Ok(Machine {
             vcpus: vcpu_fds,
-            irqchip: X86_64IrqChip { _private: () },
+            irqchip: X86_64IrqChip { save_msrs },
             config: (vm_cfg.clone(), vcpus.to_vec()),
             vm,
         })
@@ -178,6 +182,28 @@ impl MachineArch for X86_64 {
         } else {
             None
         }
+    }
+
+    fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>) {
+        encode_config(vm, vcpus, out);
+    }
+
+    fn decode_config(
+        bytes: &[u8],
+    ) -> Result<(Self::VmConfig, Vec<Self::VcpuConfig>), PlatformError> {
+        decode_config(bytes)
+    }
+
+    fn flush_to_guest_ram(m: &Machine<Self>) -> Result<(), PlatformError> {
+        flush_to_guest_ram(m)
+    }
+
+    fn save(m: &Machine<Self>, out: &mut Vec<u8>) -> Result<(), PlatformError> {
+        save(m, out)
+    }
+
+    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        restore(m, state)
     }
 }
 
