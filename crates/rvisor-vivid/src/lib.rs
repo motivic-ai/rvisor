@@ -30,6 +30,11 @@ pub mod error;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod loader;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod mem;
 #[cfg(all(
     target_os = "linux",
@@ -41,6 +46,8 @@ pub mod mmio;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod queue;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod x86_64;
 
 #[cfg(all(
     target_os = "linux",
@@ -62,6 +69,11 @@ pub use device::{Interrupt, VirtioDevice};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use error::Error;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use loader::{EM_AARCH64, EM_X86_64, LoadedKernel, load_elf_kernel};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
