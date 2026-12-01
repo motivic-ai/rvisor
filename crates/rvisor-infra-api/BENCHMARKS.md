@@ -445,55 +445,80 @@ inline, same spec  n=2000: p50 532.4 us, p95 743.9 us, p99 1715.0 us, mean 593.5
 ## Durable function store (`benches/function_store.rs`)
 
 **Command:** `cargo bench -p rvisor-infra-api --bench function_store` (HTTP/1.1 keep-alive `c=1`, `warmup=100`, `n=1,000` measured operations per cell, comparing `memory`, single-node `rvisor-infra-data` with `fdatasync` group-commit WAL, and three-node `rvisor-infra-data` Raft group with `fdatasync` WAL on loopback TCP in one invocation).
-**Commit:** `a31324b6` + `benches/function_store.rs` (this commit on `control/function-store-durable`).
+**Commit:** `4eaa2b17` (branch `control/function-store-durable`).
 **Toolchain & Profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, LLVM 23.1.5, `bench` profile (`[optimized]`).
-**Machine:** x86-64, Intel(R) Xeon(R) 6975P-C (96 online vCPUs / 192 total, KVM virtualization), 743 GiB RAM, Ubuntu 24.04, Linux `7.0.0-1017-aws`. Shared host; 1-minute load average 3.07 before Run 1 and 11.42 after Run 3.
+**Machine:** x86-64, Intel(R) Xeon(R) 6975P-C (96 online vCPUs / 192 total, KVM virtualization), 743 GiB RAM, Ubuntu 24.04.5 LTS, Linux `7.0.0-1017-aws`. Shared host; 1-minute load average 14.89 before Run 1 and 26.30 after Run 3.
 
 ### Summary across 3 back-to-back runs (min–max spread)
 
 | backing | operation | p50 spread | p99 spread | mean spread |
 |---|---|---|---|---|
-| `memory` | `PATCH /v1/functions/<name>` | 50.0–51.5 µs | 65.2–255.0 µs | 50.9–57.3 µs |
-| `memory` | `POST /v1/internal/functions/scale` (no-op) | 45.8–47.4 µs | 61.9–99.1 µs | 47.1–51.6 µs |
-| `data-1node` (`fdatasync`) | `PATCH /v1/functions/<name>` | 3,720.0–3,979.1 µs | 5,725.7–8,196.8 µs | 3,786.5–4,252.5 µs |
-| `data-1node` (`fdatasync`) | `POST /v1/internal/functions/scale` (no-op) | 82.1–86.1 µs | 100.0–185.3 µs | 83.7–92.6 µs |
-| `data-3node-raft` (`fdatasync`) | `PATCH /v1/functions/<name>` | 4,603.7–5,685.4 µs | 8,337.8–8,942.9 µs | 4,929.0–5,759.1 µs |
-| `data-3node-raft` (`fdatasync`) | `POST /v1/internal/functions/scale` (no-op) | 232.3–247.2 µs | 275.9–321.0 µs | 237.2–248.4 µs |
+| `memory` | `PATCH /v1/functions/<name>` (1 CAS) | 52.1–52.2 µs | 68.2–79.7 µs | 53.1–54.9 µs |
+| `memory` | `POST /v1/internal/functions/scale` (no-op) | 46.2–46.8 µs | 66.0–74.5 µs | 48.0–49.3 µs |
+| `memory` | `POST /v1/internal/functions/scale` (`1 -> 2`, 2 CAS) | 127.4–134.1 µs | 155.5–357.2 µs | 130.6–140.9 µs |
+| `memory` | `POST /v1/internal/functions/scale` (`2 -> 1`, 2 CAS) | 382.1–396.9 µs | 443.8–665.3 µs | 386.1–406.2 µs |
+| `data-1node` (`fdatasync`) | `PATCH /v1/functions/<name>` (1 CAS) | 3,982.6–4,505.3 µs | 7,087.5–7,607.4 µs | 4,052.6–4,591.5 µs |
+| `data-1node` (`fdatasync`) | `POST /v1/internal/functions/scale` (no-op) | 82.2–89.8 µs | 102.6–117.0 µs | 84.6–91.4 µs |
+| `data-1node` (`fdatasync`) | `POST /v1/internal/functions/scale` (`1 -> 2`, 2 CAS) | 6,624.0–7,121.8 µs | 9,250.3–13,266.2 µs | 6,786.5–7,291.6 µs |
+| `data-1node` (`fdatasync`) | `POST /v1/internal/functions/scale` (`2 -> 1`, 2 CAS) | 7,357.9–7,678.2 µs | 9,926.6–15,047.1 µs | 7,433.6–7,887.3 µs |
+| `data-3node-raft` (`fdatasync`) | `PATCH /v1/functions/<name>` (1 CAS) | 5,386.7–6,652.6 µs | 10,745.9–11,091.7 µs | 5,668.9–6,754.3 µs |
+| `data-3node-raft` (`fdatasync`) | `POST /v1/internal/functions/scale` (no-op) | 226.2–256.1 µs | 280.3–303.5 µs | 229.3–257.1 µs |
+| `data-3node-raft` (`fdatasync`) | `POST /v1/internal/functions/scale` (`1 -> 2`, 2 CAS) | 9,082.4–9,829.5 µs | 13,934.1–40,009.3 µs | 9,390.8–10,988.0 µs |
+| `data-3node-raft` (`fdatasync`) | `POST /v1/internal/functions/scale` (`2 -> 1`, 2 CAS) | 9,670.7–11,048.7 µs | 15,046.0–28,187.9 µs | 9,957.5–11,653.4 µs |
 
 ### Raw output (verbatim)
 
 ```
 === RUN 1 ===
 function_store benchmark (warmup=100, n=1000, HTTP/1.1 keep-alive c=1, loopback TCP, WAL fdatasync)
-memory           patch        n=1000: p50     51.2 us, p95     70.2 us, p99    255.0 us, mean     57.3 us
-memory           scale(noop)  n=1000: p50     47.1 us, p95     60.4 us, p99     77.5 us, mean     50.6 us
-data-1node       patch        n=1000: p50   3979.1 us, p95   6403.4 us, p99   8196.8 us, mean   4252.5 us
-data-1node       scale(noop)  n=1000: p50     86.1 us, p95    115.1 us, p99    185.3 us, mean     92.6 us
-data-3node-raft  patch        n=1000: p50   4603.7 us, p95   7260.4 us, p99   8942.9 us, mean   4929.0 us
-data-3node-raft  scale(noop)  n=1000: p50    232.3 us, p95    267.9 us, p99    321.0 us, mean    237.2 us
+memory           patch        n=1000: p50     52.1 us, p95     67.4 us, p99     79.7 us, mean     54.9 us
+memory           scale(noop)  n=1000: p50     46.2 us, p95     59.2 us, p99     74.5 us, mean     49.3 us
+memory           scale(1->2)  n=1000: p50    134.1 us, p95    159.5 us, p99    357.2 us, mean    140.9 us
+memory           scale(2->1)  n=1000: p50    394.8 us, p95    446.4 us, p99    665.3 us, mean    406.2 us
+data-1node       patch        n=1000: p50   3982.6 us, p95   5846.0 us, p99   7310.7 us, mean   4052.6 us
+data-1node       scale(noop)  n=1000: p50     87.4 us, p95    102.5 us, p99    117.0 us, mean     88.5 us
+data-1node       scale(1->2)  n=1000: p50   6624.0 us, p95  10290.9 us, p99  13266.2 us, mean   6786.5 us
+data-1node       scale(2->1)  n=1000: p50   7357.9 us, p95  10988.3 us, p99  15047.1 us, mean   7433.6 us
+data-3node-raft  patch        n=1000: p50   5594.4 us, p95   8416.7 us, p99  10745.9 us, mean   5668.9 us
+data-3node-raft  scale(noop)  n=1000: p50    237.4 us, p95    269.7 us, p99    284.1 us, mean    240.0 us
+data-3node-raft  scale(1->2)  n=1000: p50   9784.3 us, p95  14615.7 us, p99  17341.4 us, mean  10098.7 us
+data-3node-raft  scale(2->1)  n=1000: p50  11048.7 us, p95  16043.0 us, p99  19254.7 us, mean  11202.9 us
 === RUN 2 ===
 function_store benchmark (warmup=100, n=1000, HTTP/1.1 keep-alive c=1, loopback TCP, WAL fdatasync)
-memory           patch        n=1000: p50     51.5 us, p95     63.9 us, p99     76.9 us, mean     53.3 us
-memory           scale(noop)  n=1000: p50     47.4 us, p95     63.3 us, p99     99.1 us, mean     51.6 us
-data-1node       patch        n=1000: p50   3900.6 us, p95   6282.8 us, p99   7676.2 us, mean   4189.1 us
-data-1node       scale(noop)  n=1000: p50     85.4 us, p95    103.7 us, p99    134.0 us, mean     89.8 us
-data-3node-raft  patch        n=1000: p50   5685.4 us, p95   7317.6 us, p99   8881.9 us, mean   5759.1 us
-data-3node-raft  scale(noop)  n=1000: p50    240.9 us, p95    260.5 us, p99    275.9 us, mean    242.3 us
+memory           patch        n=1000: p50     52.2 us, p95     61.9 us, p99     68.2 us, mean     53.3 us
+memory           scale(noop)  n=1000: p50     46.7 us, p95     56.6 us, p99     66.0 us, mean     48.0 us
+memory           scale(1->2)  n=1000: p50    127.4 us, p95    144.8 us, p99    155.5 us, mean    130.6 us
+memory           scale(2->1)  n=1000: p50    382.1 us, p95    425.1 us, p99    443.8 us, mean    386.1 us
+data-1node       patch        n=1000: p50   4360.1 us, p95   5673.1 us, p99   7087.5 us, mean   4417.2 us
+data-1node       scale(noop)  n=1000: p50     89.8 us, p95    107.2 us, p99    115.1 us, mean     91.4 us
+data-1node       scale(1->2)  n=1000: p50   7121.8 us, p95   8732.2 us, p99  11089.2 us, mean   7291.6 us
+data-1node       scale(2->1)  n=1000: p50   7678.2 us, p95   9992.5 us, p99  11849.8 us, mean   7887.3 us
+data-3node-raft  patch        n=1000: p50   5386.7 us, p95   8801.8 us, p99  10807.9 us, mean   5757.2 us
+data-3node-raft  scale(noop)  n=1000: p50    226.2 us, p95    256.8 us, p99    280.3 us, mean    229.3 us
+data-3node-raft  scale(1->2)  n=1000: p50   9829.5 us, p95  15681.5 us, p99  40009.3 us, mean  10988.0 us
+data-3node-raft  scale(2->1)  n=1000: p50  10730.0 us, p95  16379.5 us, p99  28187.9 us, mean  11653.4 us
 === RUN 3 ===
 function_store benchmark (warmup=100, n=1000, HTTP/1.1 keep-alive c=1, loopback TCP, WAL fdatasync)
-memory           patch        n=1000: p50     50.0 us, p95     58.9 us, p99     65.2 us, mean     50.9 us
-memory           scale(noop)  n=1000: p50     45.8 us, p95     54.6 us, p99     61.9 us, mean     47.1 us
-data-1node       patch        n=1000: p50   3720.0 us, p95   4844.8 us, p99   5725.7 us, mean   3786.5 us
-data-1node       scale(noop)  n=1000: p50     82.1 us, p95     93.3 us, p99    100.0 us, mean     83.7 us
-data-3node-raft  patch        n=1000: p50   5670.2 us, p95   7094.6 us, p99   8337.8 us, mean   5673.4 us
-data-3node-raft  scale(noop)  n=1000: p50    247.2 us, p95    270.6 us, p99    287.4 us, mean    248.4 us
+memory           patch        n=1000: p50     52.1 us, p95     61.8 us, p99     68.3 us, mean     53.1 us
+memory           scale(noop)  n=1000: p50     46.8 us, p95     57.7 us, p99     68.2 us, mean     48.5 us
+memory           scale(1->2)  n=1000: p50    133.8 us, p95    153.0 us, p99    170.9 us, mean    136.5 us
+memory           scale(2->1)  n=1000: p50    396.9 us, p95    441.0 us, p99    530.0 us, mean    402.5 us
+data-1node       patch        n=1000: p50   4505.3 us, p95   6085.8 us, p99   7607.4 us, mean   4591.5 us
+data-1node       scale(noop)  n=1000: p50     82.2 us, p95     96.0 us, p99    102.6 us, mean     84.6 us
+data-1node       scale(1->2)  n=1000: p50   7043.5 us, p95   8566.8 us, p99   9250.3 us, mean   7140.4 us
+data-1node       scale(2->1)  n=1000: p50   7491.6 us, p95   9068.5 us, p99   9926.6 us, mean   7583.2 us
+data-3node-raft  patch        n=1000: p50   6652.6 us, p95   9095.9 us, p99  11091.7 us, mean   6754.3 us
+data-3node-raft  scale(noop)  n=1000: p50    256.1 us, p95    287.7 us, p99    303.5 us, mean    257.1 us
+data-3node-raft  scale(1->2)  n=1000: p50   9082.4 us, p95  12607.5 us, p99  13934.1 us, mean   9390.8 us
+data-3node-raft  scale(2->1)  n=1000: p50   9670.7 us, p95  13057.7 us, p99  15046.0 us, mean   9957.5 us
 ```
 
 ### Decision
 
-**Acceptable for the control-plane function store.** All three backings separate cleanly beyond run-to-run spread:
+**Acceptable for the control-plane function store under the intent-in-entry rule.** All three backings separate cleanly beyond run-to-run spread at p50:
 
-- **No-op `scale` (periodic autoscaler tick, at most once every few seconds per pool):** skips `dict_cas` when live replicas already match `desired_replicas` and pays only one linearizable `dict_get` (`ReadIndex` on 3-node Raft): **82–86 µs p50** on 1-node (+36–39 µs over memory) and **232–247 µs p50 / 276–321 µs p99** on 3-node Raft (+185–201 µs p50 over memory). Sub-millisecond at p99 is negligible for a multi-second control loop.
-- **Mutating `PATCH` (durable `dict_cas`):** **3.7–4.0 ms p50** on 1-node and **4.6–5.7 ms p50 / 8.3–8.9 ms p99** on 3-node Raft, dominated by `fdatasync` on this virtualized disk rather than Raft overhead (~0.6–2.0 ms additional for 3-node replication). Under 10 ms at p99 is acceptable for infrequent CRUD and scaling mutations.
-- **Not measured here:** cross-AZ network RTT between API fronts and data nodes or between Raft peers, bare-metal NVMe `fdatasync`, TLS/mTLS overhead, and multi-client CAS contention on the same function key.
+- **No-op `scale` (periodic autoscaler tick when `active == desired`):** skips `dict_cas` and pays only one linearizable `dict_get` (`ReadIndex` on 3-node Raft): **82–90 µs p50** on 1-node and **226–256 µs p50 / 280–304 µs p99** on 3-node Raft.
+- **Single-CAS `PATCH`:** **4.0–4.5 ms p50** on 1-node and **5.4–6.7 ms p50 / 10.7–11.1 ms p99** on 3-node Raft, dominated by virtualized `fdatasync`.
+- **Two-CAS `scale(1->2)` and `scale(2->1)` (intent persisted before log/worker side effects):** **6.6–7.1 ms p50** (`1->2`) and **7.4–7.7 ms p50** (`2->1`) on 1-node; **9.1–9.8 ms p50** (`1->2`) and **9.7–11.0 ms p50** (`2->1`) on 3-node Raft (~1.5–1.8× single-CAS `PATCH` at p50, with p99 spikes up to 40.0 ms on Run 2 under shared-host load 14.89–26.30). Paying ~3.5–4.5 ms extra at p50 per replica start/stop is negligible against sandbox cold-start and multi-second autoscaler ticks, and eliminates orphan/mis-attachment hazards across crashes and delete+recreate races.
+- **Not measured here:** cross-AZ network RTT between API fronts and data nodes or between Raft peers, bare-metal NVMe `fdatasync`, TLS/mTLS overhead, real warden spawn/shutdown latency, and multi-client CAS contention on the same function key.
 
