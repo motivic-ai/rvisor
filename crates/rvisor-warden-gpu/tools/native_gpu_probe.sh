@@ -288,6 +288,8 @@ else
     run "ckpt api 256 MiB" 120 "$WORK/ckpt" api 256
     run "ckpt api 2048 MiB" 180 "$WORK/ckpt" api 2048
     run "ckpt uvm (expect refusal)" 120 "$WORK/ckpt" uvm
+    run "ckpt uvm, lock and unlock only" 120 "$WORK/ckpt" uvm lock
+    run "ckpt maps" 120 "$WORK/ckpt" maps
     run "ckpt custom 256 MiB" 150 "$WORK/ckpt" custom 256
     run "ckpt custom 256 MiB, target frozen during copies" 150 "$WORK/ckpt" custom 256 freeze
 fi

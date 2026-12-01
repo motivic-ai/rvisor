@@ -8,7 +8,10 @@
 //   ckpt symbols                 driver version and checkpoint symbol presence
 //   ckpt hold [MiB]              allocate, print "READY pid=N", verify on a stdin line
 //   ckpt api [MiB]               lock / checkpoint / restore / unlock on a forked child
-//   ckpt uvm                     the same with cuMemAllocManaged memory in the child
+//   ckpt uvm [lock]              the same with cuMemAllocManaged memory in the child;
+//                                with "lock", lock and unlock only (no checkpoint attempt)
+//   ckpt maps                    /dev/nvidia* mappings of a child without and with managed
+//                                memory, as /proc/<pid>/maps shows them
 //   ckpt custom [MiB] [freeze]   Custom Storage checkpoint+restore (CUDA 13.4+ headers);
 //                                with "freeze", SIGSTOP the child during each copy
 //
@@ -224,7 +227,7 @@ static void finish(struct child *c) {
     close(c->sock);
 }
 
-static int api(size_t mib, int managed) {
+static int api(size_t mib, int managed, int lock_only) {
     struct child c;
     if (!spawn(&c, mib, managed)) return 1;
     if (!load()) {
@@ -250,10 +253,12 @@ static int api(size_t mib, int managed) {
     }
     CUcheckpointCheckpointArgs ca;
     memset(&ca, 0, sizeof ca);
-    t0 = now_ms();
-    CUresult ckpt = report("cuCheckpointProcessCheckpoint",
-                           p_cuCheckpointProcessCheckpoint(c.pid, &ca), t0);
-    printf("  state: %s\n", state(c.pid));
+    CUresult ckpt = CUDA_ERROR_UNKNOWN;
+    if (!lock_only) {
+        t0 = now_ms();
+        ckpt = report("cuCheckpointProcessCheckpoint", p_cuCheckpointProcessCheckpoint(c.pid, &ca), t0);
+        printf("  state: %s\n", state(c.pid));
+    }
     if (ckpt == CUDA_SUCCESS) {
         t0 = now_ms();
         report("cuCheckpointProcessRestore", p_cuCheckpointProcessRestore(c.pid, NULL), t0);
@@ -266,6 +271,33 @@ static int api(size_t mib, int managed) {
         printf("  lock->unlock pause: %.2f ms\n", now_ms() - pause0);
     }
     finish(&c);
+    return 0;
+}
+
+// Counts and sizes only: addresses are not printed.
+static void maps_of(struct child *c, const char *label) {
+    char path[64], line[512];
+    snprintf(path, sizeof path, "/proc/%d/maps", c->pid);
+    FILE *f = fopen(path, "r");
+    unsigned long uvm_n = 0, uvm_kib = 0, other_n = 0, other_kib = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        if (!strstr(line, "/dev/nvidia") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+        if (strstr(line, "/dev/nvidia-uvm")) uvm_n++, uvm_kib += (hi - lo) >> 10;
+        else other_n++, other_kib += (hi - lo) >> 10;
+    }
+    if (f) fclose(f);
+    printf("  %s: /dev/nvidia-uvm mappings=%lu (%lu KiB), other /dev/nvidia* mappings=%lu (%lu KiB)\n",
+           label, uvm_n, uvm_kib, other_n, other_kib);
+}
+
+static int maps(void) {
+    for (int managed = 0; managed < 2; managed++) {
+        struct child c;
+        if (!spawn(&c, 64, managed)) return 1;
+        maps_of(&c, managed ? "device + managed memory" : "device memory only");
+        finish(&c);
+    }
     return 0;
 }
 
@@ -393,7 +425,9 @@ static int custom(size_t mib, int frz) {
         finish(&c);
         return 1;
     }
-    for (unsigned i = 0; i < info->deviceCount; i++)
+    // The driver owns info and may free it in cuCheckpointOperationComplete.
+    unsigned ndev = info->deviceCount;
+    for (unsigned i = 0; i < ndev; i++)
         printf("  device %u: %zu bytes to copy\n", i, (size_t)info->perDeviceData[i].size);
     if (frz) freeze(c.pid);
     struct job ck = {.info = info, .host = host, .restore = 0, .where = "start"};
@@ -409,7 +443,7 @@ static int custom(size_t mib, int frz) {
     t0 = now_ms();
     r = report("cuCheckpointProcessRestore(custom)", p_cuCheckpointProcessRestore(c.pid, &ra), t0);
     printf("  state: %s\n", state(c.pid));
-    if (r || !rinfo || rinfo->deviceCount != info->deviceCount) {
+    if (r || !rinfo || rinfo->deviceCount != ndev) {
         finish(&c);
         _exit(1);
     }
@@ -423,7 +457,7 @@ static int custom(size_t mib, int frz) {
     report("cuCheckpointProcessUnlock", p_cuCheckpointProcessUnlock(c.pid, NULL), t0);
     printf("  state: %s\n", state(c.pid));
     printf("  lock->unlock pause: %.2f ms\n", now_ms() - pause0);
-    for (unsigned i = 0; i < info->deviceCount; i++) cuMemFreeHost(host[i]);
+    for (unsigned i = 0; i < ndev; i++) cuMemFreeHost(host[i]);
     finish(&c);
     return 0;
 }
@@ -445,9 +479,10 @@ int main(int argc, char **argv) {
     size_t mib = argc > 2 ? strtoul(argv[2], NULL, 10) : 256;
     if (!strcmp(mode, "symbols")) return symbols();
     if (!strcmp(mode, "hold")) return hold_main(mib);
-    if (!strcmp(mode, "api")) return api(mib, 0);
-    if (!strcmp(mode, "uvm")) return api(64, 1);
+    if (!strcmp(mode, "api")) return api(mib, 0, 0);
+    if (!strcmp(mode, "uvm")) return api(64, 1, argc > 2 && !strcmp(argv[2], "lock"));
+    if (!strcmp(mode, "maps")) return maps();
     if (!strcmp(mode, "custom")) return custom(mib, argc > 3 && !strcmp(argv[3], "freeze"));
-    fprintf(stderr, "usage: ckpt symbols|hold [MiB]|api [MiB]|uvm|custom [MiB] [freeze]\n");
+    fprintf(stderr, "usage: ckpt symbols|hold [MiB]|api [MiB]|uvm [lock]|maps|custom [MiB] [freeze]\n");
     return 2;
 }
