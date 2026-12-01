@@ -19,6 +19,7 @@ mod backend;
 mod console;
 pub mod constraints;
 pub mod cron;
+mod cursor;
 pub mod directory;
 pub mod functions;
 mod http;
