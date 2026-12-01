@@ -99,6 +99,7 @@ from .errors import (
     LockTakenError,
     NotFoundError,
     NotLeaderError,
+    RevisionConflictError,
     RingLaggedError,
     RvisorError,
     TimeoutError,
@@ -118,6 +119,7 @@ from .types import (
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
+    DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
     ExecResult,
     ExitReason,
@@ -128,6 +130,12 @@ from .types import (
     FrontendSandboxesSummary,
     FrontendWorkersResponse,
     FrontendWorkersSummary,
+    FunctionPool,
+    FunctionPoolList,
+    FunctionQueueSample,
+    FunctionRevision,
+    FunctionRevisionStatus,
+    FunctionStatus,
     GpuConstraint,
     GuestArch,
     GuestOs,
@@ -139,9 +147,11 @@ from .types import (
     JobRuntime,
     JobTier,
     PreemptionOutcome,
+    RetireFunctionRevisionResponse,
     RevokedServiceToken,
     SandboxExit,
     SandboxInfo,
+    ScaleFunctionResponse,
     SchedulingConstraints,
     ServiceAuthMode,
     ServiceTokenList,
@@ -1677,6 +1687,15 @@ class _RvisorNamespace:
     StoreCertificateRequest = StoreCertificateRequest
     CertificateMetadata = CertificateMetadata
     CertificateList = CertificateList
+    FunctionPool = FunctionPool
+    FunctionPoolList = FunctionPoolList
+    FunctionRevision = FunctionRevision
+    FunctionQueueSample = FunctionQueueSample
+    FunctionRevisionStatus = FunctionRevisionStatus
+    FunctionStatus = FunctionStatus
+    RetireFunctionRevisionResponse = RetireFunctionRevisionResponse
+    ScaleFunctionResponse = ScaleFunctionResponse
+    DeleteFunctionPoolResponse = DeleteFunctionPoolResponse
 
     # Compute primitives (Issue #210 / #212)
     Function = staticmethod(Function)
@@ -1744,6 +1763,7 @@ class _RvisorNamespace:
     TransportError = TransportError
     ApiError = ApiError
     NotFoundError = NotFoundError
+    RevisionConflictError = RevisionConflictError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
     DataError = DataError

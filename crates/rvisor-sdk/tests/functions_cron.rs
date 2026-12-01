@@ -15,9 +15,10 @@ use std::time::Duration;
 use rvisor_sdk::{
     Client, ClientConfig, CreateCronTriggerRequest, CreateFunctionPoolRequest, CreateTenantRequest,
     CronTrigger, CronTriggerList, DeleteCronTriggerResponse, DeleteFunctionPoolResponse, Error,
-    FunctionPool, FunctionPoolList, JobRuntime, JobTier, MAX_SCALE_WINDOW_MS,
-    UpdateCronTriggerRequest, UpdateFunctionPoolRequest, parse_json, validate_cron_trigger_name,
-    validate_function_name,
+    FunctionPool, FunctionPoolList, FunctionQueueSample, FunctionRevision, FunctionRevisionStatus,
+    FunctionStatus, JobRuntime, JobTier, MAX_SCALE_WINDOW_MS, RetireFunctionRevisionResponse,
+    ScaleFunctionRequest, ScaleFunctionResponse, UpdateCronTriggerRequest,
+    UpdateFunctionPoolRequest, parse_json, validate_cron_trigger_name, validate_function_name,
 };
 
 const ADMIN_KEY: &str = "rvk_sdk_fn_cron_test_admin";
@@ -142,9 +143,18 @@ fn function_and_cron_name_validation_enforces_dns_label_rules() {
 
 #[test]
 fn function_and_cron_json_roundtrips() {
+    let rev1 = FunctionRevision {
+        revision: 1,
+        queue_object_id: 77,
+        image: Some("registry.local/infer:v1".to_owned()),
+        spec_digest: None,
+        created_at_unix_ms: 1_700_000_000_000,
+        current: true,
+    };
     let pool = FunctionPool {
         name: "infer".to_owned(),
         tenant_id: 2,
+        revision: 1,
         image: Some("registry.local/infer:v1".to_owned()),
         spec_digest: None,
         queue_object_id: 77,
@@ -154,6 +164,7 @@ fn function_and_cron_json_roundtrips() {
         tier: JobTier::Spot,
         runtime: JobRuntime::Rvisor,
         target_concurrency: 4,
+        max_concurrency: 8,
         min_replicas: 1,
         max_replicas: 16,
         buffer_replicas: 1,
@@ -163,9 +174,85 @@ fn function_and_cron_json_roundtrips() {
         queue_age_target_ms: Some(250),
         created_at_unix_ms: 1_700_000_000_000,
         updated_at_unix_ms: 1_700_000_001_000,
+        next_revision: Some(2),
+        revisions: Some(vec![rev1]),
+        current: None,
     };
     let pool_rt = FunctionPool::from_json_value(&pool.to_json_value()).unwrap();
     assert_eq!(pool, pool_rt);
+
+    // Unknown future fields are ignored cleanly.
+    let mut with_extra = pool.to_json_value();
+    if let rvisor_sdk::JsonValue::Object(ref mut obj) = with_extra {
+        obj.insert("future_field".into(), rvisor_sdk::JsonValue::from("ok"));
+    }
+    assert_eq!(FunctionPool::from_json_value(&with_extra).unwrap(), pool);
+
+    // Status roundtrip with both None and Some(FunctionQueueSample).
+    let status = FunctionStatus {
+        name: "infer".to_owned(),
+        revisions: vec![
+            FunctionRevisionStatus {
+                revision: 1,
+                current: false,
+                desired: 0,
+                starting: 0,
+                ready: 0,
+                stopping: 0,
+                sample: None,
+            },
+            FunctionRevisionStatus {
+                revision: 2,
+                current: true,
+                desired: 2,
+                starting: 1,
+                ready: 1,
+                stopping: 0,
+                sample: Some(FunctionQueueSample {
+                    queued: 5,
+                    in_flight: 2,
+                    oldest_queued_age_ms: 42,
+                    sampled_at_unix_ms: 1_700_000_005_000,
+                }),
+            },
+        ],
+    };
+    let status_json = status.to_json_value().to_json_string();
+    assert!(status_json.contains(r#""queued":null"#));
+    let status_rt = FunctionStatus::from_json_value(&parse_json(&status_json).unwrap()).unwrap();
+    assert_eq!(status, status_rt);
+
+    // Partial queue sample must fail strictly.
+    let partial = parse_json(
+        r#"{"revision":1,"current":true,"desired":0,"starting":0,"ready":0,"stopping":0,"queued":1,"in_flight":null,"oldest_queued_age_ms":null,"sampled_at_unix_ms":null}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        FunctionRevisionStatus::from_json_value(&partial),
+        Err(Error::Protocol(_))
+    ));
+
+    let retire = RetireFunctionRevisionResponse {
+        deleted: true,
+        name: "infer".to_owned(),
+        revision: 2,
+    };
+    assert_eq!(
+        RetireFunctionRevisionResponse::from_json_value(&retire.to_json_value()).unwrap(),
+        retire
+    );
+
+    let scale_resp = ScaleFunctionResponse {
+        revision: 1,
+        desired: 2,
+        starting: 1,
+        ready: 1,
+        stopping: 0,
+    };
+    assert_eq!(
+        ScaleFunctionResponse::from_json_value(&scale_resp.to_json_value()).unwrap(),
+        scale_resp
+    );
 
     let list = FunctionPoolList {
         functions: vec![pool.clone()],
@@ -180,9 +267,12 @@ fn function_and_cron_json_roundtrips() {
     let del_rt = DeleteFunctionPoolResponse::from_json_value(&del.to_json_value()).unwrap();
     assert_eq!(del, del_rt);
 
-    // Patch serializes explicit null for cleared fields and omits untouched fields.
+    // Patch serializes explicit null for cleared fields, includes max_concurrency & expected_revision,
+    // and omits untouched fields.
     let patch_json = UpdateFunctionPoolRequest::new()
         .with_min_replicas(2)
+        .with_max_concurrency(8)
+        .with_expected_revision(2)
         .clear_queue_age_target_ms()
         .clear_spec_digest()
         .to_json_value()
@@ -190,6 +280,14 @@ fn function_and_cron_json_roundtrips() {
         .to_json_string();
     let parsed = parse_json(&patch_json).unwrap();
     assert_eq!(parsed.get("min_replicas").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(
+        parsed.get("max_concurrency").and_then(|v| v.as_u64()),
+        Some(8)
+    );
+    assert_eq!(
+        parsed.get("expected_revision").and_then(|v| v.as_u64()),
+        Some(2)
+    );
     assert!(parsed.get("queue_age_target_ms").unwrap().is_null());
     assert!(parsed.get("spec_digest").unwrap().is_null());
     assert!(parsed.get("image").is_none());
@@ -257,6 +355,13 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
             .with_target_concurrency(0),
         CreateFunctionPoolRequest::new("infer", 1)
             .with_image("img")
+            .with_max_concurrency(0),
+        CreateFunctionPoolRequest::new("infer", 1)
+            .with_image("img")
+            .with_target_concurrency(4)
+            .with_max_concurrency(2),
+        CreateFunctionPoolRequest::new("infer", 1)
+            .with_image("img")
             .with_min_replicas(10)
             .with_max_replicas(5),
         CreateFunctionPoolRequest::new("infer", 1)
@@ -278,10 +383,22 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
         ));
     }
 
-    // Bad path segments on get/update/delete.
+    // Bad path segments on get/status/rollback/retire/delete.
     for bad_seg in ["", "..", "a/b", "a?b", "a b"] {
         assert!(matches!(
             client.get_function(bad_seg, None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.get_function_status(bad_seg, None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.rollback_function(bad_seg, 1, None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.retire_function_revision(bad_seg, 1, None),
             Err(Error::InvalidInput(_))
         ));
         assert!(matches!(
@@ -297,6 +414,46 @@ fn client_side_validation_rejects_invalid_function_and_cron_inputs() {
             Err(Error::InvalidInput(_))
         ));
     }
+
+    // Revision 0 and invalid scale/update inputs.
+    assert!(matches!(
+        client.rollback_function("infer", 0, None),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.retire_function_revision("infer", 0, None),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.update_function(
+            "infer",
+            &UpdateFunctionPoolRequest::new()
+                .with_target_concurrency(4)
+                .with_max_concurrency(2),
+            None,
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    let sample = FunctionQueueSample {
+        queued: 1,
+        in_flight: 0,
+        oldest_queued_age_ms: 10,
+        sampled_at_unix_ms: 100,
+    };
+    assert!(matches!(
+        client.scale_internal_function(&ScaleFunctionRequest::new(
+            1,
+            "infer",
+            0,
+            1,
+            sample.clone()
+        )),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.scale_internal_function(&ScaleFunctionRequest::new(1, "BAD", 1, 1, sample)),
+        Err(Error::InvalidInput(_))
+    ));
 
     // Cron create validations.
     for bad in [
@@ -397,16 +554,68 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     // Tenant A creates "infer" with defaults.
     let created = tenant_a
         .create_function(
-            &CreateFunctionPoolRequest::new("infer", 77).with_image("registry.local/infer:v1"),
+            &CreateFunctionPoolRequest::new("infer", 77)
+                .with_image("registry.local/infer:v1")
+                .with_target_concurrency(2)
+                .with_max_concurrency(6),
         )
         .expect("create function");
     assert_eq!(created.name, "infer");
     assert_eq!(created.tenant_id, 10);
+    assert_eq!(created.revision, 1);
+    assert_eq!(created.next_revision, Some(2));
     assert_eq!(created.queue_object_id, 77);
     assert_eq!(created.tier, JobTier::Spot);
     assert_eq!(created.runtime, JobRuntime::Rvisor);
+    assert_eq!(created.target_concurrency, 2);
+    assert_eq!(created.max_concurrency, 6);
     assert_eq!(created.min_replicas, 0);
     assert_eq!(created.max_replicas, 16);
+    assert_eq!(created.revisions.as_ref().unwrap().len(), 1);
+    assert!(created.revisions.as_ref().unwrap()[0].current);
+
+    // Status initially reports sample = None.
+    let status0 = tenant_a.get_function_status("infer", None).expect("status");
+    assert_eq!(status0.name, "infer");
+    assert_eq!(status0.revisions.len(), 1);
+    assert_eq!(status0.revisions[0].revision, 1);
+    assert!(status0.revisions[0].current);
+    assert_eq!(status0.revisions[0].sample, None);
+
+    // Non-admin /v1/internal/functions/scale -> 403.
+    let sample = FunctionQueueSample {
+        queued: 3,
+        in_flight: 1,
+        oldest_queued_age_ms: 25,
+        sampled_at_unix_ms: 1_700_000_005_000,
+    };
+    assert_eq!(
+        tenant_a
+            .scale_internal_function(&ScaleFunctionRequest::new(
+                10,
+                "infer",
+                1,
+                0,
+                sample.clone()
+            ))
+            .unwrap_err()
+            .status_code(),
+        Some(403)
+    );
+    // Admin /v1/internal/functions/scale with desired=0 records the queue sample.
+    let scaled = admin
+        .scale_internal_function(&ScaleFunctionRequest::new(
+            10,
+            "infer",
+            1,
+            0,
+            sample.clone(),
+        ))
+        .expect("admin scale");
+    assert_eq!(scaled.revision, 1);
+    assert_eq!(scaled.desired, 0);
+    let status1 = tenant_a.get_function_status("infer", None).unwrap();
+    assert_eq!(status1.revisions[0].sample, Some(sample));
 
     // Duplicate -> 409.
     assert_eq!(
@@ -464,7 +673,46 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
     let t10_list = admin.list_functions(Some(10)).unwrap();
     assert_eq!(t10_list.functions.len(), 2);
 
-    // PATCH updates fields and clears queue_age_target_ms.
+    // PATCH with wrong expected_revision -> Error::RevisionConflict with next_revision = Some(2).
+    let conflict = tenant_a
+        .update_function(
+            "infer",
+            &UpdateFunctionPoolRequest::new()
+                .with_image("registry.local/infer:v2")
+                .with_queue_object_id(79)
+                .with_expected_revision(9),
+            None,
+        )
+        .unwrap_err();
+    assert!(conflict.is_revision_conflict());
+    assert_eq!(conflict.status_code(), Some(409));
+    assert!(matches!(
+        conflict,
+        Error::RevisionConflict {
+            next_revision: Some(2),
+            ..
+        }
+    ));
+
+    // Scaling-only PATCH with expected_revision -> RevisionConflict with next_revision = None.
+    let scaling_conflict = tenant_a
+        .update_function(
+            "infer",
+            &UpdateFunctionPoolRequest::new()
+                .with_min_replicas(1)
+                .with_expected_revision(2),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        scaling_conflict,
+        Error::RevisionConflict {
+            next_revision: None,
+            ..
+        }
+    ));
+
+    // PATCH updates fields, creates revision 2 with matching expected_revision, and clears queue_age_target_ms.
     let patched = tenant_a
         .update_function(
             "infer",
@@ -472,26 +720,62 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
                 .with_image("registry.local/infer:v2")
                 .with_queue_object_id(79)
                 .with_tier(JobTier::OnDemand)
+                .with_max_concurrency(10)
                 .with_min_replicas(2)
                 .with_max_replicas(32)
-                .with_queue_age_target_ms(250),
+                .with_queue_age_target_ms(250)
+                .with_expected_revision(2),
             None,
         )
         .unwrap();
+    assert_eq!(patched.revision, 2);
+    assert_eq!(patched.next_revision, Some(3));
     assert_eq!(patched.image.as_deref(), Some("registry.local/infer:v2"));
     assert_eq!(patched.tier, JobTier::OnDemand);
+    assert_eq!(patched.max_concurrency, 10);
     assert_eq!(patched.min_replicas, 2);
     assert_eq!(patched.max_replicas, 32);
     assert_eq!(patched.queue_age_target_ms, Some(250));
+    assert_eq!(patched.revisions.as_ref().unwrap().len(), 2);
 
+    // Internal discovery now reports both retained revisions for tenant 10 "infer" with `current`.
+    let internal_after_v2 = admin.list_internal_functions().unwrap();
+    let infer_rows: Vec<_> = internal_after_v2
+        .functions
+        .iter()
+        .filter(|f| f.tenant_id == 10 && f.name == "infer")
+        .collect();
+    assert_eq!(infer_rows.len(), 2);
+    let rev1_row = infer_rows.iter().find(|f| f.revision == 1).unwrap();
+    let rev2_row = infer_rows.iter().find(|f| f.revision == 2).unwrap();
+    assert_eq!(rev1_row.current, Some(false));
+    assert_eq!(rev1_row.min_replicas, 0);
+    assert_eq!(rev2_row.current, Some(true));
+
+    // Drop min_replicas back to 0 so rollback doesn't try to spawn replicas without spec_digest.
     let cleared = tenant_a
         .update_function(
             "infer",
-            &UpdateFunctionPoolRequest::new().clear_queue_age_target_ms(),
+            &UpdateFunctionPoolRequest::new()
+                .with_min_replicas(0)
+                .clear_queue_age_target_ms(),
             None,
         )
         .unwrap();
     assert_eq!(cleared.queue_age_target_ms, None);
+
+    // Roll back to revision 1, then retire non-current revision 2.
+    let rolled = tenant_a.rollback_function("infer", 1, None).unwrap();
+    assert_eq!(rolled.revision, 1);
+    assert_eq!(rolled.next_revision, Some(3));
+    assert_eq!(rolled.queue_object_id, 77);
+
+    let retired = tenant_a.retire_function_revision("infer", 2, None).unwrap();
+    assert!(retired.deleted);
+    assert_eq!(retired.name, "infer");
+    assert_eq!(retired.revision, 2);
+    let after_retire = tenant_a.get_function("infer", None).unwrap();
+    assert_eq!(after_retire.revisions.as_ref().unwrap().len(), 1);
 
     // Server-side 400 when PATCH violates min_replicas > max_replicas against stored record.
     assert_eq!(

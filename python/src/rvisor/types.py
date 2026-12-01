@@ -1969,12 +1969,246 @@ def validate_cron_trigger_name(name: str) -> str:
     return name
 
 
+def _strict_nonneg_int(data: Mapping[str, Any], key: str, *, non_zero: bool = False) -> int:
+    val = data.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"missing or invalid integer field {key!r}")
+    if non_zero and val == 0:
+        raise ValueError(f"field {key!r} must be >= 1")
+    return val
+
+
+def _strict_u32(data: Mapping[str, Any], key: str) -> int:
+    val = _strict_nonneg_int(data, key)
+    if val > _U32_MAX:
+        raise ValueError(f"field {key!r} value {val} exceeds u32 range")
+    return val
+
+
+def _strict_bool(data: Mapping[str, Any], key: str) -> bool:
+    val = data.get(key)
+    if not isinstance(val, bool):
+        raise ValueError(f"missing or invalid boolean field {key!r}")
+    return val
+
+
+@dataclass(frozen=True)
+class FunctionRevision:
+    """Metadata for one retained revision of a function pool."""
+
+    revision: int
+    queue_object_id: int
+    current: bool
+    image: str | None = None
+    spec_digest: str | None = None
+    created_at_unix_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FunctionRevision:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function revision")
+        revision = _strict_nonneg_int(data, "revision", non_zero=True)
+        queue_object_id = _strict_nonneg_int(data, "queue_object_id")
+        current = _strict_bool(data, "current")
+        created_raw = data.get("created_at_unix_ms")
+        if created_raw is None:
+            created_at_unix_ms = 0
+        elif isinstance(created_raw, bool) or not isinstance(created_raw, int) or created_raw < 0:
+            raise ValueError("invalid 'created_at_unix_ms' in function revision")
+        else:
+            created_at_unix_ms = created_raw
+        return cls(
+            revision=revision,
+            queue_object_id=queue_object_id,
+            current=current,
+            image=_opt_str(data, "image"),
+            spec_digest=_opt_str(data, "spec_digest"),
+            created_at_unix_ms=created_at_unix_ms,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "revision": self.revision,
+            "queue_object_id": self.queue_object_id,
+            "created_at_unix_ms": self.created_at_unix_ms,
+            "current": self.current,
+        }
+        if self.image is not None:
+            out["image"] = self.image
+        if self.spec_digest is not None:
+            out["spec_digest"] = self.spec_digest
+        return out
+
+
+@dataclass(frozen=True)
+class FunctionQueueSample:
+    """Last queue sample posted for a function revision."""
+
+    queued: int
+    in_flight: int
+    oldest_queued_age_ms: int
+    sampled_at_unix_ms: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FunctionQueueSample:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function queue sample")
+        return cls(
+            queued=_strict_nonneg_int(data, "queued"),
+            in_flight=_strict_nonneg_int(data, "in_flight"),
+            oldest_queued_age_ms=_strict_nonneg_int(data, "oldest_queued_age_ms"),
+            sampled_at_unix_ms=_strict_nonneg_int(data, "sampled_at_unix_ms"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "queued": self.queued,
+            "in_flight": self.in_flight,
+            "oldest_queued_age_ms": self.oldest_queued_age_ms,
+            "sampled_at_unix_ms": self.sampled_at_unix_ms,
+        }
+
+
+@dataclass(frozen=True)
+class FunctionRevisionStatus:
+    """Per-revision replica counts and last queue sample from `GET /v1/functions/<name>/status`."""
+
+    revision: int
+    current: bool
+    desired: int
+    starting: int
+    ready: int
+    stopping: int
+    sample: FunctionQueueSample | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FunctionRevisionStatus:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function revision status")
+        sample_keys = ("queued", "in_flight", "oldest_queued_age_ms", "sampled_at_unix_ms")
+        present = [data.get(k) is not None for k in sample_keys]
+        if any(present):
+            if not all(present):
+                raise ValueError("function revision status has partial queue sample fields")
+            sample: FunctionQueueSample | None = FunctionQueueSample.from_dict(data)
+        else:
+            sample = None
+        return cls(
+            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+            current=_strict_bool(data, "current"),
+            desired=_strict_u32(data, "desired"),
+            starting=_strict_u32(data, "starting"),
+            ready=_strict_u32(data, "ready"),
+            stopping=_strict_u32(data, "stopping"),
+            sample=sample,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "revision": self.revision,
+            "current": self.current,
+            "desired": self.desired,
+            "starting": self.starting,
+            "ready": self.ready,
+            "stopping": self.stopping,
+        }
+        if self.sample is not None:
+            out.update(self.sample.to_dict())
+        else:
+            out["queued"] = None
+            out["in_flight"] = None
+            out["oldest_queued_age_ms"] = None
+            out["sampled_at_unix_ms"] = None
+        return out
+
+
+@dataclass(frozen=True)
+class FunctionStatus:
+    """Response from `GET /v1/functions/<name>/status`."""
+
+    name: str
+    revisions: tuple[FunctionRevisionStatus, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FunctionStatus:
+        name = _opt_str(data, "name")
+        raw_revs = data.get("revisions")
+        if not name or not isinstance(raw_revs, list):
+            raise ValueError("function status response missing 'name' or 'revisions' array")
+        return cls(
+            name=name,
+            revisions=tuple(FunctionRevisionStatus.from_dict(item) for item in raw_revs),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "revisions": [rev.to_dict() for rev in self.revisions],
+        }
+
+
+@dataclass(frozen=True)
+class RetireFunctionRevisionResponse:
+    """Response from `DELETE /v1/functions/<name>/revisions/<revision>`."""
+
+    deleted: bool
+    name: str
+    revision: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RetireFunctionRevisionResponse:
+        name = _opt_str(data, "name")
+        if not name:
+            raise ValueError("retire function revision response missing 'name'")
+        return cls(
+            deleted=bool(_opt_bool(data, "deleted")),
+            name=name,
+            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"deleted": self.deleted, "name": self.name, "revision": self.revision}
+
+
+@dataclass(frozen=True)
+class ScaleFunctionResponse:
+    """Response from `POST /v1/internal/functions/scale`."""
+
+    revision: int
+    desired: int
+    starting: int
+    ready: int
+    stopping: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ScaleFunctionResponse:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for scale function response")
+        return cls(
+            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+            desired=_strict_u32(data, "desired"),
+            starting=_strict_u32(data, "starting"),
+            ready=_strict_u32(data, "ready"),
+            stopping=_strict_u32(data, "stopping"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "revision": self.revision,
+            "desired": self.desired,
+            "starting": self.starting,
+            "ready": self.ready,
+            "stopping": self.stopping,
+        }
+
+
 @dataclass(frozen=True)
 class FunctionPool:
     """Function pool record returned by `/v1/functions*` and `/v1/internal/functions`."""
 
     name: str
     tenant_id: int
+    revision: int
     image: str | None
     spec_digest: str | None
     queue_object_id: int
@@ -1984,6 +2218,7 @@ class FunctionPool:
     tier: JobTier
     runtime: JobRuntime
     target_concurrency: int
+    max_concurrency: int
     min_replicas: int
     max_replicas: int
     buffer_replicas: int
@@ -1993,11 +2228,15 @@ class FunctionPool:
     queue_age_target_ms: int | None = None
     created_at_unix_ms: int = 0
     updated_at_unix_ms: int = 0
+    next_revision: int | None = None
+    revisions: tuple[FunctionRevision, ...] | None = None
+    current: bool | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionPool:
         name = _opt_str(data, "name")
         tenant_id = _opt_int(data, "tenant_id")
+        revision = _strict_nonneg_int(data, "revision", non_zero=True)
         queue_object_id = _opt_int(data, "queue_object_id")
         shape_class = _opt_int(data, "shape_class")
         cpu_millis = _opt_int(data, "cpu_millis")
@@ -2005,6 +2244,9 @@ class FunctionPool:
         tier_raw = _opt_str(data, "tier")
         runtime_raw = _opt_str(data, "runtime")
         target_concurrency = _opt_int(data, "target_concurrency")
+        max_concurrency = _strict_u32(data, "max_concurrency")
+        if max_concurrency == 0:
+            raise ValueError("function pool 'max_concurrency' must be >= 1")
         min_replicas = _opt_int(data, "min_replicas")
         max_replicas = _opt_int(data, "max_replicas")
         buffer_replicas = _opt_int(data, "buffer_replicas")
@@ -2029,9 +2271,22 @@ class FunctionPool:
             or stale_after_ms is None
         ):
             raise ValueError("function pool response missing required fields")
+        next_revision: int | None = None
+        if data.get("next_revision") is not None:
+            next_revision = _strict_nonneg_int(data, "next_revision", non_zero=True)
+        revisions: tuple[FunctionRevision, ...] | None = None
+        if data.get("revisions") is not None:
+            raw_revs = data["revisions"]
+            if not isinstance(raw_revs, list):
+                raise ValueError("function pool 'revisions' must be an array")
+            revisions = tuple(FunctionRevision.from_dict(item) for item in raw_revs)
+        current: bool | None = None
+        if data.get("current") is not None:
+            current = _strict_bool(data, "current")
         return cls(
             name=name,
             tenant_id=tenant_id,
+            revision=revision,
             image=_opt_str(data, "image"),
             spec_digest=_opt_str(data, "spec_digest"),
             queue_object_id=queue_object_id,
@@ -2041,6 +2296,7 @@ class FunctionPool:
             tier=JobTier.coerce(tier_raw),
             runtime=JobRuntime.coerce(runtime_raw),
             target_concurrency=target_concurrency,
+            max_concurrency=max_concurrency,
             min_replicas=min_replicas,
             max_replicas=max_replicas,
             buffer_replicas=buffer_replicas,
@@ -2050,12 +2306,16 @@ class FunctionPool:
             queue_age_target_ms=_opt_int(data, "queue_age_target_ms"),
             created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
             updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+            next_revision=next_revision,
+            revisions=revisions,
+            current=current,
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "name": self.name,
             "tenant_id": self.tenant_id,
+            "revision": self.revision,
             "queue_object_id": self.queue_object_id,
             "shape_class": self.shape_class,
             "cpu_millis": self.cpu_millis,
@@ -2063,6 +2323,7 @@ class FunctionPool:
             "tier": self.tier.value,
             "runtime": self.runtime.value,
             "target_concurrency": self.target_concurrency,
+            "max_concurrency": self.max_concurrency,
             "min_replicas": self.min_replicas,
             "max_replicas": self.max_replicas,
             "buffer_replicas": self.buffer_replicas,
@@ -2078,6 +2339,12 @@ class FunctionPool:
             out["spec_digest"] = self.spec_digest
         if self.queue_age_target_ms is not None:
             out["queue_age_target_ms"] = self.queue_age_target_ms
+        if self.next_revision is not None:
+            out["next_revision"] = self.next_revision
+        if self.revisions is not None:
+            out["revisions"] = [rev.to_dict() for rev in self.revisions]
+        if self.current is not None:
+            out["current"] = self.current
         return out
 
 

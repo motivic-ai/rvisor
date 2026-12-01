@@ -119,8 +119,14 @@ class E2EComputeApiTests(unittest.TestCase):
             )
             by_name = {r.name: r for r in results}
             self.assertIn("functions_control_plane_crud", by_name)
+            self.assertIn("function_revisions_scale_status_and_conflict", by_name)
             self.assertIn("cron_triggers_control_plane_crud", by_name)
             self.assertEqual(by_name["functions_control_plane_crud"].status, "pass", by_name["functions_control_plane_crud"])
+            self.assertEqual(
+                by_name["function_revisions_scale_status_and_conflict"].status,
+                "pass",
+                by_name["function_revisions_scale_status_and_conflict"],
+            )
             self.assertEqual(by_name["cron_triggers_control_plane_crud"].status, "pass", by_name["cron_triggers_control_plane_crud"])
             self.assertIn("internal=ok", by_name["functions_control_plane_crud"].detail)
             self.assertIn("internal=ok", by_name["cron_triggers_control_plane_crud"].detail)
@@ -138,6 +144,7 @@ class E2EComputeApiTests(unittest.TestCase):
                 for r in self._run_with_env(api_url=srv.url, data_url=None, strict=False)
             }
             self.assertEqual(non_strict["functions_control_plane_crud"].status, "skip")
+            self.assertEqual(non_strict["function_revisions_scale_status_and_conflict"].status, "skip")
             self.assertEqual(non_strict["cron_triggers_control_plane_crud"].status, "skip")
             self.assertEqual(non_strict["version_endpoint_and_binary_version_header"].status, "skip")
             self.assertEqual(non_strict["sandbox_constraints_and_attach_ticket"].status, "skip")
@@ -149,6 +156,7 @@ class E2EComputeApiTests(unittest.TestCase):
                 for r in self._run_with_env(api_url=srv.url, data_url=None, strict=True)
             }
             self.assertEqual(strict["functions_control_plane_crud"].status, "fail")
+            self.assertEqual(strict["function_revisions_scale_status_and_conflict"].status, "fail")
             self.assertEqual(strict["cron_triggers_control_plane_crud"].status, "fail")
             self.assertEqual(strict["version_endpoint_and_binary_version_header"].status, "fail")
             self.assertEqual(strict["sandbox_constraints_and_attach_ticket"].status, "fail")

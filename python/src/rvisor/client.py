@@ -14,6 +14,7 @@ from .errors import (
     ApiError,
     ConfigurationError,
     NotFoundError,
+    RevisionConflictError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
     UnsupportedOperationError,
@@ -46,6 +47,8 @@ from .types import (
     FrontendWorkersResponse,
     FunctionPool,
     FunctionPoolList,
+    FunctionQueueSample,
+    FunctionStatus,
     GpuConstraint,
     GuestArch,
     GuestOs,
@@ -62,8 +65,10 @@ from .types import (
     MIN_DISK_MIB,
     MIN_RAM_MIB,
     PreemptionOutcome,
+    RetireFunctionRevisionResponse,
     RevokedServiceToken,
     SandboxInfo,
+    ScaleFunctionResponse,
     SchedulingConstraints,
     ServiceAuthMode,
     ServiceTokenList,
@@ -333,15 +338,43 @@ class Client(WorkflowsMixin):
                 raise TransportError(f"invalid JSON in HTTP {resp.status} response: {exc}") from exc
         return None
 
+    @staticmethod
+    def _extract_conflict_next_revision(
+        payload: Mapping[str, Any] | None,
+        message: str,
+    ) -> int | None:
+        if payload is not None:
+            for key in ("next_revision", "actual_revision", "revision"):
+                val = payload.get(key)
+                if not isinstance(val, bool) and isinstance(val, int) and val >= 1:
+                    return val
+        marker = "next revision is "
+        idx = message.find(marker)
+        if idx != -1:
+            rest = message[idx + len(marker) :]
+            digits = []
+            for ch in rest:
+                if ch.isdigit():
+                    digits.append(ch)
+                else:
+                    break
+            if digits:
+                parsed = int("".join(digits))
+                if parsed >= 1:
+                    return parsed
+        return None
+
     @classmethod
     def _raise_api_error(cls, resp: RawHttpResponse) -> None:
         raw_text = cls._decode_text(resp).strip()
         code: str | None = None
         message = raw_text or resp.reason
+        payload_dict: dict[str, Any] | None = None
         if raw_text.startswith("{"):
             try:
                 payload = json.loads(raw_text)
                 if isinstance(payload, dict):
+                    payload_dict = payload
                     if isinstance(payload.get("error"), str):
                         code = payload["error"]
                     elif isinstance(payload.get("code"), str):
@@ -361,6 +394,15 @@ class Client(WorkflowsMixin):
 
         if resp.status == 404:
             raise NotFoundError(resp.status, message, code=code, body=raw_text)
+        if resp.status == 409 and code == "revision_conflict":
+            next_rev = cls._extract_conflict_next_revision(payload_dict, message)
+            raise RevisionConflictError(
+                resp.status,
+                message,
+                code=code,
+                body=raw_text,
+                next_revision=next_rev,
+            )
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
         raise ApiError(resp.status, message, code=code, body=raw_text)
@@ -1584,6 +1626,7 @@ class Client(WorkflowsMixin):
         tier: str | JobTier | None = None,
         runtime: str | JobRuntime | None = None,
         target_concurrency: int | None = None,
+        max_concurrency: int | None = None,
         min_replicas: int | None = None,
         max_replicas: int | None = None,
         buffer_replicas: int | None = None,
@@ -1625,6 +1668,16 @@ class Client(WorkflowsMixin):
             payload["target_concurrency"] = self._validate_u32(
                 target_concurrency, "target_concurrency", non_zero=True
             )
+        if max_concurrency is not None:
+            payload["max_concurrency"] = self._validate_u32(
+                max_concurrency, "max_concurrency", non_zero=True
+            )
+        if (
+            target_concurrency is not None
+            and max_concurrency is not None
+            and payload["max_concurrency"] < payload["target_concurrency"]
+        ):
+            raise ValueError("max_concurrency must be >= target_concurrency")
         if min_replicas is not None:
             payload["min_replicas"] = self._validate_u32(min_replicas, "min_replicas")
         if max_replicas is not None:
@@ -1689,6 +1742,16 @@ class Client(WorkflowsMixin):
             raise TransportError("expected JSON object from GET /v1/functions/<name>")
         return FunctionPool.from_dict(parsed)
 
+    def get_function_status(self, name: str, *, tenant_id: int | None = None) -> FunctionStatus:
+        """Fetch per-revision replica counts and last queue sample (`GET /v1/functions/<name>/status`)."""
+        seg = validate_path_segment(name, "name")
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/status", tenant_id)
+        resp = self._request("GET", path)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/functions/<name>/status")
+        return FunctionStatus.from_dict(parsed)
+
     def update_function(
         self,
         name: str,
@@ -1696,11 +1759,13 @@ class Client(WorkflowsMixin):
         image: str | None = _UNSET,
         spec_digest: str | None = _UNSET,
         queue_object_id: int | None = None,
+        expected_revision: int | None = None,
         shape_class: int | None = None,
         cpu_millis: int | None = None,
         memory_mib: int | None = None,
         tier: str | JobTier | None = None,
         target_concurrency: int | None = None,
+        max_concurrency: int | None = None,
         min_replicas: int | None = None,
         max_replicas: int | None = None,
         buffer_replicas: int | None = None,
@@ -1713,7 +1778,8 @@ class Client(WorkflowsMixin):
         """Atomically patch a function pool (`PATCH /v1/functions/<name>[?tenant_id=...]`).
 
         Pass ``image=None``, ``spec_digest=None``, or ``queue_age_target_ms=None`` to explicitly
-        clear those optional fields with JSON ``null``.
+        clear those optional fields with JSON ``null``. Raises ``RevisionConflictError`` on HTTP 409
+        when ``expected_revision`` does not match the server's next revision.
         """
         seg = validate_path_segment(name, "name")
         path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
@@ -1733,6 +1799,10 @@ class Client(WorkflowsMixin):
             payload["queue_object_id"] = self._validate_u64(
                 queue_object_id, "queue_object_id", non_zero=True
             )
+        if expected_revision is not None:
+            payload["expected_revision"] = self._validate_u64(
+                expected_revision, "expected_revision"
+            )
         if shape_class is not None:
             payload["shape_class"] = self._validate_u32(shape_class, "shape_class")
         if cpu_millis is not None:
@@ -1745,6 +1815,16 @@ class Client(WorkflowsMixin):
             payload["target_concurrency"] = self._validate_u32(
                 target_concurrency, "target_concurrency", non_zero=True
             )
+        if max_concurrency is not None:
+            payload["max_concurrency"] = self._validate_u32(
+                max_concurrency, "max_concurrency", non_zero=True
+            )
+        if (
+            target_concurrency is not None
+            and max_concurrency is not None
+            and payload["max_concurrency"] < payload["target_concurrency"]
+        ):
+            raise ValueError("max_concurrency must be >= target_concurrency")
         if min_replicas is not None:
             payload["min_replicas"] = self._validate_u32(min_replicas, "min_replicas")
         if max_replicas is not None:
@@ -1783,6 +1863,80 @@ class Client(WorkflowsMixin):
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from PATCH /v1/functions/<name>")
         return FunctionPool.from_dict(parsed)
+
+    def rollback_function(
+        self,
+        name: str,
+        revision: int,
+        *,
+        tenant_id: int | None = None,
+    ) -> FunctionPool:
+        """Roll a function pool back to a retained revision (`POST /v1/functions/<name>/rollback`)."""
+        seg = validate_path_segment(name, "name")
+        rev = self._validate_u64(revision, "revision", non_zero=True)
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/rollback", tenant_id)
+        resp = self._request("POST", path, json_body={"revision": rev}, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/functions/<name>/rollback")
+        return FunctionPool.from_dict(parsed)
+
+    def retire_function_revision(
+        self,
+        name: str,
+        revision: int,
+        *,
+        tenant_id: int | None = None,
+    ) -> RetireFunctionRevisionResponse:
+        """Retire a non-current retained revision (`DELETE /v1/functions/<name>/revisions/<rev>`)."""
+        seg = validate_path_segment(name, "name")
+        rev = self._validate_u64(revision, "revision", non_zero=True)
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/revisions/{rev}", tenant_id)
+        resp = self._request("DELETE", path, idempotent=True)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from DELETE /v1/functions/<name>/revisions/<revision>"
+            )
+        return RetireFunctionRevisionResponse.from_dict(parsed)
+
+    def scale_internal_function(
+        self,
+        tenant_id: int,
+        name: str,
+        revision: int,
+        desired_replicas: int,
+        sample: FunctionQueueSample,
+    ) -> ScaleFunctionResponse:
+        """Admin-only replica scaling (`POST /v1/internal/functions/scale`)."""
+        tid = self._validate_u64(tenant_id, "tenant_id")
+        validated_name = validate_function_name(name)
+        rev = self._validate_u64(revision, "revision", non_zero=True)
+        desired = self._validate_u32(desired_replicas, "desired_replicas")
+        if not isinstance(sample, FunctionQueueSample):
+            raise ValueError("sample must be a FunctionQueueSample")
+        sample_payload = {
+            "queued": self._validate_u64(sample.queued, "sample.queued"),
+            "in_flight": self._validate_u64(sample.in_flight, "sample.in_flight"),
+            "oldest_queued_age_ms": self._validate_u64(
+                sample.oldest_queued_age_ms, "sample.oldest_queued_age_ms"
+            ),
+            "sampled_at_unix_ms": self._validate_u64(
+                sample.sampled_at_unix_ms, "sample.sampled_at_unix_ms"
+            ),
+        }
+        payload = {
+            "tenant_id": tid,
+            "name": validated_name,
+            "revision": rev,
+            "desired_replicas": desired,
+            "sample": sample_payload,
+        }
+        resp = self._request("POST", "/v1/internal/functions/scale", json_body=payload, idempotent=False)
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from POST /v1/internal/functions/scale")
+        return ScaleFunctionResponse.from_dict(parsed)
 
     def delete_function(
         self,
