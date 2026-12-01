@@ -1635,7 +1635,7 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
     assert!(items.iter().all(|i| i.delivery_id == 0));
     assert_eq!(client.queue_stats(q.object_id).unwrap().in_flight, 0);
 
-    // 3. Blocking LockAcquire wakes automatically when short TTL expires + Timeout when held longer
+    // 3. Blocking LockAcquire wakes automatically when short TTL expires + LockContended when held longer
     let lk = client
         .create_or_open(&CreateOrOpenReq::named(
             ObjectKind::Lock,
@@ -1646,7 +1646,7 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
     let g0 = client
         .lock_acquire(lk.object_id, "holder-long", LockMode::Exclusive, 600_000, 0)
         .unwrap();
-    // Waiting 20ms < TTL -> Timeout!
+    // Waiting 20ms < TTL -> LockContended (non-ambiguous, not applied)!
     let to_err = client
         .lock_acquire(
             lk.object_id,
@@ -1656,7 +1656,8 @@ fn edge_cases_max_bytes_eviction_auto_ack_lock_expiry_wakeup_and_future_error() 
             20,
         )
         .unwrap_err();
-    assert_eq!(to_err.status_code(), StatusCode::Timeout);
+    assert_eq!(to_err.status_code(), StatusCode::LockContended);
+    assert!(!to_err.outcome_unknown());
     client
         .lock_release(lk.object_id, "holder-long", g0.fencing_token)
         .unwrap();
@@ -4507,4 +4508,214 @@ fn queue_max_wait_rejects_v1_hello_old_snapshot_and_retired_wal_cmd() {
         matches!(err, DataError::InvalidFrame(ref m) if m.contains("unknown WAL command tag 4")),
         "expected retired WAL command 4 refusal, got: {err:?}"
     );
+}
+
+#[test]
+fn lock_wait_expiry_returns_lock_contended_for_all_lock_kinds() {
+    use rvisor_infra_data::lock::LockObject;
+    use std::sync::atomic::AtomicBool;
+
+    let svc = Arc::new(DataService::in_memory());
+    let (_srv, mut client) = serve_and_connect(svc);
+
+    let send_raw_lock_acquire = |c: &mut DataClient,
+                                 object_id: u64,
+                                 holder_id: &str,
+                                 mode: LockMode,
+                                 ttl_ms: u64,
+                                 wait_ms: u32|
+     -> (RawFrameHeader, Vec<u8>) {
+        let mut w = BinWriter::new();
+        w.write_u64(object_id);
+        w.write_str(holder_id);
+        w.write_u8(mode as u8);
+        w.write_u64(ttl_ms);
+        w.write_u32(wait_ms);
+        c.send_pipelined(Opcode::LockAcquire, 0, w.as_slice())
+            .expect("send raw LockAcquire");
+        c.flush().expect("flush raw LockAcquire");
+        c.read_raw_unvalidated()
+            .expect("read raw LockAcquire reply")
+            .expect("expected raw reply frame")
+    };
+
+    // 1. Exclusive Lock
+    let lk = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "wait-status",
+            "exclusive",
+        ))
+        .unwrap();
+    let g_lk = client
+        .lock_acquire(lk.object_id, "holder-1", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+    let err = client
+        .lock_acquire(lk.object_id, "waiter-1", LockMode::Exclusive, 60_000, 25)
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::LockContended);
+    assert!(!err.outcome_unknown());
+    assert!(
+        matches!(
+            err,
+            DataError::LockContended {
+                current_token,
+                expires_at_ms,
+                ..
+            } if current_token == g_lk.fencing_token && expires_at_ms == g_lk.expires_at_ms
+        ),
+        "expected LockContended for Lock wait expiry, got {err:?}"
+    );
+    let (raw_hdr, raw_body) = send_raw_lock_acquire(
+        &mut client,
+        lk.object_id,
+        "waiter-raw",
+        LockMode::Exclusive,
+        60_000,
+        20,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+    assert!(matches!(
+        decode_error_payload(StatusCode::LockContended, &raw_body),
+        DataError::LockContended { current_token, .. } if current_token == g_lk.fencing_token
+    ));
+    assert_eq!(
+        client
+            .lock_check(lk.object_id, "holder-1", g_lk.fencing_token)
+            .unwrap()
+            .fencing_token,
+        g_lk.fencing_token
+    );
+
+    // 2. Reentrant RLock (both Reentrant and Exclusive modes)
+    let rlk = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            "wait-status",
+            "reentrant",
+        ))
+        .unwrap();
+    let g_rlk = client
+        .lock_acquire(rlk.object_id, "r-holder", LockMode::Reentrant, 60_000, 0)
+        .unwrap();
+    for mode in [LockMode::Reentrant, LockMode::Exclusive] {
+        let err = client
+            .lock_acquire(rlk.object_id, "r-waiter", mode, 60_000, 25)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::LockContended);
+        assert!(!err.outcome_unknown());
+        assert!(
+            matches!(
+                err,
+                DataError::LockContended { current_token, .. }
+                    if current_token == g_rlk.fencing_token
+            ),
+            "expected LockContended for RLock ({mode:?}) wait expiry, got {err:?}"
+        );
+    }
+    let (raw_hdr, _) = send_raw_lock_acquire(
+        &mut client,
+        rlk.object_id,
+        "r-waiter-raw",
+        LockMode::Reentrant,
+        60_000,
+        20,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+
+    // 3. RWLock: Shared held -> Exclusive waiter expires; Exclusive held -> Shared & Exclusive waiters expire
+    let rw = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RWLock,
+            "wait-status",
+            "rw",
+        ))
+        .unwrap();
+    let g_shared = client
+        .lock_acquire(rw.object_id, "reader-1", LockMode::Shared, 60_000, 0)
+        .unwrap();
+    let err = client
+        .lock_acquire(rw.object_id, "writer-1", LockMode::Exclusive, 60_000, 25)
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::LockContended);
+    assert!(!err.outcome_unknown());
+    assert!(
+        matches!(
+            err,
+            DataError::LockContended { current_token, .. }
+                if current_token == g_shared.fencing_token
+        ),
+        "expected LockContended for RWLock Exclusive-vs-Shared wait expiry, got {err:?}"
+    );
+    let (raw_hdr, _) = send_raw_lock_acquire(
+        &mut client,
+        rw.object_id,
+        "writer-raw",
+        LockMode::Exclusive,
+        60_000,
+        20,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+    client
+        .lock_release(rw.object_id, "reader-1", g_shared.fencing_token)
+        .unwrap();
+
+    let g_excl = client
+        .lock_acquire(rw.object_id, "writer-2", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+    for (waiter, mode) in [
+        ("reader-2", LockMode::Shared),
+        ("writer-3", LockMode::Exclusive),
+    ] {
+        let err = client
+            .lock_acquire(rw.object_id, waiter, mode, 60_000, 25)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::LockContended);
+        assert!(!err.outcome_unknown());
+        assert!(
+            matches!(
+                err,
+                DataError::LockContended { current_token, .. }
+                    if current_token == g_excl.fencing_token
+            ),
+            "expected LockContended for RWLock {mode:?}-vs-Exclusive wait expiry, got {err:?}"
+        );
+    }
+    let (raw_hdr, _) = send_raw_lock_acquire(
+        &mut client,
+        rw.object_id,
+        "reader-raw",
+        LockMode::Shared,
+        60_000,
+        20,
+    );
+    assert_eq!(raw_hdr.status, StatusCode::LockContended as u16);
+
+    // 4. Direct LockObject::acquire path for Lock, RLock, and RWLock
+    let clock = ManualClock::new(10_000);
+    let shutdown = AtomicBool::new(false);
+    for (kind, hold_mode, wait_mode) in [
+        (ObjectKind::Lock, LockMode::Exclusive, LockMode::Exclusive),
+        (ObjectKind::RLock, LockMode::Reentrant, LockMode::Reentrant),
+        (ObjectKind::RWLock, LockMode::Shared, LockMode::Exclusive),
+        (ObjectKind::RWLock, LockMode::Exclusive, LockMode::Shared),
+    ] {
+        let obj = LockObject::new(kind, 60_000);
+        let held = obj
+            .acquire("h1", hold_mode, 60_000, 0, &clock, &shutdown, None)
+            .unwrap();
+        let err = obj
+            .acquire("h2", wait_mode, 60_000, 25, &clock, &shutdown, None)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::LockContended);
+        assert!(!err.outcome_unknown());
+        assert!(
+            matches!(
+                err,
+                DataError::LockContended { current_token, .. }
+                    if current_token == held.fencing_token
+            ),
+            "expected LockContended from LockObject::acquire({kind:?}, {wait_mode:?}), got {err:?}"
+        );
+    }
 }
