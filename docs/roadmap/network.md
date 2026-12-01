@@ -91,19 +91,19 @@ The owner started these on 2026-12-01. They come before section 3b: conformance 
 
 1. **Per-job network policy.**
    - Bytes: `NetPolicySpec` v1 (`RVNP`, at most 8192 bytes, ordered CIDR rules with protocol and destination port range, domain rules, one default action), compiled into the switch's `EgressPolicy`. Open as `#1400`.
-   - Carrier: section 3 (`net_policy`) of `ColdBootOptions` in `rvisor-blob` (`#1378`, merged as `#1390`). The API checks size, magic and version only; the worker refuses the rest at spawn.
+   - Carrier: section 3 (`net_policy`) of `ColdBootOptions` in `rvisor-blob` (codec merged in `#1390`; `#1378` is the open tracker). Agreed on `#1374` and not yet on `main`: the API will check size, magic and version only, and the worker will refuse the rest at spawn.
    - Worker: control authors the bounded options read on the supervisor thread; network authors `WorkerNet::attach(.., Option<&[u8]>)` (`#1374`).
    - Rules agreed on `#1374` and `#1376`: a job with no policy keeps public egress with the platform and operator guards; bytes that cannot be read, decoded or installed refuse the spawn; a resumed job gets its original spec again; a clone inherits its source's policy unless it declares one.
    - Proof still owed: two sandboxes with different policies through a real worker (`crates/rvisor-warden/tests/worker_net.rs`).
 2. **Cold Server at the edge.**
-   - The edge already held requests at zero replicas. `#1404` adds the held depth to the wake post (re-sent as the depth doubles) and counters for what happened to held requests.
+   - The edge already holds requests at zero replicas. Open as `#1404`: the held depth on the wake post (re-sent as the depth doubles) and counters for what happened to held requests.
    - Agreed with control on `#1375`: a wake is idempotent demand; the edge will send `"wait": false`, accept `202`, and learn ready members from a long-poll on the directory version once control's handler has them; per-service `hold_timeout_ms` and `max_held` arrive on the `ReplicaPool` lookup target.
-3. **Cross-host dataplane on the real worker (`#1421`).** Network: `--net-tunnel-bind`, control-plane-backed location and alias lookups in the worker, an edge in the local stack. Control: a cluster tunnel key (today every join gets a fresh random key), the tunnel address in the join request (`[contract]`), and `GET /v1/internal/locations/<job_id>`. This gates the three proofs below.
+3. **Cross-host dataplane on the real worker (`#1421`).** Network: `--net-tunnel-bind`, control-plane-backed location and alias lookups in the worker, an edge in the local stack. Control: a cluster tunnel key (today every join gets a fresh random key), the tunnel address in the join request (`[contract]`), and `GET /v1/internal/locations/<job_id>`. This gates the real-stack proofs for the cold Server (item 2), mesh (item 4) and the job-scoped tunnel (item 5).
 4. **Mesh.** Private IPv6 plus DNS names first (owner, `#1376`). The switch already separates sandboxes by `network_id`; the real worker sets it to the tenant. Owed: a tenant-scoped mesh id authorised at deploy, several memberships per sandbox, and the two-worker proof with the route taken (local switch or tunnel) recorded.
 5. **Job-scoped tunnel.** The API has single-job ingress routes, with no lifetime tied to the job and no token check at the edge for them. Proposal, not yet filed: a tunnel is a one-member pool behind `ServiceRouter`, removed at job exit.
 6. **Vivid virtio-net** on `NicPort`: joins after platform-x86's virtio transport passes a frame loopback test.
 
-**Format rule before the first release (`#1430`):** one current encoding per rvisor-owned format, both ends changed together, other versions rejected. `#1400` follows it for the switch upgrade wire (`RVSU` version 2 only) and the policy digest.
+**Format rule before the first release (open PR `#1430`):** one current encoding per rvisor-owned format, both ends changed together, other versions rejected. Open PR `#1400` follows it for the switch upgrade wire (`RVSU` version 2 only) and the policy digest.
 
 ---
 
@@ -219,8 +219,8 @@ The owner started these on 2026-12-01. They come before section 3b: conformance 
 15. **Shared host:** Remove merged worktrees to keep disk space healthy, and commit/push at every natural boundary.
 16. **Running `rvisor-worker-switch --test egress_uplink` in-process under default `ulimit -n 1024`:** All 24 multi-switch tests running concurrently in one `cargo test` process can exhaust 1024 FDs (`EMFILE`); run with `-- --test-threads=4` or under `cargo nextest` (which isolates each test in its own process). `tests/event_loop.rs` (`idle_loop_with_100_sandboxes_makes_no_passes`) hits the same limit on its own; `ulimit -n 65536` clears both.
 17. **A scoped deny rule must fail closed on what it cannot read (`#1400` review):** a deny rule with a port range or a protocol has to take IPv4 fragments, short TCP/UDP headers and IPv6 packets behind an extension header, or one Hop-by-Hop header walks past it. Allow rules must not match those packets. Any new match criterion needs both halves and a test for each.
-18. **Tenant-supplied policy bytes never widen:** `NetPolicySpec::compile` pins the metadata guard on and peer networks empty, and the worker does not prepend its own allow rules to a job's policy. Keep it that way when adding fields.
-19. **Edge wake results can arrive late (`#1404` review):** a wake posted for one hold episode may answer after the next episode began. Results are matched to a per-service generation; anything new that reacts to a wake result must check it too.
+18. **Tenant-supplied policy bytes must never widen:** compiling them must keep the metadata guard on and peer networks empty (as `NetPolicySpec::compile` does in open `#1400`), and the worker must not prepend its own allow rules to a job's policy (branch `network/worker-attach-policy`). Hold to both when adding fields.
+19. **Edge wake results can arrive late (`#1404` review):** a wake posted for one hold episode may answer after the next episode began. In open `#1404` results are matched to a per-service generation; anything new that reacts to a wake result must check it too.
 20. **Squashing a branch with `git reset --soft origin/main`** after `origin/main` moved stages the reversal of everyone else's merges. Reset to the merge base, commit, then rebase.
 
 ---
