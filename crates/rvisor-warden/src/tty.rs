@@ -8,7 +8,7 @@
 //! life of the sandbox and its window size is copied into the guest pty.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -102,8 +102,9 @@ impl PumpWake {
         self.cv.notify_one();
     }
 
-    /// Block until poked or `timeout`; returns `(stop, attached, pending resize)`.
-    fn wait(&self, timeout: Option<Duration>) -> (bool, bool, Option<TtySize>) {
+    /// Block until poked or `timeout`; returns `(stop, attached)`.
+    /// Pending resizes stay queued in `PumpState` until taken under `io_lock`.
+    fn wait(&self, timeout: Option<Duration>) -> (bool, bool) {
         let mut st = self.lock();
         if !st.dirty {
             st = match timeout {
@@ -117,7 +118,11 @@ impl PumpWake {
             };
         }
         st.dirty = false;
-        (st.stop, st.attached, st.resize.take())
+        (st.stop, st.attached)
+    }
+
+    fn take_resize(&self) -> Option<TtySize> {
+        self.lock().resize.take()
     }
 }
 
@@ -141,6 +146,49 @@ impl TtyHandle {
     /// Set the guest pty's window size; its foreground group gets `SIGWINCH`.
     pub fn resize(&self, size: TtySize) {
         self.0.poke(|st| st.resize = Some(size));
+    }
+}
+
+/// Snapshot-side handle that quiesces the console pump under `io_lock` and
+/// applies any queued resize before task and VFS snapshot capture.
+#[derive(Clone)]
+pub(crate) struct TtySnapshotQuiesce {
+    io_lock: Arc<Mutex<()>>,
+    wake: Arc<PumpWake>,
+    master: Weak<FdTable>,
+}
+
+impl TtySnapshotQuiesce {
+    pub(crate) fn lock_and_flush_resize(
+        &self,
+        vfs: Option<&Vfs>,
+        thread: &RegisteredThread,
+    ) -> MutexGuard<'_, ()> {
+        let guard = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(size) = self.wake.take_resize()
+            && let Some(vfs) = vfs
+            && let Some(master) = self.master.upgrade()
+        {
+            let _ = vfs.pty_ioctl(
+                thread,
+                &master,
+                MASTER,
+                PtyIoctl::TiocSWinsz(size.winsize()),
+            );
+        }
+        guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(master: &Arc<FdTable>) -> (Self, TtyHandle, Arc<Mutex<()>>) {
+        let wake = Arc::new(PumpWake::default());
+        let io_lock = Arc::new(Mutex::new(()));
+        let quiesce = Self {
+            io_lock: Arc::clone(&io_lock),
+            wake: Arc::clone(&wake),
+            master: Arc::downgrade(master),
+        };
+        (quiesce, TtyHandle(wake), io_lock)
     }
 }
 
@@ -238,23 +286,14 @@ impl TtyConsole {
         thread: &RegisteredThread,
         pty_id: u64,
     ) -> Result<Self, WardenError> {
-        let Some((_, master_open)) = vfs.pty_registry().pty_console_state(pty_id) else {
+        let Some((_, true)) = vfs.pty_registry().pty_console_state(pty_id) else {
             return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                format!("console pty {pty_id} missing from VFS snapshot"),
+                format!("console pty {pty_id} missing or closed in VFS snapshot"),
             )));
         };
         let master = FdTable::new(4);
         let wake = Arc::new(PumpWake::default());
         let io_lock = Arc::new(Mutex::new(()));
-        if !master_open {
-            return Ok(Self {
-                pty_id: Some(pty_id),
-                master,
-                wake,
-                io_lock,
-                pump: None,
-            });
-        }
         let flags = OpenFlags::RDWR | OpenFlags::NONBLOCK;
         let master_fd = vfs
             .open_restored_pty_master(thread, &master, pty_id, flags)
@@ -317,8 +356,12 @@ impl TtyConsole {
         self.pty_id
     }
 
-    pub(crate) fn io_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.io_lock)
+    pub(crate) fn snapshot_quiesce(&self) -> TtySnapshotQuiesce {
+        TtySnapshotQuiesce {
+            io_lock: Arc::clone(&self.io_lock),
+            wake: Arc::clone(&self.wake),
+            master: Arc::downgrade(&self.master),
+        }
     }
 
     /// Init (`tgid`) is the session leader that owns the terminal.
@@ -378,10 +421,10 @@ fn pump(vfs: &Vfs, master: &FdTable, wake: &PumpWake, io_lock: &Mutex<()>) {
     let mut quiet_since = Instant::now();
     loop {
         let timeout = (eof.is_some() && !hung_up).then_some(HANGUP_QUIET / 4);
-        let (stop, attached, resize) = thread.while_offline(|| wake.wait(timeout));
+        let (stop, attached) = thread.while_offline(|| wake.wait(timeout));
         {
             let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(size) = resize {
+            if let Some(size) = wake.take_resize() {
                 let _ = vfs.pty_ioctl(
                     &thread,
                     master,

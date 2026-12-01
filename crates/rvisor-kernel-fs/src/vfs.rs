@@ -2411,10 +2411,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2451,10 +2460,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
@@ -2498,7 +2516,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2509,7 +2527,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2546,7 +2573,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2557,7 +2584,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),

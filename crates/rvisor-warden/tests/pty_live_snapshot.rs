@@ -13,22 +13,25 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_kernel_abi::signal::SIGUSR1;
+use rvisor_kernel_fs::VfsSnapshot;
+use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
-    Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, PlacementEpoch,
-    SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
-    WardenStartColdBoot, WardenStartFromManifest, WardenTerminate,
+    Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, PlacementEpoch, SnapshotMode,
+    SnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
+    WardenStartFromManifest, WardenTerminate,
 };
-use rvisor_warden::fs_mount::SandboxFsConfig;
-use rvisor_warden::image::resolve_direct_elf;
-use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
+use rvisor_warden::error::WardenError;
+use rvisor_warden::fs_mount::{ConsoleFdSnapshot, ConsoleTtyState, SandboxFsConfig};
+use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 use rvisor_warden::tty::TtySize;
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
+use rvisor_warden_snapshot::{RestoreOptions, SnapshotError, SnapshotManifest};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -575,98 +578,362 @@ fn live_pty_guest_owned_pair_buffered_both_directions_clone() {
     run_guest_pty_pair_scenario(SpawnMode::Clone);
 }
 
+struct ConsoleSinkGuard {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ConsoleSinkGuard {
+    fn capture() -> Self {
+        static SINK_LOCK: Mutex<()> = Mutex::new(());
+        let lock = SINK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&buf);
+        set_console_sink(Some(Arc::new(move |bytes| {
+            sink_buf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(bytes);
+        })));
+        Self { buf, _lock: lock }
+    }
+
+    fn text(&self) -> String {
+        let bytes = self.buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn clear(&self) {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+impl Drop for ConsoleSinkGuard {
+    fn drop(&mut self) {
+        set_console_sink(None);
+    }
+}
+
+fn rewrite_manifest(
+    store: &Arc<dyn BlobStore>,
+    manifest_id: &BlobId,
+    mutate: impl FnOnce(&Arc<dyn BlobStore>, &mut SnapshotManifest),
+) -> BlobId {
+    let mut manifest = SnapshotManifest::load(store.as_ref(), manifest_id).expect("load manifest");
+    mutate(store, &mut manifest);
+    manifest
+        .commit(store.as_ref())
+        .expect("commit mutated manifest")
+        .0
+}
+
 #[test]
 fn live_pty_restore_follows_manifest_when_request_tty_disagrees() {
     let tmp = TempDir::new("rvisor-pty-snap-manifest-wins");
     let blob_dir = tmp.0.join("blobs");
-    let elf_path = tmp.0.join("guest");
-    fs::write(&elf_path, guest_elf()).expect("write guest");
-    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&elf_path, perms).unwrap();
+    let e1 = PlacementEpoch(1);
 
-    let store: std::sync::Arc<dyn BlobStore> =
-        std::sync::Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
-    let arch = if cfg!(target_arch = "aarch64") {
-        HostArch::Arm64
-    } else {
-        HostArch::X86_64
-    };
+    // 1. Capture a real `Live` `--tty` manifest using guest readiness (`READY_TTY`), no sleeps.
+    let spec_tty = put_guest_spec(&blob_dir, "disagree_tty", true);
+    let mut w_tty = Warden::spawn(&tmp.0, "orig_tty", &blob_dir);
+    w_tty.start_cold(JobId::new(15, 1), e1, spec_tty);
+    w_tty.wait_stdout_contains("READY_TTY");
+    let manifest_live = w_tty.snapshot(e1, 2);
+    w_tty.kill_now();
 
-    // 1. Snapshot a `--tty` sandbox, then restore passing `tty: None`: must STILL have a terminal.
-    let boot_tty = resolve_direct_elf(&elf_path, &["roundtrip_ready".into()]).unwrap();
-    let mut sb_tty = RunningSandbox::launch_with_fs(
-        PlatformBackend::Auto,
-        boot_tty,
-        SandboxFsConfig {
-            tty: Some(TtySize { rows: 30, cols: 90 }),
-            ..SandboxFsConfig::default()
-        },
-    )
-    .expect("launch tty sandbox");
-    thread::sleep(Duration::from_millis(100));
-    let snap_tty = sb_tty
-        .snapshot_live(
+    // 2. Capture a real `None` (non-tty) manifest using guest readiness (`READY_PLAIN`), no sleeps.
+    let spec_plain = put_guest_spec(&blob_dir, "disagree_plain", false);
+    let mut w_plain = Warden::spawn(&tmp.0, "orig_plain", &blob_dir);
+    w_plain.start_cold(JobId::new(15, 2), e1, spec_plain);
+    w_plain.wait_stdout_contains("READY_PLAIN");
+    let manifest_plain = w_plain.snapshot(e1, 2);
+    w_plain.kill_now();
+
+    // 3. Capture a `--tty` manifest for the `Closed` hung-up slave check (`READY_CLOSED`), no sleeps.
+    let spec_closed = put_guest_spec(&blob_dir, "disagree_closed", true);
+    let mut w_closed = Warden::spawn(&tmp.0, "orig_closed", &blob_dir);
+    w_closed.start_cold(JobId::new(15, 3), e1, spec_closed);
+    w_closed.wait_stdout_contains("READY_CLOSED");
+    let manifest_closed_base = w_closed.snapshot(e1, 2);
+    w_closed.kill_now();
+
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
+
+    // Convert `manifest_closed_base` into a valid `ConsoleTtyState::Closed` manifest whose
+    // console PTY master was already hung up while the guest still holds slave fds 0/1/2.
+    let manifest_closed_hungup = rewrite_manifest(&store, &manifest_closed_base, |st, m| {
+        let rvfs_ref = m
+            .fs_roots
+            .iter_mut()
+            .find(|r| r.fs_kind == "vfs_rvfs0001")
+            .expect("RVFS0001 entry");
+        let mut vfs = VfsSnapshot::decode(&st.get_verified(&rvfs_ref.root_blob).unwrap()).unwrap();
+        assert_eq!(vfs.ptys.len(), 1);
+        vfs.ptys[0].master_open = false;
+        vfs.ptys[0].hung_up = true;
+        vfs.ptys[0].pts_unpublished = true;
+        rvfs_ref.root_blob = st.put_data(&vfs.encode()).unwrap().0;
+
+        let cfds_ref = m
+            .fs_roots
+            .iter_mut()
+            .find(|r| r.fs_kind == "console_fds_v2")
+            .expect("console_fds_v2 entry");
+        let mut cfds =
+            ConsoleFdSnapshot::decode(&st.get_verified(&cfds_ref.root_blob).unwrap()).unwrap();
+        assert!(matches!(cfds.console_tty, ConsoleTtyState::Live(_)));
+        cfds.console_tty = ConsoleTtyState::Closed;
+        cfds_ref.root_blob = st.put_data(&cfds.encode()).unwrap().0;
+    });
+
+    // Also build a zero-PTY `ConsoleTtyState::Closed` manifest (console PTY already destroyed).
+    let manifest_closed_destroyed = rewrite_manifest(&store, &manifest_plain, |st, m| {
+        let cfds_ref = m
+            .fs_roots
+            .iter_mut()
+            .find(|r| r.fs_kind == "console_fds_v2")
+            .expect("console_fds_v2 entry");
+        let mut cfds =
+            ConsoleFdSnapshot::decode(&st.get_verified(&cfds_ref.root_blob).unwrap()).unwrap();
+        cfds.console_tty = ConsoleTtyState::Closed;
+        cfds_ref.root_blob = st.put_data(&cfds.encode()).unwrap().0;
+    });
+
+    let sink = ConsoleSinkGuard::capture();
+
+    // Case A: `Live` manifest restored with `tty: None` (both Resume and Clone) must have a
+    // terminal and deliver guest output through the restored PTY.
+    for (label, opts) in [
+        ("live/resume", RestoreOptions::resume(1)),
+        (
+            "live/clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(15, 10), None),
+        ),
+    ] {
+        sink.clear();
+        let (mut sb, _) = RunningSandbox::restore_on_backend_with_fs(
+            PlatformBackend::Auto,
             &store,
-            CaptureOptions::durable_full(JobId::new(15, 1), arch),
+            &manifest_live,
+            opts,
+            SandboxFsConfig {
+                tty: None,
+                ..SandboxFsConfig::default()
+            },
         )
-        .expect("snapshot tty sandbox");
-    let _ = sb_tty.send_sigkill();
-    let _ = sb_tty.recv_completion_timeout(Duration::from_secs(5));
+        .unwrap_or_else(|e| panic!("{label}: restore failed: {e}"));
+        assert!(sb.has_tty(), "{label}: must keep terminal from manifest");
+        sb.send_signal(SIGUSR1).expect("send SIGUSR1");
+        let comp = sb
+            .recv_completion_timeout(WAIT)
+            .unwrap_or_else(|| panic!("{label}: guest timed out"));
+        sb.finish_after_completion();
+        assert!(
+            matches!(
+                comp.result,
+                Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0))
+            ),
+            "{label}: unexpected exit {comp:?}"
+        );
+        let out = sink.text();
+        assert!(
+            out.contains("POST_TTY:ws=24x80"),
+            "{label}: missing post-restore TTY output, got {out:?}"
+        );
+    }
 
-    let (mut restored_tty, _) = RunningSandbox::restore_on_backend_with_fs(
+    // Case B: `None` manifest restored with `tty: Some(...)` (both Resume and Clone) must NOT
+    // have a terminal and must still write through its restored non-tty console.
+    for (label, opts) in [
+        ("none/resume", RestoreOptions::resume(1)),
+        (
+            "none/clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(15, 20), None),
+        ),
+    ] {
+        sink.clear();
+        let (mut sb, _) = RunningSandbox::restore_on_backend_with_fs(
+            PlatformBackend::Auto,
+            &store,
+            &manifest_plain,
+            opts,
+            SandboxFsConfig {
+                tty: Some(TtySize::default()),
+                ..SandboxFsConfig::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: restore failed: {e}"));
+        assert!(
+            !sb.has_tty(),
+            "{label}: must follow manifest (no terminal) despite tty=Some request"
+        );
+        sb.send_signal(SIGUSR1).expect("send SIGUSR1");
+        let comp = sb
+            .recv_completion_timeout(WAIT)
+            .unwrap_or_else(|| panic!("{label}: guest timed out"));
+        sb.finish_after_completion();
+        assert!(
+            matches!(
+                comp.result,
+                Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0))
+            ),
+            "{label}: unexpected exit {comp:?}"
+        );
+        let out = sink.text();
+        assert!(
+            out.contains("POST_PLAIN:ok"),
+            "{label}: missing post-restore console output, got {out:?}"
+        );
+    }
+
+    // Case C: `Closed` manifest (hung-up PTY slave still open) restored with `tty: None`
+    // (both Resume and Clone) keeps `has_tty() == true` and guest observes EOF on fd 0.
+    for (label, opts) in [
+        ("closed-hungup/resume", RestoreOptions::resume(1)),
+        (
+            "closed-hungup/clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(15, 30), None),
+        ),
+    ] {
+        let (mut sb, _) = RunningSandbox::restore_on_backend_with_fs(
+            PlatformBackend::Auto,
+            &store,
+            &manifest_closed_hungup,
+            opts,
+            SandboxFsConfig {
+                tty: None,
+                ..SandboxFsConfig::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: restore failed: {e}"));
+        assert!(
+            sb.has_tty(),
+            "{label}: Closed manifest must keep has_tty() == true despite tty=None request"
+        );
+        sb.send_signal(SIGUSR1).expect("send SIGUSR1");
+        let comp = sb
+            .recv_completion_timeout(WAIT)
+            .unwrap_or_else(|| panic!("{label}: guest timed out"));
+        sb.finish_after_completion();
+        assert!(
+            matches!(
+                comp.result,
+                Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0))
+            ),
+            "{label}: unexpected exit {comp:?}"
+        );
+    }
+
+    // Case D: `Closed` manifest (console PTY already destroyed) restored with `tty: None`
+    // (both Resume and Clone) keeps `has_tty() == true`.
+    for (label, opts) in [
+        ("closed-destroyed/resume", RestoreOptions::resume(1)),
+        (
+            "closed-destroyed/clone",
+            RestoreOptions::clone_sandbox(1, JobId::new(15, 40), None),
+        ),
+    ] {
+        sink.clear();
+        let (mut sb, _) = RunningSandbox::restore_on_backend_with_fs(
+            PlatformBackend::Auto,
+            &store,
+            &manifest_closed_destroyed,
+            opts,
+            SandboxFsConfig {
+                tty: None,
+                ..SandboxFsConfig::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: restore failed: {e}"));
+        assert!(
+            sb.has_tty(),
+            "{label}: Closed manifest must keep has_tty() == true despite tty=None request"
+        );
+        sb.send_signal(SIGUSR1).expect("send SIGUSR1");
+        let comp = sb
+            .recv_completion_timeout(WAIT)
+            .unwrap_or_else(|| panic!("{label}: guest timed out"));
+        sb.finish_after_completion();
+        assert!(
+            matches!(
+                comp.result,
+                Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0))
+            ),
+            "{label}: unexpected exit {comp:?}"
+        );
+        let out = sink.text();
+        assert!(
+            out.contains("POST_PLAIN:ok"),
+            "{label}: missing post-restore output, got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn live_pty_rejects_console_tty_manifest_without_rvfs() {
+    let tmp = TempDir::new("rvisor-pty-snap-no-rvfs");
+    let blob_dir = tmp.0.join("blobs");
+    let e1 = PlacementEpoch(1);
+
+    let spec = put_guest_spec(&blob_dir, "disagree_tty", true);
+    let mut w = Warden::spawn(&tmp.0, "orig", &blob_dir);
+    w.start_cold(JobId::new(16, 1), e1, spec);
+    w.wait_stdout_contains("READY_TTY");
+    let manifest_id = w.snapshot(e1, 2);
+    w.kill_now();
+
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&blob_dir).expect("open store"));
+
+    // Strip RVFS0001 while keeping console_fds_v2 with ConsoleTtyState::Live(_).
+    let live_no_rvfs = rewrite_manifest(&store, &manifest_id, |_, m| {
+        m.fs_roots.retain(|r| r.fs_kind != "vfs_rvfs0001");
+    });
+    let err_live = RunningSandbox::restore_on_backend_with_fs(
         PlatformBackend::Auto,
         &store,
-        &snap_tty.manifest_id,
+        &live_no_rvfs,
         RestoreOptions::resume(1),
-        SandboxFsConfig {
-            tty: None,
-            ..SandboxFsConfig::default()
-        },
-    )
-    .expect("restore tty sandbox with tty=None config");
-    assert!(
-        restored_tty.has_tty(),
-        "restoring a tty manifest with tty=None must still produce a terminal"
-    );
-    let _ = restored_tty.send_sigkill();
-    let _ = restored_tty.recv_completion_timeout(Duration::from_secs(5));
-
-    // 2. Snapshot a non-tty sandbox, then restore passing `tty: Some(...)`: must NOT have a terminal.
-    let boot_plain = resolve_direct_elf(&elf_path, &["pause_only".into()]).unwrap();
-    let mut sb_plain = RunningSandbox::launch_with_fs(
-        PlatformBackend::Auto,
-        boot_plain,
         SandboxFsConfig::default(),
     )
-    .expect("launch non-tty sandbox");
-    thread::sleep(Duration::from_millis(100));
-    let snap_plain = sb_plain
-        .snapshot_live(
-            &store,
-            CaptureOptions::durable_full(JobId::new(15, 2), arch),
-        )
-        .expect("snapshot plain sandbox");
-    let _ = sb_plain.send_sigkill();
-    let _ = sb_plain.recv_completion_timeout(Duration::from_secs(5));
+    .err()
+    .expect("Live console_fds_v2 without RVFS0001 must fail closed");
+    assert!(
+        matches!(
+            err_live,
+            WardenError::Snapshot(SnapshotError::InvalidManifest(_))
+        ),
+        "expected InvalidManifest for Live without RVFS0001, got {err_live:?}"
+    );
 
-    let (mut restored_plain, _) = RunningSandbox::restore_on_backend_with_fs(
+    // Strip RVFS0001 while keeping console_fds_v2 with ConsoleTtyState::Closed.
+    let closed_no_rvfs = rewrite_manifest(&store, &manifest_id, |st, m| {
+        m.fs_roots.retain(|r| r.fs_kind != "vfs_rvfs0001");
+        let cfds_ref = m
+            .fs_roots
+            .iter_mut()
+            .find(|r| r.fs_kind == "console_fds_v2")
+            .expect("console_fds_v2 entry");
+        let mut cfds =
+            ConsoleFdSnapshot::decode(&st.get_verified(&cfds_ref.root_blob).unwrap()).unwrap();
+        cfds.console_tty = ConsoleTtyState::Closed;
+        cfds_ref.root_blob = st.put_data(&cfds.encode()).unwrap().0;
+    });
+    let err_closed = RunningSandbox::restore_on_backend_with_fs(
         PlatformBackend::Auto,
         &store,
-        &snap_plain.manifest_id,
+        &closed_no_rvfs,
         RestoreOptions::resume(1),
-        SandboxFsConfig {
-            tty: Some(TtySize::default()),
-            ..SandboxFsConfig::default()
-        },
+        SandboxFsConfig::default(),
     )
-    .expect("restore plain sandbox with tty=Some config");
+    .err()
+    .expect("Closed console_fds_v2 without RVFS0001 must fail closed");
     assert!(
-        !restored_plain.has_tty(),
-        "restoring a non-tty manifest with tty=Some must not produce a terminal"
+        matches!(
+            err_closed,
+            WardenError::Snapshot(SnapshotError::InvalidManifest(_))
+        ),
+        "expected InvalidManifest for Closed without RVFS0001, got {err_closed:?}"
     );
-    let _ = restored_plain.send_sigkill();
-    let _ = restored_plain.recv_completion_timeout(Duration::from_secs(5));
 }
 
 #[test]

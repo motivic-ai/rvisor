@@ -151,6 +151,10 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
     pub(crate) guest_cpu: Option<GuestCpuFeatures>,
+    #[cfg(test)]
+    pub(crate) test_on_task_capture: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) test_after_vfs_capture: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<P: Platform + 'static> LiveSnapshotState<P> {
@@ -312,9 +316,18 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 let mut fd_tables_owned: Vec<(u32, Arc<FdTable>)> = Vec::new();
                 let mut next_ft_id: u32 = 1;
 
+                // Hold the console pump's `io_lock` once across both `RVPT0001` and
+                // `RVFS0001` capture (flushing any queued resize first) so no pump
+                // event can mutate the PTY or deliver a signal between them.
+                let tty_io_guard = self.fs_guard.quiesce_tty_for_snapshot(&thread);
+
                 let task_tree = self
                     .tasks
                     .capture_task_tree_snapshot_stopped(&thread, |task_h, handles| {
+                        #[cfg(test)]
+                        if let Some(ref hook) = self.test_on_task_capture {
+                            hook();
+                        }
                         let address_space_id = as_handle_to_raw_id
                             .get(&handles.address_space)
                             .copied()
@@ -400,6 +413,12 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         vfs_blobs.proc_meta_bytes,
                     );
                 }
+
+                #[cfg(test)]
+                if let Some(ref hook) = self.test_after_vfs_capture {
+                    hook();
+                }
+                drop(tty_io_guard);
 
                 frozen.push_raw_table_blob(RVPT_TABLE_NAME, 0, 1, 0, task_tree.encode());
 
@@ -701,6 +720,8 @@ mod tests {
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
                 guest_cpu: None,
+                test_on_task_capture: None,
+                test_after_vfs_capture: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
@@ -781,6 +802,8 @@ mod tests {
                 backings: Vec::new(),
                 fs_guard: FsSnapshotGuard::detached(),
                 guest_cpu: None,
+                test_on_task_capture: None,
+                test_after_vfs_capture: None,
             };
 
             let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
@@ -800,6 +823,296 @@ mod tests {
                 matches!(err_end, WardenError::SandboxExited),
                 "expected WardenError::SandboxExited, got {err_end:?}"
             );
+        });
+    }
+
+    #[test]
+    fn snapshot_holds_tty_io_lock_across_task_and_vfs_capture_and_flushes_resize() {
+        use std::sync::mpsc;
+
+        use rvisor_kernel_abi::signal::{KernelSigAction, SIGWINCH};
+        use rvisor_kernel_fs::{
+            DevFs, DevPtsFs, MountFlags, OpenFlags, PtyIoctl, TmpFs, TmpFsConfig, Vfs, VfsSnapshot,
+            Winsize,
+        };
+        use rvisor_kernel_task::{TaskHandleSet, TaskTreeSnapshot};
+        use rvisor_warden_snapshot::{SnapshotManifest, TableImageIndex};
+
+        use crate::tty::{TtySize, TtySnapshotQuiesce};
+
+        static HOST: std::sync::OnceLock<WardenUnitHost> = std::sync::OnceLock::new();
+        let host = HOST.get_or_init(|| WardenUnitHost {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+        });
+        with_scoped_host(host, || {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+            let plat = Arc::new(DummyPlatform);
+            let mm = Arc::new(
+                MmManager::new(
+                    &ts,
+                    Arc::new(ExtentPool::new()),
+                    Arc::clone(&plat),
+                    MmConfig::default(),
+                )
+                .unwrap(),
+            );
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+
+            // Build a VFS with `/dev/ptmx` + `/dev/pts`, an external console PTY master,
+            // and a guest slave FD, without spawning a background pump thread.
+            let vfs = Vfs::with_tasks(Arc::clone(&tasks)).unwrap();
+            let root = TmpFs::new(
+                Arc::clone(&q),
+                &reg,
+                TmpFsConfig::default(),
+                Arc::clone(vfs.mem_store()),
+            )
+            .unwrap();
+            vfs.mount_root(&reg, root.filesystem(), MountFlags::EMPTY)
+                .unwrap();
+            let fs_ctx = vfs.create_root_fs_context(&reg, 0).unwrap();
+            vfs.mkdir(&reg, fs_ctx, b"/dev", 0o755).unwrap();
+            let devfs = DevFs::new(Arc::clone(&q), &reg).unwrap();
+            vfs.mount_at(
+                &reg,
+                fs_ctx,
+                b"/dev",
+                devfs.filesystem(),
+                MountFlags::RDONLY,
+            )
+            .unwrap();
+            let devpts = DevPtsFs::new(Arc::clone(&q), &reg, vfs.pty_registry()).unwrap();
+            vfs.mount_at(
+                &reg,
+                fs_ctx,
+                b"/dev/pts",
+                devpts.filesystem(),
+                MountFlags::EMPTY,
+            )
+            .unwrap();
+
+            let master_fds = Arc::new(FdTable::new(4));
+            let guest_fds = Arc::new(FdTable::with_default_limit());
+            vfs.open(
+                &reg,
+                fs_ctx,
+                &master_fds,
+                b"/dev/ptmx",
+                OpenFlags::RDWR | OpenFlags::NONBLOCK,
+                0,
+            )
+            .unwrap();
+            let (pty_id, _) = vfs.pty_of_fd(&reg, &master_fds, 0).unwrap();
+            vfs.pty_ioctl(&reg, &master_fds, 0, PtyIoctl::TiocSPtlck(false))
+                .unwrap();
+            vfs.pty_ioctl(
+                &reg,
+                &master_fds,
+                0,
+                PtyIoctl::TiocSWinsz(Winsize {
+                    ws_row: 24,
+                    ws_col: 80,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                }),
+            )
+            .unwrap();
+            vfs.open(&reg, fs_ctx, &guest_fds, b"/dev/pts/0", OpenFlags::RDWR, 0)
+                .unwrap();
+            vfs.set_controlling_tty(fs_ctx, Some(pty_id)).unwrap();
+
+            let spawned = tasks
+                .spawn_init_process(
+                    &reg,
+                    TaskHandleSet {
+                        address_space: as_h,
+                        fs_context: fs_ctx,
+                        ..TaskHandleSet::default()
+                    },
+                )
+                .unwrap();
+            // Install a caught SIGWINCH handler so `kill_process_group(SIGWINCH)` queues
+            // a pending signal onto the init thread group rather than dropping it as SIG_DFL.
+            tasks
+                .sigaction(
+                    spawned.thread_group,
+                    SIGWINCH,
+                    Some(KernelSigAction {
+                        handler: 0x1000,
+                        ..KernelSigAction::default()
+                    }),
+                    &reg,
+                )
+                .unwrap();
+            vfs.pty_registry()
+                .set_session(pty_id, spawned.tgid, spawned.tgid as i32)
+                .unwrap();
+
+            // Queue a resize in `PumpWake` with no pump thread running so it is guaranteed
+            // to still be pending when `snapshot_live` begins.
+            let (quiesce, tty_handle, io_lock) =
+                TtySnapshotQuiesce::from_parts_for_test(&master_fds);
+            tty_handle.resize(TtySize {
+                rows: 44,
+                cols: 123,
+            });
+
+            // Helper thread probes `io_lock.try_lock()` from a distinct thread on demand
+            // (portable across all Mutex implementations, zero sleeps or timing assumptions).
+            let (req_tx, req_rx) = mpsc::channel::<()>();
+            let (rep_tx, rep_rx) = mpsc::channel::<bool>();
+            let probe_lock = Arc::clone(&io_lock);
+            let probe_thread = std::thread::spawn(move || {
+                while req_rx.recv().is_ok() {
+                    let is_held = probe_lock.try_lock().is_err();
+                    let _ = rep_tx.send(is_held);
+                }
+            });
+            let probe_held = {
+                let req_tx = Arc::new(Mutex::new((req_tx, rep_rx)));
+                Arc::new(move || {
+                    let g = req_tx.lock().unwrap();
+                    g.0.send(()).unwrap();
+                    g.1.recv().unwrap()
+                })
+            };
+
+            assert!(
+                !probe_held(),
+                "io_lock must be unlocked before snapshot_live starts"
+            );
+
+            let task_saw_locked = Arc::new(AtomicBool::new(false));
+            let vfs_saw_locked = Arc::new(AtomicBool::new(false));
+            let on_task = {
+                let probe = Arc::clone(&probe_held);
+                let flag = Arc::clone(&task_saw_locked);
+                Arc::new(move || {
+                    flag.store(probe(), Ordering::SeqCst);
+                })
+            };
+            let after_vfs = {
+                let probe = Arc::clone(&probe_held);
+                let flag = Arc::clone(&vfs_saw_locked);
+                Arc::new(move || {
+                    flag.store(probe(), Ordering::SeqCst);
+                })
+            };
+
+            let task_done = Arc::new(AtomicBool::new(false));
+            let vcpu_done = Arc::clone(&task_done);
+            let vcpu_tasks = Arc::clone(&tasks);
+            let vcpu_q = Arc::clone(&q);
+            let mut vcpu_owner = Some(spawned.owner);
+            let vcpu_thread = std::thread::spawn(move || {
+                with_scoped_host(host, || {
+                    let mut vcpu_reg = vcpu_q.register();
+                    let mut owner = vcpu_owner.take().unwrap();
+                    while !vcpu_done.load(Ordering::Acquire) {
+                        let (o, _) = vcpu_tasks.park_if_stop_requested(owner, &mut vcpu_reg);
+                        owner = o;
+                        std::thread::yield_now();
+                    }
+                    owner
+                })
+            });
+
+            // Drop the setup registration before STW so no extra online thread exists.
+            drop(reg);
+
+            let state = LiveSnapshotState {
+                tasks: Arc::clone(&tasks),
+                quiescence: Arc::clone(&q),
+                mm: Arc::downgrade(&mm),
+                kernel: Weak::new(),
+                as_raw_id: 1,
+                vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
+                stw: StopTheWorldCoordinator::new(),
+                exited: Arc::new(AtomicBool::new(false)),
+                teardown_gate: Arc::new(RwLock::new(true)),
+                commit_gate: Arc::new(RwLock::new(())),
+                lineage: Mutex::new(SnapshotLineage::new()),
+                vdso: None,
+                profile_recorder: None,
+                backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::with_tty_quiesce_for_test(
+                    &vfs, fs_ctx, &guest_fds, pty_id, quiesce,
+                ),
+                guest_cpu: None,
+                test_on_task_capture: Some(on_task),
+                test_after_vfs_capture: Some(after_vfs),
+            };
+
+            let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+            let committed = state
+                .snapshot_live(
+                    &store,
+                    CaptureOptions::durable_full(JobId::new(1, 3), HostArch::Arm64),
+                )
+                .expect("snapshot_live with tty quiesce");
+
+            assert!(
+                task_saw_locked.load(Ordering::SeqCst),
+                "io_lock must already be held during RVPT0001 task tree capture"
+            );
+            assert!(
+                vfs_saw_locked.load(Ordering::SeqCst),
+                "io_lock must remain held through RVFS0001 VFS capture"
+            );
+            assert!(
+                !probe_held(),
+                "io_lock must be released after snapshot_live finishes"
+            );
+
+            // Verify the queued resize (44x123) was applied under io_lock before RVPT0001
+            // and RVFS0001 capture: both winsize and SIGWINCH must appear in the snapshot.
+            let manifest_bytes = store.get_verified(&committed.manifest_id).unwrap();
+            let manifest = SnapshotManifest::decode(&manifest_bytes).unwrap();
+
+            let rvfs_ref = manifest
+                .fs_roots
+                .iter()
+                .find(|r| r.fs_kind == RVFS_FS_KIND)
+                .expect("RVFS0001 entry");
+            let rvfs = VfsSnapshot::decode(&store.get_verified(&rvfs_ref.root_blob).unwrap())
+                .expect("decode RVFS0001");
+            assert_eq!(rvfs.ptys.len(), 1);
+            let ws = Winsize::from_linux_bytes(&rvfs.ptys[0].winsize);
+            assert_eq!((ws.ws_row, ws.ws_col), (44, 123));
+
+            let rvpt_ref = manifest
+                .table_entries
+                .iter()
+                .find(|t| t.table_name == RVPT_TABLE_NAME)
+                .expect("RVPT0001 entry");
+            let rvpt_bytes = TableImageIndex::load_from(store.as_ref(), &rvpt_ref.image_blob)
+                .expect("load RVPT0001 table index")
+                .load_base_bytes(store.as_ref())
+                .expect("load RVPT0001 base bytes");
+            let rvpt = TaskTreeSnapshot::decode(&rvpt_bytes).expect("decode RVPT0001");
+            assert!(
+                rvpt.thread_groups[0]
+                    .group_pending
+                    .iter()
+                    .any(|s| s.signo == SIGWINCH),
+                "expected pending SIGWINCH from flushed resize in RVPT0001, got {:?}",
+                rvpt.thread_groups[0].group_pending
+            );
+
+            task_done.store(true, Ordering::Release);
+            let _owner = vcpu_thread.join().unwrap();
+            let reg = q.register();
+            drop(state);
+            drop(probe_held);
+            let _ = probe_thread.join();
+            vfs.close_all_fds(&reg, &guest_fds);
+            vfs.close_all_fds(&reg, &master_fds);
+            vfs.unpin_fs_context(&reg, fs_ctx);
+            mm.destroy_address_space(&reg, as_h).unwrap();
         });
     }
 }

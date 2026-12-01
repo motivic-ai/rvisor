@@ -1587,6 +1587,18 @@ impl PtyRegistry {
         Ok(())
     }
 
+    /// Update cached `/dev/pts/<n>` mode and owner on `PtyInner` so `fstat` and
+    /// snapshot capture stay current even after `/dev/pts/<n>` is unpublished.
+    pub(crate) fn set_pts_metadata(&self, pty_id: u64, mode_perms: u32, uid: u32, gid: u32) {
+        if let Some(pty) = self.get(pty_id) {
+            let _g = pty.lock.write();
+            let mut inner = pty.inner.lock().unwrap();
+            inner.pts_mode = mode_perms & S_ALLPERMS;
+            inner.pts_uid = uid;
+            inner.pts_gid = gid;
+        }
+    }
+
     /// Return `(pty_index, master_open)` for `pty_id` if it is currently live.
     pub fn pty_console_state(&self, pty_id: u64) -> Option<(u32, bool)> {
         let pty = self.get(pty_id)?;
@@ -1698,6 +1710,13 @@ impl PtyRegistry {
         {
             let mut alloc = self.alloc.lock().unwrap();
             let mut ptys = self.ptys.write().unwrap();
+            let Some(next_id) = (id != 0).then(|| id.checked_add(1)).flatten() else {
+                drop(ptys);
+                drop(alloc);
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                return Err(Errno::ENOSPC);
+            };
             if ptys.contains_key(&id) || alloc.used_indices.contains(&index) {
                 drop(ptys);
                 drop(alloc);
@@ -1706,8 +1725,8 @@ impl PtyRegistry {
                 return Err(Errno::EEXIST);
             }
             alloc.used_indices.insert(index);
-            if alloc.next_id <= id {
-                alloc.next_id = id.saturating_add(1);
+            if alloc.next_id < next_id {
+                alloc.next_id = next_id;
             }
             ptys.insert(id, Arc::new(Pty::from_snapshot(state, master_wq, slave_wq)));
         }
@@ -1772,13 +1791,25 @@ impl PtyRegistry {
         let locked = *self.default_locked.lock().unwrap();
         let (id, index) = {
             let mut alloc = self.alloc.lock().unwrap();
+            let Some(next_id) = alloc.next_id.checked_add(1) else {
+                drop(alloc);
+                self.tasks.wait_table().destroy_queue(master_wq, thread);
+                self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                return Err(Errno::ENOSPC);
+            };
             let mut idx = 0u32;
             while alloc.used_indices.contains(&idx) {
-                idx = idx.checked_add(1).ok_or(Errno::ENOSPC)?;
+                let Some(next_idx) = idx.checked_add(1) else {
+                    drop(alloc);
+                    self.tasks.wait_table().destroy_queue(master_wq, thread);
+                    self.tasks.wait_table().destroy_queue(slave_wq, thread);
+                    return Err(Errno::ENOSPC);
+                };
+                idx = next_idx;
             }
-            alloc.used_indices.insert(idx);
             let id = alloc.next_id;
-            alloc.next_id += 1;
+            alloc.next_id = next_id;
+            alloc.used_indices.insert(idx);
             (id, idx)
         };
 

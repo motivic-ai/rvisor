@@ -16,10 +16,11 @@ use rvisor_kernel_fs::{
     DevFs, DevPtsFs, DirChildSnapshot, ECHO, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLLIN,
     EpollEvent, EpollWaitOutcome, FD_CLOEXEC, FdTable, FileKind, ICANON, ISIG, InodePayload,
     InodeSnapshot, MountFlags, MountFsKind, MountSnapshot, O_NONBLOCK, OpenFileSnapshot,
-    OpenFileTarget, OpenFlags, PipeSnapshot, PollEvents, PollFd, PtyIoctl, PtyIoctlResult,
-    S_ALLPERMS, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost,
-    TIOCPKT_DATA, TIOCPKT_FLUSHREAD, Termios, TmpFs, TmpFsConfig, UtimeSpec, VFS_SNAPSHOT_MAGIC,
-    VFS_SNAPSHOT_VERSION, Vfs, VfsSnapshot, VfsSnapshotError, Winsize,
+    OpenFileTarget, OpenFlags, PTY_BUF_CAPACITY, PipeSnapshot, PollEvents, PollFd, PtyIoctl,
+    PtyIoctlResult, PtySlaveRecordSnapshot, S_ALLPERMS, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG,
+    SeekFrom, StandaloneFileContentHost, TIOCPKT_DATA, TIOCPKT_FLUSHREAD, Termios, TmpFs,
+    TmpFsConfig, UtimeSpec, VFS_SNAPSHOT_MAGIC, VFS_SNAPSHOT_VERSION, Vfs, VfsSnapshot,
+    VfsSnapshotError, Winsize,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet, TaskTables};
@@ -1949,6 +1950,395 @@ fn m3_vfs_snapshot_pty_fail_closed_and_rollback() {
 
     vfs1.close_all_fds(&thread1, &fds_master);
     vfs1.close_all_fds(&thread1, &fds_slave);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    assert_eq!(vfs1.pty_registry().active_count(), 0);
+}
+
+fn capture_single_pty_pair_snapshot() -> VfsSnapshot {
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    mount_dev_and_pts(&vfs1, &thread1, ctx1);
+    let fds1 = FdTable::with_default_limit();
+    let m = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    vfs1.pty_ioctl(&thread1, &fds1, m, PtyIoctl::TiocSPtlck(false))
+        .unwrap();
+    let _s = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/pts/0",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    assert_eq!(vfs1.pty_registry().active_count(), 0);
+    snap
+}
+
+fn assert_corrupt_decode_and_restore_no_pty_leak(snap: &VfsSnapshot, label: &str) {
+    let encoded = snap.encode();
+    assert!(
+        matches!(
+            VfsSnapshot::decode(&encoded),
+            Err(VfsSnapshotError::Corrupt(_))
+        ),
+        "{label}: expected decode Corrupt"
+    );
+    let q = QuiescenceDomain::new();
+    let vfs = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q)).unwrap())).unwrap();
+    let thread = q.register();
+    let res = snap.restore_with_post_root(&vfs, &thread, |v, th| {
+        let rctx = v.create_root_fs_context(th, 0)?;
+        mount_dev_and_pts(v, th, rctx);
+        v.unpin_fs_context(th, rctx);
+        Ok(())
+    });
+    assert!(
+        matches!(res, Err(VfsSnapshotError::Corrupt(_))),
+        "{label}: expected restore Corrupt"
+    );
+    assert_eq!(held_lock_count(), 0);
+    assert_eq!(
+        vfs.pty_registry().active_count(),
+        0,
+        "{label}: failed restore leaked a PTY"
+    );
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_rejects_o_path_and_leaks_no_pty() {
+    let base = capture_single_pty_pair_snapshot();
+
+    // O_PATH on PtyMaster must fail decode and restore without registering any PTY.
+    let mut bad_master = base.clone();
+    let master_ofd = bad_master
+        .open_files
+        .iter_mut()
+        .find(|o| matches!(o.target, OpenFileTarget::PtyMaster { .. }))
+        .expect("PtyMaster OFD");
+    master_ofd.status_flags |= OpenFlags::PATH.bits();
+    assert_corrupt_decode_and_restore_no_pty_leak(&bad_master, "O_PATH on PtyMaster");
+
+    // O_PATH on PtySlave must fail decode and restore without registering any PTY.
+    let mut bad_slave = base;
+    let slave_ofd = bad_slave
+        .open_files
+        .iter_mut()
+        .find(|o| matches!(o.target, OpenFileTarget::PtySlave { .. }))
+        .expect("PtySlave OFD");
+    slave_ofd.status_flags |= OpenFlags::PATH.bits();
+    assert_corrupt_decode_and_restore_no_pty_leak(&bad_slave, "O_PATH on PtySlave");
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_external_master_cross_validation() {
+    let base = capture_single_pty_pair_snapshot();
+    let pty_id = base.ptys[0].id;
+
+    // Guest-owned master: accepted with no external masters; refused if claimed externally.
+    assert!(base.validate_external_master_ptys(&[]).is_ok());
+    assert!(matches!(
+        base.validate_external_master_ptys(&[pty_id]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+    // Missing PTY id is refused.
+    assert!(matches!(
+        base.validate_external_master_ptys(&[pty_id + 99]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // External-master snapshot: remove guest PtyMaster OFD and FD entry referencing it.
+    let mut external_snap = base.clone();
+    let master_ofd_idx = external_snap
+        .open_files
+        .iter()
+        .position(|o| matches!(o.target, OpenFileTarget::PtyMaster { .. }))
+        .unwrap() as u32;
+    external_snap.fd_tables[0]
+        .entries
+        .retain(|e| e.ofd_id != master_ofd_idx);
+    external_snap.open_files.remove(master_ofd_idx as usize);
+    for e in &mut external_snap.fd_tables[0].entries {
+        if e.ofd_id > master_ofd_idx {
+            e.ofd_id -= 1;
+        }
+    }
+    let external_snap = VfsSnapshot::decode(&external_snap.encode()).unwrap();
+
+    // Accepted with matching external master; refused with empty, duplicate, or wrong id.
+    assert!(
+        external_snap
+            .validate_external_master_ptys(&[pty_id])
+            .is_ok()
+    );
+    assert!(matches!(
+        external_snap.validate_external_master_ptys(&[]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+    assert!(matches!(
+        external_snap.validate_external_master_ptys(&[pty_id, pty_id]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+    assert!(matches!(
+        external_snap.validate_external_master_ptys(&[pty_id + 1]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    // Closed master with open slave: accepted with `&[]`, refused if claimed as external live master.
+    let mut closed_snap = external_snap.clone();
+    closed_snap.ptys[0].master_open = false;
+    closed_snap.ptys[0].hung_up = true;
+    closed_snap.ptys[0].pts_unpublished = true;
+    let closed_snap = VfsSnapshot::decode(&closed_snap.encode()).unwrap();
+    assert!(closed_snap.validate_external_master_ptys(&[]).is_ok());
+    assert!(matches!(
+        closed_snap.validate_external_master_ptys(&[pty_id]),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_id_overflow_and_exhaustion() {
+    let base = capture_single_pty_pair_snapshot();
+
+    // validate() refuses u64::MAX in pty_next_id, PtySnapshot.id, and ctty_pty_id.
+    let mut bad_next = base.clone();
+    bad_next.pty_next_id = u64::MAX;
+    assert_corrupt_decode_and_restore_no_pty_leak(&bad_next, "pty_next_id == u64::MAX");
+
+    let mut bad_pty_id = base.clone();
+    bad_pty_id.ptys[0].id = u64::MAX;
+    assert_corrupt_decode_and_restore_no_pty_leak(&bad_pty_id, "PtySnapshot.id == u64::MAX");
+
+    let mut bad_ctty = base.clone();
+    bad_ctty.fs_contexts[0].ctty_pty_id = u64::MAX;
+    assert_corrupt_decode_and_restore_no_pty_leak(&bad_ctty, "ctty_pty_id == u64::MAX");
+
+    // Exhaustion via `pty_next_id == u64::MAX - 1`: one open_ptmx succeeds, next returns ENOSPC.
+    let (vfs_empty, th_empty, ctx_empty) = new_vfs_with_root_tmpfs();
+    let empty_fds = FdTable::with_default_limit();
+    let mut near_max =
+        VfsSnapshot::capture(&vfs_empty, &th_empty, &[(1, ctx_empty)], &[(1, &empty_fds)]).unwrap();
+    vfs_empty.unpin_fs_context(&th_empty, ctx_empty);
+    near_max.pty_next_id = u64::MAX - 1;
+    let decoded_near = VfsSnapshot::decode(&near_max.encode()).unwrap();
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let th2 = q2.register();
+    let restored2 = decoded_near
+        .restore_with_post_root(&vfs2, &th2, |v, th| {
+            let rctx = v.create_root_fs_context(th, 0)?;
+            mount_dev_and_pts(v, th, rctx);
+            v.unpin_fs_context(th, rctx);
+            Ok(())
+        })
+        .unwrap();
+    let ctx2 = restored2.fs_contexts[&1];
+    let fds2 = &restored2.fd_tables[&1];
+
+    let fd_last = vfs2
+        .open(
+            &th2,
+            ctx2,
+            fds2,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .expect("opening id u64::MAX - 1 should succeed");
+    assert_eq!(vfs2.pty_of_fd(&th2, fds2, fd_last).unwrap().0, u64::MAX - 1);
+    assert_eq!(
+        vfs2.open(
+            &th2,
+            ctx2,
+            fds2,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        ),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(vfs2.pty_registry().active_count(), 1);
+    vfs2.close_all_fds(&th2, fds2);
+    vfs2.unpin_fs_context(&th2, ctx2);
+    assert_eq!(vfs2.pty_registry().active_count(), 0);
+
+    // Exhaustion via restored `PtySnapshot.id == u64::MAX - 1`: first open_ptmx returns ENOSPC.
+    let mut restored_max_minus_one = base;
+    restored_max_minus_one.ptys[0].id = u64::MAX - 1;
+    restored_max_minus_one.pty_next_id = 1;
+    let decoded_m1 = VfsSnapshot::decode(&restored_max_minus_one.encode()).unwrap();
+
+    let q3 = QuiescenceDomain::new();
+    let vfs3 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q3)).unwrap())).unwrap();
+    let th3 = q3.register();
+    let restored3 = decoded_m1
+        .restore_with_post_root(&vfs3, &th3, |v, th| {
+            let rctx = v.create_root_fs_context(th, 0)?;
+            mount_dev_and_pts(v, th, rctx);
+            v.unpin_fs_context(th, rctx);
+            Ok(())
+        })
+        .unwrap();
+    let ctx3 = restored3.fs_contexts[&1];
+    let fds3 = &restored3.fd_tables[&1];
+    assert_eq!(
+        vfs3.open(
+            &th3,
+            ctx3,
+            fds3,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        ),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(vfs3.pty_registry().active_count(), 1);
+    vfs3.close_all_fds(&th3, fds3);
+    vfs3.unpin_fs_context(&th3, ctx3);
+    assert_eq!(vfs3.pty_registry().active_count(), 0);
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_validation_invariants_and_decode_ready_bound() {
+    let base = capture_single_pty_pair_snapshot();
+
+    // Negative fg_pgrp refused.
+    let mut neg_pgrp = base.clone();
+    neg_pgrp.ptys[0].fg_pgrp = -1;
+    assert_corrupt_decode_and_restore_no_pty_leak(&neg_pgrp, "negative fg_pgrp");
+
+    // Empty Line and Raw slave_ready records refused.
+    let mut empty_line = base.clone();
+    empty_line.ptys[0]
+        .slave_ready
+        .push(PtySlaveRecordSnapshot::Line(Vec::new()));
+    assert_corrupt_decode_and_restore_no_pty_leak(&empty_line, "empty Line slave_ready");
+
+    let mut empty_raw = base.clone();
+    empty_raw.ptys[0]
+        .slave_ready
+        .push(PtySlaveRecordSnapshot::Raw(Vec::new()));
+    assert_corrupt_decode_and_restore_no_pty_leak(&empty_raw, "empty Raw slave_ready");
+
+    // Duplicate non-zero session across two PTYs refused.
+    let mut dup_session = base.clone();
+    let mut second = dup_session.ptys[0].clone();
+    second.id += 1;
+    second.index += 1;
+    dup_session.ptys[0].session = 42;
+    second.session = 42;
+    dup_session.ptys.push(second);
+    assert_corrupt_decode_and_restore_no_pty_leak(&dup_session, "duplicate non-zero session");
+
+    // Cumulative slave_ready bytes exceeding PTY_BUF_CAPACITY refused in decode() before copying.
+    let mut oversized = base.clone();
+    oversized.ptys[0].slave_ready = vec![
+        PtySlaveRecordSnapshot::Line(vec![b'a'; PTY_BUF_CAPACITY - 1]),
+        PtySlaveRecordSnapshot::Line(vec![b'b'; 2]),
+    ];
+    assert_corrupt_decode_and_restore_no_pty_leak(&oversized, "oversized cumulative slave_ready");
+
+    // Truncated wire blob whose second record claims `PTY_BUF_CAPACITY` bytes after a 10-byte
+    // first record must fail with "exceeds limit" (not "unexpected end of buffer"), proving
+    // decode() bounds cumulative ready bytes before allocating or copying the payload.
+    let mut two_rec = base;
+    two_rec.ptys[0].slave_ready = vec![
+        PtySlaveRecordSnapshot::Line(vec![b'x'; 10]),
+        PtySlaveRecordSnapshot::Line(vec![b'y'; 4]),
+    ];
+    let mut wire = two_rec.encode();
+    let needle = [
+        1u8, 10, 0, 0, 0, b'x', b'x', b'x', b'x', b'x', b'x', b'x', b'x', b'x', b'x', 1, 4, 0, 0, 0,
+    ];
+    let pos = wire
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("locate slave_ready records in wire bytes");
+    let second_len_off = pos + 16;
+    wire[second_len_off..second_len_off + 4]
+        .copy_from_slice(&(PTY_BUF_CAPACITY as u32).to_le_bytes());
+    wire.truncate(second_len_off + 4);
+    let err = VfsSnapshot::decode(&wire).expect_err("expected cumulative bound error before copy");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("exceeds limit"),
+        "expected decode() cumulative limit error before read_exact, got: {msg}"
+    );
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_unpublished_pts_preserves_chmod_chown() {
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    mount_dev_and_pts(&vfs1, &thread1, ctx1);
+    let fds1 = FdTable::with_default_limit();
+
+    let m = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    vfs1.pty_ioctl(&thread1, &fds1, m, PtyIoctl::TiocSPtlck(false))
+        .unwrap();
+    vfs1.chmod(&thread1, ctx1, b"/dev/pts/0", 0o600).unwrap();
+    vfs1.chown(&thread1, ctx1, b"/dev/pts/0", Some(1234), Some(56), true)
+        .unwrap();
+    let (peer_fd, _) = vfs1
+        .open_pty_peer(&thread1, &fds1, m, OpenFlags::RDWR | OpenFlags::NONBLOCK)
+        .unwrap();
+    // Closing the master unpublishes `/dev/pts/0` while the Peer slave remains open.
+    vfs1.close(&thread1, &fds1, m).unwrap();
+    assert_eq!(vfs1.stat(&thread1, ctx1, b"/dev/pts/0"), Err(Errno::ENOENT));
+
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    let decoded = VfsSnapshot::decode(&snap.encode()).unwrap();
+    assert_eq!(decoded.ptys.len(), 1);
+    assert!(decoded.ptys[0].pts_unpublished);
+    assert_eq!(decoded.ptys[0].pts_mode, 0o600);
+    assert_eq!(
+        (decoded.ptys[0].pts_uid, decoded.ptys[0].pts_gid),
+        (1234, 56)
+    );
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded
+        .restore_with_post_root(&vfs2, &thread2, |v, th| {
+            let rctx = v.create_root_fs_context(th, 0)?;
+            mount_dev_and_pts(v, th, rctx);
+            v.unpin_fs_context(th, rctx);
+            Ok(())
+        })
+        .unwrap();
+    let fds2 = &restored.fd_tables[&1];
+    let st = vfs2.fstat(&thread2, fds2, peer_fd).unwrap();
+    assert_eq!(st.mode & S_ALLPERMS, 0o600);
+    assert_eq!((st.uid, st.gid), (1234, 56));
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(vfs2.pty_registry().active_count(), 0);
+
+    vfs1.close_all_fds(&thread1, &fds1);
     vfs1.unpin_fs_context(&thread1, ctx1);
     assert_eq!(vfs1.pty_registry().active_count(), 0);
 }

@@ -1441,11 +1441,19 @@ impl VfsSnapshot {
         let mut min_next_id = self.pty_next_id.max(1);
         for ctx in &self.fs_contexts {
             if ctx.ctty_pty_id != 0 {
-                min_next_id = min_next_id.max(ctx.ctty_pty_id.saturating_add(1));
+                let next = ctx
+                    .ctty_pty_id
+                    .checked_add(1)
+                    .ok_or(VfsSnapshotError::Errno(Errno::ENOSPC))?;
+                min_next_id = min_next_id.max(next);
             }
         }
         for psnap in &self.ptys {
-            min_next_id = min_next_id.max(psnap.id.saturating_add(1));
+            let next = psnap
+                .id
+                .checked_add(1)
+                .ok_or(VfsSnapshotError::Errno(Errno::ENOSPC))?;
+            min_next_id = min_next_id.max(next);
             let state = CapturedPtyState {
                 id: psnap.id,
                 index: psnap.index,
@@ -2350,6 +2358,12 @@ impl VfsSnapshot {
                     "invalid FsContext path".to_owned(),
                 ));
             }
+            if c.ctty_pty_id == u64::MAX {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "FsContext {} ctty_pty_id must be < u64::MAX",
+                    c.context_id
+                )));
+            }
         }
 
         if self.pipes.len() > MAX_PIPES {
@@ -2403,15 +2417,16 @@ impl VfsSnapshot {
         if self.ptys.len() > MAX_PTYS {
             return Err(VfsSnapshotError::Corrupt("too many ptys".to_owned()));
         }
-        if self.pty_next_id == 0 {
+        if self.pty_next_id == 0 || self.pty_next_id == u64::MAX {
             return Err(VfsSnapshotError::Corrupt(
-                "pty_next_id must be >= 1".to_owned(),
+                "pty_next_id must be in 1..u64::MAX".to_owned(),
             ));
         }
         let mut seen_pty_ids = HashSet::with_capacity(self.ptys.len());
         let mut seen_pty_indices = HashSet::with_capacity(self.ptys.len());
+        let mut seen_pty_sessions = HashSet::with_capacity(self.ptys.len());
         for (i, p) in self.ptys.iter().enumerate() {
-            if p.id == 0 || !seen_pty_ids.insert(p.id) {
+            if p.id == 0 || p.id == u64::MAX || !seen_pty_ids.insert(p.id) {
                 return Err(VfsSnapshotError::Corrupt(format!(
                     "pty {i} invalid or duplicate id {}",
                     p.id
@@ -2421,6 +2436,18 @@ impl VfsSnapshot {
                 return Err(VfsSnapshotError::Corrupt(format!(
                     "pty {i} duplicate index {}",
                     p.index
+                )));
+            }
+            if p.session != 0 && !seen_pty_sessions.insert(p.session) {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} duplicate session {}",
+                    p.session
+                )));
+            }
+            if p.fg_pgrp < 0 {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} negative fg_pgrp {}",
+                    p.fg_pgrp
                 )));
             }
             if (p.pkt_status & !(TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE)) != 0 {
@@ -2447,7 +2474,14 @@ impl VfsSnapshot {
             let mut ready_bytes = 0usize;
             for rec in &p.slave_ready {
                 let len = match rec {
-                    PtySlaveRecordSnapshot::Line(v) | PtySlaveRecordSnapshot::Raw(v) => v.len(),
+                    PtySlaveRecordSnapshot::Line(v) | PtySlaveRecordSnapshot::Raw(v) => {
+                        if v.is_empty() {
+                            return Err(VfsSnapshotError::Corrupt(format!(
+                                "pty {i} empty slave_ready data record"
+                            )));
+                        }
+                        v.len()
+                    }
                     PtySlaveRecordSnapshot::Eof => 0,
                 };
                 ready_bytes = ready_bytes.saturating_add(len);
@@ -2572,6 +2606,11 @@ impl VfsSnapshot {
                     }
                 }
                 OpenFileTarget::PtyMaster { pty_idx } => {
+                    if OpenFlags::from_bits(ofd.status_flags).contains(OpenFlags::PATH) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} PTY master must not have O_PATH"
+                        )));
+                    }
                     let Some(p) = self.ptys.get(*pty_idx as usize) else {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid pty_idx {pty_idx}"
@@ -2591,6 +2630,11 @@ impl VfsSnapshot {
                     }
                 }
                 OpenFileTarget::PtySlave { pty_idx, .. } => {
+                    if OpenFlags::from_bits(ofd.status_flags).contains(OpenFlags::PATH) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} PTY slave must not have O_PATH"
+                        )));
+                    }
                     if (*pty_idx as usize) >= self.ptys.len() {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid pty_idx {pty_idx}"
@@ -2685,10 +2729,63 @@ impl VfsSnapshot {
 
         Ok(())
     }
+
+    /// Cross-check externally owned PTY master ids (the restore-side mirror of
+    /// `external_master_ptys` on capture) against this snapshot's PTYs and guest
+    /// `PtyMaster` open file descriptions.
+    pub fn validate_external_master_ptys(
+        &self,
+        external_master_ptys: &[u64],
+    ) -> Result<(), VfsSnapshotError> {
+        let mut has_guest_master = vec![false; self.ptys.len()];
+        for (i, ofd) in self.open_files.iter().enumerate() {
+            if let OpenFileTarget::PtyMaster { pty_idx } = ofd.target {
+                let Some(slot) = has_guest_master.get_mut(pty_idx as usize) else {
+                    return Err(VfsSnapshotError::Corrupt(format!(
+                        "ofd {i} invalid pty_idx {pty_idx}"
+                    )));
+                };
+                *slot = true;
+            }
+        }
+        let mut has_external_master = vec![false; self.ptys.len()];
+        for &ext_id in external_master_ptys {
+            let Some(pty_idx) = self.ptys.iter().position(|p| p.id == ext_id) else {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} missing from VFS snapshot"
+                )));
+            };
+            if !self.ptys[pty_idx].master_open {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} references closed PTY master"
+                )));
+            }
+            if has_guest_master[pty_idx] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} conflicts with guest PTY master description"
+                )));
+            }
+            if has_external_master[pty_idx] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "duplicate external PTY master {ext_id}"
+                )));
+            }
+            has_external_master[pty_idx] = true;
+        }
+        for (i, p) in self.ptys.iter().enumerate() {
+            if p.master_open && !has_guest_master[i] && !has_external_master[i] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {} has open master without guest or external owner",
+                    p.id
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Binary Wire Format Codec (`RVFS0001`, version 1)
+// Binary Wire Format Codec (`RVFS0001`, version 2)
 // ---------------------------------------------------------------------------
 
 struct Encoder {
@@ -3251,14 +3348,20 @@ impl VfsSnapshot {
             let canon_line = d.bytes(PTY_CANON_LINE_MAX, "pty canon_line")?;
             let rec_count = d.count(PTY_BUF_CAPACITY, "pty slave_ready")?;
             let mut slave_ready = Vec::with_capacity(rec_count.min(256));
+            let mut ready_bytes = 0usize;
             for _ in 0..rec_count {
+                let remaining = PTY_BUF_CAPACITY - ready_bytes;
                 let rec = match d.u8()? {
-                    1 => PtySlaveRecordSnapshot::Line(
-                        d.bytes(PTY_BUF_CAPACITY, "pty slave_ready line")?,
-                    ),
-                    2 => PtySlaveRecordSnapshot::Raw(
-                        d.bytes(PTY_BUF_CAPACITY, "pty slave_ready raw")?,
-                    ),
+                    1 => {
+                        let v = d.bytes(remaining, "pty slave_ready line")?;
+                        ready_bytes += v.len();
+                        PtySlaveRecordSnapshot::Line(v)
+                    }
+                    2 => {
+                        let v = d.bytes(remaining, "pty slave_ready raw")?;
+                        ready_bytes += v.len();
+                        PtySlaveRecordSnapshot::Raw(v)
+                    }
                     3 => PtySlaveRecordSnapshot::Eof,
                     t => {
                         return Err(VfsSnapshotError::Corrupt(format!(
