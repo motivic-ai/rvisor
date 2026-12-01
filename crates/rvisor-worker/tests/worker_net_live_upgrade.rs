@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -41,8 +41,9 @@ use rvisor_worker::live_upgrade::{
 };
 use rvisor_worker::net::{EgressUplinkMode, NetConfig, WorkerNet};
 use rvisor_worker_switch::{
-    CidrProto, CidrRule, EgressPolicy, IpCidr, NetPolicySpec, PortRange, RuleAction, ShmNicError,
-    SwitchUpgradeError, WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump,
+    CidrProto, CidrRule, EgressPolicy, IpCidr, NetPolicySpec, NonceGenerator, PortRange,
+    RuleAction, ShmNicError, SwitchUpgradeError, TunnelCrypto, TunnelHeader, WardenNicDriver,
+    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, encode_tunnel_datagram,
 };
 
 struct TempDirGuard {
@@ -330,7 +331,30 @@ fn test_net_config() -> NetConfig {
         egress_uplink: rvisor_worker::EgressUplinkMode::None,
         egress_uplink_allow: Vec::new(),
         egress_uplink_deny: Vec::new(),
+        ..NetConfig::default()
     }
+}
+
+fn send_test_tunnel_datagram(dst: SocketAddr, region_id: u16, tunnel_key: [u8; 32]) {
+    let crypto = TunnelCrypto {
+        inter_region_key: tunnel_key,
+        inter_region_key_id: 0,
+        intra_region_key: None,
+    };
+    let nonce_gen = NonceGenerator::new();
+    let hdr = TunnelHeader::unknown_sandbox(
+        JobId::new(9, 999),
+        42,
+        PlacementEpoch(1),
+        region_id.wrapping_add(1),
+        region_id,
+    );
+    let datagram =
+        encode_tunnel_datagram(hdr, &[], &crypto, &nonce_gen).expect("encode tunnel datagram");
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind test tunnel sender");
+    sender
+        .send_to(&datagram, dst)
+        .expect("send test tunnel datagram");
 }
 
 fn sample_envelope(worker_id: u64, job_a: JobId, job_b: JobId) -> HandoverEnvelope {
@@ -372,6 +396,8 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
 
     let active_net =
         WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+    let tunnel_addr = active_net.tunnel_addr();
+    assert_ne!(tunnel_addr.port(), 0);
     assert_eq!(active_net.free_egress_block_count(), 3);
 
     let lease = Instant::now() + Duration::from_secs(60);
@@ -419,7 +445,10 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     let (job_b_ctl, _job_b_peer) = UnixStream::pair().unwrap();
     let envelope = sample_envelope(worker_id, job_a, job_b);
 
-    let standby_cfg = cfg.clone();
+    let mut standby_cfg = cfg.clone();
+    // Matches a live upgrade where the standby carries the same explicit `--net-tunnel-bind`
+    // as the active worker: `prepare_from_peer` must inherit the socket rather than re-bind.
+    standby_cfg.tunnel_bind = tunnel_addr;
     let standby_thread = thread::spawn(move || {
         let session = StandbyHandoverSession::prepare(
             &standby_handover_sock,
@@ -478,6 +507,23 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     assert_eq!(committed.listen_fds.len(), 1);
     assert_eq!(committed.job_fds.len(), 2);
     let new_net = committed.net.expect("standby committed WorkerNet");
+    assert_eq!(
+        new_net.tunnel_addr(),
+        tunnel_addr,
+        "tunnel address must survive live upgrade unchanged"
+    );
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+    assert_eq!(new_net.switch().stats().tunnel_rx_datagrams, 0);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().tunnel_rx_datagrams == 1
+        }),
+        "new switch did not receive tunnel datagram at {tunnel_addr}: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
     assert_eq!(
@@ -539,6 +585,8 @@ fn atomic_rollback_on_rejected_handover_leaves_tcp_uninterrupted() {
 
     let active_net =
         WorkerNet::start(&cfg, worker_id, region_id, tunnel_key).expect("start active WorkerNet");
+    let tunnel_addr = active_net.tunnel_addr();
+    assert_ne!(tunnel_addr.port(), 0);
 
     let lease = Instant::now() + Duration::from_secs(60);
     let job_a = JobId::new(2, 201);
@@ -618,6 +666,21 @@ fn atomic_rollback_on_rejected_handover_leaves_tcp_uninterrupted() {
     assert_eq!(coordinator.state(), WorkerUpgradeState::Active);
     assert_eq!(active_net.attached_sandbox_count(), 2);
     assert_eq!(active_net.switch().registered_sandbox_count(), 2);
+    assert_eq!(
+        active_net.tunnel_addr(),
+        tunnel_addr,
+        "tunnel address must be unchanged after aborted upgrade"
+    );
+    assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            active_net.switch().stats().tunnel_rx_datagrams == 1
+        }),
+        "active switch did not receive tunnel datagram at {tunnel_addr} after abort: {:?}",
+        active_net.switch().stats()
+    );
+    assert_eq!(active_net.switch().stats().crypto_auth_drops, 0);
 
     // The exact same established TCP connection continues streaming uninterrupted.
     for round in 0u8..3 {

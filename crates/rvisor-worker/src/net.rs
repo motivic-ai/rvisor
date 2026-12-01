@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,7 +49,7 @@ impl EgressUplinkMode {
 }
 
 /// `--net*` and `--egress-uplink*` flags of the worker personality.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConfig {
     /// Tenant of a sandbox whose spawn push names none (a control plane older than
     /// `SPAWN_TENANT_PROTOCOL_VERSION`).
@@ -64,6 +64,21 @@ pub struct NetConfig {
     /// Additional CIDRs denied by the host-socket uplink (`--egress-uplink-deny <cidr>`),
     /// checked before `egress_uplink_allow` and built-in rules.
     pub egress_uplink_deny: Vec<IpCidr>,
+    /// UDP address the switch binds for cross-host tunnel traffic (`--net-tunnel-bind <ip:port>`).
+    pub tunnel_bind: SocketAddr,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            tenant_id: 0,
+            egress_blocks: Vec::new(),
+            egress_uplink: EgressUplinkMode::default(),
+            egress_uplink_allow: Vec::new(),
+            egress_uplink_deny: Vec::new(),
+            tunnel_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        }
+    }
 }
 
 /// The NIC socket a warden started with `--nic-socket` listens on, beside its control socket.
@@ -174,8 +189,9 @@ impl WorkerNet {
         tunnel_key: [u8; 32],
     ) -> io::Result<Self> {
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
-        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
-            .map_err(|e| io::Error::other(format!("switch tunnel bind: {e}")))?;
+        let transport = UdpTunnelTransport::bind(cfg.tunnel_bind).map_err(|e| {
+            io::Error::other(format!("switch tunnel bind {}: {e}", cfg.tunnel_bind))
+        })?;
         let upstream_dns = build_upstream_dns(cfg.egress_uplink);
         let clock = Arc::new(WorkerClock(Instant::now()));
         let switch = Switch::new(
@@ -218,6 +234,11 @@ impl WorkerNet {
     /// Underlying [`Switch`] instance.
     pub fn switch(&self) -> &Arc<Switch> {
         &self.switch
+    }
+
+    /// Bound UDP address of this worker's switch tunnel socket.
+    pub fn tunnel_addr(&self) -> SocketAddr {
+        self.switch.local_tunnel_addr()
     }
 
     /// Deterministic IPv6 address assigned to `job_id` by this worker's switch.
@@ -454,6 +475,8 @@ impl StandbyWorkerNet {
     /// **Phase 1 (standby receiver):** Authenticate the active worker via `SO_PEERCRED` and
     /// HMAC-SHA256 (derived from `tunnel_key`), receive the prepare bundle over `switch_sock`,
     /// and attach every sandbox's `SharedMemNicPort` in read-only standby mode (zero SHM writes).
+    ///
+    /// Inherits the active worker's UDP tunnel socket; `cfg.tunnel_bind` is not used on this path.
     pub fn prepare_from_peer(
         cfg: &NetConfig,
         worker_id: WorkerId,
@@ -462,12 +485,9 @@ impl StandbyWorkerNet {
         switch_sock: &UnixStream,
     ) -> Result<Self, SwitchUpgradeError> {
         let config = build_switch_config(cfg, worker_id, region_id, tunnel_key);
-        let transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().expect("literal"))
-            .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Tunnel(e)))?;
         let clock = Arc::new(WorkerClock(Instant::now()));
-        let standby = StandbySwitch::recv_upgrade_prepare(
+        let standby = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
             config,
-            Arc::new(transport),
             Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
             Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
             build_upstream_dns(cfg.egress_uplink),
@@ -989,5 +1009,27 @@ mod tests {
 
             net.stop();
         }
+    }
+
+    #[test]
+    fn tunnel_addr_reports_bound_port_from_tunnel_bind() {
+        let cfg = NetConfig {
+            tunnel_bind: "127.0.0.1:0".parse().unwrap(),
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [15; 32]).unwrap();
+        let addr = net.tunnel_addr();
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(addr.port(), 0);
+        net.stop();
+
+        // Binding to an already-occupied port fails, confirming `cfg.tunnel_bind` is used.
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy_cfg = NetConfig {
+            tunnel_bind: occupied.local_addr().unwrap(),
+            ..NetConfig::default()
+        };
+        assert!(WorkerNet::start(&busy_cfg, 1, 0, [15; 32]).is_err());
+        drop(occupied);
     }
 }
