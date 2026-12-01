@@ -342,8 +342,25 @@ impl NetStack {
                 }
             }
         }
-        let (n, actions) = self.with_tx(now_us, |tx| self.tcp.send(sock, data, now_us, tx));
-        Ok((n?, actions))
+        let mut total = 0usize;
+        let mut all_actions = DeferredActions::new();
+        loop {
+            let (res, actions) =
+                self.with_tx(now_us, |tx| self.tcp.send(sock, &data[total..], now_us, tx));
+            all_actions.extend(actions);
+            match res {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total >= data.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((total, all_actions))
     }
 
     pub fn tcp_recv(
@@ -580,7 +597,67 @@ impl NetStack {
         local_ip: IpAddrBytes,
         echo_id: u16,
     ) -> Result<u16, Errno> {
+        // Validate that `local_ip` is unspecified or a unicast address configured on a local interface.
+        if !local_ip.is_unspecified() {
+            if local_ip.version == 6 && local_ip.bytes[0] == 0xff {
+                return Err(Errno::EINVAL);
+            }
+            let target_ip: std::net::IpAddr = if local_ip.version == 4 {
+                std::net::IpAddr::V4(Ipv4Addr::from(local_ip.v4_octets()))
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(local_ip.bytes))
+            };
+            let ifaces = self.iface.read().unwrap();
+            let has_addr = ifaces
+                .iter_addrs(0)
+                .into_iter()
+                .any(|(_, a)| a.addr == target_ip);
+            if !has_addr {
+                return Err(net_errno::EADDRNOTAVAIL);
+            }
+        }
         self.icmp.lock().unwrap().bind(id, local_ip, echo_id)
+    }
+
+    pub fn icmp_connect(&self, id: IcmpSocketId, peer_ip: IpAddrBytes) -> Result<(), Errno> {
+        self.icmp.lock().unwrap().connect(id, peer_ip)
+    }
+
+    pub fn icmp_getpeername(&self, id: IcmpSocketId) -> Result<SocketAddr, Errno> {
+        self.icmp.lock().unwrap().getpeername(id)
+    }
+
+    pub fn icmp_getsockopt(
+        &self,
+        id: IcmpSocketId,
+        level: i32,
+        optname: i32,
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        self.icmp
+            .lock()
+            .unwrap()
+            .getsockopt(id, level, optname, out)
+    }
+
+    pub fn icmp_setsockopt(
+        &self,
+        id: IcmpSocketId,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+    ) -> Result<(), Errno> {
+        self.icmp
+            .lock()
+            .unwrap()
+            .setsockopt(id, level, optname, val)
+    }
+
+    pub fn icmp_socket_options(
+        &self,
+        id: IcmpSocketId,
+    ) -> Result<crate::sockopt::SocketOptions, Errno> {
+        self.icmp.lock().unwrap().socket_options(id)
     }
 
     pub fn icmp_send_echo(
@@ -591,12 +668,23 @@ impl NetStack {
         payload: &[u8],
         now_us: u64,
     ) -> Result<(usize, DeferredActions), Errno> {
+        self.icmp_send_echo_opt(id, Some(dst_ip), echo_seq, payload, now_us)
+    }
+
+    pub fn icmp_send_echo_opt(
+        &self,
+        id: IcmpSocketId,
+        dst_ip: Option<IpAddrBytes>,
+        echo_seq: u16,
+        payload: &[u8],
+        now_us: u64,
+    ) -> Result<(usize, DeferredActions), Errno> {
         let (v4, v6) = self.default_local_addrs();
         let (n, actions) = self.with_tx(now_us, |tx| {
             self.icmp
                 .lock()
                 .unwrap()
-                .send_echo(id, dst_ip, echo_seq, payload, v4, v6, tx)
+                .send_echo_opt(id, dst_ip, echo_seq, payload, v4, v6, tx)
         });
         Ok((n?, actions))
     }
@@ -1195,11 +1283,21 @@ impl NetStack {
                 let Some(pkt) = parse_icmp_from_ip(&ip_pkt, csum_mode) else {
                     return;
                 };
+                let (ip_tos, ip_ttl) = if ip_pkt.version == 4 && full_frame.len() >= 20 {
+                    (full_frame[1], full_frame[8])
+                } else if ip_pkt.version == 6 && full_frame.len() >= 40 {
+                    (
+                        ((full_frame[0] & 0x0f) << 4) | (full_frame[1] >> 4),
+                        full_frame[7],
+                    )
+                } else {
+                    (0, 64)
+                };
                 let action = self
                     .icmp
                     .lock()
                     .unwrap()
-                    .on_icmp_packet(&pkt, tx_sink, actions);
+                    .on_icmp_packet_with_ip_meta(&pkt, ip_tos, ip_ttl, tx_sink, actions);
                 if let IcmpIngressAction::PropagateError { kind, quoted } = action {
                     self.propagate_icmp_error(&pkt, kind, quoted, now_us, tx_sink, actions);
                 }

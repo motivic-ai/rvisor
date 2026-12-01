@@ -54,11 +54,37 @@ impl NetlinkPortTable {
 
     /// Bind an explicit port ID (`!= 0`), or auto-allocate a unique port ID when `requested == 0`.
     pub fn allocate(&mut self, requested: u32) -> Result<u32, Errno> {
+        self.allocate_with_hint(requested, 0)
+    }
+
+    /// Bind an explicit port ID (`!= 0`), or auto-allocate a unique port ID when `requested == 0`,
+    /// preferring `hint_pid` (the caller's PID, per Linux `netlink_autobind`) when unused, and
+    /// falling back to a negative (`>= 0x8000_0001`) port ID if `hint_pid` is already taken.
+    pub fn allocate_with_hint(&mut self, requested: u32, hint_pid: u32) -> Result<u32, Errno> {
         if requested != 0 {
             if self.used.insert(requested) {
                 return Ok(requested);
             }
             return Err(net_errno::EADDRINUSE);
+        }
+
+        if hint_pid != 0 {
+            if self.used.insert(hint_pid) {
+                return Ok(hint_pid);
+            }
+            // Linux falls back to negative port IDs (high bit set) when the PID is already bound.
+            for _ in 0..0x7fff_ffffu32 {
+                let candidate = 0x8000_0000u32 | (self.next_auto & 0x7fff_ffff);
+                self.next_auto = if self.next_auto >= 0x7fff_ffff {
+                    1
+                } else {
+                    self.next_auto + 1
+                };
+                if candidate != 0 && self.used.insert(candidate) {
+                    return Ok(candidate);
+                }
+            }
+            return Err(net_errno::EADDRNOTAVAIL);
         }
 
         // Auto-assign a free non-zero port ID.
@@ -104,6 +130,7 @@ pub struct NetlinkRecvResult {
 pub struct NetlinkSocket {
     sock_type: i32,
     protocol: i32,
+    owner_pid: u32,
     bound: bool,
     addr: NetlinkAddr,
     recv_queue: VecDeque<Vec<u8>>,
@@ -126,6 +153,7 @@ impl NetlinkSocket {
         Ok(Self {
             sock_type,
             protocol,
+            owner_pid: 0,
             bound: false,
             addr: NetlinkAddr::default(),
             recv_queue: VecDeque::new(),
@@ -134,6 +162,11 @@ impl NetlinkSocket {
             wait_token,
             options: SocketOptions::default(),
         })
+    }
+
+    /// Record the owning process PID so auto-bind prefers it per Linux `netlink_autobind`.
+    pub fn set_owner_pid(&mut self, pid: u32) {
+        self.owner_pid = pid;
     }
 
     pub fn wait_token(&self) -> WaitToken {
@@ -161,7 +194,7 @@ impl NetlinkSocket {
             self.addr.groups = addr.groups;
             return Ok(self.addr);
         }
-        let assigned = ports.allocate(addr.port_id)?;
+        let assigned = ports.allocate_with_hint(addr.port_id, self.owner_pid)?;
         self.addr = NetlinkAddr {
             port_id: assigned,
             groups: addr.groups,
@@ -206,7 +239,7 @@ impl NetlinkSocket {
         deferred: &mut DeferredActions,
     ) -> Result<(usize, Vec<NetlinkBroadcast>), Errno> {
         if !self.bound {
-            let assigned = ports.allocate(0)?;
+            let assigned = ports.allocate_with_hint(0, self.owner_pid)?;
             self.addr.port_id = assigned;
             self.bound = true;
         }

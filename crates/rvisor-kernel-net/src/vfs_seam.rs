@@ -220,8 +220,18 @@ impl NetlinkTable {
     }
 
     pub fn create(&mut self, sock_type: i32, protocol: i32) -> Result<NetlinkSocketId, Errno> {
+        self.create_with_pid(sock_type, protocol, 0)
+    }
+
+    pub fn create_with_pid(
+        &mut self,
+        sock_type: i32,
+        protocol: i32,
+        owner_pid: u32,
+    ) -> Result<NetlinkSocketId, Errno> {
         let id = NetlinkSocketId(self.next_id);
-        let sock = NetlinkSocket::new(sock_type, protocol, id.wait_token())?;
+        let mut sock = NetlinkSocket::new(sock_type, protocol, id.wait_token())?;
+        sock.set_owner_pid(owner_pid);
         self.next_id = self.next_id.checked_add(1).ok_or(Errno::ENOSPC)?;
         self.sockets.insert(id.0, sock);
         Ok(id)
@@ -1361,6 +1371,7 @@ impl NetSubsystem {
                         Err(net_errno::EPROTONOSUPPORT)
                     }
                 }
+                SOCK_RAW => Err(Errno::EPERM),
                 _ => Err(net_errno::ESOCKTNOSUPPORT),
             },
             AF_UNIX => {
@@ -1385,11 +1396,12 @@ impl NetSubsystem {
                 )
             }
             AF_NETLINK => {
-                let id = self
-                    .netlink
-                    .lock()
-                    .unwrap()
-                    .create(decoded.sock_type, protocol)?;
+                let owner_pid = u32::try_from(creds.pid).unwrap_or(0);
+                let id = self.netlink.lock().unwrap().create_with_pid(
+                    decoded.sock_type,
+                    protocol,
+                    owner_pid,
+                )?;
                 match vfs.create_anon_fd(
                     thread,
                     fd_table,
@@ -1446,7 +1458,13 @@ impl NetSubsystem {
         let domain_u16 = u16::try_from(domain).map_err(|_| net_errno::EAFNOSUPPORT)?;
         match domain_u16 {
             AF_UNIX => {}
-            AF_INET | AF_INET6 | AF_NETLINK => return Err(net_errno::EOPNOTSUPP),
+            AF_INET | AF_INET6 => {
+                if !matches!(decoded.sock_type, SOCK_STREAM | SOCK_DGRAM | SOCK_RAW) {
+                    return Err(net_errno::ESOCKTNOSUPPORT);
+                }
+                return Err(net_errno::EOPNOTSUPP);
+            }
+            AF_NETLINK => return Err(net_errno::EOPNOTSUPP),
             _ => return Err(net_errno::EAFNOSUPPORT),
         }
         if protocol != 0 && protocol != i32::from(AF_UNIX) {
@@ -1551,11 +1569,17 @@ impl NetSubsystem {
                         }
                         return Ok(());
                     }
+                    if domain == AF_INET6 as u8 && matches!(addr, LinuxSockAddr::Inet(..)) {
+                        return Err(Errno::EINVAL);
+                    }
                     let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.udp_bind(id, sa)?;
                     Ok(())
                 }
                 InetSocketKey::Icmp { id, domain } => {
+                    if domain == AF_INET6 as u8 && matches!(addr, LinuxSockAddr::Inet(..)) {
+                        return Err(Errno::EINVAL);
+                    }
                     let sa = linux_to_inet_addr(domain, addr)?;
                     let _ = self.stack.icmp_bind(id, sa.ip, sa.port)?;
                     Ok(())
@@ -1917,7 +1941,13 @@ impl NetSubsystem {
                     };
                     self.stack.udp_connect(id, sa)
                 }
-                InetSocketKey::Icmp { .. } => Err(net_errno::EOPNOTSUPP),
+                InetSocketKey::Icmp { id, domain } => {
+                    if matches!(addr, LinuxSockAddr::Unspec) {
+                        return self.stack.icmp_connect(id, IpAddrBytes::default());
+                    }
+                    let sa = linux_to_inet_addr(domain, addr)?;
+                    self.stack.icmp_connect(id, sa.ip)
+                }
             },
             ResolvedSocket::Unix(ep) => {
                 let uaddr = match addr {
@@ -2013,7 +2043,10 @@ impl NetSubsystem {
                     let sa = self.stack.udp_getpeername(id)?;
                     Ok(inet_addr_to_linux(domain, sa))
                 }
-                InetSocketKey::Icmp { .. } => Err(net_errno::ENOTCONN),
+                InetSocketKey::Icmp { id, domain } => {
+                    let sa = self.stack.icmp_getpeername(id)?;
+                    Ok(inet_addr_to_linux(domain, sa))
+                }
             },
             ResolvedSocket::Unix(ep) => Ok(LinuxSockAddr::Unix(self.unix.getpeername(ep)?)),
             ResolvedSocket::Netlink(id) => {
@@ -2099,7 +2132,12 @@ impl NetSubsystem {
                         return Err(Errno::EPIPE);
                     }
                     let dest_sa = match dest {
-                        Some(d) => Some(linux_to_inet_addr(domain, d)?),
+                        Some(d) => Some(match (domain as u16, d) {
+                            (AF_INET6, LinuxSockAddr::Inet(v4, port)) => {
+                                SocketAddr::new(IpAddrBytes::to_ipv6_mapped(*v4), *port)
+                            }
+                            _ => linux_to_inet_addr(domain, d)?,
+                        }),
                         None => None,
                     };
                     let (n, actions) = self.stack.udp_sendto(id, data, dest_sa, self.now_us())?;
@@ -2108,10 +2146,10 @@ impl NetSubsystem {
                     Ok(n)
                 }
                 InetSocketKey::Icmp { id, domain } => {
-                    let Some(d) = dest else {
-                        return Err(net_errno::EDESTADDRREQ);
+                    let dst_ip = match dest {
+                        Some(d) => Some(linux_to_inet_addr(domain, d)?.ip),
+                        None => None,
                     };
-                    let sa = linux_to_inet_addr(domain, d)?;
                     if data.len() < ICMP_HDR_LEN {
                         return Err(Errno::EINVAL);
                     }
@@ -2119,7 +2157,7 @@ impl NetSubsystem {
                     let payload = &data[ICMP_HDR_LEN..];
                     let (n, actions) =
                         self.stack
-                            .icmp_send_echo(id, sa.ip, seq, payload, self.now_us())?;
+                            .icmp_send_echo_opt(id, dst_ip, seq, payload, self.now_us())?;
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
                     Ok(n)
@@ -2311,7 +2349,12 @@ impl NetSubsystem {
                     return Err(Errno::EPIPE);
                 }
                 let dest_sa = match dest {
-                    Some(d) => Some(linux_to_inet_addr(domain, d)?),
+                    Some(d) => Some(match (domain as u16, d) {
+                        (AF_INET6, LinuxSockAddr::Inet(v4, port)) => {
+                            SocketAddr::new(IpAddrBytes::to_ipv6_mapped(*v4), *port)
+                        }
+                        _ => linux_to_inet_addr(domain, d)?,
+                    }),
                     None => None,
                 };
                 let overrides = UdpSendOverrides {
@@ -2636,6 +2679,75 @@ impl NetSubsystem {
                     Err(e) => Err(e),
                 };
             }
+            if let ResolvedSocket::Inet(InetSocketKey::Icmp { id, domain }) = sock {
+                let msg = self.stack.icmp_recv_echo(id)?;
+                let (bytes, out_flags) = serialize_icmp_reply(&msg, buf, flags);
+                let mut extra_cmsgs = Vec::new();
+                if let Ok(o) = self.stack.icmp_socket_options(id) {
+                    if o.ip_pktinfo
+                        && msg.dst_ip.version == 4
+                        && let Some(v4) = msg.dst_ip.to_v4()
+                    {
+                        let ifindex: i32 = if v4.is_loopback() { 1 } else { 2 };
+                        let mut data = Vec::with_capacity(12);
+                        data.extend_from_slice(&ifindex.to_ne_bytes());
+                        data.extend_from_slice(&v4.octets());
+                        data.extend_from_slice(&v4.octets());
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 0,     // IPPROTO_IP
+                            cmsg_type: 8, // IP_PKTINFO
+                            data,
+                        });
+                    }
+                    if o.ip_recvttl && msg.dst_ip.version == 4 {
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 0,     // IPPROTO_IP
+                            cmsg_type: 2, // IP_TTL
+                            data: i32::from(msg.ttl).to_ne_bytes().to_vec(),
+                        });
+                    }
+                    if o.ip_recvtos && msg.dst_ip.version == 4 {
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 0,     // IPPROTO_IP
+                            cmsg_type: 1, // IP_TOS (1-byte u8)
+                            data: vec![msg.tos],
+                        });
+                    }
+                    if o.ipv6_recvpktinfo && domain == AF_INET6 as u8 {
+                        let ifindex: u32 = if msg.dst_ip.is_loopback() { 1 } else { 2 };
+                        let mut data = Vec::with_capacity(20);
+                        data.extend_from_slice(&msg.dst_ip.bytes);
+                        data.extend_from_slice(&ifindex.to_le_bytes());
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 41,     // IPPROTO_IPV6
+                            cmsg_type: 50, // IPV6_PKTINFO
+                            data,
+                        });
+                    }
+                    if o.ipv6_recvhoplimit && domain == AF_INET6 as u8 {
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 41,     // IPPROTO_IPV6
+                            cmsg_type: 52, // IPV6_HOPLIMIT
+                            data: i32::from(msg.ttl).to_ne_bytes().to_vec(),
+                        });
+                    }
+                    if o.ipv6_recvtclass && domain == AF_INET6 as u8 {
+                        extra_cmsgs.push(LinuxCmsg::Raw {
+                            level: 41,     // IPPROTO_IPV6
+                            cmsg_type: 67, // IPV6_TCLASS
+                            data: i32::from(msg.tos).to_ne_bytes().to_vec(),
+                        });
+                    }
+                }
+                return Ok(RecvMsgOutput {
+                    bytes,
+                    flags: out_flags,
+                    src_addr: Some(inet_addr_to_linux(domain, SocketAddr::new(msg.src_ip, 0))),
+                    rights_fds: Vec::new(),
+                    creds: None,
+                    extra_cmsgs,
+                });
+            }
             let tcp_id = match &sock {
                 ResolvedSocket::Inet(InetSocketKey::TcpControl { id, .. }) => {
                     Some(TcpSocketId::Control(*id))
@@ -2868,7 +2980,9 @@ impl NetSubsystem {
                     Ok(())
                 }
                 InetSocketKey::Udp { id, .. } => self.stack.udp_setsockopt(id, level, optname, val),
-                InetSocketKey::Icmp { .. } => Err(net_errno::ENOPROTOOPT),
+                InetSocketKey::Icmp { id, .. } => {
+                    self.stack.icmp_setsockopt(id, level, optname, val)
+                }
             },
             ResolvedSocket::Unix(ep) => self.unix.setsockopt(ep, level, optname, val),
             ResolvedSocket::Netlink(id) => self
@@ -2909,7 +3023,9 @@ impl NetSubsystem {
                     self.now_us(),
                 ),
                 InetSocketKey::Udp { id, .. } => self.stack.udp_getsockopt(id, level, optname, out),
-                InetSocketKey::Icmp { .. } => Err(net_errno::ENOPROTOOPT),
+                InetSocketKey::Icmp { id, .. } => {
+                    self.stack.icmp_getsockopt(id, level, optname, out)
+                }
             },
             ResolvedSocket::Unix(ep) => self.unix.getsockopt(ep, level, optname, out),
             ResolvedSocket::Netlink(id) => self
@@ -3118,7 +3234,20 @@ impl FileOps for InetSocketFileOps {
                 self.net.maybe_wake_tx();
                 Ok(n)
             }
-            InetSocketKey::Icmp { .. } => Err(net_errno::EDESTADDRREQ),
+            InetSocketKey::Icmp { id, .. } => {
+                if data.len() < ICMP_HDR_LEN {
+                    return Err(Errno::EINVAL);
+                }
+                let seq = u16::from_be_bytes([data[6], data[7]]);
+                let payload = &data[ICMP_HDR_LEN..];
+                let (n, actions) =
+                    self.net
+                        .stack
+                        .icmp_send_echo_opt(id, None, seq, payload, self.net.now_us())?;
+                self.net.execute_deferred(actions, None, Some(ctx.thread));
+                self.net.maybe_wake_tx();
+                Ok(n)
+            }
         }
     }
 
@@ -3192,6 +3321,10 @@ impl FileOps for InetSocketFileOps {
         mem: &dyn GuestMemoryIo,
     ) -> Result<u64, Errno> {
         const SIOCGSTAMP_OLD: u64 = 0x8906;
+        const SIOCGIFNAME: u64 = 0x8910;
+        const SIOCGIFTXQLEN: u64 = 0x8942;
+        const SIOCETHTOOL: u64 = 0x8946;
+        const ETHTOOL_GET_TS_INFO: u32 = 0x0000_0029;
         match cmd {
             SIOCGSTAMP_OLD => {
                 let key = InetSocketKey::decode(ctx.backend_id, ctx.backend_aux)?;
@@ -3210,6 +3343,66 @@ impl FileOps for InetSocketFileOps {
                     }
                     _ => Err(Errno::ENOENT),
                 }
+            }
+            SIOCGIFNAME => {
+                let mut ifreq = [0u8; IFREQ_LEN];
+                mem.copy_in(arg, &mut ifreq)?;
+                let ifindex = i32::from_ne_bytes(ifreq[16..20].try_into().unwrap());
+                let idx = u32::try_from(ifindex).map_err(|_| Errno::ENODEV)?;
+                let tbl = self.net.stack.iface_table().read().unwrap();
+                let iface = tbl.get_by_index(idx).ok_or(Errno::ENODEV)?;
+                ifreq[..IFNAMSIZ].fill(0);
+                let name_bytes = iface.name.as_bytes();
+                let copy_len = name_bytes.len().min(IFNAMSIZ - 1);
+                ifreq[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                mem.copy_out(arg, &ifreq)?;
+                Ok(0)
+            }
+            SIOCGIFTXQLEN => {
+                let mut ifreq = [0u8; IFREQ_LEN];
+                mem.copy_in(arg, &mut ifreq)?;
+                let name_end = ifreq[..IFNAMSIZ]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(IFNAMSIZ);
+                let name = core::str::from_utf8(&ifreq[..name_end]).map_err(|_| Errno::EINVAL)?;
+                let tbl = self.net.stack.iface_table().read().unwrap();
+                let _iface = tbl.get_by_name(name).ok_or(Errno::ENODEV)?;
+                ifreq[16..20].copy_from_slice(&1000i32.to_ne_bytes());
+                mem.copy_out(arg, &ifreq)?;
+                Ok(0)
+            }
+            SIOCETHTOOL => {
+                let mut ifreq = [0u8; IFREQ_LEN];
+                mem.copy_in(arg, &mut ifreq)?;
+                let name_end = ifreq[..IFNAMSIZ]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(IFNAMSIZ);
+                let name = core::str::from_utf8(&ifreq[..name_end]).map_err(|_| Errno::EINVAL)?;
+                let tbl = self.net.stack.iface_table().read().unwrap();
+                let _iface = tbl.get_by_name(name).ok_or(Errno::ENODEV)?;
+                drop(tbl);
+                let data_ptr = u64::from_ne_bytes(ifreq[16..24].try_into().unwrap());
+                if data_ptr == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let mut cmd_buf = [0u8; 4];
+                mem.copy_in(data_ptr, &mut cmd_buf)?;
+                let ethtool_cmd = u32::from_ne_bytes(cmd_buf);
+                if ethtool_cmd != ETHTOOL_GET_TS_INFO {
+                    return Err(net_errno::EOPNOTSUPP);
+                }
+                // `struct ethtool_ts_info` (44 bytes on Linux: 11 x 4-byte fields):
+                // cmd (u32), so_timestamping (u32), phc_index (i32), tx_types (u32),
+                // tx_reserved[3] (12), rx_filters (u32), rx_reserved[3] (12).
+                let mut tsi = [0u8; 44];
+                tsi[0..4].copy_from_slice(&ETHTOOL_GET_TS_INFO.to_ne_bytes());
+                // SOF_TIMESTAMPING_SOFTWARE | RX_SOFTWARE | TX_SOFTWARE
+                tsi[4..8].copy_from_slice(&0x1au32.to_ne_bytes());
+                tsi[8..12].copy_from_slice(&(-1i32).to_ne_bytes());
+                mem.copy_out(data_ptr, &tsi)?;
+                Ok(0)
             }
             _ => Err(Errno::ENOTTY),
         }
