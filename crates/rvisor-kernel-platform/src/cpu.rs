@@ -1,9 +1,12 @@
-//! Host CPU feature probing on Linux (`aarch64` and `x86_64`).
+//! Host CPU feature probing on Linux (`aarch64` and `x86_64`) and portable feature decoders.
 
 use rvisor_kernel_arch::arm64::{CpuFeatures as Arm64CpuFeatures, hwcap, hwcap2};
-use rvisor_kernel_arch::x86_64::CpuFeatures as X86_64CpuFeatures;
+use rvisor_kernel_arch::x86_64::{
+    CpuFeatures as X86_64CpuFeatures, XFEATURE_MASK_AVX512, XFEATURE_MASK_SSE, XFEATURE_MASK_YMM,
+    cpuid_guest,
+};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod imp {
     //! Host CPU description on Linux arm64: what the host kernel tells this process in `AT_HWCAP` /
     //! `AT_HWCAP2`, and the ID and cache registers a guest on this host reads directly.
@@ -96,7 +99,7 @@ mod imp {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     //! Host CPU description on Linux x86-64: raw CPUID feature leaves, `XCR0`
     //! (via `xgetbv(0)` when `OSXSAVE` is set), cache-line flush size, and
@@ -308,9 +311,26 @@ mod imp {
                 && (__cpuid(0x8000_0007).edx & EXT_LEAF7_EDX_INVARIANT_TSC) != 0;
             assert_eq!(info.has_invariant_tsc, want_invariant_tsc);
         }
+
+        #[test]
+        fn x86_64_host_microarch_level() {
+            let raw = host_cpu_features();
+            let raw_level = super::super::x86_64_microarch_level(&raw);
+            let guest_level = super::super::x86_64_microarch_level(&raw.guest_view());
+            eprintln!("x86_64 host microarch_level: raw=v{raw_level}, guest_view=v{guest_level}");
+            assert!((1..=4).contains(&raw_level), "raw_level={raw_level}");
+            assert!(
+                (1..=raw_level).contains(&guest_level),
+                "guest_level={guest_level} raw_level={raw_level}"
+            );
+        }
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub use imp::*;
 
 // Arch-independent host-fact decoders: pure functions of a recorded
@@ -637,6 +657,54 @@ pub const fn x86_64_ami_cpu_caps_mask(features: &X86_64CpuFeatures) -> u64 {
     mask
 }
 
+// x86-64 psABI microarchitecture level feature masks. Bits already named in
+// `rvisor_kernel_arch::x86_64` are reused directly.
+const V2_LEAF1_ECX: u32 = (1 << 0) // SSE3
+    | (1 << 9) // SSSE3
+    | (1 << 13) // CMPXCHG16B
+    | (1 << 19) // SSE4.1
+    | (1 << 20) // SSE4.2
+    | (1 << 23); // POPCNT
+const V2_EXT_LEAF1_ECX: u32 = 1 << 0; // LAHF/SAHF in long mode (LAHF_LM)
+
+const V3_LEAF1_ECX: u32 = (1 << 12) // FMA
+    | (1 << 22) // MOVBE
+    | cpuid_guest::LEAF1_ECX_OSXSAVE // OSXSAVE (bit 27)
+    | cpuid_guest::LEAF1_ECX_AVX // AVX (bit 28)
+    | (1 << 29); // F16C
+const V3_LEAF7_EBX: u32 = (1 << 3) // BMI1
+    | (1 << 5) // AVX2
+    | (1 << 8); // BMI2
+const V3_EXT_LEAF1_ECX: u32 = 1 << 5; // LZCNT (ABM)
+const V3_XCR0: u64 = XFEATURE_MASK_SSE | XFEATURE_MASK_YMM;
+
+const V4_LEAF7_EBX: u32 = (1 << 16) // AVX512F
+    | (1 << 17) // AVX512DQ
+    | (1 << 28) // AVX512CD
+    | (1 << 30) // AVX512BW
+    | (1 << 31); // AVX512VL
+const V4_XCR0: u64 = XFEATURE_MASK_AVX512;
+
+/// Highest x86-64 psABI microarchitecture level (1..=4) that `features` satisfies.
+pub const fn x86_64_microarch_level(features: &X86_64CpuFeatures) -> u8 {
+    if (features.leaf1_ecx & V2_LEAF1_ECX) != V2_LEAF1_ECX
+        || (features.ext_leaf1_ecx & V2_EXT_LEAF1_ECX) != V2_EXT_LEAF1_ECX
+    {
+        return 1;
+    }
+    if (features.leaf1_ecx & V3_LEAF1_ECX) != V3_LEAF1_ECX
+        || (features.leaf7_ebx & V3_LEAF7_EBX) != V3_LEAF7_EBX
+        || (features.ext_leaf1_ecx & V3_EXT_LEAF1_ECX) != V3_EXT_LEAF1_ECX
+        || (features.xcr0 & V3_XCR0) != V3_XCR0
+    {
+        return 2;
+    }
+    if (features.leaf7_ebx & V4_LEAF7_EBX) != V4_LEAF7_EBX || (features.xcr0 & V4_XCR0) != V4_XCR0 {
+        return 3;
+    }
+    4
+}
+
 /// Decode `CPUID(1).EBX[15:8]` (`clflush_size`, in 8-byte units) to bytes.
 pub const fn decode_clflush_line_bytes(clflush_size: u8) -> u32 {
     (clflush_size as u32) * 8
@@ -841,5 +909,161 @@ mod x86_64_host_info_tests {
         assert_eq!(decode_clflush_line_bytes(8), 64);
         assert_eq!(decode_clflush_line_bytes(16), 128);
         assert_eq!(decode_clflush_line_bytes(u8::MAX), 2040);
+    }
+
+    const V2_LEAF1_ECX_BITS: [u32; 6] = [0, 9, 13, 19, 20, 23];
+    const V2_EXT_LEAF1_ECX_BITS: [u32; 1] = [0];
+
+    const V3_LEAF1_ECX_BITS: [u32; 5] = [12, 22, 27, 28, 29];
+    const V3_LEAF7_EBX_BITS: [u32; 3] = [3, 5, 8];
+    const V3_EXT_LEAF1_ECX_BITS: [u32; 1] = [5];
+    const V3_XCR0_BITS: [u32; 2] = [1, 2];
+
+    const V4_LEAF7_EBX_BITS: [u32; 5] = [16, 17, 28, 30, 31];
+    const V4_XCR0_BITS: [u32; 3] = [5, 6, 7];
+
+    fn mask_u32(bits: &[u32]) -> u32 {
+        let mut mask = 0;
+        for &bit in bits {
+            mask |= 1u32 << bit;
+        }
+        mask
+    }
+
+    fn mask_u64(bits: &[u32]) -> u64 {
+        let mut mask = 0;
+        for &bit in bits {
+            mask |= 1u64 << bit;
+        }
+        mask
+    }
+
+    fn synthetic_v1() -> X86_64CpuFeatures {
+        X86_64CpuFeatures::default()
+    }
+
+    fn synthetic_v2() -> X86_64CpuFeatures {
+        X86_64CpuFeatures {
+            leaf1_ecx: mask_u32(&V2_LEAF1_ECX_BITS),
+            ext_leaf1_ecx: mask_u32(&V2_EXT_LEAF1_ECX_BITS),
+            ..synthetic_v1()
+        }
+    }
+
+    fn synthetic_v3() -> X86_64CpuFeatures {
+        let mut f = synthetic_v2();
+        f.leaf1_ecx |= mask_u32(&V3_LEAF1_ECX_BITS);
+        f.leaf7_ebx |= mask_u32(&V3_LEAF7_EBX_BITS);
+        f.ext_leaf1_ecx |= mask_u32(&V3_EXT_LEAF1_ECX_BITS);
+        f.xcr0 |= mask_u64(&V3_XCR0_BITS);
+        f
+    }
+
+    fn synthetic_v4() -> X86_64CpuFeatures {
+        let mut f = synthetic_v3();
+        f.leaf7_ebx |= mask_u32(&V4_LEAF7_EBX_BITS);
+        f.xcr0 |= mask_u64(&V4_XCR0_BITS);
+        f
+    }
+
+    #[test]
+    fn x86_64_microarch_level_synthetic_levels() {
+        assert_eq!(x86_64_microarch_level(&synthetic_v1()), 1);
+        assert_eq!(x86_64_microarch_level(&synthetic_v2()), 2);
+        assert_eq!(x86_64_microarch_level(&synthetic_v3()), 3);
+        assert_eq!(x86_64_microarch_level(&synthetic_v4()), 4);
+    }
+
+    #[test]
+    fn x86_64_microarch_level_drops_on_any_missing_bit() {
+        let v2 = synthetic_v2();
+        for bit in V2_LEAF1_ECX_BITS {
+            let mut f = v2;
+            f.leaf1_ecx &= !(1u32 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 1, "v2 missing leaf1_ecx[{bit}]");
+        }
+        for bit in V2_EXT_LEAF1_ECX_BITS {
+            let mut f = v2;
+            f.ext_leaf1_ecx &= !(1u32 << bit);
+            assert_eq!(
+                x86_64_microarch_level(&f),
+                1,
+                "v2 missing ext_leaf1_ecx[{bit}]"
+            );
+        }
+
+        let v3 = synthetic_v3();
+        for bit in V3_LEAF1_ECX_BITS {
+            let mut f = v3;
+            f.leaf1_ecx &= !(1u32 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 2, "v3 missing leaf1_ecx[{bit}]");
+        }
+        for bit in V3_LEAF7_EBX_BITS {
+            let mut f = v3;
+            f.leaf7_ebx &= !(1u32 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 2, "v3 missing leaf7_ebx[{bit}]");
+        }
+        for bit in V3_EXT_LEAF1_ECX_BITS {
+            let mut f = v3;
+            f.ext_leaf1_ecx &= !(1u32 << bit);
+            assert_eq!(
+                x86_64_microarch_level(&f),
+                2,
+                "v3 missing ext_leaf1_ecx[{bit}]"
+            );
+        }
+        for bit in V3_XCR0_BITS {
+            let mut f = v3;
+            f.xcr0 &= !(1u64 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 2, "v3 missing xcr0[{bit}]");
+        }
+
+        let v4 = synthetic_v4();
+        for bit in V4_LEAF7_EBX_BITS {
+            let mut f = v4;
+            f.leaf7_ebx &= !(1u32 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 3, "v4 missing leaf7_ebx[{bit}]");
+        }
+        for bit in V4_XCR0_BITS {
+            let mut f = v4;
+            f.xcr0 &= !(1u64 << bit);
+            assert_eq!(x86_64_microarch_level(&f), 3, "v4 missing xcr0[{bit}]");
+        }
+
+        // Clearing a lower-level bit from a higher-level feature set drops below that lower level.
+        for bit in V2_LEAF1_ECX_BITS {
+            let mut f = v4;
+            f.leaf1_ecx &= !(1u32 << bit);
+            assert_eq!(
+                x86_64_microarch_level(&f),
+                1,
+                "v4 missing v2 leaf1_ecx[{bit}]"
+            );
+        }
+        for bit in V3_LEAF7_EBX_BITS {
+            let mut f = v4;
+            f.leaf7_ebx &= !(1u32 << bit);
+            assert_eq!(
+                x86_64_microarch_level(&f),
+                2,
+                "v4 missing v3 leaf7_ebx[{bit}]"
+            );
+        }
+    }
+
+    #[test]
+    fn x86_64_microarch_level_preserved_by_guest_view() {
+        for (features, want) in [
+            (synthetic_v1(), 1),
+            (synthetic_v2(), 2),
+            (synthetic_v3(), 3),
+            (synthetic_v4(), 4),
+        ] {
+            assert_eq!(
+                x86_64_microarch_level(&features.guest_view()),
+                want,
+                "guest_view() changed microarch level for synthetic v{want}"
+            );
+        }
     }
 }
