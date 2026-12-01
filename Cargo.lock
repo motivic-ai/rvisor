@@ -1476,6 +1476,7 @@ dependencies = [
  "rvisor-kernel-core",
  "rvisor-protocol",
  "rvisor-warden-gpu",
+ "signal-hook",
 ]
 
 [[package]]
