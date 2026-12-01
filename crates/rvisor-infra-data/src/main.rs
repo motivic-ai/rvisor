@@ -19,20 +19,26 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::service::DEFAULT_RAFT_MAX_SNAPSHOT_BYTES;
 use rvisor_infra_data::{
-    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DataLog,
-    DataRaftStateMachine, DataServer, DataService, DataServiceConfig, DurabilityMode,
-    ListenEndpoint, LocalWalDataLog, RaftDataLog, SystemClock, write_addr_file,
+    DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_RAFT_COMPACT_BYTES, DEFAULT_TLS_SERVER_NAME, DataLog,
+    DataNodeMtlsConfig, DataRaftStateMachine, DataServer, DataService, DataServiceConfig,
+    DurabilityMode, ListenEndpoint, LocalWalDataLog, RaftDataLog, SystemClock,
+    parse_svid_role_list, parse_tls_server_name, write_addr_file,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
     MIN_LEASE_MARGIN_MS, NodeId, RaftConfig, RaftNode, WalDurability,
 };
+use rvisor_infra_svid::SvidRoleKind;
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3_000);
 /// Past the shutdown timeout, the final WAL flush gets this long before the process is cut off.
 #[cfg(unix)]
 const SHUTDOWN_HARD_SLACK: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+const SIGHUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 struct RaftPeer {
     id: NodeId,
@@ -49,6 +55,17 @@ struct RaftArgs {
     lease_margin_ms: u64,
 }
 
+struct TlsArgs {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    trust_bundle_path: PathBuf,
+    trust_domain: String,
+    region: String,
+    shard: String,
+    server_name: String,
+    client_roles: Vec<SvidRoleKind>,
+}
+
 struct CliArgs {
     listen: String,
     state_dir: Option<PathBuf>,
@@ -58,6 +75,7 @@ struct CliArgs {
     region_id: u32,
     durability: DurabilityMode,
     raft: Option<RaftArgs>,
+    tls: Option<TlsArgs>,
     remote_regions: HashMap<String, String>,
     blob_spill_threshold: usize,
     max_connections: usize,
@@ -92,6 +110,19 @@ fn usage() -> &'static str {
        --raft-lease-margin-ms <ms>      Leader lease safety margin in ms (default: 30; must be in 2..120 with lease reads)\n\
        --raft-compact-bytes <bytes>     Automatic Raft log compaction threshold in applied bytes (default: 67108864; 0 disables)\n\
        --raft-max-snapshot-bytes <bytes>  Maximum snapshot size in bytes for automatic Raft compaction (default: 134217728; must be >= 1)\n\n\
+     mTLS 1.3 (rvisor-infra-svid; enables mTLS on client RVDT, Raft peer, and --remote-region transports):\n\
+       --tls-cert <pem>                 Leaf X.509-SVID + intermediate chain PEM file\n\
+       --tls-key <pem>                  PKCS#8 Ed25519 private key PEM file matching --tls-cert\n\
+       --tls-trust-bundle <pem>         CA trust anchor bundle PEM file\n\
+       --tls-trust-domain <domain>      Expected SPIFFE trust domain\n\
+       --tls-region <region>            Expected SPIFFE region for Raft peers (default: --region)\n\
+       --tls-shard <shard>              Expected SPIFFE log shard segment (default: data)\n\
+       --tls-server-name <sni>          TLS SNI server name for outbound peer links (default: rvisor-data.internal)\n\
+       --tls-client-roles <csv>         Comma-separated allowed RVDT client roles (default: worker,switch,edge,api,scheduler,log,membership,autoscaler)\n\n\
+     Certificate rotation: on Unix, sending SIGHUP while --tls-* is enabled reloads --tls-cert,\n\
+     --tls-key, and --tls-trust-bundle from disk without dropping connections or restarting listeners.\n\
+     Invalid or mismatched replacement files are rejected and the previously active credentials stay\n\
+     in service.\n\n\
      Each node deletes its own addr files at startup; a peer's file must not survive from an\n\
      earlier run (use a fresh directory per launch). Only the Raft address is needed to start.\n\
      In Raft mode every write is proposed to Raft whatever FLAG_DURABLE says, leader reads use the\n\
@@ -130,6 +161,13 @@ fn parse_raft_peer(spec: &str) -> Result<RaftPeer, String> {
     })
 }
 
+fn is_unix_endpoint(spec: &str) -> bool {
+    spec.starts_with("unix://")
+        || spec.starts_with("unix:")
+        || spec.starts_with('/')
+        || spec.starts_with("./")
+}
+
 fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut listen = String::from("127.0.0.1:0");
     let mut state_dir: Option<PathBuf> = None;
@@ -144,6 +182,14 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut raft_peers: Vec<RaftPeer> = Vec::new();
     let mut raft_lease_reads: Option<bool> = None;
     let mut raft_lease_margin_ms: Option<u64> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_trust_bundle: Option<PathBuf> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut tls_shard: Option<String> = None;
+    let mut tls_server_name: Option<String> = None;
+    let mut tls_client_roles: Option<String> = None;
     let mut remote_regions = HashMap::new();
     let mut blob_spill_threshold = DEFAULT_BLOB_SPILL_THRESHOLD;
     let mut max_connections = DEFAULT_MAX_CONNECTIONS;
@@ -281,6 +327,14 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                     .map(Duration::from_millis)
                     .map_err(|_| format!("invalid --shutdown-timeout-ms `{v}`"))?;
             }
+            "--tls-cert" => tls_cert = Some(PathBuf::from(next_val()?)),
+            "--tls-key" => tls_key = Some(PathBuf::from(next_val()?)),
+            "--tls-trust-bundle" => tls_trust_bundle = Some(PathBuf::from(next_val()?)),
+            "--tls-trust-domain" => tls_trust_domain = Some(next_val()?),
+            "--tls-region" => tls_region = Some(next_val()?),
+            "--tls-shard" => tls_shard = Some(next_val()?),
+            "--tls-server-name" => tls_server_name = Some(next_val()?),
+            "--tls-client-roles" => tls_client_roles = Some(next_val()?),
             other => {
                 return Err(format!(
                     "unknown argument `{other}`\n\n{}",
@@ -352,6 +406,88 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         }
     };
 
+    let any_tls = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some()
+        || tls_shard.is_some()
+        || tls_server_name.is_some()
+        || tls_client_roles.is_some();
+
+    let tls = if any_tls {
+        let cert_path = tls_cert.ok_or_else(|| {
+            "--tls-cert, --tls-key, --tls-trust-bundle, and --tls-trust-domain must all be specified when TLS is enabled"
+                .to_owned()
+        })?;
+        let key_path = tls_key.ok_or_else(|| {
+            "--tls-cert, --tls-key, --tls-trust-bundle, and --tls-trust-domain must all be specified when TLS is enabled"
+                .to_owned()
+        })?;
+        let trust_bundle_path = tls_trust_bundle.ok_or_else(|| {
+            "--tls-cert, --tls-key, --tls-trust-bundle, and --tls-trust-domain must all be specified when TLS is enabled"
+                .to_owned()
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            "--tls-cert, --tls-key, --tls-trust-bundle, and --tls-trust-domain must all be specified when TLS is enabled"
+                .to_owned()
+        })?;
+
+        if cert_path.as_os_str().is_empty() {
+            return Err("--tls-cert must not be empty".into());
+        }
+        if key_path.as_os_str().is_empty() {
+            return Err("--tls-key must not be empty".into());
+        }
+        if trust_bundle_path.as_os_str().is_empty() {
+            return Err("--tls-trust-bundle must not be empty".into());
+        }
+        if trust_domain.trim().is_empty() {
+            return Err("--tls-trust-domain must not be empty".into());
+        }
+        let resolved_tls_region = tls_region.unwrap_or_else(|| region.clone());
+        if resolved_tls_region.trim().is_empty() {
+            return Err("--tls-region must not be empty".into());
+        }
+        let resolved_tls_shard = tls_shard.unwrap_or_else(|| DEFAULT_DATA_SVID_SHARD.to_owned());
+        if resolved_tls_shard.trim().is_empty() {
+            return Err("--tls-shard must not be empty".into());
+        }
+        let resolved_tls_server_name =
+            tls_server_name.unwrap_or_else(|| DEFAULT_TLS_SERVER_NAME.to_owned());
+        let _ = parse_tls_server_name(&resolved_tls_server_name).map_err(|e| e.to_string())?;
+        let resolved_tls_client_roles = match tls_client_roles {
+            Some(spec) => parse_svid_role_list(&spec).map_err(|e| e.to_string())?,
+            None => DEFAULT_DATA_CLIENT_ROLES.to_vec(),
+        };
+
+        if is_unix_endpoint(&listen) {
+            return Err(format!(
+                "--tls-* cannot be used with a Unix domain socket --listen endpoint `{listen}`"
+            ));
+        }
+        for (rname, raddr) in &remote_regions {
+            if is_unix_endpoint(raddr) {
+                return Err(format!(
+                    "--tls-* cannot be used with a Unix domain socket --remote-region `{rname}={raddr}`"
+                ));
+            }
+        }
+
+        Some(TlsArgs {
+            cert_path,
+            key_path,
+            trust_bundle_path,
+            trust_domain,
+            region: resolved_tls_region,
+            shard: resolved_tls_shard,
+            server_name: resolved_tls_server_name,
+            client_roles: resolved_tls_client_roles,
+        })
+    } else {
+        None
+    };
+
     Ok(Some(CliArgs {
         listen,
         state_dir,
@@ -361,6 +497,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         region_id,
         durability: resolved_durability,
         raft,
+        tls,
         remote_regions,
         blob_spill_threshold,
         max_connections,
@@ -403,9 +540,23 @@ fn to_socket_addr(spec: &str) -> Result<SocketAddr, String> {
 fn start_raft(
     cli: &CliArgs,
     raft: &RaftArgs,
+    mtls: Option<&DataNodeMtlsConfig>,
 ) -> Result<Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>, String> {
-    let bound = BoundRaftNode::<DataRaftStateMachine>::bind(to_socket_addr(&raft.listen)?)
-        .map_err(|e| format!("failed to bind --raft-listen {}: {e}", raft.listen))?;
+    let raft_mtls = match mtls {
+        Some(m) => Some(
+            m.build_raft_peer_mtls()
+                .map_err(|e| format!("failed to build Raft peer mTLS config: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let listen_addr = to_socket_addr(&raft.listen)?;
+    let bound = match &raft_mtls {
+        Some(m) => BoundRaftNode::<DataRaftStateMachine>::bind_with_mtls(listen_addr, m.clone())
+            .map_err(|e| format!("failed to bind mTLS --raft-listen {}: {e}", raft.listen))?,
+        None => BoundRaftNode::<DataRaftStateMachine>::bind(listen_addr)
+            .map_err(|e| format!("failed to bind --raft-listen {}: {e}", raft.listen))?,
+    };
     if let Some(ref path) = raft.addr_file {
         write_addr_file(path, &bound.addr)
             .map_err(|e| format!("failed to write raft addr file {}: {e}", path.display()))?;
@@ -431,6 +582,9 @@ fn start_raft(
     let mut cfg = RaftConfig::new(raft.node_id, cluster, durability, raft_dir);
     cfg.lease_reads = raft.lease_reads;
     cfg.lease_margin_ms = raft.lease_margin_ms;
+    if let Some(m) = raft_mtls {
+        cfg = cfg.with_peer_mtls(m);
+    }
     let node = RaftNode::spawn(
         cfg,
         DataRaftStateMachine::new(cli.region.clone(), cli.region_id),
@@ -438,6 +592,72 @@ fn start_raft(
     )
     .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
+}
+
+/// RAII guard for the `SIGHUP` reloader thread so both normal shutdown and early startup error
+/// paths stop and join the thread cleanly without leaking it.
+#[cfg(unix)]
+struct SighupReloadGuard {
+    reload_stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for SighupReloadGuard {
+    fn drop(&mut self) {
+        self.reload_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Installs a `SIGHUP` flag and spawns a lightweight reloader thread that hot-swaps the leaf
+/// SVID and trust bundle across all three transports without dropping active connections.
+#[cfg(unix)]
+fn spawn_sighup_reload_thread(
+    mtls: DataNodeMtlsConfig,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    trust_bundle_path: PathBuf,
+    require_log_role: bool,
+    stop: Arc<AtomicBool>,
+) -> Result<SighupReloadGuard, String> {
+    use signal_hook::consts::SIGHUP;
+    let reload_flag = Arc::new(AtomicBool::new(false));
+    let reload_stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGHUP, Arc::clone(&reload_flag))
+        .map_err(|e| format!("failed to install SIGHUP handler: {e}"))?;
+    let thread_reload_stop = Arc::clone(&reload_stop);
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) && !thread_reload_stop.load(Ordering::Acquire) {
+            if reload_flag.swap(false, Ordering::AcqRel) {
+                match mtls.reload_from_pem_files(
+                    &cert_path,
+                    &key_path,
+                    &trust_bundle_path,
+                    require_log_role,
+                ) {
+                    Ok(svid_id) => {
+                        eprintln!(
+                            "rvisor-infra-data: reloaded TLS SVID and trust bundle on SIGHUP (identity={})",
+                            svid_id.to_spiffe_uri()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "rvisor-infra-data: SIGHUP TLS reload failed (retaining active identity): {err}"
+                        );
+                    }
+                }
+            }
+            thread::sleep(SIGHUP_POLL_INTERVAL);
+        }
+    });
+    Ok(SighupReloadGuard {
+        reload_stop,
+        handle: Some(handle),
+    })
 }
 
 /// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
@@ -468,10 +688,41 @@ fn run() -> Result<(), String> {
         print!("{}", usage());
         return Ok(());
     };
+    let mtls = match cli.tls {
+        Some(ref tls) => Some(
+            DataNodeMtlsConfig::from_pem_files(
+                &tls.cert_path,
+                &tls.key_path,
+                &tls.trust_bundle_path,
+                &tls.trust_domain,
+                &tls.region,
+                &tls.shard,
+                cli.raft.is_some(),
+            )
+            .map_err(|e| format!("failed to load TLS SVID configuration: {e}"))?
+            .with_server_name(&tls.server_name)
+            .with_client_roles(tls.client_roles.clone()),
+        ),
+        None => None,
+    };
+
     // Before anything is published: whoever learns the address may signal at once.
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
+    #[cfg(unix)]
+    let sighup_guard = if let (Some(mtls), Some(tls)) = (&mtls, &cli.tls) {
+        Some(spawn_sighup_reload_thread(
+            mtls.clone(),
+            tls.cert_path.clone(),
+            tls.key_path.clone(),
+            tls.trust_bundle_path.clone(),
+            cli.raft.is_some(),
+            Arc::clone(&stop),
+        )?)
+    } else {
+        None
+    };
     // A peer waiting on `@<path>` must never read the address of a previous run.
     let raft_addr_file = cli.raft.as_ref().and_then(|r| r.addr_file.as_ref());
     for path in cli.addr_file.iter().chain(raft_addr_file) {
@@ -487,7 +738,7 @@ fn run() -> Result<(), String> {
     }
 
     let raft_log = match cli.raft {
-        Some(ref raft) => Some(start_raft(&cli, raft)?),
+        Some(ref raft) => Some(start_raft(&cli, raft, mtls.as_ref())?),
         None => None,
     };
     let log: Arc<dyn DataLog> = match (&raft_log, &cli.state_dir, cli.durability) {
@@ -511,11 +762,25 @@ fn run() -> Result<(), String> {
         None => Arc::new(MemoryStore::new()),
     };
 
+    let peer_tls_config = match &mtls {
+        Some(m) => Some(
+            m.build_remote_region_client_tls()
+                .map_err(|e| format!("failed to build remote-region mTLS client config: {e}"))?,
+        ),
+        None => None,
+    };
+    let peer_tls_server_name = match &cli.tls {
+        Some(t) => Some(parse_tls_server_name(&t.server_name).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
     let cfg = DataServiceConfig {
         region_name: cli.region.clone(),
         region_id: cli.region_id,
         blob_spill_threshold: cli.blob_spill_threshold,
         remote_regions: cli.remote_regions.clone(),
+        peer_tls_config,
+        peer_tls_server_name,
         raft_compact_bytes: cli.raft_compact_bytes,
         raft_max_snapshot_bytes: cli.raft_max_snapshot_bytes,
         ..DataServiceConfig::default()
@@ -537,6 +802,14 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to bind listener: {e}"))?
         .with_max_connections(cli.max_connections)
         .with_shutdown_timeout(cli.shutdown_timeout);
+    if let Some(ref mtls) = mtls {
+        let server_tls = mtls
+            .build_rvdt_server_tls()
+            .map_err(|e| format!("failed to build RVDT mTLS server config: {e}"))?;
+        server = server
+            .with_tls_config(server_tls)
+            .map_err(|e| format!("failed to enable TLS on listener: {e}"))?;
+    }
     if let Some(raft_log) = &raft_log {
         server = server.with_raft_shutdown(Arc::clone(raft_log));
     }
@@ -568,7 +841,9 @@ fn run() -> Result<(), String> {
     println!("RVISOR_DATA_URL={bound}");
     let _ = io::stdout().flush();
 
-    let served = server.serve_until(stop);
+    let served = server.serve_until(Arc::clone(&stop));
+    #[cfg(unix)]
+    drop(sighup_guard);
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }
@@ -671,5 +946,201 @@ mod tests {
 
         let bad = parse(&["--raft-max-snapshot-bytes", "not-a-number"]);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn parse_args_tls_defaults_and_overrides() {
+        let def = parse(&[]).unwrap().unwrap();
+        assert!(def.tls.is_none());
+
+        let cli = parse(&[
+            "--region",
+            "us-west",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key=/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/ca.pem",
+            "--tls-trust-domain=rvisor.test",
+        ])
+        .expect("valid minimal tls args")
+        .unwrap();
+        let tls = cli.tls.expect("tls args");
+        assert_eq!(tls.cert_path, PathBuf::from("/tmp/cert.pem"));
+        assert_eq!(tls.key_path, PathBuf::from("/tmp/key.pem"));
+        assert_eq!(tls.trust_bundle_path, PathBuf::from("/tmp/ca.pem"));
+        assert_eq!(tls.trust_domain, "rvisor.test");
+        assert_eq!(tls.region, "us-west");
+        assert_eq!(tls.shard, DEFAULT_DATA_SVID_SHARD);
+        assert_eq!(tls.server_name, DEFAULT_TLS_SERVER_NAME);
+        assert_eq!(tls.client_roles.as_slice(), &DEFAULT_DATA_CLIENT_ROLES);
+
+        let custom = parse(&[
+            "--region",
+            "us-west",
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem",
+            "--tls-trust-bundle",
+            "ca.pem",
+            "--tls-trust-domain",
+            "rvisor.prod",
+            "--tls-region=eu-west",
+            "--tls-shard=custom-data",
+            "--tls-server-name=data.prod.internal",
+            "--tls-client-roles=worker,log",
+        ])
+        .expect("valid custom tls args")
+        .unwrap();
+        let tls = custom.tls.expect("custom tls args");
+        assert_eq!(tls.region, "eu-west");
+        assert_eq!(tls.shard, "custom-data");
+        assert_eq!(tls.server_name, "data.prod.internal");
+        assert_eq!(
+            tls.client_roles,
+            vec![SvidRoleKind::Worker, SvidRoleKind::Log]
+        );
+    }
+
+    #[test]
+    fn parse_args_tls_fail_closed_validation() {
+        // Partial TLS flags must be rejected.
+        assert!(parse(&["--tls-cert", "c.pem"]).is_err());
+        assert!(parse(&["--tls-trust-domain", "rvisor.test"]).is_err());
+        assert!(parse(&["--tls-client-roles", "worker"]).is_err());
+        assert!(
+            parse(&[
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--tls-trust-bundle",
+                "ca.pem",
+            ])
+            .is_err()
+        );
+
+        let base = [
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem",
+            "--tls-trust-bundle",
+            "ca.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+        ];
+
+        // Empty trust domain / region / shard
+        assert!(
+            parse(&[
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--tls-trust-bundle",
+                "ca.pem",
+                "--tls-trust-domain",
+                "   ",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--tls-region",
+                ""
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--tls-shard",
+                ""
+            ])
+            .is_err()
+        );
+
+        // Invalid SNI / client roles
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--tls-server-name",
+                "bad host!"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--tls-client-roles",
+                "worker,bogus"
+            ])
+            .is_err()
+        );
+
+        // Unix listen socket + TLS rejected
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--listen",
+                "unix:///tmp/data.sock"
+            ])
+            .is_err()
+        );
+
+        // Unix remote-region + TLS rejected
+        assert!(
+            parse(&[
+                base[0],
+                base[1],
+                base[2],
+                base[3],
+                base[4],
+                base[5],
+                base[6],
+                base[7],
+                "--remote-region",
+                "eu-west=unix:///tmp/eu.sock"
+            ])
+            .is_err()
+        );
     }
 }
