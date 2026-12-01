@@ -33,7 +33,7 @@ ENV = ["PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "CARGO_BUILD
 def run_guest(sb, script, *, login=True):
     user = ["tini", "-s", "--", "sudo", "-Hu", "runner", "env", *ENV] if login else []
     proc = sb.exec(*user, "bash", "-seuo", "pipefail", timeout=1200, stderr=modal.stream_type.StreamType.STDOUT)
-    send(proc.stdin, script)
+    send(proc.stdin, "exec 2>&1\n" + script)
     output = proc.stdout.read()
     if code := proc.wait():
         details = [line for line in output.splitlines() if any(word in line for word in ("FAIL", "panicked", "Error:", "error:"))]
