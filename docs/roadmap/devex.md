@@ -1,19 +1,19 @@
 # Devex Swath — Roadmap
 
-Last full pass at `origin/main` `311d6953` (2026-12-01; work stretch after the `#1362` roadmap scrum, started by `#1363`). Swath owns: `crates/rvisor`, `crates/rvisor-sdk`, `python/`, `e2e/`, `crates/rvisor-guest`, `crates/rvisor-conformance`, `crates/rvisor-bench`, `crates/xtask`, `.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`, `.config/nextest.toml`, `.github/modal/`, `docker/`, the top-level `dashboard/` (once its first change lands, `#1364`), and `docs/swaths/devex.md`. Shared contract crate authored by devex (orchestrator merges `[contract]` PRs): `crates/rvisor-rpc`.
+Last full pass at `origin/main` `4c40e60c` (2026-12-01; work stretch after the `#1362` roadmap scrum, started by `#1363`). Swath owns: `crates/rvisor`, `crates/rvisor-sdk`, `python/`, `e2e/`, `crates/rvisor-guest`, `crates/rvisor-conformance`, `crates/rvisor-bench`, `crates/xtask`, `.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`, `.config/nextest.toml`, `.github/modal/`, `.github/workflows/ci-coordinator.yml`, `docker/`, the top-level `dashboard/` (once its first change lands, `#1364`), and `docs/swaths/devex.md`. Shared contract crate authored by devex (orchestrator merges `[contract]` PRs): `crates/rvisor-rpc`.
 
 ---
 
-## State on `main` (`311d6953`)
+## State on `main` (`4c40e60c`)
 
 - **`xtask` policy, binary versioning, & benchmark dispatch (`crates/xtask`):**
   - Enforces Rule 1/H1 crate DAG, Rule 4 `#![forbid(unsafe_code)]` allowlist (zero exemptions), Rule 5 workspace deps, toolchain alignment (`1.100.0`), `verify_binary_version_alignment` (`vN`), `rustfmt`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets -- -D warnings`.
   - Reports monotonic `vN` via `xtask -V` / `--version` / `version` (`#1182`).
   - Unified benchmark entrypoints: `cargo xtask bench storage` unifying M9 V7 (`#864`), `cargo xtask bench cutover` (`#856`), `cargo xtask bench hooks` (`#998`, 3-trial baseline in `crates/xtask/BENCHMARKS.md` via `#1235`), and `cargo xtask bench des` (`#1182`).
 - **Multi-arch static musl & pinned Ubuntu fixtures (`crates/xtask`, `fixtures/`):** Atomically builds `aarch64-linux-musl/{spinloop,spinloop-raw-sigaction}` and `x86_64-linux-musl/spinloop`, fetches sha256-pinned Alpine v3.21 `busybox-static-1.37.0-r14` (`#263`) and upstream `ubuntu-base` 24.04.5 tarballs (`#405`) for both arches with offline cache reuse.
-- **CI workflow, Blacksmith runners, `cargo-nextest`, & Trunk Merge Queue (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`, `.config/nextest.toml`, `docker/dev.Dockerfile`):**
-  - 2-arch CI (`Linux (x86_64)` and `Linux (arm64)` on 4-vCPU Blacksmith runners) with change-scoped planning (`ci-plan.py` 6-output plan including `gpu` via `#1202`), `cargo-nextest` parallel execution with `-E` package filter + single scheduling-flake retry (`#763`, `#782`, `#1032`), job-wide build cap + arm64 `lld` + `--workspace` test artifact reuse + `tests=none` guard (`#1071`, `#1247`, `#1194`), arm64 ENOSPC hardening (`#915`: `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`, `shared-key: ci-debug0`), automatic U2 snapshot-compat CI gating (`#708`), guarded `tcp_rtt_us`/`tcp_bulk_mbps` checks (`#865`), and active **Trunk Merge Queue** (`/trunk merge`, `#734`).
-- **Native Modal VM runners (`.github/modal/`, `.github/workflows/ci-coordinator.yml`):** while the repository coordinator's heartbeat is fresh, the two required Linux jobs run on single-use native Ubuntu 24.04 VMs restored from compiled snapshots of `main`, with whole-workspace runs sharded across restored VMs; without a fresh heartbeat the same jobs fall back to the hosted runners (`#1357`–`#1361`). Measurements and reproduction in `.github/modal/BENCHMARKS.md`.
+- **CI workflow, `cargo-nextest`, & Trunk Merge Queue (`.github/workflows/ci.yml`, `.github/scripts/ci-plan.py`, `.config/nextest.toml`, `docker/dev.Dockerfile`):**
+  - 2-arch CI (`Linux (x86_64)` and `Linux (arm64)`; which runners they use is the next item) with change-scoped planning (`ci-plan.py` 6-output plan including `gpu` via `#1202`), `cargo-nextest` parallel execution with `-E` package filter + single scheduling-flake retry (`#763`, `#782`, `#1032`), job-wide build cap + arm64 `lld` + `--workspace` test artifact reuse + `tests=none` guard (`#1071`, `#1247`, `#1194`), arm64 ENOSPC hardening (`#915`: `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`, `shared-key: ci-debug0`), automatic U2 snapshot-compat CI gating (`#708`), guarded `tcp_rtt_us`/`tcp_bulk_mbps` checks (`#865`), and active **Trunk Merge Queue** (`/trunk merge`, `#734`).
+- **Native Modal VM runners (`.github/modal/`, `.github/workflows/ci-coordinator.yml`):** when the repository variable `RVISOR_CI_PROVIDER` is `modal` and the coordinator's heartbeat is fresh, or a pull request carries the `ci:modal` label, the two required Linux jobs run on single-use native Ubuntu 24.04 VMs restored from compiled snapshots of `main`; whole-workspace runs that are not on `main` are sharded across restored VMs. Otherwise the same jobs run on the hosted 4-vCPU Blacksmith runners (`#1357`–`#1361`). Measurements and reproduction in `.github/modal/BENCHMARKS.md`. The coordinator polls GitHub with one session's hourly REST quota; on 2026-12-01 it spent that quota and assigned no job for 28 minutes (`#1455`, fix in `#1459`).
 - **`rvisor-guest` (`crates/rvisor-guest`):** Zero-dep guest library & CLI for `/run/rvisor/{events,maintenance,hold,meta,snapshot,fork,lifetime,load,signal}` and cgroup v2 limits, structured transaction error parsing, live `rvisor-warden` S8 test (`#662`), `/run/rvisor/signal` (`#870`), snapshot state carry (`#1144`), and monotonic `vN` `-V`/`--version`/`version [--json]` reporting (`#1212`).
 - **`rvisor-sdk` (`crates/rvisor-sdk`):** Zero-dep pooled HTTP/1.1 keep-alive + unified `RVRP` v2 (`rvrp://`/`rvrps://`) Rust client covering:
   - Sandbox lifecycle: `on-demand`/`spot`/`batch` (`#595`), `runtime` `rvisor|bare` (`#877`), inline-spec `argv`/`env`/`tty` + `spec_digest` (`#589`), `#794` `JobSchedulingConstraints` (`#1185`), `region_blackout` & `missing` states (`#728`), non-idempotent replay guard (`#557`), `RVISOR_API_KEY_FILE` (`#380`).
@@ -29,21 +29,24 @@ Last full pass at `origin/main` `311d6953` (2026-12-01; work stretch after the `
 - **Conformance baseline:** x86-64 Tier 0–3 three-column baseline at `3e67bf19`, two runs, in `crates/rvisor-conformance/BENCHMARKS.md` (`#1338`).
 - **`rvisor-bench` (`crates/rvisor-bench`):** `null-worker` (`#914`), `loadgen`, `join --live`, `drain --sim` & `drain --live --worker null|real` (`#628`, plus `--with-gpu` `#1191`), `create` (`#275`, `#355`), `cutover` (`SCM_RIGHTS` vs `execve+memfd`, `#856`), S7 `snapshot` (`#667`), settled loopback TCP (`#865`), post-`#515` 9-row `runtime` (`#945`, `rvisor` leads `runsc` on 8/9 rows), post-`#430`/`#515` `workloads` (`#932`), `storage` (`#465`, `#864`), `gpu` 3-column scoreboard (`#1135`) & `gpu-snapshot` (`#1191`), two-machine AWS EC2 `c7i.xlarge` `remote` hardware run (`#971`), and monotonic `vN` `-V`/`--version` + `binary_version` metadata (`#1204`).
 - **`crates/rvisor-rpc` (`RVRP` v2 unified transport):** `#![forbid(unsafe_code)]`, `0` proc-macros, `mio` + `rustls` TLS 1.3, dual-target `rvrpc-codegen` (Rust + pure-stdlib Python), parked-durable flush hook (`#425`), EOF-chunk reply delivery (`#488`), and `SnapshotSandbox`/`RestoreSandbox` (`#355`).
+- **Merged since the scrum:** `rvisor shell` upgrades its create request in place to the console, so one connection creates and attaches (`#1348`); `rvisor-bench` measures idle guest and microVM memory across retained cohorts (`#1353`).
 
 ---
 
-## In flight (`311d6953`)
+## In flight (`4c40e60c`, 2026-12-01 13:00 UTC)
 
 | PR / issue | What | State | Next |
 |---|---|---|---|
-| `#1350` `[contract]` (kernel) | SDK exec in a live sandbox; every devex benchmark PR below was measured on a tree that includes it | Devex consumer review posted at `1a1d05f1`: changes requested (no bound on `timeout_ms`; exec joins protocol version 3). `m2.exec_with_snapshot` fails 3/3 alone and passes 3/3 merged with `#1351` | Kernel revises; devex re-checks the new head, then follows with SDK error mapping for `408` and the Rust client's read timeout |
-| `#1351` (kernel) | Image-root checkpoint | Devex signed off on the `rvisor-conformance` part (`#1391`) | Add a version 3 entry to the snapshot corpus after it lands |
-| `#1348` | `rvisor shell` upgrades create in place to the console | Reviewed at `16adff54`; touches `rvisor-infra-api` | Waits on control's acknowledgement (`#1386`) |
-| `#1349`, `#1353`, `#1354`, `#1356` | SDK lifecycle, idle footprint, runtime workloads, serial create benchmarks | Each reviewed at its head | Queue after `#1350`, `#1351` and `#1348` are on `main`. `BENCHMARKS.md` conflicts pairwise (`#1349` with `#1354`, `#1353` with `#1356`): queue one of each pair, rebase the other |
-| `#1401` | Dashboard read-load harness (`crates/rvisor-bench/dashboard_load/`) | Independent review requested changes at `1479f804`; fixes in progress | Second review, then the measured grid into `BENCHMARKS.md` |
-| branch `devex/dashboard-prototype` | Dashboard prototype: virtualized inventory, URL as view state, `window.__dash` instrumentation | Vanilla version verified at 100,000 rows; being ported to React per the owner's decision on `#1364` | Draft PR, then the browser pass of the benchmark |
-| `#1368`, `#1384`, `#1369` | Parity harness interfaces with data and control | Agreed in the issues | Driver and Modal adapter in `crates/rvisor-bench/parity/` once data's workload package is pushed |
-| `#1365`, `#1388` | Vivid guest agent; guest kernel and root filesystem fixtures | Design accepted by the owner | Transport-neutral agent core in `crates/rvisor-guest` on top of `#1350`; review platform-x86's `cargo xtask fixtures --vivid` |
+| `#1350` `[contract]` (kernel) | SDK exec in a live sandbox; the three benchmark PRs below were measured on a tree that includes it | Devex consumer review at `1a1d05f1`: changes requested (no bound on `timeout_ms`; exec joins protocol version 3). The end-to-end result and the machine it ran on are in that review on the pull request | Kernel revises; devex re-checks the new head, then follows with SDK error mapping for `408` and the Rust client's read timeout |
+| `#1349`, `#1354`, `#1356` | SDK lifecycle, runtime workloads, serial create benchmarks | Each reviewed at its head, green, out of draft | Queue once `#1350` is on `main`. `BENCHMARKS.md` conflicts (`#1349` with `#1354`; `#1356` with the merged `#1353`): queue one, rebase the others |
+| `#1401` | Dashboard read-load harness (`crates/rvisor-bench/dashboard_load/`) | Third independent review approved `3e7cc562`; the measured grid is running from that head | Add the grid record to `crates/rvisor-bench/BENCHMARKS.md`, review that commit, queue; then the browser pass |
+| `#1425` | Dashboard prototype in top-level `dashboard/`: React, windowed inventory, URL as view state, `window.__dash` instrumentation (`#1364`) | First review requested changes at `6bc81ed2`; fixes pushed as `449709e4`; second review running | Queue when approved; `rvisor dashboard` loopback proxy in the CLI |
+| `#1444` | `e2e/run_e2e.py` keeps the shell spec digest from a `--client-env` file (`#1422`) | Reviewed and approved at `adba9f3c`; queued | Help text for `--client-env` and `--spec-digest` in the next `e2e/` change |
+| `#1445` | Transport-neutral core of the Vivid guest agent in `crates/rvisor-guest` (`#1365`), based on `#1350` | Draft; independent review not started | Review; replace the local timeout constants when `#1350` defines them; retarget to `main` |
+| `#1459` | CI coordinator: scan cost independent of the number of open runs; pause after a rate-limit refusal (`#1455`) | Third independent review approved `5147c548`; queued | Install on the coordinator after merge, measure the hourly call count, close `#1455` |
+| `#1351` follow-up | Snapshot corpus | `SNAPSHOT_MANIFEST_VERSION` is 3 on `main`; `crates/rvisor-conformance/fixtures/snapshot_corpus/` has no version 3 entry and its README still labels version 2 as current | Add the entry and correct the label |
+| `#1368`, `#1384`, `#1369` | Parity harness interfaces with data and control | Agreed in the issues; data's workload package is draft `#1439` | Driver and Modal adapter in `crates/rvisor-bench/parity/` once `#1439` is on `main` |
+| `#1388` | Vivid guest kernel and root filesystem fixtures | Shape agreed; the pull request is platform-x86's | Review its `crates/xtask` part; add the `ci-plan.py` output it names |
 
 ---
 
@@ -96,7 +99,7 @@ Carried forward and waiting on routes or hardware: the two-machine `--tier shell
   - *Settled by:* `crates/rvisor-rpc/BENCHMARKS.md` (`parked_durable`, 3 runs).
 - **Ubuntu fixture = upstream `ubuntu-base` 24.04.5 tarball from cdimage, sha256-pinned, both arches.**
   - *Settled by:* `crates/xtask/BENCHMARKS.md`.
-- **CI parallelization, OOM hardening, & disk budget = Blacksmith 4-vCPU runners + `cargo-nextest -E` unified `--workspace` builds + `CARGO_INCREMENTAL=0` / `CARGO_PROFILE_{DEV,TEST}_DEBUG=0` + arm64 `lld` + job-wide build cap + Step 18/20 artifact reuse + Trunk Merge Queue (`trunk-merge/**`).**
+- **CI parallelization, OOM hardening, & disk budget = native Modal VMs with hosted Blacksmith 4-vCPU runners as the fallback + `cargo-nextest -E` unified `--workspace` builds + `CARGO_INCREMENTAL=0` / `CARGO_PROFILE_{DEV,TEST}_DEBUG=0` + arm64 `lld` + job-wide build cap + Step 18/20 artifact reuse + Trunk Merge Queue (`trunk-merge/**`).**
   - *Settled by:* `#734`, `#782`, `#915`, `#1032`, `#1071`, `#1247`, `#1194`.
 - **x86-64 default platform for the warden in devex scoreboards and stacks = `systrap`.**
   - *Settled by:* `crates/rvisor-bench/BENCHMARKS.md` (`#932`, `#945`).
@@ -146,9 +149,7 @@ Carried forward and waiting on routes or hardware: the two-machine `--tier shell
 
 ### Open cross-swath asks
 - **`#338` (`kernel`):** Guest-driven ready signal to replace fixed settle timers in `local smoke` / `e2e`.
-- **`#1386` (`control`):** Acknowledge the API half of `#1348`.
 - **`#1366` (`storage`, `control`):** A client call that uploads a build context and returns its blob id; the cache index resolved server-side from a build name.
-- **`#1379` (`control`):** Whether a state change can move a job across a `state=` filter between pages; the applied `limit` in the response.
 
 ### Hardware (`#229`)
 - **Completed — 2× AWS EC2 `c7i.xlarge` Linux x86-64 VMs (`#859`, `#971`):** Two-machine `g1,rpc,remote` hardware benchmark completed (60/60 real-guest lifecycles, `get_sandbox_rtt_ms` p50 `0.614–0.789 ms`, `create_to_ready_ms` p50 `26.19–27.20 ms`).
