@@ -2001,11 +2001,15 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
-    // 2. Bind `--listen` directly without DNS lookups for IP literals.
+    // 2. Bind `--listen` (and, when `--net` is enabled, the switch tunnel UDP socket)
+    // directly without DNS lookups for IP literals. Binding the tunnel socket before
+    // joining makes its resolved address available for `JoinRequest` and fails startup
+    // before any join is attempted if the bind fails.
     let bind_start = Instant::now();
     let listener = bind_tcp_fast(&config.listen)?;
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
+    let bound_net = config.net.as_ref().map(WorkerNet::bind).transpose()?;
     if peer_key.is_none() && !bound_addr.ip().is_loopback() {
         eprintln!(
             "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"
@@ -2160,15 +2164,17 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
              every sandbox on this worker shares --net-tenant's network"
         );
     }
-    let net = match &config.net {
-        Some(cfg) => Some(WorkerNet::start(
-            cfg,
-            join_resp.worker_id,
-            config.region_id,
-            join_resp.tunnel_key,
-        )?),
-        None => None,
-    };
+    let net = bound_net
+        .zip(config.net.as_ref())
+        .map(|(bound, cfg)| {
+            bound.start(
+                cfg,
+                join_resp.worker_id,
+                config.region_id,
+                join_resp.tunnel_key,
+            )
+        })
+        .transpose()?;
 
     // Start the pre-started idle warden pool strictly OFF the join critical path.
     // Disabled when `data_config.is_some()` because per-tenant `--data-namespace`
