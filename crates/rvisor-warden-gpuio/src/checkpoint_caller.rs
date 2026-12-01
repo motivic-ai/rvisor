@@ -1339,6 +1339,63 @@ mod tests {
             assert!(is_malformed(Response::decode(&raw)));
         }
 
+        // Ok, NotSupported, and CudaError all require a known op (encode and decode).
+        for (sample, none_resp) in [
+            (
+                resp(1, Some(Op::Lock), Rb::Ack).encode().unwrap(),
+                resp(1, None, Rb::Ack),
+            ),
+            (
+                resp(1, Some(Op::GetState), Rb::State(St::Running))
+                    .encode()
+                    .unwrap(),
+                resp(1, None, Rb::State(St::Running)),
+            ),
+            (
+                resp(
+                    1,
+                    Some(Op::Checkpoint),
+                    Rb::NotSupported {
+                        detail: "no api".into(),
+                    },
+                )
+                .encode()
+                .unwrap(),
+                resp(
+                    1,
+                    None,
+                    Rb::NotSupported {
+                        detail: "no api".into(),
+                    },
+                ),
+            ),
+            (
+                resp(
+                    1,
+                    Some(Op::Restore),
+                    Rb::CudaError {
+                        code: CUDA_ERROR_ILLEGAL_STATE,
+                        detail: "bad state".into(),
+                    },
+                )
+                .encode()
+                .unwrap(),
+                resp(
+                    1,
+                    None,
+                    Rb::CudaError {
+                        code: CUDA_ERROR_ILLEGAL_STATE,
+                        detail: "bad state".into(),
+                    },
+                ),
+            ),
+        ] {
+            assert!(is_malformed(none_resp.encode()));
+            let mut raw = sample;
+            raw[7] = 0;
+            assert!(is_malformed(Response::decode(&raw)));
+        }
+
         let mut bad_state = resp(1, Some(Op::GetState), Rb::State(St::Running))
             .encode()
             .unwrap();

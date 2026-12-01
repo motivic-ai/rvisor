@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end integration tests for `RemoteCudaCheckpointDriver` against the
-//! real `cuda_checkpoint_callee` child process and hostile peer threads.
+//! real `rvisor-gpu-checkpoint serve` child process and hostile peer threads.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,8 +76,8 @@ fn callee_binary() -> &'static Path {
                     "--quiet",
                     "-p",
                     "rvisor-warden-gpuio",
-                    "--example",
-                    "cuda_checkpoint_callee",
+                    "--bin",
+                    "rvisor-gpu-checkpoint",
                     "--message-format=json",
                 ])
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -89,18 +89,20 @@ fn callee_binary() -> &'static Path {
             }
             let output = build
                 .output()
-                .expect("spawn cargo build --example cuda_checkpoint_callee");
+                .expect("spawn cargo build --bin rvisor-gpu-checkpoint");
             assert!(
                 output.status.success(),
-                "cargo build --example cuda_checkpoint_callee failed: {}\n{}",
+                "cargo build --bin rvisor-gpu-checkpoint failed: {}\n{}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
             let bin = stdout
-                .split('"')
-                .find(|s| s.ends_with("/examples/cuda_checkpoint_callee"))
-                .expect("cargo JSON output must report cuda_checkpoint_callee path");
+                .lines()
+                .filter(|line| line.contains("\"executable\":"))
+                .flat_map(|line| line.split('"'))
+                .find(|s| s.ends_with("/rvisor-gpu-checkpoint"))
+                .expect("cargo JSON output must report rvisor-gpu-checkpoint path");
             PathBuf::from(bin)
         })
         .as_path()
@@ -114,13 +116,14 @@ fn spawn_scripted_callee(sock_path: &Path, extra_args: &[&str]) -> Reaped {
 
 fn spawn_callee(sock_path: &Path, args: &[&str]) -> Reaped {
     let mut cmd = Command::new(callee_binary());
-    cmd.arg("--socket")
+    cmd.arg("serve")
+        .arg("--socket")
         .arg(sock_path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let mut child = Reaped(cmd.spawn().expect("spawn cuda_checkpoint_callee"));
+    let mut child = Reaped(cmd.spawn().expect("spawn rvisor-gpu-checkpoint serve"));
     let stdout = child.0.stdout.take().expect("piped stdout");
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -1003,29 +1006,66 @@ fn live_cycle(
 }
 
 fn live_rescue(sock: &Path, pid: u32) {
-    let Ok(stream) = UnixStream::connect(sock) else {
-        return;
+    let stream = match UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("live_rescue: connect to {} failed: {err}", sock.display());
+            return;
+        }
     };
     let mut driver = RemoteCudaCheckpointDriver::new(stream);
     let mut ctrl = MockSandboxProcessControl::new(0, 0);
-    if matches!(driver.get_state(pid), Ok(CuCheckpointState::Checkpointed)) {
-        let artifact = CheckpointArtifact {
-            tgid: pid,
-            opaque_driver_bytes: Vec::new(),
-            guest_ram_bytes: 0,
-            custom_extents: Vec::new(),
-        };
-        let _ =
-            driver.restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None);
+    let state = match driver.get_state(pid) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("live_rescue: get_state({pid}) failed: {err:?}");
+            return;
+        }
+    };
+    match state {
+        CuCheckpointState::Checkpointed => {
+            let artifact = CheckpointArtifact {
+                tgid: pid,
+                opaque_driver_bytes: Vec::new(),
+                guest_ram_bytes: 0,
+                custom_extents: Vec::new(),
+            };
+            if let Err(err) =
+                driver.restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None)
+            {
+                eprintln!("live_rescue: restore({pid}) failed: {err:?}");
+                return;
+            }
+            if let Err(err) = driver.unlock_process(pid) {
+                eprintln!("live_rescue: unlock({pid}) failed: {err:?}");
+            }
+        }
+        CuCheckpointState::Locked => {
+            if let Err(err) = driver.unlock_process(pid) {
+                eprintln!("live_rescue: unlock({pid}) failed: {err:?}");
+            }
+        }
+        CuCheckpointState::Running | CuCheckpointState::Failed => {}
     }
-    if matches!(driver.get_state(pid), Ok(CuCheckpointState::Locked)) {
-        let _ = driver.unlock_process(pid);
+}
+
+struct LiveRescueGuard<'a> {
+    sock: &'a Path,
+    pid: u32,
+    armed: bool,
+}
+
+impl Drop for LiveRescueGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            live_rescue(self.sock, self.pid);
+        }
     }
 }
 
 /// Live test gated by `RVISOR_REQUIRE_CUDA_CHECKPOINT=1` and `RVISOR_CUDA_CHECKPOINT_PID=<pid>`:
-/// the callee process issues the calls through the real `libcuda.so.1`. A failed cycle restores
-/// and unlocks the target over a fresh connection before the test fails.
+/// the callee process issues the calls through the real `libcuda.so.1`. A failed or panicking
+/// cycle restores and unlocks the target over a fresh connection before the test finishes.
 #[test]
 fn live_real_callee_roundtrip() {
     if std::env::var_os("RVISOR_REQUIRE_CUDA_CHECKPOINT").is_none_or(|v| v != "1") {
@@ -1041,6 +1081,11 @@ fn live_real_callee_roundtrip() {
     let tmp = UniqueTempDir::new("remote-ckpt-live");
     let sock = tmp.path.join("callee.sock");
     let _child = spawn_callee(&sock, &[]);
+    let mut rescue = LiveRescueGuard {
+        sock: &sock,
+        pid,
+        armed: true,
+    };
     let stream = UnixStream::connect(&sock).expect("connect to callee socket");
     let mut driver = RemoteCudaCheckpointDriver::new(stream);
 
@@ -1049,9 +1094,10 @@ fn live_real_callee_roundtrip() {
     let pause_ms = pause.elapsed().as_secs_f64() * 1000.0;
     let poisoned = driver.is_poisoned();
     drop(driver);
-    if result.is_err() {
-        live_rescue(&sock, pid);
+    if result.is_ok() {
+        rescue.armed = false;
     }
+    drop(rescue);
     let restore_tid = result.expect("live cycle");
     assert!(!poisoned);
     println!(
