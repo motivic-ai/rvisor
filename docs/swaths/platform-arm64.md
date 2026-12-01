@@ -89,7 +89,7 @@ Post-M7 native arm64 runs (#1048 at `3f9ceef4`: AWS `c7g.xlarge`, 4 vCPUs Arm Ne
 
 **Platform micro-ops (`trap_cost` & `fork_cost`, same machine and session):** `SeccompTrapPlatform` (default adaptive 50 µs): `SYS_getpid` p50 **2.35 µs**, 4 KiB page-fault round trip **5.45 µs**, 4 KiB `map` **1.97 µs**, `protect` **1.44 µs**, `unmap` **1.88 µs**, `new_address_space` **364.0 µs**, whole lifecycle **659.7 µs**. `PtracePlatform` (pre-#1205) is ~18 µs per 4 KiB MM op and ~26 µs per syscall; use ptrace to debug, not to measure.
 
-**Live stub handover (`live_handover`, #1128 `12efdd44`, 3 runs in Docker on M3 Pro; native Neoverse-V1 confirmation pending):** zero spawn/PSS penalty (`new_address_space` `396.9–423.2 µs` vs `388.6–433.1 µs` baseline, `20 KiB` stub PSS); `1000 ms` lifeline idle CPU `0.389–0.582%` of 1 core per 100 idle sandboxes; 1-vCPU Blue -> Green cutover `60.4–145.8 µs`, 4-vCPU `163.3–177.6 µs`, pre-commit abort+resume `29.7–47.6 µs`.
+**Live stub handover (`live_handover`, #1128 `12efdd44`, 3 runs in Docker on M3 Pro; native Neoverse-V2 runs recorded from #1371 and #1415, Neoverse-V1 not run):** zero spawn/PSS penalty (`new_address_space` `396.9–423.2 µs` vs `388.6–433.1 µs` baseline, `20 KiB` stub PSS); `1000 ms` lifeline idle CPU `0.389–0.582%` of 1 core per 100 idle sandboxes; 1-vCPU Blue -> Green cutover `60.4–145.8 µs`, 4-vCPU `163.3–177.6 µs`, pre-commit abort+resume `29.7–47.6 µs`.
 
 What that means for callers:
 
