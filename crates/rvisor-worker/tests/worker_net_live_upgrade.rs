@@ -524,6 +524,19 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     );
     assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
     assert_eq!(active_net.switch().stats().tunnel_rx_datagrams, 0);
+
+    // The old worker goes away: its descriptor closes and the inherited socket keeps working.
+    active_net.stop();
+    drop(active_net);
+    send_test_tunnel_datagram(tunnel_addr, region_id, tunnel_key);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            new_net.switch().stats().tunnel_rx_datagrams == 2
+        }),
+        "new switch did not receive a tunnel datagram after the old worker closed its socket: {:?}",
+        new_net.switch().stats()
+    );
+    assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
     assert_eq!(new_net.attached_sandbox_count(), 2);
     assert_eq!(new_net.switch().registered_sandbox_count(), 2);
     assert_eq!(
@@ -572,7 +585,6 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     drop(sb_a);
     drop(sb_b);
     new_net.stop();
-    active_net.stop();
 }
 
 #[test]
