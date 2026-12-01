@@ -219,6 +219,8 @@ if __name__ == "__main__":
     if args.action == "prepare":
         if not args.warm or not re.fullmatch("[a-f0-9]{40}", args.revision or ""):
             p.error("prepare needs a warm manifest and a full reviewed commit SHA")
+        if args.warm.resolve() == args.templates.resolve():
+            p.error("use a separate file for the candidate templates")
         warm = json.loads(args.warm.read_text())
         with ThreadPoolExecutor(max_workers=2) as pool:
             tasks = {arch: pool.submit(prepare, app, warm, args.revision, arch) for arch in ARCHES}
