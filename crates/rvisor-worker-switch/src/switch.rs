@@ -16,7 +16,8 @@ use mio::{Events, Interest, Poll, Registry, Token, Waker};
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 
 use crate::address::{
-    AddressConfig, IPPROTO_ICMP, IPPROTO_ICMPV6, TransportMeta, parse_ip_packet_with_gso,
+    AddressConfig, IPPROTO_ICMP, IPPROTO_ICMPV6, TransportMeta, parse_ip_packet,
+    parse_ip_packet_with_gso, tcp_flags,
 };
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
@@ -217,7 +218,8 @@ pub struct SwitchConfig {
     pub edge_addrs: HashMap<u16, SocketAddr>,
     /// Fallback edge address when a region has no dedicated mapping.
     pub default_edge_addr: Option<SocketAddr>,
-    /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT` frames.
+    /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT`
+    /// and `EDGE_INGRESS` frames.
     pub authenticated_edges: HashSet<SocketAddr>,
     /// Hand consecutive tunnel `Data` datagrams to one destination to the transport together
     /// ([`TunnelTransport::send_segments`]: one `UDP_SEGMENT` send on `UdpTunnelTransport`).
@@ -445,6 +447,15 @@ pub struct SwitchStats {
     pub control_endpoint_delivered: u64,
     pub control_prefix_drops: u64,
     pub unauthenticated_control_drops: u64,
+    pub edge_ingress_delivered: u64,
+    pub edge_ingress_unauthenticated_drops: u64,
+    pub edge_ingress_invalid_drops: u64,
+    pub edge_ingress_moved_notified: u64,
+    pub edge_ingress_reply_forwarded: u64,
+    pub edge_ingress_reply_fallback_sends: u64,
+    pub edge_ingress_reply_syn_drops: u64,
+    pub edge_ingress_reply_proto_drops: u64,
+    pub edge_ingress_reply_unknown_peer_drops: u64,
     pub cross_tenant_drops: u64,
     pub spoofed_egress_drops: u64,
     pub egress_policy_drops: u64,
@@ -517,11 +528,50 @@ struct PendingMoveIn {
     cap: usize,
 }
 
+/// Maximum edge-ingress peer mappings remembered by a switch (one per edge, not per connection).
+pub const MAX_EDGE_INGRESS_PEERS: usize = 64;
+
+#[derive(Default)]
+struct EdgeIngressPeers {
+    entries: HashMap<Ipv6Addr, (SocketAddr, u64)>,
+    seq: u64,
+}
+
+impl EdgeIngressPeers {
+    fn record(&mut self, edge_ip: Ipv6Addr, peer_addr: SocketAddr) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some(entry) = self.entries.get_mut(&edge_ip) {
+            *entry = (peer_addr, seq);
+            return;
+        }
+        if self.entries.len() >= MAX_EDGE_INGRESS_PEERS
+            && let Some(&oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(ip, _)| ip)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(edge_ip, (peer_addr, seq));
+    }
+
+    fn get(&self, edge_ip: Ipv6Addr) -> Option<SocketAddr> {
+        self.entries.get(&edge_ip).map(|&(addr, _)| addr)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct SwitchState {
     sandboxes: HashMap<JobId, LocalSandbox>,
     moving_out: HashMap<JobId, MovingOutEntry>,
     pending_move_in: HashMap<JobId, PendingMoveIn>,
     location_cache: LocationCache,
+    edge_ingress_peers: EdgeIngressPeers,
     stats: SwitchStats,
     tokens: HashMap<Token, JobId>,
     /// Sandboxes registered since the event loop last looked; their TX rings are not armed yet.
@@ -638,6 +688,7 @@ impl Switch {
                 moving_out: HashMap::new(),
                 pending_move_in: HashMap::new(),
                 location_cache: LocationCache::new(ttl),
+                edge_ingress_peers: EdgeIngressPeers::default(),
                 stats: SwitchStats::default(),
                 tokens: HashMap::new(),
                 kicked: HashSet::new(),
@@ -724,6 +775,11 @@ impl Switch {
     /// Number of currently registered local sandboxes.
     pub fn registered_sandbox_count(&self) -> usize {
         self.state.lock().unwrap().sandboxes.len()
+    }
+
+    /// Number of edge-ingress peer entries currently remembered (bounded by [`MAX_EDGE_INGRESS_PEERS`]).
+    pub fn edge_ingress_peer_count(&self) -> usize {
+        self.state.lock().unwrap().edge_ingress_peers.len()
     }
 
     /// Return `(job_id, egress_blocks)` for every currently registered local sandbox,
@@ -1579,8 +1635,105 @@ impl Switch {
             return;
         }
 
-        // 4. External egress (IPv4 or non-private IPv6): validate source block + policy!
+        // 4. Edge-ingress replies (`edge_ingress_prefix`), before external egress.
+        if let IpAddr::V6(dst_v6) = parsed.dst_ip
+            && self.config.address_config.is_edge_ingress_ipv6(dst_v6)
+        {
+            self.handle_edge_ingress_reply(src_id, src_network, src_ipv6, dst_v6, &parsed, frame);
+            return;
+        }
+
+        // 5. External egress (IPv4 or non-private IPv6): validate source block + policy!
         self.handle_external_egress(src_id, src_network, &parsed, frame, now);
+    }
+
+    fn handle_edge_ingress_reply(
+        &self,
+        src_id: JobId,
+        src_network: u64,
+        src_ipv6: Ipv6Addr,
+        dst_v6: Ipv6Addr,
+        parsed: &crate::address::ParsedIpPacket,
+        frame: NicFrame,
+    ) {
+        if parsed.src_ip != IpAddr::V6(src_ipv6) {
+            self.state.lock().unwrap().stats.spoofed_egress_drops += 1;
+            return;
+        }
+
+        match parsed.transport {
+            TransportMeta::Tcp { flags, .. } => {
+                if (flags & tcp_flags::SYN) != 0 && (flags & tcp_flags::ACK) == 0 {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .stats
+                        .edge_ingress_reply_syn_drops += 1;
+                    return;
+                }
+            }
+            TransportMeta::Icmp { icmp_type, .. }
+                if parsed.proto == IPPROTO_ICMPV6 && (1..=4).contains(&icmp_type) => {}
+            _ => {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .edge_ingress_reply_proto_drops += 1;
+                return;
+            }
+        }
+
+        let (peer_addr, used_fallback, sb_epoch) = {
+            let mut st = self.state.lock().unwrap();
+            let (peer_addr, used_fallback) = match st.edge_ingress_peers.get(dst_v6) {
+                Some(addr) => (addr, false),
+                None => {
+                    let configured = self
+                        .config
+                        .edge_addrs
+                        .get(&self.config.region_id)
+                        .copied()
+                        .or(self.config.default_edge_addr)
+                        .filter(|addr| self.config.authenticated_edges.contains(addr));
+                    let Some(addr) = configured else {
+                        st.stats.edge_ingress_reply_unknown_peer_drops += 1;
+                        return;
+                    };
+                    (addr, true)
+                }
+            };
+            let Some(sb_epoch) = st.sandboxes.get(&src_id).map(|sb| sb.epoch) else {
+                return;
+            };
+            (peer_addr, used_fallback, sb_epoch)
+        };
+
+        let segments = segment_tcp_gso(&frame);
+        if segments.len() > 1 {
+            self.state.lock().unwrap().stats.gso_segments_emitted += segments.len() as u64;
+        }
+        for seg in segments {
+            if self
+                .send_tunnel_packet(
+                    peer_addr,
+                    TunnelMessageType::Data,
+                    TunnelFlags::EDGE_INGRESS,
+                    src_network,
+                    src_id,
+                    self.config.region_id,
+                    sb_epoch,
+                    &seg,
+                )
+                .is_ok()
+            {
+                let mut st = self.state.lock().unwrap();
+                st.stats.edge_ingress_reply_forwarded += 1;
+                if used_fallback {
+                    st.stats.edge_ingress_reply_fallback_sends += 1;
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2201,8 +2354,41 @@ impl Switch {
         let is_control = header.flags.contains(TunnelFlags::CONTROL_ENDPOINT);
         let is_dedicated_ingress = header.flags.contains(TunnelFlags::DEDICATED_INGRESS);
         let is_egress_return = header.flags.contains(TunnelFlags::EGRESS_RETURN);
+        let is_edge_ingress = header.flags.contains(TunnelFlags::EDGE_INGRESS);
 
-        // 2. Control-endpoint traffic is accepted ONLY from authenticated edges
+        // 2. Edge-ingress traffic is accepted ONLY from authenticated edges with an IPv6
+        // inner packet from the edge-ingress prefix to `dst_id`'s own private address.
+        let edge_ingress_src = if is_edge_ingress {
+            if !self.config.authenticated_edges.contains(&peer_addr) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .stats
+                    .edge_ingress_unauthenticated_drops += 1;
+                return;
+            }
+            if is_control {
+                self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
+                return;
+            }
+            let expected_dst = self.config.address_config.sandbox_ipv6(dst_id);
+            match parse_ip_packet(&payload).map(|p| (p.src_ip, p.dst_ip)) {
+                Some((IpAddr::V6(src_v6), IpAddr::V6(dst_v6)))
+                    if dst_v6 == expected_dst
+                        && self.config.address_config.is_edge_ingress_ipv6(src_v6) =>
+                {
+                    Some(src_v6)
+                }
+                _ => {
+                    self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        // 3. Control-endpoint traffic is accepted ONLY from authenticated edges
         // (or from the authorized migrating source switch into a PendingMoveIn slot).
         if is_control && !self.config.authenticated_edges.contains(&peer_addr) {
             let authorized_migrating_source = {
@@ -2233,6 +2419,13 @@ impl Switch {
                 home_network_id: u64,
                 payload: Vec<u8>,
             },
+            NotifyMovedOnly {
+                target_addr: SocketAddr,
+                target_worker_id: WorkerId,
+                target_region_id: u16,
+                new_epoch: PlacementEpoch,
+                home_network_id: u64,
+            },
         }
 
         let action = {
@@ -2247,6 +2440,7 @@ impl Switch {
                 } else if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
+                    && !is_edge_ingress
                     && header.network_id != sb.network_id
                     && !sb
                         .policy_engine
@@ -2269,7 +2463,7 @@ impl Switch {
                     st.stats.control_endpoint_delivered += 1;
                     RxAction::Handled
                 } else {
-                    let extra_flags = if is_dedicated_ingress {
+                    let extra_flags = if is_dedicated_ingress && !is_edge_ingress {
                         NicFrameFlags::DEDICATED_INGRESS
                     } else {
                         NicFrameFlags::NORMAL
@@ -2283,6 +2477,10 @@ impl Switch {
                     };
                     let has_pending_gro = sb.gro.pending_flows() > 0;
                     st.stats.gro_frames_delivered += delivered as u64;
+                    if let Some(edge_src) = edge_ingress_src {
+                        st.edge_ingress_peers.record(edge_src, peer_addr);
+                        st.stats.edge_ingress_delivered += 1;
+                    }
                     if has_pending_gro && !gro_touched.contains(&dst_id) {
                         gro_touched.push(dst_id);
                     }
@@ -2296,6 +2494,7 @@ impl Switch {
                 } else if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
+                    && !is_edge_ingress
                     && header.network_id != pending.network_id
                     && !pending.mesh_ids.contains(header.network_id)
                 {
@@ -2303,7 +2502,7 @@ impl Switch {
                 } else if pending.buffered.len() < pending.cap {
                     let frame_flags = if is_control {
                         NicFrameFlags::CONTROL_ENDPOINT
-                    } else if is_dedicated_ingress {
+                    } else if is_dedicated_ingress && !is_edge_ingress {
                         NicFrameFlags::DEDICATED_INGRESS
                     } else {
                         NicFrameFlags::NORMAL
@@ -2314,6 +2513,9 @@ impl Switch {
                     };
                     pending.buffered.push_back(frame);
                     st.stats.move_in_buffered_frames += 1;
+                    if let Some(edge_src) = edge_ingress_src {
+                        st.edge_ingress_peers.record(edge_src, peer_addr);
+                    }
                 }
                 RxAction::Handled
             }
@@ -2321,7 +2523,17 @@ impl Switch {
             else if let Some(moving) = st.moving_out.get(&dst_id)
                 && now < moving.grace_until_ms
             {
-                if !is_control
+                if is_edge_ingress {
+                    let act = RxAction::NotifyMovedOnly {
+                        target_addr: moving.target_addr,
+                        target_worker_id: moving.target_worker_id,
+                        target_region_id: moving.target_region_id,
+                        new_epoch: moving.new_epoch,
+                        home_network_id: moving.network_id,
+                    };
+                    st.stats.edge_ingress_moved_notified += 1;
+                    act
+                } else if !is_control
                     && !is_dedicated_ingress
                     && !is_egress_return
                     && header.network_id != moving.network_id
@@ -2353,64 +2565,111 @@ impl Switch {
                 }
             } else {
                 // Unknown sandbox: drop silently (no existence oracle).
+                if is_edge_ingress {
+                    st.stats.edge_ingress_invalid_drops += 1;
+                }
                 RxAction::Handled
             }
         };
 
-        if let RxAction::ForwardStraggler {
-            target_addr,
-            target_worker_id,
-            target_region_id,
-            new_epoch,
-            data_network_id,
-            home_network_id,
-            payload,
-        } = action
-        {
-            let fwd_flags = if is_control {
-                TunnelFlags::CONTROL_ENDPOINT
-            } else if is_dedicated_ingress {
-                TunnelFlags::DEDICATED_INGRESS
-            } else if is_egress_return {
-                TunnelFlags::EGRESS_RETURN
-            } else {
-                TunnelFlags::NONE
-            };
-
-            let _ = self.send_tunnel_packet(
+        match action {
+            RxAction::Handled => {}
+            RxAction::ForwardStraggler {
                 target_addr,
-                TunnelMessageType::Data,
-                fwd_flags,
-                data_network_id,
-                dst_id,
+                target_worker_id,
                 target_region_id,
                 new_epoch,
-                &payload,
-            );
+                data_network_id,
+                home_network_id,
+                payload,
+            } => {
+                let fwd_flags = if is_control {
+                    TunnelFlags::CONTROL_ENDPOINT
+                } else if is_dedicated_ingress {
+                    TunnelFlags::DEDICATED_INGRESS
+                } else if is_egress_return {
+                    TunnelFlags::EGRESS_RETURN
+                } else {
+                    TunnelFlags::NONE
+                };
 
-            // Notify peer/edge with canonical `Moved` control frame so its cache advances!
-            let moved = MovedPayload {
-                new_worker_id: target_worker_id,
-                new_epoch,
-                new_region_id: target_region_id,
-                new_worker_addr: target_addr,
-            };
-            let moved_bytes = moved.encode();
-            if self
-                .send_tunnel_packet(
-                    peer_addr,
-                    TunnelMessageType::Moved,
-                    TunnelFlags::NONE,
-                    home_network_id,
+                let _ = self.send_tunnel_packet(
+                    target_addr,
+                    TunnelMessageType::Data,
+                    fwd_flags,
+                    data_network_id,
                     dst_id,
-                    header.src_region_id,
+                    target_region_id,
                     new_epoch,
-                    &moved_bytes,
-                )
-                .is_ok()
-            {
-                self.state.lock().unwrap().stats.moved_control_sent += 1;
+                    &payload,
+                );
+
+                self.send_moved_control(
+                    peer_addr,
+                    header.src_region_id,
+                    dst_id,
+                    home_network_id,
+                    target_worker_id,
+                    target_addr,
+                    target_region_id,
+                    new_epoch,
+                );
             }
+            RxAction::NotifyMovedOnly {
+                target_addr,
+                target_worker_id,
+                target_region_id,
+                new_epoch,
+                home_network_id,
+            } => {
+                self.send_moved_control(
+                    peer_addr,
+                    header.src_region_id,
+                    dst_id,
+                    home_network_id,
+                    target_worker_id,
+                    target_addr,
+                    target_region_id,
+                    new_epoch,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_moved_control(
+        &self,
+        peer_addr: SocketAddr,
+        peer_region_id: u16,
+        job_id: JobId,
+        home_network_id: u64,
+        target_worker_id: WorkerId,
+        target_addr: SocketAddr,
+        target_region_id: u16,
+        new_epoch: PlacementEpoch,
+    ) {
+        // Notify peer/edge with canonical `Moved` control frame so its cache advances!
+        let moved = MovedPayload {
+            new_worker_id: target_worker_id,
+            new_epoch,
+            new_region_id: target_region_id,
+            new_worker_addr: target_addr,
+        };
+        let moved_bytes = moved.encode();
+        if self
+            .send_tunnel_packet(
+                peer_addr,
+                TunnelMessageType::Moved,
+                TunnelFlags::NONE,
+                home_network_id,
+                job_id,
+                peer_region_id,
+                new_epoch,
+                &moved_bytes,
+            )
+            .is_ok()
+        {
+            self.state.lock().unwrap().stats.moved_control_sent += 1;
         }
     }
 

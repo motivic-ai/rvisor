@@ -676,7 +676,8 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
             SwitchTunnelFlags::DEDICATED_INGRESS
                 .union(SwitchTunnelFlags::EGRESS_RETURN)
                 .union(SwitchTunnelFlags::CONTROL_ENDPOINT)
-                .union(SwitchTunnelFlags::EGRESS_OUTBOUND),
+                .union(SwitchTunnelFlags::EGRESS_OUTBOUND)
+                .union(SwitchTunnelFlags::EDGE_INGRESS),
             payload.len() as u32,
         );
         sw_hdr.version = version;
@@ -690,7 +691,8 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
             EdgeTunnelFlags::DEDICATED_INGRESS
                 .union(EdgeTunnelFlags::EGRESS_RETURN)
                 .union(EdgeTunnelFlags::CONTROL_ENDPOINT)
-                .union(EdgeTunnelFlags::EGRESS_OUTBOUND),
+                .union(EdgeTunnelFlags::EGRESS_OUTBOUND)
+                .union(EdgeTunnelFlags::EDGE_INGRESS),
             payload.len() as u32,
         );
         edge_hdr.version = version;

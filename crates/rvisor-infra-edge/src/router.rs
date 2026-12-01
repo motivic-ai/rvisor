@@ -32,7 +32,8 @@ use socket2::SockRef;
 use crate::blackout::{
     BlackoutAction, BlackoutCounters, BlackoutCountersSnapshot, BlackoutError,
     DEFAULT_DATA_PREFIX_48, JobIdRegionPartition, PeerRegistrationError, RegionHealthRecord,
-    RegionHealthTracker, RegionStatusEvent, RegionTransition, extract_home_region_from_any_prefix,
+    RegionHealthTracker, RegionStatusEvent, RegionTransition, derive_sandbox_ipv6,
+    extract_home_region_from_any_prefix, extract_job_id_from_ipv6,
 };
 use crate::control_stream::{DEFAULT_CONTROL_PREFIX_48, extract_sandbox_from_control_ipv6};
 use crate::crypto::ReplayWindow;
@@ -144,6 +145,9 @@ fn apply_udp_buf_best_effort(target: usize, mut apply: impl FnMut(usize) -> io::
     }
 }
 
+/// Default `/48` ULA prefix for regional edge ingress addresses (`fd00:7276:0003::/48`).
+pub const DEFAULT_EDGE_INGRESS_PREFIX_48: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x03];
+
 /// Configuration knobs for [`EdgeRouter`].
 #[derive(Clone, Debug)]
 pub struct EdgeRouterConfig {
@@ -171,6 +175,11 @@ pub struct EdgeRouterConfig {
     pub data_prefix_48: [u8; 6],
     /// Dedicated `/48` IPv6 prefix for control-endpoint packets (`fd00:7276:0001::/48`).
     pub control_prefix_48: [u8; 6],
+    /// Dedicated `/48` IPv6 prefix for edge-initiated ingress connections (`fd00:7276:0003::/48`).
+    pub edge_ingress_prefix_48: [u8; 6],
+    /// This edge instance's own IPv6 address inside `edge_ingress_prefix_48` for opening
+    /// connections to sandboxes via TUN; `None` disables edge-ingress routing.
+    pub edge_ingress_addr: Option<Ipv6Addr>,
     /// Bit partition of the 16-bit `JobId::shard` into `(region_id, local_shard)` for `O(1)` home-region hints.
     pub job_id_region_partition: JobIdRegionPartition,
     /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
@@ -220,6 +229,8 @@ impl Default for EdgeRouterConfig {
             hold_ttl: Duration::from_millis(50),
             data_prefix_48: DEFAULT_DATA_PREFIX_48,
             control_prefix_48: DEFAULT_CONTROL_PREFIX_48,
+            edge_ingress_prefix_48: DEFAULT_EDGE_INGRESS_PREFIX_48,
+            edge_ingress_addr: None,
             job_id_region_partition: JobIdRegionPartition::DEFAULT,
             intra_region_key: None,
             udp_recv_buf_bytes: DEFAULT_UDP_SOCKET_BUF_BYTES,
@@ -229,6 +240,30 @@ impl Default for EdgeRouterConfig {
             tunnel_rx_gro: true,
             internet_tx_gso: true,
         }
+    }
+}
+
+impl EdgeRouterConfig {
+    /// Validate that data, control, and edge-ingress prefixes are pairwise distinct, and that
+    /// `edge_ingress_addr` (when set) falls inside `edge_ingress_prefix_48`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.data_prefix_48 == self.control_prefix_48 {
+            return Err("data_prefix_48 and control_prefix_48 must be distinct /48 prefixes");
+        }
+        if self.data_prefix_48 == self.edge_ingress_prefix_48 {
+            return Err("data_prefix_48 and edge_ingress_prefix_48 must be distinct /48 prefixes");
+        }
+        if self.control_prefix_48 == self.edge_ingress_prefix_48 {
+            return Err(
+                "control_prefix_48 and edge_ingress_prefix_48 must be distinct /48 prefixes",
+            );
+        }
+        if let Some(addr) = self.edge_ingress_addr
+            && addr.octets()[..6] != self.edge_ingress_prefix_48
+        {
+            return Err("edge_ingress_addr must belong to edge_ingress_prefix_48");
+        }
+        Ok(())
     }
 }
 
@@ -250,6 +285,9 @@ pub enum DropReason {
     HairpinSourceNotOwned,
     IntraRegionAuthFailed,
     InvalidControlAddress,
+    InvalidEdgeIngressSource,
+    InvalidEdgeIngressReply,
+    EdgeIngressRemoteRegion,
     StaleEpoch,
     InvalidTunnelFrame,
     RegionBlackedOut,
@@ -323,6 +361,8 @@ pub enum WorkerControlAction {
     IgnoredStaleEpoch,
     /// Outbound packet from a local worker whose source IP belongs to this region: emit to internet.
     EmitToInternet { payload: Vec<u8> },
+    /// Verified reply from a local worker for an edge-initiated ingress connection: write to TUN.
+    EmitEdgeIngressReply { payload: Vec<u8> },
     /// Outbound packet from a local worker stamped with another region's public IP: hairpin via L10.
     HairpinToOriginRegion {
         origin_region_id: u16,
@@ -381,6 +421,11 @@ pub struct EdgeRouterMetrics {
     pub blackout_fenced_packets: u64,
     pub blackout_evicted_routes: u64,
     pub blackout_relay_drops: u64,
+    pub edge_ingress_routed: u64,
+    pub edge_ingress_source_drops: u64,
+    pub edge_ingress_remote_region_drops: u64,
+    pub edge_ingress_replies_accepted: u64,
+    pub edge_ingress_reply_drops: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -812,6 +857,10 @@ impl EdgeRouter {
         self.config.intra_region_key
     }
 
+    pub(crate) fn validate_config(&self) -> Result<(), &'static str> {
+        self.config.validate()
+    }
+
     /// Return the number of currently held packets waiting for cold lookups.
     pub fn held_packet_count(&self) -> usize {
         self.total_held
@@ -979,6 +1028,85 @@ impl EdgeRouter {
             FastRouteOutcome::Held(key) => RouteAction::Held { key },
             FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
         }
+    }
+
+    /// Zero-allocation TUN-side routing for edge-initiated connections to sandboxes.
+    ///
+    /// Returns `Some(outcome)` when `config.edge_ingress_addr` is configured and `raw_packet`
+    /// is an IPv6 packet destined to `config.data_prefix_48`: forwards with
+    /// [`TunnelFlags::EDGE_INGRESS`] if `src_ip == edge_ingress_addr`, or drops with
+    /// [`DropReason::InvalidEdgeIngressSource`] otherwise. Returns `None` for all other packets
+    /// (or when `edge_ingress_addr` is `None`) so the caller falls through to
+    /// [`Self::route_internet_packet_fast`] unchanged.
+    pub fn route_edge_ingress_packet_fast(
+        &mut self,
+        raw_packet: &[u8],
+        now: Instant,
+        out_frame: &mut Vec<u8>,
+    ) -> Option<FastRouteOutcome> {
+        let ingress_addr = self.config.edge_ingress_addr?;
+        if ingress_addr.octets()[..6] != self.config.edge_ingress_prefix_48 {
+            return None;
+        }
+        let Ok(ParsedPacket::Ipv6 { src_ip, dst_ip, .. }) = parse_ip_packet(raw_packet) else {
+            return None;
+        };
+        let job_id = extract_job_id_from_ipv6(self.config.data_prefix_48, dst_ip)?;
+        if src_ip != ingress_addr {
+            self.metrics.edge_ingress_source_drops += 1;
+            return Some(FastRouteOutcome::Dropped(
+                DropReason::InvalidEdgeIngressSource,
+            ));
+        }
+        let outcome = self.forward_to_sandbox_fast(
+            job_id,
+            raw_packet,
+            TunnelFlags::EDGE_INGRESS,
+            now,
+            out_frame,
+        );
+        if matches!(outcome, FastRouteOutcome::ForwardToWorker { .. }) {
+            self.metrics.edge_ingress_routed += 1;
+        }
+        Some(outcome)
+    }
+
+    /// Allocating wrapper around [`Self::route_edge_ingress_packet_fast`].
+    pub fn route_edge_ingress_packet(
+        &mut self,
+        raw_packet: &[u8],
+        now: Instant,
+    ) -> Option<RouteAction> {
+        let mut frame = Vec::new();
+        let outcome = self.route_edge_ingress_packet_fast(raw_packet, now, &mut frame)?;
+        Some(match outcome {
+            FastRouteOutcome::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+            } => RouteAction::ForwardToWorker {
+                worker_id,
+                worker_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+            } => RouteAction::HairpinToRegion {
+                target_region_id,
+                peer_edge_addr,
+                job_id,
+                epoch,
+                frame,
+            },
+            FastRouteOutcome::Held(key) => RouteAction::Held { key },
+            FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
+        })
     }
 
     /// Zero-allocation hot path for routing an inbound internet packet into a reusable `out_frame` buffer.
@@ -1213,6 +1341,10 @@ impl EdgeRouter {
                 epoch: loc.epoch,
             }
         } else {
+            if flags.contains(TunnelFlags::EDGE_INGRESS) {
+                self.metrics.edge_ingress_remote_region_drops += 1;
+                return FastRouteOutcome::Dropped(DropReason::EdgeIngressRemoteRegion);
+            }
             if self.region_health.is_blacked_out(loc.region_id) {
                 self.metrics.blackout_relay_drops += 1;
                 self.blackout_counters.inc_relay_drops();
@@ -1569,8 +1701,36 @@ impl EdgeRouter {
             TunnelMessageType::Data => {
                 let Ok(parsed) = parse_ip_packet(payload) else {
                     self.metrics.malformed_packets_dropped += 1;
+                    if hdr.flags.contains(TunnelFlags::EDGE_INGRESS) {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                    }
                     return WorkerControlAction::Dropped(DropReason::MalformedPacket);
                 };
+                if hdr.flags.contains(TunnelFlags::EDGE_INGRESS) {
+                    let Some(ingress_addr) = self.config.edge_ingress_addr else {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                        return WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply);
+                    };
+                    if ingress_addr.octets()[..6] != self.config.edge_ingress_prefix_48 {
+                        self.metrics.edge_ingress_reply_drops += 1;
+                        return WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply);
+                    }
+                    let expected_src = derive_sandbox_ipv6(self.config.data_prefix_48, hdr.job_id);
+                    return match parsed {
+                        ParsedPacket::Ipv6 { src_ip, dst_ip, .. }
+                            if src_ip == expected_src && dst_ip == ingress_addr =>
+                        {
+                            self.metrics.edge_ingress_replies_accepted += 1;
+                            WorkerControlAction::EmitEdgeIngressReply {
+                                payload: payload.to_vec(),
+                            }
+                        }
+                        _ => {
+                            self.metrics.edge_ingress_reply_drops += 1;
+                            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+                        }
+                    };
+                }
                 let src_ip = parsed.src_ip();
                 let explicit_remote =
                     hdr.dst_region_id != 0 && hdr.dst_region_id != self.config.local_region_id;
@@ -2048,6 +2208,7 @@ impl EdgeUdpNode {
                                 }
                                 WorkerControlAction::UnknownSandboxEvicted { .. }
                                 | WorkerControlAction::IgnoredStaleEpoch
+                                | WorkerControlAction::EmitEdgeIngressReply { .. }
                                 | WorkerControlAction::Dropped(_) => {}
                             }
                         }
@@ -3414,5 +3575,652 @@ mod tests {
         assert_eq!(extra.local_addr().unwrap(), first.local_addr().unwrap());
         let flags = rustix::io::fcntl_getfd(&extra).unwrap();
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn edge_ingress_config_validate_rejects_overlapping_prefixes_and_mismatched_addr() {
+        let mut cfg = EdgeRouterConfig::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.edge_ingress_addr = Some(Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1));
+        assert!(cfg.validate().is_ok());
+
+        let mut bad_addr = cfg.clone();
+        bad_addr.edge_ingress_addr = Some(Ipv6Addr::new(0xfd00, 0x7276, 0x0009, 0, 0, 0, 0, 1));
+        assert!(bad_addr.validate().is_err());
+
+        let mut dup_data = cfg.clone();
+        dup_data.edge_ingress_prefix_48 = dup_data.data_prefix_48;
+        assert!(dup_data.validate().is_err());
+
+        let mut dup_ctrl = cfg.clone();
+        dup_ctrl.edge_ingress_prefix_48 = dup_ctrl.control_prefix_48;
+        assert!(dup_ctrl.validate().is_err());
+    }
+
+    #[test]
+    fn route_edge_ingress_packet_routes_to_located_worker_and_internet_path_drops_data_prefix() {
+        let job_id = JobId::new(3, 77);
+        let sandbox_ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
+        let other_src = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 2);
+        let worker_addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let key = [0x44u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 9,
+                worker_addr,
+                epoch: PlacementEpoch(5),
+                network_id: 555,
+                region_id: 1,
+            }),
+        );
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        // 1. Valid packet from ingress_addr -> sandbox data IP routes with EDGE_INGRESS.
+        let pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut frame = Vec::new();
+        let outcome = router
+            .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+            .expect("edge ingress should claim data_prefix_48 destination");
+        assert_eq!(
+            outcome,
+            FastRouteOutcome::ForwardToWorker {
+                worker_id: 9,
+                worker_addr,
+                job_id,
+                epoch: PlacementEpoch(5),
+            }
+        );
+        let (hdr, inner) = decode_intra_region_frame(&frame, Some(&key)).unwrap();
+        assert_eq!(hdr.msg_type, TunnelMessageType::Data);
+        assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+        assert!(hdr.flags.contains(TunnelFlags::AUTHENTICATED));
+        assert_eq!(hdr.job_id, job_id);
+        assert_eq!(hdr.network_id, 555);
+        assert_eq!(hdr.epoch, PlacementEpoch(5));
+        assert_eq!(inner, pkt.as_slice());
+        assert_eq!(router.metrics().edge_ingress_routed, 1);
+
+        // 2. Packet to data_prefix_48 from any other source is dropped with its own drop reason.
+        let wrong_src_pkt = crate::packet::build_ipv6_packet(
+            other_src,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let drop_outcome = router
+            .route_edge_ingress_packet_fast(&wrong_src_pkt, now, &mut frame)
+            .expect("edge ingress must handle data_prefix_48 destination");
+        assert_eq!(
+            drop_outcome,
+            FastRouteOutcome::Dropped(DropReason::InvalidEdgeIngressSource)
+        );
+        assert_eq!(router.metrics().edge_ingress_source_drops, 1);
+
+        // 3. Non-data-prefix destination returns None so existing routing handles it.
+        let external_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        let ext_pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            external_v6,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&ext_pkt, now, &mut frame)
+                .is_none()
+        );
+
+        // 4. Internet-facing path MUST STILL drop a data-prefix destination.
+        assert_eq!(
+            router.route_internet_packet(&pkt, now),
+            RouteAction::Dropped(DropReason::DedicatedIpNotFound)
+        );
+        assert_eq!(
+            router.route_internet_packet_fast(&pkt, now, &mut frame),
+            FastRouteOutcome::Dropped(DropReason::DedicatedIpNotFound)
+        );
+
+        // 5. EdgeUdpNode internet socket also drops a data-prefix destination.
+        let worker_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        worker_sink
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 9,
+                worker_addr: worker_sink.local_addr().unwrap(),
+                epoch: PlacementEpoch(5),
+                network_id: 555,
+                region_id: 1,
+            }),
+        );
+        let udp_router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let mut udp_node = EdgeUdpNode::spawn(
+            udp_router,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(&pkt, udp_node.internet_addr()).unwrap();
+        let mut sink_buf = [0u8; 256];
+        assert!(
+            worker_sink.recv_from(&mut sink_buf).is_err(),
+            "EdgeUdpNode internet path must not forward data-prefix packets"
+        );
+        udp_node.shutdown();
+
+        // 6. edge_ingress_addr: None disables edge-ingress routing completely.
+        let mut disabled_router =
+            EdgeRouter::new(EdgeRouterConfig::default(), dir.clone(), dir.clone(), dir);
+        assert!(
+            disabled_router
+                .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn worker_edge_ingress_reply_validation() {
+        let job_a = JobId::new(1, 10);
+        let job_b = JobId::new(1, 20);
+        let ip_a = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_a);
+        let ip_b = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_b);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 7);
+        let other_edge = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 8);
+        let key = [0x66u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        let encode_reply = |job_id: JobId, flags: TunnelFlags, inner: &[u8]| {
+            let hdr = TunnelHeader::data(
+                job_id,
+                100,
+                PlacementEpoch(1),
+                1,
+                1,
+                flags,
+                inner.len() as u32,
+            );
+            let mut out = Vec::new();
+            encode_intra_region_frame_into(&hdr, inner, Some(&key), &mut out).unwrap();
+            out
+        };
+
+        // 1. Right job_id, right inner source, right inner destination, EDGE_INGRESS set -> accepted.
+        let good_inner = crate::packet::build_ipv6_packet(
+            ip_a,
+            ingress_addr,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let good_frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&good_frame, now),
+            WorkerControlAction::EmitEdgeIngressReply {
+                payload: good_inner.clone(),
+            }
+        );
+        assert_eq!(router.metrics().edge_ingress_replies_accepted, 1);
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 0);
+
+        // 2. Wrong job_id (header claims job_b, inner source is job_a) -> dropped.
+        let wrong_job = encode_reply(job_b, TunnelFlags::EDGE_INGRESS, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_job, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 1);
+
+        // 3. Wrong inner source (ip_b under job_a) -> dropped.
+        let wrong_src_inner = crate::packet::build_ipv6_packet(
+            ip_b,
+            ingress_addr,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let wrong_src = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_src_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_src, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 2);
+
+        // 4. Wrong inner destination (another edge's address) -> dropped.
+        let wrong_dst_inner = crate::packet::build_ipv6_packet(
+            ip_a,
+            other_edge,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let wrong_dst = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &wrong_dst_inner);
+        assert_eq!(
+            router.handle_worker_frame(&wrong_dst, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 3);
+
+        // 5. IPv4 inner packet carrying EDGE_INGRESS -> dropped.
+        let ipv4_inner = crate::packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(198, 51, 100, 10),
+            Ipv4Addr::new(203, 0, 113, 1),
+            80,
+            40000,
+            1,
+            2,
+            0x10,
+            &[],
+        );
+        let v4_frame = encode_reply(job_a, TunnelFlags::EDGE_INGRESS, &ipv4_inner);
+        assert_eq!(
+            router.handle_worker_frame(&v4_frame, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(router.metrics().edge_ingress_reply_drops, 4);
+
+        // 6. Flag missing -> handled as today (EmitToInternet; outbound ownership still rejects it).
+        let unflagged = encode_reply(job_a, TunnelFlags::EGRESS_OUTBOUND, &good_inner);
+        assert_eq!(
+            router.handle_worker_frame(&unflagged, now),
+            WorkerControlAction::EmitToInternet {
+                payload: good_inner.clone(),
+            }
+        );
+        assert!(
+            !crate::tun_uplink::validate_outbound_egress_ownership(
+                job_a,
+                &good_inner,
+                dir.as_ref(),
+                Some(dir.as_ref()),
+            ),
+            "unflagged private-IPv6 reply must still be rejected by outbound ownership check"
+        );
+
+        // 7. edge_ingress_addr: None -> EDGE_INGRESS reply is dropped and counted.
+        let mut disabled = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: None,
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        assert_eq!(
+            disabled.handle_worker_frame(&good_frame, now),
+            WorkerControlAction::Dropped(DropReason::InvalidEdgeIngressReply)
+        );
+        assert_eq!(disabled.metrics().edge_ingress_reply_drops, 1);
+    }
+
+    #[test]
+    fn edge_ingress_remote_region_dropped_without_hairpin() {
+        let job_id = JobId::new(2, 101);
+        let sandbox_ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
+        let key = [0x44u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(
+            job_id,
+            LookupResult::Found(SandboxLocation {
+                job_id,
+                worker_id: 22,
+                worker_addr: "127.0.0.1:42000".parse().unwrap(),
+                epoch: PlacementEpoch(3),
+                network_id: 777,
+                region_id: 2,
+            }),
+        );
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        // Configure a valid remote hairpin peer for region 2 so hairpin would succeed if allowed.
+        router
+            .try_add_remote_region_peer(RemoteRegionPeer {
+                region_id: 2,
+                peer_edge_addr: "127.0.0.1:49000".parse().unwrap(),
+                key_id: 1,
+                tx_key: [0x11u8; 32],
+                rx_key: [0x22u8; 32],
+            })
+            .unwrap();
+
+        let pkt = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            sandbox_ip,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let now = Instant::now();
+        let mut frame = Vec::new();
+        let outcome = router
+            .route_edge_ingress_packet_fast(&pkt, now, &mut frame)
+            .expect("edge ingress should handle data_prefix_48 destination");
+        assert_eq!(
+            outcome,
+            FastRouteOutcome::Dropped(DropReason::EdgeIngressRemoteRegion)
+        );
+        assert!(frame.is_empty(), "remote edge ingress must not be sealed");
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 1);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+    }
+
+    #[test]
+    fn edge_ingress_held_then_resolved_local_preserves_flag() {
+        let job_poll = JobId::new(1, 201);
+        let job_moved = JobId::new(1, 202);
+        let ip_poll = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_poll);
+        let ip_moved = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_moved);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 3);
+        let worker_addr: SocketAddr = "127.0.0.1:41050".parse().unwrap();
+        let key = [0x55u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(job_poll, LookupResult::Pending);
+        dir.set_location(job_moved, LookupResult::Pending);
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        let now = Instant::now();
+
+        // 1. Hold via pending lookup, then resolve locally via poll_pending_holds.
+        let pkt_poll = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_poll,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut scratch = Vec::new();
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_poll, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_poll)))
+        );
+        assert_eq!(router.metrics().packets_held, 1);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+
+        dir.set_location(
+            job_poll,
+            LookupResult::Found(SandboxLocation {
+                job_id: job_poll,
+                worker_id: 11,
+                worker_addr,
+                epoch: PlacementEpoch(2),
+                network_id: 300,
+                region_id: 1,
+            }),
+        );
+        let released = router.poll_pending_holds(now + Duration::from_millis(1));
+        assert_eq!(released.len(), 1);
+        match &released[0] {
+            RouteAction::ForwardToWorker {
+                worker_id,
+                worker_addr: dst,
+                job_id,
+                epoch,
+                frame,
+            } => {
+                assert_eq!(*worker_id, 11);
+                assert_eq!(*dst, worker_addr);
+                assert_eq!(*job_id, job_poll);
+                assert_eq!(*epoch, PlacementEpoch(2));
+                let (hdr, inner) = decode_intra_region_frame(frame, Some(&key)).unwrap();
+                assert_eq!(hdr.msg_type, TunnelMessageType::Data);
+                assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+                assert!(hdr.flags.contains(TunnelFlags::AUTHENTICATED));
+                assert_eq!(hdr.job_id, job_poll);
+                assert_eq!(hdr.network_id, 300);
+                assert_eq!(hdr.epoch, PlacementEpoch(2));
+                assert_eq!(inner, pkt_poll.as_slice());
+            }
+            other => panic!("expected ForwardToWorker, got {other:?}"),
+        }
+        assert_eq!(router.metrics().held_packets_delivered, 1);
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 0);
+
+        // 2. Hold via pending lookup, then resolve locally via Moved -> release_held_for_sandbox.
+        let pkt_moved = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_moved,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_moved, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_moved)))
+        );
+        let moved_payload = MovedPayload {
+            new_worker_id: 12,
+            new_epoch: PlacementEpoch(4),
+            new_region_id: 1,
+            new_worker_addr: worker_addr,
+        }
+        .encode();
+        let moved_hdr = TunnelHeader {
+            version: crate::tunnel::TUNNEL_PROTOCOL_VERSION,
+            msg_type: TunnelMessageType::Moved,
+            flags: TunnelFlags::NONE,
+            job_id: job_moved,
+            src_region_id: 1,
+            dst_region_id: 1,
+            network_id: 301,
+            epoch: PlacementEpoch(4),
+            payload_len: moved_payload.len() as u32,
+        };
+        let mut moved_wire = Vec::new();
+        encode_intra_region_frame_into(&moved_hdr, &moved_payload, Some(&key), &mut moved_wire)
+            .unwrap();
+        match router.handle_worker_frame(&moved_wire, now + Duration::from_millis(1)) {
+            WorkerControlAction::MovedApplied {
+                job_id,
+                new_worker_id,
+                new_epoch,
+                released_actions,
+            } => {
+                assert_eq!(job_id, job_moved);
+                assert_eq!(new_worker_id, 12);
+                assert_eq!(new_epoch, PlacementEpoch(4));
+                assert_eq!(released_actions.len(), 1);
+                match &released_actions[0] {
+                    RouteAction::ForwardToWorker { frame, .. } => {
+                        let (hdr, inner) = decode_intra_region_frame(frame, Some(&key)).unwrap();
+                        assert!(hdr.flags.contains(TunnelFlags::EDGE_INGRESS));
+                        assert_eq!(hdr.job_id, job_moved);
+                        assert_eq!(hdr.epoch, PlacementEpoch(4));
+                        assert_eq!(inner, pkt_moved.as_slice());
+                    }
+                    other => panic!("expected ForwardToWorker, got {other:?}"),
+                }
+            }
+            other => panic!("expected MovedApplied, got {other:?}"),
+        }
+        assert_eq!(router.metrics().held_packets_delivered, 2);
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 0);
+    }
+
+    #[test]
+    fn edge_ingress_held_then_resolved_remote_dropped() {
+        let job_poll = JobId::new(2, 301);
+        let job_moved = JobId::new(2, 302);
+        let ip_poll = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_poll);
+        let ip_moved = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_moved);
+        let ingress_addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 4);
+        let key = [0x66u8; 32];
+
+        let dir = Arc::new(InMemoryDirectory::new(1024, 64));
+        dir.set_location(job_poll, LookupResult::Pending);
+        dir.set_location(job_moved, LookupResult::Pending);
+
+        let mut router = EdgeRouter::new(
+            EdgeRouterConfig {
+                local_region_id: 1,
+                edge_ingress_addr: Some(ingress_addr),
+                intra_region_key: Some(key),
+                ..EdgeRouterConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        );
+        router
+            .try_add_remote_region_peer(RemoteRegionPeer {
+                region_id: 2,
+                peer_edge_addr: "127.0.0.1:49001".parse().unwrap(),
+                key_id: 1,
+                tx_key: [0x33u8; 32],
+                rx_key: [0x44u8; 32],
+            })
+            .unwrap();
+        let now = Instant::now();
+
+        // 1. Hold via pending lookup, then resolve to remote region via poll_pending_holds.
+        let pkt_poll = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_poll,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        let mut scratch = Vec::new();
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_poll, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_poll)))
+        );
+        dir.set_location(
+            job_poll,
+            LookupResult::Found(SandboxLocation {
+                job_id: job_poll,
+                worker_id: 31,
+                worker_addr: "127.0.0.1:42050".parse().unwrap(),
+                epoch: PlacementEpoch(2),
+                network_id: 400,
+                region_id: 2,
+            }),
+        );
+        let released = router.poll_pending_holds(now + Duration::from_millis(1));
+        assert!(
+            released.is_empty(),
+            "held remote edge ingress must not be emitted or hairpinned"
+        );
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 1);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+        assert_eq!(router.metrics().held_packets_delivered, 0);
+
+        // 2. Hold via pending lookup, then resolve to remote region via Moved -> release_held_for_sandbox.
+        let pkt_moved = crate::packet::build_ipv6_packet(
+            ingress_addr,
+            ip_moved,
+            crate::packet::IPPROTO_TCP,
+            &[0u8; 20],
+        );
+        assert_eq!(
+            router.route_edge_ingress_packet_fast(&pkt_moved, now, &mut scratch),
+            Some(FastRouteOutcome::Held(HoldKey::SandboxLocation(job_moved)))
+        );
+        let moved_payload = MovedPayload {
+            new_worker_id: 32,
+            new_epoch: PlacementEpoch(5),
+            new_region_id: 2,
+            new_worker_addr: "127.0.0.1:42051".parse().unwrap(),
+        }
+        .encode();
+        let moved_hdr = TunnelHeader {
+            version: crate::tunnel::TUNNEL_PROTOCOL_VERSION,
+            msg_type: TunnelMessageType::Moved,
+            flags: TunnelFlags::NONE,
+            job_id: job_moved,
+            src_region_id: 1,
+            dst_region_id: 1,
+            network_id: 401,
+            epoch: PlacementEpoch(5),
+            payload_len: moved_payload.len() as u32,
+        };
+        let mut moved_wire = Vec::new();
+        encode_intra_region_frame_into(&moved_hdr, &moved_payload, Some(&key), &mut moved_wire)
+            .unwrap();
+        match router.handle_worker_frame(&moved_wire, now + Duration::from_millis(1)) {
+            WorkerControlAction::MovedApplied {
+                released_actions, ..
+            } => {
+                assert!(
+                    released_actions.is_empty(),
+                    "held remote edge ingress released by Moved must be dropped"
+                );
+            }
+            other => panic!("expected MovedApplied, got {other:?}"),
+        }
+        assert_eq!(router.metrics().edge_ingress_remote_region_drops, 2);
+        assert_eq!(router.metrics().hairpin_return_sent, 0);
+        assert_eq!(router.metrics().edge_ingress_routed, 0);
+        assert_eq!(router.metrics().held_packets_delivered, 0);
     }
 }
