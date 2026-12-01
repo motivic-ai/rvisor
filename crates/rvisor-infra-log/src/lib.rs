@@ -20,13 +20,13 @@ pub use log::{
     ShardCapabilities, ShardLog, ShardLogConfig, ShardStateMachineVersion, route_shard,
 };
 pub use mtls::{
-    DEFAULT_HANDSHAKE_TIMEOUT, LogMtlsConfig, LogMtlsConnector, LogMtlsError, LogMtlsListener,
-    LogPeerRole, VerifiedLogPeer, verify_log_peer,
+    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_LOG_TLS_SERVER_NAME, LogMtlsConfig, LogMtlsConnector,
+    LogMtlsError, LogMtlsListener, LogPeerRole, VerifiedLogPeer, verify_log_peer,
 };
 pub use server::{
     JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
     MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SharedShardLog,
-    handle_control_stream, probe_shard_capabilities,
+    handle_control_stream, handle_control_stream_mtls, probe_shard_capabilities,
 };
 pub use util::{FastBuildHasher, FastHasher};
 pub use wal::SyncMode;

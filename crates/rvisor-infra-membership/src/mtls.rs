@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use rvisor_infra_log::raft::RaftPeerMtlsConfig;
 use rvisor_infra_svid::{
     LeafRotationSchedule, LeafSvid, MtlsClientStream, MtlsServerStream, MtlsTcpAcceptor,
     MtlsTcpConnector, MtlsTransportError, PeerPolicy, RotatingSvidStore, SvidError, SvidId,
@@ -20,6 +21,10 @@ use rvisor_infra_svid::{
 
 /// Default TCP connect and TLS 1.3 handshake timeout applied by membership mTLS wrappers.
 pub const DEFAULT_MEMBERSHIP_MTLS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Canonical TLS SNI server name used when dialing `rvisor-infra-membership` servers by
+/// IP/`SocketAddr`.
+pub const DEFAULT_MEMBERSHIP_TLS_SERVER_NAME: &str = "membership.rvisor.internal";
 
 /// Canonical peer roles authorized to connect to a membership server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,6 +239,19 @@ impl MembershipMtlsConfig {
         }
     }
 
+    /// Creates a membership mTLS listener configuration sharing a live
+    /// [`RotatingSvidStore`] and [`TrustBundleStore`] (for example managed by
+    /// [`rvisor_infra_svid::PemSvidReloader`]) so hot-reloaded leaves and trust anchors take
+    /// effect immediately on all future inbound connections.
+    pub fn from_rotating_stores(
+        trust_domain: impl Into<String>,
+        region: impl Into<String>,
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+    ) -> Self {
+        Self::new(trust_domain, region, resolver, trust_bundle)
+    }
+
     /// Replaces the allowed peer role set with an explicit allowlist.
     pub fn with_allowed_roles(
         mut self,
@@ -275,6 +293,55 @@ impl MembershipMtlsConfig {
             acceptor = acceptor.with_handshake_timeout(timeout);
         }
         Ok(acceptor)
+    }
+
+    /// Builds a [`RaftPeerMtlsConfig`] for inter-replica Raft peer traffic using the same
+    /// shared [`RotatingSvidStore`] and [`TrustBundleStore`], restricting both inbound and
+    /// outbound Raft peers to canonical `Membership` SVIDs in `(trust_domain, region)`.
+    pub fn build_raft_peer_mtls(&self) -> Result<RaftPeerMtlsConfig, MembershipMtlsError> {
+        let server_policy = PeerPolicy::roles_in_region(
+            self.trust_domain.clone(),
+            self.region.clone(),
+            [SvidRoleKind::Membership],
+        );
+        let client_policy = PeerPolicy::roles_in_region(
+            self.trust_domain.clone(),
+            self.region.clone(),
+            [SvidRoleKind::Membership],
+        );
+        let server_cfg = build_mtls_server_config(
+            Arc::clone(&self.resolver),
+            self.trust_bundle.clone(),
+            server_policy,
+        )?;
+        let client_cfg = build_mtls_client_config(
+            Arc::clone(&self.resolver),
+            self.trust_bundle.clone(),
+            client_policy,
+        )?;
+        let timeout = self
+            .handshake_timeout
+            .unwrap_or(DEFAULT_MEMBERSHIP_MTLS_TIMEOUT);
+        let acceptor = MtlsTcpAcceptor::new(server_cfg).with_handshake_timeout(timeout);
+        let connector = MtlsTcpConnector::new(client_cfg)
+            .with_connect_timeout(timeout)
+            .with_handshake_timeout(timeout);
+
+        let trust_domain = self.trust_domain.clone();
+        let region = self.region.clone();
+        Ok(
+            RaftPeerMtlsConfig::new(acceptor, connector, DEFAULT_MEMBERSHIP_TLS_SERVER_NAME)
+                .with_peer_verifier(move |peer_svid| {
+                    verify_membership_peer(
+                        peer_svid,
+                        &trust_domain,
+                        &region,
+                        &[MembershipPeerRole::Membership],
+                    )
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+                }),
+        )
     }
 }
 
@@ -525,6 +592,19 @@ impl MembershipMtlsConnector {
         })
     }
 
+    /// Creates an outbound membership mTLS 1.3 connector sharing a live
+    /// [`RotatingSvidStore`] and [`TrustBundleStore`] (for example managed by
+    /// [`rvisor_infra_svid::PemSvidReloader`]) so hot-reloaded client leaves and trust anchors
+    /// take effect immediately on all future outbound connections.
+    pub fn from_rotating_stores(
+        trust_domain: impl Into<String>,
+        region: impl Into<String>,
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+    ) -> Result<Self, MembershipMtlsError> {
+        Self::new(trust_domain, region, resolver, trust_bundle)
+    }
+
     /// Overrides the TCP connect timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connector = self.connector.with_connect_timeout(timeout);
@@ -575,7 +655,18 @@ impl MembershipMtlsConnector {
         &self,
         addr: SocketAddr,
     ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let stream = self.connector.connect(addr, &self.trust_domain)?;
+        self.connect_with_server_name(addr, &self.trust_domain)
+    }
+
+    /// Dials `addr` over TCP with an explicit TLS SNI `server_name`, performs the TLS 1.3 mTLS
+    /// handshake, and verifies that the remote server presents a canonical `Membership` SPIFFE
+    /// identity matching `trust_domain` and `region`.
+    pub fn connect_with_server_name(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let stream = self.connector.connect(addr, server_name)?;
         let peer = verify_membership_peer(
             stream.peer_svid(),
             &self.trust_domain,
@@ -585,13 +676,35 @@ impl MembershipMtlsConnector {
         Ok((stream, peer))
     }
 
+    /// Dials `addr` over TCP with an explicit TCP connect `timeout` and TLS SNI `server_name`,
+    /// performs the TLS 1.3 mTLS handshake, and verifies the membership server's SPIFFE identity.
+    pub fn connect_timeout_with_server_name(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+        server_name: &str,
+    ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+        self.wrap_with_server_name(tcp, server_name)
+    }
+
     /// Wraps an already-connected [`TcpStream`] in TLS 1.3 mTLS and verifies the membership
     /// server's SPIFFE identity.
     pub fn wrap(
         &self,
         tcp: TcpStream,
     ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
-        let stream = self.connector.wrap(tcp, &self.trust_domain)?;
+        self.wrap_with_server_name(tcp, &self.trust_domain)
+    }
+
+    /// Wraps an already-connected [`TcpStream`] in TLS 1.3 mTLS using an explicit TLS SNI
+    /// `server_name` and verifies the membership server's SPIFFE identity.
+    pub fn wrap_with_server_name(
+        &self,
+        tcp: TcpStream,
+        server_name: &str,
+    ) -> Result<(MtlsClientStream, VerifiedMembershipPeer), MembershipMtlsError> {
+        let stream = self.connector.wrap(tcp, server_name)?;
         let peer = verify_membership_peer(
             stream.peer_svid(),
             &self.trust_domain,
@@ -661,7 +774,7 @@ where
     Ok(worker)
 }
 
-fn verify_membership_peer(
+pub(crate) fn verify_membership_peer(
     peer: &SvidId,
     expected_trust_domain: &str,
     expected_region: &str,
