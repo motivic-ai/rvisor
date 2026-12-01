@@ -1209,6 +1209,8 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     pinned: Mutex<PinnedExtentTracker>,
     /// The descriptor each root client was allocated through, which owns it in the driver.
     client_fds: Mutex<BTreeMap<u32, BrokerFdId>>,
+    uvm_mappings: Mutex<BTreeMap<u64, (GuestFd, u64)>>,
+    next_uvm_mapping_id: AtomicU64,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1311,6 +1313,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             os_desc: Mutex::new(os_desc::OsDescriptors::default()),
             pinned: Mutex::new(PinnedExtentTracker::new()),
             client_fds: Mutex::new(BTreeMap::new()),
+            uvm_mappings: Mutex::new(BTreeMap::new()),
+            next_uvm_mapping_id: AtomicU64::new(1),
         }
     }
 
@@ -1530,11 +1534,48 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 });
             }
         }
+        const PLAIN_UVM_MAP_BYTES: u64 = 2 << 20;
+        let mut uvm_by_fd: BTreeMap<GuestFd, (usize, u64)> = BTreeMap::new();
+        for &(fd, len) in self
+            .uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let entry = uvm_by_fd.entry(fd).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(len);
+        }
+        for (guest_fd, (count, bytes)) in uvm_by_fd {
+            if !(count == 1 && bytes == PLAIN_UVM_MAP_BYTES) {
+                blockers.push(NonCheckpointableReason::UvmMappings {
+                    guest_fd,
+                    count,
+                    bytes,
+                });
+            }
+        }
         if blockers.is_empty() {
             Ok(())
         } else {
             Err(blockers)
         }
+    }
+
+    pub(crate) fn record_uvm_mapping(&self, fd: GuestFd, len: u64) -> u64 {
+        let id = self.next_uvm_mapping_id.fetch_add(1, Ordering::Relaxed);
+        self.uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (fd, len));
+        id
+    }
+
+    pub(crate) fn remove_uvm_mapping(&self, id: u64) {
+        self.uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     /// Open `/dev/nvidiactl` (gated while snapshot gate is armed).
@@ -3582,5 +3623,68 @@ mod tests {
             .unwrap();
         gate.open();
         assert_eq!(gate.state(), GateState::Open);
+    }
+
+    #[test]
+    fn uvm_mmap_tracking_distinguishes_plain_from_managed() {
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![]),
+            vec![],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let fd1 = GuestFd(105);
+        let fd2 = GuestFd(106);
+
+        let plain1 = proxy.record_uvm_mapping(fd1, 2 << 20);
+        let plain2 = proxy.record_uvm_mapping(fd2, 2 << 20);
+        assert!(proxy.check_checkpointable().is_ok());
+
+        let managed = proxy.record_uvm_mapping(fd1, 64 << 20);
+        let blockers = proxy.check_checkpointable().unwrap_err();
+        assert_eq!(
+            blockers,
+            vec![NonCheckpointableReason::UvmMappings {
+                guest_fd: fd1,
+                count: 2,
+                bytes: 66 << 20,
+            }]
+        );
+        assert_eq!(
+            blockers[0].to_string(),
+            format!("UVM descriptor 105 has 2 mappings, {} bytes", 66u64 << 20)
+        );
+
+        proxy.remove_uvm_mapping(managed);
+        assert!(proxy.check_checkpointable().is_ok());
+
+        proxy.remove_uvm_mapping(plain1);
+        proxy.remove_uvm_mapping(plain2);
+        assert!(proxy.check_checkpointable().is_ok());
+
+        let half1 = proxy.record_uvm_mapping(fd1, 1 << 20);
+        let half2 = proxy.record_uvm_mapping(fd1, 1 << 20);
+        assert_eq!(
+            proxy.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappings {
+                guest_fd: fd1,
+                count: 2,
+                bytes: 2 << 20,
+            }]
+        );
+        proxy.remove_uvm_mapping(half1);
+        assert_eq!(
+            proxy.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappings {
+                guest_fd: fd1,
+                count: 1,
+                bytes: 1 << 20,
+            }]
+        );
+        assert_eq!(
+            proxy.check_checkpointable().unwrap_err()[0].to_string(),
+            format!("UVM descriptor 105 has 1 mapping, {} bytes", 1u64 << 20)
+        );
+        proxy.remove_uvm_mapping(half2);
+        assert!(proxy.check_checkpointable().is_ok());
     }
 }
