@@ -318,19 +318,24 @@ impl<C: VolumeRelayClient> ReconnectAwareRelay<C> {
     }
 
     fn call(&self, volume_id: u64, seq: u64, frame: &[u8]) -> Result<Vec<u8>, VolumeClientError> {
+        let opening = seq == 0
+            && matches!(
+                classify_outbound_frame(frame),
+                OutboundVolumeFrame::OpenSession
+            );
+        // Held across the call so concurrent opens record in the order the pager saw them.
+        let mut opened = opening.then(|| self.confirmed.lock().unwrap_or_else(|e| e.into_inner()));
         match self.client.volume_relay_call(volume_id, seq, frame) {
             Ok((reply, sent_gen)) => {
-                if matches!(
-                    classify_outbound_frame(frame),
-                    OutboundVolumeFrame::OpenSession
-                ) && let Some(session_id) = decode_session_opened(&reply)
+                if let Some(confirmed) = opened.as_mut()
+                    && let Some(session_id) = decode_session_opened(&reply)
                 {
-                    let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
-                    if confirmed.is_none_or(|(prev_gen, _)| sent_gen >= prev_gen) {
-                        *confirmed = Some((sent_gen, session_id));
-                    }
+                    **confirmed = Some((sent_gen, session_id));
                 }
                 Ok(reply)
+            }
+            Err(PagerError::Unauthorized(msg)) if opening => {
+                Err(VolumeClientError::PermissionDenied(msg))
             }
             Err(PagerError::Unauthorized(msg)) => match classify_outbound_frame(frame) {
                 OutboundVolumeFrame::SessionOp(session_id) => {
@@ -645,6 +650,7 @@ mod tests {
         reconnects: AtomicU64,
         calls: AtomicUsize,
         responses: Mutex<VecDeque<FakeRelayStep>>,
+        during_call: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl FakeRelayClient {
@@ -657,6 +663,7 @@ mod tests {
                 reconnects: AtomicU64::new(0),
                 calls: AtomicUsize::new(0),
                 responses: Mutex::new(steps.into()),
+                during_call: Mutex::new(None),
             })
         }
 
@@ -677,6 +684,9 @@ mod tests {
             _payload: &[u8],
         ) -> Result<(Vec<u8>, u64), PagerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(probe) = self.during_call.lock().unwrap().as_ref() {
+                probe();
+            }
             let step = self
                 .responses
                 .lock()
@@ -930,6 +940,52 @@ mod tests {
             );
         }
         assert_eq!(fake.calls(), 7);
+    }
+
+    #[test]
+    fn reconnect_aware_relay_holds_confirmed_across_an_open_session_call() {
+        let open_frame = encode_open_session_frame();
+        let s2_op = encode_session_op_frame(22, 1);
+        let s3_op = encode_session_op_frame(33, 2);
+
+        let fake = FakeRelayClient::new(vec![
+            Ok(encode_session_opened_reply(22)),
+            Ok(encode_session_opened_reply(33)),
+            Ok(encode_unit_reply()),
+            Err(PagerError::Unauthorized("evicted by the later open".into())),
+            Err(PagerError::Unauthorized("denied".into())),
+        ]);
+        let relay = Arc::new(ReconnectAwareRelay::new(Arc::clone(&fake)));
+        let locked_during_call = Arc::new(Mutex::new(Vec::new()));
+        *fake.during_call.lock().unwrap() = Some(Box::new({
+            let relay = Arc::downgrade(&relay);
+            let locked_during_call = Arc::clone(&locked_during_call);
+            move || {
+                let relay = relay.upgrade().unwrap();
+                locked_during_call
+                    .lock()
+                    .unwrap()
+                    .push(relay.confirmed.try_lock().is_err());
+            }
+        }));
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        assert_eq!(*relay.confirmed.lock().unwrap(), Some((0, 33)));
+
+        assert!(relay.call(1, 2, &s3_op).is_ok());
+        let err = relay.call(1, 1, &s2_op).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+        let err = relay.call(1, 2, &s3_op).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::PermissionDenied(_)),
+            "{err:?}"
+        );
+
+        assert_eq!(
+            *locked_during_call.lock().unwrap(),
+            [true, true, false, false, false]
+        );
     }
 
     #[test]
