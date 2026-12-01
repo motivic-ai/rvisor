@@ -324,12 +324,6 @@ impl ApiConfig {
         }
     }
 
-    /// Configure one `rvisor-infra-data` endpoint for durable function pool persistence.
-    pub fn with_data_addr(mut self, addr: impl Into<String>) -> Self {
-        self.data_addrs.push(addr.into());
-        self
-    }
-
     /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
     pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
         self.data_addrs = addrs;

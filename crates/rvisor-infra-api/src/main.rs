@@ -156,7 +156,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             }
             "--data-addr" => {
                 let raw_list = next_val()?;
-                let mut added = 0usize;
                 for part in raw_list.split(',') {
                     let trimmed = part.trim();
                     if trimmed.is_empty() {
@@ -165,10 +164,6 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                         ));
                     }
                     data_addrs.push(trimmed.to_owned());
-                    added += 1;
-                }
-                if added == 0 {
-                    return Err("invalid --data-addr: value must not be empty".into());
                 }
             }
             "--log" => log = Some(next_val()?),

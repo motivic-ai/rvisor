@@ -33,8 +33,9 @@ use rvisor_protocol::{
 
 use crate::function_store::{
     FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
-    MAX_ENCODED_REPLICAS_PER_REVISION, MAX_FUNCTION_CAS_RETRIES, MemoryFunctionBacking,
-    decode_entry, encode_entry, function_store_key, parse_function_store_key,
+    MAX_ENCODED_REPLICAS_PER_REVISION, MAX_ENCODED_STRING_LEN, MAX_FUNCTION_CAS_RETRIES,
+    MemoryFunctionBacking, decode_entry, encode_entry, function_store_key,
+    parse_function_store_key,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -180,10 +181,29 @@ impl FunctionPoolRecord {
                 "`max_concurrency` must be >= `target_concurrency`".to_owned(),
             ));
         }
+        if let Some(ref img) = self.image
+            && img.len() > MAX_ENCODED_STRING_LEN
+        {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`image` must be <= {MAX_ENCODED_STRING_LEN} bytes"
+            )));
+        }
+        if let Some(ref digest) = self.spec_digest
+            && digest.len() > MAX_ENCODED_STRING_LEN
+        {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`spec_digest` must be <= {MAX_ENCODED_STRING_LEN} bytes"
+            )));
+        }
         if self.min_replicas > self.max_replicas {
             return Err(FunctionPoolError::InvalidInput(
                 "`min_replicas` must be <= `max_replicas`".to_owned(),
             ));
+        }
+        if self.max_replicas as usize > MAX_ENCODED_REPLICAS_PER_REVISION {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "`max_replicas` must be <= {MAX_ENCODED_REPLICAS_PER_REVISION}"
+            )));
         }
         if self.scaleup_window_ms > MAX_SCALE_WINDOW_MS {
             return Err(FunctionPoolError::InvalidInput(format!(
@@ -248,6 +268,8 @@ pub enum FunctionPoolError {
     Unavailable(String),
     /// Compare-and-set retries were exhausted under concurrent writes.
     Conflict(String),
+    /// Internal encoding or invariant failure (non-retryable `500`).
+    Internal(String),
 }
 
 impl fmt::Display for FunctionPoolError {
@@ -273,6 +295,7 @@ impl fmt::Display for FunctionPoolError {
             Self::NotFound => f.write_str("function pool not found"),
             Self::Unavailable(msg) => write!(f, "function store unavailable: {msg}"),
             Self::Conflict(msg) => write!(f, "function store write conflict: {msg}"),
+            Self::Internal(msg) => write!(f, "function store internal error: {msg}"),
         }
     }
 }
@@ -342,6 +365,7 @@ struct FunctionCache {
     entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
     write_epoch: u64,
     key_epochs: BTreeMap<(TenantId, String), u64>,
+    last_full_sync_epoch: u64,
     last_sync_ok: Instant,
     degraded: bool,
 }
@@ -352,8 +376,30 @@ impl FunctionCache {
             entries: BTreeMap::new(),
             write_epoch: 0,
             key_epochs: BTreeMap::new(),
+            last_full_sync_epoch: 0,
             last_sync_ok: Instant::now(),
             degraded: false,
+        }
+    }
+
+    fn effective_key_epoch(&self, key: &(TenantId, String)) -> u64 {
+        self.key_epochs
+            .get(key)
+            .copied()
+            .unwrap_or(self.last_full_sync_epoch)
+    }
+
+    fn apply_locked(&mut self, key: (TenantId, String), entry: Option<&FunctionPoolEntry>) {
+        self.write_epoch = self.write_epoch.saturating_add(1);
+        let epoch = self.write_epoch;
+        self.key_epochs.insert(key.clone(), epoch);
+        match entry {
+            Some(e) => {
+                self.entries.insert(key, e.clone());
+            }
+            None => {
+                self.entries.remove(&key);
+            }
         }
     }
 }
@@ -400,7 +446,20 @@ struct LoadedEntry {
 
 enum CasEntryError {
     Unavailable(String),
+    Encode(String),
     CasMismatch { current: Option<Box<LoadedEntry>> },
+}
+
+enum CasModifyAction<T, E> {
+    /// Persist `next` (or delete when `None`) with compare-and-set, then return `value`.
+    Write {
+        next: Option<Box<FunctionPoolEntry>>,
+        value: T,
+    },
+    /// Return `value` without writing to the backing.
+    NoWrite(T),
+    /// Stop and return an error without writing to the backing.
+    Abort(E),
 }
 
 fn decode_loaded_entry(raw: Vec<u8>) -> Result<LoadedEntry, String> {
@@ -453,7 +512,10 @@ fn sync_cache_from_backing(
                 .filter(|(_, entry)| entry.has_unresolved_intents())
                 .map(|(k, _)| k.clone())
                 .collect();
+            guard.write_epoch = guard.write_epoch.saturating_add(1);
+            let sync_epoch = guard.write_epoch;
             guard.entries = loaded;
+            guard.last_full_sync_epoch = sync_epoch;
             guard.key_epochs.retain(|_, epoch| *epoch > start_epoch);
             guard.last_sync_ok = Instant::now();
             guard.degraded = false;
@@ -776,20 +838,33 @@ impl FunctionPoolStore {
             .then(|| guard.last_sync_ok.elapsed().as_millis() as u64)
     }
 
+    fn cache_key_epoch(&self, tenant_id: TenantId, name: &str) -> u64 {
+        let key = (tenant_id, name.to_owned());
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.effective_key_epoch(&key)
+    }
+
     fn cache_apply_opt(&self, tenant_id: TenantId, name: &str, entry: Option<&FunctionPoolEntry>) {
         let key = (tenant_id, name.to_owned());
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.write_epoch = guard.write_epoch.saturating_add(1);
-        let epoch = guard.write_epoch;
-        guard.key_epochs.insert(key.clone(), epoch);
-        match entry {
-            Some(e) => {
-                guard.entries.insert(key, e.clone());
-            }
-            None => {
-                guard.entries.remove(&key);
-            }
+        guard.apply_locked(key, entry);
+    }
+
+    /// Apply a backing read result to the cache only if no write or full sync has updated
+    /// `(tenant_id, name)` since `read_epoch` was captured before the read.
+    fn cache_apply_if_unmodified(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        read_epoch: u64,
+        entry: Option<&FunctionPoolEntry>,
+    ) {
+        let key = (tenant_id, name.to_owned());
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.effective_key_epoch(&key) != read_epoch {
+            return;
         }
+        guard.apply_locked(key, entry);
     }
 
     fn mark_degraded(&self) {
@@ -802,15 +877,16 @@ impl FunctionPoolStore {
         tenant_id: TenantId,
         name: &str,
     ) -> Result<Option<LoadedEntry>, FunctionPoolError> {
+        let read_epoch = self.cache_key_epoch(tenant_id, name);
         let raw_key = function_store_key(tenant_id, name);
         match self.backing.get(&raw_key) {
             Ok(Some(raw)) => {
                 let loaded = decode_loaded_entry(raw).map_err(FunctionPoolError::Unavailable)?;
-                self.cache_apply_opt(tenant_id, name, Some(&loaded.entry));
+                self.cache_apply_if_unmodified(tenant_id, name, read_epoch, Some(&loaded.entry));
                 Ok(Some(loaded))
             }
             Ok(None) => {
-                self.cache_apply_opt(tenant_id, name, None);
+                self.cache_apply_if_unmodified(tenant_id, name, read_epoch, None);
                 Ok(None)
             }
             Err(FunctionBackingError::Unavailable(msg)) => {
@@ -830,11 +906,12 @@ impl FunctionPoolStore {
         expected_raw: Option<&[u8]>,
         new_value: Option<&FunctionPoolEntry>,
     ) -> Result<Option<Vec<u8>>, CasEntryError> {
+        let op_epoch = self.cache_key_epoch(tenant_id, name);
         let raw_key = function_store_key(tenant_id, name);
         let encoded = match new_value {
             Some(entry) => Some(
                 encode_entry(entry)
-                    .map_err(|err| CasEntryError::Unavailable(format!("encode failed: {err}")))?,
+                    .map_err(|err| CasEntryError::Encode(format!("encode failed: {err}")))?,
             ),
             None => None,
         };
@@ -851,9 +928,10 @@ impl FunctionPoolStore {
                     })?),
                     None => None,
                 };
-                self.cache_apply_opt(
+                self.cache_apply_if_unmodified(
                     tenant_id,
                     name,
+                    op_epoch,
                     decoded.as_ref().map(|loaded| &loaded.entry),
                 );
                 Err(CasEntryError::CasMismatch {
@@ -865,6 +943,47 @@ impl FunctionPoolStore {
                 Err(CasEntryError::Unavailable(msg))
             }
         }
+    }
+
+    /// Read the fresh entry for `(tenant_id, name)`, run `build` to compute the next value
+    /// (or skip/abort), and commit via compare-and-set with up to `max_retries` attempts.
+    fn cas_modify<T, E, F>(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        max_retries: usize,
+        conflict_msg: &str,
+        map_err: impl Fn(FunctionPoolError) -> E,
+        mut build: F,
+    ) -> Result<T, E>
+    where
+        F: FnMut(Option<&FunctionPoolEntry>) -> CasModifyAction<T, E>,
+    {
+        let mut current = self.load_entry_fresh(tenant_id, name).map_err(&map_err)?;
+        for _ in 0..max_retries {
+            let expected_raw = current.as_ref().map(|loaded| loaded.raw.as_slice());
+            match build(current.as_ref().map(|loaded| &loaded.entry)) {
+                CasModifyAction::Write { next, value } => {
+                    match self.cas_entry(tenant_id, name, expected_raw, next.as_deref()) {
+                        Ok(_) => return Ok(value),
+                        Err(CasEntryError::CasMismatch { current: fresh }) => {
+                            current = fresh.map(|b| *b);
+                        }
+                        Err(CasEntryError::Unavailable(msg)) => {
+                            return Err(map_err(FunctionPoolError::Unavailable(msg)));
+                        }
+                        Err(CasEntryError::Encode(msg)) => {
+                            return Err(map_err(FunctionPoolError::Internal(msg)));
+                        }
+                    }
+                }
+                CasModifyAction::NoWrite(value) => return Ok(value),
+                CasModifyAction::Abort(err) => return Err(err),
+            }
+        }
+        Err(map_err(FunctionPoolError::Conflict(
+            conflict_msg.to_owned(),
+        )))
     }
 
     fn get_last_sample(
@@ -943,6 +1062,9 @@ impl FunctionPoolStore {
                 Err(CasEntryError::CasMismatch { current: None }) => continue,
                 Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
+                }
+                Err(CasEntryError::Encode(msg)) => {
+                    return Err(FunctionPoolError::Internal(msg));
                 }
             }
         }
@@ -1040,29 +1162,23 @@ impl FunctionPoolStore {
         name: &str,
         patch: FunctionPoolUpdate,
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
-        let mut current = self.load_entry_fresh(tenant_id, name)?;
-        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(LoadedEntry {
-                entry: existing,
-                raw: expected_raw,
-            }) = current
-            else {
-                return Err(FunctionPoolError::NotFound);
-            };
-            let candidate = apply_update_to_entry(&existing, &patch)?;
-            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
-                Ok(_) => return Ok(candidate),
-                Err(CasEntryError::CasMismatch { current: next }) => {
-                    current = next.map(|b| *b);
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return Err(FunctionPoolError::Unavailable(msg));
-                }
-            }
-        }
-        Err(FunctionPoolError::Conflict(
-            "exhausted compare-and-set retries updating function pool".to_owned(),
-        ))
+        self.cas_modify(
+            tenant_id,
+            name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries updating function pool",
+            |e| e,
+            |existing| match existing {
+                None => CasModifyAction::Abort(FunctionPoolError::NotFound),
+                Some(entry) => match apply_update_to_entry(entry, &patch) {
+                    Ok(candidate) => CasModifyAction::Write {
+                        next: Some(Box::new(candidate.clone())),
+                        value: candidate,
+                    },
+                    Err(err) => CasModifyAction::Abort(err),
+                },
+            },
+        )
     }
 
     /// Roll `(tenant_id, name)` back to a remembered revision without creating a new revision.
@@ -1091,32 +1207,26 @@ impl FunctionPoolStore {
                 "`revision` must be >= 1".to_owned(),
             ));
         }
-        let mut current = self.load_entry_fresh(tenant_id, name)?;
-        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(LoadedEntry {
-                entry: existing,
-                raw: expected_raw,
-            }) = current
-            else {
-                return Err(FunctionPoolError::NotFound);
-            };
-            if existing.current.revision == revision {
-                return Ok(existing);
-            }
-            let candidate = apply_rollback_to_entry(&existing, revision)?;
-            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
-                Ok(_) => return Ok(candidate),
-                Err(CasEntryError::CasMismatch { current: next }) => {
-                    current = next.map(|b| *b);
+        self.cas_modify(
+            tenant_id,
+            name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries rolling back function pool",
+            |e| e,
+            |existing| match existing {
+                None => CasModifyAction::Abort(FunctionPoolError::NotFound),
+                Some(entry) if entry.current.revision == revision => {
+                    CasModifyAction::NoWrite(entry.clone())
                 }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return Err(FunctionPoolError::Unavailable(msg));
-                }
-            }
-        }
-        Err(FunctionPoolError::Conflict(
-            "exhausted compare-and-set retries rolling back function pool".to_owned(),
-        ))
+                Some(entry) => match apply_rollback_to_entry(entry, revision) {
+                    Ok(candidate) => CasModifyAction::Write {
+                        next: Some(Box::new(candidate.clone())),
+                        value: candidate,
+                    },
+                    Err(err) => CasModifyAction::Abort(err),
+                },
+            },
+        )
     }
 
     /// Forget a remembered non-current revision of `(tenant_id, name)`.
@@ -1131,32 +1241,25 @@ impl FunctionPoolStore {
                 "`revision` must be >= 1".to_owned(),
             ));
         }
-        let mut current = self.load_entry_fresh(tenant_id, name)?;
-        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(LoadedEntry {
-                entry: existing,
-                raw: expected_raw,
-            }) = current
-            else {
-                return Err(FunctionPoolError::NotFound);
-            };
-            let candidate = apply_retire_to_entry(&existing, revision)?;
-            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
-                Ok(_) => {
-                    self.remove_last_sample(tenant_id, name, revision);
-                    return Ok(());
-                }
-                Err(CasEntryError::CasMismatch { current: next }) => {
-                    current = next.map(|b| *b);
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return Err(FunctionPoolError::Unavailable(msg));
-                }
-            }
-        }
-        Err(FunctionPoolError::Conflict(
-            "exhausted compare-and-set retries retiring function revision".to_owned(),
-        ))
+        self.cas_modify(
+            tenant_id,
+            name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries retiring function revision",
+            |e| e,
+            |existing| match existing {
+                None => CasModifyAction::Abort(FunctionPoolError::NotFound),
+                Some(entry) => match apply_retire_to_entry(entry, revision) {
+                    Ok(candidate) => CasModifyAction::Write {
+                        next: Some(Box::new(candidate)),
+                        value: (),
+                    },
+                    Err(err) => CasModifyAction::Abort(err),
+                },
+            },
+        )?;
+        self.remove_last_sample(tenant_id, name, revision);
+        Ok(())
     }
 
     /// Delete `(tenant_id, name)` and all its retained revisions. Returns `true` if removed.
@@ -1165,30 +1268,24 @@ impl FunctionPoolStore {
     }
 
     fn delete_entry(&self, tenant_id: TenantId, name: &str) -> Result<bool, FunctionPoolError> {
-        let mut current = self.load_entry_fresh(tenant_id, name)?;
-        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(LoadedEntry {
-                raw: expected_raw, ..
-            }) = current
-            else {
-                return Ok(false);
-            };
-            match self.cas_entry(tenant_id, name, Some(&expected_raw), None) {
-                Ok(_) => {
-                    self.remove_all_last_samples(tenant_id, name);
-                    return Ok(true);
-                }
-                Err(CasEntryError::CasMismatch { current: next }) => {
-                    current = next.map(|b| *b);
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return Err(FunctionPoolError::Unavailable(msg));
-                }
-            }
+        let removed = self.cas_modify(
+            tenant_id,
+            name,
+            MAX_FUNCTION_CAS_RETRIES,
+            "exhausted compare-and-set retries deleting function pool",
+            |e| e,
+            |existing| match existing {
+                None => CasModifyAction::NoWrite(false),
+                Some(_) => CasModifyAction::Write {
+                    next: None,
+                    value: true,
+                },
+            },
+        )?;
+        if removed {
+            self.remove_all_last_samples(tenant_id, name);
         }
-        Err(FunctionPoolError::Conflict(
-            "exhausted compare-and-set retries deleting function pool".to_owned(),
-        ))
+        Ok(removed)
     }
 
     fn lock_function(&self, tenant_id: TenantId, name: &str) -> Arc<Mutex<()>> {
@@ -1225,34 +1322,32 @@ impl FunctionPoolStore {
         if exited.is_empty() {
             return;
         }
-        let Ok(mut current) = self.load_entry_fresh(tenant_id, name) else {
-            return;
-        };
-        for _ in 0..4 {
-            let Some(LoadedEntry {
-                entry: existing,
-                raw: expected_raw,
-            }) = current
-            else {
-                return;
-            };
-            let mut candidate = existing.clone();
-            let Some(rev) = candidate.revisions.get_mut(&revision) else {
-                return;
-            };
-            let before = rev.replicas.len();
-            rev.replicas.retain(|r| !exited.contains(&r.job_id));
-            if rev.replicas.len() == before {
-                return;
-            }
-            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
-                Ok(_) => return,
-                Err(CasEntryError::CasMismatch { current: next }) => {
-                    current = next.map(|b| *b);
+        let _ = self.cas_modify(
+            tenant_id,
+            name,
+            4,
+            "prune exited replicas",
+            |e| e,
+            |existing| {
+                let Some(entry) = existing else {
+                    return CasModifyAction::NoWrite(());
+                };
+                let mut candidate = entry.clone();
+                let Some(rev) = candidate.revisions.get_mut(&revision) else {
+                    return CasModifyAction::NoWrite(());
+                };
+                let before = rev.replicas.len();
+                rev.replicas.retain(|r| !exited.contains(&r.job_id));
+                if rev.replicas.len() == before {
+                    CasModifyAction::NoWrite(())
+                } else {
+                    CasModifyAction::Write {
+                        next: Some(Box::new(candidate)),
+                        value: (),
+                    }
                 }
-                Err(CasEntryError::Unavailable(_)) => return,
-            }
-        }
+            },
+        );
     }
 }
 
@@ -1455,6 +1550,10 @@ fn store_conflict_response(msg: &str) -> HttpResponse {
     .with_header("Retry-After", "1")
 }
 
+fn internal_error_response(msg: &str) -> HttpResponse {
+    HttpResponse::error(false, 500, "Internal Server Error", "internal_error", msg)
+}
+
 /// Admin-only `GET /v1/internal/functions` discovery handler for `rvisor-infra-autoscaler`.
 ///
 /// Caller has already been verified as `AuthIdentity::Admin` by
@@ -1595,6 +1694,92 @@ fn query_live_replicas(
     Ok((live, exited))
 }
 
+fn terminate_stopping_replicas_in_rev(
+    state: &ApiState,
+    rev_mut: &mut StoredRevision,
+    auth: AuthIdentity,
+) -> Option<HttpResponse> {
+    let mut idx = rev_mut.replicas.len();
+    while idx > 0 {
+        idx -= 1;
+        let rep = rev_mut.replicas[idx];
+        if !rep.stopping || rep.terminate_delivered {
+            continue;
+        }
+        match terminate_one_replica(state, rep.job_id, auth) {
+            Ok(true) => {
+                rev_mut.replicas.remove(idx);
+            }
+            Ok(false) => {
+                rev_mut.replicas[idx].terminate_delivered = true;
+            }
+            Err(resp) => return Some(resp),
+        }
+    }
+    None
+}
+
+enum StepCas {
+    Ok(Option<Vec<u8>>),
+    Mismatch,
+}
+
+fn try_cas_step(
+    state: &ApiState,
+    tenant_id: TenantId,
+    name: &str,
+    expected_raw: &[u8],
+    new_value: Option<&FunctionPoolEntry>,
+) -> Result<StepCas, HttpResponse> {
+    match state
+        .functions
+        .cas_entry(tenant_id, name, Some(expected_raw), new_value)
+    {
+        Ok(new_raw) => Ok(StepCas::Ok(new_raw)),
+        Err(CasEntryError::CasMismatch { .. }) => Ok(StepCas::Mismatch),
+        Err(CasEntryError::Unavailable(msg)) => Err(store_unavailable_response(&msg)),
+        Err(CasEntryError::Encode(msg)) => Err(internal_error_response(&msg)),
+    }
+}
+
+enum HandlerStep {
+    Done(HttpResponse),
+    RetryCas,
+    Continue,
+}
+
+fn run_handler_cas_loop<F>(
+    state: &ApiState,
+    tenant_id: TenantId,
+    name: &str,
+    target: ResolveTarget,
+    conflict_msg: &str,
+    mut step: F,
+) -> HttpResponse
+where
+    F: FnMut(LoadedEntry) -> Result<HandlerStep, HttpResponse>,
+{
+    let mut cas_conflicts = 0usize;
+    loop {
+        let loaded = match resolve_intents(state, tenant_id, name, target) {
+            Ok(Some(l)) => l,
+            Ok(None) => return not_found("function pool not found"),
+            Err(resp) => return resp,
+        };
+        match step(loaded) {
+            Ok(HandlerStep::Done(resp)) => return resp,
+            Ok(HandlerStep::Continue) => {}
+            Ok(HandlerStep::RetryCas) => {
+                cas_conflicts += 1;
+                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                    return store_conflict_response(conflict_msg);
+                }
+            }
+            Err(resp) => return resp,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ResolveTarget {
     Normal,
@@ -1614,10 +1799,10 @@ fn resolve_intents(
     name: &str,
     target: ResolveTarget,
 ) -> Result<Option<LoadedEntry>, HttpResponse> {
-    let mut current = match state.functions.load_entry_fresh(tenant_id, name) {
-        Ok(opt) => opt,
-        Err(err) => return Err(map_store_error(err)),
-    };
+    let mut current = state
+        .functions
+        .load_entry_fresh(tenant_id, name)
+        .map_err(map_store_error)?;
     let mut cas_conflicts = 0usize;
 
     loop {
@@ -1687,8 +1872,6 @@ fn resolve_intents(
                                     });
                                 }
                                 Err(resp) => {
-                                    // Record the known job_id as an undelivered stop so it is
-                                    // tracked independently of the log's request-id deadline.
                                     next_replicas.push(TrackedReplica {
                                         job_id,
                                         stopping: true,
@@ -1728,40 +1911,20 @@ fn resolve_intents(
         }
 
         // 2. Terminate every replica marked `stopping && !terminate_delivered` (newest first).
-        let mut term_err: Option<HttpResponse> = None;
         for rev_mut in candidate.revisions.values_mut() {
-            let mut idx = rev_mut.replicas.len();
-            while idx > 0 {
-                idx -= 1;
-                let rep = rev_mut.replicas[idx];
-                if !rep.stopping || rep.terminate_delivered {
-                    continue;
+            if let Some(err_resp) =
+                terminate_stopping_replicas_in_rev(state, rev_mut, AuthIdentity::Admin)
+            {
+                if candidate != *entry {
+                    let _ = state.functions.cas_entry(
+                        tenant_id,
+                        name,
+                        Some(&loaded.raw),
+                        Some(&candidate),
+                    );
                 }
-                match terminate_one_replica(state, rep.job_id, AuthIdentity::Admin) {
-                    Ok(true) => {
-                        rev_mut.replicas.remove(idx);
-                    }
-                    Ok(false) => {
-                        rev_mut.replicas[idx].terminate_delivered = true;
-                    }
-                    Err(resp) => {
-                        term_err = Some(resp);
-                        break;
-                    }
-                }
+                return Err(err_resp);
             }
-            if term_err.is_some() {
-                break;
-            }
-        }
-        if let Some(err_resp) = term_err {
-            if candidate != *entry {
-                let _ =
-                    state
-                        .functions
-                        .cas_entry(tenant_id, name, Some(&loaded.raw), Some(&candidate));
-            }
-            return Err(err_resp);
         }
 
         // 3. Commit the resolved state with one compare-and-set.
@@ -1787,6 +1950,9 @@ fn resolve_intents(
             }
             Err(CasEntryError::Unavailable(msg)) => {
                 return Err(store_unavailable_response(&msg));
+            }
+            Err(CasEntryError::Encode(msg)) => {
+                return Err(internal_error_response(&msg));
             }
         }
     }
@@ -1872,6 +2038,121 @@ fn apply_spawn_batch_to_revision(rev: &mut StoredRevision, batch: &SpawnBatchRes
     }
 }
 
+struct SpawnCommitOutcome {
+    entry: FunctionPoolEntry,
+    created: Vec<(JobId, bool)>,
+    finished: bool,
+}
+
+/// Shared three-step replica start sequence for `scale` and `rollback`:
+/// (a) CAS `pending_slots` intent + `next_replica_slot`, (b) idempotent log creates,
+/// (c) CAS cleared `pending_slots` + tracked jobs (and optional final transition).
+/// Returns `Ok(None)` when either CAS loses so the caller retries from `resolve_intents`.
+#[allow(clippy::too_many_arguments)]
+fn reserve_and_spawn_slots<F>(
+    state: &ApiState,
+    tenant_id: TenantId,
+    name: &str,
+    revision: u64,
+    loaded: &LoadedEntry,
+    live_replicas: Vec<TrackedReplica>,
+    new_desired: Option<u32>,
+    needed: usize,
+    spec_digest: Digest,
+    skipped_slots: &mut u32,
+    finalize: F,
+) -> Result<Option<SpawnCommitOutcome>, HttpResponse>
+where
+    F: FnOnce(&FunctionPoolEntry, u32) -> Result<Option<FunctionPoolEntry>, HttpResponse>,
+{
+    let Some(stored_rev) = loaded.entry.revisions.get(&revision) else {
+        return Err(not_found("function revision not found"));
+    };
+    let start_slot = stored_rev.next_replica_slot;
+    let Some(end_slot) = start_slot.checked_add(needed as u64) else {
+        return Err(bad_request("replica slot counter overflow"));
+    };
+    if stored_rev.pending_slots.len().saturating_add(needed) > MAX_ENCODED_REPLICAS_PER_REVISION {
+        return Err(bad_request("pending replica slot limit exceeded"));
+    }
+    let slots: Vec<u64> = (start_slot..end_slot).collect();
+
+    // Step (a): persist start intent before calling the log.
+    let mut intent_entry = loaded.entry.clone();
+    if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
+        rev_mut.replicas = live_replicas;
+        if let Some(d) = new_desired {
+            rev_mut.desired_replicas = d;
+        }
+        rev_mut.pending_slots.extend_from_slice(&slots);
+        rev_mut.next_replica_slot = end_slot;
+    }
+    let StepCas::Ok(Some(intent_raw)) =
+        try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry))?
+    else {
+        return Ok(None);
+    };
+
+    // Step (b): execute idempotent log creates for the reserved slots.
+    let batch = spawn_slots_step_b(
+        state,
+        &intent_entry,
+        revision,
+        &slots,
+        spec_digest,
+        *skipped_slots,
+    );
+    *skipped_slots = skipped_slots.saturating_add(batch.skipped);
+
+    // Step (c): clear resolved slots and record created jobs.
+    let mut done_entry = intent_entry.clone();
+    if let Some(rev_mut) = done_entry.revisions.get_mut(&revision) {
+        apply_spawn_batch_to_revision(rev_mut, &batch);
+    }
+    if let Some(err_resp) = batch.error {
+        if done_entry != intent_entry {
+            let _ =
+                state
+                    .functions
+                    .cas_entry(tenant_id, name, Some(&intent_raw), Some(&done_entry));
+        }
+        return Err(err_resp);
+    }
+
+    let active_after = done_entry.revisions.get(&revision).map_or(0, |r| {
+        r.replicas.iter().filter(|x| !x.stopping).count() as u32
+    });
+    let (final_entry, finished) = if *skipped_slots <= MAX_REPLICA_SLOT_SKIPS {
+        match finalize(&done_entry, active_after)? {
+            Some(e) => (e, true),
+            None => (done_entry, false),
+        }
+    } else {
+        (done_entry, false)
+    };
+
+    if matches!(
+        try_cas_step(state, tenant_id, name, &intent_raw, Some(&final_entry))?,
+        StepCas::Mismatch
+    ) {
+        return Ok(None);
+    }
+    if *skipped_slots > MAX_REPLICA_SLOT_SKIPS {
+        return Err(HttpResponse::error(
+            true,
+            503,
+            "Service Unavailable",
+            "replica_spawn_exhausted",
+            "exceeded replica creation attempt limit after skipped slots",
+        ));
+    }
+    Ok(Some(SpawnCommitOutcome {
+        entry: final_entry,
+        created: batch.created,
+        finished,
+    }))
+}
+
 /// Admin-only `POST /v1/internal/functions/scale` handler for `rvisor-infra-autoscaler`.
 ///
 /// Caller has already been verified as `AuthIdentity::Admin` by
@@ -1925,299 +2206,164 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut skipped_slots: u32 = 0;
-    let mut cas_conflicts: usize = 0;
 
-    loop {
-        let loaded = match resolve_intents(state, tenant_id, name, ResolveTarget::Normal) {
-            Ok(Some(l)) => l,
-            Ok(None) => return not_found("function pool not found"),
-            Err(resp) => return resp,
-        };
-        let entry = &loaded.entry;
-        let Some(stored_rev) = entry.revisions.get(&revision) else {
-            return not_found("function revision not found");
-        };
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        ResolveTarget::Normal,
+        "exhausted compare-and-set retries scaling function",
+        |loaded| {
+            let entry = &loaded.entry;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
 
-        let pool = &entry.current;
-        let is_current = pool.revision == revision;
-        let min_bound = if is_current { pool.min_replicas } else { 0 };
-        let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+            let pool = &entry.current;
+            let min_bound = if pool.revision == revision {
+                pool.min_replicas
+            } else {
+                0
+            };
+            let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
 
-        let (mut live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
-        };
-        let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            let (mut live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
+            let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
 
-        if active_count == clamped_desired {
-            if exited.is_empty() && stored_rev.desired_replicas == clamped_desired {
+            if active_count == clamped_desired {
+                if !exited.is_empty() || stored_rev.desired_replicas != clamped_desired {
+                    let mut candidate = entry.clone();
+                    if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                        rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                        rev_mut.desired_replicas = clamped_desired;
+                    }
+                    if matches!(
+                        try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                        StepCas::Mismatch
+                    ) {
+                        return Ok(HandlerStep::RetryCas);
+                    }
+                }
                 state
                     .functions
                     .set_last_sample(tenant_id, name, revision, sample);
-                return scale_ok_response(revision, clamped_desired, &live);
+                return Ok(HandlerStep::Done(scale_ok_response(
+                    revision,
+                    clamped_desired,
+                    &live,
+                )));
             }
-            let mut candidate = entry.clone();
-            if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
-                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                rev_mut.desired_replicas = clamped_desired;
-            }
-            match state
-                .functions
-                .cas_entry(tenant_id, name, Some(&loaded.raw), Some(&candidate))
-            {
-                Ok(_) => {
+
+            if clamped_desired > active_count {
+                let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+                let needed = (clamped_desired - active_count) as usize;
+                let Some(outcome) = reserve_and_spawn_slots(
+                    state,
+                    tenant_id,
+                    name,
+                    revision,
+                    &loaded,
+                    live.iter().map(|(r, _)| *r).collect(),
+                    Some(clamped_desired),
+                    needed,
+                    spec_digest,
+                    &mut skipped_slots,
+                    |_, _| Ok(None),
+                )?
+                else {
+                    return Ok(HandlerStep::RetryCas);
+                };
+                for (job_id, is_ready) in outcome.created {
+                    if !live.iter().any(|(r, _)| r.job_id == job_id) {
+                        live.push((
+                            TrackedReplica {
+                                job_id,
+                                stopping: false,
+                                terminate_delivered: false,
+                            },
+                            Some(is_ready),
+                        ));
+                    }
+                }
+                let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                if active_after == clamped_desired {
                     state
                         .functions
                         .set_last_sample(tenant_id, name, revision, sample);
-                    return scale_ok_response(revision, clamped_desired, &live);
+                    return Ok(HandlerStep::Done(scale_ok_response(
+                        revision,
+                        clamped_desired,
+                        &live,
+                    )));
                 }
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries scaling function",
+                Ok(HandlerStep::Continue)
+            } else {
+                // Scale down: mark the newest `drop_count` non-stopping replicas as `stopping`.
+                let drop_count = (active_count - clamped_desired) as usize;
+                let ready_by_id: BTreeMap<JobId, Option<bool>> =
+                    live.iter().map(|(r, rdy)| (r.job_id, *rdy)).collect();
+                let mut intent_entry = entry.clone();
+                if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                    rev_mut.desired_replicas = clamped_desired;
+                    let mut remaining = drop_count;
+                    for rep in rev_mut.replicas.iter_mut().rev() {
+                        if !rep.stopping && remaining > 0 {
+                            rep.stopping = true;
+                            rep.terminate_delivered = false;
+                            remaining -= 1;
+                        }
+                    }
+                }
+                let StepCas::Ok(Some(intent_raw)) =
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry))?
+                else {
+                    return Ok(HandlerStep::RetryCas);
+                };
+
+                // Step (b) & (c): execute idempotent terminates newest-first and commit progress.
+                let mut done_entry = intent_entry.clone();
+                if let Some(rev_mut) = done_entry.revisions.get_mut(&revision)
+                    && let Some(err_resp) =
+                        terminate_stopping_replicas_in_rev(state, rev_mut, AuthIdentity::Admin)
+                {
+                    if done_entry != intent_entry {
+                        let _ = state.functions.cas_entry(
+                            tenant_id,
+                            name,
+                            Some(&intent_raw),
+                            Some(&done_entry),
                         );
                     }
-                    continue;
+                    return Err(err_resp);
                 }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
+                if matches!(
+                    try_cas_step(state, tenant_id, name, &intent_raw, Some(&done_entry))?,
+                    StepCas::Mismatch
+                ) {
+                    return Ok(HandlerStep::RetryCas);
                 }
+                let final_live: Vec<LiveReplica> = done_entry
+                    .revisions
+                    .get(&revision)
+                    .map(|rev| {
+                        rev.replicas
+                            .iter()
+                            .map(|&r| (r, ready_by_id.get(&r.job_id).copied().flatten()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                state
+                    .functions
+                    .set_last_sample(tenant_id, name, revision, sample);
+                Ok(HandlerStep::Done(scale_ok_response(
+                    revision,
+                    clamped_desired,
+                    &final_live,
+                )))
             }
-        }
-
-        if clamped_desired > active_count {
-            let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
-                Ok(d) => d,
-                Err(resp) => return resp,
-            };
-            let needed = (clamped_desired - active_count) as usize;
-            let start_slot = stored_rev.next_replica_slot;
-            let Some(end_slot) = start_slot.checked_add(needed as u64) else {
-                return bad_request("replica slot counter overflow");
-            };
-            if stored_rev.pending_slots.len().saturating_add(needed)
-                > MAX_ENCODED_REPLICAS_PER_REVISION
-            {
-                return bad_request("pending replica slot limit exceeded");
-            }
-            let slots: Vec<u64> = (start_slot..end_slot).collect();
-
-            // Step (a): record start intent in pending_slots and advance next_replica_slot.
-            let mut intent_entry = entry.clone();
-            if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
-                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                rev_mut.desired_replicas = clamped_desired;
-                rev_mut.pending_slots.extend_from_slice(&slots);
-                rev_mut.next_replica_slot = end_slot;
-            }
-            let intent_raw = match state.functions.cas_entry(
-                tenant_id,
-                name,
-                Some(&loaded.raw),
-                Some(&intent_entry),
-            ) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => unreachable!(),
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries scaling function",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            };
-
-            // Step (b): execute idempotent log creates for each reserved pending slot.
-            let batch = spawn_slots_step_b(
-                state,
-                &intent_entry,
-                revision,
-                &slots,
-                spec_digest,
-                skipped_slots,
-            );
-            skipped_slots = skipped_slots.saturating_add(batch.skipped);
-
-            // Step (c): remove resolved slots from pending_slots and record created jobs.
-            let mut done_entry = intent_entry.clone();
-            if let Some(rev_mut) = done_entry.revisions.get_mut(&revision) {
-                apply_spawn_batch_to_revision(rev_mut, &batch);
-            }
-            if let Some(err_resp) = batch.error {
-                if done_entry != intent_entry {
-                    let _ = state.functions.cas_entry(
-                        tenant_id,
-                        name,
-                        Some(&intent_raw),
-                        Some(&done_entry),
-                    );
-                }
-                return err_resp;
-            }
-
-            for &(job_id, is_ready) in &batch.created {
-                if !live.iter().any(|(r, _)| r.job_id == job_id) {
-                    live.push((
-                        TrackedReplica {
-                            job_id,
-                            stopping: false,
-                            terminate_delivered: false,
-                        },
-                        Some(is_ready),
-                    ));
-                }
-            }
-
-            match state
-                .functions
-                .cas_entry(tenant_id, name, Some(&intent_raw), Some(&done_entry))
-            {
-                Ok(_) => {
-                    if skipped_slots > MAX_REPLICA_SLOT_SKIPS {
-                        return HttpResponse::error(
-                            true,
-                            503,
-                            "Service Unavailable",
-                            "replica_spawn_exhausted",
-                            "exceeded replica creation attempt limit after skipped slots",
-                        );
-                    }
-                    let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
-                    if active_after == clamped_desired {
-                        state
-                            .functions
-                            .set_last_sample(tenant_id, name, revision, sample);
-                        return scale_ok_response(revision, clamped_desired, &live);
-                    }
-                    continue;
-                }
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries scaling function",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            }
-        } else {
-            // Scale down: mark the newest `drop_count` non-stopping replicas as `stopping`.
-            let drop_count = (active_count - clamped_desired) as usize;
-            let victims: Vec<JobId> = live
-                .iter()
-                .rev()
-                .filter(|(r, _)| !r.stopping)
-                .take(drop_count)
-                .map(|(r, _)| r.job_id)
-                .collect();
-
-            // Step (a): persist stopping intent before sending any terminate RPC.
-            for (rep, _) in &mut live {
-                if victims.contains(&rep.job_id) {
-                    rep.stopping = true;
-                    rep.terminate_delivered = false;
-                }
-            }
-            let mut intent_entry = entry.clone();
-            if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
-                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                rev_mut.desired_replicas = clamped_desired;
-            }
-            let intent_raw = match state.functions.cas_entry(
-                tenant_id,
-                name,
-                Some(&loaded.raw),
-                Some(&intent_entry),
-            ) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => unreachable!(),
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries scaling function",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            };
-
-            // Step (b): execute idempotent terminates in newest-first order.
-            let mut exited_victims = Vec::new();
-            let mut delivered_victims = Vec::new();
-            let mut term_err: Option<HttpResponse> = None;
-            for &job_id in &victims {
-                match terminate_one_replica(state, job_id, AuthIdentity::Admin) {
-                    Ok(true) => exited_victims.push(job_id),
-                    Ok(false) => delivered_victims.push(job_id),
-                    Err(resp) => {
-                        term_err = Some(resp);
-                        break;
-                    }
-                }
-            }
-
-            // Step (c): prune exited victims and mark delivered ones.
-            live.retain(|(r, _)| !exited_victims.contains(&r.job_id));
-            for (rep, _) in &mut live {
-                if delivered_victims.contains(&rep.job_id) {
-                    rep.terminate_delivered = true;
-                }
-            }
-            let mut done_entry = intent_entry.clone();
-            if let Some(rev_mut) = done_entry.revisions.get_mut(&revision) {
-                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-            }
-            if let Some(err_resp) = term_err {
-                if done_entry != intent_entry {
-                    let _ = state.functions.cas_entry(
-                        tenant_id,
-                        name,
-                        Some(&intent_raw),
-                        Some(&done_entry),
-                    );
-                }
-                return err_resp;
-            }
-
-            match state
-                .functions
-                .cas_entry(tenant_id, name, Some(&intent_raw), Some(&done_entry))
-            {
-                Ok(_) => {
-                    state
-                        .functions
-                        .set_last_sample(tenant_id, name, revision, sample);
-                    return scale_ok_response(revision, clamped_desired, &live);
-                }
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries scaling function",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            }
-        }
-    }
+        },
+    )
 }
 
 fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) -> HttpResponse {
@@ -2840,185 +2986,92 @@ fn handle_rollback_function(
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut skipped_slots: u32 = 0;
-    let mut cas_conflicts: usize = 0;
 
-    loop {
-        let loaded =
-            match resolve_intents(state, tenant_id, name, ResolveTarget::Rollback(revision)) {
-                Ok(Some(l)) => l,
-                Ok(None) => return not_found("function pool not found"),
-                Err(resp) => return resp,
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        ResolveTarget::Rollback(revision),
+        "exhausted compare-and-set retries rolling back function",
+        |loaded| {
+            let entry = &loaded.entry;
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
             };
-        let entry = &loaded.entry;
-        let Some(stored_rev) = entry.revisions.get(&revision) else {
-            return not_found("function revision not found");
-        };
+            if entry.current.revision == revision {
+                return Ok(HandlerStep::Done(HttpResponse::json(
+                    200,
+                    "OK",
+                    &entry_to_json(entry),
+                )));
+            }
 
-        if entry.current.revision == revision {
-            return HttpResponse::json(200, "OK", &entry_to_json(entry));
-        }
-
-        let mut pruned_replicas: Option<Vec<TrackedReplica>> = None;
-        if entry.current.min_replicas > 0 {
-            let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
-                Ok(d) => d,
-                Err(resp) => return resp,
-            };
-            let (live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
-                Ok(pair) => pair,
-                Err(resp) => return resp,
-            };
-            let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
-            if entry.current.min_replicas > active_count {
-                let needed = (entry.current.min_replicas - active_count) as usize;
-                let start_slot = stored_rev.next_replica_slot;
-                let Some(end_slot) = start_slot.checked_add(needed as u64) else {
-                    return bad_request("replica slot counter overflow");
-                };
-                if stored_rev.pending_slots.len().saturating_add(needed)
-                    > MAX_ENCODED_REPLICAS_PER_REVISION
-                {
-                    return bad_request("pending replica slot limit exceeded");
-                }
-                let slots: Vec<u64> = (start_slot..end_slot).collect();
-
-                // Step (a): persist pending_slots intent before spawning replicas.
-                let mut intent_entry = entry.clone();
-                if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
-                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
-                    rev_mut.pending_slots.extend_from_slice(&slots);
-                    rev_mut.next_replica_slot = end_slot;
-                }
-                let intent_raw = match state.functions.cas_entry(
-                    tenant_id,
-                    name,
-                    Some(&loaded.raw),
-                    Some(&intent_entry),
-                ) {
-                    Ok(Some(raw)) => raw,
-                    Ok(None) => unreachable!(),
-                    Err(CasEntryError::CasMismatch { .. }) => {
-                        cas_conflicts += 1;
-                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                            return store_conflict_response(
-                                "exhausted compare-and-set retries rolling back function",
-                            );
-                        }
-                        continue;
-                    }
-                    Err(CasEntryError::Unavailable(msg)) => {
-                        return store_unavailable_response(&msg);
-                    }
-                };
-
-                // Step (b): execute idempotent log creates for the reserved slots.
-                let batch = spawn_slots_step_b(
-                    state,
-                    &intent_entry,
-                    revision,
-                    &slots,
-                    spec_digest,
-                    skipped_slots,
-                );
-                skipped_slots = skipped_slots.saturating_add(batch.skipped);
-
-                // Step (c): remove resolved slots, record created jobs, and switch if ready.
-                let mut done_entry = intent_entry.clone();
-                if let Some(rev_mut) = done_entry.revisions.get_mut(&revision) {
-                    apply_spawn_batch_to_revision(rev_mut, &batch);
-                }
-                if let Some(err_resp) = batch.error {
-                    if done_entry != intent_entry {
-                        let _ = state.functions.cas_entry(
-                            tenant_id,
-                            name,
-                            Some(&intent_raw),
-                            Some(&done_entry),
-                        );
-                    }
-                    return err_resp;
-                }
-
-                let active_after = done_entry.revisions.get(&revision).map_or(0, |r| {
-                    r.replicas.iter().filter(|x| !x.stopping).count() as u32
-                });
-                let will_finish = skipped_slots <= MAX_REPLICA_SLOT_SKIPS
-                    && active_after >= entry.current.min_replicas;
-                if will_finish {
-                    done_entry = match apply_rollback_to_entry(&done_entry, revision) {
-                        Ok(c) => c,
-                        Err(err) => return map_store_error(err),
+            let mut pruned_replicas: Option<Vec<TrackedReplica>> = None;
+            if entry.current.min_replicas > 0 {
+                let spec_digest = resolve_revision_spec_digest(&stored_rev.meta)?;
+                let (live, exited) = query_live_replicas(state, &stored_rev.replicas)?;
+                let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                if entry.current.min_replicas > active_count {
+                    let min_replicas = entry.current.min_replicas;
+                    let needed = (min_replicas - active_count) as usize;
+                    let Some(outcome) = reserve_and_spawn_slots(
+                        state,
+                        tenant_id,
+                        name,
+                        revision,
+                        &loaded,
+                        live.iter().map(|(r, _)| *r).collect(),
+                        None,
+                        needed,
+                        spec_digest,
+                        &mut skipped_slots,
+                        |done_entry, active_after| {
+                            if active_after >= min_replicas {
+                                apply_rollback_to_entry(done_entry, revision)
+                                    .map(Some)
+                                    .map_err(map_store_error)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?
+                    else {
+                        return Ok(HandlerStep::RetryCas);
                     };
+                    if outcome.finished {
+                        return Ok(HandlerStep::Done(HttpResponse::json(
+                            200,
+                            "OK",
+                            &entry_to_json(&outcome.entry),
+                        )));
+                    }
+                    return Ok(HandlerStep::Continue);
                 }
+                if !exited.is_empty() {
+                    pruned_replicas = Some(live.iter().map(|(r, _)| *r).collect());
+                }
+            }
 
-                match state.functions.cas_entry(
-                    tenant_id,
-                    name,
-                    Some(&intent_raw),
-                    Some(&done_entry),
-                ) {
-                    Ok(_) => {
-                        if skipped_slots > MAX_REPLICA_SLOT_SKIPS {
-                            return HttpResponse::error(
-                                true,
-                                503,
-                                "Service Unavailable",
-                                "replica_spawn_exhausted",
-                                "exceeded replica creation attempt limit after skipped slots",
-                            );
-                        }
-                        if will_finish {
-                            return HttpResponse::json(200, "OK", &entry_to_json(&done_entry));
-                        }
-                        continue;
-                    }
-                    Err(CasEntryError::CasMismatch { .. }) => {
-                        cas_conflicts += 1;
-                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                            return store_conflict_response(
-                                "exhausted compare-and-set retries rolling back function",
-                            );
-                        }
-                        continue;
-                    }
-                    Err(CasEntryError::Unavailable(msg)) => {
-                        return store_unavailable_response(&msg);
-                    }
-                }
+            let mut base = entry.clone();
+            if let Some(kept) = pruned_replicas
+                && let Some(rev_mut) = base.revisions.get_mut(&revision)
+            {
+                rev_mut.replicas = kept;
             }
-            if !exited.is_empty() {
-                pruned_replicas = Some(live.iter().map(|(r, _)| *r).collect());
+            let candidate = apply_rollback_to_entry(&base, revision).map_err(map_store_error)?;
+            if matches!(
+                try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                StepCas::Mismatch
+            ) {
+                return Ok(HandlerStep::RetryCas);
             }
-        }
-
-        let mut base = entry.clone();
-        if let Some(kept) = pruned_replicas
-            && let Some(rev_mut) = base.revisions.get_mut(&revision)
-        {
-            rev_mut.replicas = kept;
-        }
-        let candidate = match apply_rollback_to_entry(&base, revision) {
-            Ok(c) => c,
-            Err(err) => return map_store_error(err),
-        };
-        match state
-            .functions
-            .cas_entry(tenant_id, name, Some(&loaded.raw), Some(&candidate))
-        {
-            Ok(_) => return HttpResponse::json(200, "OK", &entry_to_json(&candidate)),
-            Err(CasEntryError::CasMismatch { .. }) => {
-                cas_conflicts += 1;
-                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                    return store_conflict_response(
-                        "exhausted compare-and-set retries rolling back function",
-                    );
-                }
-            }
-            Err(CasEntryError::Unavailable(msg)) => {
-                return store_unavailable_response(&msg);
-            }
-        }
-    }
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &entry_to_json(&candidate),
+            )))
+        },
+    )
 }
 
 fn handle_retire_revision(
@@ -3045,165 +3098,84 @@ fn handle_retire_revision(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut cas_conflicts: usize = 0;
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        ResolveTarget::DrainRevision(revision),
+        "exhausted compare-and-set retries retiring revision",
+        |loaded| {
+            let entry = &loaded.entry;
+            if entry.current.revision == revision {
+                return Err(bad_request(&format!(
+                    "cannot retire current revision {revision}"
+                )));
+            }
+            let Some(stored_rev) = entry.revisions.get(&revision) else {
+                return Err(not_found("function revision not found"));
+            };
 
-    loop {
-        let loaded = match resolve_intents(
-            state,
-            tenant_id,
-            name,
-            ResolveTarget::DrainRevision(revision),
-        ) {
-            Ok(Some(l)) => l,
-            Ok(None) => return not_found("function pool not found"),
-            Err(resp) => return resp,
-        };
-        let entry = &loaded.entry;
-        if entry.current.revision == revision {
-            return bad_request(&format!("cannot retire current revision {revision}"));
-        }
-        let Some(stored_rev) = entry.revisions.get(&revision) else {
-            return not_found("function revision not found");
-        };
-
-        let needs_stop = stored_rev.replicas.iter().any(|r| !r.stopping);
-        if needs_stop {
-            // Step (a): mark every replica on this revision `stopping` before terminating.
-            let mut intent_entry = entry.clone();
-            if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
-                rev_mut.desired_replicas = 0;
-                for rep in &mut rev_mut.replicas {
-                    if !rep.stopping {
-                        rep.stopping = true;
-                        rep.terminate_delivered = false;
+            let (expected_raw, base_entry) = if stored_rev.replicas.iter().any(|r| !r.stopping) {
+                // Step (a): mark every replica on this revision `stopping` before terminating.
+                let mut intent_entry = entry.clone();
+                if let Some(rev_mut) = intent_entry.revisions.get_mut(&revision) {
+                    rev_mut.desired_replicas = 0;
+                    for rep in &mut rev_mut.replicas {
+                        if !rep.stopping {
+                            rep.stopping = true;
+                            rep.terminate_delivered = false;
+                        }
                     }
                 }
-            }
-            let intent_raw = match state.functions.cas_entry(
-                tenant_id,
-                name,
-                Some(&loaded.raw),
-                Some(&intent_entry),
+                let StepCas::Ok(Some(intent_raw)) =
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry))?
+                else {
+                    return Ok(HandlerStep::RetryCas);
+                };
+
+                // Step (b): terminate all undelivered stopping replicas newest-first.
+                let mut progress_entry = intent_entry.clone();
+                if let Some(rev_mut) = progress_entry.revisions.get_mut(&revision)
+                    && let Some(err_resp) = terminate_stopping_replicas_in_rev(state, rev_mut, auth)
+                {
+                    if progress_entry != intent_entry {
+                        let _ = state.functions.cas_entry(
+                            tenant_id,
+                            name,
+                            Some(&intent_raw),
+                            Some(&progress_entry),
+                        );
+                    }
+                    return Err(err_resp);
+                }
+                (intent_raw, intent_entry)
+            } else {
+                (loaded.raw, loaded.entry)
+            };
+
+            // Step (c): remove the revision against an entry with no pending slots or unhandled replicas.
+            let candidate =
+                apply_retire_to_entry(&base_entry, revision).map_err(map_store_error)?;
+            if matches!(
+                try_cas_step(state, tenant_id, name, &expected_raw, Some(&candidate))?,
+                StepCas::Mismatch
             ) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => unreachable!(),
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries retiring revision",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            };
-
-            // Step (b): terminate all undelivered stopping replicas newest-first.
-            let mut progress_entry = intent_entry.clone();
-            let mut term_err: Option<HttpResponse> = None;
-            if let Some(rev_mut) = progress_entry.revisions.get_mut(&revision) {
-                let mut idx = rev_mut.replicas.len();
-                while idx > 0 {
-                    idx -= 1;
-                    let rep = rev_mut.replicas[idx];
-                    if rep.terminate_delivered {
-                        continue;
-                    }
-                    match terminate_one_replica(state, rep.job_id, auth) {
-                        Ok(true) => {
-                            rev_mut.replicas.remove(idx);
-                        }
-                        Ok(false) => {
-                            rev_mut.replicas[idx].terminate_delivered = true;
-                        }
-                        Err(resp) => {
-                            term_err = Some(resp);
-                            break;
-                        }
-                    }
-                }
+                return Ok(HandlerStep::RetryCas);
             }
-            if let Some(err_resp) = term_err {
-                if progress_entry != intent_entry {
-                    let _ = state.functions.cas_entry(
-                        tenant_id,
-                        name,
-                        Some(&intent_raw),
-                        Some(&progress_entry),
-                    );
-                }
-                return err_resp;
-            }
-
-            // Step (c): remove the revision against `intent_raw` (no pending slots, all handled).
-            let candidate = match apply_retire_to_entry(&intent_entry, revision) {
-                Ok(c) => c,
-                Err(err) => return map_store_error(err),
-            };
-            match state
+            state
                 .functions
-                .cas_entry(tenant_id, name, Some(&intent_raw), Some(&candidate))
-            {
-                Ok(_) => {
-                    state
-                        .functions
-                        .remove_last_sample(tenant_id, name, revision);
-                    let mut obj = JsonObject::new();
-                    obj.insert("deleted".into(), JsonValue::from(true));
-                    obj.insert("name".into(), JsonValue::from(name));
-                    obj.insert("revision".into(), JsonValue::from(revision));
-                    return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
-                }
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries retiring revision",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            }
-        }
-
-        // All replicas on this revision are already handled and there are no pending slots.
-        let candidate = match apply_retire_to_entry(entry, revision) {
-            Ok(c) => c,
-            Err(err) => return map_store_error(err),
-        };
-        match state
-            .functions
-            .cas_entry(tenant_id, name, Some(&loaded.raw), Some(&candidate))
-        {
-            Ok(_) => {
-                state
-                    .functions
-                    .remove_last_sample(tenant_id, name, revision);
-                let mut obj = JsonObject::new();
-                obj.insert("deleted".into(), JsonValue::from(true));
-                obj.insert("name".into(), JsonValue::from(name));
-                obj.insert("revision".into(), JsonValue::from(revision));
-                return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
-            }
-            Err(CasEntryError::CasMismatch { .. }) => {
-                cas_conflicts += 1;
-                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                    return store_conflict_response(
-                        "exhausted compare-and-set retries retiring revision",
-                    );
-                }
-            }
-            Err(CasEntryError::Unavailable(msg)) => {
-                return store_unavailable_response(&msg);
-            }
-        }
-    }
+                .remove_last_sample(tenant_id, name, revision);
+            let mut obj = JsonObject::new();
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("name".into(), JsonValue::from(name));
+            obj.insert("revision".into(), JsonValue::from(revision));
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &JsonValue::Object(obj),
+            )))
+        },
+    )
 }
 
 fn map_store_error(err: FunctionPoolError) -> HttpResponse {
@@ -3218,6 +3190,7 @@ fn map_store_error(err: FunctionPoolError) -> HttpResponse {
         }
         FunctionPoolError::Unavailable(msg) => store_unavailable_response(&msg),
         FunctionPoolError::Conflict(msg) => store_conflict_response(&msg),
+        FunctionPoolError::Internal(msg) => internal_error_response(&msg),
     }
 }
 
@@ -3235,146 +3208,75 @@ fn handle_delete_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut cas_conflicts: usize = 0;
-
-    loop {
-        let loaded = match resolve_intents(state, tenant_id, name, ResolveTarget::DrainAll) {
-            Ok(Some(l)) => l,
-            Ok(None) => return not_found("function pool not found"),
-            Err(resp) => return resp,
-        };
-        let entry = &loaded.entry;
-
-        let needs_stop = entry
-            .revisions
-            .values()
-            .any(|rev| rev.replicas.iter().any(|r| !r.stopping));
-        if needs_stop {
-            // Step (a): mark every replica across all revisions `stopping` before terminating.
-            let mut intent_entry = entry.clone();
-            for rev_mut in intent_entry.revisions.values_mut() {
-                rev_mut.desired_replicas = 0;
-                for rep in &mut rev_mut.replicas {
-                    if !rep.stopping {
-                        rep.stopping = true;
-                        rep.terminate_delivered = false;
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        ResolveTarget::DrainAll,
+        "exhausted compare-and-set retries deleting function",
+        |loaded| {
+            let entry = &loaded.entry;
+            let needs_stop = entry
+                .revisions
+                .values()
+                .any(|rev| rev.replicas.iter().any(|r| !r.stopping));
+            let expected_raw = if needs_stop {
+                // Step (a): mark every replica across all revisions `stopping` before terminating.
+                let mut intent_entry = entry.clone();
+                for rev_mut in intent_entry.revisions.values_mut() {
+                    rev_mut.desired_replicas = 0;
+                    for rep in &mut rev_mut.replicas {
+                        if !rep.stopping {
+                            rep.stopping = true;
+                            rep.terminate_delivered = false;
+                        }
                     }
                 }
-            }
-            let intent_raw = match state.functions.cas_entry(
-                tenant_id,
-                name,
-                Some(&loaded.raw),
-                Some(&intent_entry),
-            ) {
-                Ok(Some(raw)) => raw,
-                Ok(None) => unreachable!(),
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries deleting function",
-                        );
+                let StepCas::Ok(Some(intent_raw)) =
+                    try_cas_step(state, tenant_id, name, &loaded.raw, Some(&intent_entry))?
+                else {
+                    return Ok(HandlerStep::RetryCas);
+                };
+
+                // Step (b): terminate all undelivered stopping replicas newest-first.
+                let mut progress_entry = intent_entry.clone();
+                for rev_mut in progress_entry.revisions.values_mut() {
+                    if let Some(err_resp) = terminate_stopping_replicas_in_rev(state, rev_mut, auth)
+                    {
+                        if progress_entry != intent_entry {
+                            let _ = state.functions.cas_entry(
+                                tenant_id,
+                                name,
+                                Some(&intent_raw),
+                                Some(&progress_entry),
+                            );
+                        }
+                        return Err(err_resp);
                     }
-                    continue;
                 }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
+                intent_raw
+            } else {
+                loaded.raw
             };
 
-            // Step (b): terminate all undelivered stopping replicas newest-first.
-            let mut progress_entry = intent_entry.clone();
-            let mut term_err: Option<HttpResponse> = None;
-            for rev_mut in progress_entry.revisions.values_mut() {
-                let mut idx = rev_mut.replicas.len();
-                while idx > 0 {
-                    idx -= 1;
-                    let rep = rev_mut.replicas[idx];
-                    if rep.terminate_delivered {
-                        continue;
-                    }
-                    match terminate_one_replica(state, rep.job_id, auth) {
-                        Ok(true) => {
-                            rev_mut.replicas.remove(idx);
-                        }
-                        Ok(false) => {
-                            rev_mut.replicas[idx].terminate_delivered = true;
-                        }
-                        Err(resp) => {
-                            term_err = Some(resp);
-                            break;
-                        }
-                    }
-                }
-                if term_err.is_some() {
-                    break;
-                }
+            // Step (c): delete the entry against an entry with no pending slots or unhandled replicas.
+            if matches!(
+                try_cas_step(state, tenant_id, name, &expected_raw, None)?,
+                StepCas::Mismatch
+            ) {
+                return Ok(HandlerStep::RetryCas);
             }
-            if let Some(err_resp) = term_err {
-                if progress_entry != intent_entry {
-                    let _ = state.functions.cas_entry(
-                        tenant_id,
-                        name,
-                        Some(&intent_raw),
-                        Some(&progress_entry),
-                    );
-                }
-                return err_resp;
-            }
-
-            // Step (c): delete the entry against `intent_raw` (no pending slots, all handled).
-            match state
-                .functions
-                .cas_entry(tenant_id, name, Some(&intent_raw), None)
-            {
-                Ok(_) => {
-                    state.functions.remove_all_last_samples(tenant_id, name);
-                    let mut obj = JsonObject::new();
-                    obj.insert("deleted".into(), JsonValue::from(true));
-                    obj.insert("name".into(), JsonValue::from(name));
-                    return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
-                }
-                Err(CasEntryError::CasMismatch { .. }) => {
-                    cas_conflicts += 1;
-                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                        return store_conflict_response(
-                            "exhausted compare-and-set retries deleting function",
-                        );
-                    }
-                    continue;
-                }
-                Err(CasEntryError::Unavailable(msg)) => {
-                    return store_unavailable_response(&msg);
-                }
-            }
-        }
-
-        // All replicas across all revisions are already handled and there are no pending slots.
-        match state
-            .functions
-            .cas_entry(tenant_id, name, Some(&loaded.raw), None)
-        {
-            Ok(_) => {
-                state.functions.remove_all_last_samples(tenant_id, name);
-                let mut obj = JsonObject::new();
-                obj.insert("deleted".into(), JsonValue::from(true));
-                obj.insert("name".into(), JsonValue::from(name));
-                return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
-            }
-            Err(CasEntryError::CasMismatch { .. }) => {
-                cas_conflicts += 1;
-                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
-                    return store_conflict_response(
-                        "exhausted compare-and-set retries deleting function",
-                    );
-                }
-            }
-            Err(CasEntryError::Unavailable(msg)) => {
-                return store_unavailable_response(&msg);
-            }
-        }
-    }
+            state.functions.remove_all_last_samples(tenant_id, name);
+            let mut obj = JsonObject::new();
+            obj.insert("deleted".into(), JsonValue::from(true));
+            obj.insert("name".into(), JsonValue::from(name));
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &JsonValue::Object(obj),
+            )))
+        },
+    )
 }
 
 fn resolve_target_tenant(req: &HttpRequest, auth: AuthIdentity) -> Result<TenantId, HttpResponse> {

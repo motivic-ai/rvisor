@@ -83,7 +83,7 @@ use std::sync::{Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, ObjectKind};
+use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, MAX_DATA_FRAME_LEN, ObjectKind};
 use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
 
 use crate::functions::{
@@ -114,7 +114,11 @@ const DATA_MAX_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_ALL_CONNECT_FAIL_ROUNDS: usize = 3;
 const MAX_IDLE_DATA_CLIENTS: usize = 16;
 const DICT_KEYS_PAGE_LIMIT: u32 = 1024;
-const DICT_GET_BATCH_SIZE: usize = 128;
+/// Maximum keys fetched per `DictGet` batch so even a full batch of max-size entries fits
+/// inside one `rvisor-infra-data` response frame (`MAX_DATA_FRAME_LEN`).
+const DICT_GET_BATCH_SIZE: usize = 10;
+const DICT_GET_RESPONSE_HEADER_BYTES: usize = 4;
+const DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD: usize = 1 + 8 + 4;
 
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
@@ -122,16 +126,56 @@ pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
 pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 1;
 /// Maximum byte length of an encoded optional string (`image` or `spec_digest`).
 pub(crate) const MAX_ENCODED_STRING_LEN: usize = 4096;
-/// Maximum number of tracked replicas encoded per retained revision.
+/// Maximum number of tracked replicas (and pending slots) encoded per retained revision.
 pub(crate) const MAX_ENCODED_REPLICAS_PER_REVISION: usize = 4096;
-/// Maximum total encoded byte length of one function pool entry (fits inside a 1 MiB dict value).
-pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 1024 * 1024;
+/// Maximum total encoded byte length of one function pool entry (accommodates the largest
+/// valid entry with 16 revisions, 4,096 replicas, 4,096 pending slots, and 4 KiB strings).
+pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 1_536 * 1024;
 
 const REPLICA_FLAG_STOPPING: u8 = 0x01;
 const REPLICA_FLAG_TERMINATE_DELIVERED: u8 = 0x02;
 const REPLICA_FLAGS_KNOWN: u8 = REPLICA_FLAG_STOPPING | REPLICA_FLAG_TERMINATE_DELIVERED;
 const ENCODED_REPLICA_BYTES: usize = 2 + 8 + 1;
 const ENCODED_PENDING_SLOT_BYTES: usize = 8;
+
+const ENCODED_OPT_STR_MAX_BYTES: usize = 1 + 4 + MAX_ENCODED_STRING_LEN;
+const ENCODED_RECORD_MAX_BYTES: usize = 8
+    + (2 + MAX_FUNCTION_NAME_LEN)
+    + 8
+    + ENCODED_OPT_STR_MAX_BYTES * 2
+    + 8
+    + 4 * 3
+    + 2
+    + 4 * 5
+    + 8 * 3
+    + (1 + 8)
+    + 8 * 2;
+const ENCODED_REVISION_MAX_BYTES: usize = 8
+    + ENCODED_OPT_STR_MAX_BYTES * 2
+    + 8
+    + 8
+    + 4
+    + 8
+    + 4
+    + MAX_ENCODED_REPLICAS_PER_REVISION * ENCODED_REPLICA_BYTES
+    + 4
+    + MAX_ENCODED_REPLICAS_PER_REVISION * ENCODED_PENDING_SLOT_BYTES;
+const WORST_CASE_ENCODED_ENTRY_BYTES: usize = 4
+    + 2
+    + 8
+    + 16
+    + 8
+    + ENCODED_RECORD_MAX_BYTES
+    + 2
+    + MAX_FUNCTION_REVISIONS * ENCODED_REVISION_MAX_BYTES;
+
+const _: () = assert!(WORST_CASE_ENCODED_ENTRY_BYTES <= MAX_ENCODED_ENTRY_BYTES);
+const _: () = assert!(DICT_GET_BATCH_SIZE <= 14);
+const _: () = assert!(
+    DICT_GET_RESPONSE_HEADER_BYTES
+        + DICT_GET_BATCH_SIZE * (DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD + MAX_ENCODED_ENTRY_BYTES)
+        <= MAX_DATA_FRAME_LEN as usize
+);
 
 /// Format the backing key (`<tenant_id>/<name>`) for one function pool entry.
 pub(crate) fn function_store_key(tenant_id: TenantId, name: &str) -> String {
@@ -921,11 +965,21 @@ impl DataFunctionBacking {
         Ok(resp.object_id)
     }
 
-    fn get_with_budget(
+    /// Execute one operation against the `rvisor-infra-data` dict with connection pooling,
+    /// leader redirect following, and bounded backoff across transport failures.
+    ///
+    /// When `retry_unknown` is `false`, an outcome-unknown error returned by `op` is surfaced
+    /// immediately as [`FailoverOutcome::OutcomeUnknown`] without re-running `op` (used by
+    /// `cas` so a potentially committed write is never re-executed).
+    fn run_with_failover<T, F>(
         &self,
-        key: &str,
         budget: Duration,
-    ) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+        retry_unknown: bool,
+        mut op: F,
+    ) -> Result<T, FailoverOutcome>
+    where
+        F: FnMut(&mut PooledDataClient, u64) -> Result<T, FailoverStepError>,
+    {
         let deadline = Instant::now() + budget;
         let mut backoff = DATA_INITIAL_BACKOFF;
         let mut connect_fail_rounds = 0usize;
@@ -941,7 +995,9 @@ impl DataFunctionBacking {
                     if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
                         || Instant::now() >= deadline
                     {
-                        return Err(FunctionBackingError::Unavailable(err));
+                        return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
+                            err,
+                        )));
                     }
                     thread::sleep(backoff);
                     backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
@@ -949,309 +1005,189 @@ impl DataFunctionBacking {
                 }
             };
 
-            let res = (|| -> Result<Option<Vec<u8>>, DataError> {
-                let object_id = self.ensure_object_id(&mut pooled)?;
-                let mut items = pooled
-                    .client
-                    .dict_get(object_id, &[key.as_bytes()], false)?;
-                Ok(items.pop().flatten().map(|item| item.value))
-            })();
+            let (step_res, allow_unknown_retry) = match self.ensure_object_id(&mut pooled) {
+                Ok(object_id) => (op(&mut pooled, object_id), retry_unknown),
+                Err(err) => (Err(FailoverStepError::Data(err)), true),
+            };
 
-            match res {
+            match step_res {
                 Ok(val) => {
                     self.return_client(pooled);
                     return Ok(val);
                 }
-                Err(DataError::NotFound(_)) => {
+                Err(FailoverStepError::Terminal(err)) => {
+                    self.return_client(pooled);
+                    return Err(FailoverOutcome::Backing(err));
+                }
+                Err(FailoverStepError::Data(DataError::NotFound(_))) => {
                     self.clear_object_id();
                     self.return_client(pooled);
                     if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
+                        return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
                             "functions dict disappeared".to_owned(),
-                        ));
+                        )));
                     }
                 }
-                Err(DataError::NotLeader { leader_addr, .. }) => {
+                Err(FailoverStepError::Data(DataError::NotLeader { leader_addr, .. })) => {
                     let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
                     self.note_not_leader(&pooled.addr, &leader_addr);
                     if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
+                        return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
                             "data service has no reachable leader".to_owned(),
-                        ));
+                        )));
                     }
                     if !has_hint {
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
                     }
                 }
-                Err(DataError::Draining(msg)) => {
+                Err(FailoverStepError::Data(DataError::Draining(msg))) => {
                     self.note_transport_failure(&pooled.addr);
                     if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(msg));
+                        return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
+                            msg,
+                        )));
                     }
                     thread::sleep(backoff);
                     backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
                 }
-                Err(err) if err.outcome_unknown() => {
+                Err(FailoverStepError::Data(err)) if err.outcome_unknown() => {
                     self.note_transport_failure(&pooled.addr);
+                    if !allow_unknown_retry {
+                        return Err(FailoverOutcome::OutcomeUnknown(err));
+                    }
                     if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(err.to_string()));
+                        return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
+                            err.to_string(),
+                        )));
                     }
                     thread::sleep(backoff);
                     backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
                 }
-                Err(err) => {
+                Err(FailoverStepError::Data(err)) => {
                     self.return_client(pooled);
-                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                    return Err(FailoverOutcome::Backing(FunctionBackingError::Unavailable(
+                        err.to_string(),
+                    )));
                 }
             }
+        }
+    }
+
+    fn get_with_budget(
+        &self,
+        key: &str,
+        budget: Duration,
+    ) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+        self.run_with_failover(budget, true, |pooled, object_id| {
+            let mut items = pooled
+                .client
+                .dict_get(object_id, &[key.as_bytes()], false)
+                .map_err(FailoverStepError::Data)?;
+            Ok(items.pop().flatten().map(|item| item.value))
+        })
+        .map_err(FailoverOutcome::into_backing)
+    }
+}
+
+enum FailoverStepError {
+    Data(DataError),
+    Terminal(FunctionBackingError),
+}
+
+enum FailoverOutcome {
+    Backing(FunctionBackingError),
+    OutcomeUnknown(DataError),
+}
+
+impl FailoverOutcome {
+    fn into_backing(self) -> FunctionBackingError {
+        match self {
+            Self::Backing(err) => err,
+            Self::OutcomeUnknown(err) => FunctionBackingError::Unavailable(err.to_string()),
         }
     }
 }
 
 impl FunctionStoreBacking for DataFunctionBacking {
     fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
-        let deadline = Instant::now() + DATA_FAILOVER_BUDGET;
-        let mut backoff = DATA_INITIAL_BACKOFF;
-        let mut connect_fail_rounds = 0usize;
-
-        loop {
-            let mut pooled = match self.checkout_or_connect() {
-                Ok(c) => {
-                    connect_fail_rounds = 0;
-                    c
+        self.run_with_failover(DATA_FAILOVER_BUDGET, true, |pooled, object_id| {
+            let mut all_keys: Vec<Vec<u8>> = Vec::new();
+            let mut cursor = 0u64;
+            loop {
+                let page = pooled
+                    .client
+                    .dict_keys(object_id, b"", cursor, DICT_KEYS_PAGE_LIMIT, false)
+                    .map_err(FailoverStepError::Data)?;
+                all_keys.extend(page.keys);
+                if page.done {
+                    break;
                 }
-                Err(err) => {
-                    connect_fail_rounds += 1;
-                    if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
-                        || Instant::now() >= deadline
+                cursor = page.next_cursor;
+            }
+
+            let mut out = Vec::with_capacity(all_keys.len());
+            for chunk in all_keys.chunks(DICT_GET_BATCH_SIZE) {
+                let values = pooled
+                    .client
+                    .dict_get(object_id, chunk, false)
+                    .map_err(FailoverStepError::Data)?;
+                for (raw_key, val_opt) in chunk.iter().zip(values) {
+                    if let Some(item) = val_opt
+                        && let Ok(key_str) = String::from_utf8(raw_key.clone())
                     {
-                        return Err(FunctionBackingError::Unavailable(err));
+                        out.push((key_str, item.value));
                     }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    continue;
-                }
-            };
-
-            let res = (|| -> Result<Vec<(String, Vec<u8>)>, DataError> {
-                let object_id = self.ensure_object_id(&mut pooled)?;
-                let mut all_keys: Vec<Vec<u8>> = Vec::new();
-                let mut cursor = 0u64;
-                loop {
-                    let page = pooled.client.dict_keys(
-                        object_id,
-                        b"",
-                        cursor,
-                        DICT_KEYS_PAGE_LIMIT,
-                        false,
-                    )?;
-                    all_keys.extend(page.keys);
-                    if page.done {
-                        break;
-                    }
-                    cursor = page.next_cursor;
-                }
-
-                let mut out = Vec::with_capacity(all_keys.len());
-                for chunk in all_keys.chunks(DICT_GET_BATCH_SIZE) {
-                    let values = pooled.client.dict_get(object_id, chunk, false)?;
-                    for (raw_key, val_opt) in chunk.iter().zip(values) {
-                        if let Some(item) = val_opt
-                            && let Ok(key_str) = String::from_utf8(raw_key.clone())
-                        {
-                            out.push((key_str, item.value));
-                        }
-                    }
-                }
-                Ok(out)
-            })();
-
-            match res {
-                Ok(items) => {
-                    self.return_client(pooled);
-                    return Ok(items);
-                }
-                Err(DataError::NotFound(_)) => {
-                    self.clear_object_id();
-                    self.return_client(pooled);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
-                            "functions dict disappeared".to_owned(),
-                        ));
-                    }
-                }
-                Err(DataError::NotLeader { leader_addr, .. }) => {
-                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
-                    self.note_not_leader(&pooled.addr, &leader_addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
-                            "data service has no reachable leader".to_owned(),
-                        ));
-                    }
-                    if !has_hint {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    }
-                }
-                Err(DataError::Draining(msg)) => {
-                    self.note_transport_failure(&pooled.addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(msg));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                }
-                Err(err) if err.outcome_unknown() => {
-                    self.note_transport_failure(&pooled.addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(err.to_string()));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                }
-                Err(err) => {
-                    self.return_client(pooled);
-                    return Err(FunctionBackingError::Unavailable(err.to_string()));
                 }
             }
-        }
+            Ok(out)
+        })
+        .map_err(FailoverOutcome::into_backing)
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
         self.get_with_budget(key, DATA_FAILOVER_BUDGET)
     }
 
+    /// Execute a durable compare-and-set on `key`.
+    ///
+    /// If the transport returns an outcome-unknown error after sending `DictCas`, the operation
+    /// is never re-run; instead, `key` is read back once from a surviving leader. Only when the
+    /// read-back value equals `new_value` is `Ok(())` returned. In every other case (including
+    /// when another writer concurrently overwrote the key), this returns
+    /// [`FunctionBackingError::Unavailable`] and never [`FunctionBackingError::CasMismatch`],
+    /// because whether our CAS committed cannot be distinguished from a lost CAS.
     fn cas(
         &self,
         key: &str,
         expected: Option<&[u8]>,
         new_value: Option<&[u8]>,
     ) -> Result<(), FunctionBackingError> {
-        let deadline = Instant::now() + DATA_FAILOVER_BUDGET;
-        let mut backoff = DATA_INITIAL_BACKOFF;
-        let mut connect_fail_rounds = 0usize;
-
-        loop {
-            let mut pooled = match self.checkout_or_connect() {
-                Ok(c) => {
-                    connect_fail_rounds = 0;
-                    c
-                }
-                Err(err) => {
-                    connect_fail_rounds += 1;
-                    if connect_fail_rounds >= MAX_ALL_CONNECT_FAIL_ROUNDS
-                        || Instant::now() >= deadline
-                    {
-                        return Err(FunctionBackingError::Unavailable(err));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    continue;
-                }
-            };
-
-            let object_id = match self.ensure_object_id(&mut pooled) {
-                Ok(id) => id,
-                Err(DataError::NotLeader { leader_addr, .. }) => {
-                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
-                    self.note_not_leader(&pooled.addr, &leader_addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
-                            "data service has no reachable leader".to_owned(),
-                        ));
-                    }
-                    if !has_hint {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    }
-                    continue;
-                }
-                Err(DataError::Draining(msg)) => {
-                    self.note_transport_failure(&pooled.addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(msg));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    continue;
-                }
-                Err(err) if err.outcome_unknown() => {
-                    self.note_transport_failure(&pooled.addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(err.to_string()));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    continue;
-                }
-                Err(err) => {
-                    self.return_client(pooled);
-                    return Err(FunctionBackingError::Unavailable(err.to_string()));
-                }
-            };
-
-            match pooled
+        match self.run_with_failover(DATA_FAILOVER_BUDGET, false, |pooled, object_id| {
+            let resp = pooled
                 .client
                 .dict_cas(object_id, key.as_bytes(), expected, new_value, true)
-            {
-                Ok(resp) => {
-                    self.return_client(pooled);
-                    if resp.swapped {
-                        return Ok(());
-                    }
-                    return Err(FunctionBackingError::CasMismatch {
+                .map_err(FailoverStepError::Data)?;
+            if resp.swapped {
+                Ok(())
+            } else {
+                Err(FailoverStepError::Terminal(
+                    FunctionBackingError::CasMismatch {
                         current: resp.current,
-                    });
-                }
-                Err(DataError::NotFound(_)) => {
-                    self.clear_object_id();
-                    self.return_client(pooled);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
-                            "functions dict disappeared".to_owned(),
-                        ));
-                    }
-                }
-                Err(DataError::NotLeader { leader_addr, .. }) => {
-                    let has_hint = !leader_addr.trim().is_empty() && leader_addr != pooled.addr;
-                    self.note_not_leader(&pooled.addr, &leader_addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(
-                            "data service has no reachable leader".to_owned(),
-                        ));
-                    }
-                    if !has_hint {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                    }
-                }
-                Err(DataError::Draining(msg)) => {
-                    self.note_transport_failure(&pooled.addr);
-                    if Instant::now() >= deadline {
-                        return Err(FunctionBackingError::Unavailable(msg));
-                    }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(DATA_MAX_BACKOFF);
-                }
-                Err(err) if err.outcome_unknown() => {
-                    // The leader may have committed to Raft quorum before dropping the socket.
-                    // Fail over to the surviving leader and read back to reconcile outcome.
-                    self.note_transport_failure(&pooled.addr);
-                    let actual = self.get_with_budget(key, DATA_FAILOVER_BUDGET)?;
-                    if actual.as_deref() == new_value {
-                        return Ok(());
-                    }
-                    if actual.as_deref() == expected {
-                        return Err(FunctionBackingError::Unavailable(format!(
-                            "data service write failed before commit: {err}"
-                        )));
-                    }
-                    return Err(FunctionBackingError::CasMismatch { current: actual });
-                }
-                Err(err) => {
-                    self.return_client(pooled);
-                    return Err(FunctionBackingError::Unavailable(err.to_string()));
+                    },
+                ))
+            }
+        }) {
+            Ok(()) => Ok(()),
+            Err(FailoverOutcome::Backing(err)) => Err(err),
+            Err(FailoverOutcome::OutcomeUnknown(err)) => {
+                let actual = self.get_with_budget(key, DATA_FAILOVER_BUDGET)?;
+                if actual.as_deref() == new_value {
+                    Ok(())
+                } else {
+                    Err(FunctionBackingError::Unavailable(format!(
+                        "data service compare-and-set outcome unknown: {err}"
+                    )))
                 }
             }
         }
