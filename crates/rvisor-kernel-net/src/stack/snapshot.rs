@@ -959,12 +959,20 @@ fn decode_icmp_table(r: &mut Reader<'_>) -> Result<IcmpTableSnapshot, SnapshotEr
             let echo_id = r.take_u16()?;
             let echo_seq = r.take_u16()?;
             let payload = r.take_bytes()?.to_vec();
+            let dst_ip = if src_ip.version == 6 {
+                IpAddrBytes::UNSPEC_V6
+            } else {
+                IpAddrBytes::UNSPEC_V4
+            };
             q.push(IcmpRxMessage {
                 src_ip,
+                dst_ip,
                 icmp_type,
                 code,
                 echo_id,
                 echo_seq,
+                tos: 0,
+                ttl: 64,
                 payload,
             });
         }
