@@ -982,7 +982,7 @@ fn print_gpu_usage() {
          Options:\n\
          \x20 --iters <n>                 Measured runs per workload/column (default: 3, must be >= 1)\n\
          \x20 --warmup <n>                Unmeasured warm-up runs per workload/column (default: 1)\n\
-         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch\n\
+         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch,ckpt_cycle\n\
          \x20 --runsc-bin <path>          Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>     runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc                Skip runsc --nvproxy column\n\
