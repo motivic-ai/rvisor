@@ -41,9 +41,10 @@ use rvisor_infra_api::{
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
-    PlacementEpoch, PlacementRecord, RECORD_VERSION, TerminateRequest, TerminateResponse,
-    TerminateStatus, WorkerMessage,
+    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+    FrameHeader, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -169,10 +170,17 @@ fn http_send(
         headers.push((k.trim().to_owned(), v.trim().to_owned()));
     }
 
-    let mut body_bytes = vec![0u8; content_length];
-    reader
-        .read_exact(&mut body_bytes)
-        .expect("read response body");
+    let body_bytes = if method == "HEAD" {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .expect("read HEAD response body");
+        buf
+    } else {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).expect("read response body");
+        buf
+    };
     let body = String::from_utf8(body_bytes).expect("utf-8 body");
     RawHttpResp {
         status,
@@ -1665,6 +1673,35 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     let auth2 = format!("Bearer {key2}");
     let auth_admin = "Bearer admin-page";
 
+    // 0. Empty list pagination: `next_cursor: null` and a `watermark` that `after=` accepts.
+    let empty_p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(empty_p1.status, 200, "empty p1={}", empty_p1.body);
+    assert!(extract_all_job_ids(&empty_p1.body).is_empty());
+    assert!(empty_p1.body.contains(r#""next_cursor":null"#));
+    assert_eq!(extract_json_u64(&empty_p1.body, "limit"), Some(10));
+    let empty_wm = extract_json_str(&empty_p1.body, "watermark").expect("empty watermark");
+
+    let empty_after = http_send(
+        addr,
+        "GET",
+        &format!("/v1/frontend/sandboxes?after={empty_wm}"),
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(empty_after.status, 200, "empty after={}", empty_after.body);
+    assert!(extract_all_job_ids(&empty_after.body).is_empty());
+    assert!(!empty_after.body.contains(r#""next_cursor""#));
+    assert_eq!(
+        extract_json_str(&empty_after.body, "watermark").as_deref(),
+        Some(empty_wm.as_str())
+    );
+
     // Create 8 jobs for tenant 10 and 4 jobs for tenant 20 across the 3 shards.
     let mut t1_initial = Vec::new();
     for i in 1..=8u8 {
@@ -1769,7 +1806,10 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         assert_eq!(resp.status, 200, "walk page failed: {}", resp.body);
         assert!(!resp.body.contains(r#""summary""#));
         assert_eq!(extract_json_u64(&resp.body, "limit"), Some(3));
-        assert!(extract_json_str(&resp.body, "watermark").is_some());
+        assert_eq!(
+            extract_json_str(&resp.body, "watermark").as_deref(),
+            Some(admin_wm.as_str())
+        );
         let ids = extract_all_job_ids(&resp.body);
         assert!(ids.len() <= 3);
         walked.extend(ids);
@@ -1849,6 +1889,23 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
     assert_eq!(default_lim.status, 200);
     assert_eq!(extract_json_u64(&default_lim.body, "limit"), Some(100));
 
+    // HEAD on paginated requests returns 200 JSON with empty body and GET's Content-Length.
+    for path in [
+        "/v1/frontend/sandboxes?limit=3".to_owned(),
+        format!("/v1/frontend/sandboxes?limit=3&cursor={admin_p1_cursor}"),
+        format!("/v1/frontend/sandboxes?after={cur_wm}"),
+    ] {
+        let get_r = http_send(addr, "GET", &path, &[("Authorization", auth_admin)], "");
+        let head_r = http_send(addr, "HEAD", &path, &[("Authorization", auth_admin)], "");
+        assert_eq!(head_r.status, 200, "HEAD {path} failed");
+        assert_eq!(head_r.header("content-type"), Some("application/json"));
+        assert!(head_r.body.is_empty(), "HEAD {path} must not send a body");
+        assert_eq!(
+            head_r.header("content-length"),
+            Some(get_r.body.len().to_string().as_str())
+        );
+    }
+
     // 3. `limit` clamping and 400 error cases.
     let clamped = http_send(
         addr,
@@ -1886,6 +1943,14 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
         ),
         (
             &format!("/v1/frontend/sandboxes?after={admin_p1_cursor}"),
+            "invalid_cursor",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}&state=pending"),
+            "invalid_cursor",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?after={admin_wm}&state=running"),
             "invalid_cursor",
         ),
     ] {
@@ -1929,6 +1994,10 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
             "",
         );
         assert_eq!(r.status, 200);
+        assert_eq!(
+            extract_json_str(&r.body, "watermark").as_deref(),
+            Some(t1_wm.as_str())
+        );
         for id in extract_all_job_ids(&r.body) {
             assert!(!t2_set.contains(&id), "tenant 10 saw tenant 20 job {id:?}");
             assert!(t1_seen.insert(id));
@@ -2089,6 +2158,172 @@ fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_fi
             Some("invalid_cursor")
         );
     }
+
+    // `state=<valid>` with no other parameter keeps the legacy envelope with a filtered summary
+    // and ascending `(shard, sequence)` order.
+    let unpag_running = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?state=running",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(
+        unpag_running.status, 200,
+        "unpag running={}",
+        unpag_running.body
+    );
+    assert!(
+        unpag_running
+            .body
+            .contains(r#""surface":"frontend_readonly_v1""#)
+    );
+    assert!(unpag_running.body.contains(r#""summary":{"#));
+    assert!(!unpag_running.body.contains(r#""limit""#));
+    assert!(!unpag_running.body.contains(r#""next_cursor""#));
+    assert!(!unpag_running.body.contains(r#""watermark""#));
+    assert_eq!(extract_all_job_ids(&unpag_running.body), vec![running_id]);
+    assert_eq!(extract_json_u64(&unpag_running.body, "total"), Some(1));
+    assert_eq!(extract_json_u64(&unpag_running.body, "running"), Some(1));
+    assert_eq!(extract_json_u64(&unpag_running.body, "pending"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_running.body, "placed"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_running.body, "exited"), Some(0));
+    assert_eq!(
+        extract_json_u64(&unpag_running.body, "shard_count"),
+        Some(3)
+    );
+
+    let unpag_pending = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?state=pending",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(unpag_pending.status, 200);
+    assert!(unpag_pending.body.contains(r#""summary":{"#));
+    assert!(!unpag_pending.body.contains(r#""limit""#));
+    assert!(!unpag_pending.body.contains(r#""next_cursor""#));
+    assert!(!unpag_pending.body.contains(r#""watermark""#));
+    let unpag_pend_ids = extract_all_job_ids(&unpag_pending.body);
+    assert_eq!(unpag_pend_ids.len(), 11);
+    for w in unpag_pend_ids.windows(2) {
+        assert!(
+            (w[0].shard, w[0].sequence) < (w[1].shard, w[1].sequence),
+            "unpaginated state=pending not sorted by (shard, sequence): {:?} then {:?}",
+            w[0],
+            w[1]
+        );
+    }
+    assert_eq!(extract_json_u64(&unpag_pending.body, "total"), Some(11));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "pending"), Some(11));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "placed"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "running"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "exited"), Some(0));
+}
+
+#[test]
+fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
+    let mut shards = Vec::with_capacity(513);
+    for sid in 0..513u16 {
+        let log = SharedShardLog::new(ShardLog::in_memory(sid, LeaderTerm(1)));
+        let tenant_id = if sid < 512 { 10 } else { 20 };
+        let mut rid = [0u8; 16];
+        rid[..2].copy_from_slice(&sid.to_le_bytes());
+        rid[2] = tenant_id as u8;
+        let req = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id,
+            request_id: rid,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0u8; 32],
+            cpu_millis: 1000,
+            memory_mib: 128,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+        };
+        log.append_create(Some(LeaderTerm(1)), req, 1).unwrap();
+        shards.push((sid, log));
+    }
+
+    let tenants = TenantRegistry::new();
+    let mut t10 = TenantRecord::new(10, "max-shards-t10", TenantQuotaMode::SplitAcrossShards);
+    t10.on_demand = TierQuota::unlimited();
+    tenants.create_tenant(t10).unwrap();
+    let key10 = tenants.issue_api_key(10, "k10").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedMultiShard(shards),
+        )
+        .with_api_key(Some("admin-ceiling".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+    let auth10 = format!("Bearer {key10}");
+    let auth_admin = "Bearer admin-ceiling";
+
+    // Tenant 10 spans exactly 512 shards: page 1 succeeds and its cursor fits the HTTP request line.
+    let p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", &auth10)],
+        "",
+    );
+    assert_eq!(p1.status, 200, "512-shard p1 failed: {}", p1.body);
+    let next_cur = extract_json_str(&p1.body, "next_cursor").expect("512-shard next_cursor");
+    let p2 = http_send(
+        addr,
+        "GET",
+        &format!("/v1/frontend/sandboxes?limit=10&cursor={next_cur}"),
+        &[("Authorization", &auth10)],
+        "",
+    );
+    assert_eq!(p2.status, 200, "512-shard p2 failed: {}", p2.body);
+    assert_eq!(extract_all_job_ids(&p2.body).len(), 10);
+
+    // Admin sees 513 shards: paginated request returns 503 cursor_unavailable, never an oversized token.
+    let over = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(over.status, 503, "513-shard expected 503: {}", over.body);
+    assert_eq!(over.header("content-type"), Some("application/json"));
+    assert_eq!(
+        extract_json_str(&over.body, "error").as_deref(),
+        Some("cursor_unavailable")
+    );
+
+    // Unpaginated request still succeeds across all 513 shards.
+    let unpag = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(unpag.status, 200);
+    assert_eq!(extract_json_u64(&unpag.body, "total"), Some(513));
 }
 
 #[test]

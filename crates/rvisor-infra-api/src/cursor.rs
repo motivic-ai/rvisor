@@ -2,19 +2,21 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::fmt;
 
 use rvisor_infra_log::JobState;
 use rvisor_infra_log::rpc::JobSummary;
 use rvisor_infra_svid::base64url::{self, Base64UrlError};
 use rvisor_protocol::{JobId, ShardId, TenantId};
 
+use crate::http::MAX_REQUEST_LINE_BYTES;
 use crate::tenancy::AuthIdentity;
 
 /// Default page size when `cursor` or `after` is provided without `limit`.
 pub(crate) const DEFAULT_PAGE_LIMIT: usize = 100;
 /// Maximum page size; larger `limit` values are clamped to this bound.
 pub(crate) const MAX_PAGE_LIMIT: usize = 500;
+/// Maximum number of active shards a pagination token can represent.
+pub(crate) const MAX_SHARD_ENTRIES: usize = 512;
 
 const TOKEN_VERSION: u8 = 1;
 const KIND_WATERMARK: u8 = 0;
@@ -31,14 +33,21 @@ const STATE_EXITED: u8 = 4;
 const FIXED_PREFIX_LEN: usize = 4;
 const TENANT_ID_LEN: usize = 8;
 const POSITION_LEN: usize = 2 + 8;
-const SHARD_COUNT_LEN: usize = 4;
+const SHARD_COUNT_LEN: usize = 2;
 const SHARD_ENTRY_LEN: usize = 2 + 8;
-const MAX_SHARD_ENTRIES: usize = u16::MAX as usize;
 const MAX_DECODED_BYTES: usize = FIXED_PREFIX_LEN
     + TENANT_ID_LEN
     + POSITION_LEN
     + SHARD_COUNT_LEN
     + MAX_SHARD_ENTRIES * SHARD_ENTRY_LEN;
+const MAX_ENCODED_TOKEN_BYTES: usize = base64url::encoded_len(MAX_DECODED_BYTES);
+const REQUEST_LINE_HEADROOM_BYTES: usize = 512;
+
+const _: () =
+    assert!(MAX_ENCODED_TOKEN_BYTES + REQUEST_LINE_HEADROOM_BYTES < MAX_REQUEST_LINE_BYTES);
+
+const TOO_MANY_SHARDS_ERR: &str =
+    "visible jobs span more than 512 shards; cursor pagination is unavailable";
 
 /// Caller visibility scope bound into a pagination token.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -56,18 +65,6 @@ impl From<AuthIdentity> for CursorScope {
     }
 }
 
-/// Error returned when decoding or validating a cursor/watermark token.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CursorError(pub(crate) String);
-
-impl fmt::Display for CursorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for CursorError {}
-
 /// Decoded pagination token (either a backward-walk cursor or a forward watermark).
 ///
 /// Binary layout (little-endian), encoded as RFC 4648 URL-safe base64 without padding:
@@ -77,7 +74,9 @@ impl std::error::Error for CursorError {}
 /// - `scope_kind: u8` (`0 = all`, `1 = tenant`)
 /// - `tenant_id: u64` (present iff `scope_kind == 1`)
 /// - `position: (shard: u16, sequence: u64)` (present iff `kind == 1`)
-/// - `shard_count: u32` (`<= u16::MAX`)
+/// - `shard_count: u16` (`<= MAX_SHARD_ENTRIES` = 512, bounded so the largest encoded token
+///   plus path and query parameters always fits inside `MAX_REQUEST_LINE_BYTES`; requests whose
+///   visible jobs span more shards fail with `503 cursor_unavailable`)
 /// - `watermark: [(shard: u16, max_sequence: u64); shard_count]` (strictly ascending by `shard`)
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CursorToken {
@@ -89,7 +88,10 @@ pub(crate) struct CursorToken {
 
 impl CursorToken {
     /// Encode this token to an opaque URL-safe base64 string without padding.
-    pub(crate) fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> Result<String, &'static str> {
+        if self.watermark.len() > MAX_SHARD_ENTRIES {
+            return Err(TOO_MANY_SHARDS_ERR);
+        }
         let mut cap = FIXED_PREFIX_LEN + SHARD_COUNT_LEN + self.watermark.len() * SHARD_ENTRY_LEN;
         if matches!(self.scope, CursorScope::Tenant(_)) {
             cap += TENANT_ID_LEN;
@@ -116,76 +118,69 @@ impl CursorToken {
             buf.extend_from_slice(&pos.shard.to_le_bytes());
             buf.extend_from_slice(&pos.sequence.to_le_bytes());
         }
-        let shard_count = u32::try_from(self.watermark.len()).unwrap_or(u32::MAX);
+        let shard_count = self.watermark.len() as u16;
         buf.extend_from_slice(&shard_count.to_le_bytes());
         for &(shard, seq) in &self.watermark {
             buf.extend_from_slice(&shard.to_le_bytes());
             buf.extend_from_slice(&seq.to_le_bytes());
         }
-        base64url::encode(&buf)
+        Ok(base64url::encode(&buf))
     }
 
     /// Strictly decode a token, rejecting invalid base64, unsupported versions,
     /// truncation, trailing bytes, oversized shard counts, or unsorted shard entries.
-    pub(crate) fn decode(raw: &str) -> Result<Self, CursorError> {
+    pub(crate) fn decode(raw: &str) -> Result<Self, &'static str> {
         let bytes = base64url::decode_bounded(raw, MAX_DECODED_BYTES).map_err(map_base64_err)?;
         if bytes.len() < FIXED_PREFIX_LEN {
-            return Err(CursorError("cursor is truncated".into()));
+            return Err("cursor is truncated");
         }
         if bytes[0] != TOKEN_VERSION {
-            return Err(CursorError("unsupported cursor version".into()));
+            return Err("unsupported cursor version");
         }
         let has_position = match bytes[1] {
             KIND_WATERMARK => false,
             KIND_BACKWARD => true,
-            _ => return Err(CursorError("invalid cursor kind".into())),
+            _ => return Err("invalid cursor kind"),
         };
         let state_filter = decode_state_filter(bytes[2])?;
-        let scope_kind = bytes[3];
         let mut off = FIXED_PREFIX_LEN;
 
-        let scope = match scope_kind {
+        let scope = match bytes[3] {
             SCOPE_ALL => CursorScope::All,
-            SCOPE_TENANT => {
-                let tid = read_u64_le(&bytes, &mut off)?;
-                CursorScope::Tenant(tid)
-            }
-            _ => return Err(CursorError("invalid cursor scope".into())),
+            SCOPE_TENANT => CursorScope::Tenant(u64::from_le_bytes(read_bytes(&bytes, &mut off)?)),
+            _ => return Err("invalid cursor scope"),
         };
 
         let position = if has_position {
-            let shard = read_u16_le(&bytes, &mut off)?;
-            let sequence = read_u64_le(&bytes, &mut off)?;
+            let shard = u16::from_le_bytes(read_bytes(&bytes, &mut off)?);
+            let sequence = u64::from_le_bytes(read_bytes(&bytes, &mut off)?);
             Some(JobId::new(shard, sequence))
         } else {
             None
         };
 
-        let shard_count = read_u32_le(&bytes, &mut off)?;
-        if shard_count > u32::from(u16::MAX) {
-            return Err(CursorError("cursor has too many shard entries".into()));
+        let shard_count = usize::from(u16::from_le_bytes(read_bytes(&bytes, &mut off)?));
+        if shard_count > MAX_SHARD_ENTRIES {
+            return Err("cursor has too many shard entries");
         }
-        let shard_count = shard_count as usize;
         let expected_remaining = shard_count * SHARD_ENTRY_LEN;
         let actual_remaining = bytes.len() - off;
         if actual_remaining < expected_remaining {
-            return Err(CursorError("cursor is truncated".into()));
+            return Err("cursor is truncated");
         }
         if actual_remaining > expected_remaining {
-            return Err(CursorError("cursor has trailing bytes".into()));
+            return Err("cursor has trailing bytes");
         }
 
         let mut watermark = Vec::with_capacity(shard_count);
         let mut prev_shard: Option<ShardId> = None;
         for _ in 0..shard_count {
-            let shard = read_u16_le(&bytes, &mut off)?;
-            let seq = read_u64_le(&bytes, &mut off)?;
+            let shard = u16::from_le_bytes(read_bytes(&bytes, &mut off)?);
+            let seq = u64::from_le_bytes(read_bytes(&bytes, &mut off)?);
             if let Some(prev) = prev_shard
                 && shard <= prev
             {
-                return Err(CursorError(
-                    "cursor watermark shards are not ordered".into(),
-                ));
+                return Err("cursor watermark shards are not ordered");
             }
             prev_shard = Some(shard);
             watermark.push((shard, seq));
@@ -204,10 +199,10 @@ impl CursorToken {
         raw: &str,
         scope: CursorScope,
         state_filter: Option<JobState>,
-    ) -> Result<Self, CursorError> {
+    ) -> Result<Self, &'static str> {
         let tok = Self::decode(raw)?;
         if tok.position.is_none() {
-            return Err(CursorError("expected backward cursor token".into()));
+            return Err("expected backward cursor token");
         }
         tok.validate_context(scope, state_filter)?;
         Ok(tok)
@@ -218,10 +213,10 @@ impl CursorToken {
         raw: &str,
         scope: CursorScope,
         state_filter: Option<JobState>,
-    ) -> Result<Self, CursorError> {
+    ) -> Result<Self, &'static str> {
         let tok = Self::decode(raw)?;
         if tok.position.is_some() {
-            return Err(CursorError("expected watermark token".into()));
+            return Err("expected watermark token");
         }
         tok.validate_context(scope, state_filter)?;
         Ok(tok)
@@ -231,14 +226,12 @@ impl CursorToken {
         &self,
         scope: CursorScope,
         state_filter: Option<JobState>,
-    ) -> Result<(), CursorError> {
+    ) -> Result<(), &'static str> {
         if self.scope != scope {
-            return Err(CursorError("cursor scope does not match caller".into()));
+            return Err("cursor scope does not match caller");
         }
         if self.state_filter != state_filter {
-            return Err(CursorError(
-                "cursor state filter does not match request".into(),
-            ));
+            return Err("cursor state filter does not match request");
         }
         Ok(())
     }
@@ -299,86 +292,29 @@ pub(crate) fn paginate_jobs(
     state_filter: Option<JobState>,
     mode: PageMode,
     limit: usize,
-) -> PageResult {
+) -> Result<PageResult, &'static str> {
     let limit = limit.clamp(1, MAX_PAGE_LIMIT);
 
     match mode {
         PageMode::FirstBackward => {
             let watermark = build_watermark(&jobs);
+            if watermark.len() > MAX_SHARD_ENTRIES {
+                return Err(TOO_MANY_SHARDS_ERR);
+            }
             if let Some(st) = state_filter {
                 jobs.retain(|j| j.state == st);
             }
-            jobs.sort_unstable_by_key(|a| Reverse(order_key(a.job_id)));
-            let has_more = jobs.len() > limit;
-            jobs.truncate(limit);
-            let next_cursor = if has_more {
-                let last = jobs.last().expect("limit >= 1").job_id;
-                NextCursor::More(
-                    CursorToken {
-                        scope,
-                        state_filter,
-                        position: Some(last),
-                        watermark: watermark.clone(),
-                    }
-                    .encode(),
-                )
-            } else {
-                NextCursor::Done
-            };
-            let watermark_str = CursorToken {
-                scope,
-                state_filter,
-                position: None,
-                watermark,
-            }
-            .encode();
-            PageResult {
-                items: jobs,
-                limit,
-                next_cursor,
-                watermark: watermark_str,
-            }
+            finish_backward_page(jobs, scope, state_filter, watermark, limit)
         }
         PageMode::Backward(tok) => {
-            let last_id = tok.position.expect("backward cursor has position");
+            let last_key = order_key(tok.position.expect("backward cursor has position"));
             let watermark = tok.watermark;
             jobs.retain(|j| {
-                watermark_contains(&watermark, j.job_id)
+                order_key(j.job_id) < last_key
+                    && watermark_contains(&watermark, j.job_id)
                     && state_filter.is_none_or(|st| j.state == st)
             });
-            jobs.sort_unstable_by_key(|a| Reverse(order_key(a.job_id)));
-            let start = jobs.partition_point(|j| order_key(j.job_id) >= order_key(last_id));
-            let remaining_len = jobs.len() - start;
-            let has_more = remaining_len > limit;
-            let page_len = remaining_len.min(limit);
-            let items: Vec<JobSummary> = jobs.into_iter().skip(start).take(page_len).collect();
-            let next_cursor = if has_more {
-                let last = items.last().expect("limit >= 1").job_id;
-                NextCursor::More(
-                    CursorToken {
-                        scope,
-                        state_filter,
-                        position: Some(last),
-                        watermark: watermark.clone(),
-                    }
-                    .encode(),
-                )
-            } else {
-                NextCursor::Done
-            };
-            let watermark_str = CursorToken {
-                scope,
-                state_filter,
-                position: None,
-                watermark,
-            }
-            .encode();
-            PageResult {
-                items,
-                limit,
-                next_cursor,
-                watermark: watermark_str,
-            }
+            finish_backward_page(jobs, scope, state_filter, watermark, limit)
         }
         PageMode::Forward(tok) => {
             let watermark = tok.watermark;
@@ -389,21 +325,60 @@ pub(crate) fn paginate_jobs(
             jobs.sort_unstable_by_key(|a| order_key(a.job_id));
             jobs.truncate(limit);
             let new_watermark = advance_watermark(&watermark, &jobs);
-            let watermark_str = CursorToken {
+            let watermark = CursorToken {
                 scope,
                 state_filter,
                 position: None,
                 watermark: new_watermark,
             }
-            .encode();
-            PageResult {
+            .encode()?;
+            Ok(PageResult {
                 items: jobs,
                 limit,
                 next_cursor: NextCursor::Omitted,
-                watermark: watermark_str,
-            }
+                watermark,
+            })
         }
     }
+}
+
+fn finish_backward_page(
+    mut jobs: Vec<JobSummary>,
+    scope: CursorScope,
+    state_filter: Option<JobState>,
+    watermark: Vec<(ShardId, u64)>,
+    limit: usize,
+) -> Result<PageResult, &'static str> {
+    jobs.sort_unstable_by_key(|a| Reverse(order_key(a.job_id)));
+    let has_more = jobs.len() > limit;
+    jobs.truncate(limit);
+    let next_cursor = if has_more {
+        let last = jobs.last().expect("limit >= 1").job_id;
+        NextCursor::More(
+            CursorToken {
+                scope,
+                state_filter,
+                position: Some(last),
+                watermark: watermark.clone(),
+            }
+            .encode()?,
+        )
+    } else {
+        NextCursor::Done
+    };
+    let watermark = CursorToken {
+        scope,
+        state_filter,
+        position: None,
+        watermark,
+    }
+    .encode()?;
+    Ok(PageResult {
+        items: jobs,
+        limit,
+        next_cursor,
+        watermark,
+    })
 }
 
 #[inline]
@@ -452,71 +427,34 @@ const fn encode_state_filter(state: Option<JobState>) -> u8 {
     }
 }
 
-fn decode_state_filter(b: u8) -> Result<Option<JobState>, CursorError> {
+fn decode_state_filter(b: u8) -> Result<Option<JobState>, &'static str> {
     match b {
         STATE_NONE => Ok(None),
         STATE_PENDING => Ok(Some(JobState::Pending)),
         STATE_PLACED => Ok(Some(JobState::Placed)),
         STATE_RUNNING => Ok(Some(JobState::Running)),
         STATE_EXITED => Ok(Some(JobState::Exited)),
-        _ => Err(CursorError("invalid cursor state filter".into())),
+        _ => Err("invalid cursor state filter"),
     }
 }
 
-fn read_u16_le(bytes: &[u8], off: &mut usize) -> Result<u16, CursorError> {
-    let end = off.checked_add(2).filter(|&e| e <= bytes.len());
-    let Some(end) = end else {
-        return Err(CursorError("cursor is truncated".into()));
-    };
-    let val = u16::from_le_bytes([bytes[*off], bytes[*off + 1]]);
+fn read_bytes<const N: usize>(bytes: &[u8], off: &mut usize) -> Result<[u8; N], &'static str> {
+    let end = off
+        .checked_add(N)
+        .filter(|&e| e <= bytes.len())
+        .ok_or("cursor is truncated")?;
+    let arr: [u8; N] = bytes[*off..end].try_into().expect("slice length is N");
     *off = end;
-    Ok(val)
+    Ok(arr)
 }
 
-fn read_u32_le(bytes: &[u8], off: &mut usize) -> Result<u32, CursorError> {
-    let end = off.checked_add(4).filter(|&e| e <= bytes.len());
-    let Some(end) = end else {
-        return Err(CursorError("cursor is truncated".into()));
-    };
-    let val = u32::from_le_bytes([
-        bytes[*off],
-        bytes[*off + 1],
-        bytes[*off + 2],
-        bytes[*off + 3],
-    ]);
-    *off = end;
-    Ok(val)
-}
-
-fn read_u64_le(bytes: &[u8], off: &mut usize) -> Result<u64, CursorError> {
-    let end = off.checked_add(8).filter(|&e| e <= bytes.len());
-    let Some(end) = end else {
-        return Err(CursorError("cursor is truncated".into()));
-    };
-    let val = u64::from_le_bytes([
-        bytes[*off],
-        bytes[*off + 1],
-        bytes[*off + 2],
-        bytes[*off + 3],
-        bytes[*off + 4],
-        bytes[*off + 5],
-        bytes[*off + 6],
-        bytes[*off + 7],
-    ]);
-    *off = end;
-    Ok(val)
-}
-
-fn map_base64_err(err: Base64UrlError) -> CursorError {
-    CursorError(
-        match err {
-            Base64UrlError::InvalidLength => "invalid base64url length",
-            Base64UrlError::TooLarge => "cursor exceeds maximum allowed size",
-            Base64UrlError::InvalidByte(_) => "invalid base64url character",
-            Base64UrlError::NonCanonicalTrailingBits => "non-canonical base64url trailing bits",
-        }
-        .into(),
-    )
+fn map_base64_err(err: Base64UrlError) -> &'static str {
+    match err {
+        Base64UrlError::InvalidLength => "invalid base64url length",
+        Base64UrlError::TooLarge => "cursor exceeds maximum allowed size",
+        Base64UrlError::InvalidByte(_) => "invalid base64url character",
+        Base64UrlError::NonCanonicalTrailingBits => "non-canonical base64url trailing bits",
+    }
 }
 
 #[cfg(test)]
@@ -595,12 +533,91 @@ mod tests {
         ];
 
         for tok in &cases {
-            let encoded = tok.encode();
+            let encoded = tok.encode().expect("encode");
             assert!(!encoded.contains('='));
             assert!(!encoded.contains('+'));
             assert!(!encoded.contains('/'));
             let decoded = CursorToken::decode(&encoded).expect("round-trip decode");
             assert_eq!(&decoded, tok);
+        }
+    }
+
+    #[test]
+    fn max_shard_ceiling_fits_request_line_and_rejects_excess() {
+        let max_watermark: Vec<(ShardId, u64)> = (0..MAX_SHARD_ENTRIES as u16)
+            .map(|s| (s, u64::from(s) + 1))
+            .collect();
+        let max_tok = CursorToken {
+            scope: CursorScope::Tenant(u64::MAX),
+            state_filter: Some(JobState::Running),
+            position: Some(JobId::new(u16::MAX, u64::MAX)),
+            watermark: max_watermark.clone(),
+        };
+        let encoded = max_tok.encode().expect("512-shard token encodes");
+        assert_eq!(encoded.len(), MAX_ENCODED_TOKEN_BYTES);
+        assert!(encoded.len() + REQUEST_LINE_HEADROOM_BYTES < MAX_REQUEST_LINE_BYTES);
+        assert_eq!(CursorToken::decode(&encoded).unwrap(), max_tok);
+
+        // 513 shards refused on encode and in paginate_jobs (FirstBackward and Forward).
+        let mut over_watermark = max_watermark;
+        over_watermark.push((MAX_SHARD_ENTRIES as u16, 1));
+        let over_tok = CursorToken {
+            scope: CursorScope::All,
+            state_filter: None,
+            position: None,
+            watermark: over_watermark,
+        };
+        assert!(over_tok.encode().is_err());
+
+        let jobs_512: Vec<JobSummary> = (0..MAX_SHARD_ENTRIES as u16)
+            .map(|s| mk_job(s, 1, 1, JobState::Running))
+            .collect();
+        let page_512 = paginate_jobs(
+            jobs_512.clone(),
+            CursorScope::All,
+            None,
+            PageMode::FirstBackward,
+            10,
+        )
+        .expect("512 shards paginate");
+        let wm_512 =
+            CursorToken::decode_watermark(&page_512.watermark, CursorScope::All, None).unwrap();
+
+        let mut jobs_513 = jobs_512;
+        jobs_513.push(mk_job(MAX_SHARD_ENTRIES as u16, 1, 1, JobState::Running));
+        assert!(
+            paginate_jobs(
+                jobs_513.clone(),
+                CursorScope::All,
+                None,
+                PageMode::FirstBackward,
+                10,
+            )
+            .is_err()
+        );
+        assert!(
+            paginate_jobs(
+                jobs_513,
+                CursorScope::All,
+                None,
+                PageMode::Forward(wm_512),
+                10,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_limit_clamps_overflow_and_rejects_invalid() {
+        assert_eq!(parse_limit("1"), Ok(1));
+        assert_eq!(parse_limit("500"), Ok(MAX_PAGE_LIMIT));
+        assert_eq!(parse_limit("501"), Ok(MAX_PAGE_LIMIT));
+        // Numbers above u64::MAX clamp cleanly without panicking.
+        assert_eq!(parse_limit("18446744073709551616"), Ok(MAX_PAGE_LIMIT));
+        assert_eq!(parse_limit(&"9".repeat(100)), Ok(MAX_PAGE_LIMIT));
+
+        for bad in ["", "0", "00000000000000000000000000", "-1", "12a", " 5"] {
+            assert!(parse_limit(bad).is_err(), "expected error for {bad:?}");
         }
     }
 
@@ -611,17 +628,8 @@ mod tests {
         assert!(CursorToken::decode("A").is_err());
         assert!(CursorToken::decode("AAAAA").is_err());
 
-        // Build a valid minimal admin watermark token (0 shards): [1, 0, 0, 0, 0, 0, 0, 0]
-        let valid_raw = vec![
-            TOKEN_VERSION,
-            KIND_WATERMARK,
-            STATE_NONE,
-            SCOPE_ALL,
-            0,
-            0,
-            0,
-            0,
-        ];
+        // Minimal admin watermark token (0 shards): [1, 0, 0, 0, 0, 0]
+        let valid_raw = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL, 0, 0];
         let valid_enc = base64url::encode(&valid_raw);
         assert!(CursorToken::decode(&valid_enc).is_ok());
 
@@ -657,7 +665,7 @@ mod tests {
         assert!(CursorToken::decode(&base64url::encode(&trunc_pos)).is_err());
 
         let mut trunc_entries = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
-        trunc_entries.extend_from_slice(&2u32.to_le_bytes());
+        trunc_entries.extend_from_slice(&2u16.to_le_bytes());
         trunc_entries.extend_from_slice(&[0; 10]); // only 1 entry instead of 2
         assert!(CursorToken::decode(&base64url::encode(&trunc_entries)).is_err());
 
@@ -666,14 +674,14 @@ mod tests {
         trailing.push(0);
         assert!(CursorToken::decode(&base64url::encode(&trailing)).is_err());
 
-        // More shard entries than u16::MAX (65536)
+        // More shard entries than MAX_SHARD_ENTRIES (513)
         let mut too_many_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
-        too_many_shards.extend_from_slice(&(u32::from(u16::MAX) + 1).to_le_bytes());
+        too_many_shards.extend_from_slice(&((MAX_SHARD_ENTRIES + 1) as u16).to_le_bytes());
         assert!(CursorToken::decode(&base64url::encode(&too_many_shards)).is_err());
 
         // Unsorted / duplicate shard entries
         let mut dup_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
-        dup_shards.extend_from_slice(&2u32.to_le_bytes());
+        dup_shards.extend_from_slice(&2u16.to_le_bytes());
         dup_shards.extend_from_slice(&1u16.to_le_bytes());
         dup_shards.extend_from_slice(&10u64.to_le_bytes());
         dup_shards.extend_from_slice(&1u16.to_le_bytes());
@@ -681,7 +689,7 @@ mod tests {
         assert!(CursorToken::decode(&base64url::encode(&dup_shards)).is_err());
 
         let mut unsorted_shards = vec![TOKEN_VERSION, KIND_WATERMARK, STATE_NONE, SCOPE_ALL];
-        unsorted_shards.extend_from_slice(&2u32.to_le_bytes());
+        unsorted_shards.extend_from_slice(&2u16.to_le_bytes());
         unsorted_shards.extend_from_slice(&2u16.to_le_bytes());
         unsorted_shards.extend_from_slice(&10u64.to_le_bytes());
         unsorted_shards.extend_from_slice(&1u16.to_le_bytes());
@@ -702,14 +710,16 @@ mod tests {
             position: Some(JobId::new(0, 3)),
             watermark: vec![(0, 5)],
         }
-        .encode();
+        .encode()
+        .unwrap();
         let wm_tok = CursorToken {
             scope: CursorScope::Tenant(7),
             state_filter: Some(JobState::Running),
             position: None,
             watermark: vec![(0, 5)],
         }
-        .encode();
+        .encode()
+        .unwrap();
 
         assert!(
             CursorToken::decode_watermark(&bw_tok, CursorScope::Tenant(7), Some(JobState::Running))
@@ -762,13 +772,15 @@ mod tests {
                 None,
                 PageMode::FirstBackward,
                 page_size,
-            );
+            )
+            .unwrap();
             let walk_watermark = first.watermark.clone();
             let mut walked: Vec<JobId> = Vec::new();
             let mut walked_set: BTreeSet<JobId> = BTreeSet::new();
 
             let mut page = first;
             loop {
+                assert_eq!(page.watermark, walk_watermark);
                 assert!(page.items.len() <= page_size);
                 for item in &page.items {
                     assert!(
@@ -828,7 +840,8 @@ mod tests {
                     None,
                     PageMode::Backward(decoded),
                     page_size,
-                );
+                )
+                .unwrap();
             }
 
             // Every job present at the watermark and never removed appears exactly once.
@@ -859,7 +872,8 @@ mod tests {
                     None,
                     PageMode::Forward(decoded_wm),
                     page_size,
-                );
+                )
+                .unwrap();
                 assert_eq!(fwd.next_cursor, NextCursor::Omitted);
                 assert!(fwd.items.len() <= page_size);
                 if fwd.items.is_empty() {
@@ -907,6 +921,207 @@ mod tests {
     }
 
     #[test]
+    fn skewed_shards_forward_churn_no_skip_no_repeat_exact_union() {
+        let seeds = [
+            0x1234_5678_9abc_def1u64,
+            0x9e37_79b9_7f4a_7c15,
+            0xdead_beef_cafe_babe,
+            0x0fed_cba9_8765_4321,
+            0x55aa_55aa_33cc_33cc,
+            0x7777_1111_9999_3333,
+        ];
+        let limits = [1usize, 2, 3, 5];
+
+        for &seed in &seeds {
+            let mut rng = XorShift64(seed);
+            for &limit in &limits {
+                // Shard 0 far ahead (seq 1000..), shard 1 low (seq 1..=2), shard 2 empty at watermark.
+                let mut next_seq = [1000u64, 1, 1];
+                let mut live: BTreeMap<JobId, JobSummary> = BTreeMap::new();
+                for _ in 0..8 {
+                    let seq = next_seq[0];
+                    next_seq[0] += 1;
+                    let job = mk_job(0, seq, 1, JobState::Running);
+                    live.insert(job.job_id, job);
+                }
+                for _ in 0..2 {
+                    let seq = next_seq[1];
+                    next_seq[1] += 1;
+                    let job = mk_job(1, seq, 1, JobState::Running);
+                    live.insert(job.job_id, job);
+                }
+
+                let at_watermark: BTreeSet<JobId> = live.keys().copied().collect();
+                let mut created_after: BTreeSet<JobId> = BTreeSet::new();
+                let mut removed: BTreeSet<JobId> = BTreeSet::new();
+
+                // Complete backward walk first to establish the watermark.
+                let first = paginate_jobs(
+                    live.values().cloned().collect(),
+                    CursorScope::All,
+                    None,
+                    PageMode::FirstBackward,
+                    limit,
+                )
+                .unwrap();
+                let walk_wm = first.watermark.clone();
+
+                // Burst shard 0 well past `limit` right after the watermark is established.
+                let shard0_burst_start = next_seq[0];
+                for _ in 0..(limit * 3 + 2) {
+                    let seq = next_seq[0];
+                    next_seq[0] += 1;
+                    let job = mk_job(0, seq, 1, JobState::Pending);
+                    let id = job.job_id;
+                    live.insert(id, job);
+                    created_after.insert(id);
+                }
+
+                let mut walked_set: BTreeSet<JobId> = BTreeSet::new();
+                let mut page = first;
+                loop {
+                    assert_eq!(page.watermark, walk_wm);
+                    for item in &page.items {
+                        assert!(!created_after.contains(&item.job_id));
+                        assert!(walked_set.insert(item.job_id));
+                    }
+                    let next_tok = match page.next_cursor {
+                        NextCursor::More(t) => t,
+                        NextCursor::Done => break,
+                        NextCursor::Omitted => panic!("backward walk must include next_cursor"),
+                    };
+                    let decoded =
+                        CursorToken::decode_backward(&next_tok, CursorScope::All, None).unwrap();
+                    page = paginate_jobs(
+                        live.values().cloned().collect(),
+                        CursorScope::All,
+                        None,
+                        PageMode::Backward(decoded),
+                        limit,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(walked_set, at_watermark);
+
+                // Forward reads with concurrent churn between reads: shard 0 advances first
+                // past `shard0_burst_start`, then smaller-sequence jobs arrive on shards 1 & 2
+                // and some live jobs are removed between forward reads.
+                let mut cur_wm = walk_wm;
+                let mut forward_set: BTreeSet<JobId> = BTreeSet::new();
+                let mut saw_high_shard0 = false;
+                let mut saw_lagging_after_high = false;
+                let mut churn_rounds_left = 6usize;
+
+                loop {
+                    let decoded_wm =
+                        CursorToken::decode_watermark(&cur_wm, CursorScope::All, None).unwrap();
+                    let fwd = paginate_jobs(
+                        live.values().cloned().collect(),
+                        CursorScope::All,
+                        None,
+                        PageMode::Forward(decoded_wm),
+                        limit,
+                    )
+                    .unwrap();
+                    assert_eq!(fwd.next_cursor, NextCursor::Omitted);
+                    assert!(fwd.items.len() <= limit);
+                    for w in fwd.items.windows(2) {
+                        assert!(order_key(w[0].job_id) < order_key(w[1].job_id));
+                    }
+                    for item in &fwd.items {
+                        assert!(
+                            created_after.contains(&item.job_id),
+                            "pre-watermark job returned in forward read: {:?}",
+                            item.job_id
+                        );
+                        assert!(
+                            forward_set.insert(item.job_id),
+                            "duplicate job in forward read (seed={seed:#x}, limit={limit}): {:?}",
+                            item.job_id
+                        );
+                        if item.job_id.shard == 0 && item.job_id.sequence >= shard0_burst_start {
+                            saw_high_shard0 = true;
+                        }
+                        if saw_high_shard0
+                            && (item.job_id.shard == 1 || item.job_id.shard == 2)
+                            && item.job_id.sequence < shard0_burst_start
+                        {
+                            saw_lagging_after_high = true;
+                        }
+                    }
+
+                    if fwd.items.is_empty() && churn_rounds_left == 0 {
+                        assert_eq!(fwd.watermark, cur_wm);
+                        break;
+                    }
+                    cur_wm = fwd.watermark;
+
+                    if churn_rounds_left > 0 {
+                        churn_rounds_left -= 1;
+                        // Create smaller-sequence jobs on lagging shards 1 and 2, plus occasional shard 0.
+                        for shard in [1u16, 2u16] {
+                            let count = 1 + rng.next_range(2);
+                            for _ in 0..count {
+                                let seq = next_seq[shard as usize];
+                                next_seq[shard as usize] += 1;
+                                let job = mk_job(shard, seq, 1, JobState::Pending);
+                                let id = job.job_id;
+                                live.insert(id, job);
+                                created_after.insert(id);
+                            }
+                        }
+                        if rng.next_range(2) == 0 {
+                            let seq = next_seq[0];
+                            next_seq[0] += 1;
+                            let job = mk_job(0, seq, 1, JobState::Pending);
+                            let id = job.job_id;
+                            live.insert(id, job);
+                            created_after.insert(id);
+                        }
+                        // Remove a random live job (may be pre-watermark, already read, or unread).
+                        if !live.is_empty() {
+                            let keys: Vec<JobId> = live.keys().copied().collect();
+                            let victim = keys[rng.next_range(keys.len())];
+                            if live.remove(&victim).is_some() {
+                                removed.insert(victim);
+                            }
+                        }
+                    }
+                }
+
+                assert!(saw_high_shard0);
+                assert!(
+                    saw_lagging_after_high,
+                    "expected small-sequence shard 1/2 job after high-sequence shard 0 read"
+                );
+                assert!(walked_set.is_disjoint(&forward_set));
+
+                // No surviving post-watermark job was skipped.
+                for &id in &created_after {
+                    if !removed.contains(&id) {
+                        assert!(
+                            forward_set.contains(&id),
+                            "surviving job skipped (seed={seed:#x}, limit={limit}): {id:?}"
+                        );
+                    }
+                }
+
+                // Exact union of surviving walked and forward jobs equals the full live set.
+                let walked_surviving: BTreeSet<JobId> =
+                    walked_set.difference(&removed).copied().collect();
+                let forward_surviving: BTreeSet<JobId> =
+                    forward_set.difference(&removed).copied().collect();
+                let union: BTreeSet<JobId> = walked_surviving
+                    .union(&forward_surviving)
+                    .copied()
+                    .collect();
+                let full_live: BTreeSet<JobId> = live.keys().copied().collect();
+                assert_eq!(union, full_live);
+            }
+        }
+    }
+
+    #[test]
     fn forward_read_union_without_deletions_equals_full_set() {
         let mut live: Vec<JobSummary> = Vec::new();
         for seq in 1..=6u64 {
@@ -923,11 +1138,13 @@ mod tests {
             None,
             PageMode::FirstBackward,
             4,
-        );
+        )
+        .unwrap();
         let walk_wm = first.watermark.clone();
         let mut page = first;
         let mut extra_seq = 7u64;
         loop {
+            assert_eq!(page.watermark, walk_wm);
             for item in &page.items {
                 assert!(walked.insert(item.job_id));
             }
@@ -948,7 +1165,8 @@ mod tests {
                 None,
                 PageMode::Backward(decoded),
                 4,
-            );
+            )
+            .unwrap();
         }
 
         // Forward reads with page size 3 until empty.
@@ -963,7 +1181,8 @@ mod tests {
                 None,
                 PageMode::Forward(decoded_wm),
                 3,
-            );
+            )
+            .unwrap();
             if fwd.items.is_empty() {
                 assert_eq!(fwd.watermark, cur_wm);
                 break;

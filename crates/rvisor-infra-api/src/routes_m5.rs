@@ -92,6 +92,10 @@ pub(crate) fn dispatch_frontend(
 
 /// List sandboxes on the read-only frontend surface, with optional cursor/watermark pagination.
 ///
+/// Without `limit`, `cursor`, or `after`, returns the legacy envelope (`sandboxes` and `summary`);
+/// an optional `state` parameter still filters `sandboxes` and `summary` counts only the filtered
+/// set.
+///
 /// A job is listed by its state when its page is read. With a `state` filter a job that changes
 /// state mid-walk may be missed or repeated; only the unfiltered walk is exact.
 fn handle_frontend_list_sandboxes(
@@ -183,15 +187,15 @@ fn handle_frontend_list_sandboxes(
     let mode = if let Some(raw) = cursor_param {
         match CursorToken::decode_backward(raw, scope, state_filter) {
             Ok(tok) => PageMode::Backward(tok),
-            Err(err) => {
-                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", &err.0);
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
             }
         }
     } else if let Some(raw) = after_param {
         match CursorToken::decode_watermark(raw, scope, state_filter) {
             Ok(tok) => PageMode::Forward(tok),
-            Err(err) => {
-                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", &err.0);
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_cursor", msg);
             }
         }
     } else {
@@ -206,7 +210,18 @@ fn handle_frontend_list_sandboxes(
         jobs.retain(|j| j.tenant_id == tid);
     }
 
-    let page = paginate_jobs(jobs, scope, state_filter, mode, limit);
+    let page = match paginate_jobs(jobs, scope, state_filter, mode, limit) {
+        Ok(page) => page,
+        Err(msg) => {
+            return HttpResponse::error(
+                true,
+                503,
+                "Service Unavailable",
+                "cursor_unavailable",
+                msg,
+            );
+        }
+    };
     let items: Vec<JsonValue> = page.items.iter().map(frontend_sandbox_to_json).collect();
 
     let mut obj = JsonObject::new();
