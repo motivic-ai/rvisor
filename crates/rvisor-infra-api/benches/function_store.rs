@@ -7,8 +7,12 @@
 //!
 //! Measures end-to-end HTTP/1.1 keep-alive latency (p50, p95, p99, mean) over 1,000 operations
 //! (after 100 warmup ops) for:
-//! - `PATCH /v1/functions/<name>` (read + encode + durable CAS write)
+//! - `PATCH /v1/functions/<name>` (read + encode + 1 durable CAS write)
 //! - `POST /v1/internal/functions/scale` no-op (fresh linearizable read + log check, no CAS write)
+//! - `POST /v1/internal/functions/scale` `1 -> 2` (2 durable CAS writes: persist `pending_slots`
+//!   intent, create job on log, record tracked replica)
+//! - `POST /v1/internal/functions/scale` `2 -> 1` (2 durable CAS writes: mark victim `stopping`,
+//!   terminate job on log, record `terminate_delivered`)
 //!
 //! Run with:
 //! ```sh
@@ -362,6 +366,42 @@ fn bench_backing(label: &str, data_addrs: Vec<String>) {
     }
     let scale_stats = summarize(scale_ns);
 
+    // 3. Benchmark POST /v1/internal/functions/scale from n=1 to n+1=2 and back to n=1.
+    // Under the intent-in-entry rule, each scale-up performs two durable CAS writes (reserve
+    // pending slot, then attach created job) and each scale-down performs two durable CAS writes
+    // (mark victim stopping, then record terminate_delivered).
+    let scale_one_body = r#"{"tenant_id":0,"name":"bench-fn","revision":1,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1700000000200}}"#;
+    let scale_two_body = r#"{"tenant_id":0,"name":"bench-fn","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1700000000300}}"#;
+    let s = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
+    assert_eq!(s, 200, "{label}: seed scale 0->1 failed");
+
+    for i in 0..WARMUP_OPS {
+        let s_up = cli.request("POST", "/v1/internal/functions/scale", scale_two_body);
+        assert_eq!(s_up, 200, "{label}: warmup scale 1->2 failed at iter {i}");
+        let s_down = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
+        assert_eq!(s_down, 200, "{label}: warmup scale 2->1 failed at iter {i}");
+    }
+    let mut scale_up_ns = Vec::with_capacity(MEASURED_OPS);
+    let mut scale_down_ns = Vec::with_capacity(MEASURED_OPS);
+    for i in 0..MEASURED_OPS {
+        let t0 = Instant::now();
+        let s_up = cli.request("POST", "/v1/internal/functions/scale", scale_two_body);
+        let elapsed_up = t0.elapsed().as_nanos() as u64;
+        assert_eq!(s_up, 200, "{label}: measured scale 1->2 failed at iter {i}");
+        scale_up_ns.push(elapsed_up);
+
+        let t1 = Instant::now();
+        let s_down = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
+        let elapsed_down = t1.elapsed().as_nanos() as u64;
+        assert_eq!(
+            s_down, 200,
+            "{label}: measured scale 2->1 failed at iter {i}"
+        );
+        scale_down_ns.push(elapsed_down);
+    }
+    let scale_up_stats = summarize(scale_up_ns);
+    let scale_down_stats = summarize(scale_down_ns);
+
     println!(
         "{label:<16} patch        n={MEASURED_OPS}: p50 {:>8.1} us, p95 {:>8.1} us, p99 {:>8.1} us, mean {:>8.1} us",
         patch_stats.p50_us, patch_stats.p95_us, patch_stats.p99_us, patch_stats.mean_us
@@ -369,6 +409,17 @@ fn bench_backing(label: &str, data_addrs: Vec<String>) {
     println!(
         "{label:<16} scale(noop)  n={MEASURED_OPS}: p50 {:>8.1} us, p95 {:>8.1} us, p99 {:>8.1} us, mean {:>8.1} us",
         scale_stats.p50_us, scale_stats.p95_us, scale_stats.p99_us, scale_stats.mean_us
+    );
+    println!(
+        "{label:<16} scale(1->2)  n={MEASURED_OPS}: p50 {:>8.1} us, p95 {:>8.1} us, p99 {:>8.1} us, mean {:>8.1} us",
+        scale_up_stats.p50_us, scale_up_stats.p95_us, scale_up_stats.p99_us, scale_up_stats.mean_us
+    );
+    println!(
+        "{label:<16} scale(2->1)  n={MEASURED_OPS}: p50 {:>8.1} us, p95 {:>8.1} us, p99 {:>8.1} us, mean {:>8.1} us",
+        scale_down_stats.p50_us,
+        scale_down_stats.p95_us,
+        scale_down_stats.p99_us,
+        scale_down_stats.mean_us
     );
 
     drop(cli);
