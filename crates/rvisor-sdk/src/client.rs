@@ -1653,6 +1653,29 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
                 next_revision,
             })
         }
+        409 if error_code.as_deref() == Some("tunnel_conflict") => {
+            let current = extract_tunnel_conflict_current(&raw_body)?;
+            Err(Error::TunnelConflict {
+                path: path.to_owned(),
+                message,
+                current,
+            })
+        }
+        status
+            if (400..500).contains(&status)
+                && (matches!(
+                    error_code.as_deref(),
+                    Some("too_many_tunnels" | "tunnel_limit_exceeded" | "tunnel_limit")
+                ) || (error_code.as_deref() == Some("quota_exceeded")
+                    && path.contains("/tunnels/"))) =>
+        {
+            Err(Error::TunnelLimit {
+                path: path.to_owned(),
+                status,
+                error: error_code.unwrap_or_else(|| "tunnel_limit_exceeded".into()),
+                message,
+            })
+        }
         501 => Err(Error::NotImplemented {
             path: path.to_owned(),
             message,
@@ -1664,6 +1687,22 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
             body: raw_body,
         }),
     }
+}
+
+fn extract_tunnel_conflict_current(body: &str) -> Result<crate::tunnels::TunnelCurrent> {
+    if !body.starts_with('{') {
+        return Err(Error::Protocol(
+            "HTTP 409 tunnel_conflict response missing JSON body with `current`".into(),
+        ));
+    }
+    let val = parse_json(body)?;
+    let obj = val.as_object().ok_or_else(|| {
+        Error::Protocol("HTTP 409 tunnel_conflict response must be a JSON object".into())
+    })?;
+    let raw_current = obj.get("current").ok_or_else(|| {
+        Error::Protocol("HTTP 409 tunnel_conflict response missing `current` object".into())
+    })?;
+    crate::tunnels::TunnelCurrent::from_json_value(raw_current)
 }
 
 fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {
@@ -1688,6 +1727,7 @@ fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {
             .next()
             .is_none_or(|c| !c.is_alphanumeric() && c != '_');
         if end > 0
+            && end <= 20
             && at_boundary
             && let Ok(n) = rest[..end].parse::<u64>()
             && n >= 1

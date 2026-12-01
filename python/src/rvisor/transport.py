@@ -243,6 +243,7 @@ class HttpTransport:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         idempotent: bool | None = None,
+        retry_on_fresh: bool = False,
     ) -> RawHttpResponse:
         """Perform an HTTP/1.1 request with safe pooled-socket recovery."""
         method_up = method.strip().upper()
@@ -265,11 +266,15 @@ class HttpTransport:
         req_headers.update(caller_headers)
 
         can_retry = (
-            idempotent
-            if idempotent is not None
+            True
+            if retry_on_fresh
             else (
-                method_up in _IDEMPOTENT_METHODS
-                or "idempotency-key" in lower_caller_keys
+                idempotent
+                if idempotent is not None
+                else (
+                    method_up in _IDEMPOTENT_METHODS
+                    or "idempotency-key" in lower_caller_keys
+                )
             )
         )
         max_attempts = 2 if can_retry else 1
@@ -287,7 +292,9 @@ class HttpTransport:
             except (OSError, http.client.HTTPException) as exc:
                 raise TransportError(f"failed to connect to {self.base_url}: {exc}") from exc
 
-            # Phase 1: send request & read response headers (retryable only on reused socket + idempotent).
+            # Phase 1: send request & read response headers.
+            # Retry once on a fresh socket for reused+idempotent requests, or on any lost
+            # response when `retry_on_fresh=True` (end-to-end idempotent routes like tunnels).
             try:
                 if conn.sock is not None:
                     conn.sock.settimeout(req_timeout)
@@ -296,13 +303,15 @@ class HttpTransport:
             except (
                 http.client.RemoteDisconnected,
                 http.client.CannotSendRequest,
+                http.client.BadStatusLine,
                 ConnectionResetError,
                 BrokenPipeError,
                 ConnectionAbortedError,
+                EOFError,
             ) as exc:
                 conn.close()
                 last_exc = exc
-                if reused and can_retry and attempt == 0:
+                if (reused or retry_on_fresh) and can_retry and attempt == 0:
                     continue
                 raise TransportError(
                     f"HTTP {method_up} {target} failed on {self.base_url}: {exc}"
@@ -316,7 +325,8 @@ class HttpTransport:
                 conn.close()
                 raise
 
-            # Phase 2: response headers received — NEVER retry after this point.
+            # Phase 2: response headers received — never retry ordinary calls; retry once only
+            # when `retry_on_fresh=True` and the socket drops mid-body.
             try:
                 raw_body = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -335,6 +345,21 @@ class HttpTransport:
                     headers=resp_headers,
                     body=raw_body,
                 )
+            except (
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+                EOFError,
+            ) as exc:
+                conn.close()
+                last_exc = exc
+                if retry_on_fresh and attempt == 0:
+                    continue
+                raise TransportError(
+                    f"HTTP {method_up} {target} body read failed on {self.base_url}: {exc}"
+                ) from exc
             except (OSError, http.client.HTTPException) as exc:
                 conn.close()
                 raise TransportError(

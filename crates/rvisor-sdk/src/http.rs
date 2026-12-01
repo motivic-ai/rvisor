@@ -284,6 +284,72 @@ impl HttpTransport {
         }
     }
 
+    /// Send an end-to-end idempotent request that retries once on a fresh connection
+    /// whenever the response is lost — whether attempt 0 used a pooled keep-alive socket
+    /// or a fresh connection.
+    pub(crate) fn request_retry_lost_response(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        if path_and_query
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(Error::InvalidInput(
+                "request path contains invalid control characters".into(),
+            ));
+        }
+        for &(k, v) in extra_headers {
+            if k.bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b':' || b == 0)
+                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                return Err(Error::InvalidInput(
+                    "request header contains invalid characters".into(),
+                ));
+            }
+        }
+
+        let target = self.base_url.join_path(path_and_query);
+        let connection = if self.keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        };
+        let req_bytes = self.build_request_bytes(method, &target, extra_headers, body, connection);
+
+        let first = if self.keep_alive {
+            match self.take_pooled(false) {
+                Some(pooled) => pooled,
+                None => self.connect_fresh()?,
+            }
+        } else {
+            self.connect_fresh()?
+        };
+
+        match self.exchange(first, method, &req_bytes, true) {
+            Ok(resp) => return Ok(resp),
+            Err(ExchangeError::RetryableStale) => {}
+            Err(ExchangeError::Fatal(Error::Transport(ref err))) if is_stale_socket_err(err) => {}
+            Err(ExchangeError::Fatal(Error::Protocol(ref msg)))
+                if msg.starts_with("unexpected EOF") || msg.starts_with("truncated ") => {}
+            Err(ExchangeError::Fatal(err)) => return Err(err),
+        }
+
+        let fresh = self.connect_fresh()?;
+        match self.exchange(fresh, method, &req_bytes, false) {
+            Ok(resp) => Ok(resp),
+            Err(ExchangeError::RetryableStale) => Err(Error::Transport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed connection before sending response",
+            ))),
+            Err(ExchangeError::Fatal(err)) => Err(err),
+        }
+    }
+
     /// `GET` asking to switch to `protocol`, on a fresh connection that never joins the pool.
     /// Returns the connection after a `101`, or the server's ordinary answer.
     pub(crate) fn upgrade(

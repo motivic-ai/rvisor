@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .types import TunnelCurrent
+
 
 class RvisorError(Exception):
     """Base exception for all rvisor SDK errors."""
@@ -56,6 +61,144 @@ class RevisionConflictError(ApiError):
     ) -> None:
         self.next_revision = next_revision
         super().__init__(status, message, code=code, body=body)
+
+
+class TunnelConflictError(ApiError):
+    """HTTP 409 tunnel exposure conflict error (`error == 'tunnel_conflict'`)."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        current: TunnelCurrent,
+        code: str | None = "tunnel_conflict",
+        body: str | None = None,
+    ) -> None:
+        self.current = current
+        super().__init__(status, message, code=code, body=body)
+
+
+class TunnelLimitError(ApiError):
+    """Per-sandbox tunnel limit exceeded (at most 16 tunnels per sandbox)."""
+
+
+class TunnelGoneError(RvisorError):
+    """A tunnel handle refers to a tunnel that no longer exists or was replaced."""
+
+    def __init__(
+        self,
+        job_id: str,
+        port: int,
+        tunnel_id: str,
+        message: str = "",
+        *,
+        replaced_by: str | None = None,
+    ) -> None:
+        self.job_id = job_id
+        self.port = port
+        self.tunnel_id = tunnel_id
+        self.replaced_by = replaced_by
+        if not message:
+            if replaced_by is not None:
+                message = (
+                    f"tunnel {tunnel_id} on {job_id}:{port} was replaced by {replaced_by}"
+                )
+            else:
+                message = f"tunnel {tunnel_id} on {job_id}:{port} is no longer live"
+        self.message = message
+        super().__init__(message)
+
+
+class TunnelConflictError(ApiError):
+    """HTTP 409 exposure conflict (`error: "tunnel_conflict"`) carrying `.current`."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        current: TunnelCurrent,
+        code: str | None = "tunnel_conflict",
+        body: str | None = None,
+    ) -> None:
+        self.current = current
+        super().__init__(status, message, code=code, body=body)
+
+
+class TunnelLimitError(ApiError):
+    """Per-sandbox tunnel limit exceeded (at most 16 tunnels per sandbox)."""
+
+
+class TunnelGoneError(RvisorError):
+    """Tunnel no longer exists on its sandbox port or was replaced by another tunnel ID."""
+
+    def __init__(
+        self,
+        job_id: str,
+        port: int,
+        tunnel_id: str,
+        message: str = "",
+        *,
+        replaced_by: str | None = None,
+    ) -> None:
+        self.job_id = job_id
+        self.port = port
+        self.tunnel_id = tunnel_id
+        self.replaced_by = replaced_by
+        if not message:
+            if replaced_by is not None:
+                message = (
+                    f"tunnel {tunnel_id} on {job_id}:{port} was replaced by {replaced_by}"
+                )
+            else:
+                message = f"tunnel {tunnel_id} on {job_id}:{port} is no longer live"
+        self.message = message
+        super().__init__(message)
+
+
+class TunnelConflictError(ApiError):
+    """HTTP 409 tunnel exposure conflict (`error: "tunnel_conflict"`)."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        current: TunnelCurrent,
+        code: str | None = "tunnel_conflict",
+        body: str | None = None,
+    ) -> None:
+        self.current = current
+        super().__init__(status, message, code=code, body=body)
+
+
+class TunnelLimitError(ApiError):
+    """Per-sandbox tunnel limit exceeded (at most 16 tunnels per sandbox)."""
+
+
+class TunnelGoneError(RvisorError):
+    """Tunnel no longer exists on its sandbox port or was replaced by another tunnel ID."""
+
+    def __init__(
+        self,
+        job_id: str,
+        port: int,
+        tunnel_id: str,
+        message: str = "",
+        *,
+        replaced_by: str | None = None,
+    ) -> None:
+        self.job_id = job_id
+        self.port = port
+        self.tunnel_id = tunnel_id
+        self.replaced_by = replaced_by
+        self.message = message or (
+            f"tunnel {tunnel_id} on {job_id}:{port} was replaced by {replaced_by}"
+            if replaced_by is not None
+            else f"tunnel {tunnel_id} on {job_id}:{port} is gone"
+        )
+        super().__init__(self.message)
 
 
 class UnsupportedOperationError(ApiError):

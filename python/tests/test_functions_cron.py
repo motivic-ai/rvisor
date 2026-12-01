@@ -903,7 +903,7 @@ class FunctionsCronSdkTests(unittest.TestCase):
         self.assertEqual(parse(None, "expected new revision 9, but next revision is 2"), 2)
         self.assertEqual(parse(None, "next revision is 42."), 42)
         self.assertEqual(parse(None, f"next revision is {u64_max}"), u64_max)
-        # Reject Unicode digits, non-boundary suffixes, zero, and u64 overflow.
+        # Reject Unicode digits, non-boundary suffixes, zero, u64 overflow, and >20-digit runs.
         for bad_msg in (
             "next revision is ²",
             "next revision is 3²",
@@ -911,11 +911,103 @@ class FunctionsCronSdkTests(unittest.TestCase):
             "next revision is 3_0",
             "next revision is 0",
             f"next revision is {u64_max + 1}",
+            "next revision is " + ("0" * 20) + "2",
+            "next revision is " + ("9" * 5000),
             "patch does not create a new revision",
         ):
-            self.assertIsNone(parse(None, bad_msg), f"expected None for {bad_msg!r}")
+            self.assertIsNone(parse(None, bad_msg), f"expected None for {bad_msg[:48]!r}")
         self.assertIsNone(parse({"next_revision": u64_max + 1}, ""))
         self.assertIsNone(parse({"next_revision": True}, ""))
+
+    def test_public_and_internal_function_pool_required_fields_enforced(self) -> None:
+        base_pool: dict[str, Any] = {
+            "name": "infer",
+            "tenant_id": 1,
+            "revision": 1,
+            "image": "registry.local/infer:v1",
+            "queue_object_id": 77,
+            "shape_class": 0,
+            "cpu_millis": 1000,
+            "memory_mib": 512,
+            "tier": "spot",
+            "runtime": "rvisor",
+            "target_concurrency": 2,
+            "max_concurrency": 4,
+            "min_replicas": 0,
+            "max_replicas": 8,
+            "buffer_replicas": 0,
+            "scaleup_window_ms": 0,
+            "scaledown_window_ms": 60000,
+            "stale_after_ms": 10000,
+            "created_at_unix_ms": 1700000000000,
+            "updated_at_unix_ms": 1700000000000,
+        }
+        rev_entry = {
+            "revision": 1,
+            "queue_object_id": 77,
+            "image": "registry.local/infer:v1",
+            "created_at_unix_ms": 1700000000000,
+            "current": True,
+        }
+        missing_next = dict(base_pool, revisions=[rev_entry])
+        missing_revs = dict(base_pool, next_revision=2)
+        missing_current = dict(base_pool)
+
+        current_payload: dict[str, Any] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _reply(self, status: int = 200) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                raw = json.dumps(current_payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self._reply(200)
+
+            def do_POST(self) -> None:
+                self._reply(201 if self.path == "/v1/functions" else 200)
+
+            def do_PATCH(self) -> None:
+                self._reply(200)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        client = Client(url=f"http://127.0.0.1:{srv.server_address[1]}")
+        try:
+            for bad_public in (missing_next, missing_revs):
+                current_payload = bad_public
+                with self.assertRaises(ValueError):
+                    client.create_function("infer", 77, image="registry.local/infer:v1")
+                with self.assertRaises(ValueError):
+                    client.get_function("infer")
+                with self.assertRaises(ValueError):
+                    client.update_function("infer", min_replicas=1)
+                with self.assertRaises(ValueError):
+                    client.rollback_function("infer", 1)
+                current_payload = {"functions": [bad_public]}
+                with self.assertRaises(ValueError):
+                    client.list_functions()
+
+            current_payload = {"functions": [missing_current]}
+            with self.assertRaises(ValueError):
+                client.list_internal_functions()
+        finally:
+            client.close()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5.0)
 
     def test_mock_functions_revisions_status_rollback_retire_scale_and_cron(self) -> None:
         with _MockFunctionsCronServer() as srv:

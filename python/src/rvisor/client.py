@@ -17,6 +17,8 @@ from .errors import (
     RevisionConflictError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
+    TunnelConflictError,
+    TunnelLimitError,
     UnsupportedOperationError,
 )
 from .rpc import ENV_RPC_URL, RpcTransport, is_rpc_url, resolve_rpc_url
@@ -40,6 +42,7 @@ from .types import (
     DeleteCronTriggerResponse,
     DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
+    DeleteTunnelResponse,
     ExecResult,
     FrontendQuotasResponse,
     FrontendSandboxResponse,
@@ -79,6 +82,10 @@ from .types import (
     TenantRecord,
     TerminateOutcome,
     TerminateResponse,
+    TunnelAuth,
+    TunnelCurrent,
+    TunnelInfo,
+    TunnelList,
     VERSION_ENDPOINT_PATH,
     VersionInfo,
     WorkerInfo,
@@ -92,6 +99,8 @@ from .types import (
     validate_path_segment,
     validate_request_id,
     validate_snapshot_manifest_digest,
+    validate_tunnel_id,
+    validate_tunnel_port,
 )
 from .workflows import WorkflowsMixin
 
@@ -294,6 +303,7 @@ class Client(WorkflowsMixin):
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         idempotent: bool | None = None,
+        retry_on_fresh: bool = False,
     ) -> RawHttpResponse:
         if self._transport is None:
             raise ConfigurationError(
@@ -313,9 +323,10 @@ class Client(WorkflowsMixin):
             ),
             timeout=timeout,
             idempotent=idempotent,
+            retry_on_fresh=retry_on_fresh,
         )
         if not (200 <= resp.status < 300):
-            self._raise_api_error(resp)
+            self._raise_api_error(resp, path=path)
         return resp
 
     @staticmethod
@@ -356,14 +367,14 @@ class Client(WorkflowsMixin):
             end = 0
             while end < len(rest) and rest[end].isascii() and rest[end].isdigit():
                 end += 1
-            if end > 0 and (end == len(rest) or not (rest[end].isalnum() or rest[end] == "_")):
+            if 0 < end <= 20 and (end == len(rest) or not (rest[end].isalnum() or rest[end] == "_")):
                 parsed = int(rest[:end])
                 if 1 <= parsed <= u64_max:
                     return parsed
         return None
 
     @classmethod
-    def _raise_api_error(cls, resp: RawHttpResponse) -> None:
+    def _raise_api_error(cls, resp: RawHttpResponse, *, path: str = "") -> None:
         raw_text = cls._decode_text(resp).strip()
         code: str | None = None
         message = raw_text or resp.reason
@@ -401,6 +412,23 @@ class Client(WorkflowsMixin):
                 body=raw_text,
                 next_revision=next_rev,
             )
+        if resp.status == 409 and code == "tunnel_conflict":
+            raw_current = payload_dict.get("current") if payload_dict is not None else None
+            if not isinstance(raw_current, Mapping):
+                raise ValueError("HTTP 409 tunnel_conflict response missing 'current' object")
+            current = TunnelCurrent.from_dict(raw_current)
+            raise TunnelConflictError(
+                resp.status,
+                message,
+                current=current,
+                code=code,
+                body=raw_text,
+            )
+        if 400 <= resp.status < 500 and (
+            code in ("too_many_tunnels", "tunnel_limit_exceeded", "tunnel_limit")
+            or (code == "quota_exceeded" and "/tunnels/" in path)
+        ):
+            raise TunnelLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
         raise ApiError(resp.status, message, code=code, body=raw_text)
@@ -2152,6 +2180,153 @@ class Client(WorkflowsMixin):
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from DELETE /v1/triggers/cron/<name>")
         return DeleteCronTriggerResponse.from_dict(parsed)
+
+    # ------------------------------------------------------------------
+    # Sandbox Tunnels (`/v1/sandboxes/<id>/tunnels*`)
+    # ------------------------------------------------------------------
+
+    def create_tunnel(
+        self,
+        job_id: str,
+        port: int,
+        *,
+        auth: str | TunnelAuth = TunnelAuth.TOKEN,
+    ) -> TunnelInfo:
+        """Get or create a tunnel on `<job_id>:<port>` (`PUT /v1/sandboxes/<id>/tunnels/<port>`)."""
+        jid = validate_job_id(job_id)
+        validated_port = validate_tunnel_port(port)
+        validated_auth = TunnelAuth.coerce(auth)
+        path = f"/v1/sandboxes/{jid}/tunnels/{validated_port}"
+        resp = self._request(
+            "PUT",
+            path,
+            json_body={"auth": validated_auth.value},
+            idempotent=True,
+            retry_on_fresh=True,
+        )
+        if resp.status not in (200, 201):
+            raise TransportError(
+                f"unexpected HTTP {resp.status} from PUT /v1/sandboxes/<id>/tunnels/<port>"
+            )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from PUT /v1/sandboxes/<id>/tunnels/<port>")
+        info = TunnelInfo.from_dict(parsed)
+        if info.port != validated_port:
+            raise ValueError(
+                f"tunnel response port {info.port} does not match requested port {validated_port}"
+            )
+        if info.auth != validated_auth:
+            raise ValueError(
+                f"tunnel response auth {info.auth.value!r} does not match requested auth {validated_auth.value!r}"
+            )
+        return info
+
+    def list_tunnels(self, job_id: str) -> TunnelList:
+        """List active tunnels for `<job_id>` (`GET /v1/sandboxes/<id>/tunnels`)."""
+        jid = validate_job_id(job_id)
+        path = f"/v1/sandboxes/{jid}/tunnels"
+        resp = self._request("GET", path, idempotent=True, retry_on_fresh=True)
+        if resp.status != 200:
+            raise TransportError(
+                f"unexpected HTTP {resp.status} from GET /v1/sandboxes/<id>/tunnels"
+            )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/sandboxes/<id>/tunnels")
+        return TunnelList.from_dict(parsed)
+
+    def get_tunnel(self, job_id: str, port: int) -> TunnelInfo:
+        """Fetch one active tunnel (`GET /v1/sandboxes/<id>/tunnels/<port>`)."""
+        jid = validate_job_id(job_id)
+        validated_port = validate_tunnel_port(port)
+        path = f"/v1/sandboxes/{jid}/tunnels/{validated_port}"
+        resp = self._request("GET", path, idempotent=True, retry_on_fresh=True)
+        if resp.status != 200:
+            raise TransportError(
+                f"unexpected HTTP {resp.status} from GET /v1/sandboxes/<id>/tunnels/<port>"
+            )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError("expected JSON object from GET /v1/sandboxes/<id>/tunnels/<port>")
+        info = TunnelInfo.from_dict(parsed)
+        if info.port != validated_port:
+            raise ValueError(
+                f"tunnel response port {info.port} does not match requested port {validated_port}"
+            )
+        return info
+
+    def delete_tunnel(
+        self,
+        job_id: str,
+        port: int,
+        *,
+        tunnel_id: str | None = None,
+    ) -> DeleteTunnelResponse:
+        """Delete a tunnel (`DELETE /v1/sandboxes/<id>/tunnels/<port>[?tunnel_id=<t>]`)."""
+        jid = validate_job_id(job_id)
+        validated_port = validate_tunnel_port(port)
+        path = f"/v1/sandboxes/{jid}/tunnels/{validated_port}"
+        if tunnel_id is not None:
+            tid = validate_tunnel_id(tunnel_id)
+            path = f"{path}?tunnel_id={tid}"
+        resp = self._request("DELETE", path, idempotent=True, retry_on_fresh=True)
+        if resp.status != 200:
+            raise TransportError(
+                f"unexpected HTTP {resp.status} from DELETE /v1/sandboxes/<id>/tunnels/<port>"
+            )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from DELETE /v1/sandboxes/<id>/tunnels/<port>"
+            )
+        return DeleteTunnelResponse.from_dict(parsed)
+
+    def rotate_tunnel(
+        self,
+        job_id: str,
+        port: int,
+        tunnel_id: str,
+        from_generation: int,
+    ) -> TunnelInfo:
+        """Rotate a tunnel's token (`POST /v1/sandboxes/<id>/tunnels/<port>/rotate`)."""
+        jid = validate_job_id(job_id)
+        validated_port = validate_tunnel_port(port)
+        tid = validate_tunnel_id(tunnel_id)
+        gen = self._validate_u64(from_generation, "from_generation", non_zero=True)
+        if gen >= 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("from_generation must be < 2^64 - 1")
+        path = f"/v1/sandboxes/{jid}/tunnels/{validated_port}/rotate"
+        resp = self._request(
+            "POST",
+            path,
+            json_body={"tunnel_id": tid, "from_generation": gen},
+            idempotent=True,
+            retry_on_fresh=True,
+        )
+        if resp.status != 200:
+            raise TransportError(
+                f"unexpected HTTP {resp.status} from POST /v1/sandboxes/<id>/tunnels/<port>/rotate"
+            )
+        parsed = self._try_parse_json(resp)
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from POST /v1/sandboxes/<id>/tunnels/<port>/rotate"
+            )
+        info = TunnelInfo.from_dict(parsed)
+        if info.port != validated_port:
+            raise ValueError(
+                f"tunnel rotate response port {info.port} does not match requested port {validated_port}"
+            )
+        if info.tunnel_id != tid:
+            raise ValueError(
+                f"tunnel rotate response tunnel_id {info.tunnel_id!r} does not match requested {tid!r}"
+            )
+        if info.generation != gen + 1:
+            raise ValueError(
+                f"tunnel rotate response generation {info.generation} expected {gen + 1}"
+            )
+        return info
 
     @classmethod
     def _parse_sandbox_response(cls, resp: RawHttpResponse) -> SandboxInfo:
