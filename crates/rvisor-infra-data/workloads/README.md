@@ -116,7 +116,8 @@ no step ever waits on another client.
     (including in `claimed_items` on ambiguous gets).
 - **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
   `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
-  drain both.
+  drain both. A consumer stays on one queue until a read there comes back
+  empty, then moves to the other.
   - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
     queue is ever delivered (or claimed) from the other.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
@@ -222,3 +223,18 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/s
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
   python3 -m data_workloads check /tmp/dw-out
 ```
+
+### Incomplete runs
+
+A drain ends when `drain_idle_rounds` reads in a row come back empty. It gives
+up when `--drain-timeout` seconds (default 20) pass without one delivered item,
+however long the whole drain takes; a final read gives up after
+`final_read_timeout_s`. Either raises `WorkloadIncomplete`.
+
+`run` then still checks every history, prints every `RESULT` line with
+`incomplete=1` on the workloads that gave up, lists them under `incomplete` in
+`summary.json` and on standard error, and exits with status `3`, whatever the
+checker found. What was left behind is not told apart from what was lost: the
+`violations` count of an incomplete workload, and a later `check` of its
+history, may report `queue_dropped_item` or `ring_dropped_append` for items
+that were only never read.

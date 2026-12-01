@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 from data_workloads.__main__ import main as cli_main
 from data_workloads.checker import check_history_files, check_history_records
@@ -64,6 +65,8 @@ from data_workloads.workloads import (
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
     WorkloadConfig,
+    WorkloadIncomplete,
+    _drain_until_idle,
     encode_item_payload,
     run_workload_threaded,
 )
@@ -2675,6 +2678,97 @@ class RingCheckerFollowupTests(unittest.TestCase):
         self.assertEqual(seek_calls, read_calls)
         self.assertGreaterEqual(read_calls, 1)
         self.assertLessEqual(read_calls, 20)
+
+
+class DrainTimeoutTests(unittest.TestCase):
+    """A drain gives up only when it stops making progress, and the CLI reports that as incomplete."""
+
+    def test_drain_outlasts_its_timeout_while_items_keep_arriving(self) -> None:
+        cfg = WorkloadConfig(drain_idle_rounds=2, drain_timeout_s=0.05)
+        left = 12
+
+        def step() -> tuple[str, int]:
+            nonlocal left
+            if left == 0:
+                return OUTCOME_OK, 0
+            left -= 1
+            time.sleep(0.01)
+            return OUTCOME_OK, 1
+
+        t0 = time.monotonic()
+        _drain_until_idle(step, cfg, "slow")
+        self.assertEqual(left, 0)
+        self.assertGreater(time.monotonic() - t0, cfg.drain_timeout_s)
+
+    def test_drain_gives_up_after_the_timeout_without_progress(self) -> None:
+        cfg = WorkloadConfig(drain_idle_rounds=2, drain_timeout_s=0.05)
+        left = 3
+
+        def step() -> tuple[str, int]:
+            nonlocal left
+            if left == 0:
+                return OUTCOME_REJECTED, 0
+            left -= 1
+            return OUTCOME_OK, 1
+
+        t0 = time.monotonic()
+        with self.assertRaises(WorkloadIncomplete):
+            _drain_until_idle(step, cfg, "stuck")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_revision_consumer_stays_on_the_queue_that_has_items(self) -> None:
+        adapter = MemoryAdapter()
+        cfg = WorkloadConfig(name_prefix="revstay", payload_bytes=24)
+        rec = InMemoryRecorder(
+            workload=WORKLOAD_QUEUE_REVISIONS, adapter=adapter.name, labels=adapter.labels()
+        )
+        prod = QueueRevisionsProducerClient(adapter, cfg, "p0", 0)
+        cons = QueueRevisionsConsumerClient(adapter, cfg, "c0", 0)
+        for _ in range(6):
+            prod.step(rec)
+        self.assertGreater(min(cons.step(rec, timeout=0.0)[1] for _ in range(6)), 0)
+        prod.select_revision(2)
+        for _ in range(3):
+            prod.step(rec)
+        self.assertEqual(cons.step(rec, timeout=0.0)[1], 0)
+        self.assertGreater(cons.step(rec, timeout=0.0)[1], 0)
+        cons.drain(rec)
+        self.assertTrue(check_history_records(rec.records)["ok"])
+
+    def test_cli_reports_an_incomplete_workload_with_its_own_exit_status(self) -> None:
+        def _give_up(workload: str, *a: object, **k: object) -> None:
+            run_workload_threaded(workload, *a, **k)  # type: ignore[arg-type]
+            if workload == WORKLOAD_QUEUE_MPMC:
+                raise WorkloadIncomplete("queue_mpmc drain made no progress for 20.0s")
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory(prefix="dw-incomplete-") as tmp,
+            mock.patch("data_workloads.__main__.run_workload_threaded", _give_up),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = cli_main(
+                ["run", "--adapter", "memory", "--workloads", "dict_rw,queue_mpmc", "--out-dir", tmp]
+            )
+            summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(rc, 3)
+        rows = {}
+        for ln in out_buf.getvalue().splitlines():
+            if ln.startswith("RESULT "):
+                kv = dict(tok.split("=", 1) for tok in ln.split()[1:])
+                rows[kv["workload"]] = kv
+        self.assertEqual(rows[WORKLOAD_DICT_RW]["incomplete"], "0")
+        self.assertEqual(rows[WORKLOAD_QUEUE_MPMC]["incomplete"], "1")
+        self.assertEqual(list(summary["incomplete"]), [WORKLOAD_QUEUE_MPMC])
+        self.assertIn("incomplete: queue_mpmc: queue_mpmc drain made no progress", err_buf.getvalue())
+        self.assertNotIn("Traceback", err_buf.getvalue())
+
+    def test_cli_refuses_a_non_positive_drain_timeout(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+            rc = cli_main(["run", "--adapter", "memory", "--drain-timeout", "0"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--drain-timeout", err_buf.getvalue())
 
 
 if __name__ == "__main__":

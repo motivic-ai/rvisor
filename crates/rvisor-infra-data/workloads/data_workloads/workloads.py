@@ -70,6 +70,13 @@ WORKLOAD_CAPABILITIES: dict[str, frozenset[str]] = {
 }
 
 
+class WorkloadIncomplete(TimeoutError):
+    """A drain or final read gave up, so the history is not checkable for lost writes."""
+
+
+_DRAIN_RETRY = "retry"
+
+
 @dataclass(frozen=True)
 class WorkloadConfig:
     """Configuration shared across workload clients."""
@@ -278,18 +285,26 @@ def _drain_until_idle(
     idle_sleep_s: float = 0.0,
     min_wait_until_fn: Callable[[], float | None] | None = None,
 ) -> None:
-    deadline = time.monotonic() + config.drain_timeout_s
+    """Step until `drain_idle_rounds` empty steps in a row.
+
+    `step_fn` returns `(OUTCOME_OK, n)`; any other outcome is retried after a backoff and is
+    neither progress nor an idle round. Gives up after `drain_timeout_s` without progress.
+    """
+    stalled_at = time.monotonic() + config.drain_timeout_s
     idle = 0
     backoff = config.retry_backoff_s
     while True:
         min_until = min_wait_until_fn() if min_wait_until_fn is not None else None
+        deadline = stalled_at
         if min_until is not None:
             deadline = max(deadline, min_until + max(5.0, config.drain_timeout_s * 0.5))
         now = time.monotonic()
         if idle >= config.drain_idle_rounds and (min_until is None or now >= min_until):
             return
         if now >= deadline:
-            raise TimeoutError(f"{label} drain timed out after {config.drain_timeout_s}s")
+            raise WorkloadIncomplete(
+                f"{label} drain made no progress for {config.drain_timeout_s}s"
+            )
         outcome, count = step_fn()
         if outcome == OUTCOME_OK:
             backoff = config.retry_backoff_s
@@ -302,6 +317,7 @@ def _drain_until_idle(
                     time.sleep(idle_sleep_s)
             else:
                 idle = 0
+                stalled_at = time.monotonic() + config.drain_timeout_s
         else:
             idle = 0
             backoff = _backoff_sleep(backoff, config, deadline)
@@ -413,7 +429,7 @@ class DictRwClient:
                 if outcome == OUTCOME_OK:
                     break
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"dict_rw final_read timed out for key {key!r}")
+                    raise WorkloadIncomplete(f"dict_rw final_read timed out for key {key!r}")
                 backoff = _backoff_sleep(backoff, self._config, deadline)
 
 
@@ -631,6 +647,7 @@ class QueueRevisionsConsumerClient:
         ]
         self._ambig_claim_state = ambig_claim_state if ambig_claim_state is not None else _AmbiguousClaimState()
         self._steps = 0
+        self._q_idx = 0
 
     def _step_q(self, recorder: Any, q_idx: int, timeout: float, intended_ns: int | None) -> tuple[str, int]:
         self._steps += 1
@@ -645,7 +662,10 @@ class QueueRevisionsConsumerClient:
         self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
     ) -> tuple[str, int]:
         eff_t = self._config.queue_get_timeout_s if timeout is None else float(timeout)
-        return self._step_q(recorder, self._steps % 2, eff_t, intended_ns)
+        outcome, count = self._step_q(recorder, self._q_idx, eff_t, intended_ns)
+        if outcome == OUTCOME_OK and count == 0:
+            self._q_idx ^= 1
+        return outcome, count
 
     def drain(self, recorder: Any) -> None:
         drain_t = max(0.05, min(0.25, self._config.queue_get_timeout_s * 2.0))
@@ -693,7 +713,7 @@ class CounterClient:
             if outcome == OUTCOME_OK and val is not None:
                 return val
             if time.monotonic() >= deadline:
-                raise TimeoutError("counter_contend final_read timed out")
+                raise WorkloadIncomplete("counter_contend final_read timed out")
             backoff = _backoff_sleep(backoff, self._config, deadline)
 
 
@@ -800,7 +820,7 @@ class LockFencingClient:
             if outcome == OUTCOME_OK:
                 break
             if time.monotonic() >= deadline:
-                raise TimeoutError("lock_fencing final_read timed out")
+                raise WorkloadIncomplete("lock_fencing final_read timed out")
             backoff = _backoff_sleep(backoff, self._config, deadline)
 
 
@@ -902,18 +922,12 @@ class RingReaderClient:
         return outcome, count
 
     def drain(self, recorder: Any) -> None:
-        idle_sleep_s = 0.01
-
         def drain_step() -> tuple[str, int]:
-            # A lag report followed by a seek is progress, not an idle round: the drain ends
-            # only on empty reads, sleeping briefly after a lag-only step so repeated lags do
-            # not spin.
+            # A lag report followed by a seek is not an empty read, and not progress either.
             outcome, count, sought = self._step(recorder, drain=True)
-            if outcome == OUTCOME_OK and sought:
-                time.sleep(idle_sleep_s)
-            return outcome, count + int(sought)
+            return (_DRAIN_RETRY if outcome == OUTCOME_OK and sought else outcome), count
 
-        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=idle_sleep_s)
+        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
 
 
 # ---------------------------------------------------------------------------

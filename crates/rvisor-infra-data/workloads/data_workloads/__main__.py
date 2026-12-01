@@ -25,6 +25,7 @@ from .workloads import (
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
     WorkloadConfig,
+    WorkloadIncomplete,
     run_workload_threaded,
     validate_capabilities,
 )
@@ -52,7 +53,7 @@ def _parse_workloads(raw: str) -> list[str]:
     return out
 
 
-def _format_result_row(wl: str, info: dict[str, Any]) -> str:
+def _format_result_row(wl: str, info: dict[str, Any], *, incomplete: bool = False) -> str:
     labels = info.get("labels") or {}
     outcomes = info.get("outcomes") or {}
     metrics = info.get("metrics") or {}
@@ -64,6 +65,7 @@ def _format_result_row(wl: str, info: dict[str, Any]) -> str:
         f"rejected={outcomes.get('rejected', 0)}",
         f"ambiguous={outcomes.get('ambiguous', 0)}",
         f"violations={info.get('violation_count', 0)}",
+        f"incomplete={int(incomplete)}",
         f"ok_before_mark={info.get('ok_before_mark', 0)}",
         f"ok_after_mark={info.get('ok_after_mark', 0)}",
         f"duration_s={info.get('duration_s', 0.0)}",
@@ -141,6 +143,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.queue_visibility_timeout < 0.0:
         print("error: --queue-visibility-timeout must be >= 0", file=sys.stderr)
         return 2
+    if args.drain_timeout <= 0.0:
+        print("error: --drain-timeout must be > 0", file=sys.stderr)
+        return 2
 
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if args.out_dir:
@@ -158,6 +163,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         post_mark_duration_s=post_mark_duration_s,
         payload_bytes=args.payload_bytes,
         queue_visibility_timeout_s=args.queue_visibility_timeout,
+        drain_timeout_s=args.drain_timeout,
         seed=args.seed,
         lock_ttl_s=args.lock_ttl,
         lock_acquire_timeout_s=args.lock_acquire_timeout,
@@ -200,33 +206,38 @@ def _cmd_run(args: argparse.Namespace) -> int:
         for wl in workloads:
             validate_capabilities(adapter, wl)
 
-        history_files: list[Path] = []
+        history_files = [out_dir / f"{wl}.jsonl" for wl in workloads]
+        incomplete: dict[str, str] = {}
+        lock = threading.Lock()
+
+        def _run_one(w: str, hpath: Path) -> None:
+            assert adapter is not None
+            with HistoryRecorder(
+                hpath,
+                workload=w,
+                adapter=adapter.name,
+                labels=adapter.labels(),
+                mark_file=args.mark_file,
+            ) as rec:
+                try:
+                    run_workload_threaded(w, adapter, config, rec)
+                except WorkloadIncomplete as exc:
+                    with lock:
+                        incomplete[w] = str(exc)
+
         if args.parallel_workloads and len(workloads) > 1:
             errs: list[BaseException] = []
-            lock = threading.Lock()
-            paths_by_wl: dict[str, Path] = {}
 
-            def _run_one(w: str) -> None:
-                hpath = out_dir / f"{w}.jsonl"
-                with lock:
-                    paths_by_wl[w] = hpath
+            def _guarded(w: str, hpath: Path) -> None:
                 try:
-                    assert adapter is not None
-                    with HistoryRecorder(
-                        hpath,
-                        workload=w,
-                        adapter=adapter.name,
-                        labels=adapter.labels(),
-                        mark_file=args.mark_file,
-                    ) as rec:
-                        run_workload_threaded(w, adapter, config, rec)
+                    _run_one(w, hpath)
                 except BaseException as exc:
                     with lock:
                         errs.append(exc)
 
             threads = [
-                threading.Thread(target=_run_one, args=(wl,), name=f"wl-{wl}")
-                for wl in workloads
+                threading.Thread(target=_guarded, args=(wl, hpath), name=f"wl-{wl}")
+                for wl, hpath in zip(workloads, history_files)
             ]
             for t in threads:
                 t.start()
@@ -234,31 +245,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 t.join()
             if errs:
                 raise errs[0]
-            history_files = [paths_by_wl[wl] for wl in workloads]
         else:
-            for wl in workloads:
-                hpath = out_dir / f"{wl}.jsonl"
-                with HistoryRecorder(
-                    hpath,
-                    workload=wl,
-                    adapter=adapter.name,
-                    labels=adapter.labels(),
-                    mark_file=args.mark_file,
-                ) as rec:
-                    run_workload_threaded(wl, adapter, config, rec)
-                history_files.append(hpath)
+            for wl, hpath in zip(workloads, history_files):
+                _run_one(wl, hpath)
 
         summary = check_history_files(history_files)
+        summary["incomplete"] = incomplete
         summary_text = json.dumps(summary, indent=2, sort_keys=True)
         (out_dir / "summary.json").write_text(summary_text + "\n", encoding="utf-8")
 
         for wl in workloads:
             info = summary["workloads"].get(wl)
             if info is not None:
-                print(_format_result_row(wl, info))
+                print(_format_result_row(wl, info, incomplete=wl in incomplete))
+        for wl, why in sorted(incomplete.items()):
+            print(f"incomplete: {wl}: {why}", file=sys.stderr)
         if not summary["ok"]:
             print(summary_text, file=sys.stderr)
 
+        if incomplete:
+            return 3
         return 0 if summary["ok"] else 1
     except BadHistoryError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -295,6 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=float, default=10.0)
     p_run.add_argument("--open-timeout", type=float, default=30.0)
     p_run.add_argument("--queue-visibility-timeout", type=float, default=15.0)
+    p_run.add_argument("--drain-timeout", type=float, default=20.0)
     p_run.add_argument("--lock-ttl", type=float, default=0.2)
     p_run.add_argument("--lock-acquire-timeout", type=float, default=1.5)
     p_run.add_argument("--stall-prob", type=float, default=0.35)
