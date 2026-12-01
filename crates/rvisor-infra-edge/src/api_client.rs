@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{JobId, TenantId};
 
+use crate::blackout::{DEFAULT_DATA_PREFIX_48, derive_sandbox_ipv6};
 use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, ExposureMode, HashKeySource, IngressDirectory,
     IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
@@ -283,6 +284,15 @@ pub struct ApiIngressDirectoryConfig {
     pub default_reported_load_max_staleness_ms: u64,
     /// Fallback `drain_timeout_ms` when omitted on the wire (default: 30s).
     pub default_drain_timeout_ms: u64,
+    /// `/48` IPv6 data-plane prefix used to derive a sandbox member's address from its `job_id`
+    /// when a `replica_pool` lookup member carries `"port"` instead of `"endpoint"` (default:
+    /// [`DEFAULT_DATA_PREFIX_48`], `fd00:7276:0000::/48`).
+    ///
+    /// The L7 proxy connects to the derived `[<sandbox address>]:<port>` with plain kernel
+    /// `TcpStream::connect`. The edge host must route this prefix into the edge's TUN device
+    /// with the edge-ingress address as source:
+    /// `ip -6 route add fd00:7276::/48 dev <tun> src <edge-ingress-addr>`.
+    pub data_prefix_48: [u8; 6],
 }
 
 impl ApiIngressDirectoryConfig {
@@ -293,12 +303,19 @@ impl ApiIngressDirectoryConfig {
             negative_ttl: Duration::from_secs(2),
             default_reported_load_max_staleness_ms: 30_000,
             default_drain_timeout_ms: 30_000,
+            data_prefix_48: DEFAULT_DATA_PREFIX_48,
         }
     }
 
     pub fn with_ttls(mut self, positive_ttl: Duration, negative_ttl: Duration) -> Self {
         self.positive_ttl = positive_ttl;
         self.negative_ttl = negative_ttl;
+        self
+    }
+
+    /// Override the `/48` IPv6 prefix used to derive addresses for `{"job_id", "port"}` members.
+    pub fn with_data_prefix_48(mut self, data_prefix_48: [u8; 6]) -> Self {
+        self.data_prefix_48 = data_prefix_48;
         self
     }
 
@@ -477,6 +494,7 @@ impl ApiIngressDirectory {
                 &resp.body,
                 self.config.default_reported_load_max_staleness_ms,
                 self.config.default_drain_timeout_ms,
+                self.config.data_prefix_48,
             )?;
             self.observe_directory_version(lookup.directory_version);
             return Ok(lookup);
@@ -2056,6 +2074,7 @@ fn parse_ingress_lookup(
     body: &[u8],
     default_staleness_ms: u64,
     default_drain_timeout_ms: u64,
+    data_prefix_48: [u8; 6],
 ) -> Result<ApiIngressLookup, ApiClientError> {
     let val = json::parse_bytes(body)?;
     let obj = val.as_object().ok_or_else(|| {
@@ -2188,12 +2207,7 @@ fn parse_ingress_lookup(
                     ApiClientError::InvalidResponse("replica entry is not a JSON object".into())
                 })?;
                 let job_id = parse_job_id(required_str(r_obj, "job_id")?)?;
-                let endpoint_str = required_str(r_obj, "endpoint")?;
-                let endpoint = endpoint_str.parse::<SocketAddr>().map_err(|e| {
-                    ApiClientError::InvalidResponse(format!(
-                        "invalid replica endpoint `{endpoint_str}`: {e}"
-                    ))
-                })?;
+                let endpoint = parse_replica_endpoint(r_obj, job_id, data_prefix_48)?;
                 let state = match required_str(r_obj, "state")? {
                     "ready" | "healthy" => ApiReplicaState::Healthy,
                     "draining" => ApiReplicaState::Draining,
@@ -2251,6 +2265,42 @@ fn parse_ingress_lookup(
         ownership_state,
         target,
     })
+}
+
+fn parse_replica_endpoint(
+    r_obj: &BTreeMap<String, json::JsonValue>,
+    job_id: JobId,
+    data_prefix_48: [u8; 6],
+) -> Result<SocketAddr, ApiClientError> {
+    let endpoint_opt = optional_str(r_obj, "endpoint")?;
+    let port_opt = optional_u64(r_obj, "port")?;
+    match (endpoint_opt, port_opt) {
+        (Some(endpoint_str), None) => endpoint_str.parse::<SocketAddr>().map_err(|e| {
+            ApiClientError::InvalidResponse(format!(
+                "invalid replica endpoint `{endpoint_str}`: {e}"
+            ))
+        }),
+        (None, Some(port_u64)) => {
+            let port = u16::try_from(port_u64)
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| {
+                    ApiClientError::InvalidResponse(format!(
+                        "replica port out of range (expected 1..=65535): {port_u64}"
+                    ))
+                })?;
+            Ok(SocketAddr::from((
+                derive_sandbox_ipv6(data_prefix_48, job_id),
+                port,
+            )))
+        }
+        (Some(_), Some(_)) => Err(ApiClientError::InvalidResponse(
+            "replica entry must specify only one of `endpoint` or `port`, not both".into(),
+        )),
+        (None, None) => Err(ApiClientError::InvalidResponse(
+            "replica entry must specify exactly one of `endpoint` or `port`".into(),
+        )),
+    }
 }
 
 fn parse_balancing_policy(
@@ -3483,7 +3533,7 @@ mod tests {
                 ]
             }
         }"#;
-        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
         assert!(parsed.routable);
         assert_eq!(parsed.directory_version, 7);
         match parsed.target {
@@ -3524,7 +3574,7 @@ mod tests {
                 "replicas": []
             }
         }"#;
-        let parsed = parse_ingress_lookup(body, 30_000, 30_000).unwrap();
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
         match parsed.target {
             ApiIngressTarget::ReplicaPool(pool) => {
                 assert_eq!(
@@ -3653,7 +3703,12 @@ mod tests {
         };
 
         let parse_pool = |extra: &str| -> Result<ApiReplicaPoolTarget, ApiClientError> {
-            let parsed = parse_ingress_lookup(make(extra).as_bytes(), 30_000, 30_000)?;
+            let parsed = parse_ingress_lookup(
+                make(extra).as_bytes(),
+                30_000,
+                30_000,
+                DEFAULT_DATA_PREFIX_48,
+            )?;
             match parsed.target {
                 ApiIngressTarget::ReplicaPool(pool) => Ok(pool),
                 other => panic!("expected replica_pool, got {other:?}"),
