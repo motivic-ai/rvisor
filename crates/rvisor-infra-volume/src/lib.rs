@@ -29,6 +29,7 @@ pub use compactor::{
 pub use error::{QuotaKind, VolumeError};
 pub use log::{LocalWalVolumeLog, LogEntry, RaftVolumeLog, VolumeLog, WAL_MAGIC, WAL_VERSION};
 pub use mtls::{
+    DEFAULT_SVID_RELOAD_INTERVAL, DEFAULT_SVID_RELOAD_INTERVAL_MS,
     DEFAULT_VOLUME_MTLS_HANDSHAKE_TIMEOUT, VolumeRaftMtlsConfig, VolumeSvidPemMaterial,
     load_svid_from_pem_files,
 };

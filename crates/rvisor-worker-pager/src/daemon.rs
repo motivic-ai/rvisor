@@ -32,8 +32,9 @@ use crate::external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, SandboxRegistration,
 };
 use crate::mtls::{
-    DEFAULT_VOLUME_TLS_SERVER_NAME, build_peer_stream_mtls_configs, build_volume_relay_client_tls,
-    load_svid_from_pem_files, parse_server_name,
+    DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,
+    build_peer_stream_mtls_configs, build_volume_relay_client_tls, load_svid_from_pem_files,
+    parse_server_name,
 };
 use crate::peer::{PeerRegistry, PeerStreamConfig, PeerStreamServer};
 use crate::proto::{
@@ -1045,6 +1046,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut tls_region: Option<String> = None;
     let mut tls_volume_cluster: Option<String> = None;
     let mut tls_volume_server_name: Option<String> = None;
+    let mut tls_reload_interval_ms: Option<u64> = None;
     let mut s3_endpoint: Option<String> = None;
     let mut s3_bucket: Option<String> = None;
     let mut s3_region: String = "us-east-1".into();
@@ -1073,7 +1075,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      [--peer-listen <HOST:PORT>] [--peer-addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT[,...]|unix:///PATH>]...\n                      \
                      [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM> --tls-trust-domain <DOM> --tls-region <REG>\n                       \
-                     [--tls-volume-cluster <CLUSTER>] [--tls-volume-server-name <SNI>]]\n                      \
+                     [--tls-volume-cluster <CLUSTER>] [--tls-volume-server-name <SNI>] [--tls-reload-interval-ms <MS>]]\n                      \
                      [--s3-endpoint <URL> --s3-bucket <NAME> --s3-region <REG> --s3-access-key <ID> --s3-secret-key <KEY>]\n                      \
                      [--max-cache-bytes <N>] [--max-job-bytes <N>] [--max-tenant-bytes <N>] [--sparse-accounting]\n                      \
                      [--max-ext-cache-bytes <N>] [--max-ext-tenant-bytes <N>]\n                      \
@@ -1146,6 +1148,14 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             }
             "--tls-volume-server-name" => {
                 tls_volume_server_name = Some(next_arg(args, &mut i, "--tls-volume-server-name")?);
+            }
+            "--tls-reload-interval-ms" => {
+                let raw = next_arg(args, &mut i, "--tls-reload-interval-ms")?;
+                tls_reload_interval_ms = Some(raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!(
+                        "invalid --tls-reload-interval-ms {raw:?}: {e}"
+                    ))
+                })?);
             }
             "--s3-endpoint" => {
                 s3_endpoint = Some(next_arg(args, &mut i, "--s3-endpoint")?);
@@ -1265,8 +1275,9 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         || tls_trust_domain.is_some()
         || tls_region.is_some()
         || tls_volume_cluster.is_some()
-        || tls_volume_server_name.is_some();
-    let (volume_tls, peer_server_tls) = if any_tls_flag {
+        || tls_volume_server_name.is_some()
+        || tls_reload_interval_ms.is_some();
+    let (volume_tls, peer_server_tls, _svid_reloader) = if any_tls_flag {
         let cert_path = tls_cert.ok_or_else(|| {
             PagerError::InvalidConfig(
                 "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
@@ -1299,6 +1310,17 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         )?;
         let material =
             load_svid_from_pem_files(&cert_path, &key_path, &trust_bundle_path, &trust_domain)?;
+        let reload_ms = tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS);
+        let reloader = if reload_ms > 0 {
+            Some(material.spawn_pem_reloader(
+                cert_path,
+                key_path,
+                trust_bundle_path,
+                Duration::from_millis(reload_ms),
+            )?)
+        } else {
+            None
+        };
         let client_cfg = build_volume_relay_client_tls(
             Arc::clone(&material.resolver),
             material.trust_bundle.clone(),
@@ -1317,9 +1339,9 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         } else {
             None
         };
-        (Some((sni, client_cfg)), peer_srv_cfg)
+        (Some((sni, client_cfg)), peer_srv_cfg, reloader)
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let volume_backend = if volume_addrs.is_empty() {

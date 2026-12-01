@@ -7,6 +7,7 @@
 pub mod azure_spot;
 pub mod bursting;
 pub mod cloud;
+pub mod daemon;
 pub mod des;
 pub mod drain;
 pub mod ec2_fleet;
@@ -47,6 +48,11 @@ pub use cloud::{
     HttpResponse, InstanceState, NoticeSource, RebalanceRecommendation, ReclaimNotice, SpotAction,
     StaticDriver, TerminationConfirmation, parse_eventbridge_event, parse_eventbridge_value,
     parse_imds_rebalance, parse_imds_spot_action,
+};
+pub use daemon::{
+    AutoscalerCliConfig, AutoscalerDaemonHandle, CliAction, DEFAULT_RECONCILE_INTERVAL_MS,
+    DEFAULT_REGION, DEFAULT_TICK_INTERVAL_MS, DaemonStatusSnapshot, DriverKind,
+    MAX_HTTP_BODY_BYTES, parse_args_from, usage_text,
 };
 pub use des::{
     DesScorecard, DesSimulator, InstanceClassProfile, LatencyRange, PolicyComparison,
