@@ -1571,6 +1571,28 @@ class DashboardLoadTests(unittest.TestCase):
                     self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
                     self.assertEqual(_dashboard_threads(), [])
 
+    def test_report_splits_the_median_at_the_middle_of_the_window(self) -> None:
+        def request(route: str, send_s: float, latency_s: float) -> dict[str, Any]:
+            return {"type": "request", "route": route, "viewer": 0, "status": 200, "error": None, "bytes": 10,
+                    "actual_send_s": send_s, "done_s": send_s + latency_s, "actual_latency_s": latency_s}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "cell.jsonl"
+            records = [{"type": "meta", "args": {"viewers": 1}}]
+            records += [request("sandboxes_list", 100.0 + i, 0.010) for i in range(5)]
+            records += [request("sandboxes_list", 105.0 + i, 0.200) for i in range(5)]  # 105.0 is the middle
+            records += [request("sandbox_detail", 101.0, 0.001)]
+            records += [{"type": "complete", "measure_start_s": 100.0, "window_s": 10.0}]
+            out.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+            summary = report_mod.summarize_file(out)
+            self.assertEqual(summary.half_p50_ms["sandboxes_list"], (10.0, 200.0))
+            self.assertEqual(summary.half_p50_ms["sandbox_detail"], (1.0, None))
+            self.assertIn("act_p50 ms by half of the window (first / second): "
+                          "sandboxes_list=10.00 / 200.00, sandbox_detail=1.00 / -",
+                          report_mod.format_report(summary))
+            out.write_text("".join(json.dumps(r) + "\n" for r in records[:-1]), encoding="utf-8")
+            self.assertNotIn("by half", report_mod.format_report(report_mod.summarize_file(out)))
+
     def test_report_nearest_rank_multi_file_and_duration_fallback(self) -> None:
         self.assertIsNone(report_mod.nearest_rank([], 50))
         self.assertEqual(report_mod.nearest_rank([42.0], 50), 42.0)

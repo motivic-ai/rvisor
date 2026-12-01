@@ -91,7 +91,7 @@ crates/rvisor-bench/dashboard_load/grid.sh target/release ./dashboard-grid 1 bas
 python3 crates/rvisor-bench/dashboard_load/report.py ./dashboard-grid/*.jsonl
 ```
 
-It prints one start and one end line per run with the exit status of `load.py`, skips a run whose output file is already complete, and on `SIGINT` or `SIGTERM` stops the load first (so it terminates what it created) and then the stack. The two 100,000 cells take about 20 minutes each; a full grid is about an hour per run of all cells. The first record is in `crates/rvisor-bench/BENCHMARKS.md`.
+It prints one start and one end line per run with the exit status of `load.py`, skips a run whose output file ends with a finished, uninterrupted measurement, and on `SIGINT` or `SIGTERM` stops the load first (so it terminates what it created) and then the stack. Each run reads only its own stack's `RVISOR_*` settings, whatever the caller's environment holds. `report.py` prints the median of each route for the two halves of the window beside the whole-window figures, because the burst starts at the middle. The two 100,000 cells take about 20 minutes each; a full grid is about an hour per run of all cells. The first record is in `crates/rvisor-bench/BENCHMARKS.md`.
 
 ## Consistency Check Scope
 

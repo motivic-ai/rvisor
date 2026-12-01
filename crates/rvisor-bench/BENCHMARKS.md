@@ -3028,22 +3028,49 @@ after the stack commit measured here.
   `--duration 60 --interval 2 --detail-per-poll 2 --burst-factor 10 --burst-seconds 5 --check-viewers 2
   --seed-concurrency 64 --churn-concurrency 64 --seed <run>` and the cell's `--resources`, `--viewers`,
   `--event-rate` and `--history`. The tables below are `report.py` over the 27 output files.
-- **Commits:** harness `3e7cc562` (branch `devex/dashboard-load`); stack binaries built from `main` at `849b0a24`,
-  which is older than the harness branch point and has the unpaged list. The grid ran from an earlier copy of
-  `grid.sh` with the same cells and the same `load.py` arguments; the committed one takes its directories as
-  arguments, can run a subset of cells, and stops the load and the stack on a signal. The committed script was then
-  run for one cell and interrupted once (it stopped its stack and left nothing behind); no number here is from
-  those two runs.
+- **Commits:** harness `3e7cc562` (branch `devex/dashboard-load`) for the 27 runs; stack binaries built from `main`
+  at `849b0a24`, which is older than the harness branch point and has the unpaged list. The grid ran from an earlier
+  copy of `grid.sh` with the same cells and the same `load.py` arguments; the committed one takes its directories as
+  arguments, can run a subset of cells, and stops the load and the stack on a signal. The raw output was produced by
+  `report.py` as committed with this record, which adds the "by half" line and changes no other number. The
+  committed `grid.sh` was run for one cell and interrupted once; no number here is from those runs.
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo build --release` of `rvisor`,
   `rvisor-infra-api`, `rvisor-infra-scheduler`, `rvisor-infra-data` and `rvisor-bench` (the null worker); Python 3.12.3.
 - **Machine:** a shared x86-64 cloud virtual machine: 192 vCPUs (Intel Xeon 6975P-C, 2 threads per core), 371 GiB
   RAM, Ubuntu 24.04.5, Linux 7.0.0, ext4 on NVMe. Stack and harness on the same machine over loopback. Other leads'
   builds ran on it during the grid: the 1-minute load average at the start of a run was between 1.5 and 15.6. Not
   bare metal; the spread between the three runs is part of the result.
-- **Reading the tables:** every cell is `min .. max` over the three runs. Latencies are milliseconds from the moment
-  the request was sent. The 100 events/s cells include a 5 s burst at 1,000 events/s in the middle of the minute,
-  about 8% of the polls, so their p99 is the burst. "From intended send" adds the time a poll waited behind the same
-  viewer's previous poll (one connection per viewer, 2 s interval).
+
+### Two regimes in every run with a burst
+
+The 100 events/s cells carry a 5 s burst at 1,000 events/s that starts at the middle of the minute. This stack
+completes at most about 200 creates and terminates per second, and the harness queues what it cannot send, so the
+burst's 5,000 events are not worked off by the end of the run: those runs complete 7,892 to 8,881 of 10,500 intended
+events (6,543 in `res-100k` run 2), and their whole second half is spent with a write backlog. `rate-10` works its
+burst off (1,050 of 1,050). `rate-1000` is backlogged from the start. A whole-window median therefore mixes two
+regimes, and the first table splits each run at the middle of the window. Every cell is `min .. max` over the
+three runs; latencies are milliseconds from the moment the request was sent.
+
+| cell | live / exited / viewers / events per s | list p50, first half | list p50, second half | detail p50, first half | detail p50, second half |
+|---|---|---:|---:|---:|---:|
+| `res-1k` | 1,000 / 0 / 10 / 100 | `4 .. 4` | `140 .. 176` | `0.6 .. 0.7` | `145 .. 178` |
+| `base` | 10,000 / 0 / 10 / 100 | `18 .. 136` | `158 .. 169` | `0.4 .. 116.9` | `141 .. 153` |
+| `res-100k` | 100,000 / 0 / 10 / 100 | `187 .. 232` | `341 .. 447` | `0.4 .. 8.3` | `145 .. 201` |
+| `view-1` | 10,000 / 0 / 1 / 100 | `16 .. 19` | `122 .. 141` | `0.2 .. 0.5` | `111 .. 176` |
+| `view-100` | 10,000 / 0 / 100 / 100 | `18 .. 175` | `197 .. 203` | `0.3 .. 152.4` | `165 .. 172` |
+| `rate-10` | 10,000 / 0 / 10 / 10 | `14 .. 15` | `15 .. 16` | `0.2 .. 0.2` | `0.2 .. 0.2` |
+| `rate-1000` | 10,000 / 0 / 10 / 1,000 | `148 .. 176` | `150 .. 171` | `134.3 .. 163.3` | `137 .. 141` |
+| `hist-10k` | 10,000 / 10,000 / 10 / 100 | `41 .. 42` | `179 .. 210` | `0.3 .. 0.4` | `139 .. 150` |
+| `hist-100k` | 10,000 / 100,000 / 10 / 100 | `331 .. 355` | `523 .. 526` | `0.8 .. 5.4` | `172 .. 190` |
+
+Two runs were in the slow regime from the start and account for the upper ends in their rows: `base` run 1 (first
+half: list 136 ms, detail 117 ms) and `view-100` run 1 (175 ms and 152 ms). The other two runs of each have 18 to
+19 ms and 0.3 to 0.4 ms. Neither had a seeding retry, and what backlogged them early is not known.
+
+### Whole-window figures
+
+"From intended send" adds the time a poll waited behind the same viewer's previous poll (one connection per
+viewer, 2 s interval). With the second half backlogged, the p50 and p99 columns here describe the mixture.
 
 | cell | live / exited / viewers / events per s | list p50 | list p99 | list p99 from intended send | detail p50 | detail p99 | list body MB | list MB per viewer-minute |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -3078,39 +3105,49 @@ Intended churn is the average over the minute with the burst (100 events/s gives
   `res-100k` run 2), none had a duplicate `job_id` and none missed a sandbox it had to contain.
 - Churn calls that failed: 2 in `base` run 1 and 4 in `res-100k` run 2. Completed churn calls per run were between
   1,050 (`rate-10`) and 12,116.
-- Seeding at 64 concurrent creates drew retried `503` answers in 5 of 27 runs (33, 116, 74, 64 and 1 retries); every
-  seed completed.
+- Seeding at 64 concurrent creates retried calls in 5 of 27 runs (33, 116, 74, 64 and 1 retries; the count covers
+  `503` answers and transport errors alike); every seed completed.
 - `res-100k` run 2 is the one run that is not clean: 25 of 300 polls were dropped because the viewer was still
   waiting when their time came, and `load.py` exited 1 at cleanup with one create left in doubt (its measurement
-  records are complete, and every sandbox it knew of was terminated: 103,273 of 103,273). The in-doubt create is
-  resolved by re-sending the request, and the API's five-minute request deadline had passed by the time the long
-  terminate phase reached it. That is a harness defect, to be fixed by resolving in-doubt creates before the
-  terminate phase.
+  records are complete, and every sandbox it knew of was terminated: 103,273 of 103,273). The likely cause is that
+  an in-doubt create is resolved by re-sending the request, and the API's five-minute request deadline had passed
+  by the time the long terminate phase reached it; the harness does not log why the resolution failed, so this is
+  not established. Resolving in-doubt creates before the terminate phase, and logging the failure, is a harness
+  follow-up.
 - During about the first minute of `res-1k` run 1, a second stack of the same kind, idle, was running on the machine.
 
 ### What Is Decided vs Open
 
-- **Decided: the dashboard does not poll the full list.** One list response is about 174 bytes per live sandbox and
-  about 247 bytes per exited one (from `rate-10`, `res-100k`, `hist-10k` and `hist-100k`), so a viewer polling
-  every 2 s reads 64 MB a minute at 10,000 sandboxes and about 500 MB a minute at 100,000. The byte counts barely
-  move between runs; this does not rest on the latency spread. The dashboard reads the paged list (#1442).
+- **Decided: the dashboard does not poll the full list.** By differences between cells with the same churn, one
+  list response carries about 170 bytes per live sandbox (168 and 170) and about 247 bytes per exited one (247 and
+  248). A viewer polling every 2 s reads 52 MB a minute for 10,000 live sandboxes alone (`rate-10`), 64 MB with the
+  exited entries a minute of churn leaves behind (`base`), and 523 MB at 100,000 (the two `res-100k` runs without
+  dropped polls). The byte counts barely move between runs; this does not rest on the latency spread. The dashboard
+  reads the paged list (#1442).
 - **Decided: exited sandboxes have to leave the default list or be paged.** Every exited sandbox was still in the
-  first list response (10,000 of 10,000 and 100,000 of 100,000), and 100,000 of them cost more per poll than
-  100,000 live ones: median 409 to 455 ms against 253 to 302 ms, in ranges that do not overlap.
-- **Observed, not sized: writes slow every read, including reads of one sandbox.** With the same 10,000 sandboxes,
-  the median list read is 15 to 16 ms at 10 events/s and 87 to 148 ms at 100 events/s, and the median read of one
-  sandbox (a 408-byte response) goes from under 1 ms to 100 to 131 ms. The ranges do not overlap, so the direction
-  is real; the factor is not fixed by three runs on a shared host. Where the time goes is control's to find; the
-  harness does not look inside the API.
+  first list response (10,000 of 10,000 and 100,000 of 100,000). With 100,000 of them retained beside 10,000 live
+  sandboxes, the median list read before the burst is 331 to 355 ms, against 18 to 19 ms for the same 10,000 live
+  sandboxes without them (the two `base` runs that were not slow from the start) and 41 to 42 ms with 10,000.
+- **Observed, within each run: while writes are backlogged, every read takes about 150 ms.** In the first half a
+  read of one sandbox (a 408-byte response) has a median of 0.2 to 0.7 ms in 17 of the 24 runs that are not
+  `rate-1000`, 0.9 to 8.3 ms in five runs of the two cells with 100,000 or more entries, and above 100 ms in the two
+  runs that were slow from the start; in the second half it is 111 to 201 ms in every run with a burst, and so is
+  `rate-1000` throughout. The list of 1,000 sandboxes goes from 4 ms to 140 to 176 ms the same way. `rate-10`,
+  which never backlogs, stays at 14 to 16 ms and 0.2 ms in both halves. The comparison is inside one run on one stack, so it does not depend on the
+  spread between runs. Where the 150 ms comes from is control's to find; the harness does not look inside the API.
 - **Observed: the write path levels off near 200 events per second here.** Asked for 1,750 creates and terminates
-  per second at 64 concurrent, the stack completed 170 to 202; asked for 175 it completed 132 to 147. This is one
-  API process and one log on one machine with null workers, and says nothing about a deployed region.
-- **Nothing is decided from the p99 columns or from the viewer axis.** `base` list p99 runs from 953 to 1,818 ms and
-  `view-100` median from 25 to 188 ms across three runs; `view-1`, `base` and `view-100` overlap. The harness was
-  not short of CPU (at most 25.1 core-seconds per 60 s, in several threads), so the lateness is polls waiting
-  behind slow responses, not the load generator.
-- **Open: the same grid against the paged route.** `load.py` reads the unpaged route only. The "after" row needs a
-  paging mode in the harness and stack binaries from a commit with #1442.
+  per second at 64 concurrent, the stack completed 170 to 202; the cells asked for 175 on average completed 132 to
+  148 (109 in `res-100k` run 2). This is one API process and one log on one machine with null workers, and says
+  nothing about a deployed region.
+- **Observed, not decided: no viewer effect on the median up to 100 viewers.** Before the burst the list median at
+  10,000 sandboxes is 16 to 19 ms with 1, 10 and 100 viewers in seven of nine runs; the other two are the runs that
+  were slow from the start. Setting two runs aside after the fact is a judgement, so this is not a decision.
+- **Nothing is decided from the p99 columns.** They are the backlogged half of each run. The harness was not short
+  of CPU (at most 25.1 core-seconds per 60 s, in several threads), so the lateness is polls waiting behind slow
+  responses, not the load generator.
+- **Open: the same grid against the paged route, and a grid whose burst the stack can work off.** `load.py` reads
+  the unpaged route only; the "after" row needs a paging mode in the harness and stack binaries from a commit with
+  #1442. A burst sized to the stack (or none) would give a clean steady-state row for each cell.
 
 ### Not Measured Here
 
@@ -3132,6 +3169,7 @@ sandboxes_list  300    0   147.62  1052.11  1817.77  2951.35   174.28  5430.97  
 workers_list    300    0   139.94   779.04  2247.93  3027.45        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  595    0   131.09   760.78  1638.72  4034.33        -        -        -        -    59.5      408.0      410     24278.7
 list send lateness ms p50=1.53 p99=5999.54 max=6342.62; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=136.13 / 168.85, workers_list=126.67 / 155.56, sandbox_detail=116.92 / 146.10
 dropped_polls: 0
 harness: cpu 6.00 core-s over 60.00 s (10.0% of one core)
 seeding: retries=0 failures=0
@@ -3149,6 +3187,7 @@ sandboxes_list  300    0    86.53   455.93   952.77  1371.17    87.71   526.42  
 workers_list    298    0    92.75   459.46  1004.53  1209.96        -        -        -        -    29.8     2682.0     2682     79923.6
 sandbox_detail  593    0    99.59   462.07  1001.40  1454.53        -        -        -        -    59.3      408.2      410     24203.4
 list send lateness ms p50=1.60 p99=304.07 max=849.23; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=18.75 / 158.24, workers_list=0.78 / 167.37, sandbox_detail=0.38 / 152.95
 dropped_polls: 0
 harness: cpu 6.07 core-s over 60.00 s (10.1% of one core)
 seeding: retries=0 failures=0
@@ -3166,6 +3205,7 @@ sandboxes_list  300    0   124.55   603.53  1303.35  2433.64   127.30  1453.51  
 workers_list    299    0   117.96   456.43  1994.03  2838.48        -        -        -        -    29.9     2682.0     2682     80191.8
 sandbox_detail  597    0   107.63   412.20  1088.00  4266.86        -        -        -        -    59.7      408.2      410     24368.0
 list send lateness ms p50=1.49 p99=2560.57 max=2919.00; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.63 / 163.08, workers_list=0.70 / 148.57, sandbox_detail=0.42 / 141.03
 dropped_polls: 0
 harness: cpu 6.22 core-s over 60.00 s (10.4% of one core)
 seeding: retries=74 failures=0
@@ -3183,6 +3223,7 @@ sandboxes_list  300    0   454.63   924.49  1667.81  2473.72   480.11  1207.65  
 workers_list    297    0   113.21   502.01   686.64   783.23        -        -        -        -    29.7      2682.0      2682      79655.4
 sandbox_detail  591    0   112.13   505.31   701.18  1061.56        -        -        -        -    59.1       412.0       412      24349.2
 list send lateness ms p50=1.72 p99=913.26 max=1417.44; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=354.92 / 526.02, workers_list=4.77 / 191.15, sandbox_detail=5.44 / 189.68
 dropped_polls: 0
 harness: cpu 24.83 core-s over 60.00 s (41.4% of one core)
 seeding: retries=0 failures=0
@@ -3200,6 +3241,7 @@ sandboxes_list  300    0   426.69   841.85  1024.99  1513.67   433.70  1025.14  
 workers_list    297    0    50.93   475.54   713.46  2265.30        -        -        -        -    29.7      2682.0      2682      79655.4
 sandbox_detail  590    0    45.19   428.05   656.61  1337.97        -        -        -        -    59.0       411.8       412      24298.1
 list send lateness ms p50=1.59 p99=856.75 max=1923.78; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=333.04 / 526.22, workers_list=0.94 / 189.54, sandbox_detail=3.70 / 171.94
 dropped_polls: 0
 harness: cpu 25.07 core-s over 60.00 s (41.8% of one core)
 seeding: retries=1 failures=0
@@ -3217,6 +3259,7 @@ sandboxes_list  300    0   409.00   857.13  1084.24  1474.80   439.41   925.58  
 workers_list    298    0    52.71   450.30   812.21   875.54        -        -        -        -    29.8      2682.0      2682      79923.6
 sandbox_detail  593    0    39.29   434.76   668.71   805.93        -        -        -        -    59.3       411.8       501      24420.7
 list send lateness ms p50=1.64 p99=397.60 max=867.84; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=331.00 / 522.59, workers_list=0.76 / 193.39, sandbox_detail=0.85 / 177.17
 dropped_polls: 0
 harness: cpu 24.57 core-s over 60.00 s (41.0% of one core)
 seeding: retries=0 failures=0
@@ -3234,6 +3277,7 @@ sandboxes_list  300    0    57.51   403.30   638.01   788.59    59.05   404.62  
 workers_list    299    0     7.34   357.41   539.08   919.77        -        -        -        -    29.9     2682.0     2682      80191.8
 sandbox_detail  596    0     7.56   376.21   688.91   800.65        -        -        -        -    59.6      410.0      410      24436.0
 list send lateness ms p50=1.78 p99=18.84 max=40.55; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.35 / 178.68, workers_list=0.84 / 148.81, sandbox_detail=0.37 / 148.07
 dropped_polls: 0
 harness: cpu 8.27 core-s over 60.00 s (13.8% of one core)
 seeding: retries=0 failures=0
@@ -3251,6 +3295,7 @@ sandboxes_list  300    0    62.09   514.00   654.58   850.52    66.06   514.67  
 workers_list    299    0     5.79   416.38   669.21   912.97        -        -        -        -    29.9     2682.0     2682      80191.8
 sandbox_detail  596    0     7.44   404.91   604.66   819.10        -        -        -        -    59.6      410.0      410      24436.0
 list send lateness ms p50=1.59 p99=19.71 max=29.81; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=41.64 / 210.37, workers_list=0.81 / 152.77, sandbox_detail=0.42 / 150.22
 dropped_polls: 0
 harness: cpu 8.00 core-s over 60.00 s (13.3% of one core)
 seeding: retries=0 failures=0
@@ -3268,6 +3313,7 @@ sandboxes_list  300    0    54.49   386.95   633.31   739.74    56.50   387.84  
 workers_list    300    0     3.82   441.90   667.08   878.95        -        -        -        -    30.0     2682.0     2682      80460.0
 sandbox_detail  596    0     7.98   384.26   565.32   752.32        -        -        -        -    59.6      409.9      410      24429.7
 list send lateness ms p50=1.90 p99=17.90 max=22.22; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=40.77 / 207.75, workers_list=0.61 / 148.28, sandbox_detail=0.33 / 138.68
 dropped_polls: 0
 harness: cpu 7.88 core-s over 60.00 s (13.1% of one core)
 seeding: retries=0 failures=0
@@ -3285,6 +3331,7 @@ sandboxes_list  300    0    15.51    19.09    22.51   222.90    17.57    21.13  
 workers_list    300    0     0.55     1.02     4.69    32.77        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  600    0     0.18     0.74     3.82    30.62        -        -        -        -    60.0      407.8      410     24470.2
 list send lateness ms p50=2.05 p99=2.16 max=17.72; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=15.15 / 15.98, workers_list=0.57 / 0.53, sandbox_detail=0.18 / 0.19
 dropped_polls: 0
 harness: cpu 2.18 core-s over 60.00 s (3.6% of one core)
 seeding: retries=0 failures=0
@@ -3302,6 +3349,7 @@ sandboxes_list  300    0    15.59    20.09    22.75    35.05    17.68    21.80  
 workers_list    300    0     0.50     1.11     1.81     3.23        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  600    0     0.18     0.56     0.79     4.06        -        -        -        -    60.0      407.9      410     24471.0
 list send lateness ms p50=2.06 p99=2.22 max=12.57; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.67 / 16.39, workers_list=0.48 / 0.52, sandbox_detail=0.17 / 0.18
 dropped_polls: 0
 harness: cpu 2.17 core-s over 60.00 s (3.6% of one core)
 seeding: retries=0 failures=0
@@ -3319,6 +3367,7 @@ sandboxes_list  300    0    14.70    16.68    21.97    23.82    16.80    18.87  
 workers_list    300    0     0.45     0.72     0.89     2.76        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  600    0     0.17     0.39     0.66     4.11        -        -        -        -    60.0      407.9      410     24472.0
 list send lateness ms p50=2.07 p99=2.29 max=16.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=14.12 / 15.15, workers_list=0.45 / 0.43, sandbox_detail=0.17 / 0.17
 dropped_polls: 0
 harness: cpu 2.01 core-s over 60.00 s (3.4% of one core)
 seeding: retries=0 failures=0
@@ -3336,6 +3385,7 @@ sandboxes_list  300    0   154.68   428.32   582.36   910.56   156.53   430.53  
 workers_list    299    0   146.03   487.71   631.19   697.87        -        -        -        -    29.9     2682.0     2682     80191.8
 sandbox_detail  595    0   137.00   435.58   688.32   874.87        -        -        -        -    59.5      408.4      410     24298.8
 list send lateness ms p50=1.35 p99=13.62 max=42.14; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=147.53 / 170.86, workers_list=147.77 / 139.42, sandbox_detail=136.25 / 137.32
 dropped_polls: 0
 harness: cpu 8.91 core-s over 60.00 s (14.8% of one core)
 seeding: retries=0 failures=0
@@ -3353,6 +3403,7 @@ sandboxes_list  300    0   168.17   638.83  1115.97  2769.97   179.23  2010.06  
 workers_list    300    0   149.39   667.49  1605.39  2807.25        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  598    0   152.85   620.06  1163.38  2102.78        -        -        -        -    59.8      408.3      410     24415.4
 list send lateness ms p50=1.25 p99=2873.41 max=3132.03; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=176.15 / 155.15, workers_list=164.58 / 144.06, sandbox_detail=163.31 / 140.72
 dropped_polls: 0
 harness: cpu 7.55 core-s over 60.00 s (12.6% of one core)
 seeding: retries=0 failures=0
@@ -3370,6 +3421,7 @@ sandboxes_list  300    0   156.49   447.25   644.37  1123.13   157.84   448.90  
 workers_list    300    0   140.89   435.23   638.63   898.31        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  599    0   136.10   443.17   672.13  1201.96        -        -        -        -    59.9      408.1      410     24443.9
 list send lateness ms p50=1.33 p99=11.78 max=36.20; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=161.70 / 150.47, workers_list=147.06 / 136.49, sandbox_detail=134.26 / 139.17
 dropped_polls: 0
 harness: cpu 7.98 core-s over 60.00 s (13.3% of one core)
 seeding: retries=0 failures=0
@@ -3387,6 +3439,7 @@ sandboxes_list  300    0   301.69   897.83  1200.73  1946.74   321.71  1176.83  
 workers_list    297    0   104.50   562.29  1018.70  1832.12        -        -        -        -    29.7      2690.0      2690      79893.0
 sandbox_detail  594    0   101.76   475.66  1011.83  2150.79        -        -        -        -    59.4       409.9       412      24347.4
 list send lateness ms p50=1.70 p99=1873.60 max=2615.11; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=231.78 / 365.56, workers_list=11.16 / 143.95, sandbox_detail=8.34 / 144.88
 dropped_polls: 0
 harness: cpu 21.37 core-s over 60.00 s (35.6% of one core)
 seeding: retries=33 failures=0
@@ -3404,6 +3457,7 @@ sandboxes_list  275    0   272.30   845.98  2389.64  2694.34   283.28  1142.75  
 workers_list    274    1    28.11   619.72  2426.74  5090.38        -        -        -        -    27.4      2681.2      2690      73465.5
 sandbox_detail  538    0    18.32   729.42  2497.93  4876.78        -        -        -        -    53.8       409.8       412      22048.4
 list send lateness ms p50=1.85 p99=3231.11 max=4526.97; list reads checked=56
+act_p50 ms by half of the window (first / second): sandboxes_list=201.08 / 446.78, workers_list=4.67 / 209.32, sandbox_detail=4.18 / 201.06
 dropped_polls: 25
 harness: cpu 18.52 core-s over 60.00 s (30.9% of one core)
 seeding: retries=116 failures=0
@@ -3421,6 +3475,7 @@ sandboxes_list  300    0   252.51   589.78   747.32   981.91   267.11   620.89  
 workers_list    299    0    21.72   432.33   825.95   907.94        -        -        -        -    29.9      2690.0      2690      80431.0
 sandbox_detail  592    0    25.17   427.33   645.65   913.66        -        -        -        -    59.2       409.8       412      24263.0
 list send lateness ms p50=1.72 p99=90.67 max=111.75; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=186.63 / 341.02, workers_list=1.01 / 159.05, sandbox_detail=0.39 / 164.49
 dropped_polls: 0
 harness: cpu 19.29 core-s over 60.00 s (32.2% of one core)
 seeding: retries=0 failures=0
@@ -3438,6 +3493,7 @@ sandboxes_list  300    0     8.23   360.82   593.24   894.69    10.29   361.83  
 workers_list    298    0     9.92   393.87   806.09   999.77        -        -        -        -    29.8    2674.0     2674     79685.2
 sandbox_detail  595    0     5.07   383.32   607.77   949.30        -        -        -        -    59.5     405.7      408     24136.3
 list send lateness ms p50=1.54 p99=2.18 max=12.85; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.26 / 145.09, workers_list=3.34 / 158.60, sandbox_detail=0.66 / 160.46
 dropped_polls: 0
 harness: cpu 4.88 core-s over 60.00 s (8.1% of one core)
 seeding: retries=0 failures=0
@@ -3455,6 +3511,7 @@ sandboxes_list  300    0    12.26   493.89   836.49  1108.90    13.75   496.81  
 workers_list    299    0    23.65   457.31   957.34  2478.91        -        -        -        -    29.9    2674.0     2674     79952.6
 sandbox_detail  592    0     8.41   449.46   814.11  1217.85        -        -        -        -    59.2     406.5      497     24064.8
 list send lateness ms p50=1.69 p99=2.44 max=179.27; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.39 / 175.68, workers_list=3.65 / 167.41, sandbox_detail=0.56 / 178.35
 dropped_polls: 0
 harness: cpu 4.29 core-s over 60.00 s (7.2% of one core)
 seeding: retries=0 failures=0
@@ -3472,6 +3529,7 @@ sandboxes_list  300    0    12.26   370.72   608.68   759.99    13.39   371.85  
 workers_list    299    0    15.41   399.94   599.79   891.00        -        -        -        -    29.9    2674.0     2674     79952.6
 sandbox_detail  596    0     4.66   346.87   571.58   668.31        -        -        -        -    59.6     406.4      495     24222.9
 list send lateness ms p50=1.74 p99=2.38 max=9.60; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=4.42 / 139.67, workers_list=3.64 / 145.41, sandbox_detail=0.64 / 144.51
 dropped_polls: 0
 harness: cpu 4.98 core-s over 60.00 s (8.3% of one core)
 seeding: retries=0 failures=0
@@ -3489,6 +3547,7 @@ sandboxes_list  30    0    24.00   238.00   481.97   481.97    25.24   239.33   
 workers_list    30    0     2.94   300.49   346.33   346.33        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  60    0    80.44   313.65   662.98   662.98        -        -        -        -    60.0      408.2      410     24490.0
 list send lateness ms p50=1.62 p99=11.23 max=11.23; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=17.58 / 138.68, workers_list=0.53 / 144.14, sandbox_detail=0.35 / 176.46
 dropped_polls: 0
 harness: cpu 4.68 core-s over 60.00 s (7.8% of one core)
 seeding: retries=0 failures=0
@@ -3506,6 +3565,7 @@ sandboxes_list  30    0    29.32   444.94   585.74   585.74    31.36   445.39   
 workers_list    30    0    31.66   293.39   351.43   351.43        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  60    0    11.87   402.50   527.68   527.68        -        -        -        -    60.0      408.2      410     24492.0
 list send lateness ms p50=1.73 p99=19.94 max=19.94; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=18.61 / 121.72, workers_list=1.01 / 141.53, sandbox_detail=0.46 / 110.54
 dropped_polls: 0
 harness: cpu 4.84 core-s over 60.00 s (8.1% of one core)
 seeding: retries=0 failures=0
@@ -3523,6 +3583,7 @@ sandboxes_list  30    0    24.28   310.48   371.63   371.63    24.61   311.87   
 workers_list    30    0     3.49   336.64   415.32   415.32        -        -        -        -    30.0     2682.0     2682     80460.0
 sandbox_detail  60    0     2.93   413.60   502.09   502.09        -        -        -        -    60.0      408.1      410     24488.0
 list send lateness ms p50=1.39 p99=22.77 max=22.77; list reads checked=30
+act_p50 ms by half of the window (first / second): sandboxes_list=16.19 / 141.31, workers_list=0.52 / 128.80, sandbox_detail=0.18 / 131.53
 dropped_polls: 0
 harness: cpu 4.77 core-s over 60.00 s (8.0% of one core)
 seeding: retries=0 failures=0
@@ -3540,6 +3601,7 @@ sandboxes_list  3000    0   187.71  1049.36  2270.03  4573.63   234.84  4924.27 
 workers_list    2992    0   167.60   821.65  1857.66  4555.34        -        -        -        -    29.9     2682.0     2682     80245.4
 sandbox_detail  5949    0   161.66   818.90  1722.89  4046.07        -        -        -        -    59.5      407.8      497     24262.0
 list send lateness ms p50=1.59 p99=5941.56 max=7807.45; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=175.36 / 197.77, workers_list=164.48 / 170.77, sandbox_detail=152.40 / 168.04
 dropped_polls: 0
 harness: cpu 15.01 core-s over 60.00 s (25.0% of one core)
 seeding: retries=0 failures=0
@@ -3557,6 +3619,7 @@ sandboxes_list  3000    0    25.79   430.26   666.11  1115.70    28.58   433.74 
 workers_list    2993    0     4.48   409.39   664.11  1340.78        -        -        -        -    29.9     2682.0     2682     80272.3
 sandbox_detail  5961    0     4.05   409.37   672.63  1824.88        -        -        -        -    59.6      408.0      410     24321.9
 list send lateness ms p50=1.99 p99=10.82 max=334.19; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.65 / 197.32, workers_list=0.57 / 176.53, sandbox_detail=0.30 / 171.77
 dropped_polls: 0
 harness: cpu 14.49 core-s over 60.00 s (24.2% of one core)
 seeding: retries=64 failures=0
@@ -3574,6 +3637,7 @@ sandboxes_list  3000    0    25.31   457.58   656.16  1528.22    27.38   459.43 
 workers_list    2994    0     4.23   421.07   641.53  1266.87        -        -        -        -    29.9     2682.0     2682     80299.1
 sandbox_detail  5964    0     3.70   421.01   635.71  1176.32        -        -        -        -    59.6      408.0      499     24335.0
 list send lateness ms p50=1.46 p99=9.05 max=298.66; list reads checked=60
+act_p50 ms by half of the window (first / second): sandboxes_list=17.84 / 202.55, workers_list=0.59 / 169.58, sandbox_detail=0.32 / 165.43
 dropped_polls: 0
 harness: cpu 14.26 core-s over 60.00 s (23.8% of one core)
 seeding: retries=0 failures=0

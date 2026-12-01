@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -63,6 +63,7 @@ class FileSummary:
     seed_retries: int = 0
     seed_failures: int = 0
     dropped_polls: int | None = None
+    half_p50_ms: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
 
 
 def summarize_file(path: str | Path) -> FileSummary:
@@ -175,6 +176,18 @@ def summarize_file(path: str | Path) -> FileSummary:
             )
         )
 
+    # The burst starts at the middle of the window, so the two halves are different regimes.
+    half_p50_ms: dict[str, tuple[float | None, float | None]] = {}
+    start = complete.get("measure_start_s")
+    if isinstance(start, (int, float)) and duration_s > 0.0:
+        middle = float(start) + duration_s / 2.0
+        for route in route_names:
+            halves: tuple[list[float], list[float]] = ([], [])
+            for r in by_route[route]:
+                if isinstance(r.get("actual_send_s"), (int, float)):
+                    halves[float(r["actual_send_s"]) >= middle].append(float(r["actual_latency_s"]) * 1000.0)
+            half_p50_ms[route] = (nearest_rank(sorted(halves[0]), 50), nearest_rank(sorted(halves[1]), 50))
+
     list_recs = by_route.get("sandboxes_list", [])
     late_ms = sorted(
         float(r["lateness_s"]) * 1000.0
@@ -228,6 +241,7 @@ def summarize_file(path: str | Path) -> FileSummary:
         seed_retries=int(complete.get("seed_retries", 0)),
         seed_failures=int(complete.get("seed_failures", 0)),
         dropped_polls=dropped_polls,
+        half_p50_ms=half_p50_ms,
     )
 
 
@@ -301,6 +315,14 @@ def format_report(summary: FileSummary) -> str:
         f"p50={_fmt_ms(p50)} p99={_fmt_ms(p99)} max={_fmt_ms(mx)}; "
         f"list reads checked={summary.list_reads_checked}"
     )
+    if summary.half_p50_ms:
+        lines.append(
+            "act_p50 ms by half of the window (first / second): "
+            + ", ".join(
+                f"{route}={_fmt_ms(first)} / {_fmt_ms(second)}"
+                for route, (first, second) in summary.half_p50_ms.items()
+            )
+        )
     dropped_str = "-" if summary.dropped_polls is None else str(summary.dropped_polls)
     lines.append(f"dropped_polls: {dropped_str}")
 
