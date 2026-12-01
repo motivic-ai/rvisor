@@ -8,13 +8,38 @@
 # BIN_DIR holds the release binaries `rvisor local up` starts; OUT_DIR receives `<cell>.<rep>.jsonl`
 # (and `calibrate.jsonl` when `--calibrate` is passed).
 # Without `--calibrate`, every cell uses the recorded fixed event rates and `--burst-factor 10`.
-# With `--calibrate`, an optional first stage runs `load.py --calibrate` once against a fresh stack
-# to measure the sustainable rate C, then derives each cell's `--event-rate` and `--burst-rate`:
+# With `--calibrate`, an optional first stage runs `load.py --calibrate --resolve-in-doubt` once
+# against a fresh stack to measure the held write rate C (`last_held_rate_per_s`), then runs each
+# cell with `--resolve-in-doubt` and derived `--event-rate` and `--burst-rate`:
 #   - baseline and axis cells: event_rate = 0.50 * C, burst_rate = 1.25 * C
 #   - rate-10:                 event_rate = 0.10 * C, burst_rate = 0.50 * C
 #   - rate-1000:               event_rate = 1.25 * C, burst_rate = 1.50 * C
-# A run whose file ends with a finished, uninterrupted measurement is skipped, so an interrupted grid
-# can be started again.
+# A run whose file ends with a finished, clean, uninterrupted measurement is skipped on restart.
+
+is_finished() {
+  [ -s "$1" ] && tail -n 1 "$1" | python3 -c '
+import json, sys
+try:
+    r = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+ok = (
+    isinstance(r, dict)
+    and r.get("type") == "complete"
+    and type(r.get("auth_errors")) is int
+    and r.get("auth_errors") == 0
+    and r.get("cleanup_all_terminated") is True
+    and r.get("interrupted") is False
+    and r.get("error") is None
+)
+sys.exit(0 if ok else 1)
+'
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -uo pipefail
 usage='usage: grid.sh [--calibrate] [--calibrate-start R] [--calibrate-step S] [--calibrate-seconds T] [--dry-run] [--dry-run-rate R] BIN_DIR OUT_DIR [REPS] [CELL...]'
 
@@ -45,7 +70,7 @@ reps=${3:-3}
 shift $(($# < 3 ? $# : 3))
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$repo/python/src
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo/python/src"
 
 # name, live resources, viewers, fixed events/s, exited history, event fraction of C, burst fraction of C
 cells=(
@@ -77,10 +102,6 @@ stop() {
 trap 'trap "" INT TERM; stop; exit 130' INT
 trap 'trap "" INT TERM; stop; exit 143' TERM
 
-is_finished() {
-  [ -s "$1" ] && tail -n 1 "$1" | grep -q '^{"type":"complete".*"interrupted":false.*"error":null}$'
-}
-
 scale_rate() {
   python3 -c 'import sys; print(f"{float(sys.argv[1]) * float(sys.argv[2]):.2f}")' "$1" "$2"
 }
@@ -105,7 +126,7 @@ cal_rate=
 if [ "$do_calibrate" -eq 1 ]; then
   cal_file=$out/calibrate.jsonl
   if [ "$dry_run" -eq 1 ]; then
-    echo "DRY_RUN calibrate: python3 $here/load.py --calibrate --resources 10000 --calibrate-start $cal_start --calibrate-step $cal_step --calibrate-seconds $cal_seconds --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out $cal_file"
+    echo "DRY_RUN calibrate: python3 $here/load.py --calibrate --resolve-in-doubt --resources 10000 --calibrate-start $cal_start --calibrate-step $cal_step --calibrate-seconds $cal_seconds --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out $cal_file"
     if is_finished "$cal_file"; then
       cal_rate=$(read_cal_rate "$cal_file")
     else
@@ -136,7 +157,7 @@ if [ "$do_calibrate" -eq 1 ]; then
         set -a
         . "$state/stack.env"
         set +a
-        exec timeout 3600 python3 "$here/load.py" --calibrate --resources 10000 \
+        exec timeout 3600 python3 "$here/load.py" --calibrate --resolve-in-doubt --resources 10000 \
           --calibrate-start "$cal_start" --calibrate-step "$cal_step" --calibrate-seconds "$cal_seconds" \
           --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out "$cal_file"
       ) &
@@ -171,7 +192,7 @@ for rep in $(seq "$reps"); do
     if [ "$do_calibrate" -eq 1 ]; then
       cell_rate=$(scale_rate "$cal_rate" "$ev_frac")
       cell_burst_rate=$(scale_rate "$cal_rate" "$burst_frac")
-      burst_args=(--burst-rate "$cell_burst_rate" --burst-seconds 5)
+      burst_args=(--burst-rate "$cell_burst_rate" --burst-seconds 5 --resolve-in-doubt)
     else
       cell_rate=$rate
       burst_args=(--burst-factor 10 --burst-seconds 5)

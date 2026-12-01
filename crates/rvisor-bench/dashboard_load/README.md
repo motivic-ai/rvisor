@@ -13,7 +13,7 @@ Synthetic load harness for the rvisor dashboard read-only JSON routes (`/v1/fron
   - `--detail-per-poll D` reads of `GET /v1/frontend/sandboxes/<id>` selected from a seeded RNG
   - `--metrics-per-poll M` (default `0`) reads of `GET /v1/frontend/sandboxes/<id>/metrics?t0=<unix ms>&t1=<unix ms>` selected like detail reads; on HTTP 404 or 405 at the first read, records `route_skip` with `"metrics route not available"` once and sends no further metrics reads in that run
 - Runs open-loop write churn at `--event-rate R` events/s (alternating create and terminate so the live count stays near `N`, falling back to create if no live sandboxes exist), with an optional midpoint burst via `--burst-factor B` or `--burst-rate R` (mutually exclusive) for `--burst-seconds T` seconds. Churn requests are never retried on the timing path; the Python SDK transport may still retry once on a fresh connection if a reused keep-alive socket fails for idempotent requests.
-- Resolves in-doubt churn creates (creates whose answer was lost or non-definitively failed) off the timing path on a dedicated background thread with its own HTTP connection, re-sending the same `request_id` / `Idempotency-Key`. Only after resolution completes may a recovered sandbox be chosen for a terminate.
+- With `--resolve-in-doubt`, resolves in-doubt churn creates (creates whose answer was lost or non-definitively failed) off the timing path on a dedicated background thread using its own SDK client connection, re-sending the same `request_id` / `Idempotency-Key`; only after resolution completes may a recovered sandbox be chosen for a terminate. Without `--resolve-in-doubt` (the default), in-doubt creates are resolved at cleanup only.
 - Records exact HTTP/1.1 wire bytes (status line + headers + body), separated error breakdowns and bounded sanitized samples, a per-second series for the entire run, harness CPU over the measurement window, dropped polls (`dropped_polls`), seeding retry/failure counts, achieved vs. intended churn rate, exited entries observed on the first checked list read, consistency violations and paged anomalies, in-doubt resolution records, interruption status, and cleanup completion into a JSONL file.
 - On normal exit, errors, Ctrl-C (`SIGINT`), and `SIGTERM`, cleanup terminates every known sandbox and acts as a backstop to resolve any remaining in-doubt creates (with bounded attempts; a second `SIGINT`/`SIGTERM` during cleanup does not abort cleanup). Any create that remains unresolved is counted in `cleanup_in_doubt` and sets `cleanup_all_terminated` to `false`. `load.py` exits `130` on `SIGINT` and `143` on `SIGTERM` (recording `interrupted: true` and the signal name), and exits `1` on HTTP 401 authentication failures, seeding/runtime errors, or incomplete cleanup.
 
@@ -25,7 +25,7 @@ Synthetic load harness for the rvisor dashboard read-only JSON routes (`/v1/fron
 
 ## New Flags
 
-Running `load.py` with only the flags of the first grid preserves the exact request sequence and schedule, while adding the new diagnostic fields to the JSONL output.
+Running `load.py` with only the flags of the first grid sends the same HTTP requests (method, path, query, and body in order) as the harness that recorded it (commit `d52ae792`, #1401) for viewer-only runs, churn-only runs, and churn-only runs with failing creates, while adding the new diagnostic fields to the JSONL output. `test_old_flags_match_main_request_sequence` holds this by running that commit's `load.py` beside this one; it needs the repository's history and skips in a shallow clone.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -34,7 +34,8 @@ Running `load.py` with only the flags of the first grid preserves the exact requ
 | `--pages-per-poll P` | `1` | Maximum pages to follow per poll via `cursor=<next_cursor>` in `paged` mode. |
 | `--burst-rate R` | none | Absolute churn rate (events/s) during the midpoint burst window; mutually exclusive with `--burst-factor`. |
 | `--metrics-per-poll M` | `0` | Number of `GET /v1/frontend/sandboxes/<id>/metrics?t0=<ms>&t1=<ms>` reads per poll (`60 000 ms` window). Disabled once on `404`/`405` at the first read. |
-| `--calibrate` | off | Run with zero viewers, ramping churn rate in steps until achieved rate `< 90%` of intended or any write fails; prints last held rate, failing step and reason, and failing step per-second series; cleans up created sandboxes. |
+| `--resolve-in-doubt` | off | Resolve in-doubt churn creates off the timing path during the run on a dedicated SDK client connection (default: resolve at cleanup only). |
+| `--calibrate` | off | Run with zero viewers, ramping churn rate in steps until achieved rate `< 90%` of intended or any write fails; records held rate `min(intended, achieved)` alongside intended rate, prints failing step and its per-second series, and cleans up created sandboxes. Exited sandboxes from earlier calibration steps remain in history during later steps. |
 | `--calibrate-start R` | `50.0` | Starting churn rate (events/s) for `--calibrate`. |
 | `--calibrate-step S` | `50.0` | Churn rate increment (events/s) per step for `--calibrate`. |
 | `--calibrate-seconds T` | `5.0` | Duration (seconds) per step for `--calibrate`. |
@@ -63,10 +64,10 @@ All timestamps `*_s` are monotonic seconds (`float`); latencies in per-second se
 - **`type: "calibrate_step"` (`--calibrate` runs only):**
   - `step` (int, 0-based), `intended_rate_per_s` (events/s), `intended_events` (count), `achieved_rate_per_s` (events/s), `succeeded` (count), `failed` (count), `window_s` (s), `passed` (`bool`), `reason` (`null`, `"write_failed"`, `"achieved_below_90pct"`, or `"write_failed_and_achieved_below_90pct"`), `series` (per-second records for that step).
 - **`type: "complete"` additions:**
-  - `error_breakdown`: `{"viewer": {<route>: ...}, "churn": {<route>: ...}}`, where each route holds `by_status` (HTTP status -> count), `by_code` (`error.code` or `"(none)"` -> count), `by_status_code` (`"<status>:<code>"` -> count), `by_transport` (transport kind -> count), and `samples` (first 5 samples per distinct `<status>:<code>` or `transport:<kind>`, each `{second, status, code, error, message[, transport]}` with headers stripped and `message` capped at 300 characters).
+  - `error_breakdown`: `{"viewer": {<route>: ...}, "churn": {<route>: ...}}`, where each route holds `by_status` (HTTP status -> count), `by_code` (`error.code` or `"(none)"` -> count), `by_status_code` (`"<status>:<code>"` -> count), `by_transport` (transport kind -> count), and `samples` (first 5 samples per distinct `<status>:<code>` or `transport:<kind>`, each `{second, status, code, error, message[, transport]}` sanitized of the API key and credential patterns, with bounded keys and serialized bytes).
   - `in_doubt_total` (count of churn creates that became in-doubt), `in_doubt_resolved_during_run` (count resolved on the background thread), `cleanup_resolved_in_doubt` (count the cleanup backstop still had to resolve).
   - `paged_anomalies` (`--list-mode paged` only): `{counts: {cursor_refused, repeated_entry, skipped_entry}, samples: {...}}` (first 5 samples per anomaly kind).
-  - `calibrate` (`--calibrate` only): `{last_held_rate_per_s, steps_passed, failing_step}`.
+  - `calibrate` (`--calibrate` only): `{last_held_rate_per_s, last_held_intended_rate_per_s, steps_passed, failing_step}`, where `last_held_rate_per_s` is `min(intended, achieved)` of the last passing step.
 
 ## What the First Grid Could Not Tell Apart
 
@@ -147,7 +148,7 @@ crates/rvisor-bench/dashboard_load/grid.sh --dry-run --calibrate target/release 
 python3 crates/rvisor-bench/dashboard_load/report.py ./dashboard-grid/*.jsonl
 ```
 
-Without `--calibrate`, `grid.sh` runs the exact recorded fixed grid (`--burst-factor 10 --burst-seconds 5`). With `--calibrate` (optional `--calibrate-start`, `--calibrate-step`, `--calibrate-seconds`), stage 0 runs `load.py --calibrate` once against a fresh stack into `<out>/calibrate.jsonl`, reads `last_held_rate_per_s` (`C`), and passes `--event-rate` and `--burst-rate` as the fractions in the table above. A finished uninterrupted `calibrate.jsonl` or `<cell>.<rep>.jsonl` is skipped on restart. The first recorded grid lives in `crates/rvisor-bench/BENCHMARKS.md`; no new result is recorded by this change.
+Without `--calibrate`, `grid.sh` runs the exact recorded fixed grid (`--burst-factor 10 --burst-seconds 5`, without `--resolve-in-doubt`). With `--calibrate` (optional `--calibrate-start`, `--calibrate-step`, `--calibrate-seconds`), stage 0 runs `load.py --calibrate --resolve-in-doubt` once against a fresh stack into `<out>/calibrate.jsonl`, reads `last_held_rate_per_s` (`C`, the achieved held rate `min(intended, achieved)` of the last passing step), and passes `--resolve-in-doubt`, `--event-rate`, and `--burst-rate` as the fractions in the table above. A finished `calibrate.jsonl` or `<cell>.<rep>.jsonl` (`auth_errors: 0`, `cleanup_all_terminated: true`, `interrupted: false`, `error: null`) is skipped on restart. The first recorded grid lives in `crates/rvisor-bench/BENCHMARKS.md`; no new result is recorded by this change.
 
 ## Consistency Check Scope
 

@@ -33,6 +33,8 @@ _SEED_RETRY_BASE_S = 0.2
 _DEFAULT_PAGE_LIMIT = 100
 _MAX_ERROR_SAMPLES = 5
 _MAX_ERROR_MSG_CHARS = 300
+_MAX_ERROR_OBJ_KEYS = 16
+_MAX_ERROR_SAMPLE_BYTES = 1024
 _IN_DOUBT_MAX_ATTEMPTS = 5
 _IN_DOUBT_RETRY_BASE_S = 0.05
 _METRICS_WINDOW_MS = 60_000
@@ -47,10 +49,24 @@ _SENSITIVE_KEY_SUBSTRINGS = (
     "password",
     "x-api-key",
 )
+_CRED_BOUNDARY = r"(?:(?<![a-zA-Z0-9_-])|(?<=\\n)|(?<=\\r)|(?<=\\t))"
 _HEADER_LINE_RE = re.compile(
     r"(?im)^[ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|x-[a-z0-9-]+|host|user-agent|accept|content-type|content-length|connection|idempotency-key)[ \t]*:.*$"
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_JSON_CRED_RE = re.compile(
+    r'(?i)"([^"\\]*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password)[^"\\]*)"\s*:\s*"(?:\\.|[^"\\])*"'
+)
+_ESCAPED_JSON_CRED_RE = re.compile(
+    r'(?i)((?P<q>\\+")[^"\\]*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password)[^"\\]*(?P=q))\s*:\s*(?P=q).*?(?P=q)'
+)
+_INLINE_CRED_HEADER_RE = re.compile(
+    rf"(?i){_CRED_BOUNDARY}(?:(?:authorization|proxy-authorization)\s*:\s*(?:[a-z0-9_-]+\s+)?[^\s,;\"'\\]+|x-api-key\s*:\s*[^\s,;\"'\\]+|(?:cookie|set-cookie)\s*:\s*[^\r\n\"'\\]+)"
+)
+_BEARER_RE = re.compile(rf"(?i){_CRED_BOUNDARY}Bearer\s+[^\s,\"';&\\]+")
+_BASIC_RE = re.compile(rf"(?i){_CRED_BOUNDARY}Basic\s+[^\s,\"';&\\]+")
+_KV_CRED_RE = re.compile(
+    rf"(?i){_CRED_BOUNDARY}([a-z0-9_-]*(?:token|api[_-]?key|secret|password))\s*=\s*(?!\[redacted\])[^\s&;,\"'\\)}}\]]+"
+)
 
 
 def _import_rvisor() -> tuple[Any, Any, Any, Any, Any, Any]:
@@ -134,22 +150,40 @@ class _CountingHTTPSConnection(_NoDelayMixin, http.client.HTTPSConnection):
     pass
 
 
-def _sanitize_text(text: str) -> str:
-    cleaned = _HEADER_LINE_RE.sub("", text)
+def _sanitize_text(
+    text: str,
+    *,
+    api_key: str | None = None,
+    max_chars: int = _MAX_ERROR_MSG_CHARS,
+) -> str:
+    cleaned = text
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[redacted]")
+    cleaned = _JSON_CRED_RE.sub(r'"\1":"[redacted]"', cleaned)
+    cleaned = _ESCAPED_JSON_CRED_RE.sub(r"\1:\g<q>[redacted]\g<q>", cleaned)
+    cleaned = _HEADER_LINE_RE.sub("", cleaned)
+    cleaned = _INLINE_CRED_HEADER_RE.sub("[redacted]", cleaned)
     cleaned = _BEARER_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _BASIC_RE.sub("Basic [redacted]", cleaned)
+    cleaned = _KV_CRED_RE.sub(r"\1=[redacted]", cleaned)
     cleaned = " ".join(cleaned.splitlines()).strip()
-    if len(cleaned) > _MAX_ERROR_MSG_CHARS:
-        return cleaned[:_MAX_ERROR_MSG_CHARS]
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars]
     return cleaned
 
 
-def _sanitize_error_obj(obj: Any, depth: int = 0) -> Any:
+def _sanitize_error_obj(
+    obj: Any,
+    *,
+    api_key: str | None = None,
+    depth: int = 0,
+) -> Any:
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, str):
-        return _sanitize_text(obj)
+        return _sanitize_text(obj, api_key=api_key)
     if depth >= 3:
-        return _sanitize_text(str(obj))
+        return _sanitize_text(str(obj), api_key=api_key)
     if isinstance(obj, Mapping):
         out: dict[str, Any] = {}
         for k, v in obj.items():
@@ -157,15 +191,71 @@ def _sanitize_error_obj(obj: Any, depth: int = 0) -> Any:
             kl = ks.lower()
             if any(sub in kl for sub in _SENSITIVE_KEY_SUBSTRINGS):
                 continue
-            out[ks] = _sanitize_error_obj(v, depth + 1)
+            if len(out) >= _MAX_ERROR_OBJ_KEYS:
+                break
+            out[_sanitize_text(ks, api_key=api_key)] = _sanitize_error_obj(
+                v, api_key=api_key, depth=depth + 1
+            )
         return out
     if isinstance(obj, list):
-        return [_sanitize_error_obj(v, depth + 1) for v in obj[:10]]
-    return _sanitize_text(str(obj))
+        return [_sanitize_error_obj(v, api_key=api_key, depth=depth + 1) for v in obj[:10]]
+    return _sanitize_text(str(obj), api_key=api_key)
 
 
-def _parse_error_body(raw: bytes | str | None) -> tuple[str | None, Any, str]:
+def _bound_error_sample(
+    sample: dict[str, Any],
+    *,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    encoded = json.dumps(sample, separators=(",", ":")).encode("utf-8")
+    if len(encoded) <= _MAX_ERROR_SAMPLE_BYTES:
+        return sample
+    bounded = dict(sample)
+    err_val = bounded.get("error")
+    bounded["error"] = None
+    base_len = len(json.dumps(bounded, separators=(",", ":")).encode("utf-8"))
+    if err_val is not None:
+        budget = _MAX_ERROR_SAMPLE_BYTES - base_len - 8
+        if budget > 0:
+            raw_err = (
+                err_val
+                if isinstance(err_val, str)
+                else json.dumps(err_val, separators=(",", ":"))
+            )
+            bounded["error"] = _sanitize_text(raw_err, api_key=api_key, max_chars=budget)
+    while len(json.dumps(bounded, separators=(",", ":")).encode("utf-8")) > _MAX_ERROR_SAMPLE_BYTES:
+        if isinstance(bounded.get("error"), str) and bounded["error"]:
+            bounded["error"] = bounded["error"][: max(0, len(bounded["error"]) - 32)] or None
+        elif isinstance(bounded.get("message"), str) and bounded["message"]:
+            bounded["message"] = bounded["message"][: max(0, len(bounded["message"]) - 32)]
+        else:
+            break
+    return bounded
+
+
+class _Sanitizer:
+    """Shared sanitizer stripping the API key and credential patterns from all output strings."""
+
+    def __init__(self, api_key: str | None = None) -> None:
+        self.api_key = api_key or None
+
+    def text(self, value: str, *, max_chars: int = _MAX_ERROR_MSG_CHARS) -> str:
+        return _sanitize_text(value, api_key=self.api_key, max_chars=max_chars)
+
+    def obj(self, value: Any) -> Any:
+        return _sanitize_error_obj(value, api_key=self.api_key)
+
+    def bound_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
+        return _bound_error_sample(sample, api_key=self.api_key)
+
+
+def _parse_error_body(
+    raw: bytes | str | None,
+    *,
+    sanitizer: _Sanitizer | None = None,
+) -> tuple[str | None, Any, str]:
     """Extract (code, sanitized_error_obj, sanitized_message) from an HTTP error body."""
+    san = sanitizer if sanitizer is not None else _Sanitizer()
     if raw is None:
         return None, None, ""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
@@ -176,30 +266,32 @@ def _parse_error_body(raw: bytes | str | None) -> tuple[str | None, Any, str]:
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError:
-            return None, None, _sanitize_text(stripped)
+            return None, None, san.text(stripped)
         if isinstance(payload, Mapping):
             err_val = payload.get("error")
             if isinstance(err_val, Mapping):
                 raw_code = err_val.get("code")
-                code = raw_code if isinstance(raw_code, str) and raw_code else None
+                code = san.text(raw_code) if isinstance(raw_code, str) and raw_code else None
                 raw_msg = (
                     err_val.get("message")
                     or payload.get("message")
                     or payload.get("detail")
                     or ""
                 )
-                return code, _sanitize_error_obj(err_val), _sanitize_text(str(raw_msg))
+                return code, san.obj(err_val), san.text(str(raw_msg))
             if isinstance(err_val, str) and err_val:
                 raw_msg = payload.get("message") or payload.get("detail") or ""
-                return err_val, _sanitize_text(err_val), _sanitize_text(str(raw_msg))
+                clean_code = san.text(err_val)
+                return clean_code, clean_code, san.text(str(raw_msg))
             raw_code = payload.get("code")
             if isinstance(raw_code, str) and raw_code:
                 raw_msg = payload.get("message") or payload.get("detail") or ""
-                err_obj = payload.get("error") if payload.get("error") is not None else raw_code
-                return raw_code, _sanitize_error_obj(err_obj), _sanitize_text(str(raw_msg))
+                clean_code = san.text(raw_code)
+                err_obj = payload.get("error") if payload.get("error") is not None else clean_code
+                return clean_code, san.obj(err_obj), san.text(str(raw_msg))
             raw_msg = payload.get("message") or payload.get("detail") or ""
-            return None, _sanitize_error_obj(err_val), _sanitize_text(str(raw_msg))
-    return None, None, _sanitize_text(stripped)
+            return None, san.obj(err_val), san.text(str(raw_msg))
+    return None, None, san.text(stripped)
 
 
 def _classify_transport_error(exc: BaseException) -> str:
@@ -255,8 +347,9 @@ def _classify_transport_error(exc: BaseException) -> str:
 class _ErrorTracker:
     """Thread-safe error breakdown per side (viewer/churn) and per route with bounded samples."""
 
-    def __init__(self) -> None:
+    def __init__(self, sanitizer: _Sanitizer | None = None) -> None:
         self._lock = threading.Lock()
+        self._sanitizer = sanitizer if sanitizer is not None else _Sanitizer()
         self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}}
 
     def _route_bucket_locked(self, side: str, route: str) -> dict[str, Any]:
@@ -281,10 +374,19 @@ class _ErrorTracker:
         raw_body: bytes | str | None,
         second: int,
     ) -> tuple[str | None, str]:
-        code, err_obj, msg = _parse_error_body(raw_body)
+        code, err_obj, msg = _parse_error_body(raw_body, sanitizer=self._sanitizer)
         code_key = code if code is not None else "(none)"
         sc_key = f"{status}:{code_key}"
         st_key = str(status)
+        sample = self._sanitizer.bound_sample(
+            {
+                "second": second,
+                "status": status,
+                "code": code,
+                "error": err_obj,
+                "message": msg,
+            }
+        )
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_status"][st_key] = b["by_status"].get(st_key, 0) + 1
@@ -292,15 +394,7 @@ class _ErrorTracker:
             b["by_status_code"][sc_key] = b["by_status_code"].get(sc_key, 0) + 1
             samples = b["samples"].setdefault(sc_key, [])
             if len(samples) < _MAX_ERROR_SAMPLES:
-                samples.append(
-                    {
-                        "second": second,
-                        "status": status,
-                        "code": code,
-                        "error": err_obj,
-                        "message": msg,
-                    }
-                )
+                samples.append(sample)
         return code, msg
 
     def record_transport_error(
@@ -312,22 +406,23 @@ class _ErrorTracker:
         second: int,
     ) -> None:
         t_key = f"transport:{kind}"
-        msg = _sanitize_text(raw_message)
+        msg = self._sanitizer.text(raw_message)
+        sample = self._sanitizer.bound_sample(
+            {
+                "second": second,
+                "status": 0,
+                "code": None,
+                "transport": kind,
+                "error": None,
+                "message": msg,
+            }
+        )
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_transport"][kind] = b["by_transport"].get(kind, 0) + 1
             samples = b["samples"].setdefault(t_key, [])
             if len(samples) < _MAX_ERROR_SAMPLES:
-                samples.append(
-                    {
-                        "second": second,
-                        "status": 0,
-                        "code": None,
-                        "transport": kind,
-                        "error": None,
-                        "message": msg,
-                    }
-                )
+                samples.append(sample)
 
     def record_client_error(
         self,
@@ -338,25 +433,27 @@ class _ErrorTracker:
         raw_message: str,
         second: int,
     ) -> None:
-        sc_key = f"{status}:{code}"
+        clean_code = self._sanitizer.text(code)
+        sc_key = f"{status}:{clean_code}"
         st_key = str(status)
-        msg = _sanitize_text(raw_message)
+        msg = self._sanitizer.text(raw_message)
+        sample = self._sanitizer.bound_sample(
+            {
+                "second": second,
+                "status": status,
+                "code": clean_code,
+                "error": clean_code,
+                "message": msg,
+            }
+        )
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_status"][st_key] = b["by_status"].get(st_key, 0) + 1
-            b["by_code"][code] = b["by_code"].get(code, 0) + 1
+            b["by_code"][clean_code] = b["by_code"].get(clean_code, 0) + 1
             b["by_status_code"][sc_key] = b["by_status_code"].get(sc_key, 0) + 1
             samples = b["samples"].setdefault(sc_key, [])
             if len(samples) < _MAX_ERROR_SAMPLES:
-                samples.append(
-                    {
-                        "second": second,
-                        "status": status,
-                        "code": code,
-                        "error": code,
-                        "message": msg,
-                    }
-                )
+                samples.append(sample)
 
     def snapshot(self) -> dict[str, dict[str, dict[str, Any]]]:
         with self._lock:
@@ -463,85 +560,17 @@ class _ViewerClient:
                 self.close()
             return resp.status, body, wire_bytes, send_s, done_s, None, None
         except Exception as exc:
+            done_s = time.monotonic()
             self.close()
             return (
                 0,
                 b"",
                 0,
                 send_s,
-                time.monotonic(),
+                done_s,
                 f"{type(exc).__name__}: {exc}",
                 _classify_transport_error(exc),
             )
-
-
-class _ResolverClient:
-    """Dedicated single-connection HTTP/1.1 client for off-path in-doubt create resolution."""
-
-    def __init__(self, base_url: str, api_key: str | None, timeout: float) -> None:
-        parsed = urllib.parse.urlsplit(base_url.strip())
-        scheme = parsed.scheme.lower()
-        if scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"unsupported HTTP API URL: {base_url!r}")
-        self._scheme = scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or (443 if scheme == "https" else 80)
-        self._base_path = parsed.path.rstrip("/")
-        self._timeout = timeout
-        self._api_key = api_key
-        self._conn: http.client.HTTPConnection | None = None
-
-    def _ensure_conn(self) -> http.client.HTTPConnection:
-        if self._conn is None:
-            if self._scheme == "https":
-                self._conn = _CountingHTTPSConnection(
-                    self._host,
-                    self._port,
-                    timeout=self._timeout,
-                    context=ssl.create_default_context(),
-                )
-            else:
-                self._conn = _CountingHTTPConnection(
-                    self._host, self._port, timeout=self._timeout
-                )
-        return self._conn
-
-    def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-
-    def create_sandbox_raw(
-        self, request_id: str
-    ) -> tuple[int, bytes, str | None, str | None]:
-        full_path = f"{self._base_path}/v1/sandboxes"
-        body_bytes = json.dumps(
-            {"request_id": request_id, "mode": "create", "tier": "on_demand"},
-            separators=(",", ":"),
-        ).encode("utf-8")
-        headers: dict[str, str] = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Connection": "keep-alive",
-            "Idempotency-Key": request_id,
-        }
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        conn = self._ensure_conn()
-        try:
-            conn.request("POST", full_path, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            body = resp.read()
-            status = resp.status
-            if resp.will_close:
-                self.close()
-            return status, body, None, None
-        except Exception as exc:
-            self.close()
-            return 0, b"", f"{type(exc).__name__}: {exc}", _classify_transport_error(exc)
 
 
 class _JsonlWriter:
@@ -1039,14 +1068,15 @@ def _extract_job_from_create_body(body: bytes) -> tuple[str, bool]:
 
 
 def _resolve_in_doubt_raw(
-    rclient: _ResolverClient,
+    rclient: Any,
+    api_error_cls: type[Exception],
     request_id: str,
     *,
     attempts: int = _IN_DOUBT_MAX_ATTEMPTS,
     stop_event: _StopEvent | threading.Event | None = None,
     on_status: Callable[[int], None] | None = None,
 ) -> tuple[bool, str | None, bool | None, int, bool]:
-    """Re-send an in-doubt create with the same request_id on a dedicated connection.
+    """Re-send an in-doubt create with the same request_id via a dedicated SDK Client.
 
     Returns (resolved, job_id, sandbox_existed, attempts_used, already_exited).
     HTTP 200 OK means the API deduplicated an existing sandbox (sandbox_existed=True);
@@ -1054,21 +1084,41 @@ def _resolve_in_doubt_raw(
     """
     delay = _IN_DOUBT_RETRY_BASE_S
     used = 0
+    payload = {"request_id": request_id, "mode": "create", "tier": "on-demand"}
     for idx in range(attempts):
         if stop_event is not None and stop_event.is_set():
             return False, None, None, used, False
         used = idx + 1
-        status, body, err_str, _t_kind = rclient.create_sandbox_raw(request_id)
-        if err_str is None and on_status is not None:
-            on_status(status)
-        if err_str is None and status in (200, 201):
-            try:
-                jid, exited = _extract_job_from_create_body(body)
-                return True, jid, (status == 200), used, exited
-            except Exception:
-                pass
-        elif err_str is None and 400 <= status < 500 and status not in (401, 403, 408, 409, 429):
-            return True, None, False, used, False
+        try:
+            # Client.create_sandbox discards the HTTP status (200 vs 201); _request preserves it
+            # while sending the exact SDK headers on this client's dedicated connection.
+            resp = rclient._request(
+                "POST",
+                "/v1/sandboxes",
+                json_body=payload,
+                extra_headers={"Idempotency-Key": request_id},
+                idempotent=True,
+            )
+            if on_status is not None:
+                on_status(resp.status)
+            if resp.status in (200, 201):
+                try:
+                    jid, exited = _extract_job_from_create_body(resp.body)
+                    return True, jid, (resp.status == 200), used, exited
+                except Exception:
+                    pass
+        except api_error_cls as exc:
+            status = getattr(exc, "status", 0)
+            if on_status is not None and isinstance(status, int) and status > 0:
+                on_status(status)
+            if (
+                isinstance(status, int)
+                and 400 <= status < 500
+                and status not in (401, 403, 408, 409, 429)
+            ):
+                return True, None, False, used, False
+        except Exception:
+            pass
         if idx + 1 < attempts:
             if stop_event is not None:
                 if stop_event.wait(delay):
@@ -1082,11 +1132,14 @@ def _resolve_in_doubt_raw(
 def _in_doubt_reason_for_exc(
     exc: Exception,
     api_error_cls: type[Exception],
+    *,
+    sanitizer: _Sanitizer | None = None,
 ) -> str:
+    san = sanitizer if sanitizer is not None else _Sanitizer()
     if isinstance(exc, api_error_cls):
-        code, _err_obj, _msg = _parse_error_body(getattr(exc, "body", None))
+        code, _err_obj, _msg = _parse_error_body(getattr(exc, "body", None), sanitizer=san)
         if code is None and isinstance(getattr(exc, "code", None), str) and exc.code:
-            code = exc.code
+            code = san.text(exc.code)
         status = getattr(exc, "status", 0)
         return f"http_{status}:{code}" if code else f"http_{status}"
     return f"transport:{_classify_transport_error(exc)}"
@@ -1103,9 +1156,11 @@ def _make_request_record(
     primary: bool = False,
     error_code: str | None = None,
     page: int | None = None,
+    sanitizer: _Sanitizer | None = None,
 ) -> dict[str, Any]:
+    san = sanitizer if sanitizer is not None else _Sanitizer()
     status, _body, wire_bytes, send_s, done_s, error, transport_kind = res
-    err = error if error is not None else (None if 200 <= status < 300 else f"http_{status}")
+    err = san.text(error) if error is not None else (None if 200 <= status < 300 else f"http_{status}")
     rec: dict[str, Any] = {
         "type": "request",
         "viewer": viewer,
@@ -1120,7 +1175,7 @@ def _make_request_record(
         "error": err,
     }
     if error_code is not None:
-        rec["error_code"] = error_code
+        rec["error_code"] = san.text(error_code)
     if transport_kind is not None:
         rec["transport_error_kind"] = transport_kind
     if page is not None:
@@ -1160,6 +1215,7 @@ class LoadConfig:
     seed_concurrency: int = 16
     churn_concurrency: int = 16
     timeout: float = 30.0
+    resolve_in_doubt: bool = False
     calibrate: bool = False
     calibrate_start: float = 50.0
     calibrate_step: float = 50.0
@@ -1172,7 +1228,11 @@ def format_calibrate_summary(complete: Mapping[str, Any]) -> str:
     if not isinstance(cal, Mapping):
         return "calibrate: no calibration summary"
     last_held = float(cal.get("last_held_rate_per_s", 0.0))
-    lines = [f"calibrate: last_held_rate={last_held:.2f}/s"]
+    intended = cal.get("last_held_intended_rate_per_s")
+    if isinstance(intended, (int, float)):
+        lines = [f"calibrate: last_held_rate={last_held:.2f}/s (intended={float(intended):.2f}/s)"]
+    else:
+        lines = [f"calibrate: last_held_rate={last_held:.2f}/s"]
     failing = cal.get("failing_step")
     if isinstance(failing, Mapping):
         lines.append(
@@ -1224,6 +1284,7 @@ def run_load(
     if urllib.parse.urlsplit(resolved_url).scheme.lower() not in ("http", "https"):
         raise ValueError(f"dashboard load requires an http(s) API URL, got {resolved_url!r}")
     resolved_key = resolve_api_key(api_key)
+    sanitizer = _Sanitizer(resolved_key)
 
     client = Client(
         url=resolved_url,
@@ -1234,7 +1295,7 @@ def run_load(
     )
     writer = _JsonlWriter(config.out)
     tracker = LifecycleTracker()
-    error_tracker = _ErrorTracker()
+    error_tracker = _ErrorTracker(sanitizer)
     paged_anomalies = _PagedAnomalyTracker()
     stop_event = _StopEvent()
     master_rng = random.Random(config.seed)
@@ -1361,7 +1422,9 @@ def run_load(
             except Exception as exc:
                 if isinstance(exc, ApiError):
                     _note_status(exc.status)
-                tracker.update_in_doubt_reason(req_id, _in_doubt_reason_for_exc(exc, ApiError))
+                tracker.update_in_doubt_reason(
+                    req_id, _in_doubt_reason_for_exc(exc, ApiError, sanitizer=sanitizer)
+                )
                 if attempt == 0 and _is_definitive_create_rejection(exc, ApiError):
                     tracker.clear_in_doubt(req_id)
                 retryable = (
@@ -1407,7 +1470,13 @@ def run_load(
 
     def _resolver_loop() -> None:
         nonlocal in_doubt_resolved_during_run
-        rclient = _ResolverClient(resolved_url, resolved_key, config.timeout)
+        rclient = Client(
+            url=resolved_url,
+            api_key=resolved_key,
+            timeout=config.timeout,
+            pool_size=1,
+            keep_alive=True,
+        )
         try:
             while True:
                 item = in_doubt_queue.get()
@@ -1419,6 +1488,7 @@ def run_load(
                 req_id, why = item
                 resolved, jid, existed, attempts_used, already_exited = _resolve_in_doubt_raw(
                     rclient,
+                    ApiError,
                     req_id,
                     attempts=_IN_DOUBT_MAX_ATTEMPTS,
                     stop_event=stop_event,
@@ -1480,24 +1550,21 @@ def run_load(
                 if time.monotonic() >= window_end:
                     break
 
-                # Phase A: sandboxes list (full or paged)
+                # Phase A: sandboxes list (full or paged); defer error parsing/locking to Phase E.
                 paged_results: list[
                     tuple[
                         int,
                         str,
                         tuple[int, bytes, int, float, float, str | None, str | None],
-                        str | None,
                         list[Mapping[str, Any]] | None,
                         str | None,
                         str | None,
                     ]
                 ] = []
                 l_res: tuple[int, bytes, int, float, float, str | None, str | None] | None = None
-                l_err_code: str | None = None
 
                 if config.list_mode == "full":
                     l_res = vclient.get("/v1/frontend/sandboxes")
-                    l_err_code = _record_viewer_res("sandboxes_list", l_res)
                 else:
                     next_cur: str | None = None
                     for page_idx in range(config.pages_per_poll):
@@ -1512,47 +1579,11 @@ def run_load(
                                 f"&cursor={urllib.parse.quote(next_cur, safe='')}"
                             )
                         p_res = vclient.get(ppath)
-                        p_err_code = _record_viewer_res("sandboxes_list", p_res)
-                        p_status, p_body, _p_bytes, _p_send, p_done, p_err, _p_tk = p_res
+                        p_status, p_body, _p_bytes, _p_send, _p_done, p_err, _p_tk = p_res
 
                         parsed_items: list[Mapping[str, Any]] | None = None
                         parsed_next: str | None = None
                         parse_err: str | None = None
-
-                        is_cursor_refused = p_err is None and (
-                            p_err_code in ("invalid_cursor", "cursor_unavailable")
-                            or (page_idx > 0 and p_status in (400, 410))
-                        )
-                        if is_cursor_refused:
-                            _c, _eo, ref_msg = _parse_error_body(p_body)
-                            paged_anomalies.record(
-                                "cursor_refused",
-                                {
-                                    "viewer": viewer_idx,
-                                    "poll": poll_idx,
-                                    "page": page_idx,
-                                    "second": _run_second(p_done),
-                                    "status": p_status,
-                                    "code": p_err_code,
-                                    "message": ref_msg,
-                                },
-                            )
-                            writer.write(
-                                {
-                                    "type": "violation",
-                                    "job_id": None,
-                                    "kind": "cursor_refused",
-                                    "count": 1,
-                                    "viewer": viewer_idx,
-                                    "poll": poll_idx,
-                                    "page": page_idx,
-                                    "intended_send_s": intended_t,
-                                    "actual_send_s": p_res[3],
-                                    "done_s": p_done,
-                                }
-                            )
-                            paged_results.append((page_idx, ppath, p_res, p_err_code, None, None, None))
-                            break
 
                         need_eager_parse = config.pages_per_poll > 1
                         if need_eager_parse and p_status == 200 and p_err is None:
@@ -1566,10 +1597,10 @@ def run_load(
                                 else:
                                     parse_err = "missing sandboxes list"
                             except Exception as exc:
-                                parse_err = f"decode_error: {exc}"
+                                parse_err = sanitizer.text(f"decode_error: {exc}")
 
                         paged_results.append(
-                            (page_idx, ppath, p_res, p_err_code, parsed_items, parsed_next, parse_err)
+                            (page_idx, ppath, p_res, parsed_items, parsed_next, parse_err)
                         )
                         if p_status != 200 or p_err is not None or parse_err is not None or parsed_next is None:
                             break
@@ -1591,6 +1622,7 @@ def run_load(
                                 intended_t,
                                 w_res,
                                 error_code=w_err_code,
+                                sanitizer=sanitizer,
                             )
                         )
                         if w_res[0] == 403:
@@ -1629,6 +1661,7 @@ def run_load(
                             intended_t,
                             d_res,
                             error_code=d_err_code,
+                            sanitizer=sanitizer,
                         )
                     )
 
@@ -1657,6 +1690,7 @@ def run_load(
                             intended_t,
                             m_res,
                             error_code=m_err_code,
+                            sanitizer=sanitizer,
                         )
                     )
                     if 200 <= m_res[0] < 300:
@@ -1687,6 +1721,7 @@ def run_load(
                 # Phase E: parse/check list body after all dependent HTTP requests
                 if config.list_mode == "full":
                     assert l_res is not None
+                    l_err_code = _record_viewer_res("sandboxes_list", l_res)
                     l_status, l_body, _l_bytes, l_send, l_done, l_err, _l_tk = l_res
                     list_rec = _make_request_record(
                         viewer_idx,
@@ -1697,6 +1732,7 @@ def run_load(
                         l_res,
                         primary=True,
                         error_code=l_err_code,
+                        sanitizer=sanitizer,
                     )
                     list_rec["checked"] = False
                     if want_check and l_status == 200 and l_err is None:
@@ -1735,13 +1771,14 @@ def run_load(
                                     _run_second(l_done),
                                 )
                         except Exception as exc:
-                            list_rec["error"] = f"decode_error: {exc}"
+                            clean_dec = sanitizer.text(f"decode_error: {exc}")
+                            list_rec["error"] = clean_dec
                             error_tracker.record_client_error(
                                 "viewer",
                                 "sandboxes_list",
                                 l_status,
                                 "decode_error",
-                                f"decode_error: {exc}",
+                                clean_dec,
                                 _run_second(l_done),
                             )
                     writer.write(list_rec)
@@ -1749,8 +1786,41 @@ def run_load(
                     checked_pages: list[tuple[int, list[Mapping[str, Any]], str | None]] = []
                     page_recs: list[dict[str, Any]] = []
                     all_ok = True
-                    for page_idx, ppath, p_res, p_err_code, p_items, p_next, p_parse_err in paged_results:
-                        p_status, p_body, _p_bytes, _p_send, p_done, p_err, _p_tk = p_res
+                    for page_idx, ppath, p_res, p_items, p_next, p_parse_err in paged_results:
+                        p_err_code = _record_viewer_res("sandboxes_list", p_res)
+                        p_status, p_body, _p_bytes, p_send, p_done, p_err, _p_tk = p_res
+                        is_cursor_refused = p_err is None and (
+                            p_err_code in ("invalid_cursor", "cursor_unavailable")
+                            or (page_idx > 0 and p_status in (400, 410))
+                        )
+                        if is_cursor_refused:
+                            _c, _eo, ref_msg = _parse_error_body(p_body, sanitizer=sanitizer)
+                            paged_anomalies.record(
+                                "cursor_refused",
+                                {
+                                    "viewer": viewer_idx,
+                                    "poll": poll_idx,
+                                    "page": page_idx,
+                                    "second": _run_second(p_done),
+                                    "status": p_status,
+                                    "code": p_err_code,
+                                    "message": ref_msg,
+                                },
+                            )
+                            writer.write(
+                                {
+                                    "type": "violation",
+                                    "job_id": None,
+                                    "kind": "cursor_refused",
+                                    "count": 1,
+                                    "viewer": viewer_idx,
+                                    "poll": poll_idx,
+                                    "page": page_idx,
+                                    "intended_send_s": intended_t,
+                                    "actual_send_s": p_send,
+                                    "done_s": p_done,
+                                }
+                            )
                         prec = _make_request_record(
                             viewer_idx,
                             poll_idx,
@@ -1761,6 +1831,7 @@ def run_load(
                             primary=(page_idx == 0),
                             error_code=p_err_code,
                             page=page_idx,
+                            sanitizer=sanitizer,
                         )
                         prec["checked"] = False
                         if p_status == 200 and p_err is None:
@@ -1775,7 +1846,7 @@ def run_load(
                                     else:
                                         p_parse_err = "missing sandboxes list"
                                 except Exception as exc:
-                                    p_parse_err = f"decode_error: {exc}"
+                                    p_parse_err = sanitizer.text(f"decode_error: {exc}")
                             if p_parse_err is not None:
                                 prec["error"] = p_parse_err
                                 all_ok = False
@@ -1895,6 +1966,7 @@ def run_load(
     ) -> tuple[bool, str, float, float]:
         nonlocal churn_attempted, churn_succeeded, churn_failed, in_doubt_total
         actual_send_s = time.monotonic()
+        done_s: float | None = None
         job_id: str | None = None
         ok = False
         err_msg: str | None = None
@@ -1908,7 +1980,10 @@ def run_load(
                 picked, actual_send_s = tracker.claim_live_for_terminate(rng)
             if picked is not None:
                 job_id = picked
-                client.terminate_sandbox(job_id)
+                try:
+                    client.terminate_sandbox(job_id)
+                finally:
+                    done_s = time.monotonic()
                 tracker.record_terminated_ok(job_id)
             else:
                 actual_op = "create"
@@ -1916,22 +1991,27 @@ def run_load(
                 tracker.register_in_doubt(req_id, why="in_flight")
                 actual_send_s = time.monotonic()
                 try:
-                    job_id = client.create_sandbox(request_id=req_id).job_id
+                    info = client.create_sandbox(request_id=req_id)
+                    done_s = time.monotonic()
+                    job_id = info.job_id
                 except Exception as exc:
+                    done_s = time.monotonic()
                     if _is_definitive_create_rejection(exc, ApiError):
                         tracker.clear_in_doubt(req_id)
                     else:
-                        why = _in_doubt_reason_for_exc(exc, ApiError)
+                        why = _in_doubt_reason_for_exc(exc, ApiError, sanitizer=sanitizer)
                         tracker.update_in_doubt_reason(req_id, why)
                         with in_doubt_stats_lock:
                             in_doubt_total += 1
-                        in_doubt_queue.put((req_id, why))
+                        if config.resolve_in_doubt:
+                            in_doubt_queue.put((req_id, why))
                     raise
                 tracker.record_created_live(job_id, request_id=req_id)
             ok = True
         except Exception as exc:
-            done_err_s = time.monotonic()
-            sec = _run_second(done_err_s)
+            if done_s is None:
+                done_s = time.monotonic()
+            sec = _run_second(done_s)
             if isinstance(exc, ApiError):
                 _note_status(exc.status)
                 err_status = exc.status
@@ -1945,8 +2025,8 @@ def run_load(
                 error_tracker.record_transport_error(
                     "churn", actual_op, err_transport, f"{type(exc).__name__}: {exc}", sec
                 )
-            err_msg = f"{type(exc).__name__}: {exc}"
-        done_s = time.monotonic()
+            err_msg = sanitizer.text(f"{type(exc).__name__}: {exc}")
+        assert done_s is not None
         with churn_stats_lock:
             churn_attempted += 1
             churn_succeeded += int(ok)
@@ -2048,38 +2128,38 @@ def run_load(
                 cpu_start_s = time.process_time()
                 if on_phase is not None:
                     on_phase("before_measure")
-                _start_resolver()
+                if config.resolve_in_doubt:
+                    _start_resolver()
 
                 step_idx = 0
                 last_held_rate = 0.0
+                last_held_intended_rate = 0.0
                 failing_step: dict[str, Any] | None = None
                 n_cw = max(1, config.churn_concurrency)
 
                 while not stop_event.is_set():
                     rate = config.calibrate_start + step_idx * config.calibrate_step
-                    step_start = time.monotonic()
-                    step_end = step_start + config.calibrate_seconds
-                    step_sched, _step_int_rate = compute_churn_schedule(
-                        step_start,
-                        config.calibrate_seconds,
-                        rate,
-                        1.0,
-                        0.0,
-                    )
-                    churn_intended_events += len(step_sched)
                     step_q: queue.Queue[tuple[int, str, float, bool] | None] = queue.Queue()
                     step_events: list[tuple[str, bool, float, float]] = []
                     step_lock = threading.Lock()
                     step_threads: list[threading.Thread] = []
+                    threads_ready = threading.Barrier(n_cw + 2)
+                    sched_go = threading.Event()
+                    step_end_box = [math.inf]
+                    step_sched_box: list[tuple[list[tuple[float, bool]], float]] = []
 
-                    def _step_worker(w_seed: int, s_end: float, s_idx: int) -> None:
+                    def _step_worker(w_seed: int, s_idx: int) -> None:
                         rng_w = random.Random(w_seed)
+                        try:
+                            threads_ready.wait()
+                        except threading.BrokenBarrierError:
+                            return
                         while True:
                             it = step_q.get()
                             if it is None:
                                 return
                             sq, op_s, it_t, ib = it
-                            if stop_event.is_set() or time.monotonic() >= s_end:
+                            if stop_event.is_set() or time.monotonic() >= step_end_box[0]:
                                 continue
                             _run_churn_op(
                                 rng_w,
@@ -2092,34 +2172,75 @@ def run_load(
                                 step_lock=step_lock,
                             )
 
+                    def _step_sched_runner() -> None:
+                        try:
+                            threads_ready.wait()
+                        except threading.BrokenBarrierError:
+                            for _ in range(n_cw):
+                                step_q.put(None)
+                            return
+                        sched_go.wait()
+                        if not step_sched_box or stop_event.is_set():
+                            for _ in range(n_cw):
+                                step_q.put(None)
+                            return
+                        s_sched, s_end = step_sched_box[0]
+                        _churn_scheduler(s_sched, s_end, n_cw, step_q)
+
+                    step_start = 0.0
+                    step_end = 0.0
+                    step_sched: list[tuple[float, bool]] = []
                     try:
                         for i in range(n_cw):
                             t = threading.Thread(
                                 target=_step_worker,
-                                args=(master_rng.getrandbits(64), step_end, step_idx),
+                                args=(master_rng.getrandbits(64), step_idx),
                                 name=f"dashboard-churn-{i}",
                                 daemon=True,
                             )
                             t.start()
                             step_threads.append(t)
                         st_sched = threading.Thread(
-                            target=_churn_scheduler,
-                            args=(step_sched, step_end, n_cw, step_q),
+                            target=_step_sched_runner,
                             name="dashboard-churn-sched",
                             daemon=True,
                         )
                         st_sched.start()
                         step_threads.append(st_sched)
+                        threads_ready.wait()
+                        step_start = time.monotonic()
+                        step_end = step_start + config.calibrate_seconds
+                        step_end_box[0] = step_end
+                        step_sched, _step_int_rate = compute_churn_schedule(
+                            step_start,
+                            config.calibrate_seconds,
+                            rate,
+                            1.0,
+                            0.0,
+                        )
+                        churn_intended_events += len(step_sched)
+                        step_sched_box.append((step_sched, step_end))
+                        sched_go.set()
                         _wait_until(step_end, stop_event)
                     finally:
+                        threads_ready.abort()
+                        sched_go.set()
                         for _ in range(n_cw):
                             step_q.put(None)
                         for t in step_threads:
                             t.join()
 
                     step_actual_end = min(time.monotonic(), step_end)
-                    step_window_s = max(0.0, step_actual_end - step_start)
-                    step_ok = sum(1 for _o, ok_s, _s, _d in step_events if ok_s)
+                    step_window_s = (
+                        config.calibrate_seconds
+                        if step_actual_end >= step_end
+                        else max(0.0, step_actual_end - step_start)
+                    )
+                    step_ok = sum(
+                        1
+                        for _o, ok_s, _s, d_s in step_events
+                        if ok_s and step_start <= d_s <= step_actual_end
+                    )
                     step_fail = sum(1 for _o, ok_s, _s, _d in step_events if not ok_s)
                     step_achieved = (step_ok / step_window_s) if step_window_s > 0.0 else 0.0
                     step_series = build_per_second_series(
@@ -2160,7 +2281,8 @@ def run_load(
                     }
                     writer.write(step_rec)
                     if reason is None:
-                        last_held_rate = rate
+                        last_held_rate = min(rate, step_achieved)
+                        last_held_intended_rate = rate
                         step_idx += 1
                     else:
                         failing_step = step_rec
@@ -2176,6 +2298,7 @@ def run_load(
                 )
                 calibrate_summary = {
                     "last_held_rate_per_s": last_held_rate,
+                    "last_held_intended_rate_per_s": last_held_intended_rate,
                     "steps_passed": step_idx,
                     "failing_step": failing_step,
                 }
@@ -2218,7 +2341,8 @@ def run_load(
                     )
                     sched_t.start()
                     started_threads.append(sched_t)
-                    _start_resolver()
+                    if config.resolve_in_doubt:
+                        _start_resolver()
 
                 for v_idx in range(config.viewers):
                     t = threading.Thread(
@@ -2236,7 +2360,7 @@ def run_load(
     except BaseException as exc:
         if isinstance(exc, KeyboardInterrupt) and interrupted_signal is None:
             interrupted_signal = int(signal.SIGINT)
-        run_error = f"{type(exc).__name__}: {exc}"
+        run_error = sanitizer.text(f"{type(exc).__name__}: {exc}")
         raise
     finally:
         try:
@@ -2255,7 +2379,7 @@ def run_load(
                     resolver_thread.join()
         except BaseException as exc:
             if run_error is None:
-                run_error = f"{type(exc).__name__}: {exc}"
+                run_error = sanitizer.text(f"{type(exc).__name__}: {exc}")
             raise
         finally:
             try:
@@ -2302,11 +2426,18 @@ def run_load(
                     def _resolve_in_doubt_one(req_id: str) -> bool:
                         nonlocal cleanup_resolved_in_doubt
                         why = tracker.in_doubt_reason(req_id)
-                        rclient = _ResolverClient(resolved_url, resolved_key, config.timeout)
+                        rclient = Client(
+                            url=resolved_url,
+                            api_key=resolved_key,
+                            timeout=config.timeout,
+                            pool_size=1,
+                            keep_alive=True,
+                        )
                         try:
                             resolved, jid, existed, attempts_used, already_exited = (
                                 _resolve_in_doubt_raw(
                                     rclient,
+                                    ApiError,
                                     req_id,
                                     attempts=3,
                                     stop_event=None,
@@ -2405,7 +2536,7 @@ def run_load(
                     complete["paged_anomalies"] = paged_anomalies.snapshot()
                 if calibrate_summary is not None:
                     complete["calibrate"] = calibrate_summary
-                # Keep interrupted, signal, error last so grid.sh's completion check matches.
+                # Keep auth_errors, cleanup_all_terminated, interrupted, signal, error in order for grid.sh's is_finished check.
                 complete["interrupted"] = interrupted_signal is not None
                 complete["signal"] = signal_name
                 complete["error"] = run_error
@@ -2503,6 +2634,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed-concurrency", type=_int_arg(1), default=16, help="Bounded concurrency for history, seeding, and cleanup (default: 16).")
     p.add_argument("--churn-concurrency", type=_int_arg(1), default=16, help="Bounded worker threads for open-loop churn (default: 16).")
     p.add_argument("--timeout", type=_float_arg(0.0, strict=True), default=30.0, help="Per-request HTTP timeout in seconds (default: 30.0).")
+    p.add_argument("--resolve-in-doubt", action="store_true", help="Resolve in-doubt churn creates off the timing path during the run (default: resolve at cleanup only).")
     p.add_argument("--calibrate", action="store_true", help="Ramp churn rate in steps with no viewers to find the sustainable rate.")
     p.add_argument("--calibrate-start", type=_float_arg(0.0, strict=True), default=50.0, help="Initial churn rate in events/s for --calibrate (default: 50.0).")
     p.add_argument("--calibrate-step", type=_float_arg(0.0, strict=True), default=50.0, help="Churn rate increment in events/s per step for --calibrate (default: 50.0).")

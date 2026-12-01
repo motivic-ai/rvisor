@@ -195,31 +195,50 @@ def _summarize_series(
     n_secs = len(ordered)
 
     if duration_s > 0.0:
-        in_win = [r for r in ordered if float(r.get("second", 0)) < duration_s]
-        if not in_win:
-            in_win = ordered
         half = duration_s / 2.0
-        first_recs = [r for r in in_win if float(r.get("second", 0)) < half]
-        second_recs = [r for r in in_win if float(r.get("second", 0)) >= half]
-        first_span = min(half, duration_s) if second_recs else duration_s
-        second_span = max(0.0, duration_s - first_span)
+        first_events = 0.0
+        second_events = 0.0
+        first_span = 0.0
+        second_span = 0.0
+        for r in ordered:
+            lo = float(int(r.get("second", 0)))
+            hi = min(duration_s, lo + 1.0)
+            span = hi - lo
+            if lo < 0.0 or span <= 0.0:
+                continue
+            ev = float(
+                int(r.get("creates_completed", 0)) + int(r.get("terminates_completed", 0))
+            )
+            f_ov = max(0.0, min(hi, half) - lo)
+            s_ov = max(0.0, hi - max(lo, half))
+            if f_ov > 0.0:
+                first_events += ev * (f_ov / span)
+                first_span += f_ov
+            if s_ov > 0.0:
+                second_events += ev * (s_ov / span)
+                second_span += s_ov
+        first_rate = (first_events / first_span) if first_span > 0.0 else None
+        second_rate = (second_events / second_span) if second_span > 0.0 else None
     else:
         mid = max(1, n_secs // 2)
         first_recs = ordered[:mid]
         second_recs = ordered[mid:]
         first_span = float(len(first_recs))
         second_span = float(len(second_recs))
-
-    def _completed(recs: Sequence[dict[str, Any]]) -> int:
-        return sum(
-            int(r.get("creates_completed", 0)) + int(r.get("terminates_completed", 0))
-            for r in recs
+        first_events = float(
+            sum(
+                int(r.get("creates_completed", 0)) + int(r.get("terminates_completed", 0))
+                for r in first_recs
+            )
         )
-
-    first_rate = (_completed(first_recs) / first_span) if (first_recs and first_span > 0.0) else None
-    second_rate = (
-        (_completed(second_recs) / second_span) if (second_recs and second_span > 0.0) else None
-    )
+        second_events = float(
+            sum(
+                int(r.get("creates_completed", 0)) + int(r.get("terminates_completed", 0))
+                for r in second_recs
+            )
+        )
+        first_rate = (first_events / first_span) if first_span > 0.0 else None
+        second_rate = (second_events / second_span) if second_span > 0.0 else None
 
     max_backlog = -1
     max_backlog_sec = 0
@@ -673,15 +692,21 @@ def format_report(summary: FileSummary) -> str:
     if isinstance(comp.get("calibrate"), dict):
         cal = comp["calibrate"]
         failing = cal.get("failing_step")
+        intended_val = cal.get("last_held_intended_rate_per_s")
+        intended_part = (
+            f" (intended={float(intended_val):.2f}/s)"
+            if isinstance(intended_val, (int, float))
+            else ""
+        )
         if isinstance(failing, dict):
             lines.append(
-                f"calibrate: last_held={float(cal.get('last_held_rate_per_s', 0.0)):.2f}/s; "
+                f"calibrate: last_held={float(cal.get('last_held_rate_per_s', 0.0)):.2f}/s{intended_part}; "
                 f"failed step={failing.get('step')} at {float(failing.get('intended_rate_per_s', 0.0)):.2f}/s "
                 f"({failing.get('reason')}, achieved={float(failing.get('achieved_rate_per_s', 0.0)):.2f}/s)"
             )
         else:
             lines.append(
-                f"calibrate: last_held={float(cal.get('last_held_rate_per_s', 0.0)):.2f}/s (interrupted)"
+                f"calibrate: last_held={float(cal.get('last_held_rate_per_s', 0.0)):.2f}/s{intended_part} (interrupted)"
             )
 
     exited_str = (
