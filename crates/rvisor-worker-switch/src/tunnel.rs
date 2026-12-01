@@ -10,7 +10,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -820,6 +820,11 @@ pub trait TunnelTransport: Send + Sync {
         None
     }
 
+    /// Socket to pass to a successor during live upgrade, if this transport owns one.
+    fn handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
     /// Send the datagrams laid end to end in `buf` to `dst`, in order: each is `seg` bytes
     /// except the last, which may be shorter. At most [`MAX_GSO_SEGMENTS`] datagrams and
     /// [`MAX_GSO_BYTES`] bytes. Returns how many were sent; the default sends one at a time.
@@ -900,6 +905,24 @@ impl UdpTunnelTransport {
         send_bytes: usize,
     ) -> Result<Self, TunnelError> {
         let socket = UdpSocket::bind(addr)?;
+        Self::from_socket_with_buffer_sizes(socket, recv_bytes, send_bytes)
+    }
+
+    /// Wrap an already-bound [`UdpSocket`], setting non-blocking mode and configuring
+    /// [`DEFAULT_UDP_SOCKET_BUF_BYTES`] (`4 MiB`) receive and send socket buffers.
+    pub fn from_socket(socket: UdpSocket) -> Result<Self, TunnelError> {
+        Self::from_socket_with_buffer_sizes(
+            socket,
+            DEFAULT_UDP_SOCKET_BUF_BYTES,
+            DEFAULT_UDP_SOCKET_BUF_BYTES,
+        )
+    }
+
+    fn from_socket_with_buffer_sizes(
+        socket: UdpSocket,
+        recv_bytes: usize,
+        send_bytes: usize,
+    ) -> Result<Self, TunnelError> {
         socket.set_nonblocking(true)?;
         let (effective_recv_buf, effective_send_buf) =
             configure_udp_socket_buffers(&socket, recv_bytes, send_bytes);
@@ -984,6 +1007,10 @@ impl TunnelTransport for UdpTunnelTransport {
 
     fn recv_fd(&self) -> Option<RawFd> {
         Some(self.socket.as_raw_fd())
+    }
+
+    fn handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.socket.as_fd())
     }
 
     fn send_segments(&self, dst: SocketAddr, buf: &[u8], seg: usize) -> usize {
@@ -1210,5 +1237,19 @@ mod tests {
         let (huge_recv, huge_send) = huge.effective_socket_buffer_sizes();
         assert!(huge_recv > 0);
         assert!(huge_send > 0);
+    }
+
+    #[test]
+    fn udp_tunnel_transport_from_socket_and_handover_socket() {
+        let raw = UdpSocket::bind("127.0.0.1:0").expect("bind raw UdpSocket");
+        let expected_addr = raw.local_addr().unwrap();
+        let transport = UdpTunnelTransport::from_socket(raw).expect("from_socket");
+        assert_eq!(transport.local_addr(), expected_addr);
+        assert!(transport.handover_socket().is_some());
+        let (eff_recv, eff_send) = transport.effective_socket_buffer_sizes();
+        assert!(eff_recv > 0);
+        assert!(eff_send > 0);
+        let mut buf = [0u8; 64];
+        assert!(transport.try_recv_from(&mut buf).unwrap().is_none());
     }
 }
