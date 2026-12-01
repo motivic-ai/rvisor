@@ -74,7 +74,7 @@ Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`), e
   - `#1058` (`d18f381b`): generic `CloudMetadataAdapter` (`AwsImdsV2Adapter`, `GcpMetadataAdapter`, `AzureScheduledEventsAdapter`, `MultiCloudMetadataPoller`, `#687`).
   - `#1064` (`b2c26908`): `rvisor-worker::mtls` + replay-guarded `WorkerAttachTicketGuard` (`#687`, `#794`, `#799`).
   - `#1188` (`b188e02d`, Part of `#469`): `PagerLifecycleHook` (`--pager-admin-sock <path>`) with `(attempt, epoch)` fencing and real `PagerDaemon` `SO_PEERCRED` verification.
-  - `#1251` (`caa1de1e`, Closes `#1149`): GPU Step 11 `HostProbe::gpu_classes` (`JOIN_GPU_CLASSES_VERSION = 4`), confined `GpuBrokerManager` lifecycle & `--gpu-broker-*` CLI flags, persisted `GpuScrubManager<FileCleanMarkStore>` clean marks, and `exposure.gpu_bytes` accounting.
+  - `#1251` (`a0e595bf`, Closes `#1149`): GPU Step 11 `HostProbe::gpu_classes` (`JOIN_GPU_CLASSES_VERSION = 4`), confined `GpuBrokerManager` lifecycle & `--gpu-broker-*` CLI flags, persisted `GpuScrubManager<FileCleanMarkStore>` clean marks, and `exposure.gpu_bytes` accounting.
   - `#1278` (`d8005435`, Closes `#1178`): GPU Step 13 spot reclaim `NotCheckpointable` policy/fallback (`drain_for_reclaim`, `SnapshotParts::FULL_GPU`) and `WorkerUpgradeCoordinator` live-upgrade `GpuBrokerManager` / `PersistedGpuScrubAdapter` handover adoption.
   - `#1294` (`84790b69`, Closes `#1180`): `--data-socket` / `--data-worker-socket` (mutually exclusive) + `--data-namespace-prefix` forwarding per-tenant `--data-namespace <prefix>-<tenant_id>` strictly from `SpawnItem::tenant_id`, fail-closed pre-tenant protocol `< 3` guard, disabled idle pool pre-spawning when configured, and strict `JobRuntime::Bare` exclusion.
 
