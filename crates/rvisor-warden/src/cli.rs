@@ -559,9 +559,6 @@ where
         if rootfs.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("`--rootfs` cannot be combined with `--snapshot-roundtrip`".into());
         }
-        if tty.is_some() && snapshot_roundtrip_dir.is_some() {
-            return Err("`--tty` cannot be combined with `--snapshot-roundtrip`".into());
-        }
         if gpus.is_some() && snapshot_roundtrip_dir.is_some() {
             return Err("snapshots of sandboxes with GPUs are not supported yet".into());
         }
@@ -1121,7 +1118,10 @@ mod tests {
         assert!(run(&["--tty-size", "50x132"]).is_err());
         assert!(run(&["--tty", "--tty-size", "50"]).is_err());
         assert!(run(&["--tty", "--tty-size", "0x80"]).is_err());
-        assert!(run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]).is_err());
+        assert_eq!(
+            run(&["--tty", "--snapshot-roundtrip", "/tmp/b"]),
+            size(24, 80)
+        );
         let control = [
             "--tty",
             "--control-socket",

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
-use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
+use rvisor_blob::{BlobStore, ColdBootOptions, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, DEFAULT_FRAME_VERSION, ExitReason, ExitRecord, FrameHeader,
     JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PROTOCOL_VERSION,
@@ -135,6 +135,7 @@ impl Stack {
                 argv: vec!["sh".into(), "-c".into(), script.into()],
                 env: vec![env.into()],
                 tty: false,
+                options: Default::default(),
             })
             .expect("put spec")
             .0
@@ -806,6 +807,37 @@ fn bare_specs_that_cannot_start_fail_with_a_reason_and_leave_nothing() {
         (
             stack.put_spec(stack.image, LEADER, "NO_EQUALS_SIGN"),
             "KEY=VALUE",
+        ),
+        (
+            stack
+                .store
+                .put_cold_boot_spec(&ColdBootSpec {
+                    image: stack.image,
+                    argv: vec!["sh".into(), "-c".into(), LEADER.into()],
+                    env: vec![env.into()],
+                    tty: true,
+                    options: ColdBootOptions {
+                        export_root: true,
+                        ..Default::default()
+                    },
+                })
+                .expect("put spec")
+                .0,
+            "cannot apply these spec settings: tty, export_root",
+        ),
+        (
+            stack
+                .store
+                .put_cold_boot_spec(&ColdBootSpec {
+                    image: stack.image,
+                    argv: vec!["sh".into(), "-c".into(), LEADER.into()],
+                    env: vec![env.into()],
+                    tty: true,
+                    options: Default::default(),
+                })
+                .expect("put spec")
+                .0,
+            "cannot apply these spec settings: tty",
         ),
     ];
     for (seq, (spec, reason)) in (20u64..).zip(cases) {

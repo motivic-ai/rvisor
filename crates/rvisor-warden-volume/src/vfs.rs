@@ -113,7 +113,8 @@ pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
         | VolumeClientError::UnexpectedResponse(_)
         | VolumeClientError::Wire(_)
         | VolumeClientError::Ring(_)
-        | VolumeClientError::NotLeader(_) => Errno::EIO,
+        | VolumeClientError::NotLeader(_)
+        | VolumeClientError::InconsistentState(_) => Errno::EIO,
         VolumeClientError::Remote { code, .. } => match code {
             crate::error::wire_code::NO_SUCH_VOLUME | crate::error::wire_code::NOT_FOUND => {
                 Errno::ENOENT
@@ -1610,9 +1611,10 @@ impl FsBacking for VolumeFsBacking {
     ///
     /// - Local-only symlinks register in `local_symlinks` + `local_symlink_names`.
     /// - Entries created via `create_entry_in_backing` attach their live `Handle<Inode>`.
-    /// - Hardlinks (`Filesystem::link_inode`, which bypasses `create_entry_in_backing` and
-    ///   reuses an already-live inode) record `VolumeClientError::Unsupported` without
-    ///   mutating existing volume mappings.
+    /// - If the volume inode is already attached (a create raced a concurrent rename or
+    ///   unlink of the same name before `Filesystem::create_entry` re-acquired the parent
+    ///   guard), record `VolumeClientError::InconsistentState` without mutating existing
+    ///   volume mappings.
     fn on_entry_created(
         &self,
         parent_ino: u64,
@@ -1624,37 +1626,37 @@ impl FsBacking for VolumeFsBacking {
     ) {
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
         if is_symlink(mode) {
-            if !guard.local_symlinks.contains(&child_ino) {
-                guard.local_symlinks.insert(child_ino);
-                guard
-                    .local_symlink_names
-                    .insert((parent_ino, name.to_vec()), child_ino);
-            } else {
-                drop(guard);
-                self.state.record_error(VolumeClientError::Unsupported(
-                    "hardlinks are not supported by volume protocol v1".into(),
-                ));
-            }
+            guard.local_symlinks.insert(child_ino);
+            guard
+                .local_symlink_names
+                .insert((parent_ino, name.to_vec()), child_ino);
             return;
         }
         if let Some(meta) = guard.entry_meta.get_mut(&child_ino) {
             if meta.inode.is_some() {
+                let vol_ino = meta.vol_ino;
                 drop(guard);
-                self.state.record_error(VolumeClientError::Unsupported(
-                    "hardlinks are not supported by volume protocol v1".into(),
-                ));
+                self.state
+                    .record_error(VolumeClientError::InconsistentState(format!(
+                        "entry created for volume inode {vol_ino} that is already attached \
+                         (create raced a rename or unlink of the same name)"
+                    )));
                 return;
             }
             meta.inode = child_inode.is_valid().then_some(child_inode);
             let vol_ino = meta.vol_ino;
             guard.register_live_inode(vol_ino, child_inode);
-        } else if guard.vfs_to_vol.contains_key(&child_ino)
-            || (backend_id != 0 && guard.backend_to_vol.contains_key(&backend_id))
-        {
+        } else if let Some(vol_ino) = guard.vfs_to_vol.get(&child_ino).copied().or_else(|| {
+            (backend_id != 0)
+                .then(|| guard.backend_to_vol.get(&backend_id).copied())
+                .flatten()
+        }) {
             drop(guard);
-            self.state.record_error(VolumeClientError::Unsupported(
-                "hardlinks are not supported by volume protocol v1".into(),
-            ));
+            self.state
+                .record_error(VolumeClientError::InconsistentState(format!(
+                    "entry created for volume inode {vol_ino} that is already attached \
+                     (create raced a rename or unlink of the same name)"
+                )));
         }
     }
 

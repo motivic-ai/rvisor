@@ -244,13 +244,19 @@ impl Console {
         queue: &mut Queue,
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if !queue.is_ready() {
-            return Ok(());
+            return Ok(false);
         }
         let mut pushed = false;
         let max_pops = usize::from(queue.size());
-        for _ in 0..max_pops {
+        let mut popped = 0usize;
+        let mut hit_budget = false;
+        loop {
+            if popped >= max_pops {
+                hit_budget = true;
+                break;
+            }
             if lock_rings(&self.rings).input.is_empty() {
                 break;
             }
@@ -258,6 +264,7 @@ impl Console {
             let Some(chain) = queue.pop(mem, 0, MAX_CHAIN_BYTES)? else {
                 break;
             };
+            popped += 1;
             if !chain.readable.is_empty() {
                 return Err(Error::Device("console receive chain has readable buffers"));
             }
@@ -307,7 +314,9 @@ impl Console {
         if pushed && queue.needs_notification(mem)? {
             irq.signal_used_queue();
         }
-        Ok(())
+        let more =
+            hit_budget && !lock_rings(&self.rings).input.is_empty() && queue.has_available(mem)?;
+        Ok(more)
     }
 
     /// Finishes any pending chain then pops at most `queue.size()` chains; without
@@ -317,16 +326,18 @@ impl Console {
         queue: &mut Queue,
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if !queue.is_ready() {
-            return Ok(());
+            return Ok(false);
         }
         let mut pushed = false;
         let max_pops = usize::from(queue.size());
         let mut popped = 0;
+        let mut hit_budget = false;
         loop {
             if self.pending_tx.is_none() {
                 if popped >= max_pops {
+                    hit_budget = true;
                     break;
                 }
                 // Stop popping new chains once the output ring is full.
@@ -367,7 +378,9 @@ impl Console {
         if pushed && queue.needs_notification(mem)? {
             irq.signal_used_queue();
         }
-        Ok(())
+        let more =
+            hit_budget && !lock_rings(&self.rings).output.is_full() && queue.has_available(mem)?;
+        Ok(more)
     }
 }
 
@@ -450,14 +463,14 @@ impl VirtioDevice for Console {
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let Some(q) = queues.get_mut(queue) else {
-            return Ok(());
+            return Ok(false);
         };
         match queue {
             RX_QUEUE => self.process_rx(q, mem, irq),
             TX_QUEUE => self.process_tx(q, mem, irq),
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -466,14 +479,15 @@ impl VirtioDevice for Console {
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let mut more = false;
         if let Some(rx) = queues.get_mut(RX_QUEUE) {
-            self.process_rx(rx, mem, irq)?;
+            more |= self.process_rx(rx, mem, irq)?;
         }
         if let Some(tx) = queues.get_mut(TX_QUEUE) {
-            self.process_tx(tx, mem, irq)?;
+            more |= self.process_tx(tx, mem, irq)?;
         }
-        Ok(())
+        Ok(more)
     }
 
     fn reset(&mut self) {
@@ -1138,16 +1152,11 @@ mod tests {
             mem.write(GuestAddress(TX_DESC + u64::from(i) * 16), &raw)
                 .expect("d");
         }
-        for slot in 0..SMALL_Q {
-            mem.store_u16(
-                GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
-                slot,
-                Ordering::Relaxed,
-            )
-            .expect("ring");
-        }
-        mem.store_u16(GuestAddress(TX_AVAIL + 2), SMALL_Q, Ordering::Release)
-            .expect("avail");
+        // Publish chain 0 alone first so it stalls with 4 bytes pending.
+        mem.store_u16(GuestAddress(TX_AVAIL + 4), 0, Ordering::Relaxed)
+            .expect("ring 0");
+        mem.store_u16(GuestAddress(TX_AVAIL + 2), 1, Ordering::Release)
+            .expect("avail 1");
         write_u32_2(&mut t2, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
         assert_eq!(handle2.output_len(), 8);
         assert_eq!(
@@ -1156,52 +1165,40 @@ mod tests {
             0
         );
 
-        // Drain the 8 bytes so finishing chain 0 (4 bytes) + 4 one-byte pops all fit in output.
+        // Drain the 8 bytes so finishing chain 0 (4 bytes) + SMALL_Q one-byte pops all fit.
         let mut first8 = [0u8; 8];
         assert_eq!(handle2.read_output(&mut first8), 8);
         assert_eq!(&first8, b"01234567");
 
-        // Publish a 5th chain as soon as chain 0 completes so host_event can observe 1 pending + 4 pops.
-        let stop2 = Arc::new(AtomicBool::new(false));
-        let mem_g2 = Arc::clone(&mem);
-        let stop_g2 = Arc::clone(&stop2);
-        let g2 = thread::spawn(move || {
-            let mut next = SMALL_Q;
-            while !stop_g2.load(Ordering::Acquire) && next < SMALL_Q + 2 {
-                let u = mem_g2
-                    .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
-                    .expect("u");
-                if next.wrapping_sub(u) < SMALL_Q {
-                    let slot = next & (SMALL_Q - 1);
-                    mem_g2
-                        .store_u16(
-                            GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
-                            1,
-                            Ordering::Relaxed,
-                        )
-                        .expect("ring");
-                    next = next.wrapping_add(1);
-                    mem_g2
-                        .store_u16(GuestAddress(TX_AVAIL + 2), next, Ordering::Release)
-                        .expect("idx");
-                } else {
-                    thread::yield_now();
-                }
-            }
-        });
-        let guard2 = GuestGuard {
-            stop: Arc::clone(&stop2),
-            handle: Some(g2),
-        };
-        t2.host_event(&mem, &irq2);
+        // Publish SMALL_Q new chains (avail.idx = 1 + SMALL_Q); process_tx completes chain 0
+        // (advancing next_used to 1) before calling pop, so all SMALL_Q chains are valid to pop
+        // in one host_event call only if the pending chain is not counted against the pop bound.
+        let heads: [u16; 4] = [1, 2, 3, 1];
+        for (i, &head) in heads.iter().enumerate() {
+            let avail_pos = 1u16.wrapping_add(i as u16);
+            let slot = avail_pos & (SMALL_Q - 1);
+            mem.store_u16(
+                GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
+                head,
+                Ordering::Relaxed,
+            )
+            .expect("ring");
+        }
+        mem.store_u16(GuestAddress(TX_AVAIL + 2), 1 + SMALL_Q, Ordering::Release)
+            .expect("avail 1 + SMALL_Q");
+
+        assert!(!t2.host_event(&mem, &irq2));
         let used_after_resume = mem
             .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
             .expect("used resume");
-        assert!(
-            (SMALL_Q..=SMALL_Q + 1).contains(&used_after_resume),
-            "expected pending chain + at most SMALL_Q pops, got {used_after_resume}"
+        assert_eq!(
+            used_after_resume,
+            SMALL_Q + 1,
+            "expected pending chain + all SMALL_Q pops, got {used_after_resume}"
         );
-        drop(guard2);
+        let mut rest = [0u8; 8];
+        assert_eq!(handle2.read_output(&mut rest), 8);
+        assert_eq!(&rest, b"89abABCA");
     }
 
     #[test]

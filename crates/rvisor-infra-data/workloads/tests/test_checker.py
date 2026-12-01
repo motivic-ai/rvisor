@@ -45,7 +45,7 @@ from data_workloads.ports import (
     Rejected,
     RingLagged,
 )
-from data_workloads.rvisor_adapter import RvisorAdapter, _canonicalize_endpoint, _is_lock_wait_timeout
+from data_workloads.rvisor_adapter import RvisorAdapter, _canonicalize_endpoint
 from data_workloads.workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
@@ -858,19 +858,6 @@ class AmbiguousAndEdgeCaseTests(unittest.TestCase):
         self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
         self.assertLess(summary["workloads"][WORKLOAD_DICT_RW]["duration_s"], 1.0)
 
-    def test_lock_wait_timeout_matcher(self) -> None:
-        class _FakeTimeout(Exception):
-            def __init__(self, msg: str) -> None:
-                self.message = msg
-
-        self.assertTrue(
-            _is_lock_wait_timeout(
-                _FakeTimeout("timed out waiting 1500ms to acquire lock for 'rvisor-holder-1'")
-            )
-        )
-        self.assertFalse(_is_lock_wait_timeout(_FakeTimeout("raft proposal timed out")))
-        self.assertFalse(_is_lock_wait_timeout(_FakeTimeout("operation timed out")))
-
 
 class CliExitCodeTests(unittest.TestCase):
     """CLI `run` and `check` return 0 (clean), 1 (violation), 2 (bad input) and RESULT lines."""
@@ -1635,15 +1622,30 @@ class RvisorAdapterErrorMappingTests(unittest.TestCase):
         sdk, adapter = self._make_adapter()
         lk = adapter.open_lock("lk")
 
-        # Definite wait-deadline expiry -> returns None (not Ambiguous).
+        # Definite wait-deadline expiry now returns LockContended (status 7) -> returns None
+        # (not Ambiguous); generic error translation maps LockContendedError to Rejected.
         sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
-            sdk.DataTimeoutError("timed out waiting 50ms to acquire lock for 'rvisor-holder-1'")
+            sdk.LockContendedError("lock held by 'other-holder'")
         )
         self.assertIsNone(lk.acquire(0.2, 0.05))
+        translated = adapter._translate_error(
+            sdk.LockContendedError("lock held by 'other-holder'"),
+            used_idx=0,
+            sdk_may_retry_on_reused=False,
+        )
+        self.assertIsInstance(translated, Rejected)
 
-        # Raft proposal / commit timeout -> raises Ambiguous.
+        # Raft proposal / commit timeout (status 16) -> raises Ambiguous.
         sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
             sdk.DataTimeoutError("raft proposal timed out")
+        )
+        with self.assertRaises(Ambiguous):
+            lk.acquire(0.2, 0.05)
+
+        # Even if a DataTimeoutError carries the old wait-expiry text, status 16 is always
+        # Ambiguous (message-text matching is gone).
+        sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
+            sdk.DataTimeoutError("timed out waiting 50ms to acquire lock for 'rvisor-holder-1'")
         )
         with self.assertRaises(Ambiguous):
             lk.acquire(0.2, 0.05)
@@ -2739,12 +2741,16 @@ class DrainTimeoutTests(unittest.TestCase):
     """A drain gives up only when it stops making progress, and the CLI reports that as incomplete."""
 
     def test_queue_drain_gives_up_on_a_queue_that_redelivers_one_item_forever(self) -> None:
+        calls = 0
+
         class _Queue:
             def get(self, timeout: float = 0.0) -> bytes:
+                nonlocal calls
+                calls += 1
                 return encode_item_payload("p0:0", 24)
 
             def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
-                return [encode_item_payload("p0:0", 24)]
+                return [self.get()]
 
         cfg = WorkloadConfig(name_prefix="redeliver", drain_idle_rounds=2, drain_timeout_s=0.05)
         for cls, wl in (
@@ -2755,10 +2761,15 @@ class DrainTimeoutTests(unittest.TestCase):
             with self.assertRaises(WorkloadIncomplete, msg=wl):
                 cls(_StubAdapter(_Queue()), cfg, "c0", 0).drain(_stub_recorder(wl))  # type: ignore[arg-type]
             self.assertLess(time.monotonic() - t0, 2.0, msg=wl)
+        self.assertLessEqual(calls, 40, "a stale step must back off, not spin")
 
     def test_ring_drain_gives_up_on_a_ring_that_repeats_one_entry_forever(self) -> None:
+        calls = 0
+
         class _Ring:
             def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                nonlocal calls
+                calls += 1
                 return [(0, encode_item_payload("a0:0", 24))]
 
         cfg = WorkloadConfig(name_prefix="repeat", drain_idle_rounds=2, drain_timeout_s=0.05)
@@ -2768,6 +2779,7 @@ class DrainTimeoutTests(unittest.TestCase):
                 _stub_recorder(WORKLOAD_RING_FANOUT)
             )
         self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLessEqual(calls, 20, "a stale step must back off, not spin")
 
     def _drain_scripted_ring(self, batches: list[list[int]], mode: str, fake: _FakeTime, repeat: bool) -> None:
         # Each read takes 5 s on the fake clock, a quarter of the drain timeout.
@@ -2956,6 +2968,7 @@ class DrainTimeoutTests(unittest.TestCase):
         cases = [("--drain-timeout", bad) for bad in ("0", "-1", "nan", "inf")]
         for flag in ("--timeout", "--open-timeout", "--lock-ttl", "--lock-acquire-timeout"):
             cases += [(flag, "nan"), (flag, "inf"), (flag, "-1")]
+        cases += [("--timeout", "0"), ("--lock-ttl", "0")]
         cases += [("--stall-prob", "nan"), ("--stall-prob", "1.5")]
         for flag, bad in cases:
             with contextlib.redirect_stderr(io.StringIO()) as err_buf:

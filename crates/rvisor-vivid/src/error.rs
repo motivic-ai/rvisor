@@ -3,7 +3,7 @@
 use core::fmt;
 use std::io;
 
-use rvisor_kernel_core::PlatformError;
+use rvisor_kernel_core::{HostError, PlatformError};
 
 /// Error returned by guest memory, split virtqueue, virtio device, kernel loader, and boot data
 /// operations.
@@ -40,6 +40,8 @@ pub enum Error {
     InvalidOrdering,
     /// Underlying platform backing operation failed.
     Platform(PlatformError),
+    /// Host backing allocation failed.
+    Host(HostError),
     /// Configured or maximum virtqueue size is zero, above 32768, or not a power of two.
     InvalidQueueSize(u32),
     /// Virtqueue area address does not satisfy its required virtio alignment.
@@ -223,6 +225,8 @@ pub enum Error {
         /// Exclusive upper limit of the boot identity map in bytes.
         limit: u64,
     },
+    /// Failed to spawn a vCPU or device worker thread.
+    ThreadSpawn(io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -242,6 +246,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidOrdering => write!(f, "invalid atomic ordering for load or store"),
             Self::Platform(err) => write!(f, "platform error: {err}"),
+            Self::Host(err) => write!(f, "host error: {err}"),
             Self::InvalidQueueSize(size) => write!(f, "invalid virtqueue size {size}"),
             Self::UnalignedQueueArea { area, addr, align } => write!(
                 f,
@@ -368,6 +373,7 @@ impl fmt::Display for Error {
                 f,
                 "kernel end {end:#x} exceeds boot identity-map limit {limit:#x}"
             ),
+            Self::ThreadSpawn(kind) => write!(f, "failed to spawn worker thread: {kind:?}"),
         }
     }
 }
@@ -376,6 +382,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Platform(err) => Some(err),
+            Self::Host(err) => Some(err),
             _ => None,
         }
     }

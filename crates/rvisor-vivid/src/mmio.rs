@@ -232,28 +232,53 @@ impl MmioTransport {
         !self.is_halted() && !self.activated && (self.status & STATUS_FEATURES_OK) != 0
     }
 
+    /// Delivers a queue notification for `queue` if the device is active and the queue is ready.
+    ///
+    /// Applies the exact same checks and fault handling as a 4-byte guest write to
+    /// [`REG_QUEUE_NOTIFY`]: an inactive device, out-of-range queue index, or unready queue is a
+    /// no-op returning `false`; a device error or any faulted queue sets
+    /// [`STATUS_DEVICE_NEEDS_RESET`], deactivates the device, signals a configuration change
+    /// interrupt, and returns `false`.
+    ///
+    /// Returns `true` if the device stopped due to a per-call work budget while more ready work
+    /// remains.
+    pub fn notify_queue(&mut self, queue: usize, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
+        if !self.activated {
+            return false;
+        }
+        let is_ready = self.queues.get(queue).is_some_and(Queue::is_ready);
+        if !is_ready {
+            return false;
+        }
+        self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
+            device.queue_notify(queue, queues, mem, proxy)
+        })
+    }
+
     /// Delivers a host-side event to the device if it is currently active.
     ///
     /// Applies the same fault handling as a guest queue notification: a device error or any
     /// faulted queue sets [`STATUS_DEVICE_NEEDS_RESET`], deactivates the device, and signals a
     /// configuration change interrupt.
-    pub fn host_event(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) {
+    ///
+    /// Returns `true` if the device reported that budgeted work remains.
+    pub fn host_event(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
         self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
             device.host_event(queues, mem, proxy)
-        });
+        })
     }
 
-    fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F)
+    fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F) -> bool
     where
         F: FnOnce(
             &mut dyn VirtioDevice,
             &mut [Queue],
             &GuestMemory,
             &dyn Interrupt,
-        ) -> Result<(), Error>,
+        ) -> Result<bool, Error>,
     {
         if !self.activated {
-            return;
+            return false;
         }
         let proxy = TransportInterrupt {
             status: &self.interrupt_status,
@@ -264,7 +289,9 @@ impl MmioTransport {
             self.status |= STATUS_DEVICE_NEEDS_RESET;
             self.activated = false;
             proxy.signal_config_change();
+            return false;
         }
+        res.unwrap_or(false)
     }
 
     fn reset(&mut self) {
@@ -328,6 +355,10 @@ impl MmioTransport {
     /// Control registers below `0x100` are 32 bits wide; writes of any other width, writes to
     /// unassigned or read-only offsets, and writes outside the valid state machine are ignored or
     /// transition the device to [`STATUS_FAILED`].
+    ///
+    /// A write to [`REG_QUEUE_NOTIFY`] services the queue once and drops what
+    /// [`Self::notify_queue`] returns: a caller that must finish work left over a device's
+    /// budget calls `notify_queue` itself.
     pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemory, irq: &dyn Interrupt) {
         if let Some(cfg_off) = offset.checked_sub(REG_CONFIG) {
             if !self.is_halted() && !data.is_empty() {
@@ -455,19 +486,9 @@ impl MmioTransport {
                 _ => {}
             },
             REG_QUEUE_NOTIFY => {
-                if !self.activated {
-                    return;
+                if let Ok(q_idx) = usize::try_from(val) {
+                    let _ = self.notify_queue(q_idx, mem, irq);
                 }
-                let Ok(q_idx) = usize::try_from(val) else {
-                    return;
-                };
-                let is_ready = self.queues.get(q_idx).is_some_and(Queue::is_ready);
-                if !is_ready {
-                    return;
-                }
-                self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
-                    device.queue_notify(q_idx, queues, mem, proxy)
-                });
             }
             REG_STATUS => {
                 self.write_status(val);
@@ -631,9 +652,9 @@ mod tests {
             queues: &mut [Queue],
             mem: &GuestMemory,
             irq: &dyn Interrupt,
-        ) -> Result<(), Error> {
+        ) -> Result<bool, Error> {
             let Some(q) = queues.get_mut(queue) else {
-                return Ok(());
+                return Ok(false);
             };
             let q_size = usize::from(q.size());
             let mut pushed = false;
@@ -656,7 +677,7 @@ mod tests {
             if pushed && q.needs_notification(mem)? {
                 irq.signal_used_queue();
             }
-            Ok(())
+            Ok(false)
         }
 
         fn reset(&mut self) {
@@ -760,8 +781,8 @@ mod tests {
                 _queues: &mut [Queue],
                 _mem: &GuestMemory,
                 _irq: &dyn Interrupt,
-            ) -> Result<(), Error> {
-                Ok(())
+            ) -> Result<bool, Error> {
+                Ok(false)
             }
 
             fn host_event(
@@ -769,13 +790,13 @@ mod tests {
                 _queues: &mut [Queue],
                 _mem: &GuestMemory,
                 irq: &dyn Interrupt,
-            ) -> Result<(), Error> {
+            ) -> Result<bool, Error> {
                 self.calls += 1;
                 if self.fail_next {
                     return Err(Error::Device("host_event fault"));
                 }
                 irq.signal_used_queue();
-                Ok(())
+                Ok(false)
             }
 
             fn reset(&mut self) {
@@ -919,8 +940,199 @@ mod tests {
         assert_eq!(irq.config.load(Ordering::Relaxed), before_cfg + 1);
 
         // Subsequent host_event while halted is ignored.
-        t2.host_event(&mem, &irq);
+        assert!(!t2.host_event(&mem, &irq));
         assert_eq!(irq.config.load(Ordering::Relaxed), before_cfg + 1);
+    }
+
+    #[test]
+    fn notify_queue_enforces_rules_and_propagates_more_work() {
+        struct BudgetDevice {
+            max_sizes: [u16; 2],
+            more: bool,
+            fail: bool,
+            notified: Vec<usize>,
+        }
+
+        impl VirtioDevice for BudgetDevice {
+            fn device_type(&self) -> u32 {
+                0x2c
+            }
+
+            fn features(&self) -> u64 {
+                0
+            }
+
+            fn queue_max_sizes(&self) -> &[u16] {
+                &self.max_sizes
+            }
+
+            fn read_config(&self, _offset: u64, data: &mut [u8]) {
+                data.fill(0);
+            }
+
+            fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+
+            fn activate(&mut self, _features: u64) -> Result<(), Error> {
+                Ok(())
+            }
+
+            fn queue_notify(
+                &mut self,
+                queue: usize,
+                _queues: &mut [Queue],
+                _mem: &GuestMemory,
+                irq: &dyn Interrupt,
+            ) -> Result<bool, Error> {
+                self.notified.push(queue);
+                if self.fail {
+                    return Err(Error::Device("notify fault"));
+                }
+                irq.signal_used_queue();
+                Ok(self.more)
+            }
+
+            fn reset(&mut self) {
+                self.fail = false;
+            }
+        }
+
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = MmioTransport::new(Box::new(BudgetDevice {
+            max_sizes: [16, 16],
+            more: true,
+            fail: false,
+            notified: Vec::new(),
+        }))
+        .expect("new");
+
+        // Inactive: notify_queue is a no-op returning false.
+        assert!(!t.notify_queue(0, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 0);
+
+        // Bring up with only queue 0 ready (queue 1 left unready).
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+        write_u32(&mut t, REG_DRIVER_FEATURES, 1, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            &mem,
+            &irq,
+        );
+        let desc = RAM_BASE + 0x1000;
+        let avail = RAM_BASE + 0x2000;
+        let used = RAM_BASE + 0x3000;
+        write_u32(&mut t, REG_QUEUE_SEL, 0, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_NUM, 16, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_QUEUE_DRIVER_HIGH,
+            (avail >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_QUEUE_DEVICE_HIGH,
+            (used >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_QUEUE_READY, 1, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            &mem,
+            &irq,
+        );
+
+        // Unready queue 1 and out-of-range queue 2 return false without calling device.
+        assert!(!t.notify_queue(1, &mem, &irq));
+        assert!(!t.notify_queue(2, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 0);
+
+        // Ready queue 0 runs and returns more = true.
+        assert!(t.notify_queue(0, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 1);
+
+        // Faulting device returns false, sets DEVICE_NEEDS_RESET, deactivates, and raises config IRQ.
+        let mut t_fail = MmioTransport::new(Box::new(BudgetDevice {
+            max_sizes: [16, 16],
+            more: true,
+            fail: true,
+            notified: Vec::new(),
+        }))
+        .expect("new");
+        write_u32(&mut t_fail, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+        write_u32(&mut t_fail, REG_DRIVER_FEATURES, 1, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_SEL, 0, &mem, &irq);
+        write_u32(&mut t_fail, REG_QUEUE_NUM, 16, &mem, &irq);
+        write_u32(&mut t_fail, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DESC_HIGH,
+            (desc >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DRIVER_HIGH,
+            (avail >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DEVICE_HIGH,
+            (used >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_READY, 1, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            &mem,
+            &irq,
+        );
+        let cfg_before = irq.config.load(Ordering::Relaxed);
+        assert!(!t_fail.notify_queue(0, &mem, &irq));
+        assert!(!t_fail.is_active());
+        assert_ne!(t_fail.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+        assert_eq!(irq.config.load(Ordering::Relaxed), cfg_before + 1);
     }
 
     #[test]

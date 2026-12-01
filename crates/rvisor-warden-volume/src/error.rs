@@ -106,6 +106,8 @@ pub enum VolumeClientError {
     InvalidArgument(String),
     /// Operation is not supported by the current volume protocol or mount configuration.
     Unsupported(String),
+    /// Local VFS or client mapping state became inconsistent.
+    InconsistentState(String),
     /// Open file handle is unknown or already closed.
     InvalidHandle(OpenHandle),
     /// Transport connection to the volume relay or service was lost.
@@ -245,7 +247,9 @@ impl VolumeClientError {
             Self::ExternalPinMismatch(_) => wire_code::EXTERNAL_PIN_MISMATCH,
             Self::BlobIo(_) => wire_code::BLOB,
             Self::Wire(_) | Self::UnexpectedResponse(_) => wire_code::WIRE,
-            Self::Disconnected(_) | Self::Timeout | Self::Ring(_) => wire_code::IO,
+            Self::Disconnected(_) | Self::Timeout | Self::Ring(_) | Self::InconsistentState(_) => {
+                wire_code::IO
+            }
             Self::NotLeader(_) => wire_code::NOT_LEADER,
             Self::Remote { code, .. } => *code,
         };
@@ -335,6 +339,7 @@ impl fmt::Display for VolumeClientError {
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::InconsistentState(msg) => write!(f, "inconsistent state: {msg}"),
             Self::InvalidHandle(h) => write!(f, "invalid or closed open handle {h}"),
             Self::Disconnected(msg) => write!(f, "volume transport disconnected: {msg}"),
             Self::Timeout => f.write_str("volume transport operation timed out"),
