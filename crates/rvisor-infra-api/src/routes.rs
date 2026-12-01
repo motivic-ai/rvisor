@@ -98,6 +98,7 @@ pub(crate) struct ApiState {
     pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) image_builds: crate::image_builds::ImageBuildStore,
     pub(crate) context_upload_limits: crate::image_build_contexts::ContextUploadLimits,
+    pub(crate) context_upload_slots: crate::image_build_contexts::ContextUploadSlots,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) wake_demand: WakeDemandTracker,
     pub(crate) version_waiters: VersionWaiterSlots,

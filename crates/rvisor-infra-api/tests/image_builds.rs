@@ -1490,6 +1490,112 @@ fn context_upload_chunked_extensions_and_framing_wire_budget() {
     }
 }
 
+#[test]
+fn context_upload_concurrency_slot_limit() {
+    const LIMIT: usize = 2;
+    let stack = TestStack::new(|cfg, _, _| cfg.with_max_concurrent_context_uploads(LIMIT));
+    let addr = stack.addr();
+    let tar = simple_context_tar();
+    assert!(tar.len() > 512);
+
+    let open_partial_upload = || -> (TcpStream, BufReader<TcpStream>) {
+        let mut s = TcpStream::connect(addr).expect("connect holder");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let head = format!(
+            "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(head.as_bytes()).expect("write holder head");
+
+        let mut reader = BufReader::new(s.try_clone().expect("clone holder"));
+        let mut status = String::new();
+        reader.read_line(&mut status).expect("read 100 Continue");
+        assert!(
+            status.starts_with("HTTP/1.1 100 "),
+            "expected 100 Continue for active upload slot, got {status:?}"
+        );
+        let mut blank = String::new();
+        reader.read_line(&mut blank).expect("read 100 blank line");
+        assert_eq!(blank, "\r\n");
+
+        let part = &tar[..512];
+        let prefix = format!("{:x}\r\n", part.len());
+        s.write_all(prefix.as_bytes()).expect("chunk prefix");
+        s.write_all(part).expect("partial body");
+        s.write_all(b"\r\n").expect("chunk crlf");
+        (s, reader)
+    };
+
+    let (mut h1, mut h1_reader) = open_partial_upload();
+    let (mut h2, mut h2_reader) = open_partial_upload();
+    assert_eq!(stack.server.active_context_uploads(), LIMIT);
+
+    // Next upload over the limit must get 503 too_many_uploads with Retry-After: 1
+    // immediately without 100 Continue or reading any body bytes, and close the connection.
+    {
+        let mut rejected = TcpStream::connect(addr).expect("connect rejected");
+        rejected
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        rejected
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let head = format!(
+            "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nExpect: 100-continue\r\nContent-Length: 1048576\r\nConnection: keep-alive\r\n\r\n"
+        );
+        rejected.write_all(head.as_bytes()).expect("write head");
+        let mut reader = BufReader::new(rejected);
+        let resp = read_response_from_reader(&mut reader);
+        assert_eq!(resp.status, 503, "expected 503: {}", resp.body);
+        assert_eq!(resp.error(), Some("too_many_uploads"));
+        assert_eq!(resp.header("retry-after"), Some("1"));
+        assert_eq!(resp.header("connection"), Some("close"));
+        assert_socket_closed(&mut reader);
+    }
+
+    // Release one active upload by finishing its body; its slot frees and the next upload succeeds.
+    let rest = &tar[512..];
+    let rest_prefix = format!("{:x}\r\n", rest.len());
+    h1.write_all(rest_prefix.as_bytes()).expect("h1 rest len");
+    h1.write_all(rest).expect("h1 rest body");
+    h1.write_all(b"\r\n0\r\n\r\n").expect("h1 finish");
+    let h1_resp = read_response_from_reader(&mut h1_reader);
+    assert_eq!(h1_resp.status, 201, "holder 1: {}", h1_resp.body);
+    drop(h1);
+    drop(h1_reader);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stack.server.active_context_uploads() != LIMIT - 1 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(stack.server.active_context_uploads(), LIMIT - 1);
+
+    let next = send_request(
+        addr,
+        "POST",
+        "/v1/image-builds/contexts",
+        None,
+        &[("Content-Type", "application/x-tar")],
+        &tar,
+    );
+    assert_eq!(next.status, 201, "upload after slot release: {}", next.body);
+
+    // Finish holder 2 cleanly so active_context_uploads returns to 0.
+    h2.write_all(rest_prefix.as_bytes()).expect("h2 rest len");
+    h2.write_all(rest).expect("h2 rest body");
+    h2.write_all(b"\r\n0\r\n\r\n").expect("h2 finish");
+    let h2_resp = read_response_from_reader(&mut h2_reader);
+    assert_eq!(h2_resp.status, 201, "holder 2: {}", h2_resp.body);
+    drop(h2);
+    drop(h2_reader);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stack.server.active_context_uploads() != 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(stack.server.active_context_uploads(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // 6. Expiry via injected clock (no sleeping)
 // ---------------------------------------------------------------------------

@@ -5,9 +5,25 @@
 //!
 //! Streams a plain or gzip tar request body (`Content-Length` or `Transfer-Encoding: chunked`)
 //! directly into [`rvisor_image::ingest_rootfs_tar`] against the API's blob store without
-//! buffering the body in memory, enforcing uncompressed byte and entry budgets while streaming.
+//! buffering the raw request body in memory, enforcing wire, uncompressed byte, and entry
+//! budgets while streaming.
+//!
+//! # In-flight memory and concurrency bound
+//!
+//! While [`rvisor_image::ingest_rootfs_tar`] runs, regular files with declared size up to
+//! 64 MiB (`STREAM_SPILL_THRESHOLD`) are held in `TreeState` memory until `finalize()` packs
+//! or splits them into the blob store; regular files larger than 64 MiB stream directly into
+//! the blob store in `blob_cap` (8 MiB) chunks. One upload can therefore retain up to
+//! `max_uncompressed_bytes` (default [`DEFAULT_MAX_CONTEXT_BYTES`], 512 MiB) of file payloads
+//! in memory, plus tree metadata for up to `max_entries` (default
+//! [`DEFAULT_MAX_CONTEXT_ENTRIES`], 100,000) entries and one `blob_cap` packing buffer.
+//! Capping concurrent uploads at [`MAX_CONCURRENT_CONTEXT_UPLOADS`] (default 8) bounds total
+//! in-flight file payload memory to `8 * 512 MiB = 4 GiB` at default limits and keeps uploads
+//! from exhausting the HTTP connection pool.
 
 use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rvisor_image::{ImageConfig, ImageError, IngestOptions, ingest_rootfs_tar};
@@ -28,6 +44,46 @@ pub const DEFAULT_MAX_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_CONTEXT_ENTRIES: usize = 100_000;
 /// Default overall deadline for a single streaming context upload (10 minutes).
 pub const CONTEXT_UPLOAD_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// Default maximum number of concurrently streaming context uploads.
+pub const MAX_CONCURRENT_CONTEXT_UPLOADS: usize = 8;
+
+/// Bounded concurrent upload counter for `POST /v1/image-builds/contexts`,
+/// bounding in-flight `TreeState` memory and preventing uploads from exhausting connections.
+#[derive(Debug)]
+pub(crate) struct ContextUploadSlots {
+    used: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl ContextUploadSlots {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(&self) -> Option<ContextUploadGuard> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(ContextUploadGuard(Arc::clone(&self.used)))
+    }
+}
+
+struct ContextUploadGuard(Arc<AtomicUsize>);
+
+impl Drop for ContextUploadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Streaming budgets enforced on `POST /v1/image-builds/contexts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +211,20 @@ pub(crate) fn handle_upload_context(
         }
         BodyFraming::ContentLength(_) | BodyFraming::Chunked => {}
     }
+
+    let Some(_upload_slot) = state.context_upload_slots.try_acquire() else {
+        return Some((
+            HttpResponse::error(
+                true,
+                503,
+                "Service Unavailable",
+                "too_many_uploads",
+                "maximum concurrent context uploads reached",
+            )
+            .with_header("Retry-After", "1"),
+            StreamDisposition::Close,
+        ));
+    };
 
     let max_entries_u64 = u64::try_from(limits.max_entries).unwrap_or(u64::MAX);
     let max_total_inodes = u32::try_from(limits.max_entries.saturating_add(1)).unwrap_or(u32::MAX);
