@@ -252,3 +252,29 @@ incomplete workload left behind is not told apart from what was lost: its
 `queue_dropped_item` or `ring_dropped_append` for items that were only never
 read. The exit status is `1` if a workload that completed has a violation,
 otherwise `3` if any workload is incomplete, otherwise `0`.
+
+### Across hosts
+
+`cross_host_run.py` starts one `rvisor-infra-data` node on each of three or more
+hosts over ssh, runs `data_workloads run` with the selected workloads from
+another host, kills the leader with `SIGKILL` after `--kill-after` seconds of
+load, writes the mark file, lets the run go on for `--after-kill` seconds and
+returns its exit status:
+
+```sh
+python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
+    --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
+    --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT
+```
+
+`ADDR` is the address the other hosts reach that node at. The binary is built
+beforehand (`cargo build --release -p rvisor-infra-data`) and copied to the same
+path on every node host; the client host needs a checkout and `python3`. Ports
+are picked free on each node just before it starts.
+
+This is the three-node leader-kill test of `tests/python_workloads.rs` with a
+real network between the members and `fdatasync` on each member's own disk. It
+is a correctness run: a handful of closed-loop Python clients does not load the
+service, so its operation counts are not throughput figures. Open-loop load,
+many client processes and the comparison with another runtime belong to the
+driver in `crates/rvisor-bench` (#1368).
