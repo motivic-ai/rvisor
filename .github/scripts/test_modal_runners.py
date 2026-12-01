@@ -504,11 +504,35 @@ class ModalPilot(unittest.TestCase):
         self.assertLess(len(said[0]), 2100)  # a VM cannot flood the coordinator's log
         sandbox, said = self.lost({"conclusion": "failure", "steps": steps}, answer=TimeoutError("no reply"))
         self.assertEqual(said, ["Job 81: GitHub lost the runner; the VM says:\nno answer from the VM: no reply"])
+        timed_out = Mock()  # the client reports its own timeout as exit status -1 and no output
+        timed_out.wait.return_value = -1
+        timed_out.stdout.read.return_value = ""
+        sandbox, said = self.lost({"conclusion": "failure", "steps": steps}, answer=[timed_out])
+        timed_out.wait.assert_called_once()
+        self.assertEqual(said, ["Job 81: GitHub lost the runner; the VM says:\nnothing (exit status -1)"])
+
+    def test_a_step_that_carries_no_conclusion_at_all_counts_as_one_without(self):
+        sandbox, said = self.lost({"conclusion": "failure", "steps": [{"name": "Checkout", "conclusion": "success"}, {"name": "Tests"}]})
+        self.assertEqual(len(said), 1)
+
+    def test_a_vm_that_never_answers_does_not_hold_the_job_s_slot(self):
+        stuck = runners.threading.Event()
+        steps = [{"name": "Tests", "conclusion": None}]
+        with patch.object(runners, "LAST_WORDS_LIMIT", 0.05):
+            sandbox, said = self.lost({"conclusion": "failure", "steps": steps}, answer=lambda *args, **kwargs: stuck.wait())
+        stuck.set()
+        self.assertEqual(said, ["Job 81: GitHub lost the runner; the VM says:\nno answer from the VM in 0.05 s"])
+
+    def test_the_vm_is_asked_by_process_name_only_since_a_command_line_carries_the_registration(self):
+        self.assertNotIn("pgrep -f", runners.LAST_WORDS)
+        self.assertNotIn("args", runners.LAST_WORDS)
+        self.assertNotIn("cmd", runners.LAST_WORDS)
 
     def test_a_job_that_failed_or_passed_with_its_runner_alive_is_not_asked(self):
         done = [{"name": "Tests", "conclusion": "failure"}, {"name": "Post", "conclusion": "skipped"}]
         for ended in ({"conclusion": "failure", "steps": done}, {"conclusion": "success", "steps": done},
-                      {"conclusion": "cancelled", "steps": [{"name": "Tests", "conclusion": None}]}, {"conclusion": "failure"}, {}):
+                      {"conclusion": "cancelled", "steps": [{"name": "Tests", "conclusion": None}]}, {"conclusion": "failure"},
+                      {"conclusion": "failure", "steps": None}, {"conclusion": "failure", "steps": ["odd"]}, {}):
             with self.subTest(ended=ended):
                 sandbox, said = self.lost(ended)
                 sandbox.exec.assert_not_called()
