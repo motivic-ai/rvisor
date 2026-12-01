@@ -401,23 +401,29 @@ struct DirectoryCacheState {
     /// Highest observed `directory_version` in the current API epoch across lookup, error, ACME,
     /// alias, wakeup, and version-poll calls.
     directory_version: u64,
-    /// Start time (`Instant::now()` recorded before sending) of the request whose response set
-    /// `directory_version`. Used to distinguish an old in-flight answer from an API restart.
-    version_observed_at: Instant,
-    /// Number of API directory restarts detected via a lower version from a later-started request
-    /// (or a version poll returning `v < after`).
+    /// Instant (`Instant::now()` taken under the write lock) when the edge first learned the
+    /// current `directory_version` (on adopting a higher version or resetting on restart; kept
+    /// unchanged on equal versions). A request started strictly after `version_learned_at` cannot
+    /// be answered with a lower version by the same counting API instance.
+    version_learned_at: Instant,
+    /// Number of API directory restarts detected via a lower version from a request started after
+    /// `version_learned_at` (or a version poll returning `v < after` in the same epoch).
     directory_restarts_observed: u64,
     /// Weak handles to paired [`DirectoryVersionWatcher`] instances notified outside `state` when
     /// a restart resets the directory.
     restart_listeners: Vec<Weak<WatcherShared>>,
 }
 
-/// Apply the single version-observation and restart-detection rule to `st`.
+/// Apply the single version-observation and restart-detection rule to `st` under its write lock.
 ///
-/// Exact for one `rvisor-infra-api` instance whose in-memory `directory_version` counter is
-/// monotonic within a single process lifetime and resets on restart; against multiple API
-/// instances with independent counters this would reset repeatedly, which is a known limit until
-/// the directory carries an instance/boot id or lives in the control store.
+/// The edge learns a version when an answer arrives (`Instant::now()` here), not when the request
+/// started: an overlapping request started earlier than that instant may legitimately have been
+/// served first at a lower version, whereas a request started strictly after `version_learned_at`
+/// (or a version poll returning `v < after` in the same epoch, since `after` was already known
+/// before the poll was built) can only see a lower version after the API restarted. Exact for one
+/// `rvisor-infra-api` instance whose in-memory counter is monotonic within a process lifetime;
+/// multiple instances with independent counters would reset repeatedly until the directory carries
+/// an instance/boot id or lives in the control store.
 fn record_version_in_state(
     st: &mut DirectoryCacheState,
     version: u64,
@@ -428,16 +434,16 @@ fn record_version_in_state(
         poll_epoch == st.directory_restarts_observed && version < after
     });
     if poll_below_after {
-        return Some(reset_directory_state(st, version, started_at));
+        return Some(reset_directory_state(st, version));
     }
     if version > st.directory_version {
         st.directory_version = version;
-        st.version_observed_at = started_at;
+        st.version_learned_at = Instant::now();
         None
     } else if version == st.directory_version {
         None
-    } else if started_at > st.version_observed_at {
-        Some(reset_directory_state(st, version, started_at))
+    } else if started_at > st.version_learned_at {
+        Some(reset_directory_state(st, version))
     } else {
         None
     }
@@ -446,10 +452,9 @@ fn record_version_in_state(
 fn reset_directory_state(
     st: &mut DirectoryCacheState,
     version: u64,
-    started_at: Instant,
 ) -> (u64, Vec<Arc<WatcherShared>>) {
     st.directory_version = version;
-    st.version_observed_at = started_at;
+    st.version_learned_at = Instant::now();
     st.applied_version_by_service.clear();
     st.by_host.clear();
     st.directory_restarts_observed += 1;
@@ -495,7 +500,7 @@ impl ApiIngressDirectory {
                 applied_version_by_service: HashMap::new(),
                 hostnames_by_service: HashMap::new(),
                 directory_version: 0,
-                version_observed_at: Instant::now(),
+                version_learned_at: Instant::now(),
                 directory_restarts_observed: 0,
                 restart_listeners: Vec::new(),
             }),
@@ -512,12 +517,14 @@ impl ApiIngressDirectory {
         self.state.read().unwrap().directory_restarts_observed
     }
 
-    /// Record an observed `directory_version` together with the `started_at` instant recorded
-    /// before the request was sent.
+    /// Record an observed `directory_version` together with `started_at` (recorded before the
+    /// request was written to the socket).
     ///
-    /// Exact for a single `rvisor-infra-api` instance; against multiple instances with
-    /// independent in-memory counters, lower versions from later-started requests would trigger
-    /// repeated resets until the directory carries an instance id or lives in the control store.
+    /// A lower version triggers a restart reset only if `started_at` is strictly after the instant
+    /// when the edge learned the current `directory_version`. Exact for a single
+    /// `rvisor-infra-api` instance; against multiple instances with independent in-memory counters,
+    /// lower versions from later-started requests would trigger repeated resets until the directory
+    /// carries an instance id or lives in the control store.
     pub fn observe_directory_version(&self, version: u64, started_at: Instant) {
         let restart = {
             let mut st = self.state.write().unwrap();
@@ -602,7 +609,7 @@ impl ApiIngressDirectory {
         let mut st = self.state.write().unwrap();
         if min_version > st.directory_version {
             st.directory_version = min_version;
-            st.version_observed_at = Instant::now();
+            st.version_learned_at = Instant::now();
         }
         st.by_host.retain(|_, entry| match entry {
             CachedLookupEntry::Positive {

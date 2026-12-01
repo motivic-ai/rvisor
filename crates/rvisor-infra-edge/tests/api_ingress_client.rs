@@ -5924,3 +5924,240 @@ fn stale_non_routable_lookup_after_newer_routable_is_not_cached() {
     ));
     assert_eq!(dir.directory_version(), 12);
 }
+
+#[test]
+fn out_of_order_answers_are_not_a_restart() {
+    // Reproduces the start-time bug:
+    // 1. R1 starts at t1 and parks before the mock reads the directory state.
+    // 2. R2 starts at t2 > t1, is served immediately at version 10 (no replicas), and its answer
+    //    is parked before returning to the client.
+    // 3. The directory advances to version 11 (ready replica). R1 is released, answered with v11,
+    //    and applied first.
+    // 4. R2's parked v10 answer is released. Because R2 started before the edge LEARNED v11, it
+    //    is an old in-flight answer, not a restart, and must not reset or overwrite v11.
+    let backend_v11: SocketAddr = "127.0.0.1:41211".parse().unwrap();
+    let mock_version = Arc::new(AtomicU64::new(10));
+    let lookup_seq = Arc::new(AtomicUsize::new(0));
+    let r1_before_serve = Arc::new(OneShotGate::new());
+    let r2_answer_parked = Arc::new(OneShotGate::new());
+
+    let ver_bg = Arc::clone(&mock_version);
+    let seq_bg = Arc::clone(&lookup_seq);
+    let r1_gate_bg = Arc::clone(&r1_before_serve);
+    let r2_gate_bg = Arc::clone(&r2_answer_parked);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let n = seq_bg.fetch_add(1, Ordering::AcqRel);
+                match n {
+                    0 => {
+                        // R1: started at t1, parked before the mock reads the version / answers.
+                        r1_gate_bg.arrive_and_wait();
+                        let ver = ver_bg.load(Ordering::Acquire);
+                        let rep = (ver >= 11).then_some(("1:11", backend_v11));
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json_with_job(
+                                "ooo-restart.apps.rvisor.local",
+                                "svc-ooo-restart",
+                                ver,
+                                rep,
+                            ),
+                        )
+                    }
+                    1 => {
+                        // R2: started at t2 > t1, served at once at v10, then its answer is parked.
+                        let ver = ver_bg.load(Ordering::Acquire);
+                        let body = replica_pool_lookup_json_with_job(
+                            "ooo-restart.apps.rvisor.local",
+                            "svc-ooo-restart",
+                            ver,
+                            None,
+                        );
+                        r2_gate_bg.arrive_and_wait();
+                        MockHttpResponse::json(200, "OK", body)
+                    }
+                    _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+                }
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _g1 = ShutdownGateOnDrop(Arc::clone(&r1_before_serve));
+    let _g2 = ShutdownGateOnDrop(Arc::clone(&r2_answer_parked));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("ooo-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg)
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+
+    // Step 1: R1 starts at t1 and parks before the mock answers it.
+    let dir_r1 = Arc::clone(&dir);
+    let t_r1 = thread::spawn(move || dir_r1.refresh_hostname("ooo-restart.apps.rvisor.local"));
+    r1_before_serve.wait_arrived(Duration::from_secs(5), "R1 arrived and parked before serve");
+
+    // Step 2: R2 starts at t2 > t1, is served at v10, and its answer is parked.
+    let dir_r2 = Arc::clone(&dir);
+    let t_r2 = thread::spawn(move || dir_r2.refresh_hostname("ooo-restart.apps.rvisor.local"));
+    r2_answer_parked.wait_arrived(Duration::from_secs(5), "R2 served at v10 and answer parked");
+
+    // Step 3: Version moves to 11 with a ready replica; R1 is answered and applied first.
+    mock_version.store(11, Ordering::Release);
+    r1_before_serve.release();
+    let res_r1 = t_r1
+        .join()
+        .expect("join R1")
+        .expect("R1 must resolve at v11");
+    assert_eq!(dir.directory_version(), 11);
+    assert_eq!(dir.directory_restarts_observed(), 0);
+    assert_eq!(
+        res_r1.pool.eligible_replicas(),
+        vec![(JobId::new(1, 11), backend_v11)]
+    );
+
+    // Step 4: Release R2's parked v10 answer.
+    r2_answer_parked.release();
+    let res_r2 = t_r2
+        .join()
+        .expect("join R2")
+        .expect("R2 still resolves against live pool");
+
+    assert_eq!(
+        dir.directory_restarts_observed(),
+        0,
+        "R2 started before the edge learned v11 and must not declare a restart"
+    );
+    assert_eq!(
+        dir.directory_version(),
+        11,
+        "directory_version must stay 11 after stale R2 v10 answer arrives"
+    );
+    assert!(Arc::ptr_eq(&res_r1.pool, &res_r2.pool));
+    assert_eq!(
+        res_r1.pool.eligible_replicas(),
+        vec![(JobId::new(1, 11), backend_v11)],
+        "pool must keep the v11 ready replica"
+    );
+    let cached = dir
+        .cached_lookup("ooo-restart.apps.rvisor.local")
+        .expect("v11 cache entry must remain present");
+    assert_eq!(
+        cached.directory_version, 11,
+        "cache entry must still be the v11 one"
+    );
+}
+
+#[test]
+fn pre_learn_restart_answer_is_ignored_until_post_learn_request() {
+    // A request started BEFORE the edge learned version 40, answered with version 2 by a
+    // restarted API after version 40 is learned, is ignored as an old in-flight answer.
+    // The NEXT request, started after version 40 was learned, triggers the restart.
+    let backend_v40: SocketAddr = "127.0.0.1:41212".parse().unwrap();
+    let backend_v2: SocketAddr = "127.0.0.1:41213".parse().unwrap();
+    let restarted = Arc::new(AtomicBool::new(false));
+    let lookup_seq = Arc::new(AtomicUsize::new(0));
+    let pre_learn_gate = Arc::new(OneShotGate::new());
+
+    let restarted_bg = Arc::clone(&restarted);
+    let seq_bg = Arc::clone(&lookup_seq);
+    let pre_learn_gate_bg = Arc::clone(&pre_learn_gate);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let n = seq_bg.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    // Started before the edge learns v40; wait until API has restarted.
+                    pre_learn_gate_bg.arrive_and_wait();
+                }
+                let (ver, rep) = if restarted_bg.load(Ordering::Acquire) {
+                    (2, Some(("1:20", backend_v2)))
+                } else {
+                    (40, Some(("1:10", backend_v40)))
+                };
+                MockHttpResponse::json(
+                    200,
+                    "OK",
+                    replica_pool_lookup_json_with_job(
+                        "pre-learn.apps.rvisor.local",
+                        "svc-pre-learn",
+                        ver,
+                        rep,
+                    ),
+                )
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _g = ShutdownGateOnDrop(Arc::clone(&pre_learn_gate));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("restart-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg)
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+
+    // Request 0 starts BEFORE the edge has learned v40 and parks at the mock.
+    let dir_early = Arc::clone(&dir);
+    let t_early = thread::spawn(move || dir_early.refresh_hostname("pre-learn.apps.rvisor.local"));
+    pre_learn_gate.wait_arrived(
+        Duration::from_secs(5),
+        "pre-learn request parked before v40 is learned",
+    );
+
+    // Request 1 learns v40.
+    let res_v40 = dir
+        .refresh_hostname("pre-learn.apps.rvisor.local")
+        .expect("v40 lookup");
+    assert_eq!(dir.directory_version(), 40);
+    assert_eq!(dir.directory_restarts_observed(), 0);
+    assert_eq!(
+        res_v40.pool.eligible_replicas(),
+        vec![(JobId::new(1, 10), backend_v40)]
+    );
+
+    // API restarts and answers the pre-learn request with v2: ignored as old, no restart yet.
+    restarted.store(true, Ordering::Release);
+    pre_learn_gate.release();
+    let res_early = t_early
+        .join()
+        .expect("join pre-learn request")
+        .expect("pre-learn request still resolves");
+    assert_eq!(
+        dir.directory_restarts_observed(),
+        0,
+        "a request started before v40 was learned must not trigger a restart on its own"
+    );
+    assert_eq!(dir.directory_version(), 40);
+    assert_eq!(
+        res_early.pool.eligible_replicas(),
+        vec![(JobId::new(1, 10), backend_v40)]
+    );
+    assert_eq!(
+        dir.cached_lookup("pre-learn.apps.rvisor.local")
+            .expect("v40 cache entry preserved")
+            .directory_version,
+        40
+    );
+
+    // Next request starts AFTER v40 was learned and receives v2: this IS a restart.
+    let res_next = dir
+        .refresh_hostname("pre-learn.apps.rvisor.local")
+        .expect("post-learn v2 lookup");
+    assert!(Arc::ptr_eq(&res_v40.pool, &res_next.pool));
+    assert_eq!(dir.directory_restarts_observed(), 1);
+    assert_eq!(dir.directory_version(), 2);
+    assert_eq!(
+        res_next.pool.eligible_replicas(),
+        vec![(JobId::new(1, 20), backend_v2)]
+    );
+    assert_eq!(
+        dir.cached_lookup("pre-learn.apps.rvisor.local")
+            .expect("v2 cache entry stored after restart")
+            .directory_version,
+        2
+    );
+}
