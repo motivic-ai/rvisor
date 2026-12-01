@@ -238,6 +238,13 @@ jobs:
           set -euo pipefail
           df -h /
           free -h
+          # A step that stops making progress leaves the state of the machine in its log.
+          (while sleep 60 > /dev/null 2>&1; do
+            echo "[machine $(date -u +%T)] load $(cut -d' ' -f1-3 /proc/loadavg), $(awk '/^MemTotal|^MemAvailable/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)" \
+              "memory pressure: $(head -n 1 /proc/pressure/memory 2> /dev/null || echo unknown), io pressure: $(head -n 1 /proc/pressure/io 2> /dev/null || echo unknown)"
+          done) &
+          pulse=$!
+          trap 'kill "$pulse" 2> /dev/null || true' EXIT
           echo "=== Phase 1: compile workspace test binaries (CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-auto}) ==="
           cargo nextest run --no-run ${{ steps.plan.outputs.tests }}
           echo "=== Phase 1 complete ==="
