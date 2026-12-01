@@ -293,6 +293,7 @@ class ModalPilot(unittest.TestCase):
              patch("time.sleep"):
             with self.assertRaises(KeyboardInterrupt):
                 runners.serve(args, None)
+        return pool
 
     def test_a_finished_runner_makes_the_next_scan_read_its_run_again(self):
         job = dict(self.jobs[0], id=81)
@@ -312,6 +313,22 @@ class ModalPilot(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.serve(scan, future)
                 self.assertEqual(seen_at_scan[1], {"rvisor-modal-12-1": other})
+
+    def test_after_a_restart_running_jobs_are_reattached_before_queued_ones_take_the_slots(self):
+        def offer(job_id, status):
+            return dict(self.jobs[0], id=job_id, status=status), "arm64", self.jobs[0]["labels"][0]
+        scans = []
+        def scan(*args):
+            scans.append(1)
+            if len(scans) == 2:
+                raise KeyboardInterrupt
+            return [offer(81, "queued"), offer(82, "queued"), offer(83, "in_progress"), offer(84, "in_progress")], None
+        future = Mock()
+        future.done.return_value = False
+        with patch.object(runners, "provision") as provision:
+            pool = self.serve(scan, future, heartbeat=Mock())  # with a heartbeat the scan goes on when the slots are full
+        self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [83, 84])
+        self.assertIs(pool.submit.call_args.args[0], provision)
 
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
         beats = []

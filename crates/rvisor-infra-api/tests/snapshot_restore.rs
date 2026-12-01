@@ -17,7 +17,9 @@ use std::time::Duration;
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
 };
-use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::rpc::{
+    ControlMessage, WorkerSummary, read_control_frame, write_control_frame,
+};
 use rvisor_infra_log::{
     CURRENT_SHARD_SM_VERSION, ExitOutcome, JobState, LogServer, ReadyReport, SHARD_SM_VERSION_V1,
     ShardLog, ShardStateMachineVersion, SharedShardLog,
@@ -324,13 +326,13 @@ fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String)
     http_as(addr, None, method, path, body)
 }
 
-fn http_as(
+fn http_with_headers(
     addr: SocketAddr,
     key: Option<&str>,
     method: &str,
     path: &str,
     body: &str,
-) -> (u16, String) {
+) -> (u16, String, String) {
     let mut s = TcpStream::connect(addr).expect("connect api");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
@@ -345,8 +347,19 @@ fn http_as(
     let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
     let mut rest = String::new();
     reader.read_to_string(&mut rest).unwrap();
-    let body = rest.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    (status, body.trim().to_owned())
+    let (headers, body) = rest.split_once("\r\n\r\n").unwrap_or((rest.as_str(), ""));
+    (status, headers.to_owned(), body.trim().to_owned())
+}
+
+fn http_as(
+    addr: SocketAddr,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    let (status, _, body) = http_with_headers(addr, key, method, path, body);
+    (status, body)
 }
 
 fn job_id_of(body: &str) -> JobId {
@@ -1096,4 +1109,391 @@ fn snapshot_returns_503_without_touching_worker_when_shard_is_v1() {
         stack.worker.snapshots.lock().unwrap().is_empty(),
         "v1 capability gate must refuse snapshot before contacting the worker"
     );
+}
+
+enum InterceptAction {
+    Pass,
+    Reply(Box<ControlMessage>),
+    DropConn,
+}
+
+type OnLogMsg = Box<dyn Fn(&SharedShardLog, &ControlMessage) -> InterceptAction + Send + Sync>;
+
+/// In-process `"RVSC"` log server backed by [`SharedShardLog`] with a per-message hook
+/// to inject backend drops, lost acknowledgements, and log errors.
+struct InterceptingLogServer {
+    addr: SocketAddr,
+    on_msg: Arc<Mutex<Option<OnLogMsg>>>,
+    stop: Arc<AtomicBool>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+    client_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+}
+
+impl InterceptingLogServer {
+    fn start(log: SharedShardLog) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind intercepting log");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let on_msg: Arc<Mutex<Option<OnLogMsg>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let client_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let (on_msg_c, stop_c, clients_c) = (
+            Arc::clone(&on_msg),
+            Arc::clone(&stop),
+            Arc::clone(&client_handles),
+        );
+        let accept_handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let log_h = log.clone();
+                let on_msg_h = Arc::clone(&on_msg_c);
+                let stop_h = Arc::clone(&stop_c);
+                let h = thread::spawn(move || {
+                    let mut peek_buf = [0u8; 1];
+                    while !stop_h.load(Ordering::Acquire) {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+                        match stream.peek(&mut peek_buf) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Ok((hdr, msg)) = read_control_frame(&mut stream) else {
+                            break;
+                        };
+                        let action = on_msg_h
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map_or(InterceptAction::Pass, |f| f(&log_h, &msg));
+                        let reply = match action {
+                            InterceptAction::Pass => match log_h.handle_control_message(msg) {
+                                Ok(r) => r,
+                                Err(_) => break,
+                            },
+                            InterceptAction::Reply(r) => *r,
+                            InterceptAction::DropConn => break,
+                        };
+                        if write_control_frame(&mut stream, hdr.correlation_id, &reply).is_err() {
+                            break;
+                        }
+                    }
+                });
+                clients_c.lock().unwrap().push(h);
+            }
+        });
+
+        Self {
+            addr,
+            on_msg,
+            stop,
+            accept_handle: Some(accept_handle),
+            client_handles,
+        }
+    }
+
+    fn set_hook(&self, hook: Option<OnLogMsg>) {
+        *self.on_msg.lock().unwrap() = hook;
+    }
+}
+
+impl Drop for InterceptingLogServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+        let handles: Vec<_> = self.client_handles.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+struct InterceptingStack {
+    log: SharedShardLog,
+    log_server: InterceptingLogServer,
+    worker: MockWorker,
+    api: ApiServer,
+}
+
+impl InterceptingStack {
+    fn start() -> Self {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, TERM));
+        let log_server = InterceptingLogServer::start(log.clone());
+        let worker = MockWorker::start();
+        log.register_worker(WorkerSummary {
+            worker_id: WORKER,
+            identity: "worker-42".into(),
+            listen_addr: worker.addr.to_string(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(11),
+            total_cpu_millis: 8000,
+            free_cpu_millis: 8000,
+            total_memory_mib: 16384,
+            free_memory_mib: 16384,
+            reclaimable: true,
+            draining: false,
+            active_jobs: 0,
+        });
+        let api = start_api(log_server.addr, false);
+        Self {
+            log,
+            log_server,
+            worker,
+            api,
+        }
+    }
+
+    fn create_running(&self, req_id: &str) -> JobId {
+        let (status, resp) = http(
+            self.api.local_addr(),
+            "POST",
+            "/v1/sandboxes",
+            &format!(r#"{{"request_id":"{req_id}"}}"#),
+        );
+        assert_eq!(status, 201, "{resp}");
+        let job = job_id_of(&resp);
+        self.log
+            .append_placement(
+                TERM,
+                PlacementRecord::assigned(job, WORKER, Attempt(1), PlacementEpoch(1), 0, 0),
+            )
+            .expect("placement");
+        self.log.report_ready(ReadyReport {
+            job_id: job,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            ready: true,
+            control_endpoint: "unix:///run/rvisor/w.sock".into(),
+            error_code: 0,
+            error_message: String::new(),
+        });
+        job
+    }
+}
+
+#[test]
+fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_converges() {
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000b1");
+    let id = format!("{}:{}", job.shard, job.sequence);
+    let path = format!("/v1/sandboxes/{id}/snapshot");
+
+    stack.log_server.set_hook(Some(Box::new(|_, msg| {
+        if matches!(msg, ControlMessage::AppendExit { .. }) {
+            InterceptAction::DropConn
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+
+    let (status, headers, body) = http_with_headers(
+        stack.api.local_addr(),
+        None,
+        "POST",
+        &path,
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        headers.to_ascii_lowercase().contains("retry-after:"),
+        "missing Retry-After header: {headers}"
+    );
+    assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
+    assert!(body.contains(&id), "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    assert_eq!(stack.log.query_job(job).state, JobState::Running);
+
+    // A repeat before the worker's exit report lands is refused by the worker, as before; the
+    // API fabricates no exit.
+    stack.worker.set_status(SnapshotStatus::AlreadyExited);
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(stack.log.query_job(job).state, JobState::Running);
+
+    // Once the worker's own Moved exit lands in the log, a later stop returns the same manifest
+    // without touching the worker again.
+    stack.log_server.set_hook(None);
+    stack
+        .log
+        .append_exit(
+            TERM,
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job,
+                reason: ExitReason::Moved,
+                worker_id: WORKER,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1,
+            },
+        )
+        .expect("record worker exit");
+
+    let snaps_before = stack.worker.snapshots.lock().unwrap().len();
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
+}
+
+#[test]
+fn stop_snapshot_readback_failure_after_append_exit_error_returns_stop_unconfirmed() {
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000b2");
+    let id = format!("{}:{}", job.shard, job.sequence);
+    let path = format!("/v1/sandboxes/{id}/snapshot");
+
+    let saw_append_exit = Arc::new(AtomicBool::new(false));
+    let saw_c = Arc::clone(&saw_append_exit);
+    stack
+        .log_server
+        .set_hook(Some(Box::new(move |_, msg| match msg {
+            ControlMessage::AppendExit { .. } => {
+                saw_c.store(true, Ordering::Release);
+                InterceptAction::DropConn
+            }
+            ControlMessage::QueryJob { .. } if saw_c.load(Ordering::Acquire) => {
+                InterceptAction::DropConn
+            }
+            _ => InterceptAction::Pass,
+        })));
+
+    let (status, headers, body) = http_with_headers(
+        stack.api.local_addr(),
+        None,
+        "POST",
+        &path,
+        r#"{"mode":"stop"}"#,
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        headers.to_ascii_lowercase().contains("retry-after:"),
+        "missing Retry-After header: {headers}"
+    );
+    assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
+    assert!(body.contains(&id), "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+
+    saw_append_exit.store(false, Ordering::Release);
+    let conn = ClientConn::connect(
+        stack.api.rpc_addr().unwrap(),
+        ClientConnectConfig::default(),
+    )
+    .expect("connect RVRP");
+    let client = EdgeServiceClient::new(conn);
+    let rpc_err = client
+        .snapshot_sandbox(
+            &SnapshotSandboxRequest {
+                job_shard: job.shard,
+                job_seq: job.sequence,
+                mode: RpcSnapshotMode::Stop,
+            },
+            &CallOptions::default().with_deadline(Duration::from_secs(5)),
+        )
+        .unwrap_err();
+    assert_eq!(rpc_err.code, StatusCode::Unavailable, "{rpc_err:?}");
+    assert!(rpc_err.message.contains(&id), "{rpc_err:?}");
+    assert!(rpc_err.message.contains(&manifest_hex()), "{rpc_err:?}");
+}
+
+#[test]
+fn stop_snapshot_log_error_after_worker_exit_report_returns_success() {
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000b3");
+    let path = format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence);
+
+    // Worker's Moved exit report is already in the log and append_exit answers with a log error.
+    stack.log_server.set_hook(Some(Box::new(|log, msg| {
+        if let ControlMessage::AppendExit { record, .. } = msg {
+            let _ = log.append_exit(TERM, *record);
+            InterceptAction::Reply(Box::new(ControlMessage::AppendExitReply {
+                outcome: None,
+                error: Some("stale exit: worker exit report recorded first".into()),
+            }))
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+
+    // Same race when the log answers Deduplicated for the worker's Moved exit.
+    let job2 = stack.create_running("000000000000000000000000000000b4");
+    let path2 = format!("/v1/sandboxes/{}:{}/snapshot", job2.shard, job2.sequence);
+    stack.log_server.set_hook(Some(Box::new(|log, msg| {
+        if let ControlMessage::AppendExit { record, .. } = msg {
+            let _ = log.append_exit(TERM, *record);
+        }
+        InterceptAction::Pass
+    })));
+    let (status, body) = http(stack.api.local_addr(), "POST", &path2, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+
+    // The sandbox's own terminal exit won: not a stop, and a retry cannot change that.
+    let job3 = stack.create_running("000000000000000000000000000000b5");
+    let path3 = format!("/v1/sandboxes/{}:{}/snapshot", job3.shard, job3.sequence);
+    stack.log_server.set_hook(Some(Box::new(|log, msg| {
+        if let ControlMessage::AppendExit { record, .. } = msg {
+            let _ = log.append_exit(
+                TERM,
+                ExitRecord {
+                    reason: ExitReason::Killed,
+                    ..*record
+                },
+            );
+        }
+        InterceptAction::Pass
+    })));
+    let (status, body) = http(stack.api.local_addr(), "POST", &path3, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains(r#""error":"stop_not_recorded""#), "{body}");
+}
+
+#[test]
+fn stop_snapshot_lost_acknowledgement_on_append_exit_returns_success() {
+    let stack = InterceptingStack::start();
+    let job = stack.create_running("000000000000000000000000000000b6");
+    let path = format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence);
+
+    // Apply the AppendExit to the log, then drop the connection so the API sees a backend error.
+    stack.log_server.set_hook(Some(Box::new(|log, msg| {
+        if matches!(msg, ControlMessage::AppendExit { .. }) {
+            let _ = log.handle_control_message(msg.clone());
+            InterceptAction::DropConn
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    let q = stack.log.query_job(job);
+    assert_eq!(q.state, JobState::Exited);
+    assert_eq!(q.exit.map(|e| e.reason), Some(ExitReason::Moved));
+    assert_eq!(q.last_snapshot, Some(MANIFEST));
 }
