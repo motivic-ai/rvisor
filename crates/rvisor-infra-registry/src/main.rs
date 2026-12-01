@@ -7,6 +7,7 @@ use std::env;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::ServerName;
 use rvisor_blob::{
@@ -15,11 +16,11 @@ use rvisor_blob::{
 };
 use rvisor_infra_registry::{
     CompositeLiveRootSource, DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME,
-    DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_VOLUME_TLS_SERVER_NAME, DataServiceLiveRootSource,
-    FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig, InMemoryLiveRootSource,
-    InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource, ManifestRegistry,
-    RegionReplicationController, RegistryHttpServer, SweepGate, SystemClock, VolumeRootSource,
-    VolumeServiceRootSource, build_data_client_tls, build_registry_server_tls,
+    DEFAULT_REGISTRY_CLIENT_ROLES, DEFAULT_SVID_RELOAD_INTERVAL_MS, DEFAULT_VOLUME_TLS_SERVER_NAME,
+    DataServiceLiveRootSource, FamilyCollector, FamilyRegistry, GarbageCollector, GcConfig,
+    InMemoryLiveRootSource, InMemoryVolumeRootSource, LiveRootSource, LogClientLiveRootSource,
+    ManifestRegistry, RegionReplicationController, RegistryHttpServer, SweepGate, SystemClock,
+    VolumeRootSource, VolumeServiceRootSource, build_data_client_tls, build_registry_server_tls,
     build_volume_client_tls, load_svid_from_pem_files, parse_client_roles, parse_server_name,
     parse_volume_shard_endpoints,
 };
@@ -37,6 +38,7 @@ struct TlsCliArgs {
     volume_server_name: ServerName<'static>,
     data_shard: String,
     data_server_name: ServerName<'static>,
+    reload_interval_ms: u64,
 }
 
 struct CliArgs {
@@ -94,10 +96,23 @@ fn run(args: CliArgs) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .with_root_stores(Arc::clone(&store) as Arc<dyn BlobStore>, Arc::clone(&arena)),
     );
-    let (server_tls, volume_tls, data_tls) = if let Some(tls) = &args.tls {
+    let (server_tls, volume_tls, data_tls, _svid_reloader) = if let Some(tls) = &args.tls {
         let mat =
             load_svid_from_pem_files(&tls.cert, &tls.key, &tls.trust_bundle, &tls.trust_domain)
                 .map_err(|e| e.to_string())?;
+        let reloader = if tls.reload_interval_ms > 0 {
+            Some(
+                mat.spawn_pem_reloader(
+                    tls.cert.clone(),
+                    tls.key.clone(),
+                    tls.trust_bundle.clone(),
+                    Duration::from_millis(tls.reload_interval_ms),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         let srv_tls = build_registry_server_tls(
             Arc::clone(&mat.resolver),
             mat.trust_bundle.clone(),
@@ -132,9 +147,9 @@ fn run(args: CliArgs) -> Result<(), String> {
         } else {
             None
         };
-        (Some(srv_tls), vol_tls, dat_tls)
+        (Some(srv_tls), vol_tls, dat_tls, reloader)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let mut sources: Vec<Arc<dyn LiveRootSource>> = Vec::new();
@@ -290,6 +305,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
     let mut tls_volume_server_name: Option<ServerName<'static>> = None;
     let mut tls_data_shard: Option<String> = None;
     let mut tls_data_server_name: Option<ServerName<'static>> = None;
+    let mut tls_reload_interval_ms: Option<u64> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -461,6 +477,9 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
                         .map_err(|e| format!("invalid --tls-data-server-name: {e}"))?,
                 );
             }
+            "--tls-reload-interval-ms" => {
+                tls_reload_interval_ms = Some(parse_u64(&mut iter, "--tls-reload-interval-ms")?);
+            }
             "-V" | "--version" => {
                 println!("rvisor-infra-registry {BINARY_VERSION_TAG}");
                 std::process::exit(0);
@@ -489,7 +508,8 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
         || tls_volume_cluster.is_some()
         || tls_volume_server_name.is_some()
         || tls_data_shard.is_some()
-        || tls_data_server_name.is_some();
+        || tls_data_server_name.is_some()
+        || tls_reload_interval_ms.is_some();
 
     let tls = if any_tls {
         let cert = tls_cert
@@ -557,6 +577,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CliArgs, String>
             volume_server_name,
             data_shard,
             data_server_name,
+            reload_interval_ms: tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS),
         })
     } else {
         None
@@ -646,6 +667,7 @@ fn print_usage() {
          \x20 --tls-volume-server-name <name>      TLS SNI server name for outbound --volume-addr mTLS connections (default: {DEFAULT_VOLUME_TLS_SERVER_NAME})\n\
          \x20 --tls-data-shard <name>              Exact SvidRole::Log shard enforced on outbound --data-addr mTLS connections (default: {DEFAULT_DATA_SVID_SHARD})\n\
          \x20 --tls-data-server-name <name>        TLS SNI server name for outbound --data-addr mTLS connections (default: {DEFAULT_DATA_TLS_SERVER_NAME})\n\
+         \x20 --tls-reload-interval-ms <u64>       On-disk SVID PEM hot-reload poll interval in ms (default: {DEFAULT_SVID_RELOAD_INTERVAL_MS}, 0 disables)\n\
          \x20 -V, --version                        Print monotonic binary version ({BINARY_VERSION_TAG}) and exit\n\
          \x20 -h, --help                           Print usage and exit",
         DataServiceLiveRootSource::DEFAULT_MAX_TOTAL,
@@ -1168,12 +1190,53 @@ mod tests {
             ServerName::try_from("data.rvisor.internal").unwrap()
         );
 
-        // Minimal mTLS defaults data shard and server name.
+        // Minimal mTLS defaults data shard, server name, and PEM reload interval.
         assert_eq!(minimal_tls.data_shard, DEFAULT_DATA_SVID_SHARD);
         assert_eq!(
             minimal_tls.data_server_name,
             ServerName::try_from(DEFAULT_DATA_TLS_SERVER_NAME).unwrap()
         );
+        assert_eq!(
+            minimal_tls.reload_interval_ms,
+            DEFAULT_SVID_RELOAD_INTERVAL_MS
+        );
+
+        // Explicit --tls-reload-interval-ms (including 0 to disable) parses cleanly.
+        let reload_tls = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/cert.pem",
+            "--tls-key",
+            "/tmp/key.pem",
+            "--tls-trust-bundle",
+            "/tmp/bundle.pem",
+            "--tls-trust-domain",
+            "rvisor.test",
+            "--tls-region",
+            "us-east-1",
+            "--tls-reload-interval-ms",
+            "0",
+        ])
+        .unwrap()
+        .tls
+        .expect("tls configured");
+        assert_eq!(reload_tls.reload_interval_ms, 0);
+
+        // --tls-reload-interval-ms alone triggers all-or-nothing TLS validation.
+        let err = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-reload-interval-ms",
+            "250",
+        ])
+        .err()
+        .expect("partial tls with --tls-reload-interval-ms must fail");
+        assert!(err.contains("all-or-nothing"), "err={err}");
 
         // --tls-data-shard without --data-addr fails closed.
         let err = parse(&[

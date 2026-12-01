@@ -1343,3 +1343,261 @@ fn volume_client_tls_handshake_bounds_trickling_and_eof_peers() {
         "immediate-EOF peer spun instead of failing immediately"
     );
 }
+
+#[test]
+fn cli_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
+    let dir = TempDir::new("mtls-live-reload");
+    let now = now_unix_secs();
+    let mut authority = new_authority(now);
+
+    let server_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-reload", "node-1")).unwrap();
+    let worker_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "w-reload")).unwrap();
+    let wrong_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::log(REGION, "vol-other", "node-99")).unwrap();
+
+    // Generation 1 credentials (Root G1).
+    let server_leaf_g1 = authority
+        .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g1 = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let g1_bundle = authority.trust_bundle_store().current();
+    let g1_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::exact(server_id.clone()),
+    )
+    .unwrap();
+
+    let (cert_path, key_path, bundle_path) =
+        write_leaf_pem_files(dir.path(), "server", &server_leaf_g1, &authority);
+
+    // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
+    let direct_mat =
+        load_svid_from_pem_files(&cert_path, &key_path, &bundle_path, TRUST_DOMAIN).unwrap();
+    assert!(
+        direct_mat
+            .spawn_pem_reloader(
+                cert_path.clone(),
+                key_path.clone(),
+                bundle_path.clone(),
+                Duration::ZERO,
+            )
+            .is_err(),
+        "Duration::ZERO reload interval must fail closed"
+    );
+    let wrong_leaf_check = authority
+        .issue_leaf(&wrong_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (wc, wk, wb) =
+        write_leaf_pem_files(dir.path(), "wrong-check", &wrong_leaf_check, &authority);
+    assert!(
+        direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
+        "reload_from_pem_files must reject changed SPIFFE identity"
+    );
+
+    // Regression: rotation occurring between `load_svid_from_pem_files` and `spawn_pem_reloader`
+    // must still be picked up on the first poll tick (never masked by a premature fingerprint).
+    {
+        let mut race_auth = new_authority(now);
+        let race_leaf_g1 = race_auth
+            .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        let (rc, rk, rb) =
+            write_leaf_pem_files(dir.path(), "race-check", &race_leaf_g1, &race_auth);
+        let race_mat = load_svid_from_pem_files(&rc, &rk, &rb, TRUST_DOMAIN).unwrap();
+        let g1_anchor_der = race_mat.trust_bundle.current().anchors()[0].raw_der.clone();
+
+        // Rotate on disk BEFORE spawning the reloader.
+        race_auth
+            .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+            .unwrap();
+        let race_leaf_g2 = race_auth
+            .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+            .unwrap();
+        race_auth.retire_previous_root();
+        let _ = write_leaf_pem_files(dir.path(), "race-check", &race_leaf_g2, &race_auth);
+
+        let _reloader = race_mat
+            .spawn_pem_reloader(rc, rk, rb, Duration::from_millis(15))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let cur = race_mat.trust_bundle.current();
+            if cur.anchors().len() == 1 && cur.anchors()[0].raw_der != g1_anchor_der {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rotation before spawn_pem_reloader was lost"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    let blob_dir = dir.path().join("blobs");
+    let state_dir = dir.path().join("state");
+    let addr_file = dir.path().join("client.addr");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-volume"))
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--tls-cert",
+            cert_path.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+            "--tls-trust-bundle",
+            bundle_path.to_str().unwrap(),
+            "--tls-trust-domain",
+            TRUST_DOMAIN,
+            "--tls-region",
+            REGION,
+            "--tls-reload-interval-ms",
+            "25",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+    let _guard = ChildGuard::new(child);
+
+    let addr = wait_addr_file(&addr_file, Duration::from_secs(10));
+    let sni = ServerName::try_from("rvisor-volume.internal").unwrap();
+
+    // 1. G1 client succeeds before rotation.
+    let mut c1 = VolumeClient::connect_tcp_tls_timeout(
+        addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g1_client_tls),
+    )
+    .expect("G1 mTLS connect");
+    let resp = c1
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: 701,
+                config: VolumeConfig::default(),
+            },
+        )
+        .expect("CreateVolume under G1");
+    assert!(matches!(resp, VolumeResponse::VolumeCreated { .. }));
+    drop(c1);
+
+    // 2. Corrupt key write + wrong SPIFFE identity write must both fail safe (G1 stays active).
+    let saved_key = fs::read(&key_path).unwrap();
+    fs::write(
+        &key_path,
+        "-----BEGIN PRIVATE KEY-----\ncorrupt\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let mut c_still_g1 = VolumeClient::connect_tcp_tls_timeout(
+        addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g1_client_tls),
+    )
+    .expect("G1 stays active after corrupt key write");
+    assert!(matches!(
+        c_still_g1
+            .call(
+                0,
+                2,
+                VolumeRequest::CreateVolume {
+                    volume_id: 702,
+                    config: VolumeConfig::default(),
+                },
+            )
+            .unwrap(),
+        VolumeResponse::VolumeCreated { .. }
+    ));
+    drop(c_still_g1);
+    fs::write(&key_path, &saved_key).unwrap();
+
+    let wrong_leaf = authority
+        .issue_leaf(&wrong_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let _ = write_leaf_pem_files(dir.path(), "server", &wrong_leaf, &authority);
+    thread::sleep(Duration::from_millis(80));
+    // Server must still serve its original G1 cert (identity invariance).
+    let c_still_orig = VolumeClient::connect_tcp_tls_timeout(
+        addr,
+        IO_TIMEOUT,
+        sni.clone(),
+        Arc::clone(&g1_client_tls),
+    )
+    .expect("original G1 cert remains active when wrong SPIFFE ID is written");
+    drop(c_still_orig);
+
+    // 3. Full Loop 1 Root CA rotation + Loop 2 leaf renewal + G1 retirement without restart.
+    authority
+        .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+        .unwrap();
+    let server_leaf_g2 = authority
+        .issue_leaf(&server_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g2 = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    authority.retire_previous_root();
+
+    let g2_bundle = authority.trust_bundle_store().current();
+    assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+    let g2_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::exact(server_id),
+    )
+    .unwrap();
+
+    // Overwrite on-disk PEMs with G2 leaf + G2-only trust bundle.
+    let _ = write_leaf_pem_files(dir.path(), "server", &server_leaf_g2, &authority);
+
+    // Poll until the running daemon hot-reloads G2 (no restart).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match VolumeClient::connect_tcp_tls_timeout(
+            addr,
+            Duration::from_millis(500),
+            sni.clone(),
+            Arc::clone(&g2_client_tls),
+        ) {
+            Ok(mut c2) => {
+                let resp = c2
+                    .call(
+                        0,
+                        3,
+                        VolumeRequest::CreateVolume {
+                            volume_id: 703,
+                            config: VolumeConfig::default(),
+                        },
+                    )
+                    .expect("CreateVolume under G2 after hot-reload");
+                assert!(matches!(resp, VolumeResponse::VolumeCreated { .. }));
+                break;
+            }
+            Err(_) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => panic!("G2 client did not succeed after live PEM hot-reload: {e:?}"),
+        }
+    }
+
+    // Retired G1 client must now be rejected by the hot-reloaded daemon.
+    let g1_rejected =
+        VolumeClient::connect_tcp_tls_timeout(addr, Duration::from_secs(2), sni, g1_client_tls);
+    assert!(
+        g1_rejected.is_err(),
+        "retired G1 client must be rejected after G2 trust-bundle hot-reload"
+    );
+}

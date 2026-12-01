@@ -1201,6 +1201,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
