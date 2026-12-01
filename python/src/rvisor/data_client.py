@@ -1,6 +1,6 @@
-"""Pure-Python binary `RVDT` v1 client for `rvisor-infra-data`.
+"""Pure-Python binary `RVDT` v2 client for `rvisor-infra-data`.
 
-Implements the frozen `RVDT` v1 binary wire protocol using Python 3.10+ stdlib only
+Implements the frozen `RVDT` v2 binary wire protocol using Python 3.10+ stdlib only
 (`socket`, `struct`, `threading`, `os`, `select`, `urllib.parse`). Zero JSON, zero
 external dependencies.
 """
@@ -400,7 +400,7 @@ class BufReader:
 
 
 def decode_status_error(status: int, payload: bytes) -> DataError:
-    """Decode a non-zero `RVDT` v1 response status and structured error payload."""
+    """Decode a non-zero `RVDT` v2 response status and structured error payload."""
     reader = BufReader(payload)
 
     if status == StatusCode.RING_LAGGED:
@@ -1106,7 +1106,7 @@ def _try_consume_idle_shutdown_notice(sock: Any) -> DrainingError | None:
 
 
 class _RvdtConnection:
-    """A single negotiated `RVDT` v1 TCP, Unix domain socket, or file-device connection."""
+    """A single negotiated `RVDT` v2 TCP, Unix domain socket, or file-device connection."""
 
     __slots__ = ("sock", "hello", "max_frame_bytes")
 
@@ -1237,12 +1237,12 @@ class DataSession:
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python RVDT v1 DataClient
+# Pure-Python RVDT v2 DataClient
 # ---------------------------------------------------------------------------
 
 
 class DataClient:
-    """Thread-safe binary `RVDT` v1 client talking directly to `rvisor-infra-data`."""
+    """Thread-safe binary `RVDT` v2 client talking directly to `rvisor-infra-data`."""
 
     def __init__(
         self,
@@ -2478,7 +2478,7 @@ class DataClient:
 
 
 # ---------------------------------------------------------------------------
-# Native Cancellable `asyncio` RVDT v1 Future Awaiter (Zero Threads)
+# Native Cancellable `asyncio` RVDT v2 Future Awaiter (Zero Threads)
 # ---------------------------------------------------------------------------
 
 
@@ -2659,7 +2659,7 @@ async def async_future_await(
     client_name: str = "rvisor-python-sdk/0.1.0",
     io_timeout: float = 30.0,
 ) -> RawFutureAwait:
-    """Await an RVDT v1 Future over a native non-blocking `asyncio` stream.
+    """Await an RVDT v2 Future over a native non-blocking `asyncio` stream.
 
     Uses zero worker threads and immediately aborts/closes its socket on
     `asyncio.CancelledError` (such as `asyncio.wait_for(...)` cancellation).

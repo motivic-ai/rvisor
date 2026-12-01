@@ -1,6 +1,6 @@
-"""Comprehensive unit & loopback integration tests for the RVDT v1 binary Python SDK.
+"""Comprehensive unit & loopback integration tests for the RVDT v2 binary Python SDK.
 
-Runs an exact in-process `RVDT` v1 binary server implementing `rvdt-v1-spec.md` over
+Runs an exact in-process `RVDT` v2 binary server implementing `WIRE_PROTOCOL.md` over
 ephemeral loopback TCP (`127.0.0.1:0`) and Unix domain sockets inside fresh temp dirs.
 Zero JSON, zero external dependencies.
 """
@@ -70,7 +70,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# In-Process Spec-Exact RVDT v1 Binary Server
+# In-Process Spec-Exact RVDT v2 Binary Server
 # ---------------------------------------------------------------------------
 
 
@@ -174,7 +174,7 @@ class _MockObject:
 
 
 class _MockRvdtServer:
-    """In-process binary `RVDT` v1 server speaking `rvdt-v1-spec.md` byte-for-byte."""
+    """In-process binary `RVDT` v2 server speaking `WIRE_PROTOCOL.md` byte-for-byte."""
 
     def __init__(
         self,

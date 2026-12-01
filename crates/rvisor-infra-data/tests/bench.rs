@@ -493,7 +493,10 @@ fn bench_queue_max_wait() {
     let q_total = q_batch * q_iters;
     let payloads: Vec<Vec<u8>> = (0..q_batch).map(|i| vec![(i & 0xFF) as u8; 64]).collect();
 
-    println!("QueueEntry size: {} bytes", QueueObject::entry_size());
+    println!(
+        "QueueEntry size: {} bytes (clock: ManualClock)",
+        QueueObject::entry_size()
+    );
 
     // Helper: single-reader put+get throughput for a given max_wait_ms.
     let run_sr = |c: &mut DataClient, name: &str, max_wait_ms: u64| -> f64 {
@@ -555,55 +558,60 @@ fn bench_queue_max_wait() {
     let sr_unexpired_wait = run_sr(&mut c, "sr-unexpired-wait", 3_600_000);
     let mr_unexpired_wait = run_mr(&mut c, "mr-unexpired-wait", 3_600_000);
 
-    // (c) Deep queue where a large fraction (75%) expires out-of-order while being consumed.
+    // (c) Deep queue where 75% expires progressively throughout the drain with tombstones
+    // interleaved between live entries across gets.
     let mut deep_req = CreateOrOpenReq::named(ObjectKind::Queue, "bench-mw", "deep-expiring");
     deep_req.obj_flags = OBJ_FLAG_SINGLE_READER;
     let q_deep = c.create_or_open(&deep_req).unwrap();
-    let deep_rounds = if cfg!(debug_assertions) {
-        16usize
+    let deep_batch = q_batch / 2; // 128 msgs per put so each 256-msg get spans interleaved tombstones
+    let deep_payloads = &payloads[..deep_batch];
+    let deep_groups = if cfg!(debug_assertions) {
+        8usize
     } else {
-        400usize
+        200usize
     };
-    let deep_total_put = deep_rounds * q_batch; // 102,400 msgs in release
+    let deep_total_put = deep_groups * 4 * deep_batch; // 102,400 msgs in release (25,600 live / 76,800 expired)
     let t_deep_put = Instant::now();
-    for round in 0..deep_rounds {
-        // 1 in 4 batches has a long wait (100_000 ms), 3 in 4 have staggered short waits
-        // (100..=300 ms) so expired entries are interleaved throughout the queue.
-        let wait_ms = if round % 4 == 0 {
-            100_000
-        } else {
-            100 + ((round % 3) as u64) * 100
-        };
-        c.queue_put_batch_with_max_wait(q_deep.object_id, &payloads, wait_ms, false)
-            .unwrap();
+    for g in 0..deep_groups {
+        let step_g = (g / 2) as u64;
+        // 1 live batch + 3 expiring batches whose deadlines fire ahead of and at the read head
+        // as the clock advances +10 ms per QueueGet through the entire drain.
+        let waits = [
+            1_000_000u64,
+            ((step_g * 3 / 4) + 1) * 10,
+            ((step_g / 2) + 1) * 10,
+            (step_g + 1) * 10,
+        ];
+        for wait_ms in waits {
+            c.queue_put_batch_with_max_wait(q_deep.object_id, deep_payloads, wait_ms, false)
+                .unwrap();
+        }
     }
     let deep_put_mps = deep_total_put as f64 / t_deep_put.elapsed().as_secs_f64();
 
-    // Advance clock incrementally while draining so batches expire during consumption.
     let mut consumed = 0usize;
+    let mut drain_gets = 0usize;
     let t_deep_drain = Instant::now();
-    let mut step = 0usize;
     loop {
-        if step < 4 {
-            clock.advance_ms(100);
-            step += 1;
-        }
+        clock.advance_ms(10);
         let got = c
             .queue_get(q_deep.object_id, "r", q_batch as u32, 0, 0, false)
             .unwrap();
         if got.is_empty() {
             break;
         }
+        drain_gets += 1;
         consumed += got.len();
     }
     let deep_drain_secs = t_deep_drain.elapsed().as_secs_f64();
     let st_deep = c.queue_stats(q_deep.object_id).unwrap();
     assert_eq!(st_deep.queued, 0);
+    assert_eq!(consumed, deep_groups * deep_batch);
+    assert_eq!(st_deep.total_expired, (deep_groups * 3 * deep_batch) as u64);
     assert_eq!(
         consumed as u64 + st_deep.total_expired,
         deep_total_put as u64
     );
-    assert!(st_deep.total_expired > 0);
     let deep_drain_total_mps = deep_total_put as f64 / deep_drain_secs;
     let deep_drain_live_mps = consumed as f64 / deep_drain_secs;
 
@@ -619,7 +627,7 @@ fn bench_queue_max_wait() {
         mr_unexpired_wait / mr_no_wait.max(1.0),
     );
     println!(
-        "(c) deep 75%-expiring put={:>10.0} msgs/s | drain(put_total)={:>10.0} msgs/s | drain(live)={:>10.0} msgs/s (live={}, expired={})",
+        "(c) deep 75%-expiring ({deep_batch}-msg interleaved batches, +10ms/get across {drain_gets} gets) put={:>10.0} msgs/s | drain(put_total)={:>10.0} msgs/s | drain(live)={:>10.0} msgs/s (live={}, expired={})",
         deep_put_mps, deep_drain_total_mps, deep_drain_live_mps, consumed, st_deep.total_expired
     );
 }

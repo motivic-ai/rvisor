@@ -1009,7 +1009,7 @@ fn raft_3node_queue_oldest_age_restarts_when_a_follower_takes_over() {
     // The new leader builds its queue from the committed log when it takes over, so the age
     // starts again there: it under-reports the 7.3 s the message has really waited.
     let mut cli = cluster.replicas[&new_leader_id].client();
-    let st = cli.queue_stats(queue).expect("QueueStats on new leader");
+    let st = cli.queue_stats(queue).expect("QueueStatsV2 on new leader");
     assert_eq!((st.queued, st.oldest_queued_age), (2, Some(Duration::ZERO)));
     cluster.clock.advance_ms(400);
     assert_eq!(
@@ -3494,20 +3494,16 @@ fn raft_3node_queue_max_wait_failover_preserves_expiry_and_replicates_drops() {
     let st = cli.queue_stats(queue).unwrap();
     assert_eq!((st.queued, st.total_expired), (1, 2));
 
-    // Only "keep" is delivered; exp-1 and exp-2 are never delivered.
-    let got = cli.queue_get(queue, "c1", 10, 0, 500, true).unwrap();
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].payload, b"keep");
-
-    // Wait for background tick on the leader to commit WAL_CMD_QUEUE_EXPIRE_SEQS so the
-    // replicated state machine itself no longer holds the expired messages.
+    // Wait for background tick on the leader to commit WAL_CMD_QUEUE_EXPIRE_SEQS BEFORE any
+    // durable get/put/ack could piggyback it, so the replicated state machine drops exp-1/exp-2
+    // strictly via tick_reaper while "keep" remains queued.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let sm_st = cluster.replicas[&new_leader_id]
             .raft
             .query_state(move |sm| sm_queue_stats(sm, queue))
             .expect("query_state");
-        if sm_st.queued == 0 && sm_st.total_expired == 2 {
+        if sm_st.queued == 1 && sm_st.total_expired == 2 {
             break;
         }
         assert!(
@@ -3517,9 +3513,26 @@ fn raft_3node_queue_max_wait_failover_preserves_expiry_and_replicates_drops() {
         thread::sleep(Duration::from_millis(25));
     }
 
-    // Leader's own stats still count each expired message once (no double count after commit).
+    // Only "keep" is delivered; exp-1 and exp-2 are never delivered.
+    let got = cli.queue_get(queue, "c1", 10, 0, 500, true).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, b"keep");
+
+    // Both leader and replicated state machine count each expired message once (no double count).
     let st = cli.queue_stats(queue).unwrap();
     assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 2));
+    let sm_final = cluster.replicas[&new_leader_id]
+        .raft
+        .query_state(move |sm| sm_queue_stats(sm, queue))
+        .expect("query_state final");
+    assert_eq!(
+        (
+            sm_final.queued,
+            sm_final.total_acked,
+            sm_final.total_expired
+        ),
+        (0, 1, 2)
+    );
 }
 
 #[test]

@@ -186,7 +186,7 @@ fn outcome_unknown_survives_the_rvrp_mapping_and_not_applied_stays_definite() {
 }
 
 #[test]
-fn queue_stats_v2_carries_the_oldest_queued_age_and_queue_stats_does_not() {
+fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
     let clock = Arc::new(ManualClock::new(20_000));
     let service = DataService::open(
         DataServiceConfig::default(),

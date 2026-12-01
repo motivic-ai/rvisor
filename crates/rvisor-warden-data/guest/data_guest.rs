@@ -1,4 +1,4 @@
-// Static musl x86-64 guest driving rvisor-infra-data over RVDT v1.
+// Static musl x86-64 guest driving rvisor-infra-data over RVDT v2.
 //
 // argv: <unix|file> <path> <tag> <dict_iters> <ring_frames> <ring_batch> <ring_pipe>
 //       <queue_rounds> <queue_batch> <msg_bytes>

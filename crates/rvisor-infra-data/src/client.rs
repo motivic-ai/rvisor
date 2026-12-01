@@ -112,7 +112,7 @@ impl Write for ClientTransport {
     }
 }
 
-/// Synchronous, pipelining-capable binary `RVDT` v1 client for `rvisor-infra-data`.
+/// Synchronous, pipelining-capable binary `RVDT` v2 client for `rvisor-infra-data`.
 pub struct DataClient {
     io: BufferedConn<ClientTransport>,
     next_stream_id: u64,

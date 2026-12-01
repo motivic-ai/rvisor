@@ -46,7 +46,7 @@ pub const FLAG_STALE_OK: u16 = 0x0004;
 pub const FLAG_STREAM_END: u16 = 0x0008;
 /// Header flag: `1` = cancel in-flight `stream_id`.
 pub const FLAG_CANCEL: u16 = 0x0010;
-/// Bitmask of all defined v1 header flags.
+/// Bitmask of all defined `RVDT` v2 header flags.
 pub const KNOWN_FLAGS_MASK: u16 =
     FLAG_RESPONSE | FLAG_DURABLE | FLAG_STALE_OK | FLAG_STREAM_END | FLAG_CANCEL;
 
@@ -153,7 +153,7 @@ impl LockMode {
     }
 }
 
-/// `RVDT` v1 wire operation codes (`u16`).
+/// `RVDT` v2 wire operation codes (`u16`).
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Opcode {

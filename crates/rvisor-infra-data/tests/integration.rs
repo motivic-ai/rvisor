@@ -2277,7 +2277,7 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
     assert_eq!(got_q[0].payload, b"msg0");
 
     // 6. Mixed non-durable + durable QueuePut followed by durable QueueAck + restart:
-    // WAL_CMD_QUEUE_PUT records explicit `first_seq` so WAL_CMD_QUEUE_ACK_SEQS aligns across restart!
+    // WAL_CMD_QUEUE_PUT_V2 records explicit `first_seq` so WAL_CMD_QUEUE_ACK_SEQS aligns across restart!
     let tmp = TempDirGuard::new("b4-queue-seq");
     {
         let wlog = Arc::new(
@@ -4379,10 +4379,11 @@ fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
             .expect("encode RVDS v3 snapshot");
     }
 
-    // 1. Restart from WAL on disk at t=40_500: short-1/short-2 stay gone, total_expired == 2,
-    //    and "medium" still expires at its original absolute time (41_000), NOT 41_500!
+    // 1. Restart from WAL on disk at t=40_000 (BEFORE short-1/short-2's 40_100 expiry):
+    //    short-1/short-2 must ALREADY be gone from WAL_CMD_QUEUE_EXPIRE_SEQS written by
+    //    tick_reaper (not re-expired by clock), and "medium" still expires at 41_000.
     {
-        clock.set_ms(40_500);
+        clock.set_ms(40_000);
         let log =
             LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
         let svc = Arc::new(
@@ -4396,6 +4397,10 @@ fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
         );
         let (_srv, mut c) = serve_and_connect(svc);
         let q = c.create_or_open(&req).unwrap().object_id;
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (2, 2));
+
+        clock.set_ms(40_500);
         let st = c.queue_stats(q).unwrap();
         assert_eq!((st.queued, st.total_expired), (2, 2));
 

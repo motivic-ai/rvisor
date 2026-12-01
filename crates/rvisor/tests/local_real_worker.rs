@@ -537,7 +537,7 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
             );
         }
 
-        // Prove the bridged Unix socket speaks live RVDT v1 to the spawned `rvisor-infra-data`.
+        // Prove the bridged Unix socket speaks live RVDT v2 to the spawned `rvisor-infra-data`.
         let mut stream = UnixStream::connect(&sock_path).expect("connect bridged data Unix socket");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

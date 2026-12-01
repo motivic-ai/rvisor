@@ -3794,23 +3794,24 @@ impl DataService {
                     let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                     entry.pending_applies.wait_empty();
                     out.clear();
-                    let peeked_seqs = queue.peek_fast_path_into_writer(
+                    let fast_pin = queue.peek_fast_path_into_writer(
                         max_items,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
                     )?;
-                    if !peeked_seqs.is_empty() {
+                    if !fast_pin.is_empty() {
                         self.ensure_object_logged(&entry)?;
+                        let peeked_seqs = fast_pin.seqs();
                         let mut w = BinWriter::with_capacity(16 + peeked_seqs.len() * 8);
                         w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
                         w.write_u64(object_id);
                         w.write_u32(peeked_seqs.len() as u32);
-                        for &s in &peeked_seqs {
+                        for &s in peeked_seqs {
                             w.write_u64(s);
                         }
                         let expire_seqs = queue
-                            .peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &peeked_seqs);
+                            .peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, peeked_seqs);
                         if expire_seqs.is_empty() {
                             self.commit_wal_bytes(w.as_slice())?;
                         } else {
@@ -3821,7 +3822,7 @@ impl DataService {
                             self.commit_wal_batch(&batch)?;
                             queue.commit_expire_seqs(&expire_seqs);
                         }
-                        queue.commit_fast_path_pop(&peeked_seqs);
+                        queue.commit_fast_path_pop(fast_pin);
                         return Ok(());
                     }
                 }
@@ -3895,18 +3896,19 @@ impl DataService {
         let acked = if durable {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             entry.pending_applies.wait_empty();
-            let acked_seqs = queue.peek_ack_seqs(&dids);
-            if !acked_seqs.is_empty() {
+            let ack_pin = queue.peek_ack_seqs(&dids);
+            if !ack_pin.is_empty() {
                 self.ensure_object_logged(&entry)?;
+                let acked_seqs = ack_pin.seqs();
                 let mut w = BinWriter::with_capacity(16 + acked_seqs.len() * 8);
                 w.write_u8(WAL_CMD_QUEUE_ACK_SEQS);
                 w.write_u64(object_id);
                 w.write_u32(acked_seqs.len() as u32);
-                for &s in &acked_seqs {
+                for &s in acked_seqs {
                     w.write_u64(s);
                 }
                 let expire_seqs =
-                    queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &acked_seqs);
+                    queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, acked_seqs);
                 if expire_seqs.is_empty() {
                     self.commit_wal_bytes(w.as_slice())?;
                 } else {
@@ -3917,7 +3919,7 @@ impl DataService {
                     self.commit_wal_batch(&batch)?;
                     queue.commit_expire_seqs(&expire_seqs);
                 }
-                queue.commit_ack_dids_and_seqs(&dids, &acked_seqs)
+                queue.commit_ack_dids_and_seqs(ack_pin)
             } else {
                 0
             }
@@ -5535,7 +5537,7 @@ impl DataService {
     }
 
     /// Serialize the full durable catalog and all logged primitive bodies into a canonical,
-    /// self-contained, CRC32C-verified `RVDS` v2 snapshot suitable for Raft compaction and
+    /// self-contained, CRC32C-verified `RVDS` v3 snapshot suitable for Raft compaction and
     /// `InstallSnapshot` transfer.
     pub fn encode_snapshot(
         &self,
@@ -6371,7 +6373,7 @@ pub struct FrozenDataSnapshot {
 }
 
 impl FrozenDataSnapshot {
-    /// Encode this point-in-time frozen snapshot into the canonical `RVDS` v2 binary format
+    /// Encode this point-in-time frozen snapshot into the canonical `RVDS` v3 binary format
     /// with trailing CRC32C checksum.
     pub fn encode(mut self) -> Result<Vec<u8>, DataError> {
         self.entries.sort_unstable_by_key(|e| e.object_id);
@@ -6421,9 +6423,8 @@ impl FrozenDataSnapshot {
             w.write_u64(s.expires_at_ms);
             w.write_str(&s.label);
         }
-        // Optional trailing section (absent in legacy v2 snapshots so old snapshots decode
-        // identically): per-session fencing bindings, highest per-job placement epochs, and
-        // session-bound lock ownership.
+        // Optional trailing section (omitted when all three tables are empty): per-session
+        // fencing bindings, highest per-job placement epochs, and session-bound lock ownership.
         if !fenced_sessions.is_empty() || !highest_epochs.is_empty() || !held_locks.is_empty() {
             held_locks.sort_unstable_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
             w.write_u32(fenced_sessions.len() as u32);
@@ -6454,7 +6455,7 @@ impl FrozenDataSnapshot {
     }
 }
 
-/// Exact serialized byte size of the `SessionTable` section in an `RVDS` v2 snapshot,
+/// Exact serialized byte size of the `SessionTable` section in an `RVDS` v3 snapshot,
 /// including the optional trailing fencing, placement-epoch, and session-bound held-lock tables.
 fn estimated_sessions_snapshot_bytes(sessions: &SessionTable) -> usize {
     let sess_entries = sessions.entries();
@@ -6764,16 +6765,16 @@ mod tests {
         let est_sessions_only = svc.estimated_snapshot_bytes();
         let encoded_sessions_only = svc
             .encode_snapshot(18, LeaderTerm(4))
-            .expect("encode RVDS v2 snapshot with fenced sessions");
+            .expect("encode RVDS v3 snapshot with fenced sessions");
         assert_eq!(
             est_sessions_only,
             encoded_sessions_only.len(),
-            "estimated_snapshot_bytes ({est_sessions_only}) must exactly match encoded RVDS v2 snapshot ({}) with fenced sessions and placement epochs",
+            "estimated_snapshot_bytes ({est_sessions_only}) must exactly match encoded RVDS v3 snapshot ({}) with fenced sessions and placement epochs",
             encoded_sessions_only.len()
         );
 
         // 2. Acquire two session-bound locks on different lock objects so `held_locks` is also
-        // populated in the RVDS v2 trailing section.
+        // populated in the RVDS v3 trailing section.
         let lock1 = cli
             .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "est-v2", "l1"))
             .unwrap();
@@ -6789,7 +6790,7 @@ mod tests {
         let est = svc.estimated_snapshot_bytes();
         let encoded = svc
             .encode_snapshot(19, LeaderTerm(4))
-            .expect("encode RVDS v2 snapshot");
+            .expect("encode RVDS v3 snapshot");
 
         // `LockObject::estimated_snapshot_bytes()` is an upper-bound formula over `LeaseEngine`;
         // subtract only that known per-lock-body slack and assert exact byte-for-byte equality
@@ -6812,7 +6813,7 @@ mod tests {
         assert_eq!(
             est - lock_body_slack,
             encoded.len(),
-            "estimated_snapshot_bytes minus LockObject body slack must exactly match encoded RVDS v2 snapshot ({}) with fenced sessions, placement epochs, and held locks",
+            "estimated_snapshot_bytes minus LockObject body slack must exactly match encoded RVDS v3 snapshot ({}) with fenced sessions, placement epochs, and held locks",
             encoded.len()
         );
 
@@ -6872,7 +6873,7 @@ mod tests {
             assert_eq!(
                 est,
                 encoded.len(),
-                "estimated_snapshot_bytes must match exact RVDS v2 size when only highest_placement_epochs is non-empty"
+                "estimated_snapshot_bytes must match exact RVDS v3 size when only highest_placement_epochs is non-empty"
             );
 
             drop(cli);
@@ -6918,7 +6919,7 @@ mod tests {
             assert_eq!(
                 est - lock_body_slack,
                 encoded.len(),
-                "estimated_snapshot_bytes minus LockObject body slack must match exact RVDS v2 size when only held_locks is non-empty"
+                "estimated_snapshot_bytes minus LockObject body slack must match exact RVDS v3 size when only held_locks is non-empty"
             );
 
             drop(cli);

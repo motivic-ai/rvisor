@@ -283,7 +283,7 @@ fn build_minimal_arm64_elf(entry_vaddr: u64) -> Vec<u8> {
 }
 
 // ============================================================================
-// RVDT v1 frame helpers for driving `/run/rvisor/data` directly through SandboxFs
+// RVDT v2 frame helpers for driving `/run/rvisor/data` directly through SandboxFs
 // ============================================================================
 
 struct TestSandboxHarness {
