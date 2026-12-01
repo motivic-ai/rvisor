@@ -207,7 +207,9 @@ where
                 let mut resp = handler(&req);
                 if let Some(upgrade) = resp.upgrade.take() {
                     if write_upgrade_head(reader.get_mut(), &resp).is_err() {
-                        return None;
+                        // The relay owns kill_on_close and the slot even if the client
+                        // disconnected while we were preparing the 101 response.
+                        let _ = reader.get_mut().shutdown(std::net::Shutdown::Both);
                     }
                     let buffered = reader.buffer().to_vec();
                     return Some((upgrade, reader.into_inner(), buffered));

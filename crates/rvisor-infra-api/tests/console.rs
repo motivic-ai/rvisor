@@ -14,7 +14,7 @@ use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
-use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_infra_log::{ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest, ConsoleReadResponse,
     ConsoleStatus, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
@@ -404,6 +404,50 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn create_upgrades_in_place_and_returns_a_plain_id_when_the_upgrade_is_stripped() {
+    let stack = Stack::start(Mode::Echo, None);
+    let first = http(stack.addr(), "POST", "/v1/sandboxes?stream_shell=1", &[]);
+    assert_eq!(first.status, 201);
+    assert!(first.body_text().contains("job_id=0:1"));
+
+    let addr = stack.addr();
+    let client = thread::spawn(move || {
+        let mut s = connect(addr);
+        s.write_all(b"POST /v1/sandboxes?stream_shell=1&offset=42 HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: rvisor-console/1\r\nContent-Length: 0\r\n\r\nearly").unwrap();
+        let (status, headers) = read_head(&mut s);
+        assert_eq!(status, 101);
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-rvisor-job-id") && v == "0:2")
+        );
+        let mut buf = [0; 5];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"early");
+    });
+    let id = JobId::new(0, 2);
+    wait_until("create committed", || stack.log.query_job(id).found);
+    stack
+        .log
+        .append_placement(
+            LEADER,
+            PlacementRecord::assigned(id, 42, Attempt(1), EPOCH, 0, 0),
+        )
+        .unwrap();
+    stack.log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        ready: true,
+        control_endpoint: "local".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    client.join().unwrap();
+    assert_eq!(stack.worker.seen.lock().unwrap().attaches[0].offset, 42);
 }
 
 #[test]
