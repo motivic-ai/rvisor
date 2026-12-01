@@ -3436,8 +3436,9 @@ fn pipelined_durable_burst_ordering_errors_and_crash_recovery() {
             w.into_vec()
         };
         let mk_qput = |oid: u64, item: &[u8]| {
-            let mut w = BinWriter::with_capacity(24);
+            let mut w = BinWriter::with_capacity(32);
             w.write_u64(oid);
+            w.write_u64(0); // max_wait_ms
             w.write_u32(1);
             w.write_bytes(item);
             w.into_vec()
@@ -4001,27 +4002,6 @@ fn a_lock_closed_under_a_waiting_acquire_is_cancelled_not_draining() {
     assert_eq!(wait_on_closed(true), StatusCode::Draining);
 }
 
-fn queue_stats_v1_body(c: &mut DataClient, object_id: u64) -> Vec<u8> {
-    let hdr = RawFrameHeader {
-        magic: DATA_FRAME_MAGIC,
-        version: DATA_PROTO_VERSION,
-        flags: 0,
-        opcode: Opcode::QueueStats as u16,
-        status: 0,
-        stream_id: 9,
-        payload_len: 8,
-    };
-    let mut raw = hdr.encode().to_vec();
-    raw.extend_from_slice(&object_id.to_le_bytes());
-    c.write_raw_bytes(&raw).expect("write QueueStats");
-    let (resp_hdr, body) = c
-        .read_raw_unvalidated()
-        .expect("read QueueStats")
-        .expect("non-eof");
-    assert_eq!(resp_hdr.status, StatusCode::Ok as u16);
-    body
-}
-
 #[test]
 fn queue_stats_reports_the_oldest_queued_age() {
     let clock = Arc::new(ManualClock::new(50_000));
@@ -4086,20 +4066,25 @@ fn queue_stats_reports_the_oldest_queued_age() {
     assert_eq!((st.queued, st.in_flight, st.total_redelivered), (2, 0, 2));
     assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(700)));
 
-    // `QueueStats` (0x0205) keeps the layout clients built before `QueueStatsV2` parse.
-    let body = queue_stats_v1_body(&mut c, mq);
-    let mut expected = BinWriter::new();
-    for v in [
-        st.queued,
-        st.in_flight,
-        st.total_enqueued,
-        st.total_acked,
-        st.total_redelivered,
-    ] {
-        expected.write_u64(v);
-    }
-    expected.write_u8(0);
-    assert_eq!(body, expected.as_slice());
+    // `0x0205` (`QueueStats`) was removed in RVDT v2 and is rejected as an unknown opcode.
+    let hdr = RawFrameHeader {
+        magic: DATA_FRAME_MAGIC,
+        version: DATA_PROTO_VERSION,
+        flags: 0,
+        opcode: 0x0205,
+        status: 0,
+        stream_id: 9,
+        payload_len: 8,
+    };
+    let mut raw = hdr.encode().to_vec();
+    raw.extend_from_slice(&mq.to_le_bytes());
+    c.write_raw_bytes(&raw)
+        .expect("write removed QueueStats opcode");
+    let (resp_hdr, _) = c
+        .read_raw_unvalidated()
+        .expect("read removed QueueStats reply")
+        .expect("non-eof");
+    assert_eq!(resp_hdr.status, StatusCode::InvalidFrame as u16);
 }
 
 #[test]
@@ -4139,5 +4124,382 @@ fn queue_oldest_age_is_measured_from_wal_replay_after_a_restart() {
     assert_eq!(
         c.queue_stats(q).unwrap().oldest_queued_age,
         Some(Duration::from_millis(250))
+    );
+}
+
+#[test]
+fn queue_max_wait_expired_messages_never_delivered_on_any_get_path() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let (_srv, mut c) = serve_and_connect(svc);
+
+    // Cover all three get paths (single-reader fast path, auto-ack, visibility lease), both
+    // non-durable and durable.
+    for &(label, single_reader, auto_ack, durable) in &[
+        ("single-mem", true, false, false),
+        ("single-dur", true, false, true),
+        ("auto-mem", false, true, false),
+        ("auto-dur", false, true, true),
+        ("vis-mem", false, false, false),
+        ("vis-dur", false, false, true),
+    ] {
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "max-wait", label);
+        if single_reader {
+            req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        }
+        req.durable_default = durable;
+        let q = c.create_or_open(&req).unwrap().object_id;
+
+        c.queue_put_batch_with_max_wait(q, &["expired-1", "expired-2"], 100, durable)
+            .unwrap();
+        clock.advance_ms(50);
+        c.queue_put_batch_with_max_wait(q, &["alive"], 500, durable)
+            .unwrap();
+
+        // Advance past the 100ms wait without running any tick: QueueGet must judge expiry on
+        // demand and deliver only "alive".
+        clock.advance_ms(50);
+        let got = c.queue_get(q, "consumer", 10, 0, 500, auto_ack).unwrap();
+        assert_eq!(got.len(), 1, "case {label}");
+        assert_eq!(got[0].payload, b"alive", "case {label}");
+        if single_reader || auto_ack {
+            assert_eq!(got[0].delivery_id, 0, "case {label}");
+        } else {
+            assert_ne!(got[0].delivery_id, 0, "case {label}");
+        }
+
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!(st.queued, 0, "case {label}");
+        assert_eq!(st.total_expired, 2, "case {label}");
+        assert_eq!(st.total_enqueued, 3, "case {label}");
+    }
+}
+
+#[test]
+fn queue_max_wait_out_of_order_expiry_stats_backlog_and_no_limit() {
+    let clock = Arc::new(ManualClock::new(20_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let (_srv, mut c) = serve_and_connect(svc);
+    let q = c
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "max-wait",
+            "out-of-order",
+        ))
+        .unwrap()
+        .object_id;
+
+    // Put with different waits out of expiry order, plus max_wait_ms == 0 (never expires).
+    assert_eq!(
+        c.queue_put_batch_with_max_wait(q, &["a"], 500, false)
+            .unwrap()
+            .backlog,
+        1
+    ); // expires 20_500
+    clock.advance_ms(10); // t=20_010
+    assert_eq!(
+        c.queue_put_batch_with_max_wait(q, &["b"], 90, false)
+            .unwrap()
+            .backlog,
+        2
+    ); // expires 20_100
+    clock.advance_ms(10); // t=20_020
+    assert_eq!(
+        c.queue_put_batch_with_max_wait(q, &["forever"], 0, false)
+            .unwrap()
+            .backlog,
+        3
+    ); // never expires
+    clock.advance_ms(10); // t=20_030
+    assert_eq!(
+        c.queue_put_batch_with_max_wait(q, &["d"], 170, false)
+            .unwrap()
+            .backlog,
+        4
+    ); // expires 20_200
+
+    // At t=20_100: only b expires (in the middle of ready).
+    clock.set_ms(20_100);
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(
+        (st.queued, st.total_expired, st.oldest_queued_age),
+        (3, 1, Some(Duration::from_millis(100)))
+    );
+
+    // At t=20_200: d expires; putting "e" returns backlog excluding b and d.
+    clock.set_ms(20_200);
+    let put_e = c
+        .queue_put_batch_with_max_wait(q, &["e"], 0, false)
+        .unwrap();
+    assert_eq!(put_e.backlog, 3); // live: a, forever, e
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(
+        (st.queued, st.total_expired, st.oldest_queued_age),
+        (3, 2, Some(Duration::from_millis(200)))
+    );
+
+    // Advance far in the future (1 hour): a expires, but max_wait_ms == 0 messages survive.
+    clock.advance_ms(3_600_000);
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(st.queued, 2);
+    assert_eq!(st.total_expired, 3);
+    assert_eq!(st.oldest_queued_age, Some(Duration::from_millis(3_600_180)));
+
+    let got = c.queue_get(q, "c", 10, 0, 500, true).unwrap();
+    let payloads: Vec<&[u8]> = got.iter().map(|d| d.payload.as_slice()).collect();
+    assert_eq!(payloads, vec![b"forever".as_slice(), b"e".as_slice()]);
+}
+
+#[test]
+fn queue_max_wait_in_flight_ack_vs_nack_and_visibility_timeout() {
+    let clock = Arc::new(ManualClock::new(30_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open"),
+    );
+    let (_srv, mut c) = serve_and_connect(svc);
+    let q = c
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Queue,
+            "max-wait",
+            "inflight",
+        ))
+        .unwrap()
+        .object_id;
+
+    c.queue_put_batch_with_max_wait(q, &["ack-me", "nack-me", "timeout-me"], 100, false)
+        .unwrap();
+    c.queue_put_batch_with_max_wait(q, &["long-wait"], 5_000, false)
+        .unwrap();
+
+    let got = c.queue_get(q, "c1", 4, 0, 500, false).unwrap();
+    assert_eq!(got.len(), 4);
+
+    // Advance past the 100ms max_wait_ms, still within the 500ms visibility lease.
+    clock.advance_ms(200);
+
+    // An in-flight message is not recalled: ack still acks it.
+    assert_eq!(c.queue_ack(q, &[got[0].delivery_id], false).unwrap(), 1);
+
+    // Nack after expiry drops the message and counts total_expired, NOT total_redelivered.
+    assert_eq!(c.queue_nack(q, &[got[1].delivery_id]).unwrap(), 0);
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(
+        (
+            st.queued,
+            st.in_flight,
+            st.total_acked,
+            st.total_redelivered,
+            st.total_expired
+        ),
+        (0, 2, 1, 0, 1)
+    );
+
+    // Advance past the 500ms visibility timeout: "timeout-me" drops into total_expired, while
+    // "long-wait" is redelivered.
+    clock.advance_ms(400);
+    let st = c.queue_stats(q).unwrap();
+    assert_eq!(
+        (
+            st.queued,
+            st.in_flight,
+            st.total_acked,
+            st.total_redelivered,
+            st.total_expired
+        ),
+        (1, 0, 1, 1, 2)
+    );
+    let redelivered = c.queue_get(q, "c2", 10, 0, 500, false).unwrap();
+    assert_eq!(redelivered.len(), 1);
+    assert_eq!(redelivered[0].payload, b"long-wait");
+    assert_eq!(redelivered[0].attempts, 2);
+}
+
+#[test]
+fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
+    let tmp = TempDirGuard::new("queue-max-wait-durable");
+    let clock = Arc::new(ManualClock::new(40_000));
+    let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "max-wait", "durable");
+    req.durable_default = true;
+
+    let snap_bytes: Vec<u8>;
+    {
+        let log =
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(log),
+                Arc::new(MemoryStore::new()),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let (_srv, mut c) = serve_and_connect(svc.clone());
+        let q = c.create_or_open(&req).unwrap().object_id;
+
+        // Put two short-lived messages (expire at 40_100), one medium (expire at 41_000), and one
+        // unlimited message.
+        c.queue_put_batch_with_max_wait(q, &["short-1", "short-2"], 100, true)
+            .unwrap();
+        c.queue_put_batch_with_max_wait(q, &["medium"], 1_000, true)
+            .unwrap();
+        c.queue_put_batch_with_max_wait(q, &["unlimited"], 0, true)
+            .unwrap();
+
+        // Advance past short expiry and tick so WAL_CMD_QUEUE_EXPIRE_SEQS commits.
+        clock.set_ms(40_200);
+        svc.tick_reaper();
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (2, 2));
+
+        snap_bytes = svc
+            .encode_snapshot(10, rvisor_protocol::LeaderTerm(1))
+            .expect("encode RVDS v3 snapshot");
+    }
+
+    // 1. Restart from WAL on disk at t=40_500: short-1/short-2 stay gone, total_expired == 2,
+    //    and "medium" still expires at its original absolute time (41_000), NOT 41_500!
+    {
+        clock.set_ms(40_500);
+        let log =
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(log),
+                Arc::new(MemoryStore::new()),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let (_srv, mut c) = serve_and_connect(svc);
+        let q = c.create_or_open(&req).unwrap().object_id;
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (2, 2));
+
+        clock.set_ms(41_000);
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (1, 3));
+        let got = c.queue_get(q, "wal-c", 10, 0, 500, true).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].payload, b"unlimited");
+    }
+
+    // 2. Separately restore into a fresh service from the RVDS v3 snapshot at t=40_500 and verify
+    //    the exact same behaviour (expired stay gone, medium expires at 41_000, counted once).
+    {
+        let snap_clock = Arc::new(ManualClock::new(40_500));
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(MemoryStore::new()),
+                snap_clock.clone(),
+            )
+            .unwrap(),
+        );
+        svc.restore_snapshot(&snap_bytes)
+            .expect("restore RVDS v3 snapshot");
+        let (_srv, mut c) = serve_and_connect(svc);
+        let q = c.create_or_open(&req).unwrap().object_id;
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (2, 2));
+
+        snap_clock.set_ms(41_000);
+        let st = c.queue_stats(q).unwrap();
+        assert_eq!((st.queued, st.total_expired), (1, 3));
+        let got = c.queue_get(q, "snap-c", 10, 0, 500, true).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].payload, b"unlimited");
+    }
+}
+
+#[test]
+fn queue_max_wait_rejects_v1_hello_old_snapshot_and_retired_wal_cmd() {
+    // 1. Version 1 Hello is refused at Hello.
+    let clock = Arc::new(ManualClock::new(50_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let (srv, _c) = serve_and_connect(svc.clone());
+    let mut raw_c = DataClient::connect(srv.bound_addr()).expect("connect");
+    let err = raw_c.hello_range(1, 1, "old-v1-client").unwrap_err();
+    assert!(
+        matches!(err, DataError::InvalidFrame(ref m) if m.contains("incompatible RVDT protocol version")),
+        "expected v1 Hello refusal, got: {err:?}"
+    );
+    drop(raw_c);
+
+    // 2. Old-layout snapshots (v1 and v2) are refused with a clear error.
+    let valid_snap = svc
+        .encode_snapshot(1, rvisor_protocol::LeaderTerm(1))
+        .expect("encode v3");
+    for old_ver in [1u16, 2u16] {
+        let mut tampered = valid_snap.clone();
+        tampered[4..6].copy_from_slice(&old_ver.to_le_bytes());
+        let body_len = tampered.len() - 4;
+        let crc = rvisor_infra_data::util::crc32c(&tampered[..body_len]);
+        tampered[body_len..].copy_from_slice(&crc.to_le_bytes());
+        let err = svc.restore_snapshot(&tampered).unwrap_err();
+        assert!(
+            matches!(err, DataError::InvalidFrame(ref m) if m.contains("unsupported data snapshot version")),
+            "expected old snapshot v{old_ver} refusal, got: {err:?}"
+        );
+    }
+
+    // 3. Retired WAL_CMD_QUEUE_PUT (= 4) is refused on WAL replay with a clear error.
+    let tmp = TempDirGuard::new("retired-wal-cmd-4");
+    {
+        let log =
+            LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+        let mut w = BinWriter::new();
+        w.write_u8(4); // retired WAL_CMD_QUEUE_PUT
+        w.write_u64(1);
+        w.write_u64(0);
+        w.write_u32(0);
+        log.append(w.as_slice()).expect("append retired record");
+    }
+    let reopen_log =
+        LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    let err = match DataService::open(
+        DataServiceConfig::default(),
+        Arc::new(reopen_log),
+        Arc::new(MemoryStore::new()),
+        clock,
+    ) {
+        Ok(_) => panic!("expected retired WAL command 4 to fail open"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, DataError::InvalidFrame(ref m) if m.contains("unknown WAL command tag 4")),
+        "expected retired WAL command 4 refusal, got: {err:?}"
     );
 }

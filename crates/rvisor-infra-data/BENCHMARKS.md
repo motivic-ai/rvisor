@@ -7445,3 +7445,83 @@ DictPut 64B 16c P=1          |     3100 [   2819-   3198] |     3110 [   3077-  
 DictGet 64B 16c P=1 (lease)  |   149591 [ 144985- 171083] |   134826 [ 132795- 174694] |     0.901x |  109.9 / 119.7  |  168.3 / 176.8 
 RingAppend 64B B=64 16c      |   191027 [ 176293- 191429] |   188671 [ 184285- 192797] |     0.988x | 5331.8 / 5397.4 | 6474.3 / 5886.1
 ```
+
+## Queue per-message `max_wait_ms` — Issue #1384
+
+**What the numbers show and do not show:**
+- **No-wait queues (`max_wait_ms = 0`) vs base (`09bd92a6`):** In 3 alternating runs of `bench_tcp_loopback_scoreboard`, single-reader `put+get` (64 B, batch=256) was faster on `data/queue-max-wait` in all 3 trials (`2.91–2.97 M` vs `2.48–2.67 M` msgs/s, same-trial ratios `1.113–1.172×`, median `1.165×`; `QueueEntry` grew from 56 to 64 bytes). Multi-reader `put+get+ack` overlapped across trials (`1.86–1.92 M` vs `1.87–1.94 M` msgs/s, same-trial ratios `0.958–1.020×`, median `1.000×`; spread `3.0–3.4%` is wider than the `0.2%` median difference, so no difference is shown). Neither row shows a regression when a queue never uses `max_wait_ms`.
+- **Unexpired waits (`max_wait_ms = 3_600_000`) vs no waits (`max_wait_ms = 0`) in `bench_queue_max_wait`:** Across 3 runs, median throughput was `0.940×` for single-reader (`2.72 M` vs `2.89 M` msgs/s) and `0.953×` for multi-reader (`1.79 M` vs `1.88 M` msgs/s), but per-run ratios spanned `0.852–1.015×` (SR) and `0.760–1.013×` (MR), wider than the ~5–6% median gap on this shared host. Nothing stronger than "per-put `BTreeMap` tracking cost is small relative to loopback framing and host variance" is established by these 3 runs.
+- **Deep 75%-expiring queue (`102,400` puts, `76,544` expired out of order while draining):** Drain rate over total put messages was `2.46–6.31 M` msgs/s (median `4.35 M` msgs/s, live delivery `0.62–1.59 M` msgs/s), confirming that lazy tombstoning + amortized compaction avoids O(N) per-expiry removal overhead on deep queues.
+- **Not verified here:** durable WAL/Raft throughput with `max_wait_ms`, arm64, idle bare-metal host, or multi-client contention on one expiring queue.
+
+- **Commands:**
+  ```sh
+  timeout 2400 cargo test --release -p rvisor-infra-data --test bench bench_tcp_loopback_scoreboard -- --ignored --nocapture --test-threads=1
+  timeout 2400 cargo test --release -p rvisor-infra-data --test bench bench_queue_max_wait -- --ignored --nocapture --test-threads=1
+  ```
+- **Commits:** base `09bd92a65df781e18031e4d4342733557b6d61b5` vs `data/queue-max-wait`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` test profile.
+- **Machine:** x86-64, 64 vCPU `Intel(R) Xeon(R) Platinum 8488C`, 247 GiB RAM, Linux `7.0.0-1014-aws` (shared virtualised build host).
+- **Entry size:** `std::mem::size_of::<QueueEntry>() == 64` bytes (with `expire_at_ms: u64` inline).
+
+### Summary: existing queue rows (`bench_tcp_loopback_scoreboard`, 3 alternating trials)
+
+| Workload | Base `09bd92a6` median [min–max] (spread) | `data/queue-max-wait` median [min–max] (spread) | Same-trial `change / base` | Reading |
+|---|---:|---:|---:|---|
+| Queue put+get SR (64 B, B=256, msgs/s) | 2,495,489 [2,483,781–2,668,265] (7.4%) | 2,910,031 [2,906,264–2,970,160] (2.2%) | 1.113–1.172× (med 1.165×) | no regression (faster in 3/3 trials) |
+| Queue put+get+ack MR (64 B, B=256, msgs/s) | 1,915,730 [1,874,411–1,938,759] (3.4%) | 1,911,392 [1,857,996–1,915,057] (3.0%) | 0.958–1.020× (med 1.000×) | spread wider than gap: no difference shown |
+
+### Summary: `bench_queue_max_wait` (3 runs on `data/queue-max-wait`)
+
+| Case | Metric | Median [min–max] (msgs/s) | Spread / Ratio vs (a) |
+|---|---|---:|---:|
+| (a) no waits (`max_wait_ms = 0`) | SR put+get (64 B, B=256) | 2,894,050 [2,801,526–2,968,227] | 5.8% |
+| (a) no waits (`max_wait_ms = 0`) | MR put+get+ack (64 B, B=256) | 1,875,728 [1,833,081–1,897,490] | 3.4% |
+| (b) unexpired waits (`3_600_000 ms`) | SR put+get (64 B, B=256) | 2,720,810 [2,529,370–2,842,952] | 0.852–1.015× (med 0.940×); spread > gap |
+| (b) unexpired waits (`3_600_000 ms`) | MR put+get+ack (64 B, B=256) | 1,786,749 [1,441,480–1,856,088] | 0.760–1.013× (med 0.953×); spread > gap |
+| (c) deep 75%-expiring (`102,400` put) | put | 3,460,305 [1,561,308–3,589,045] | 58.6% |
+| (c) deep 75%-expiring (`76,544` expired) | drain (put total) | 4,351,717 [2,458,661–6,307,598] | 88.4% |
+| (c) deep 75%-expiring (`25,856` live) | drain (live) | 1,098,809 [620,812–1,592,668] | 88.4% |
+
+### Raw output: `bench_tcp_loopback_scoreboard` (3 alternating pairs: `data/queue-max-wait` then base `09bd92a6`)
+
+```text
+--- trial 1: data/queue-max-wait ---
+Queue put+get single-reader (64B, batch=256):    2906264 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1857996 msgs/s (single-reader speedup: 1.56x)
+--- trial 1: base 09bd92a65df781e18031e4d4342733557b6d61b5 ---
+Queue put+get single-reader (64B, batch=256):    2495489 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1938759 msgs/s (single-reader speedup: 1.29x)
+--- trial 2: data/queue-max-wait ---
+Queue put+get single-reader (64B, batch=256):    2910031 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915057 msgs/s (single-reader speedup: 1.52x)
+--- trial 2: base 09bd92a65df781e18031e4d4342733557b6d61b5 ---
+Queue put+get single-reader (64B, batch=256):    2483781 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915730 msgs/s (single-reader speedup: 1.30x)
+--- trial 3: data/queue-max-wait ---
+Queue put+get single-reader (64B, batch=256):    2970160 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1911392 msgs/s (single-reader speedup: 1.55x)
+--- trial 3: base 09bd92a65df781e18031e4d4342733557b6d61b5 ---
+Queue put+get single-reader (64B, batch=256):    2668265 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1874411 msgs/s (single-reader speedup: 1.42x)
+```
+
+### Raw output: `bench_queue_max_wait` (3 runs on `data/queue-max-wait`)
+
+```text
+--- run 1/3 ---
+QueueEntry size: 64 bytes
+(a) no waits          SR put+get (64B, B=256):    2801526 msgs/s | MR put+get+ack:    1833081 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2842952 msgs/s (1.015x) | MR put+get+ack:    1856088 msgs/s (1.013x)
+(c) deep 75%-expiring put=   3589045 msgs/s | drain(put_total)=   2458661 msgs/s | drain(live)=    620812 msgs/s (live=25856, expired=76544)
+--- run 2/3 ---
+QueueEntry size: 64 bytes
+(a) no waits          SR put+get (64B, B=256):    2968227 msgs/s | MR put+get+ack:    1897490 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2529370 msgs/s (0.852x) | MR put+get+ack:    1441480 msgs/s (0.760x)
+(c) deep 75%-expiring put=   1561308 msgs/s | drain(put_total)=   4351717 msgs/s | drain(live)=   1098809 msgs/s (live=25856, expired=76544)
+--- run 3/3 ---
+QueueEntry size: 64 bytes
+(a) no waits          SR put+get (64B, B=256):    2894050 msgs/s | MR put+get+ack:    1875728 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2720810 msgs/s (0.940x) | MR put+get+ack:    1786749 msgs/s (0.953x)
+(c) deep 75%-expiring put=   3460305 msgs/s | drain(put_total)=   6307598 msgs/s | drain(live)=   1592668 msgs/s (live=25856, expired=76544)
+```

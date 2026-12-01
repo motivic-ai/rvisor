@@ -729,8 +729,19 @@ impl DataClient {
         items: &[B],
         durable: bool,
     ) -> Result<QueuePutResp, DataError> {
+        self.queue_put_batch_with_max_wait(object_id, items, 0, durable)
+    }
+
+    pub fn queue_put_batch_with_max_wait<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        max_wait_ms: u64,
+        durable: bool,
+    ) -> Result<QueuePutResp, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
+        self.req_buf.write_u64(max_wait_ms);
         self.req_buf.write_u32(items.len() as u32);
         for item in items {
             self.req_buf.write_bytes(item.as_ref());
@@ -753,9 +764,20 @@ impl DataClient {
         items: &[B],
         durable: bool,
     ) -> Result<u64, DataError> {
+        self.queue_put_batch_pipelined_with_max_wait(object_id, items, 0, durable)
+    }
+
+    pub fn queue_put_batch_pipelined_with_max_wait<B: AsRef<[u8]>>(
+        &mut self,
+        object_id: u64,
+        items: &[B],
+        max_wait_ms: u64,
+        durable: bool,
+    ) -> Result<u64, DataError> {
         self.check_drained()?;
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
+        self.req_buf.write_u64(max_wait_ms);
         self.req_buf.write_u32(items.len() as u32);
         for item in items {
             self.req_buf.write_bytes(item.as_ref());
@@ -894,6 +916,7 @@ impl DataClient {
             total_redelivered: r.read_u64()?,
             single_reader: r.read_bool_u8("single_reader")?,
             oldest_queued_age: r.read_opt_u64()?.map(Duration::from_millis),
+            total_expired: r.read_u64()?,
         };
         r.finish()?;
         Ok(resp)

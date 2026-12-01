@@ -49,8 +49,8 @@ ENV_DATA_URL = "RVISOR_DATA_URL"
 DEFAULT_DATA_DEVICE_PATH = "/run/rvisor/data"
 
 DATA_FRAME_MAGIC = b"RVDT"
-MIN_DATA_PROTO_VERSION = 1
-DATA_PROTO_VERSION = 1
+MIN_DATA_PROTO_VERSION = 2
+DATA_PROTO_VERSION = 2
 MAX_FRAME_PAYLOAD = 16_777_216  # 16 MiB
 MAX_LONG_POLL_WAIT_MS = 60_000  # 60s server cap on long-poll wait_ms
 
@@ -203,7 +203,6 @@ class Opcode(IntEnum):
     QUEUE_GET = 0x0202
     QUEUE_ACK = 0x0203
     QUEUE_NACK = 0x0204
-    QUEUE_STATS = 0x0205
     QUEUE_STATS_V2 = 0x0206
     # Dict (0x03xx)
     DICT_GET = 0x0301
@@ -759,6 +758,7 @@ class RawQueueStats:
     total_redelivered: int
     single_reader: bool
     oldest_queued_age_ms: int | None = None
+    total_expired: int = 0
 
 
 @dataclass(frozen=True)
@@ -1881,11 +1881,13 @@ class DataClient:
         object_id: int,
         items: Sequence[bytes | bytearray | memoryview],
         *,
+        max_wait_ms: int = 0,
         durable: bool = False,
     ) -> RawQueuePut:
         """`0x0201` QueuePut."""
         w = BufWriter()
         w.write_u64(object_id)
+        w.write_u64(max_wait_ms)
         w.write_u32(len(items))
         for item in items:
             w.write_bytes(item)
@@ -1971,16 +1973,7 @@ class DataClient:
         """`0x0206` QueueStatsV2."""
         w = BufWriter()
         w.write_u64(object_id)
-        try:
-            resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
-        except DataError as exc:
-            if exc.status_code == StatusCode.INVALID_FRAME and "unknown opcode" in exc.message:
-                raise DataError(
-                    exc.status_code,
-                    f"the data server is older than this client (no QueueStatsV2): {exc.message}",
-                    status_name=exc.status_name,
-                ) from exc
-            raise
+        resp = self._call(Opcode.QUEUE_STATS_V2, w.to_bytes(), idempotent=True)
         r = BufReader(resp)
         out = RawQueueStats(
             queued=r.read_u64(),
@@ -1990,6 +1983,7 @@ class DataClient:
             total_redelivered=r.read_u64(),
             single_reader=r.read_u8() != 0,
             oldest_queued_age_ms=r.read_opt_u64(),
+            total_expired=r.read_u64(),
         )
         r.ensure_eof("QueueStatsV2 response")
         return out

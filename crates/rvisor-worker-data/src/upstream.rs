@@ -33,8 +33,8 @@ use crate::error::WorkerDataError;
 /// `RVDT` v1 wire magic bytes.
 pub const RVDT_MAGIC: [u8; 4] = *b"RVDT";
 
-/// `RVDT` v1 wire protocol version.
-pub const RVDT_VERSION: u16 = 1;
+/// `RVDT` v2 wire protocol version.
+pub const RVDT_VERSION: u16 = 2;
 
 /// Fixed `RVDT` v1 frame header size in bytes.
 pub const RVDT_HEADER_LEN: usize = 24;
@@ -85,7 +85,6 @@ pub const fn is_idempotent_read_opcode(opcode: u16) -> bool {
             | 0x0008 // ListObjects
             | 0x000A // BlobRoots
             | 0x0104 // RingStats
-            | 0x0205 // QueueStats
             | 0x0206 // QueueStatsV2
             | 0x0301 // DictGet
             | 0x0305 // DictKeys

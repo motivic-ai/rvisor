@@ -106,7 +106,9 @@ class _MockQueueState:
     total_enqueued: int = 0
     total_acked: int = 0
     total_redelivered: int = 0
+    total_expired: int = 0
     put_ms: dict[int, int] = field(default_factory=dict)  # seq -> first put time
+    expire_at_ms: dict[int, int] = field(default_factory=dict)  # seq -> absolute expiry ms (0=none)
 
 
 @dataclass
@@ -181,10 +183,8 @@ class _MockRvdtServer:
         force_hello_version: int | None = None,
         close_after_first_rpc: bool = False,
         corrupt_next_response: str | None = None,
-        without_queue_stats_v2: bool = False,
     ) -> None:
         self.unix_path = unix_path
-        self.without_queue_stats_v2 = without_queue_stats_v2
         self.force_hello_version = force_hello_version
         self.close_after_first_rpc = close_after_first_rpc
         self.corrupt_next_response = corrupt_next_response
@@ -349,13 +349,26 @@ class _MockRvdtServer:
         conn.sendall(hdr + payload)
 
     def _sweep_queue_locked(self, qs: _MockQueueState, now: int) -> None:
+        live_queued: deque[tuple[int, int, bytes]] = deque()
+        for seq, attempts, raw in qs.queued:
+            exp = qs.expire_at_ms.get(seq, 0)
+            if exp != 0 and exp <= now:
+                qs.total_expired += 1
+            else:
+                live_queued.append((seq, attempts, raw))
+        qs.queued = live_queued
+
         expired = [
             did for did, inf in qs.in_flight.items() if inf.visible_at_ms <= now
         ]
         for did in expired:
             inf = qs.in_flight.pop(did)
-            qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
-            qs.total_redelivered += 1
+            exp = qs.expire_at_ms.get(inf.seq, 0)
+            if exp != 0 and exp <= now:
+                qs.total_expired += 1
+            else:
+                qs.queued.appendleft((inf.seq, inf.attempts, inf.payload))
+                qs.total_redelivered += 1
 
     def _sweep_lock_locked(self, ls: _MockLockState, now: int) -> None:
         if ls.exclusive is not None and ls.exclusive.expires_at_ms <= now:
@@ -370,8 +383,6 @@ class _MockRvdtServer:
             ls.expired_leases[(old.holder_id, old.fencing_token)] = old.expires_at_ms
 
     def _dispatch(self, opcode: int, flags: int, payload: bytes) -> tuple[int, bytes]:
-        if self.without_queue_stats_v2 and opcode == Opcode.QUEUE_STATS_V2:
-            return self._err_str(StatusCode.INVALID_FRAME, f"unknown opcode 0x{opcode:04x}")
         r = BufReader(payload)
 
         if opcode == Opcode.HELLO:
@@ -690,8 +701,12 @@ class _MockRvdtServer:
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs: _MockQueueState = obj.state
+                max_wait_ms = r.read_u64()
                 count = r.read_u32()
                 items = [r.read_bytes() for _ in range(count)]
+                now = _now_ms()
+                self._sweep_queue_locked(qs, now)
+                exp = 0 if max_wait_ms == 0 else now + max_wait_ms
                 if count == 0:
                     first_seq = qs.next_seq
                     last_seq = qs.next_seq
@@ -701,14 +716,15 @@ class _MockRvdtServer:
                         seq = qs.next_seq
                         qs.next_seq += 1
                         qs.queued.append((seq, 0, raw))
-                        qs.put_ms[seq] = _now_ms()
+                        qs.put_ms[seq] = now
+                        qs.expire_at_ms[seq] = exp
                         qs.total_enqueued += 1
                     last_seq = qs.next_seq - 1
                     self._cond.notify_all()
                 w = BufWriter()
                 w.write_u64(first_seq)
                 w.write_u64(last_seq)
-                w.write_u64(len(qs.queued) + len(qs.in_flight))
+                w.write_u64(len(qs.queued))
                 return int(StatusCode.OK), w.to_bytes()
 
             if opcode == Opcode.QUEUE_GET:
@@ -788,7 +804,7 @@ class _MockRvdtServer:
                 w.write_u32(requeued)
                 return int(StatusCode.OK), w.to_bytes()
 
-            if opcode in (Opcode.QUEUE_STATS, Opcode.QUEUE_STATS_V2):
+            if opcode == Opcode.QUEUE_STATS_V2:
                 if obj.kind != ObjectKind.QUEUE:
                     return self._err_str(StatusCode.KIND_MISMATCH, "not a Queue")
                 qs = obj.state
@@ -801,11 +817,11 @@ class _MockRvdtServer:
                 w.write_u64(qs.total_acked)
                 w.write_u64(qs.total_redelivered)
                 w.write_u8(1 if qs.single_reader else 0)
-                if opcode == Opcode.QUEUE_STATS_V2:
-                    age = max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
-                    w.write_u8(0 if age is None else 1)
-                    if age is not None:
-                        w.write_u64(age)
+                age = max((now - qs.put_ms[seq] for seq, _, _ in qs.queued), default=None)
+                w.write_u8(0 if age is None else 1)
+                if age is not None:
+                    w.write_u64(age)
+                w.write_u64(qs.total_expired)
                 return int(StatusCode.OK), w.to_bytes()
 
             # --- Dict ---
@@ -1465,7 +1481,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
         self.assertEqual(e20_empty.status_code, 20)
 
     def test_hello_version_mismatch_and_frame_corruption_rejected(self) -> None:
-        bad_ver_srv = _MockRvdtServer(force_hello_version=2)
+        bad_ver_srv = _MockRvdtServer(force_hello_version=1)
         try:
             with DataClient(url=bad_ver_srv.addr) as dc:
                 with self.assertRaises(rvisor.TransportError):
@@ -1491,13 +1507,19 @@ class TestRvdtWireAndTransport(unittest.TestCase):
             finally:
                 srv.close()
 
-    def test_queue_stats_against_a_server_without_queue_stats_v2_names_the_old_server(self) -> None:
-        srv = _MockRvdtServer(without_queue_stats_v2=True)
+    def test_queue_put_max_wait_ms_and_total_expired(self) -> None:
+        srv = _MockRvdtServer()
         try:
             with DataClient(url=srv.url) as dc:
-                q = dc.create_or_open_object(ObjectKind.QUEUE, name="old-server")
-                with self.assertRaisesRegex(rvisor.DataError, "older than this client"):
-                    dc.queue_stats(q.object_id)
+                q = dc.create_or_open_object(ObjectKind.QUEUE, name="max-wait-q")
+                dc.queue_put(q.object_id, [b"expiring"], max_wait_ms=25)
+                dc.queue_put(q.object_id, [b"lasting"], max_wait_ms=0)
+                time.sleep(0.05)
+                st = dc.queue_stats(q.object_id)
+                self.assertEqual(st.queued, 1)
+                self.assertEqual(st.total_expired, 1)
+                got = dc.queue_get(q.object_id, "c1", max_items=10)
+                self.assertEqual([m.payload for m in got], [b"lasting"])
         finally:
             srv.close()
 
@@ -1512,7 +1534,7 @@ class TestRvdtWireAndTransport(unittest.TestCase):
                     self.assertGreater(pong.server_time_ms, 0)
                     self.assertIsNotNone(dc.server_info)
                     assert dc.server_info is not None
-                    self.assertEqual(dc.server_info.negotiated_version, 1)
+                    self.assertEqual(dc.server_info.negotiated_version, 2)
                     self.assertEqual(dc.server_info.region_name, "local-test-region")
 
             # ListObjects & CancelStream & Session heartbeat/close.
@@ -2616,7 +2638,7 @@ def _pack_rvdt_frame(
 ) -> bytes:
     return HEADER_STRUCT.pack(
         DATA_FRAME_MAGIC,
-        1,
+        DATA_PROTO_VERSION,
         flags,
         opcode,
         status,
@@ -2627,7 +2649,7 @@ def _pack_rvdt_frame(
 
 def _hello_ok_payload() -> bytes:
     w = BufWriter()
-    w.write_u16(1)
+    w.write_u16(DATA_PROTO_VERSION)
     w.write_u32(1)
     w.write_str("drain-test")
     w.write_u64(42)
@@ -2994,8 +3016,9 @@ class TestQueueStatsV2AndCharDevTransport(unittest.TestCase):
         finally:
             srv.close()
 
-        # Corrupt QueueStatsV2 wire payloads (invalid tag / trailing bytes) raise TransportError.
-        for bad_tail in (b"\x02", b"\x00\xff"):
+        # Corrupt QueueStatsV2 wire payloads (invalid tag / missing total_expired / trailing bytes)
+        # raise TransportError.
+        for bad_tail in (b"\x02", b"\x00", b"\x00" + b"\x00" * 8 + b"\xff"):
             def handler(conn: socket.socket, _idx: int, tail: bytes = bad_tail) -> None:
                 _, op, sid, _ = _recv_rvdt_frame(conn)
                 conn.sendall(_pack_rvdt_frame(op, int(StatusCode.OK), sid, _hello_ok_payload()))

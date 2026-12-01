@@ -38,14 +38,15 @@ use crate::util::{
 };
 
 const DATA_SNAPSHOT_MAGIC: [u8; 4] = *b"RVDS";
-/// v2 adds each object's session and standalone expiry, then the session table; v1 still restores.
-const DATA_SNAPSHOT_VERSION: u16 = 2;
+/// v3 adds `total_expired` to the queue snapshot header and `expire_at_ms` to each queue entry.
+/// Older versions are refused.
+const DATA_SNAPSHOT_VERSION: u16 = 3;
 
 // WAL command record discriminants
 const WAL_CMD_CREATE_OBJECT: u8 = 1;
 const WAL_CMD_DELETE_OBJECT: u8 = 2;
 const WAL_CMD_RING_APPEND: u8 = 3;
-const WAL_CMD_QUEUE_PUT: u8 = 4;
+// 4: retired WAL_CMD_QUEUE_PUT (pre-max-wait layout); unknown command on replay.
 const WAL_CMD_QUEUE_ACK_SEQS: u8 = 5;
 const WAL_CMD_DICT_PUT: u8 = 6;
 const WAL_CMD_DICT_DELETE: u8 = 7;
@@ -75,6 +76,45 @@ const WAL_CMD_SESSION_OPEN: u8 = 21;
 const WAL_CMD_SESSION_HEARTBEAT: u8 = 22;
 const WAL_CMD_SESSION_CLOSE: u8 = 23;
 const WAL_CMD_SESSION_OPEN_FENCED: u8 = 24;
+const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+const WAL_CMD_QUEUE_EXPIRE_SEQS: u8 = 26;
+
+/// Maximum expired sequence numbers written in a single `WAL_CMD_QUEUE_EXPIRE_SEQS` record.
+const MAX_QUEUE_EXPIRE_WAL_BATCH: usize = 4096;
+
+struct ParsedQueuePut {
+    object_id: u64,
+    max_wait_ms: u64,
+    spans: Vec<(u32, u32)>,
+}
+
+fn parse_queue_put_payload(payload: &[u8]) -> Result<ParsedQueuePut, DataError> {
+    let mut r = BinReader::new(payload);
+    let object_id = r.read_u64()?;
+    let max_wait_ms = r.read_u64()?;
+    let count = r.read_checked_count(4)?;
+    let mut spans = Vec::with_capacity(count);
+    for _ in 0..count {
+        spans.push(r.read_bytes_span()?);
+    }
+    r.finish()?;
+    Ok(ParsedQueuePut {
+        object_id,
+        max_wait_ms,
+        spans,
+    })
+}
+
+fn encode_queue_expire_seqs_wal(object_id: u64, seqs: &[u64]) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(13 + seqs.len() * 8);
+    w.write_u8(WAL_CMD_QUEUE_EXPIRE_SEQS);
+    w.write_u64(object_id);
+    w.write_u32(seqs.len() as u32);
+    for &s in seqs {
+        w.write_u64(s);
+    }
+    w.into_vec()
+}
 
 /// Default automatic Raft log compaction threshold in applied log payload bytes (64 MiB).
 /// Set [`DataServiceConfig::raft_compact_bytes`] to `0` to disable automatic Raft log compaction.
@@ -378,6 +418,7 @@ enum BurstOpAction {
         stored: Vec<StoredValue>,
     },
     QueuePut {
+        max_wait_ms: u64,
         stored: Vec<StoredValue>,
     },
 }
@@ -1089,6 +1130,7 @@ impl DataService {
             match &entry.body {
                 PrimitiveBody::Queue(q) => {
                     q.tick(now_ms);
+                    self.flush_queue_expired_seqs(&entry, q);
                 }
                 PrimitiveBody::Lock(l) => {
                     l.tick(now_ms);
@@ -1337,6 +1379,43 @@ impl DataService {
             }
         }
         Ok(idx)
+    }
+
+    fn commit_wal_batch(&self, wal_payloads: &[Vec<u8>]) -> Result<u64, DataError> {
+        CONFIRMED.set(true);
+        let indices = self.log.append_batch(wal_payloads)?;
+        let last_idx = indices.last().copied().unwrap_or(0);
+        if self.log.is_replicated() && last_idx > 0 {
+            let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
+            if last_idx > *applied {
+                *applied = last_idx;
+            }
+        }
+        Ok(last_idx)
+    }
+
+    /// Replicate any locally-expired sequences for a WAL-tracked queue in bounded batches so the
+    /// replicated state machine and snapshots do not retain expired messages indefinitely.
+    fn flush_queue_expired_seqs(&self, entry: &ObjectEntry, queue: &QueueObject) {
+        if !entry.logged_in_wal_fast.load(Ordering::Acquire) || !queue.has_pending_expired_seqs() {
+            return;
+        }
+        loop {
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            entry.pending_applies.wait_empty();
+            let seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if seqs.is_empty() {
+                break;
+            }
+            let wal = encode_queue_expire_seqs_wal(entry.meta.object_id, &seqs);
+            if self.commit_wal_bytes(&wal).is_err() {
+                break;
+            }
+            queue.commit_expire_seqs(&seqs);
+            if seqs.len() < MAX_QUEUE_EXPIRE_WAL_BATCH {
+                break;
+            }
+        }
     }
 
     /// Execute an unconditional durable mutation with strict WAL-before-mutate AND strict
@@ -1814,9 +1893,7 @@ impl DataService {
             }
             Opcode::QueueAck => self.handle_queue_ack(flags, durable_flag, &req_payload, out),
             Opcode::QueueNack => self.handle_queue_nack(flags, &req_payload, out),
-            Opcode::QueueStats | Opcode::QueueStatsV2 => {
-                self.handle_queue_stats(opcode, flags, &req_payload, out)
-            }
+            Opcode::QueueStatsV2 => self.handle_queue_stats(flags, &req_payload, out),
 
             Opcode::DictGet => self.handle_dict_get(flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(flags, durable_flag, &req_payload, out),
@@ -2160,18 +2237,11 @@ impl DataService {
                 })
             }
             Opcode::QueuePut => {
-                let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
-                    let mut r = BinReader::new(&frame.payload);
-                    let oid = r.read_u64()?;
-                    let count = r.read_checked_count(4)?;
-                    let mut spans = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        spans.push(r.read_bytes_span()?);
-                    }
-                    r.finish()?;
-                    Ok((oid, spans))
-                })();
-                let (object_id, spans) = match parsed {
+                let ParsedQueuePut {
+                    object_id,
+                    max_wait_ms,
+                    spans,
+                } = match parse_queue_put_payload(&frame.payload) {
                     Ok(p) => p,
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
@@ -2191,7 +2261,10 @@ impl DataService {
                 BurstPrepareResult::Pipelineable(PreparedBurstItem {
                     slot_idx,
                     entry,
-                    action: BurstOpAction::QueuePut { stored },
+                    action: BurstOpAction::QueuePut {
+                        max_wait_ms,
+                        stored,
+                    },
                 })
             }
             _ => BurstPrepareResult::FallbackSync(frame),
@@ -2235,7 +2308,11 @@ impl DataService {
             QueuePut {
                 slot_idx: usize,
                 first_seq: u64,
+                expire_at_ms: u64,
                 stored: Vec<StoredValue>,
+            },
+            QueueExpire {
+                seqs: Vec<u64>,
             },
         }
 
@@ -2360,15 +2437,23 @@ impl DataService {
                                 )),
                             }
                         }
-                        BurstOpAction::QueuePut { stored } => {
+                        BurstOpAction::QueuePut {
+                            max_wait_ms,
+                            stored,
+                        } => {
                             let PrimitiveBody::Queue(ref queue) = entry.body else {
                                 unreachable!();
                             };
-                            let first_seq = queue.reserve_seq_range(stored.len() as u64);
-                            let mut w = BinWriter::with_capacity(40 + stored.len() * 32);
-                            w.write_u8(WAL_CMD_QUEUE_PUT);
+                            let (first_seq, expire_at_ms) = queue.reserve_put(
+                                stored.len() as u64,
+                                max_wait_ms,
+                                self.clock.now_ms(),
+                            );
+                            let mut w = BinWriter::with_capacity(48 + stored.len() * 32);
+                            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
                             w.write_u64(object_id);
                             w.write_u64(first_seq);
+                            w.write_u64(expire_at_ms);
                             w.write_u32(stored.len() as u32);
                             let mut enc_err = None;
                             for v in &stored {
@@ -2384,6 +2469,7 @@ impl DataService {
                                     ApplyTask::QueuePut {
                                         slot_idx: item.slot_idx,
                                         first_seq,
+                                        expire_at_ms,
                                         stored,
                                     },
                                 )),
@@ -2408,6 +2494,13 @@ impl DataService {
             }
         }
         flush_counter_delta(&mut pending_counter_delta, &mut wal_payloads);
+        if let PrimitiveBody::Queue(ref queue) = entry.body {
+            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if !expire_seqs.is_empty() {
+                wal_payloads.push(encode_queue_expire_seqs_wal(object_id, &expire_seqs));
+                apply_tasks.push(ApplyTask::QueueExpire { seqs: expire_seqs });
+            }
+        }
 
         let _gate = match maybe_gate {
             Some(g) => g,
@@ -2423,80 +2516,89 @@ impl DataService {
         }
 
         let clock = Arc::clone(&self.clock);
-        let run_apply =
-            move |entry_ref: &ObjectEntry, tasks: Vec<ApplyTask>, outputs: &BurstOutputSlots| {
-                let mut results = Vec::with_capacity(tasks.len());
-                let mut enc = BinWriter::with_capacity(32);
-                for task in tasks {
-                    enc.clear();
-                    match task {
-                        ApplyTask::CounterAdd { slot_idx, delta } => {
-                            let PrimitiveBody::Counter(ref counter) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let r = counter.add(delta).map(|val| {
-                                enc.write_i64(val);
-                                enc.as_slice().to_vec()
-                            });
-                            results.push((slot_idx, r));
-                        }
-                        ApplyTask::DictPut {
-                            slot_idx,
-                            pairs,
-                            now_ms,
-                        } => {
-                            let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let (version, written) = dict.put_batch(pairs, now_ms);
-                            enc.write_u64(version);
-                            enc.write_u32(written);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::DictDelete {
-                            slot_idx,
-                            keys,
-                            now_ms,
-                        } => {
-                            let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let (deleted, version) = dict.delete_batch(&keys, now_ms);
-                            enc.write_u32(deleted);
-                            enc.write_u64(version);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::RingAppend { slot_idx, stored } => {
-                            let PrimitiveBody::Ring(ref ring) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let resp = ring.append_batch(stored);
-                            enc.write_u64(resp.first_seq);
-                            enc.write_u64(resp.last_seq);
-                            enc.write_u64(resp.tail_seq);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
-                        ApplyTask::QueuePut {
-                            slot_idx,
-                            first_seq,
-                            stored,
-                        } => {
-                            let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
-                                unreachable!();
-                            };
-                            let resp = queue.commit_put_batch(first_seq, stored, clock.as_ref());
-                            enc.write_u64(resp.first_seq);
-                            enc.write_u64(resp.last_seq);
-                            enc.write_u64(resp.backlog);
-                            results.push((slot_idx, Ok(enc.as_slice().to_vec())));
-                        }
+        let run_apply = move |entry_ref: &ObjectEntry,
+                              tasks: Vec<ApplyTask>,
+                              outputs: &BurstOutputSlots| {
+            let mut results = Vec::with_capacity(tasks.len());
+            let mut enc = BinWriter::with_capacity(32);
+            for task in tasks {
+                enc.clear();
+                match task {
+                    ApplyTask::CounterAdd { slot_idx, delta } => {
+                        let PrimitiveBody::Counter(ref counter) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let r = counter.add(delta).map(|val| {
+                            enc.write_i64(val);
+                            enc.as_slice().to_vec()
+                        });
+                        results.push((slot_idx, r));
+                    }
+                    ApplyTask::DictPut {
+                        slot_idx,
+                        pairs,
+                        now_ms,
+                    } => {
+                        let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let (version, written) = dict.put_batch(pairs, now_ms);
+                        enc.write_u64(version);
+                        enc.write_u32(written);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::DictDelete {
+                        slot_idx,
+                        keys,
+                        now_ms,
+                    } => {
+                        let PrimitiveBody::Dict(ref dict) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let (deleted, version) = dict.delete_batch(&keys, now_ms);
+                        enc.write_u32(deleted);
+                        enc.write_u64(version);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::RingAppend { slot_idx, stored } => {
+                        let PrimitiveBody::Ring(ref ring) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let resp = ring.append_batch(stored);
+                        enc.write_u64(resp.first_seq);
+                        enc.write_u64(resp.last_seq);
+                        enc.write_u64(resp.tail_seq);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::QueuePut {
+                        slot_idx,
+                        first_seq,
+                        expire_at_ms,
+                        stored,
+                    } => {
+                        let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        let resp =
+                            queue.commit_put_batch(first_seq, expire_at_ms, stored, clock.as_ref());
+                        enc.write_u64(resp.first_seq);
+                        enc.write_u64(resp.last_seq);
+                        enc.write_u64(resp.backlog);
+                        results.push((slot_idx, Ok(enc.as_slice().to_vec())));
+                    }
+                    ApplyTask::QueueExpire { seqs } => {
+                        let PrimitiveBody::Queue(ref queue) = entry_ref.body else {
+                            unreachable!();
+                        };
+                        queue.commit_expire_seqs(&seqs);
                     }
                 }
-                let mut outs = outputs.lock().unwrap_or_else(|e| e.into_inner());
-                for (slot_idx, res) in results {
-                    outs[slot_idx] = Some(res);
-                }
-            };
+            }
+            let mut outs = outputs.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, res) in results {
+                outs[slot_idx] = Some(res);
+            }
+        };
 
         let enqueue_res = if wal_payloads.len() == 1 {
             self.log.append_enqueue(&wal_payloads[0])
@@ -3552,18 +3654,11 @@ impl DataService {
         payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
-        let parsed = (|| -> Result<(u64, Vec<(u32, u32)>), DataError> {
-            let mut r = BinReader::new(&payload);
-            let oid = r.read_u64()?;
-            let count = r.read_checked_count(4)?;
-            let mut spans = Vec::with_capacity(count);
-            for _ in 0..count {
-                spans.push(r.read_bytes_span()?);
-            }
-            r.finish()?;
-            Ok((oid, spans))
-        })();
-        let (object_id, spans) = match parsed {
+        let ParsedQueuePut {
+            object_id,
+            max_wait_ms,
+            spans,
+        } = match parse_queue_put_payload(&payload) {
             Ok(p) => p,
             Err(err) => return (Err(err), payload),
         };
@@ -3595,7 +3690,8 @@ impl DataService {
             if let Err(err) = self.ensure_object_logged(&entry) {
                 return (Err(err), recycled);
             }
-            let first_seq = queue.reserve_seq_range(stored.len() as u64);
+            let (first_seq, expire_at_ms) =
+                queue.reserve_put(stored.len() as u64, max_wait_ms, self.clock.now_ms());
             let inline = self.inline_wal_values();
             let est_bytes: usize = stored
                 .iter()
@@ -3607,22 +3703,35 @@ impl DataService {
                     }
                 })
                 .sum();
-            let mut w = BinWriter::with_capacity(24 + est_bytes);
-            w.write_u8(WAL_CMD_QUEUE_PUT);
+            let mut w = BinWriter::with_capacity(32 + est_bytes);
+            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
             w.write_u64(object_id);
             w.write_u64(first_seq);
+            w.write_u64(expire_at_ms);
             w.write_u32(stored.len() as u32);
             for v in &stored {
                 if let Err(err) = self.spiller.encode_wal_value(v, inline, &mut w) {
                     return (Err(err), recycled);
                 }
             }
-            if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
-                return (Err(err), recycled);
+            let expire_seqs = queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &[]);
+            if expire_seqs.is_empty() {
+                if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                    return (Err(err), recycled);
+                }
+            } else {
+                let batch = [
+                    w.into_vec(),
+                    encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                ];
+                if let Err(err) = self.commit_wal_batch(&batch) {
+                    return (Err(err), recycled);
+                }
+                queue.commit_expire_seqs(&expire_seqs);
             }
-            queue.commit_put_batch(first_seq, stored, self.clock.as_ref())
+            queue.commit_put_batch(first_seq, expire_at_ms, stored, self.clock.as_ref())
         } else {
-            queue.put_batch(stored, self.clock.as_ref())
+            queue.put_batch(stored, max_wait_ms, self.clock.as_ref())
         };
 
         out.write_u64(resp.first_seq);
@@ -3670,8 +3779,9 @@ impl DataService {
         let fast_acked = (entry.create_params.obj_flags & OBJ_FLAG_SINGLE_READER) != 0 || auto_ack;
         let durable = durable_flag || entry.meta.durable_default;
 
-        // Durable fast-path / auto-ack: peek & resolve blobs -> commit WAL_CMD_QUEUE_ACK_SEQS ->
-        // pop from `ready` ONLY AFTER WAL commit succeeds! Drop `durable_gate` before waiting!
+        // Durable fast-path / auto-ack: peek & resolve blobs -> commit WAL_CMD_QUEUE_ACK_SEQS
+        // (piggybacking any pending WAL_CMD_QUEUE_EXPIRE_SEQS) -> pop from `ready` ONLY AFTER WAL
+        // commit succeeds! Drop `durable_gate` before waiting!
         if fast_acked && durable {
             let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
             let deadline = if clamped_wait == 0 {
@@ -3699,7 +3809,18 @@ impl DataService {
                         for &s in &peeked_seqs {
                             w.write_u64(s);
                         }
-                        self.commit_wal_bytes(w.as_slice())?;
+                        let expire_seqs = queue
+                            .peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &peeked_seqs);
+                        if expire_seqs.is_empty() {
+                            self.commit_wal_bytes(w.as_slice())?;
+                        } else {
+                            let batch = [
+                                w.into_vec(),
+                                encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                            ];
+                            self.commit_wal_batch(&batch)?;
+                            queue.commit_expire_seqs(&expire_seqs);
+                        }
                         queue.commit_fast_path_pop(&peeked_seqs);
                         return Ok(());
                     }
@@ -3737,7 +3858,7 @@ impl DataService {
         // A delivery from a deposed leader must not hide the message until visibility timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.log.linearize_barrier() {
-                queue.nack(&delivery_ids);
+                queue.nack(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
             CONFIRMED.set(true);
@@ -3784,7 +3905,18 @@ impl DataService {
                 for &s in &acked_seqs {
                     w.write_u64(s);
                 }
-                self.commit_wal_bytes(w.as_slice())?;
+                let expire_seqs =
+                    queue.peek_pending_expired_seqs(MAX_QUEUE_EXPIRE_WAL_BATCH, &acked_seqs);
+                if expire_seqs.is_empty() {
+                    self.commit_wal_bytes(w.as_slice())?;
+                } else {
+                    let batch = [
+                        w.into_vec(),
+                        encode_queue_expire_seqs_wal(object_id, &expire_seqs),
+                    ];
+                    self.commit_wal_batch(&batch)?;
+                    queue.commit_expire_seqs(&expire_seqs);
+                }
                 queue.commit_ack_dids_and_seqs(&dids, &acked_seqs)
             } else {
                 0
@@ -3820,14 +3952,13 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let requeued = queue.nack(&dids);
+        let requeued = queue.nack(&dids, self.clock.now_ms());
         out.write_u32(requeued);
         Ok(())
     }
 
     fn handle_queue_stats(
         &self,
-        opcode: Opcode,
         flags: u16,
         payload: &[u8],
         out: &mut BinWriter,
@@ -3838,7 +3969,7 @@ impl DataService {
 
         let entry = self.lookup_object_kind(object_id, ObjectKind::Queue)?;
         if entry.is_remote_global(&self.cfg.region_name) {
-            let resp = self.forward_object_op(&entry, opcode, flags, payload)?;
+            let resp = self.forward_object_op(&entry, Opcode::QueueStatsV2, flags, payload)?;
             out.write_raw(&resp);
             return Ok(());
         }
@@ -3852,9 +3983,8 @@ impl DataService {
         out.write_u64(st.total_acked);
         out.write_u64(st.total_redelivered);
         out.write_u8(u8::from(st.single_reader));
-        if opcode == Opcode::QueueStatsV2 {
-            out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
-        }
+        out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
+        out.write_u64(st.total_expired);
         Ok(())
     }
 
@@ -5449,9 +5579,9 @@ impl DataService {
             )));
         }
         let version = r.read_u16()?;
-        if version != 1 && version != DATA_SNAPSHOT_VERSION {
+        if version != DATA_SNAPSHOT_VERSION {
             return Err(DataError::InvalidFrame(format!(
-                "unsupported data snapshot version: {version}"
+                "unsupported data snapshot version: {version} (expected {DATA_SNAPSHOT_VERSION})"
             )));
         }
         let reserved = r.read_u16()?;
@@ -5509,13 +5639,9 @@ impl DataService {
                     br.finish()?;
                 }
             }
-            let (session_id, standalone_expires_at_ms) = if version >= 2 {
-                let sid = r.read_u64()?;
-                let exp = r.read_u64()?;
-                (sid, (exp != 0).then_some(exp))
-            } else {
-                (0, None)
-            };
+            let sid = r.read_u64()?;
+            let exp = r.read_u64()?;
+            let (session_id, standalone_expires_at_ms) = (sid, (exp != 0).then_some(exp));
 
             let ephemeral = req.name.is_empty();
             let durable_default = req.durable_default || req.kind.always_durable();
@@ -5547,44 +5673,42 @@ impl DataService {
         }
 
         let mut sessions = SessionTable::new();
-        if version >= 2 {
-            sessions.raise_next_session_id(r.read_u64()?);
-            let count = r.read_checked_count(28)?;
-            for _ in 0..count {
-                let session_id = r.read_u64()?;
-                let ttl_ms = r.read_u64()?;
-                let expires_at_ms = r.read_u64()?;
-                let label = r.read_string()?;
-                sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+        sessions.raise_next_session_id(r.read_u64()?);
+        let count = r.read_checked_count(28)?;
+        for _ in 0..count {
+            let session_id = r.read_u64()?;
+            let ttl_ms = r.read_u64()?;
+            let expires_at_ms = r.read_u64()?;
+            let label = r.read_string()?;
+            sessions.insert(session_id, ttl_ms, expires_at_ms, label);
+        }
+        for e in by_id.values().filter(|e| e.meta.session_id != 0) {
+            let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+        }
+        // Trailing fencing & epoch table (omitted when all three tables are empty).
+        if r.remaining() > 0 {
+            let fenced_count = r.read_checked_count(26)?;
+            for _ in 0..fenced_count {
+                let sid = r.read_u64()?;
+                let shard = r.read_u16()?;
+                let seq = r.read_u64()?;
+                let epoch = r.read_u64()?;
+                sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
             }
-            for e in by_id.values().filter(|e| e.meta.session_id != 0) {
-                let _ = sessions.attach_ephemeral(e.meta.session_id, e.meta.object_id, 0);
+            let epoch_count = r.read_checked_count(18)?;
+            for _ in 0..epoch_count {
+                let shard = r.read_u16()?;
+                let seq = r.read_u64()?;
+                let epoch = r.read_u64()?;
+                sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
             }
-            // Optional trailing fencing & epoch table (omitted in pre-P2.5 v2 snapshots).
-            if r.remaining() > 0 {
-                let fenced_count = r.read_checked_count(26)?;
-                for _ in 0..fenced_count {
-                    let sid = r.read_u64()?;
-                    let shard = r.read_u16()?;
-                    let seq = r.read_u64()?;
-                    let epoch = r.read_u64()?;
-                    sessions.set_session_fencing(sid, JobId::new(shard, seq), epoch);
-                }
-                let epoch_count = r.read_checked_count(18)?;
-                for _ in 0..epoch_count {
-                    let shard = r.read_u16()?;
-                    let seq = r.read_u64()?;
-                    let epoch = r.read_u64()?;
-                    sessions.set_highest_placement_epoch(JobId::new(shard, seq), epoch);
-                }
-                let lock_count = r.read_checked_count(28)?;
-                for _ in 0..lock_count {
-                    let sid = r.read_u64()?;
-                    let oid = r.read_u64()?;
-                    let token = r.read_u64()?;
-                    let holder_id = r.read_string()?;
-                    sessions.attach_lock(sid, oid, holder_id, token);
-                }
+            let lock_count = r.read_checked_count(28)?;
+            for _ in 0..lock_count {
+                let sid = r.read_u64()?;
+                let oid = r.read_u64()?;
+                let token = r.read_u64()?;
+                let holder_id = r.read_string()?;
+                sessions.attach_lock(sid, oid, holder_id, token);
             }
         }
         r.finish()?;
@@ -5594,9 +5718,7 @@ impl DataService {
             let old = std::mem::replace(&mut cat.by_id, by_id);
             cat.by_name = by_name;
             cat.next_object_id = next_object_id.max(1);
-            if version >= 2 {
-                *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
-            }
+            *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = sessions;
             old.into_values().collect()
         };
         self.any_durable_default
@@ -5799,9 +5921,10 @@ impl DataService {
                     ring.append_batch(items);
                 }
             }
-            WAL_CMD_QUEUE_PUT => {
+            WAL_CMD_QUEUE_PUT_V2 => {
                 let object_id = r.read_u64()?;
                 let first_seq = r.read_u64()?;
+                let expire_at_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -5811,7 +5934,21 @@ impl DataService {
                 if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
-                    q.commit_put_batch(first_seq, items, self.clock.as_ref());
+                    q.replay_put_batch(first_seq, expire_at_ms, items, self.clock.now_ms());
+                }
+            }
+            WAL_CMD_QUEUE_EXPIRE_SEQS => {
+                let object_id = r.read_u64()?;
+                let count = r.read_checked_count(8)?;
+                let mut seqs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    seqs.push(r.read_u64()?);
+                }
+                r.finish()?;
+                if let Ok(entry) = self.lookup_object_kind(object_id, ObjectKind::Queue)
+                    && let PrimitiveBody::Queue(ref q) = entry.body
+                {
+                    q.replay_expire_seqs(&seqs);
                 }
             }
             WAL_CMD_QUEUE_ACK_SEQS => {
@@ -6178,7 +6315,6 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
-            | Opcode::QueueStats
             | Opcode::QueueStatsV2
             | Opcode::DictGet
             | Opcode::DictKeys

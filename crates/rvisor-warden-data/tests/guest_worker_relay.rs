@@ -330,7 +330,7 @@ impl Drop for UnixSandbox {
 fn encode_raw_frame(opcode: u16, flags: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags,
         opcode,
         status: 0,
@@ -471,6 +471,7 @@ fn decode_ring_seek_resp(body: &[u8]) -> RingSeekResp {
 fn encode_queue_put_payload(object_id: u64, items: &[&[u8]]) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u64(object_id);
+    w.write_u64(0); // max_wait_ms
     w.write_u32(items.len() as u32);
     for item in items {
         w.write_bytes(item);
@@ -566,11 +567,11 @@ fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
         Opcode::Hello as u16,
         0,
         1,
-        &encode_hello_payload(1, 1, "sbx-a"),
+        &encode_hello_payload(2, 2, "sbx-a"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     let hello = decode_hello_resp(&body);
-    assert_eq!(hello.negotiated_ver, 1);
+    assert_eq!(hello.negotiated_ver, 2);
     assert_eq!(hello.server_id, 101);
     assert!(hello.max_frame_bytes > 0);
 
@@ -1104,8 +1105,8 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
 
     // Invalid UTF-8 in Hello client_name.
     let mut bad_utf8 = Vec::new();
-    bad_utf8.extend_from_slice(&1u16.to_le_bytes());
-    bad_utf8.extend_from_slice(&1u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u16.to_le_bytes());
     bad_utf8.extend_from_slice(&2u32.to_le_bytes());
     bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
     let (h, _) = sbx.call_raw(fd, Opcode::Hello as u16, 0, 301, &bad_utf8);
@@ -1115,7 +1116,7 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
     let fd_bad = sbx.open();
     let huge = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1196,8 +1197,8 @@ fn wire_compatibility_with_infra_data_codecs() {
     // Send frames built with `rvisor_infra_data::FrameHeader::request` and validate every reply
     // with `RawFrameHeader::validate(true)` + exact `BinReader::finish()`.
     let mut w = BinWriter::new();
-    w.write_u16(1);
-    w.write_u16(1);
+    w.write_u16(2);
+    w.write_u16(2);
     w.write_str("compat-client");
     let hdr = FrameHeader::request(Opcode::Hello, 0, 1, w.len() as u32);
     sbx.write_all(fd, &hdr.encode());
@@ -1258,7 +1259,7 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
     let fd_magic = sbx.open();
     let bad_magic = RawFrameHeader {
         magic: *b"NOPE",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1299,7 +1300,7 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
     let fd_huge = sbx.open();
     let huge = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: Opcode::Ping as u16,
         status: 0,
@@ -1724,7 +1725,7 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
         Opcode::Hello as u16,
         0,
         1,
-        &encode_hello_payload(1, 1, "guest-p27"),
+        &encode_hello_payload(2, 2, "guest-p27"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
 
@@ -2249,7 +2250,7 @@ fn worker_relay_data_file_max_conns_enforced_across_daemon_outage_and_restart() 
         Opcode::Hello as u16,
         0,
         10,
-        &encode_hello_payload(1, 1, "cap-test"),
+        &encode_hello_payload(2, 2, "cap-test"),
     );
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     let hello = decode_hello_resp(&body);

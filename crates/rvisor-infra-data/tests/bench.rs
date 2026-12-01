@@ -462,3 +462,164 @@ fn bench_tcp_loopback_scoreboard() {
         gc_ops / cnt_wal_ops.max(1.0)
     );
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_queue_max_wait() {
+    use rvisor_infra_data::ManualClock;
+    use rvisor_infra_data::queue::QueueObject;
+
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .expect("open in-memory service"),
+    );
+    let srv = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".parse().unwrap()), svc)
+        .expect("bind tcp")
+        .spawn();
+    let mut c = DataClient::connect(srv.bound_addr()).expect("connect");
+
+    let q_batch = 256usize;
+    let q_iters = if cfg!(debug_assertions) {
+        20usize
+    } else {
+        2000usize
+    };
+    let q_total = q_batch * q_iters;
+    let payloads: Vec<Vec<u8>> = (0..q_batch).map(|i| vec![(i & 0xFF) as u8; 64]).collect();
+
+    println!("QueueEntry size: {} bytes", QueueObject::entry_size());
+
+    // Helper: single-reader put+get throughput for a given max_wait_ms.
+    let run_sr = |c: &mut DataClient, name: &str, max_wait_ms: u64| -> f64 {
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "bench-mw", name);
+        req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        let q = c.create_or_open(&req).unwrap();
+        // Warmup
+        for _ in 0..10 {
+            c.queue_put_batch_with_max_wait(q.object_id, &payloads, max_wait_ms, false)
+                .unwrap();
+            let got = c
+                .queue_get(q.object_id, "r", q_batch as u32, 0, 0, false)
+                .unwrap();
+            assert_eq!(got.len(), q_batch);
+        }
+        let t0 = Instant::now();
+        for _ in 0..q_iters {
+            c.queue_put_batch_with_max_wait(q.object_id, &payloads, max_wait_ms, false)
+                .unwrap();
+            let got = c
+                .queue_get(q.object_id, "r", q_batch as u32, 0, 0, false)
+                .unwrap();
+            assert_eq!(got.len(), q_batch);
+        }
+        q_total as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    // Helper: multi-reader put+get+ack throughput for a given max_wait_ms.
+    let run_mr = |c: &mut DataClient, name: &str, max_wait_ms: u64| -> f64 {
+        let req = CreateOrOpenReq::named(ObjectKind::Queue, "bench-mw", name);
+        let q = c.create_or_open(&req).unwrap();
+        for _ in 0..10 {
+            c.queue_put_batch_with_max_wait(q.object_id, &payloads, max_wait_ms, false)
+                .unwrap();
+            let got = c
+                .queue_get(q.object_id, "r", q_batch as u32, 0, 30_000, false)
+                .unwrap();
+            let dids: Vec<u64> = got.iter().map(|d| d.delivery_id).collect();
+            c.queue_ack(q.object_id, &dids, false).unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..q_iters {
+            c.queue_put_batch_with_max_wait(q.object_id, &payloads, max_wait_ms, false)
+                .unwrap();
+            let got = c
+                .queue_get(q.object_id, "r", q_batch as u32, 0, 30_000, false)
+                .unwrap();
+            let dids: Vec<u64> = got.iter().map(|d| d.delivery_id).collect();
+            c.queue_ack(q.object_id, &dids, false).unwrap();
+        }
+        q_total as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    // (a) No waits (max_wait_ms = 0)
+    let sr_no_wait = run_sr(&mut c, "sr-no-wait", 0);
+    let mr_no_wait = run_mr(&mut c, "mr-no-wait", 0);
+
+    // (b) Every put with a wait that never expires during the run (max_wait_ms = 3_600_000)
+    let sr_unexpired_wait = run_sr(&mut c, "sr-unexpired-wait", 3_600_000);
+    let mr_unexpired_wait = run_mr(&mut c, "mr-unexpired-wait", 3_600_000);
+
+    // (c) Deep queue where a large fraction (75%) expires out-of-order while being consumed.
+    let mut deep_req = CreateOrOpenReq::named(ObjectKind::Queue, "bench-mw", "deep-expiring");
+    deep_req.obj_flags = OBJ_FLAG_SINGLE_READER;
+    let q_deep = c.create_or_open(&deep_req).unwrap();
+    let deep_rounds = if cfg!(debug_assertions) {
+        16usize
+    } else {
+        400usize
+    };
+    let deep_total_put = deep_rounds * q_batch; // 102,400 msgs in release
+    let t_deep_put = Instant::now();
+    for round in 0..deep_rounds {
+        // 1 in 4 batches has a long wait (100_000 ms), 3 in 4 have staggered short waits
+        // (100..=300 ms) so expired entries are interleaved throughout the queue.
+        let wait_ms = if round % 4 == 0 {
+            100_000
+        } else {
+            100 + ((round % 3) as u64) * 100
+        };
+        c.queue_put_batch_with_max_wait(q_deep.object_id, &payloads, wait_ms, false)
+            .unwrap();
+    }
+    let deep_put_mps = deep_total_put as f64 / t_deep_put.elapsed().as_secs_f64();
+
+    // Advance clock incrementally while draining so batches expire during consumption.
+    let mut consumed = 0usize;
+    let t_deep_drain = Instant::now();
+    let mut step = 0usize;
+    loop {
+        if step < 4 {
+            clock.advance_ms(100);
+            step += 1;
+        }
+        let got = c
+            .queue_get(q_deep.object_id, "r", q_batch as u32, 0, 0, false)
+            .unwrap();
+        if got.is_empty() {
+            break;
+        }
+        consumed += got.len();
+    }
+    let deep_drain_secs = t_deep_drain.elapsed().as_secs_f64();
+    let st_deep = c.queue_stats(q_deep.object_id).unwrap();
+    assert_eq!(st_deep.queued, 0);
+    assert_eq!(
+        consumed as u64 + st_deep.total_expired,
+        deep_total_put as u64
+    );
+    assert!(st_deep.total_expired > 0);
+    let deep_drain_total_mps = deep_total_put as f64 / deep_drain_secs;
+    let deep_drain_live_mps = consumed as f64 / deep_drain_secs;
+
+    println!(
+        "(a) no waits          SR put+get (64B, B={q_batch}): {:>10.0} msgs/s | MR put+get+ack: {:>10.0} msgs/s",
+        sr_no_wait, mr_no_wait
+    );
+    println!(
+        "(b) unexpired waits   SR put+get (64B, B={q_batch}): {:>10.0} msgs/s ({:.3}x) | MR put+get+ack: {:>10.0} msgs/s ({:.3}x)",
+        sr_unexpired_wait,
+        sr_unexpired_wait / sr_no_wait.max(1.0),
+        mr_unexpired_wait,
+        mr_unexpired_wait / mr_no_wait.max(1.0),
+    );
+    println!(
+        "(c) deep 75%-expiring put={:>10.0} msgs/s | drain(put_total)={:>10.0} msgs/s | drain(live)={:>10.0} msgs/s (live={}, expired={})",
+        deep_put_mps, deep_drain_total_mps, deep_drain_live_mps, consumed, st_deep.total_expired
+    );
+}

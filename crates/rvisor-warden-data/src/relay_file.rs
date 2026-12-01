@@ -55,7 +55,7 @@ use super::scope::{
 /// Fixed `RVDT` v1 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
 const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 1;
+const DATA_PROTO_VERSION: u16 = 2;
 /// Maximum permitted `RVDT` v1 frame payload length (16 MiB), checked before allocation.
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum queued unread reply bytes per connection before `write(2)` returns `EAGAIN`.
@@ -1996,8 +1996,9 @@ fn handle_queue_put(
     }
 
     let mut r = RvdtReader::new(payload);
-    let parsed: WireResult<(u64, Vec<&[u8]>)> = (|| {
+    let parsed: WireResult<(u64, u64, Vec<&[u8]>)> = (|| {
         let object_id = r.get_u64()?;
+        let max_wait_ms = r.get_u64()?;
         let count = r.get_checked_count(4)?;
         if count > MAX_BATCH_ITEMS {
             return Err((
@@ -2010,16 +2011,25 @@ fn handle_queue_put(
             items.push(r.get_bytes()?);
         }
         r.expect_eof()?;
-        Ok((object_id, items))
+        Ok((object_id, max_wait_ms, items))
     })();
 
-    let (object_id, items) = match parsed {
+    let (object_id, max_wait_ms, items) = match parsed {
         Ok(v) => v,
         Err((code, msg)) => {
             st.push_error_frame(hdr.opcode, hdr.stream_id, code, &msg);
             return;
         }
     };
+    if max_wait_ms != 0 {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_INVALID_ARGUMENT,
+            "max_wait_ms is not supported on worker-local shared-memory fast path",
+        );
+        return;
+    }
 
     let spec = match shared.check_and_get_object(object_id, LocalObjectKind::Queue) {
         Ok(s) => s,

@@ -21,7 +21,7 @@ use super::guardian::{DEFAULT_SAFETY_MARGIN, HeldLeaseRecord, LeaseGuardian, Lea
 /// Fixed `RVDT` v1 frame header size in bytes.
 const FRAME_HEADER_LEN: usize = 24;
 const DATA_FRAME_MAGIC: [u8; 4] = *b"RVDT";
-const DATA_PROTO_VERSION: u16 = 1;
+const DATA_PROTO_VERSION: u16 = 2;
 const MAX_DATA_FRAME_LEN: u32 = 16 * 1024 * 1024;
 /// Maximum `CreateOrOpenObject` payload buffered for inspection.
 const MAX_CREATE_PAYLOAD: usize = 64 * 1024;
@@ -306,8 +306,9 @@ const fn classify_opcode(op: u16) -> OpcodeClass {
         OP_CREATE_OR_OPEN => OpcodeClass::CreateOrOpen,
         // Ring (0x0101..=0x0104)
         0x0101..=0x0104
-        // Queue (0x0201..=0x0206, including QueueStatsV2)
-        | 0x0201..=0x0206
+        // Queue (0x0201..=0x0204, QueueStatsV2 = 0x0206)
+        | 0x0201..=0x0204
+        | 0x0206
         // Dict (0x0301..=0x0308)
         | 0x0301..=0x0308
         // Counter (0x0401..=0x0404)

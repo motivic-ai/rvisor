@@ -140,6 +140,7 @@ impl BenchDataEngine {
             }
             OP_QUEUE_PUT => {
                 let _obj_id = cur.read_u64()?;
+                let _max_wait_ms = cur.read_u64()?;
                 let count = cur.read_u32()? as usize;
                 let mut q = self.queue.lock().unwrap();
                 let first = q.next_seq;
@@ -386,7 +387,15 @@ fn build_ring_fetch_payload(obj_id: u64, from_seq: u64, max_items: u32) -> Vec<u
 }
 
 fn build_queue_put_payload(obj_id: u64, batch: usize, item_bytes: usize) -> Vec<u8> {
-    build_ring_append_payload(obj_id, batch, item_bytes)
+    let mut wb = WireBuf::with_capacity(20 + batch * (4 + item_bytes));
+    wb.put_u64(obj_id);
+    wb.put_u64(0); // max_wait_ms
+    wb.put_u32(batch as u32);
+    let item = vec![0xABu8; item_bytes];
+    for _ in 0..batch {
+        wb.put_bytes(&item);
+    }
+    wb.into_vec()
 }
 
 fn build_queue_get_payload(obj_id: u64, max_items: u32) -> Vec<u8> {
