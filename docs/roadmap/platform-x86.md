@@ -2,7 +2,7 @@
 
 Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via `[contract]` PR) and `rvisor-kernel-platform` (`LinuxHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, x86-64 vDSO, x86-64 `cpu.rs`). All local Linux measurements below ran on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`, `CPUID(7,0).ECX PKU=0 OSPKE=0`, `rustc 1.100.0`, `runsc version release-20261123.2; spec: 1.2.1`).
 
-Last updated at `main` = `12efdd44` (2026-11-30, Phase 2 x86-64 deliverables complete).
+Last updated at `main` = `e3ecc3d2` (2026-11-30, Phase 2 + `#1280`/`#1300` x86-64 ptrace co-pinning wave complete).
 
 ## State on `main`
 
@@ -12,7 +12,7 @@ Last updated at `main` = `12efdd44` (2026-11-30, Phase 2 x86-64 deliverables com
   - `LinuxHost::dirty_pages` uses `cachestat_hybrid` (`cachestat(2)` + `PAGEMAP_SCAN` `vec_len = 256` with cached `< 6.7` `pread64` fallback) on `SharedMemfd` so cross-mapped and `MADV_PAGEOUT`-swapped dirty pages are never missed, with THP (`MADV_HUGEPAGE`) and swap integration tests (`#1075`); `PrivateFile` stays on `pread64`.
   - `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`/`CLOCK_REALTIME` via `libc::clock_gettime` (host vDSO) with raw-syscall fallback (`#571`, closes `#479`; `16.3–18.0 ns` vs `112.6–136.5 ns` raw).
   - Proved by `cargo test -p rvisor-kernel-platform --lib host` and `cargo bench -p rvisor-kernel-platform --bench dirty_pages`.
-- **x86-64 `PtracePlatform` (R3, PRs #116, #146, #936 `9e5ef4924`):** Raw-cloned `rseq`-free stub, `PTRACE_SYSEMU`, `rdtscp` co-scheduling, deterministic RAII reap (including `#936` preventing `Space::destroy` vs `exit_ptrace` reap deadlock), `SEGV_MAPERR|SEGV_ACCERR`-only `Exit::Fault`, LA57-safe `#GP` test (`1 << 60`). Proved by `cargo test -p rvisor-kernel-platform --test acceptance_r3_x86_64`.
+- **x86-64 `PtracePlatform` (R3, PRs #116, #146, #936 `9e5ef4924`, #1280 `0eeca1b5`, #1300 `e53575be`):** Raw-cloned `rseq`-free stub, `PTRACE_SYSEMU`, lazy ref-counted restore-on-drop tracer/vCPU/MM co-pinning (`#1280`, `trap_cost` 3-round interleaved A/B in `#1300`: `SYS_getpid` mean `18.48 -> 8.23 µs` [`2.25×`], p99 `51.56 -> 13.90 µs` [`3.71×`], `fault+map+resume` p50 `105.13 -> 24.57 µs` [`4.28×`], 0% post-drop regression on `SeccompTrapPlatform`; `runsc_scoreboard` `8.0–8.4 µs` vs `runsc --platform=ptrace` `61.2–62.5 µs` [`~7.5×`]), deterministic RAII reap (including `#936` preventing `Space::destroy` vs `exit_ptrace` reap deadlock), `SEGV_MAPERR|SEGV_ACCERR`-only `Exit::Fault`, LA57-safe `#GP` test (`1 << 60`). Proved by `cargo test -p rvisor-kernel-platform --lib ptrace` and `--test acceptance_r3_x86_64`.
 - **x86-64 `KvmPlatform` (K1: host warden) + 2 MiB `PDE_PS` huge pages + `KVM_CAP_DIRTY_LOG_RING` + AVX/AVX2/AVX-512 XSAVE pass-through + M11 readiness tests (PRs #123, #158, #188, #346, #431, #629 `416b8f34`, #653 `bc0534dad`, #715 `1569d79b`, #1133 `612d4d8db`):**
   - Whole-region swappable memslots via `BackingRegistry`, 4-level guest PTs + `LSTAR`/`KVM_SYNC_X86_REGS` fast path, CVE-2012-0217 canonical `rip` guard, direct 2 MiB `PDE_PS` + live sub-2 MiB split/promote under `SpaceQuiesceGuard`, no-op shootdown/resync skip (`#629`), and queued `#PF` drain across `KVM_EXIT_INTR` (`#346`).
   - `KVM_CAP_DIRTY_LOG_RING` (64 KiB / 4,096-entry dirty ring) with automatic `KVM_GET_DIRTY_LOG` fallback (`#653`): 4 GiB clean pass `15.1–17.6 µs -> 0.0 µs`, 1 dirty `20.0–21.2 -> 4.2–4.6 µs` (`4.6–4.9×`), 4,096 sparse `2,332.7–4,069.4 -> 109.6–174.5 µs` (`20.6–23.3×` faster on nested AMD-V).
@@ -26,22 +26,20 @@ Last updated at `main` = `12efdd44` (2026-11-30, Phase 2 x86-64 deliverables com
   - Production syscall-site patching (`#350`) + patched-page `copy_out` write seam (`#498`).
   - Fast fork/spawn path (`#576`, `#1037`, `#1127`, closes `#706`): `/proc`-free slot-0 spawn, bounded non-blocking `DyingStubs` reap sweep, pipelined & parallel slot-0 boot with self-`BOOT_SIG`, standalone 15/16-insn vCPU seccomp filter, consolidated single `rw_shm_fd` (6→5 FDs), direct `reply_fd` `dup2`, and skipped 8 redundant `SIG_DFL` resets.
   - Per-`run()` hot-path trim (`#1177`): 64-shard `#[repr(align(128))]` `ShardedMap<K, V>`, `kick_mu` 4→2 locks + raw `*const StubProcess` under `ActiveGuard`, `vcpu.inner` 3→0 locks on steady state, and direct word-wise volatile `UserRegs` SHM handoff (`trap_cost` patched `getpid` p50 `0.28 -> 0.21 µs` [`-25%`], `systrap_mt` 8-vCPU separate-space `10.235 -> 20.206 Mtraps/s` [`1.97×`], end-to-end warden libc-shaped `getpid` `312.48 -> 236.51 ns` [`-24.3%`]).
-  - Live stub descriptor handover (`#1153`, part of `#953`, matching arm64 `#1009`): 5-FD export/import (`mm_req_fd`, `mm_rep_fd`, `rw_shm_fd`, `stub_pidfd`, `lifeline_fd`), zero-extra-thread MM-thread `FUTEX_WAIT` + `recvfrom(MSG_PEEK)` lifeline, strict 64-bit `build_mm_bpf`, `ut_unpatch_all_for_export`, adopted-stub `pidfd` liveness, 7 tests in `tests/live_stub_handover_x86_64.rs`, and `benches/live_handover.rs` (`185.7 µs` 1-vCPU / `318.4 µs` 4-vCPU cutover, `0.183% core`/100 idle spaces at `lifeline = 1000 ms`, `14 KiB` stub PSS).
+  - Live stub descriptor handover (`#1153`, closed `#953` via kernel `#1232` `8173023e` + gpu `#1190` `bbc1e2ef`, matching arm64 `#1009`): 5-FD export/import (`mm_req_fd`, `mm_rep_fd`, `rw_shm_fd`, `stub_pidfd`, `lifeline_fd`), zero-extra-thread MM-thread `FUTEX_WAIT` + `recvfrom(MSG_PEEK)` lifeline, strict 64-bit `build_mm_bpf`, `ut_unpatch_all_for_export`, adopted-stub `pidfd` liveness, 7 tests in `tests/live_stub_handover_x86_64.rs`, 4 warden integration tests in `rvisor-warden --test live_stub_handover`, and `benches/live_handover.rs` (`185.7 µs` 1-vCPU / `318.4 µs` 4-vCPU cutover, `0.183% core`/100 idle spaces at `lifeline = 1000 ms`, `14 KiB` stub PSS).
   - Proved by `acceptance_systrap_x86_64` (54/54), `live_stub_handover_x86_64` (7/7), `device_mmio` (17/17), `rvisor-warden --test acceptance_r8`, and `cargo xtask linux-test rvisor-conformance acceptance_i1`.
 - **Full XSAVE state across x86-64 signals & `xsave_signals` altstack fix (PRs #466 `e0ba402b`, #726 `ebc4fb33`):** Preserves full AVX / AVX2 / AVX-512 XSAVE state across signal delivery and `rt_sigreturn` on all three backends (`#466`, `#715`), with `AT_MINSIGSTKSZ.max(2048)` clamp (`#726`, closes `#720`).
-- **x86-64 `host_cpu_features()`, `CpuFeatures::guest_view()`, and `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` (PRs #625 `c1dc854a`, #1042 `841bde1db`):** Probes host CPUID/XCR0 features, computes guest-visible feature masks (`docs/designs/x86-64-cpu-baseline.md`; wired into `rvisor-warden/src/cpu_snapshot.rs` by kernel `#1083`), and exposes `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` for `rvisor-worker` / Machine Registry (`#1129`).
+- **x86-64 `host_cpu_features()`, `CpuFeatures::guest_view()`, and `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` (PRs #625 `c1dc854a`, #1042 `841bde1db`):** Probes host CPUID/XCR0 features, computes guest-visible feature masks (`docs/designs/x86-64-cpu-baseline.md`; wired into `rvisor-warden/src/cpu_snapshot.rs` by kernel `#1083`), and exposes `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` wired into `rvisor-worker` `Hello` / Machine Registry by control `#1186` (closing `#1129`).
 - **x86-64 ELF64 vDSO + seqlock `vvar` + warden wiring & follow-ups (K5, PRs #141, #188, #297 `a6ec20b55`, #325, #1050 `a5a18e845`):** 4 KiB ELF64 vDSO (`__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres`), shared `VvarData`/`VvarUpdater`, wired into `rvisor-warden` (`#297`, closes `#291`), with bracketed clock sampling, 500 ms minimum tracking interval, recent-interval slew clamping, and doc fixes (`#1050`, closes `#437`, `#438`, `#439`, `#444`).
 - **Post-Phase-2 3-column end-to-end scoreboards (`cfc91f48`, recorded in `BENCHMARKS.md`):** `rvisor systrap` vs `runsc --platform=systrap` (3-run medians): start-up `20.98` vs `38.74 ms` (`1.85×`), libc-shaped `getpid` `236.51` vs `432.47 ns` (`1.83×`), host PSS `6.49` vs `49.68 MiB` (`7.6×`), snapshot `11.00` vs `13.26 ms` (stw `0.19 ms`), lazy restore `2.79` vs `34.46 ms` (`12.4×`), loopback TCP 64 B RTT `13.90` vs `94.14 µs` (`6.8×`), `busybox sh -c true` `22.82` vs `35.23 ms`, 3,000-file tree `169.75` vs `380.96 ms`.
 - **Repo hygiene & cross-arch build:** Proved by `cargo xtask check` (exit 0) and `cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform --all-targets -- -D warnings` (exit 0; native arm64 runtime execution **not verified** locally, covered by `CI/Linux (arm64)`).
 
 ## Next Steps (Phase 3 / remaining items)
 
-1. **Shared `[contract]` live stub handover trait (`#953`):** Once `kernel` and `gpu` settle `MemoryManager::adopt_address_space` and warden handover orchestration on `#953`, unify arm64 (`#1009`, 6 FDs) and x86-64 (`#1153`, 5 FDs) behind a shared `[contract]` trait in `rvisor-kernel-core` if cross-arch callers need a trait abstraction.
-2. **Cross-swath integration follow-ups:**
-   - Support `control` wiring `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` (`#1042`) into `rvisor-worker` `Hello` / Machine Registry (`#1129`).
+1. **Cross-swath integration follow-ups:**
    - Support `kernel` on `#384` step 2 (storing extended XSAVE state in task tables and snapshot manifests for mid-instruction snapshots and `fork`).
-3. **Hardware-gated x86-64 milestones (`#261`):**
-   - **Second nested-Intel run (`#261`):** record full x86-64 suite output (including ptrace and systrap) in `BENCHMARKS.md`.
+2. **Hardware-gated x86-64 milestones (`#261`):**
+   - **Second nested-Intel run (`#261`):** record full x86-64 suite output (including post-`#1280` ptrace and post-`#1177` systrap) in `BENCHMARKS.md`.
    - **Bare-metal KVM run (`#261`):** settle K2 Arrangement (a) vs (b) (`docs/designs/k2-ring0-kvm.md`), bare-metal `WRPKRU` reference numbers, and whether KVM becomes the default backend on bare-metal hosts.
    - **Production K2 (warden in KVM guest ring 0):** depends on the bare-metal KVM measurement.
 
@@ -60,6 +58,7 @@ Last updated at `main` = `12efdd44` (2026-11-30, Phase 2 x86-64 deliverables com
 - **x86-64 `SeccompTrapPlatform` thread, fork, and hot-path model (PRs #323, #503, #576, #1037, #1127, #1177):** One stub thread per running vCPU cloned by Thread 0, stacked MM + vCPU filters (standalone vCPU filter on parallel slot-0 boot), consolidated single `rw_shm_fd`, fd-cached extent maps, uncached `MapSource::Device`, `/proc`-free parallel slot-0 spawn, bounded non-blocking `DyingStubs` reap sweep, no pre-warmed idle stub pool, and sharded `spaces`/`vcpus` + atomic `kick`/`vcpu.inner` fast paths + zero-copy volatile `UserRegs` SHM handoff. Settled by `fork_cost`, `trap_cost`, `systrap_mt`, and `device_map` in `BENCHMARKS.md`.
 - **Live stub descriptor handover uses zero-extra-thread MM-thread `FUTEX_WAIT` + `recvfrom(MSG_PEEK)` lifeline and 5-FD `SCM_RIGHTS` transfer (PR #1153, `live_handover` bench, #953):** Settled by `BENCHMARKS.md`: zero spawn/teardown penalty, `14 KiB` stub PSS, `0.183% core`/100 idle spaces at `lifeline = 1000 ms`, and `185.7 µs` (1 vCPU) / `318.4 µs` (4 vCPUs) live cutover.
 - **Per-thread identity for syscall-site patching is the `%gs` base, validated, with fallback to the trap path (PR #350):** Reopen if Linux grows a per-thread user-readable register.
+- **x86-64 `PtracePlatform` uses lazy, ref-counted, restore-on-drop tracer/vCPU/MM co-pinning instead of per-trap `rdtscp`/`getcpu` chasing (PRs #1280, #1300):** Settled by 3-round interleaved A/B in `BENCHMARKS.md` (`SYS_getpid` mean `18.48 -> 8.23 µs` [`2.25×`], p99 `51.56 -> 13.90 µs` [`3.71×`], `fault+map+resume` p50 `105.13 -> 24.57 µs` [`4.28×`], 0% post-drop regression on `SeccompTrapPlatform`), deleting ~146 lines of per-trap CPU probing.
 
 ### Open
 
@@ -105,14 +104,15 @@ Last updated at `main` = `12efdd44` (2026-11-30, Phase 2 x86-64 deliverables com
 
 ### Waiting on other swaths and the orchestrator
 
-- **control:** `#1129` (`x86_64_host_info()` + `x86_64_ami_cpu_caps_mask()` landed in `#1042` for `rvisor-worker` `Hello` / offline Machine Registry wiring, counterpart to arm64 `#976`/`#1053`).
-- **kernel / gpu:** `#953` (x86-64 live stub descriptor handover `#1153` and `live_handover` benchmark are done; open for `kernel` / `gpu` integration and optional shared `[contract]` trait); `#384` step 2 (storing extended XSAVE state in task tables and snapshot manifests for mid-instruction snapshots and `fork`).
+- **kernel:** `#384` step 2 (storing extended XSAVE state in task tables and snapshot manifests for mid-instruction snapshots and `fork`).
 - **orchestrator:** second nested-Intel run and bare-metal KVM host when available (`#261`).
 
 ### Answered or done recently
 
+- **Closed `#953` (live stub descriptor handover):** Landed x86-64 `#1153` (`df0d37498`) + `#1218` (`d9c5aae63`); wired directly in `rvisor-warden` over `RVHO` by kernel `#1232` (`8173023e`) and gpu `#1190` (`bbc1e2ef`).
+- **Closed `#1129` (`x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()`):** Landed `#1042` (`841bde1db`); wired into `rvisor-worker` `Hello` / Machine Registry by control `#1186`.
 - **Closed `#1161` (`[to:platform]` `BackingRegistry::dup_backing_fd` for `gpu`):** Landed `#1168` (`8c2b0bb1b`).
 - **Closed `#706` (x86-64 systrap fork/spawn cost):** Landed `#1037` (`6700b98ab`) and `#1127` (`252c8c374`).
 - **Closed `#437`, `#438`, `#439`, `#444` (vDSO `vvar` follow-ups):** Landed `#297` (`a6ec20b55`) and `#1050` (`a5a18e845`).
 - **Closed `#365`, `#581`, `#720`, `#809`:** `MapSource::Device` (`#503`), Linux < 6.13 `F_SEAL_WRITE` (`#598`), `xsave_signals` altstack (`#726`), and kernel `cpu_snapshot.rs` x86-64 wiring (`#1083`).
-- **Landed `#515` (`a00367477`), `#653` (`bc0534dad`), `#936` (`9e5ef4924`), `#1042` (`841bde1db`), `#1075` (`28e326ec8`), `#1133` (`612d4d8db`), `#1153` (`df0d37498`), and `#1177` (`c38d61e25`).**
+- **Landed `#515` (`a00367477`), `#653` (`bc0534dad`), `#936` (`9e5ef4924`), `#1042` (`841bde1db`), `#1075` (`28e326ec8`), `#1133` (`612d4d8db`), `#1153` (`df0d37498`), `#1177` (`c38d61e25`), `#1218` (`d9c5aae63`), `#1280` (`0eeca1b55`), and `#1300` (`e53575bef`).**
