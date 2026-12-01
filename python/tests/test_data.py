@@ -2029,6 +2029,26 @@ class TestDataPrimitives(unittest.TestCase):
             rl1.delete()
             rw.delete()
 
+    def test_rlock_holder_drains_a_grant_it_has_no_handle_for(self) -> None:
+        # What `Lock.acquire` tells a caller to do after an unknown outcome on an `RLock`:
+        # the grant below stands for one made by a call that raised `DataTimeoutError`.
+        rl = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+        try:
+            rl._client.lock_acquire(
+                rl.object_id, rl.holder_id, LockMode.REENTRANT, ttl_ms=5_000, wait_ms=0
+            )
+            handle = rl.acquire(timeout=0)
+            self.assertEqual(handle.reentrant_depth, 2)
+            self.assertEqual(handle.release(), 1)
+            with self.assertRaises(rvisor.LockNotHeldError):
+                handle.release()
+            self.assertEqual(rl.release(), 0)
+            other = rvisor.RLock("unknown-grant-rlk", ttl=5.0)
+            with other.acquire(timeout=0):
+                pass
+        finally:
+            rl.delete()
+
     def test_lock_acquire_wait_stays_within_its_deadline_and_tries_at_least_once(self) -> None:
         import types
         from unittest import mock

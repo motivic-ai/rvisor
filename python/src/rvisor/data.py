@@ -1712,19 +1712,19 @@ class Lock(_DataObject):
         runs out.
 
         `DataTimeoutError`: the outcome is unknown. The lock may have been granted to this
-        holder although no handle was returned. Nothing renews a grant that has no handle, so
-        on the service's clock it ends at most `ttl` after it was made; until then do not enter
-        the protected section on the strength of this call. What acquiring again does in the
-        meantime depends on the lock:
+        holder although no handle was returned; do not enter the protected section on the
+        strength of this call. Such a grant is not renewed and ends `ttl` after it was made,
+        by the clocks of the service's members, which can differ, unless this holder acquires
+        the lock again while it lasts:
 
-        - `Lock`: it is refused with `LockContendedError`, for this holder like any other,
-          until the unknown grant has ended.
-        - `RLock`: the same holder is let in again. If the unknown grant exists, the new
-          handle's `reentrant_depth` is one more than this holder's acquires account for, and
-          one `release` leaves the lock held: release until `remaining_depth` is 0. When the
-          call was nested inside a handle this holder already has, the unknown acquire is one
-          more level of that handle's grant, renewed and ending with it; `remaining_depth`
-          when the outer handle is released shows it.
+        - `Lock`: acquiring again is refused with `LockContendedError`, for this holder like
+          any other, until the unknown grant has ended.
+        - `RLock`: the same holder is let in again, one level deeper, and the grant then
+          lasts until the later of the two expiries. A handle's `release` gives up one level
+          and cannot be called twice; when `reentrant_depth` on a handle is higher than this
+          holder's own acquires account for, call `release` on the lock itself until it
+          returns 0. The same applies when the call that failed was nested inside a handle
+          this holder still has.
         """
         ttl_ms = (
             self._ttl_ms
@@ -2096,10 +2096,11 @@ class RWLock(_DataObject):
 
         `timeout`, `LockContendedError` (not acquired) and `DataTimeoutError` (outcome unknown)
         as for `Lock.acquire`. After `DataTimeoutError` a read grant may exist with no handle;
-        it keeps writers out until its `ttl` ends. Without `holder_id` every call uses a new
-        holder, so acquiring again is a separate grant. With `holder_id` the same holder is let
-        in again as for `RLock`: check `reentrant_depth`, and release until `remaining_depth`
-        is 0.
+        it keeps writers out until it ends. Without `holder_id` every call uses a new holder,
+        so acquiring again is a separate grant. With `holder_id`, acquiring again while the
+        unknown grant lasts goes one level deeper into it and extends it (or is refused while
+        a writer waits), and a handle gives up one level only: use another `holder_id`, or
+        wait for the grant to end, rather than acquire again with the same one.
         """
         return self._acquire_mode(
             LockMode.SHARED, timeout=timeout, ttl=ttl, holder_id=holder_id
