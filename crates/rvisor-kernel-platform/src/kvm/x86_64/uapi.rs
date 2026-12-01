@@ -15,6 +15,10 @@ pub(super) const KVM_GET_SUPPORTED_CPUID: c_long = 0xc008_ae05;
 
 pub(super) const KVM_SET_TSS_ADDR: c_long = 0xae47;
 pub(super) const KVM_SET_IDENTITY_MAP_ADDR: c_long = 0x4008_ae48;
+pub(super) const KVM_CREATE_IRQCHIP: c_long = 0xae60;
+pub(super) const KVM_CREATE_PIT2: c_long = 0x4040_ae77;
+
+pub(super) const KVM_PIT_SPEAKER_DUMMY: u32 = 1;
 
 pub(super) const KVM_GET_REGS: c_long = 0x8090_ae81;
 pub(super) const KVM_SET_REGS: c_long = 0x4090_ae82;
@@ -235,6 +239,13 @@ pub(super) struct KvmCpuidEntry2 {
     pub(super) padding: [u32; 3],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmPitConfig {
+    pub(super) flags: u32,
+    pub(super) pad: [u32; 15],
+}
+
 const _: () = {
     assert!(core::mem::size_of::<KvmRegs>() == 144);
     assert!(core::mem::size_of::<KvmSegment>() == 24);
@@ -245,4 +256,5 @@ const _: () = {
     assert!(core::mem::size_of::<KvmXcrs>() == 392);
     assert!(core::mem::size_of::<KvmMsrEntry>() == 16);
     assert!(core::mem::size_of::<KvmCpuidEntry2>() == 40);
+    assert!(core::mem::size_of::<KvmPitConfig>() == 64);
 };
