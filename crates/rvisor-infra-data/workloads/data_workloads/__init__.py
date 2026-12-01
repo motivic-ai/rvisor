@@ -11,5 +11,6 @@ from .workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
     WorkloadConfig,
+    WorkloadIncomplete,
     run_workload_threaded,
 )

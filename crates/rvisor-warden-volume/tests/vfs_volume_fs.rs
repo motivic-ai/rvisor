@@ -1997,11 +1997,11 @@ fn revalidate_with_open_fd_does_not_clobber_rematerialized_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 8: Vfs::link records Unsupported without corrupting existing inode mappings
+// Test 8: Vfs::link is refused with EPERM and leaves the existing inode alone
 // ---------------------------------------------------------------------------
 
 #[test]
-fn link_records_unsupported_without_corrupting_mappings() {
+fn link_is_refused_with_eperm_and_records_nothing() {
     let server = SharedMockVolumeServer::new(808);
     let blobs = MockBlobStore::new();
     let sb = SandboxVfs::new();
@@ -2023,16 +2023,24 @@ fn link_records_unsupported_without_corrupting_mappings() {
         .unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
 
-    // Calling Vfs::link triggers `on_entry_created` with the already-mapped `orig.txt` inode.
-    // VolumeFs must record `VolumeClientError::Unsupported` and preserve `orig.txt`'s mapping.
-    let _ = sb
-        .vfs
-        .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/hardlink.txt");
-    let err = handle.take_last_error();
-    assert!(
-        matches!(err, Some(VolumeClientError::Unsupported(_))),
-        "expected Unsupported error on Vfs::link, got {err:?}"
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/hardlink.txt"),
+        Err(Errno::EPERM)
     );
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/orig.txt"),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/vol/hardlink.txt")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+    let err = handle.take_last_error();
+    assert!(err.is_none(), "a refused link records nothing, got {err:?}");
 
     // Original file must remain intact and readable with its original payload.
     let rfd = sb

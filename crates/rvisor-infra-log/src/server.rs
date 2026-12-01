@@ -109,6 +109,7 @@ pub struct JobQueryStatus {
     pub exit: Option<ExitRecord>,
     pub exit_count: u64,
     pub last_snapshot: Option<Digest>,
+    pub last_snapshot_incarnation: u64,
     pub incarnation: u64,
     pub result: Option<BlobId>,
 }
@@ -418,15 +419,17 @@ impl SharedShardLog {
     pub fn query_job(&self, job_id: JobId) -> JobQueryStatus {
         let guard = self.lock_state();
         let (status, _) = snapshot_ready_status(&guard, job_id);
-        let (create_request, last_snapshot, incarnation, result) = match guard.log.job(job_id) {
-            Some(e) => (
-                Some(e.create_request),
-                e.last_snapshot,
-                e.incarnation,
-                e.result,
-            ),
-            None => (None, None, 0, None),
-        };
+        let (create_request, last_snapshot, last_snapshot_incarnation, incarnation, result) =
+            match guard.log.job(job_id) {
+                Some(e) => (
+                    Some(e.create_request),
+                    e.last_snapshot,
+                    e.last_snapshot_incarnation,
+                    e.incarnation,
+                    e.result,
+                ),
+                None => (None, None, 0, 0, None),
+            };
         JobQueryStatus {
             found: status.found,
             job_id: status.job_id,
@@ -440,6 +443,7 @@ impl SharedShardLog {
             exit: status.exit,
             exit_count: status.exit_count,
             last_snapshot,
+            last_snapshot_incarnation,
             incarnation,
             result,
         }
@@ -653,6 +657,7 @@ impl SharedShardLog {
                     exit: st.exit,
                     exit_count: st.exit_count,
                     last_snapshot: st.last_snapshot,
+                    last_snapshot_incarnation: st.last_snapshot_incarnation,
                     incarnation: st.incarnation,
                     result: st.result,
                 }
@@ -1553,6 +1558,7 @@ impl LogClient {
                 exit,
                 exit_count,
                 last_snapshot,
+                last_snapshot_incarnation,
                 incarnation,
                 result,
             } => Ok(JobQueryStatus {
@@ -1568,6 +1574,7 @@ impl LogClient {
                 exit,
                 exit_count,
                 last_snapshot,
+                last_snapshot_incarnation,
                 incarnation,
                 result,
             }),

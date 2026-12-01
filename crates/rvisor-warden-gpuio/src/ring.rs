@@ -75,6 +75,16 @@ fn spin_policy() -> SpinPolicy {
     *POLICY.get_or_init(|| {
         let spin_ns = std::env::var("RVISOR_GPUIO_SPIN_NS").ok();
         let spin_iters = std::env::var("RVISOR_GPUIO_SPIN").ok();
+        if let Some(v) = spin_ns.as_deref().filter(|v| !v.is_empty())
+            && v.parse::<u64>().is_err()
+        {
+            eprintln!("rvisor-warden-gpuio: ignoring invalid RVISOR_GPUIO_SPIN_NS={v:?}");
+        }
+        if let Some(v) = spin_iters.as_deref().filter(|v| !v.is_empty())
+            && v.parse::<u32>().is_err()
+        {
+            eprintln!("rvisor-warden-gpuio: ignoring invalid RVISOR_GPUIO_SPIN={v:?}");
+        }
         parse_spin_policy(spin_ns.as_deref(), spin_iters.as_deref())
     })
 }
@@ -519,12 +529,13 @@ impl IoctlRing {
 
         // 5. Short adaptive spin before entering `FUTEX_WAIT`.
         let mut done = false;
-        spin_until(policy, || {
-            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
+        spin_until(policy, || match slot.state.load(Ordering::Acquire) {
+            SLOT_DONE => {
                 done = true;
-                return true;
+                true
             }
-            self.is_revoked_client()
+            SLOT_CANCELLED => true,
+            _ => self.is_revoked_client(),
         });
         if done {
             return Self::consume_completion(hdr, slot, slot_mask);
@@ -980,6 +991,17 @@ mod tests {
         }
     }
 
+    fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !pred() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
+    }
+
     #[test]
     fn parse_spin_policy_precedence_and_defaults() {
         assert_eq!(
@@ -1005,6 +1027,14 @@ mod tests {
         assert_eq!(
             parse_spin_policy(Some("not-a-number"), Some("512")),
             SpinPolicy::Iters(512)
+        );
+        assert_eq!(
+            parse_spin_policy(None, Some("not-a-number")),
+            SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
+        );
+        assert_eq!(
+            parse_spin_policy(Some("50us"), Some("bad")),
+            SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
         );
     }
 
@@ -1043,6 +1073,7 @@ mod tests {
     #[test]
     fn time_spin_honours_deadline_before_futex_wait() {
         let budget = Duration::from_millis(20);
+        let limit = Duration::from_secs(2);
         let policy = SpinPolicy::Time(budget);
 
         let server_ring = Arc::new(IoctlRing::create().unwrap());
@@ -1053,15 +1084,19 @@ mod tests {
         let sleeper = thread::spawn(move || {
             sr.wait_for_work_with_policy(|| w.load(Ordering::SeqCst), policy);
         });
-        while server_ring.header().server_sleepers.load(Ordering::SeqCst) == 0 {
-            thread::yield_now();
-        }
+        let entered = wait_until(limit, || {
+            server_ring.header().server_sleepers.load(Ordering::SeqCst) != 0
+        });
         let worker_spun = t0.elapsed();
         wake.store(true, Ordering::SeqCst);
         server_ring.wake_one_worker();
         sleeper.join().unwrap();
         assert!(
-            worker_spun >= budget && worker_spun < Duration::from_secs(2),
+            entered,
+            "worker did not enter futex wait within {limit:?} for budget {budget:?}"
+        );
+        assert!(
+            worker_spun >= budget && worker_spun < limit,
             "worker entered futex after {worker_spun:?} for budget {budget:?}"
         );
 
@@ -1077,15 +1112,20 @@ mod tests {
             )
         });
         let slot = &server_ring.header().slots[0];
-        while slot.done_futex.load(Ordering::SeqCst) != WAIT_SLEEPING {
-            thread::yield_now();
-        }
+        let entered = wait_until(limit, || {
+            slot.done_futex.load(Ordering::SeqCst) == WAIT_SLEEPING
+        });
         let client_spun = t1.elapsed();
+        if !entered {
+            server_ring.revoke();
+            let _ = submitter.join();
+            panic!("client did not enter futex wait within {limit:?} for budget {budget:?}");
+        }
         let job = server_ring.try_claim().expect("job waiting");
         job.complete(Ok(IoctlResult { ret: 99 }));
         assert_eq!(submitter.join().unwrap().unwrap().ret, 99);
         assert!(
-            client_spun >= budget && client_spun < Duration::from_secs(2),
+            client_spun >= budget && client_spun < limit,
             "client entered futex after {client_spun:?} for budget {budget:?}"
         );
     }
@@ -1181,6 +1221,84 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "revoke waited {elapsed:?} instead of cancelling during spin"
+        );
+    }
+
+    #[test]
+    fn slot_cancelled_during_time_spin_returns_immediately() {
+        let server_ring = Arc::new(IoctlRing::create().unwrap());
+        let dup = sys::dup_cloexec(server_ring.fd().as_raw_fd()).unwrap();
+        let client_ring = Arc::new(IoctlRing::from_fd(dup).unwrap());
+        let long_budget = SpinPolicy::Time(Duration::from_secs(5));
+
+        let cr = Arc::clone(&client_ring);
+        let submitter = thread::spawn(move || {
+            cr.submit_and_wait_with_policy(
+                IoctlJobRequest::plain(BrokerFd(5), 1, 0, 0),
+                || true,
+                long_budget,
+            )
+        });
+
+        let limit = Duration::from_secs(2);
+        let submitted = wait_until(limit, || {
+            server_ring.header().submit_seq.load(Ordering::SeqCst) != 0
+        });
+        if !submitted {
+            server_ring.revoke();
+            let _ = submitter.join();
+            panic!("submitter did not publish submission within {limit:?}");
+        }
+
+        let slot = &server_ring.header().slots[0];
+        let t0 = Instant::now();
+        slot.state.store(SLOT_CANCELLED, Ordering::SeqCst);
+        slot.done_futex.store(WAIT_REVOKED, Ordering::SeqCst);
+        sys::futex_wake(&slot.done_futex, i32::MAX);
+        let res = submitter.join().unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(res.unwrap_err(), BrokerError::NotActive);
+        assert!(
+            elapsed < limit,
+            "cancelled slot waited {elapsed:?} instead of returning during spin"
+        );
+    }
+
+    #[test]
+    fn worker_revoke_during_time_spin_returns_immediately() {
+        let server_ring = Arc::new(IoctlRing::create().unwrap());
+        let long_budget = SpinPolicy::Time(Duration::from_secs(5));
+        let entered = Arc::new(AtomicBool::new(false));
+
+        let sr = Arc::clone(&server_ring);
+        let e = Arc::clone(&entered);
+        let worker = thread::spawn(move || {
+            sr.wait_for_work_with_policy(
+                || {
+                    e.store(true, Ordering::Release);
+                    false
+                },
+                long_budget,
+            );
+        });
+
+        let limit = Duration::from_secs(2);
+        let started = wait_until(limit, || entered.load(Ordering::Acquire));
+        if !started {
+            server_ring.revoke();
+            let _ = worker.join();
+            panic!("worker did not enter spin within {limit:?}");
+        }
+
+        let t0 = Instant::now();
+        server_ring.revoke();
+        worker.join().unwrap();
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < limit,
+            "worker revoke waited {elapsed:?} instead of returning during spin"
         );
     }
 }

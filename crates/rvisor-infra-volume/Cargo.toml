@@ -30,3 +30,7 @@ workspace = true
 [[bench]]
 name = "extent_compaction"
 harness = false
+
+[[bench]]
+name = "volume_saturation"
+harness = false
