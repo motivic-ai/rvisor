@@ -126,7 +126,7 @@ mod linux_x86_64 {
     use rvisor_ring::NicFrameMeta as RingNicMeta;
     use rvisor_worker_switch::{
         AliasDirectory, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
-        InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock,
+        InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
         MockUpstreamResolver, MonotonicClock, NicPort, RateLimits, SandboxRegistration,
         SharedMemNicPort, ShmNicError, Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver,
         WardenNicDriver, WardenNicPumpConfig, WardenShmNicPump,
@@ -3647,7 +3647,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             worker_addr: switch.local_tunnel_addr(),
             region_id,
             epoch: PlacementEpoch(1),
+            tenant_id,
             network_id,
+            mesh_ids: MeshSet::EMPTY,
         });
         edge_dir.set_location(
             job_id,
@@ -5517,7 +5519,9 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
                 worker_addr: switch.local_tunnel_addr(),
                 region_id: MH_REGION,
                 epoch: PlacementEpoch(epoch),
+                tenant_id: MH_TENANT_ID,
                 network_id: MH_NETWORK_ID,
+                mesh_ids: MeshSet::EMPTY,
             });
 
             let guest_ident = SandboxNetworkIdentity::new_default(NetJobId::new(

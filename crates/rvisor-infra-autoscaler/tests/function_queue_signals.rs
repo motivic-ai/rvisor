@@ -135,6 +135,7 @@ fn pool_load_from_queue_stats_maps_fields() {
         total_redelivered: 2,
         single_reader: false,
         oldest_queued_age: Some(Duration::from_millis(250)),
+        total_expired: 0,
     };
     assert_eq!(
         PoolLoad::from_queue_stats(&resp),

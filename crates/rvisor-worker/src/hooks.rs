@@ -136,6 +136,7 @@ fn extract_validated_spec_id(item: &SpawnItem) -> Result<Option<BlobId>, Refusal
     let spec_id = match item.source {
         SpawnSource::ColdBoot { spec } | SpawnSource::Bare { spec } => spec,
         SpawnSource::Manifest { spec, .. } => spec,
+        SpawnSource::ImageBuild { .. } => return Ok(None),
     };
     if spec_id.is_zero() {
         return Ok(None);
@@ -1897,7 +1898,7 @@ mod tests {
         assert!(!is_image_build_spec_envelope(b"BAD!garbage-envelope-bytes"));
 
         // 5. BlobSpecValidator rejects RVBS on ColdBoot and non-zero Manifest spec,
-        //    accepts ColdBootSpec, absent spec, and zero Manifest spec.
+        //    accepts ImageBuild, ColdBootSpec, absent spec, and zero Manifest spec.
         let store = Arc::new(MemoryStore::new());
         let (rvbs_id, _) = store.put_index(&rvbs_env).expect("store rvbs");
         let (cold_id, _) = store
@@ -1948,6 +1949,10 @@ mod tests {
         );
         assert_eq!(
             validator.validate_spawn(&mk_item(SpawnSource::ColdBoot { spec: missing_id })),
+            Ok(())
+        );
+        assert_eq!(
+            validator.validate_spawn(&mk_item(SpawnSource::ImageBuild { spec: rvbs_id })),
             Ok(())
         );
     }

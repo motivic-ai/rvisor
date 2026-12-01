@@ -982,19 +982,19 @@ fn print_gpu_usage() {
          Options:\n\
          \x20 --iters <n>                 Measured runs per workload/column (default: 3, must be >= 1)\n\
          \x20 --warmup <n>                Unmeasured warm-up runs per workload/column (default: 1)\n\
-         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch\n\
+         \x20 --workloads <csv>           Comma-separated workloads: nvidia-smi,cuda_plain,cuda_uvm,torch,ckpt_cycle\n\
          \x20 --runsc-bin <path>          Path to runsc binary (auto-detected from PATH)\n\
          \x20 --runsc-platform <name>     runsc --platform value (default: systrap)\n\
          \x20 --skip-runsc                Skip runsc --nvproxy column\n\
          \x20 --warden-bin <path>         Path to rvisor-warden binary (default: sibling of current exe)\n\
          \x20 --broker-bin <path>         Path to rvisor-warden-gpuio binary (default: sibling of current exe)\n\
          \x20 --rvisor-platform <name>    rvisor-warden --platform value (default: systrap on x86_64, ptrace on arm64)\n\
-         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir)\n\
+         \x20 --image <blob-id>           RVIM image blob ID hex (requires --blob-dir; assembled automatically if omitted)\n\
          \x20 --blob-dir <dir>            Blob directory for --image\n\
          \x20 --rootfs <dir>              Rootfs directory for rvisor-warden --rootfs\n\
-         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer (requires #1109+ warden)\n\
-         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: none; requires #1109+ warden)\n\
-         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: none; requires #1109+ warden)\n\
+         \x20 --driver-layer <dir>        Host NVIDIA userspace layer for --nvidia-driver-layer\n\
+         \x20 --guest-uuid <uuid|none>    Virtual GPU UUID inside sandbox via guest-uuid= (default: GPU-11111111-2222-3333-4444-555555555555)\n\
+         \x20 --guest-pci <addr|none>     Virtual PCI bus address dddd:bb:ss.f via guest-pci= (default: 0000:00:00.0)\n\
          \x20 --torch-python <path>       Python with CUDA-enabled PyTorch (or TORCH_PYTHON env)\n\
          \x20 --cold                      Do not hold /dev/nvidia0 open during the run\n\
          \x20 --require-gpu               Exit non-zero if no /dev/nvidiactl or nvidia module is present\n\
@@ -1540,8 +1540,14 @@ mod tests {
         };
         assert_eq!(config.iters, 3);
         assert_eq!(config.warmup, 1);
-        assert!(config.guest_uuid.is_none());
-        assert!(config.guest_pci.is_none());
+        assert_eq!(
+            config.guest_uuid.as_deref(),
+            Some(rvisor_bench::gpu::DEFAULT_GUEST_UUID)
+        );
+        assert_eq!(
+            config.guest_pci.as_deref(),
+            Some(rvisor_bench::gpu::DEFAULT_GUEST_PCI)
+        );
         assert!(!config.self_test);
         assert!(!json);
         assert!(save.is_none());

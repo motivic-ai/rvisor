@@ -1,10 +1,6 @@
 //! Platform backends (`ptrace`, `seccomp-trap`, `kvm`) and Linux/portable
 //! [`rvisor_kernel_core::Host`] implementations.
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
 pub mod cpu;
 pub mod host;
 pub mod kvm;
@@ -23,14 +19,10 @@ pub use systrap::SeccompTrapConfig;
 #[cfg(target_os = "linux")]
 pub use host::{ExportedRegion, LinuxHost};
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
 pub use cpu::{
     Arm64HostInfo, X86_64HostInfo, arm64_ami_cpu_caps_mask, decode_clflush_line_bytes,
     decode_ctr_dminline_bytes, decode_ctr_iminline_bytes, decode_dczid_block_bytes,
-    x86_64_ami_cpu_caps_mask,
+    x86_64_ami_cpu_caps_mask, x86_64_microarch_level,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use cpu::{arm64_host_info, guest_pac_keys_disabled, host_cpu_features};
@@ -43,6 +35,14 @@ pub use cpu::{host_cpu_features, x86_64_host_info};
 ))]
 pub use ptrace::PtracePlatform;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use kvm::{GuestRam, Kicker, Kvm, Machine, MachineArch, SystemEvent, VcpuFd, Vm, VmExit};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use kvm::x86_64::{X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use kvm::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
 #[cfg(all(

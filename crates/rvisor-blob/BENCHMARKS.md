@@ -373,3 +373,265 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 1. **`rotary-sha256` (`neon-sha2-x4`) delivers exactly 2.0× `sha2` on Graviton3:** Single-threaded throughput hits **`2.65 GiB/s`** at `64 KiB` leaves (vs `1.33 GiB/s` for `sha2 0.11`) and scales linearly across all 4 vCPUs to **`10.56 GiB/s`** (vs `5.31 GiB/s` for `sha2 0.11`).
 2. **`DEFAULT_FETCH_UNIT = 256 KiB` (4 × 64 KiB leaves) directly unlocks the 4-lane `neon-sha2-x4` cliff on `arm64`:** Verify + sparse `pwrite` jumps from `1.03–1.04 GiB/s` at `64–128 KiB` (1–2 leaves) to **`1.78 GiB/s`** (`137.06 µs` per 256 KiB unit) at `256 KiB` (4 leaves) and plateaus at `1.76–1.79 GiB/s` for `512–1024 KiB`.
 3. **`DEFAULT_BLOB_CAP = 8 MiB` & `RVFB` LZ4 adaptive raw fallback hold on `arm64`:** `LocalDirStore::put_data` plateaus at `1.60 GiB/s` at `8 MiB`, and incompressible `64 KiB` leaves decode at `47.40 µs` (`Codec::Lz4` raw fallback) vs `47.41 µs` (`Codec::None`).
+
+---
+
+## Same-Run Per-Leaf Codec Candidate Comparison (`bench_leaf_codec_candidates`, Issue `#1362`)
+
+Same-run single-threaded comparison of independently compressed leaves (matching `RVFB`'s raw passthrough rule: store compressed only when strictly smaller than raw) across `none`, `lz4` (`lz4_flex` raw block), `snappy` (`snap` raw), and `zstd` (`zstd::bulk` with reused compressor/decompressor contexts at levels `-5`, `1`, and `3`).
+
+- **Corpora:** `incompress_rnd`, `zero_pages`, `text_like`, and 80% of `guest_mem_mix` (45% zero pages, 25% structured rows, 10% pseudo-random) are generated in-process; `real_elf_bins` (ELF binaries from `/usr/bin`) and the ELF 20% of `guest_mem_mix` (`/usr/bin/git` or `/bin/bash`) read host files and vary by host, distribution, and architecture, so their ratios are comparable only within a run. Every corpus is copied into freshly faulted private pages before timing, and each `(leaf_size, corpus, codec)` cell faults its output and scratch buffers with non-zero bytes and runs one untimed warm-up encode and decode pass (with full round-trip verification) before the 5 timed repeats.
+- **What the table measures:** `ratio = raw bytes / stored payload bytes` is payload-only and excludes `RVFB`'s 52 B/leaf overhead (`32 B` SHA-256 leaf digest + `20 B` `FrameEntry`, plus the `32 B` container header); that overhead is negligible on typical corpora at `64 KiB` but inflates `zero_pages` ratios relative to a full `RVFB` blob. Timing is codec-only in reused buffers (no `RVFB` framing, per-leaf allocations, or SHA-256 leaf verification); an end-to-end `RVFB` reader also pays `RVFB`'s SHA-256 leaf verification, which bounds read throughput and narrows the decode gap between codecs.
+
+### Command
+
+```sh
+cargo test --release -p rvisor-blob --test format_bench -- --ignored --nocapture --test-threads=1 bench_leaf_codec_candidates
+```
+
+Benchmark source: [`tests/format_bench.rs`](tests/format_bench.rs).
+
+### Environment
+
+- **Commit:** `c64a70ae2b5c4a72f460e81cfa27127784160aa6`
+- **Build profile:** `--release` (optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs, 96 cores / 2 threads per core), 371 GiB RAM, shared cloud VM (KVM)
+- **OS / Kernel:** Ubuntu 24.04 (`x86_64`), Linux `7.0.0-1017-aws`
+- **Runs:** two back-to-back invocations at the same commit (both exited `0`; `uptime` load average `3.53, 4.44, 5.66` before Run 1 and `3.45, 4.33, 5.58` before Run 2)
+
+### Verbatim Raw Output — Run 1
+
+```text
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running tests/format_bench.rs (target/release/build/rvisor-blob/0a89baa40a87890c/out/format_bench-0a89baa40a87890c)
+
+running 1 test
+test bench_leaf_codec_candidates ... 
+=== 5. LEAF CODEC CANDIDATES (mode=release, bench_size=32 MiB, repeats=5) ===
+ratio = raw bytes / stored payload bytes (excludes RVFB's 52 B/leaf overhead: 32 B digest + 20 B frame entry)
+timing = codec only, reused buffers (no RVFB framing, per-leaf allocation or SHA-256 leaf verification)
+external corpus (RVISOR_CODEC_CORPUS_DIR): unset (skipped)
+
+--- Leaf size: 16 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.68 |  10.10 -  13.76 |       13.64 |  13.58 -  13.75
+guest_mem_mix  | lz4      |      3.52x |        1.80 |   1.78 -   1.80 |        5.44 |   5.43 -   5.46
+guest_mem_mix  | snappy   |      3.32x |        1.88 |   1.87 -   1.88 |        2.43 |   2.43 -   2.44
+guest_mem_mix  | zstd(-5) |      3.30x |        1.69 |   1.68 -   1.69 |        4.49 |   4.47 -   4.52
+guest_mem_mix  | zstd(1)  |      4.21x |        0.91 |   0.76 -   0.92 |        2.00 |   1.99 -   2.01
+guest_mem_mix  | zstd(3)  |      4.26x |        0.73 |   0.73 -   0.73 |        2.52 |   2.51 -   2.53
+real_elf_bins  | none     |      1.00x |       13.55 |   9.79 -  13.79 |       13.70 |  13.49 -  13.76
+real_elf_bins  | lz4      |      1.62x |        0.53 |   0.53 -   0.53 |        2.78 |   2.77 -   2.79
+real_elf_bins  | snappy   |      1.62x |        0.56 |   0.56 -   0.56 |        1.50 |   1.49 -   1.50
+real_elf_bins  | zstd(-5) |      1.50x |        0.62 |   0.62 -   0.62 |        1.80 |   1.79 -   1.81
+real_elf_bins  | zstd(1)  |      2.08x |        0.35 |   0.35 -   0.35 |        0.87 |   0.87 -   0.87
+real_elf_bins  | zstd(3)  |      2.14x |        0.26 |   0.26 -   0.26 |        0.83 |   0.82 -   0.83
+incompress_rnd | none     |      1.00x |       13.50 |   9.60 -  13.73 |       13.66 |  13.61 -  13.68
+incompress_rnd | lz4      |      1.00x |        6.57 |   6.28 -   6.64 |       13.68 |  13.45 -  13.77
+incompress_rnd | snappy   |      1.00x |        7.42 |   7.28 -   7.47 |       13.68 |  13.64 -  13.70
+incompress_rnd | zstd(-5) |      1.00x |        4.99 |   4.81 -   5.03 |       13.68 |  13.54 -  13.79
+incompress_rnd | zstd(1)  |      1.00x |        1.85 |   1.82 -   1.87 |       13.68 |  13.56 -  13.76
+incompress_rnd | zstd(3)  |      1.00x |        1.60 |   1.58 -   1.60 |       13.68 |  13.12 -  13.69
+zero_pages     | none     |      1.00x |       13.48 |   9.85 -  13.76 |       13.66 |  13.55 -  13.76
+zero_pages     | lz4      |    215.58x |       16.35 |  14.35 -  16.75 |        6.26 |   6.19 -   6.27
+zero_pages     | snappy   |     21.20x |       12.12 |  11.30 -  12.18 |        2.04 |   2.04 -   2.05
+zero_pages     | zstd(-5) |    712.35x |        9.14 |   8.71 -   9.15 |       12.07 |  11.10 -  12.24
+zero_pages     | zstd(1)  |    862.32x |        8.95 |   8.91 -   9.05 |       11.92 |  11.16 -  12.02
+zero_pages     | zstd(3)  |    862.32x |        9.07 |   8.96 -   9.17 |       12.15 |  11.97 -  12.31
+text_like      | none     |      1.00x |       13.54 |   9.83 -  13.73 |       13.65 |  13.58 -  13.66
+text_like      | lz4      |      3.53x |        1.03 |   1.03 -   1.04 |        3.61 |   3.60 -   3.62
+text_like      | snappy   |      3.60x |        1.00 |   1.00 -   1.00 |        2.46 |   2.46 -   2.46
+text_like      | zstd(-5) |      3.53x |        0.79 |   0.79 -   0.79 |        1.90 |   1.89 -   1.90
+text_like      | zstd(1)  |      5.76x |        0.62 |   0.62 -   0.62 |        1.40 |   1.39 -   1.41
+text_like      | zstd(3)  |      5.67x |        0.53 |   0.53 -   0.53 |        1.37 |   1.37 -   1.38
+
+--- Leaf size: 64 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.68 |   9.80 -  13.72 |       13.70 |  13.58 -  13.75
+guest_mem_mix  | lz4      |      3.51x |        2.07 |   2.04 -   2.08 |        5.39 |   5.34 -   5.42
+guest_mem_mix  | snappy   |      3.35x |        1.83 |   1.83 -   1.84 |        2.45 |   2.45 -   2.46
+guest_mem_mix  | zstd(-5) |      3.32x |        1.81 |   1.80 -   1.81 |        4.55 |   4.52 -   4.59
+guest_mem_mix  | zstd(1)  |      4.13x |        1.10 |   1.09 -   1.10 |        2.17 |   2.17 -   2.18
+guest_mem_mix  | zstd(3)  |      4.23x |        0.88 |   0.87 -   0.88 |        2.09 |   2.09 -   2.11
+real_elf_bins  | none     |      1.00x |       13.65 |   9.80 -  13.78 |       13.69 |  13.64 -  13.77
+real_elf_bins  | lz4      |      1.66x |        0.62 |   0.62 -   0.62 |        2.98 |   2.98 -   2.99
+real_elf_bins  | snappy   |      1.67x |        0.52 |   0.52 -   0.52 |        1.42 |   1.42 -   1.42
+real_elf_bins  | zstd(-5) |      1.56x |        0.66 |   0.66 -   0.66 |        1.88 |   1.87 -   1.89
+real_elf_bins  | zstd(1)  |      2.09x |        0.44 |   0.44 -   0.44 |        1.03 |   1.02 -   1.03
+real_elf_bins  | zstd(3)  |      2.20x |        0.31 |   0.31 -   0.31 |        1.00 |   1.00 -   1.00
+incompress_rnd | none     |      1.00x |       13.68 |   9.75 -  13.72 |       13.73 |  13.58 -  13.79
+incompress_rnd | lz4      |      1.00x |        8.25 |   7.99 -   8.27 |       13.77 |  13.60 -  13.78
+incompress_rnd | snappy   |      1.00x |       10.48 |  10.35 -  10.53 |       13.70 |  13.58 -  13.78
+incompress_rnd | zstd(-5) |      1.00x |        6.15 |   6.06 -   6.19 |       13.71 |  13.60 -  13.79
+incompress_rnd | zstd(1)  |      1.00x |        4.80 |   4.75 -   4.83 |       13.71 |  13.63 -  13.79
+incompress_rnd | zstd(3)  |      1.00x |        3.97 |   3.91 -   3.98 |       13.69 |  13.58 -  13.78
+zero_pages     | none     |      1.00x |       13.65 |   9.91 -  13.80 |       13.70 |  13.61 -  13.76
+zero_pages     | lz4      |    244.54x |       16.34 |  14.70 -  16.83 |        6.27 |   6.23 -   6.27
+zero_pages     | snappy   |     21.30x |       14.22 |  13.87 -  14.37 |        2.06 |   2.05 -   2.06
+zero_pages     | zstd(-5) |   2730.67x |       13.75 |  13.26 -  13.92 |       13.30 |  12.93 -  13.45
+zero_pages     | zstd(1)  |   3276.80x |       13.77 |  13.45 -  13.88 |       13.36 |  12.50 -  13.47
+zero_pages     | zstd(3)  |   3276.80x |       13.75 |  13.63 -  13.82 |       13.19 |  12.90 -  13.71
+text_like      | none     |      1.00x |       13.62 |   9.93 -  13.80 |       13.72 |  13.62 -  13.78
+text_like      | lz4      |      4.00x |        1.04 |   1.04 -   1.04 |        4.19 |   4.17 -   4.19
+text_like      | snappy   |      3.93x |        1.00 |   1.00 -   1.00 |        2.44 |   2.44 -   2.45
+text_like      | zstd(-5) |      3.84x |        0.90 |   0.90 -   0.91 |        1.97 |   1.97 -   1.98
+text_like      | zstd(1)  |      6.45x |        0.75 |   0.75 -   0.75 |        1.71 |   1.70 -   1.71
+text_like      | zstd(3)  |      6.26x |        0.61 |   0.61 -   0.61 |        1.70 |   1.69 -   1.71
+
+--- Leaf size: 256 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.61 |   9.78 -  13.80 |       13.72 |  13.61 -  13.79
+guest_mem_mix  | lz4      |      3.52x |        1.38 |   1.38 -   1.39 |        5.46 |   5.21 -   5.50
+guest_mem_mix  | snappy   |      3.35x |        1.82 |   1.82 -   1.83 |        2.45 |   2.44 -   2.45
+guest_mem_mix  | zstd(-5) |      3.49x |        1.84 |   1.83 -   1.85 |        4.60 |   4.54 -   4.64
+guest_mem_mix  | zstd(1)  |      4.23x |        1.18 |   1.17 -   1.18 |        2.30 |   2.29 -   2.31
+guest_mem_mix  | zstd(3)  |      4.37x |        0.77 |   0.77 -   0.77 |        2.41 |   2.40 -   2.42
+real_elf_bins  | none     |      1.00x |       13.72 |   9.88 -  13.83 |       13.74 |  13.69 -  13.78
+real_elf_bins  | lz4      |      1.68x |        0.61 |   0.60 -   0.61 |        3.00 |   2.99 -   3.00
+real_elf_bins  | snappy   |      1.67x |        0.52 |   0.52 -   0.52 |        1.42 |   1.42 -   1.42
+real_elf_bins  | zstd(-5) |      1.63x |        0.62 |   0.62 -   0.62 |        1.88 |   1.87 -   1.90
+real_elf_bins  | zstd(1)  |      2.17x |        0.44 |   0.43 -   0.44 |        1.10 |   1.09 -   1.10
+real_elf_bins  | zstd(3)  |      2.32x |        0.26 |   0.26 -   0.26 |        1.00 |   0.93 -   1.00
+incompress_rnd | none     |      1.00x |       13.62 |   9.78 -  13.80 |       13.70 |  13.69 -  13.80
+incompress_rnd | lz4      |      1.00x |        8.34 |   8.16 -   8.40 |       13.72 |  13.60 -  13.79
+incompress_rnd | snappy   |      1.00x |       10.59 |  10.43 -  10.69 |       13.71 |  13.59 -  13.79
+incompress_rnd | zstd(-5) |      1.00x |        6.63 |   6.54 -   6.69 |       13.72 |  13.60 -  13.80
+incompress_rnd | zstd(1)  |      1.00x |        5.72 |   5.66 -   5.77 |       13.77 |  13.61 -  13.79
+incompress_rnd | zstd(3)  |      1.00x |        4.68 |   4.64 -   4.73 |       13.65 |  13.64 -  13.72
+zero_pages     | none     |      1.00x |       13.59 |   9.81 -  13.82 |       13.74 |  13.61 -  13.80
+zero_pages     | lz4      |    252.30x |       17.31 |  15.11 -  17.65 |        6.29 |   6.25 -   6.29
+zero_pages     | snappy   |     21.31x |       14.23 |  13.93 -  14.42 |        2.06 |   2.05 -   2.06
+zero_pages     | zstd(-5) |   8738.13x |       11.72 |  11.35 -  11.99 |       18.20 |  18.01 -  18.64
+zero_pages     | zstd(1)  |  10082.46x |       11.77 |  11.55 -  11.90 |       18.44 |  18.15 -  18.76
+zero_pages     | zstd(3)  |  10082.46x |        8.87 |   8.75 -   8.91 |       18.22 |  15.04 -  18.72
+text_like      | none     |      1.00x |       13.62 |   9.94 -  13.76 |       13.72 |  13.64 -  13.79
+text_like      | lz4      |      4.09x |        0.89 |   0.89 -   0.89 |        4.10 |   4.08 -   4.11
+text_like      | snappy   |      3.93x |        1.00 |   1.00 -   1.00 |        2.45 |   2.44 -   2.45
+text_like      | zstd(-5) |      3.96x |        0.92 |   0.91 -   0.92 |        2.07 |   2.06 -   2.07
+text_like      | zstd(1)  |      6.59x |        0.74 |   0.74 -   0.74 |        1.83 |   1.83 -   1.84
+text_like      | zstd(3)  |      6.28x |        0.56 |   0.56 -   0.56 |        1.86 |   1.85 -   1.88
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 20.85s
+```
+
+### Verbatim Raw Output — Run 2
+
+```text
+    Finished `release` profile [optimized] target(s) in 0.04s
+
+running 1 test
+test bench_leaf_codec_candidates ... 
+=== 5. LEAF CODEC CANDIDATES (mode=release, bench_size=32 MiB, repeats=5) ===
+ratio = raw bytes / stored payload bytes (excludes RVFB's 52 B/leaf overhead: 32 B digest + 20 B frame entry)
+timing = codec only, reused buffers (no RVFB framing, per-leaf allocation or SHA-256 leaf verification)
+     Running tests/format_bench.rs (target/release/build/rvisor-blob/0a89baa40a87890c/out/format_bench-0a89baa40a87890c)
+external corpus (RVISOR_CODEC_CORPUS_DIR): unset (skipped)
+
+--- Leaf size: 16 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.71 |  10.52 -  13.81 |       13.70 |  13.55 -  13.80
+guest_mem_mix  | lz4      |      3.52x |        1.82 |   1.77 -   1.82 |        5.42 |   5.40 -   5.46
+guest_mem_mix  | snappy   |      3.32x |        1.88 |   1.86 -   1.88 |        2.43 |   2.42 -   2.44
+guest_mem_mix  | zstd(-5) |      3.30x |        1.68 |   1.67 -   1.68 |        4.49 |   4.45 -   4.50
+guest_mem_mix  | zstd(1)  |      4.21x |        0.91 |   0.75 -   0.91 |        1.99 |   1.98 -   2.00
+guest_mem_mix  | zstd(3)  |      4.26x |        0.73 |   0.72 -   0.73 |        2.52 |   2.47 -   2.53
+real_elf_bins  | none     |      1.00x |       13.72 |  10.37 -  13.81 |       13.76 |  13.70 -  13.77
+real_elf_bins  | lz4      |      1.62x |        0.53 |   0.53 -   0.53 |        2.78 |   2.77 -   2.78
+real_elf_bins  | snappy   |      1.62x |        0.56 |   0.56 -   0.56 |        1.50 |   1.49 -   1.50
+real_elf_bins  | zstd(-5) |      1.50x |        0.62 |   0.62 -   0.62 |        1.80 |   1.79 -   1.81
+real_elf_bins  | zstd(1)  |      2.08x |        0.35 |   0.35 -   0.35 |        0.87 |   0.87 -   0.87
+real_elf_bins  | zstd(3)  |      2.14x |        0.26 |   0.26 -   0.26 |        0.82 |   0.82 -   0.83
+incompress_rnd | none     |      1.00x |       13.72 |  10.06 -  13.77 |       13.75 |  13.66 -  13.82
+incompress_rnd | lz4      |      1.00x |        6.81 |   6.42 -   6.84 |       13.69 |  13.63 -  13.82
+incompress_rnd | snappy   |      1.00x |        7.72 |   7.70 -   7.77 |       13.70 |  13.65 -  13.76
+incompress_rnd | zstd(-5) |      1.00x |        5.16 |   5.01 -   5.20 |       13.79 |  13.68 -  13.84
+incompress_rnd | zstd(1)  |      1.00x |        1.86 |   1.84 -   1.87 |       13.73 |  13.52 -  13.83
+incompress_rnd | zstd(3)  |      1.00x |        1.60 |   1.58 -   1.60 |       13.73 |  13.65 -  13.81
+zero_pages     | none     |      1.00x |       13.62 |  10.20 -  13.83 |       13.74 |  13.67 -  13.77
+zero_pages     | lz4      |    215.58x |       16.66 |  14.39 -  16.89 |        6.28 |   6.21 -   6.28
+zero_pages     | snappy   |     21.20x |       12.19 |  12.12 -  12.46 |        2.04 |   2.02 -   2.04
+zero_pages     | zstd(-5) |    712.35x |        9.17 |   8.79 -   9.35 |       12.10 |  12.02 -  12.43
+zero_pages     | zstd(1)  |    862.32x |        9.16 |   9.00 -   9.22 |       11.81 |  11.69 -  12.30
+zero_pages     | zstd(3)  |    862.32x |        9.19 |   9.14 -   9.35 |       12.19 |  11.92 -  12.35
+text_like      | none     |      1.00x |       13.68 |  10.12 -  13.75 |       13.69 |  13.66 -  13.72
+text_like      | lz4      |      3.53x |        1.03 |   1.03 -   1.04 |        3.59 |   3.58 -   3.61
+text_like      | snappy   |      3.60x |        1.00 |   0.99 -   1.00 |        2.45 |   2.45 -   2.47
+text_like      | zstd(-5) |      3.53x |        0.78 |   0.78 -   0.78 |        1.90 |   1.89 -   1.91
+text_like      | zstd(1)  |      5.76x |        0.62 |   0.62 -   0.62 |        1.40 |   1.40 -   1.41
+text_like      | zstd(3)  |      5.67x |        0.53 |   0.53 -   0.53 |        1.36 |   1.35 -   1.37
+
+--- Leaf size: 64 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.71 |   9.94 -  13.81 |       13.64 |  13.49 -  13.86
+guest_mem_mix  | lz4      |      3.51x |        2.09 |   2.06 -   2.10 |        5.44 |   5.40 -   5.51
+guest_mem_mix  | snappy   |      3.35x |        1.83 |   1.78 -   1.84 |        2.45 |   2.44 -   2.47
+guest_mem_mix  | zstd(-5) |      3.32x |        1.81 |   1.80 -   1.81 |        4.52 |   4.46 -   4.56
+guest_mem_mix  | zstd(1)  |      4.13x |        1.09 |   1.08 -   1.09 |        2.17 |   2.16 -   2.17
+guest_mem_mix  | zstd(3)  |      4.23x |        0.87 |   0.87 -   0.87 |        2.11 |   2.10 -   2.12
+real_elf_bins  | none     |      1.00x |       13.69 |   9.96 -  13.84 |       13.78 |  13.74 -  13.80
+real_elf_bins  | lz4      |      1.66x |        0.62 |   0.62 -   0.62 |        3.00 |   2.98 -   3.00
+real_elf_bins  | snappy   |      1.67x |        0.52 |   0.52 -   0.52 |        1.42 |   1.41 -   1.42
+real_elf_bins  | zstd(-5) |      1.56x |        0.66 |   0.65 -   0.66 |        1.88 |   1.88 -   1.89
+real_elf_bins  | zstd(1)  |      2.09x |        0.44 |   0.44 -   0.44 |        1.02 |   1.02 -   1.02
+real_elf_bins  | zstd(3)  |      2.20x |        0.31 |   0.31 -   0.31 |        1.00 |   1.00 -   1.00
+incompress_rnd | none     |      1.00x |       13.69 |   9.96 -  13.84 |       13.74 |  13.64 -  13.84
+incompress_rnd | lz4      |      1.00x |        8.90 |   8.26 -   9.03 |       13.75 |  13.64 -  13.79
+incompress_rnd | snappy   |      1.00x |       11.10 |  10.84 -  11.14 |       13.76 |  13.63 -  13.84
+incompress_rnd | zstd(-5) |      1.00x |        6.49 |   6.33 -   6.56 |       13.71 |  13.69 -  13.84
+incompress_rnd | zstd(1)  |      1.00x |        4.92 |   4.89 -   5.00 |       13.79 |  13.60 -  13.82
+incompress_rnd | zstd(3)  |      1.00x |        4.19 |   4.11 -   4.23 |       13.76 |  13.73 -  13.83
+zero_pages     | none     |      1.00x |       13.66 |  10.13 -  13.85 |       13.77 |  13.63 -  13.83
+zero_pages     | lz4      |    244.54x |       17.11 |  14.80 -  17.48 |        6.26 |   6.21 -   6.28
+zero_pages     | snappy   |     21.30x |       14.76 |  14.43 -  14.80 |        2.05 |   2.05 -   2.06
+zero_pages     | zstd(-5) |   2730.67x |       13.95 |  12.75 -  14.19 |       13.27 |  12.90 -  13.75
+zero_pages     | zstd(1)  |   3276.80x |       14.10 |  13.77 -  14.15 |       12.95 |  12.76 -  13.11
+zero_pages     | zstd(3)  |   3276.80x |       14.05 |  13.60 -  14.32 |       12.95 |  12.04 -  13.44
+text_like      | none     |      1.00x |       13.74 |  10.11 -  13.79 |       13.76 |  13.64 -  13.85
+text_like      | lz4      |      4.00x |        1.04 |   1.04 -   1.05 |        4.17 |   4.14 -   4.19
+text_like      | snappy   |      3.93x |        1.00 |   1.00 -   1.01 |        2.44 |   2.42 -   2.46
+text_like      | zstd(-5) |      3.84x |        0.89 |   0.89 -   0.90 |        1.99 |   1.98 -   2.00
+text_like      | zstd(1)  |      6.45x |        0.74 |   0.74 -   0.75 |        1.72 |   1.70 -   1.73
+text_like      | zstd(3)  |      6.26x |        0.61 |   0.60 -   0.61 |        1.70 |   1.70 -   1.70
+
+--- Leaf size: 256 KiB ---
+corpus         | codec    |      ratio | enc med G/s | enc min-max G/s | dec med G/s | dec min-max G/s
+guest_mem_mix  | none     |      1.00x |       13.69 |   9.96 -  13.85 |       13.77 |  13.75 -  13.83
+guest_mem_mix  | lz4      |      3.52x |        1.39 |   1.38 -   1.40 |        5.49 |   5.44 -   5.54
+guest_mem_mix  | snappy   |      3.35x |        1.83 |   1.83 -   1.84 |        2.46 |   2.45 -   2.47
+guest_mem_mix  | zstd(-5) |      3.49x |        1.85 |   1.84 -   1.86 |        4.66 |   4.61 -   4.70
+guest_mem_mix  | zstd(1)  |      4.23x |        1.18 |   1.16 -   1.18 |        2.29 |   2.28 -   2.31
+guest_mem_mix  | zstd(3)  |      4.37x |        0.77 |   0.77 -   0.77 |        2.41 |   2.40 -   2.44
+real_elf_bins  | none     |      1.00x |       13.76 |   9.98 -  13.86 |       13.77 |  13.72 -  13.82
+real_elf_bins  | lz4      |      1.68x |        0.60 |   0.60 -   0.60 |        3.01 |   3.00 -   3.02
+real_elf_bins  | snappy   |      1.67x |        0.52 |   0.51 -   0.52 |        1.42 |   1.42 -   1.43
+real_elf_bins  | zstd(-5) |      1.63x |        0.62 |   0.62 -   0.62 |        1.88 |   1.86 -   1.89
+real_elf_bins  | zstd(1)  |      2.17x |        0.43 |   0.43 -   0.43 |        1.09 |   1.08 -   1.10
+real_elf_bins  | zstd(3)  |      2.32x |        0.26 |   0.26 -   0.26 |        1.00 |   0.99 -   1.01
+incompress_rnd | none     |      1.00x |       13.71 |   9.56 -  13.77 |       13.80 |  13.70 -  13.84
+incompress_rnd | lz4      |      1.00x |        8.78 |   8.06 -   8.94 |       13.79 |  13.72 -  13.84
+incompress_rnd | snappy   |      1.00x |       11.22 |  10.59 -  11.39 |       13.79 |  13.65 -  13.86
+incompress_rnd | zstd(-5) |      1.00x |        6.95 |   6.57 -   7.00 |       13.70 |  13.65 -  13.85
+incompress_rnd | zstd(1)  |      1.00x |        5.88 |   5.60 -   6.02 |       13.72 |  13.63 -  13.79
+incompress_rnd | zstd(3)  |      1.00x |        4.78 |   4.51 -   4.82 |       13.71 |  13.50 -  13.78
+zero_pages     | none     |      1.00x |       13.70 |  10.02 -  13.75 |       13.81 |  13.72 -  13.84
+zero_pages     | lz4      |    252.30x |       17.78 |  10.64 -  18.00 |        6.25 |   6.20 -   6.30
+zero_pages     | snappy   |     21.31x |       14.66 |  12.31 -  14.79 |        2.07 |   2.05 -   2.07
+zero_pages     | zstd(-5) |   8738.13x |       11.95 |   8.63 -  12.10 |       18.23 |  18.04 -  18.69
+zero_pages     | zstd(1)  |  10082.46x |       11.90 |  11.59 -  12.21 |       18.31 |  18.00 -  18.43
+zero_pages     | zstd(3)  |  10082.46x |        9.02 |   8.97 -   9.18 |       18.44 |  18.16 -  18.46
+text_like      | none     |      1.00x |       13.79 |   9.93 -  13.86 |       13.77 |  13.73 -  13.83
+text_like      | lz4      |      4.09x |        0.88 |   0.88 -   0.89 |        4.10 |   4.06 -   4.13
+text_like      | snappy   |      3.93x |        1.00 |   0.99 -   1.00 |        2.44 |   2.43 -   2.45
+text_like      | zstd(-5) |      3.96x |        0.91 |   0.91 -   0.92 |        2.06 |   2.04 -   2.07
+text_like      | zstd(1)  |      6.59x |        0.74 |   0.73 -   0.74 |        1.84 |   1.83 -   1.84
+text_like      | zstd(3)  |      6.28x |        0.55 |   0.55 -   0.56 |        1.86 |   1.85 -   1.87
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 20.92s
+```
+
+### Decided
+
+This is an interim comparison on a shared virtualised host (`RVISOR_CODEC_CORPUS_DIR` unset); **`RVFB` stays per-leaf LZ4 (`lz4_flex` with raw passthrough)**. At the shipped `64 KiB` leaf size, `lz4` has the highest decode throughput among the compressing codecs on `guest_mem_mix` (`5.39` Run 1 / `5.44 GiB/s` Run 2), `real_elf_bins` (`2.98` / `3.00 GiB/s`), and `text_like` (`4.19` / `4.17 GiB/s`), and also leads compressing-codec encode on `guest_mem_mix` (`2.07` / `2.09 GiB/s`) and `text_like` (`1.04` / `1.04 GiB/s`), while `zstd(-5)` leads compressing-codec encode on `real_elf_bins` (`0.66` / `0.66 GiB/s` vs `0.62` / `0.62 GiB/s` for `lz4`, at a lower `1.56x` vs `1.66x` ratio). `zstd(1)` and `zstd(3)` raise payload-only ratios on those three corpora (`4.13x`–`4.23x` vs `3.51x`, `2.09x`–`2.20x` vs `1.66x`, `6.45x` and `6.26x` vs `4.00x`) at lower encode medians (`0.31`–`1.10 GiB/s` in Run 1; `0.31`–`1.09 GiB/s` in Run 2) and lower decode medians (`1.00`–`2.17 GiB/s` in both runs). On `zero_pages` at `64 KiB`, `zstd(-5)`, `zstd(1)`, and `zstd(3)` achieve higher payload-only ratios (`2730.67x` and `3276.80x` vs `244.54x` for `lz4`, excluding `RVFB`'s 52 B/leaf overhead) and faster decode medians (`13.19`–`13.36 GiB/s` Run 1, `12.95`–`13.27 GiB/s` Run 2 vs `6.27` / `6.26 GiB/s` for `lz4`). On `incompress_rnd` at `64 KiB`, the five compressing codecs separate on encode (`snappy` `10.48` / `11.10`, `lz4` `8.25` / `8.90`, `zstd(-5)` `6.15` / `6.49`, `zstd(1)` `4.80` / `4.92`, `zstd(3)` `3.97` / `4.19 GiB/s`) and tie via raw passthrough on decode (`13.69`–`13.79 GiB/s`). Where min–max ranges overlap across candidates within or across the two runs — at `64 KiB`: `incompress_rnd` decode across all six codecs (`13.58`–`13.84 GiB/s`) and `incompress_rnd` encode between `none` (`9.75`–`13.72` / `9.96`–`13.84`) and `snappy` (`10.35`–`10.53` / `10.84`–`11.14`), `guest_mem_mix` encode between `snappy` (`1.78`–`1.84` Run 2) and `zstd(-5)` (`1.80`–`1.81`), `text_like` decode between `zstd(1)` (`1.70`–`1.71` / `1.70`–`1.73`) and `zstd(3)` (`1.69`–`1.71` / `1.70`–`1.70`), `zero_pages` encode across `none`, `zstd(-5)`, `zstd(1)`, `zstd(3)`, `snappy`, and `lz4` (Run 2 `snappy` `14.43`–`14.80` overlaps Run 1 `lz4` `14.70`–`16.83`), and `zero_pages` decode among `zstd(-5)`, `zstd(1)`, `zstd(3)`, and `none` (and likewise for overlapping cells at `16 KiB` and `256 KiB`) — nothing is decided for those cells. A format change waits for the devex shared corpus (`RVISOR_CODEC_CORPUS_DIR`) and an end-to-end snapshot and restore profile showing the codec is the bottleneck. Not measured here: `arm64` hardware, real guest snapshot corpora, multi-threaded scaling, or end-to-end network and storage snapshot/restore.

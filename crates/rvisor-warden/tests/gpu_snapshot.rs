@@ -1075,6 +1075,8 @@ fn capture_pack_failure_resumes_source_or_surfaces_rollback_failed() {
             matches!(err, GpuSnapshotBridgeError::RollbackFailed { .. }),
             "expected RollbackFailed when resume_source fails after store error, got {err:?}"
         );
+        assert_eq!(proxy.gate().state(), GateState::Armed);
+        assert!(ctrl.is_world_stopped());
     }
 }
 

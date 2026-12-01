@@ -83,8 +83,8 @@ use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_HTTPS, DedicatedIngressIp,
     DnsMessage, DnsRecord, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MonotonicClock,
-    NicFrame, NicFrameFlags, NicPort, RCODE_NOERROR, RCODE_REFUSED, RateLimits,
+    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
+    MonotonicClock, NicFrame, NicFrameFlags, NicPort, RCODE_NOERROR, RCODE_REFUSED, RateLimits,
     SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport,
     UpstreamResolver, WardenShmNicHandle, build_dns_query, build_ipv4_tcp_packet,
     build_ipv6_tcp_packet, build_svcb_rdata, svcb_rdata_has_ech, tcp_flags,
@@ -446,7 +446,9 @@ impl TestCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
             network_id,
+            mesh_ids: MeshSet::EMPTY,
         });
 
         let ident = SandboxNetworkIdentity::new_default(to_net_job_id(job_id));
@@ -2296,6 +2298,7 @@ fn m6_demo_3_live_migration_cutover_tcp_and_tls13_with_key_update() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");

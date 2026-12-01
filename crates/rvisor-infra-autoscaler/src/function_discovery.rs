@@ -215,6 +215,7 @@ pub struct DiscoveredFunction {
     pub tier: JobTier,
     pub runtime: JobRuntime,
     pub target_concurrency: u32,
+    pub max_concurrency: u32,
     pub min_replicas: u32,
     pub max_replicas: u32,
     pub buffer_replicas: u32,
@@ -297,6 +298,14 @@ impl FunctionDiscoveryClient {
         })
     }
 
+    /// Create a client used solely for in-memory [`Self::reconcile_snapshot`] tracking.
+    pub(crate) fn new_reconciler() -> Self {
+        Self {
+            config: FunctionDiscoveryConfig::new(SocketAddr::from(([127, 0, 0, 1], 1))),
+            managed_pools: BTreeMap::new(),
+        }
+    }
+
     /// Return the client configuration.
     pub fn config(&self) -> &FunctionDiscoveryConfig {
         &self.config
@@ -342,12 +351,30 @@ impl FunctionDiscoveryClient {
         autoscaler: &mut PoolAutoscaler,
     ) -> Result<FunctionSyncReport, FunctionDiscoveryError> {
         let functions = self.fetch()?;
+        self.reconcile_snapshot(functions, autoscaler)
+    }
 
+    /// Reconcile an already-fetched function snapshot into `autoscaler`.
+    ///
+    /// Fail-safe and atomic: if validating any pool config fails or `functions` contains a
+    /// duplicate `(tenant_id, name, revision)`, returns `Err` without modifying `autoscaler` or
+    /// this client's managed pool set.
+    pub fn reconcile_snapshot(
+        &mut self,
+        functions: Vec<DiscoveredFunction>,
+        autoscaler: &mut PoolAutoscaler,
+    ) -> Result<FunctionSyncReport, FunctionDiscoveryError> {
         // Validate every PoolSpec before mutating `autoscaler` or `self.managed_pools`
         // so a corrupt/invalid record never causes a partial update or pool wipe.
         let mut next_entries = Vec::with_capacity(functions.len());
+        let mut seen_pool_ids = BTreeSet::new();
         for func in functions {
             let pool_id = func.pool_id();
+            if !seen_pool_ids.insert(pool_id.clone()) {
+                return Err(FunctionDiscoveryError::Parse(format!(
+                    "duplicate pool_id `{pool_id}` in snapshot"
+                )));
+            }
             let spec = func.to_pool_spec();
             if let Err(err) = spec.config.validate() {
                 return Err(FunctionDiscoveryError::InvalidPoolConfig {
@@ -412,28 +439,75 @@ impl FunctionDiscoveryClient {
     }
 }
 
+/// Raw HTTP/1.1 response returned by [`http_request`].
+pub(crate) struct RawHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+}
+
+/// Truncate and trim an HTTP error body for logging and error messages.
+pub(crate) fn error_body_preview(body: &[u8]) -> String {
+    let preview_len = body.len().min(ERROR_BODY_PREVIEW_BYTES);
+    String::from_utf8_lossy(&body[..preview_len])
+        .trim()
+        .to_owned()
+}
+
 /// Perform a bounded HTTP/1.1 `GET /v1/internal/functions` request.
 fn http_get_functions(config: &FunctionDiscoveryConfig) -> Result<Vec<u8>, FunctionDiscoveryError> {
+    let resp = http_request(
+        config,
+        "GET",
+        FUNCTIONS_DISCOVERY_PATH,
+        None,
+        config.io_timeout,
+    )?;
+    if resp.status != 200 {
+        return Err(FunctionDiscoveryError::UnexpectedStatus {
+            status: resp.status,
+            body_preview: error_body_preview(&resp.body),
+        });
+    }
+    Ok(resp.body)
+}
+
+/// Perform a bounded HTTP/1.1 request against `config.api_addr` with an overall deadline.
+pub(crate) fn http_request(
+    config: &FunctionDiscoveryConfig,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawHttpResponse, FunctionDiscoveryError> {
+    if timeout.is_zero() {
+        return Err(FunctionDiscoveryError::InvalidConfig(
+            "request timeout must be > 0".to_owned(),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    let connect_timeout = config.connect_timeout.min(timeout);
     let mut stream =
-        TcpStream::connect_timeout(&config.api_addr, config.connect_timeout).map_err(|err| {
+        TcpStream::connect_timeout(&config.api_addr, connect_timeout).map_err(|err| {
             FunctionDiscoveryError::Transport(format!(
                 "connect to {} failed: {err}",
                 config.api_addr
             ))
         })?;
-    stream
-        .set_read_timeout(Some(config.io_timeout))
-        .map_err(|err| {
-            FunctionDiscoveryError::Transport(format!("set_read_timeout failed: {err}"))
-        })?;
-    stream
-        .set_write_timeout(Some(config.io_timeout))
-        .map_err(|err| {
-            FunctionDiscoveryError::Transport(format!("set_write_timeout failed: {err}"))
-        })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(FunctionDiscoveryError::Transport(
+            "HTTP request timed out before write".to_owned(),
+        ));
+    }
+    stream.set_read_timeout(Some(remaining)).map_err(|err| {
+        FunctionDiscoveryError::Transport(format!("set_read_timeout failed: {err}"))
+    })?;
+    stream.set_write_timeout(Some(remaining)).map_err(|err| {
+        FunctionDiscoveryError::Transport(format!("set_write_timeout failed: {err}"))
+    })?;
 
     let mut req = format!(
-        "GET {FUNCTIONS_DISCOVERY_PATH} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
         config.api_addr
     );
     if let Some(token) = &config.admin_token {
@@ -441,16 +515,24 @@ fn http_get_functions(config: &FunctionDiscoveryConfig) -> Result<Vec<u8>, Funct
         req.push_str(token);
         req.push_str("\r\n");
     }
+    if let Some(payload) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
     req.push_str("\r\n");
 
     stream
         .write_all(req.as_bytes())
         .map_err(|err| FunctionDiscoveryError::Transport(format!("write request failed: {err}")))?;
+    if let Some(payload) = body {
+        stream.write_all(payload).map_err(|err| {
+            FunctionDiscoveryError::Transport(format!("write body failed: {err}"))
+        })?;
+    }
     stream
         .flush()
         .map_err(|err| FunctionDiscoveryError::Transport(format!("flush request failed: {err}")))?;
 
-    let deadline = Instant::now() + config.io_timeout;
     let mut reader = DeadlineReader::new(stream, deadline);
 
     // 1. Read HTTP response header block up to `\r\n\r\n`.
@@ -499,18 +581,10 @@ fn http_get_functions(config: &FunctionDiscoveryConfig) -> Result<Vec<u8>, Funct
         }
     };
 
-    if headers.status != 200 {
-        let preview_len = body.len().min(ERROR_BODY_PREVIEW_BYTES);
-        let body_preview = String::from_utf8_lossy(&body[..preview_len])
-            .trim()
-            .to_owned();
-        return Err(FunctionDiscoveryError::UnexpectedStatus {
-            status: headers.status,
-            body_preview,
-        });
-    }
-
-    Ok(body)
+    Ok(RawHttpResponse {
+        status: headers.status,
+        body,
+    })
 }
 
 struct DeadlineReader {
@@ -911,6 +985,12 @@ fn parse_discovered_function(
     let runtime = parse_job_runtime(&runtime_str, index)?;
 
     let target_concurrency = req_u32(obj, "target_concurrency", index)?;
+    let max_concurrency = req_u32(obj, "max_concurrency", index)?;
+    if max_concurrency < target_concurrency {
+        return Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].max_concurrency ({max_concurrency}) must be >= target_concurrency ({target_concurrency})"
+        )));
+    }
     let min_replicas = req_u32(obj, "min_replicas", index)?;
     let max_replicas = req_u32(obj, "max_replicas", index)?;
     let buffer_replicas = req_u32(obj, "buffer_replicas", index)?;
@@ -935,6 +1015,7 @@ fn parse_discovered_function(
         tier,
         runtime,
         target_concurrency,
+        max_concurrency,
         min_replicas,
         max_replicas,
         buffer_replicas,
@@ -1067,7 +1148,7 @@ fn req_u32(
 
 /// Minimal RFC 8259 JSON AST that keeps raw number lexemes for exact 64-bit integer parsing.
 #[derive(Debug)]
-enum ExactJson {
+pub(crate) enum ExactJson {
     Null,
     Bool(bool),
     Number(String),
@@ -1077,14 +1158,14 @@ enum ExactJson {
 }
 
 impl ExactJson {
-    fn as_object(&self) -> Option<&BTreeMap<String, ExactJson>> {
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, ExactJson>> {
         match self {
             Self::Object(m) => Some(m),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[ExactJson]> {
+    pub(crate) fn as_array(&self) -> Option<&[ExactJson]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
             _ => None,
@@ -1092,7 +1173,7 @@ impl ExactJson {
     }
 }
 
-fn parse_exact_json(input: &str) -> Result<ExactJson, FunctionDiscoveryError> {
+pub(crate) fn parse_exact_json(input: &str) -> Result<ExactJson, FunctionDiscoveryError> {
     let mut parser = ExactJsonParser {
         src: input,
         bytes: input.as_bytes(),

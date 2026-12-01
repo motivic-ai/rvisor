@@ -23,12 +23,12 @@ pub mod upgrade;
 pub mod uplink;
 
 pub use address::{
-    AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
-    ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet, build_ipv4_udp_packet,
-    build_ipv6_tcp_packet, build_ipv6_udp_packet, format_sandbox_internal_name, internet_checksum,
-    ipv4_header_checksum, parse_ip_packet, parse_ip_packet_with_gso, parse_ipv6_prefix48,
-    parse_job_id_label, tcp_flags, transport_checksum_v4, transport_checksum_v6,
-    verify_ipv4_header_checksum, verify_tcp_checksum,
+    AddressConfig, DEFAULT_EDGE_INGRESS_PREFIX, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6,
+    IPPROTO_TCP, IPPROTO_UDP, ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet,
+    build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet,
+    format_sandbox_internal_name, internet_checksum, ipv4_header_checksum, parse_ip_packet,
+    parse_ip_packet_with_gso, parse_ipv6_prefix48, parse_job_id_label, tcp_flags,
+    transport_checksum_v4, transport_checksum_v6, verify_ipv4_header_checksum, verify_tcp_checksum,
 };
 pub use cli::run_cli;
 pub use crypto::{
@@ -50,7 +50,10 @@ pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
     segment_tcp_gso, segment_tcp_packet,
 };
-pub use location::{InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup};
+pub use location::{
+    InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
+    MESH_ID_BIT, MeshSet, MeshSetError,
+};
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
     NIC_FRAME_MAGIC, NIC_HELLO_MAGIC, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags,
@@ -84,8 +87,9 @@ pub use shm_nic::{
 };
 pub use switch::{
     CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
-    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
-    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
+    ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
+    MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
+    SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,

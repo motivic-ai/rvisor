@@ -47,8 +47,8 @@ use crate::hooks::{
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::journal::{
-    ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, JournalData, JournalStore,
-    TombstoneRecord, now_unix_ms,
+    ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, ExitOutboxRecord, JournalData,
+    JournalStore, TombstoneRecord, now_unix_ms,
 };
 use crate::net::WorkerNet;
 use crate::pager_hook::PagerLifecycleHook;
@@ -502,7 +502,7 @@ struct WorkerState {
     exited_sandboxes: HashMap<JobId, PlacementEpoch>,
     exited_sandbox_order: VecDeque<JobId>,
     exited_consoles: ExitedConsoleCache,
-    exit_outbox: HashMap<ExitOutboxKey, ExitRecord>,
+    exit_outbox: HashMap<ExitOutboxKey, ExitOutboxRecord>,
     /// Minimum `ExitReport` correlation ID required to retire an outbox entry whose
     /// `ExitReason::Moved` was rewritten to `ExitReason::Killed` by a racing terminate,
     /// so an in-flight `ExitAck` for the earlier `Moved` report cannot drop the rewrite.
@@ -570,8 +570,8 @@ impl WorkerState {
             .collect();
         completed_requests.sort_by_key(|c| (c.request_id, c.attempt.0));
 
-        let mut exit_outbox: Vec<ExitRecord> = self.exit_outbox.values().copied().collect();
-        exit_outbox.sort_by_key(|r| (r.job_id, r.attempt.0, r.epoch.0));
+        let mut exit_outbox: Vec<ExitOutboxRecord> = self.exit_outbox.values().copied().collect();
+        exit_outbox.sort_by_key(|r| (r.record.job_id, r.record.attempt.0, r.record.epoch.0));
 
         JournalData {
             highest_leader_term: self.highest_leader_term,
@@ -818,6 +818,32 @@ pub struct WorkerShared {
     in_flight_snapshots: AtomicUsize,
     next_corr_id: AtomicU64,
     next_snapshot_id: AtomicU64,
+}
+
+/// Resolves the `ExitReport::result` for an exiting job.
+///
+/// Only a successful `JobKind::ImageBuild` exit (`Exited` with exit code 0)
+/// carries a non-zero result, read from `<job_dir>/result` before the job
+/// directory is removed. If that file is missing, unreadable, invalid, or
+/// zero, the exit is downgraded to `ExitReason::Failed` (exit code `-1`) with
+/// `BlobId::ZERO` so a build never reports success without a durable receipt.
+fn resolve_exit_result(
+    is_image_build: bool,
+    record: &mut ExitRecord,
+    exit_journal_path: &Path,
+) -> BlobId {
+    if !is_image_build {
+        return BlobId::ZERO;
+    }
+    if record.reason == ExitReason::Exited && record.exit_code == 0 {
+        let job_dir = bare::job_dir(exit_journal_path);
+        if let Some(result) = bare::read_result(&job_dir) {
+            return result;
+        }
+        record.reason = ExitReason::Failed;
+        record.exit_code = -1;
+    }
+    BlobId::ZERO
 }
 
 impl WorkerShared {
@@ -1553,7 +1579,13 @@ impl WorkerShared {
                 exit_code: code,
                 exited_at_unix_ms: now_ms,
             };
-            state.exit_outbox.insert((job_id, attempt, epoch), exit);
+            state.exit_outbox.insert(
+                (job_id, attempt, epoch),
+                ExitOutboxRecord {
+                    record: exit,
+                    result: BlobId::ZERO,
+                },
+            );
             if let Err(err) = self.persist_locked(&state) {
                 eprintln!(
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
@@ -1616,35 +1648,38 @@ impl WorkerShared {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
-            let tenant_id = if let Some(entry) = state.sandboxes.remove(&record.job_id) {
-                state.release(entry.record.limits);
-                if entry.record.deadline_unix_ms > now_ms {
-                    state.request_index.insert(
-                        (entry.record.request_id, entry.record.attempt),
-                        RequestOutcome::Exited {
-                            job_id: record.job_id,
-                            epoch: record.epoch,
-                            deadline_unix_ms: entry.record.deadline_unix_ms,
-                        },
-                    );
+            let (tenant_id, is_image_build) =
+                if let Some(entry) = state.sandboxes.remove(&record.job_id) {
+                    state.release(entry.record.limits);
+                    if entry.record.deadline_unix_ms > now_ms {
+                        state.request_index.insert(
+                            (entry.record.request_id, entry.record.attempt),
+                            RequestOutcome::Exited {
+                                job_id: record.job_id,
+                                epoch: record.epoch,
+                                deadline_unix_ms: entry.record.deadline_unix_ms,
+                            },
+                        );
+                    } else {
+                        state
+                            .request_index
+                            .remove(&(entry.record.request_id, entry.record.attempt));
+                    }
+                    (entry.tenant_id, entry.record.is_image_build)
                 } else {
-                    state
-                        .request_index
-                        .remove(&(entry.record.request_id, entry.record.attempt));
-                }
-                entry.tenant_id
-            } else {
-                0
-            };
+                    (0, false)
+                };
+            let result = resolve_exit_result(is_image_build, &mut record, exit_journal_path);
             state.exposure.unregister_job(record.job_id);
             state.prune_expired_entries(now_ms);
             state.record_exited_sandbox(record.job_id, record.epoch);
             if let Some(console) = console.clone() {
                 state.keep_exited_console(record.job_id, record.epoch, tenant_id, console);
             }
-            state
-                .exit_outbox
-                .insert((record.job_id, record.attempt, record.epoch), record);
+            state.exit_outbox.insert(
+                (record.job_id, record.attempt, record.epoch),
+                ExitOutboxRecord { record, result },
+            );
             state.outbox_revision = state.outbox_revision.wrapping_add(1);
             self.persist_locked(&state)
         };
@@ -1808,12 +1843,13 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         config.initial_drain_rate_bps,
     ));
 
-    let mut exit_outbox: HashMap<ExitOutboxKey, ExitRecord> = HashMap::new();
+    let mut exit_outbox: HashMap<ExitOutboxKey, ExitOutboxRecord> = HashMap::new();
     let mut exited_sandboxes: HashMap<JobId, PlacementEpoch> = HashMap::new();
     let mut exited_sandbox_order: VecDeque<JobId> = VecDeque::new();
-    for rec in loaded.exit_outbox {
+    for entry in loaded.exit_outbox {
+        let rec = entry.record;
         watermarks.record_applied(rec.job_id);
-        exit_outbox.insert((rec.job_id, rec.attempt, rec.epoch), rec);
+        exit_outbox.insert((rec.job_id, rec.attempt, rec.epoch), entry);
         match exited_sandboxes.entry(rec.job_id) {
             Entry::Vacant(v) => {
                 v.insert(rec.epoch);
@@ -1878,9 +1914,10 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let outcome = match active.runtime {
-                    JobRuntime::Bare => PreemptionOutcome::Terminate,
-                    JobRuntime::Rvisor => PreemptionOutcome::Move,
+                let outcome = if active.is_image_build || active.runtime == JobRuntime::Bare {
+                    PreemptionOutcome::Terminate
+                } else {
+                    PreemptionOutcome::Move
                 };
                 exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
@@ -1892,7 +1929,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control_endpoint: endpoint,
                     },
                 );
-                let is_checkpointable = !matches!(active.runtime, JobRuntime::Bare);
+                let is_checkpointable =
+                    !active.is_image_build && !matches!(active.runtime, JobRuntime::Bare);
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
@@ -1907,10 +1945,15 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 reattached_wardens.push(reattached);
             }
             RecoveryOutcome::RecoveredExit {
-                record,
+                mut record,
                 consume_exit_journal,
             } => {
                 journal_dirty = true;
+                let result = resolve_exit_result(
+                    active.is_image_build,
+                    &mut record,
+                    &active.exit_journal_path,
+                );
                 if active.deadline_unix_ms > now_ms {
                     request_index.insert(
                         (active.request_id, active.attempt),
@@ -1933,7 +1976,10 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                     }
                 }
                 recovered_exits.push((record.job_id, record.attempt.0, record.epoch));
-                exit_outbox.insert((record.job_id, record.attempt, record.epoch), record);
+                exit_outbox.insert(
+                    (record.job_id, record.attempt, record.epoch),
+                    ExitOutboxRecord { record, result },
+                );
                 consumed_exit_journals.push((
                     active.control_socket_path,
                     active.exit_journal_path,
@@ -3147,12 +3193,14 @@ fn admit_fresh_item(
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
     let is_manifest = matches!(item.source, SpawnSource::Manifest { .. });
     let bare = matches!(item.source, SpawnSource::Bare { .. });
-    let bare_bin = if bare && bare::SUPPORTED {
+    let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
+    let self_supervised = bare || is_image_build;
+    let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
         None
     };
-    let outcome = if bare {
+    let outcome = if self_supervised {
         PreemptionOutcome::Terminate
     } else {
         PreemptionOutcome::Move
@@ -3170,7 +3218,7 @@ fn admit_fresh_item(
     } else if let Err(reason) = spec_validation {
         Some(reason)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
-        || (bare && bare_bin.is_none())
+        || (self_supervised && self_bin.is_none())
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -3201,14 +3249,15 @@ fn admit_fresh_item(
         return Ok(ItemAdmission::Refuse(reason));
     }
 
-    // GPU jobs, bare jobs, and data-scoped jobs must never consume an idle pre-started warden
-    // (data-scoped jobs carry a per-tenant `--data-namespace` at warden spawn time).
-    let gpu_count: u16 = if !bare && shared.gpu_broker.is_some() {
+    // GPU jobs, self-supervised jobs (bare and image-build), and data-scoped
+    // jobs must never consume an idle pre-started warden (data-scoped jobs
+    // carry a per-tenant `--data-namespace` at warden spawn time).
+    let gpu_count: u16 = if !self_supervised && shared.gpu_broker.is_some() {
         1
     } else {
         0
     };
-    let prestarted = if bare || gpu_count > 0 || shared.has_data_endpoint() {
+    let prestarted = if self_supervised || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
         shared.pool.try_acquire()
@@ -3235,7 +3284,7 @@ fn admit_fresh_item(
         .min(DEFAULT_FRAME_VERSION);
     let control = Arc::new(SandboxControl::new_with_version(warden_protocol_version));
     let key = (item.request_id, item.attempt);
-    let runtime = if bare {
+    let runtime = if self_supervised {
         JobRuntime::Bare
     } else {
         JobRuntime::Rvisor
@@ -3247,7 +3296,7 @@ fn admit_fresh_item(
         },
         JobRuntime::Bare => None,
     };
-    if !bare && let Some(ref console) = console {
+    if !self_supervised && let Some(ref console) = console {
         console.attach_control(&control);
     }
 
@@ -3262,6 +3311,7 @@ fn admit_fresh_item(
         control_socket_path: socket_path.clone(),
         exit_journal_path: exit_journal_path.clone(),
         runtime,
+        is_image_build,
     };
 
     if leader_term_advanced {
@@ -3275,7 +3325,7 @@ fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
-            is_checkpointable: !bare,
+            is_checkpointable: !self_supervised,
             has_gpu: gpu_count > 0,
         },
     );
@@ -3298,7 +3348,7 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let bare_job_dir = bare.then(|| bare::job_dir(&exit_journal_path));
+    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
@@ -3307,8 +3357,8 @@ fn admit_fresh_item(
         max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: bare_bin.unwrap_or_else(|| shared.warden_bin.clone()),
-        bare_job_dir,
+        warden_bin: self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
         correlation_id,
@@ -3584,10 +3634,10 @@ fn cancel_moved_exit_in_outbox(
 ) -> io::Result<()> {
     let wait_key = {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let matching_key = state.exit_outbox.iter().find_map(|(&key, rec)| {
+        let matching_key = state.exit_outbox.iter().find_map(|(&key, entry)| {
             (key.0 == job_id
                 && key.2 == epoch
-                && (rec.reason == ExitReason::Moved
+                && (entry.record.reason == ExitReason::Moved
                     || state.rewritten_exit_min_corr.contains_key(&key)))
             .then_some(key)
         });
@@ -3595,11 +3645,11 @@ fn cancel_moved_exit_in_outbox(
             return Ok(());
         };
         let mut needs_notify = false;
-        if let Some(rec) = state.exit_outbox.get_mut(&key)
-            && rec.reason == ExitReason::Moved
+        if let Some(entry) = state.exit_outbox.get_mut(&key)
+            && entry.record.reason == ExitReason::Moved
         {
-            let prev = *rec;
-            rec.reason = ExitReason::Killed;
+            let prev = *entry;
+            entry.record.reason = ExitReason::Killed;
             let min_corr = shared.next_correlation_id();
             let prev_min_corr = state.rewritten_exit_min_corr.insert(key, min_corr);
             if let Err(err) = shared.persist_locked(&state) {
@@ -3916,6 +3966,11 @@ fn lookup_snapshot_request(
                 Ok(SnapshotLookup::Immediate(
                     SnapshotStatus::StaleTerm,
                     "stale placement epoch".into(),
+                ))
+            } else if entry.record.is_image_build {
+                Ok(SnapshotLookup::Immediate(
+                    SnapshotStatus::Failed,
+                    "an image build job has no snapshot".into(),
                 ))
             } else if entry.record.runtime == JobRuntime::Bare {
                 Ok(SnapshotLookup::Immediate(
@@ -4737,15 +4792,16 @@ fn handle_exit_ack(
 
 fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
     loop {
-        let (lease_term, rev, pending): (LeaseTerm, u64, Vec<(ExitRecord, u64)>) = {
+        let (lease_term, rev, pending): (LeaseTerm, u64, Vec<(ExitOutboxRecord, u64)>) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
                     return;
                 }
                 if !state.exit_outbox.is_empty() {
-                    let mut recs: Vec<ExitRecord> = state.exit_outbox.values().copied().collect();
-                    recs.sort_by_key(|r| (r.job_id, r.attempt.0, r.epoch.0));
+                    let mut recs: Vec<ExitOutboxRecord> =
+                        state.exit_outbox.values().copied().collect();
+                    recs.sort_by_key(|r| (r.record.job_id, r.record.attempt.0, r.record.epoch.0));
                     let pending = recs
                         .into_iter()
                         .map(|r| (r, shared.next_correlation_id()))
@@ -4759,15 +4815,19 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             }
         };
 
-        for (record, corr) in pending {
+        for (entry, corr) in pending {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            let msg = WorkerMessage::ExitReport(ExitReport { lease_term, record });
+            let msg = WorkerMessage::ExitReport(ExitReport {
+                lease_term,
+                record: entry.record,
+                result: entry.result,
+            });
             if cp_writer.send(&msg, corr).is_err() {
                 return;
             }
-            crate::stage_trace::emit("exit_sent", record.job_id);
+            crate::stage_trace::emit("exit_sent", entry.record.job_id);
         }
 
         // Sleep until either a new/updated exit, drain, or shutdown wakes us, or retry interval elapses.
@@ -5111,6 +5171,7 @@ mod tests {
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
+                    is_image_build: false,
                 },
                 control: Arc::new(SandboxControl::new()),
                 console: None,
@@ -5188,6 +5249,7 @@ mod tests {
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
+                    is_image_build: false,
                 },
                 control: Arc::clone(&control),
                 console: None,
@@ -5299,6 +5361,7 @@ mod tests {
                     control_socket_path: tmp.0.join("s.sock"),
                     exit_journal_path: tmp.0.join("s.exit"),
                     runtime: JobRuntime::Rvisor,
+                    is_image_build: false,
                 },
                 control: Arc::clone(&control),
                 console: None,
@@ -5392,6 +5455,7 @@ mod tests {
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
                         runtime: JobRuntime::Rvisor,
+                        is_image_build: false,
                     },
                     control: Arc::clone(&control),
                     console: None,
@@ -5581,6 +5645,7 @@ mod tests {
                         control_socket_path: tmp.0.join("s.sock"),
                         exit_journal_path: tmp.0.join("s.exit"),
                         runtime: JobRuntime::Rvisor,
+                        is_image_build: false,
                     },
                     control: Arc::clone(&control),
                     console: None,
@@ -5722,6 +5787,7 @@ mod tests {
                 control_socket_path: PathBuf::from("/nonexistent/sock"),
                 exit_journal_path: PathBuf::from("/nonexistent/exit"),
                 runtime: JobRuntime::Rvisor,
+                is_image_build: false,
             },
             tenant_id: 1,
             control: Arc::new(SandboxControl::new()),
@@ -5740,7 +5806,11 @@ mod tests {
             assert!(!state.sandboxes.contains_key(&job_id));
             assert_eq!(state.exited_sandboxes.get(&job_id), Some(&epoch));
             let exit = state.exit_outbox[&(job_id, Attempt(1), epoch)];
-            assert_eq!((exit.reason, exit.worker_id), (ExitReason::Failed, 1));
+            assert_eq!(
+                (exit.record.reason, exit.record.worker_id),
+                (ExitReason::Failed, 1)
+            );
+            assert_eq!(exit.result, BlobId::ZERO);
         }
         let journaled = JournalStore::open(tmp.0.join("journal"))
             .unwrap()
@@ -5750,7 +5820,7 @@ mod tests {
             journaled
                 .exit_outbox
                 .iter()
-                .any(|r| r.job_id == job_id && r.reason == ExitReason::Failed),
+                .any(|r| r.record.job_id == job_id && r.record.reason == ExitReason::Failed),
             "the exit must be durable with the failure"
         );
         assert!(journaled.active_jobs.iter().all(|r| r.job_id != job_id));
@@ -6171,7 +6241,7 @@ mod tests {
             socket_path,
             exit_journal_path,
             warden_bin: stub_bin,
-            bare_job_dir: Some(bare_job_dir),
+            job_dir: Some(bare_job_dir),
             inherit_warden_stdout: false,
             blob_dir: tmp.0.join("blobs"),
             correlation_id: 1,
@@ -6240,5 +6310,60 @@ mod tests {
                     .contains(&(JobId::new(1, i as u64 + 1), PlacementEpoch(1)))
             );
         }
+    }
+
+    #[test]
+    fn resolve_exit_result_enforces_build_receipt_invariants() {
+        let tmp = TestTempDir::new("resolve-exit-result");
+        let exit_journal = tmp.0.join("j-1-1-1.exit");
+        let job_dir = bare::job_dir(&exit_journal);
+        let receipt = BlobId::new(
+            rvisor_protocol::BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            [0x42; 32],
+        );
+        let base_record = ExitRecord {
+            record_version: rvisor_protocol::RECORD_VERSION,
+            job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            worker_id: 1,
+            reason: ExitReason::Exited,
+            exit_code: 0,
+            exited_at_unix_ms: 100,
+        };
+
+        // Successful image build with no result file downgrades to Failed + ZERO.
+        let mut rec = base_record;
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        assert_eq!(resolved, BlobId::ZERO);
+        assert_eq!(rec.reason, ExitReason::Failed);
+        assert_eq!(rec.exit_code, -1);
+
+        // Successful image build with valid result file returns receipt id.
+        bare::write_result_atomic(&job_dir, receipt).unwrap();
+        let mut rec = base_record;
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        assert_eq!(resolved, receipt);
+        assert_eq!(rec.reason, ExitReason::Exited);
+        assert_eq!(rec.exit_code, 0);
+
+        // Non-build job always returns ZERO even if a result file is present.
+        let mut rec = base_record;
+        let resolved = resolve_exit_result(false, &mut rec, &exit_journal);
+        assert_eq!(resolved, BlobId::ZERO);
+        assert_eq!(rec.reason, ExitReason::Exited);
+
+        // Failed / non-zero image build returns ZERO without altering reason.
+        let mut rec = ExitRecord {
+            reason: ExitReason::Killed,
+            exit_code: -1,
+            ..base_record
+        };
+        let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
+        assert_eq!(resolved, BlobId::ZERO);
+        assert_eq!(rec.reason, ExitReason::Killed);
     }
 }

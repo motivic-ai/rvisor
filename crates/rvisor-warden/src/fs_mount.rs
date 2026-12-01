@@ -1,7 +1,8 @@
 //! Per-sandbox VFS: the root filesystem ([`RootSource`]), the standard mounts
 //! (`/dev`, `/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/tmp`,
 //! `/run/rvisor`) and guest FDs 0/1/2 bound to the warden's stdin and console,
-//! or to a guest terminal ([`crate::tty`]) when the config asks for one.
+//! or to a guest terminal ([`crate::tty`]) when the config asks for one. A sandbox
+//! whose root is exported at exit has no mount at `/tmp`: it stays part of the root.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
+use rvisor_blob::VolumeMountSpec;
 use rvisor_kernel_abi::errno::Errno;
 #[cfg(target_os = "linux")]
 use rvisor_kernel_core::RegionId;
@@ -34,7 +36,7 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
-use rvisor_protocol::{JobId, JobTier};
+use rvisor_protocol::{JobId, JobTier, PlacementEpoch};
 use rvisor_warden_control::{HostCgroupSnapshot, HostMemoryEvents};
 use rvisor_warden_data::{
     DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
@@ -53,9 +55,11 @@ use crate::cgroup::{
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::pager_session::WardenPagerBlobStore;
 use crate::rootfs::RvimExtentImageSource;
 use crate::services::NicSource;
 use crate::tty::{TtyConsole, TtyHandle, TtySize};
+use crate::volume::MountedVolumes;
 
 /// Guest-visible `/run/rvisor/data` backend installed on a sandbox.
 #[derive(Clone)]
@@ -321,6 +325,12 @@ pub struct SandboxFsConfig {
     pub export_root_at_exit: bool,
     /// Initial working directory, overriding the image config's `working_dir`.
     pub cwd: Option<String>,
+    /// Shared volumes mounted over the sandbox's pager session on cold boot (`--volume`).
+    pub volume_mounts: Vec<VolumeMountSpec>,
+    /// Pager session shared with image blob reads for volume RPC relay and extent I/O.
+    pub volume_pager: Option<Arc<WardenPagerBlobStore>>,
+    /// Placement epoch passed to `SharedVolumeMount` when mounting `volume_mounts`.
+    pub volume_placement_epoch: PlacementEpoch,
 }
 
 impl Default for SandboxFsConfig {
@@ -342,6 +352,9 @@ impl Default for SandboxFsConfig {
             guest_cgroup_dir: None,
             export_root_at_exit: false,
             cwd: None,
+            volume_mounts: Vec::new(),
+            volume_pager: None,
+            volume_placement_epoch: PlacementEpoch(1),
         }
     }
 }
@@ -386,6 +399,16 @@ const STDOUT: u64 = 1;
 const STDERR: u64 = 2;
 /// Directories the warden creates on the root (when missing) for its own mounts.
 pub const MOUNTPOINTS: [&[u8]; 6] = [b"/dev", b"/proc", b"/sys", b"/tmp", b"/run", b"/run/rvisor"];
+/// [`MOUNTPOINTS`] of a sandbox whose root is exported at exit: `/tmp` stays part of the root.
+pub const EXPORT_MOUNTPOINTS: [&[u8]; 5] = [b"/dev", b"/proc", b"/sys", b"/run", b"/run/rvisor"];
+
+fn mountpoints(export_root_at_exit: bool) -> &'static [&'static [u8]] {
+    if export_root_at_exit {
+        &EXPORT_MOUNTPOINTS
+    } else {
+        &MOUNTPOINTS
+    }
+}
 
 /// Contents written to `/etc/resolv.conf` when a sandbox attaches a switch NIC
 /// (`--nic-socket`). Points guest resolvers at `rvisor-worker-switch`'s DNS
@@ -413,6 +436,7 @@ pub struct SandboxFs {
     installed_gpus: Option<Arc<InstalledSandboxGpus>>,
     cgroup_controller: Option<Arc<CgroupController>>,
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
+    volumes: Option<MountedVolumes>,
     live: bool,
 }
 
@@ -484,6 +508,7 @@ impl SandboxFs {
             installed_gpus: None,
             cgroup_controller: None,
             host_cgroup_bridge: None,
+            volumes: None,
             live: true,
         };
 
@@ -571,6 +596,23 @@ impl SandboxFs {
                 .map_err(fs_err("install /run/rvisor/data"))?;
             sandbox.data_file = Some(data_file);
         }
+        if !config.volume_mounts.is_empty() {
+            let pager = config.volume_pager.ok_or_else(|| {
+                WardenError::Volume(
+                    "mounting shared volumes requires a connected pager session".into(),
+                )
+            })?;
+            let mounted = MountedVolumes::mount_all(
+                &sandbox.vfs,
+                thread,
+                sandbox.fs_ctx,
+                &config.volume_mounts,
+                config.guest.job_id,
+                config.volume_placement_epoch,
+                pager,
+            )?;
+            sandbox.volumes = Some(mounted);
+        }
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
             None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
@@ -627,6 +669,11 @@ impl SandboxFs {
         console_fds: Option<&ConsoleFdSnapshot>,
     ) -> Result<(Self, RestoredVfsState), WardenError> {
         config.validate_export_root()?;
+        if !config.volume_mounts.is_empty() {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "restoring a sandbox with mounted shared volumes is not supported yet".into(),
+            )));
+        }
         if config.data_socket.is_some() && config.data_worker_socket.is_some() {
             return Err(WardenError::Cli(
                 "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
@@ -685,7 +732,7 @@ impl SandboxFs {
             .restore_with_post_root(&vfs, thread, |vfs, thread| {
                 let root_ctx = vfs.create_root_fs_context(thread, 0)?;
                 let res = (|| -> Result<(), WardenError> {
-                    for dir in MOUNTPOINTS {
+                    for dir in mountpoints(config.export_root_at_exit) {
                         match vfs.mkdir(thread, root_ctx, dir, 0o755) {
                             Ok(()) | Err(Errno::EEXIST) => {}
                             Err(errno) => {
@@ -927,6 +974,7 @@ impl SandboxFs {
             installed_gpus: installed_gpus_out,
             cgroup_controller: cgroup_controller_out,
             host_cgroup_bridge: host_cgroup_bridge_out,
+            volumes: None,
             live: true,
         };
 
@@ -998,7 +1046,7 @@ impl SandboxFs {
         let vfs = &self.vfs;
         let ctx = self.fs_ctx;
         let quiescence = Arc::clone(vfs.quiescence());
-        for dir in MOUNTPOINTS {
+        for dir in mountpoints(self.export_root_at_exit) {
             match vfs.mkdir(thread, ctx, dir, 0o755) {
                 Ok(()) | Err(Errno::EEXIST) => {}
                 Err(errno) => return Err(fs_error(format!("mkdir {}", show(dir)), errno)),
@@ -1120,11 +1168,13 @@ impl SandboxFs {
             )));
         }
         self.cgroup_controller = Some(cgroup_controller);
-        let tmp = vfs
-            .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
-            .map_err(fs_err("mount /tmp"))?;
         self.tmpfs.push(Arc::new(shm));
-        self.tmpfs.push(Arc::new(tmp));
+        if !self.export_root_at_exit {
+            let tmp = vfs
+                .mount_tmpfs(thread, ctx, b"/tmp", TmpFsConfig::default())
+                .map_err(fs_err("mount /tmp"))?;
+            self.tmpfs.push(Arc::new(tmp));
+        }
         self.guestfs_mount = vfs
             .mount_at(
                 thread,
@@ -1544,6 +1594,7 @@ impl SandboxFs {
         };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
+            has_volumes: self.volumes.is_some(),
             root_is_tmpfs: self.extent_root.is_none(),
             image: self
                 .extent_root
@@ -1564,6 +1615,7 @@ impl SandboxFs {
                 .iter()
                 .map(|t| (Arc::downgrade(t), tmpfs_usage(t)))
                 .collect(),
+            scaffold: mountpoints(self.export_root_at_exit),
         }
     }
 
@@ -1762,29 +1814,40 @@ impl SandboxFs {
             .map_or(0, WardenDataFile::detach_for_clone)
     }
 
-    /// Close every guest FD and release the root, the stdin wait queue and any
-    /// `ExtentFs` file contents. Call after the address space is destroyed and
-    /// before the `MmManager` is dropped.
-    pub fn teardown(mut self, thread: &RegisteredThread) {
-        self.release(thread);
+    /// Close every guest FD, publish and unmount any shared volumes, and release
+    /// the root, the stdin wait queue and any `ExtentFs` file contents. Call after
+    /// the address space is destroyed and before the `MmManager` is dropped.
+    ///
+    /// Returns a human-readable summary if a mounted shared volume failed its final
+    /// publish (`sync_mount` or final close).
+    pub fn teardown(mut self, thread: &RegisteredThread) -> Option<String> {
+        let volume_sync_error = self.release(thread);
         // Unmapping the ~150 table regions takes about a millisecond; keep it off the
         // guest-exit path.
         let _ = thread::Builder::new()
             .name("warden-vfs-drop".into())
             .spawn(move || drop(self));
+        volume_sync_error
     }
 
-    fn release(&mut self, thread: &RegisteredThread) {
+    fn release(&mut self, thread: &RegisteredThread) -> Option<String> {
         if !std::mem::take(&mut self.live) {
-            return;
+            return None;
         }
         self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
+        if let Some(volumes) = self.volumes.as_mut() {
+            volumes.stop_recalls();
+        }
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
+        let volume_sync_error = self
+            .volumes
+            .take()
+            .and_then(|volumes| volumes.sync_and_unmount(&self.vfs, thread));
         if let Some(Err(errno)) = self.extent_root.as_ref().map(|efs| efs.unmount(thread)) {
             eprintln!("rvisor-warden: ExtentFs root unmount left mapped file contents: {errno:?}");
         }
@@ -1792,6 +1855,7 @@ impl SandboxFs {
             .tasks()
             .wait_table()
             .destroy_queue(self.stdin_queue, thread);
+        volume_sync_error
     }
 }
 
@@ -2127,6 +2191,7 @@ pub(crate) struct CapturedVfsBlobs {
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
     tty: bool,
+    has_volumes: bool,
     root_is_tmpfs: bool,
     image: Option<(Weak<ExtentFs>, Arc<RvimExtentImageSource>)>,
     vfs: Weak<Vfs>,
@@ -2139,9 +2204,22 @@ pub struct FsSnapshotGuard {
     guestfs: Weak<GuestFs>,
     gpu_file_kind: Option<FileKind>,
     tmpfs: Vec<(Weak<TmpFs>, (u64, u64))>,
+    scaffold: &'static [&'static [u8]],
 }
 
 impl FsSnapshotGuard {
+    /// Return `true` when this sandbox has mounted shared volumes (static for its lifetime).
+    pub(crate) const fn has_volumes(&self) -> bool {
+        self.has_volumes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_with_volumes() -> Self {
+        let mut guard = Self::detached();
+        guard.has_volumes = true;
+        guard
+    }
+
     /// Export the image overlay while guest tasks are stopped. The returned index
     /// directly references unchanged data in the base image.
     pub(crate) fn export_image(
@@ -2156,7 +2234,7 @@ impl FsSnapshotGuard {
         let fs = fs
             .upgrade()
             .ok_or_else(|| SnapshotError::InvalidArgument("image filesystem is gone".into()))?;
-        crate::rootfs::checkpoint_image_root(&fs, thread, base, store)
+        crate::rootfs::checkpoint_image_root(&fs, thread, base, store, self.scaffold)
             .map(Some)
             .map_err(|err| SnapshotError::InvalidArgument(format!("export image root: {err}")))
     }
@@ -2422,6 +2500,9 @@ impl FsSnapshotGuard {
         if self.tty {
             return Some("the sandbox has a terminal");
         }
+        if self.has_volumes {
+            return Some("the sandbox has mounted shared volumes");
+        }
         if !(self.root_is_tmpfs || allow_fs_capture && self.image.is_some()) {
             return Some("the root filesystem is not captured");
         }
@@ -2491,6 +2572,7 @@ impl FsSnapshotGuard {
     pub(crate) fn detached() -> Self {
         Self {
             tty: false,
+            has_volumes: false,
             root_is_tmpfs: true,
             image: None,
             vfs: Weak::new(),
@@ -2503,6 +2585,7 @@ impl FsSnapshotGuard {
             guestfs: Weak::new(),
             gpu_file_kind: None,
             tmpfs: Vec::new(),
+            scaffold: &MOUNTPOINTS,
         }
     }
 }
@@ -3380,5 +3463,37 @@ mod tests {
         assert!(resolve_backing_region(&registry, anon_region).is_none());
         registry.unregister(anon_region);
         assert!(resolve_backing_region(&registry, RegionId(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn fs_snapshot_guard_refuses_all_parts_when_volumes_mounted() {
+        let mut guard = FsSnapshotGuard::detached();
+        guard.has_volumes = true;
+
+        let err = guard.check().expect_err("check() must refuse volumes");
+        assert!(
+            matches!(err, SnapshotError::InvalidArgument(ref m) if m.contains("mounted shared volumes")),
+            "unexpected error: {err:?}"
+        );
+
+        let all_combos = [
+            SnapshotParts(0),
+            SnapshotParts::FILESYSTEM,
+            SnapshotParts::MEMORY,
+            SnapshotParts::GPU,
+            SnapshotParts::FS_AND_MEMORY,
+            SnapshotParts(SnapshotParts::FILESYSTEM.0 | SnapshotParts::GPU.0),
+            SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
+            SnapshotParts::ALL,
+        ];
+        for parts in all_combos {
+            let err = guard
+                .check_for_parts(parts)
+                .expect_err("check_for_parts must refuse volumes");
+            assert!(
+                matches!(err, SnapshotError::InvalidArgument(ref m) if m.contains("mounted shared volumes")),
+                "unexpected error for {parts:?}: {err:?}"
+            );
+        }
     }
 }

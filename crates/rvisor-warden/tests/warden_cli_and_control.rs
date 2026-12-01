@@ -949,6 +949,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         gpus: None,
         export_root: None,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1068,6 +1069,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         gpus: None,
         export_root: None,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let plat_for_server = Arc::clone(&platform);
     let server_thread = thread::spawn(move || {
@@ -1178,6 +1180,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             gpus: None,
             export_root: None,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1274,6 +1277,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             gpus: None,
             export_root: None,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1347,6 +1351,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             gpus: None,
             export_root: None,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let plat_for_server = Arc::clone(&platform);
         let server_thread = thread::spawn(move || {
@@ -1561,6 +1566,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         gpus: None,
         export_root: None,
         export_blob_dir: None,
+        volumes: vec![],
     };
     let server_thread = thread::spawn(move || {
         run_control_socket_with_launcher(&args, |_| {
@@ -1656,6 +1662,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             gpus: None,
             export_root: None,
             export_blob_dir: None,
+            volumes: vec![],
         };
         let server_thread = thread::spawn(move || {
             run_control_socket_with_fs_launcher(&args, move |boot, fs| {

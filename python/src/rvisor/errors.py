@@ -42,6 +42,22 @@ class NotFoundError(ApiError):
     """HTTP 404 Not Found error."""
 
 
+class RevisionConflictError(ApiError):
+    """HTTP 409 revision conflict error from `PATCH /v1/functions/<name>`."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = "revision_conflict",
+        body: str | None = None,
+        next_revision: int | None = None,
+    ) -> None:
+        self.next_revision = next_revision
+        super().__init__(status, message, code=code, body=body)
+
+
 class UnsupportedOperationError(ApiError):
     """HTTP 501 Not Implemented (for example, M2/M3 endpoint on a G1 server)."""
 
@@ -51,7 +67,7 @@ class TimeoutError(RvisorError):
 
 
 class DataError(RvisorError):
-    """Error returned by the rvisor data service (`RVDT` v1 binary protocol)."""
+    """Error returned by the rvisor data service (`RVDT` v2 binary protocol)."""
 
     def __init__(
         self,

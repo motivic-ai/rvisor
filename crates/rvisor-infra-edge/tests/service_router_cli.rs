@@ -139,3 +139,39 @@ fn cli_router_refuses_contradictory_auth_flags() {
         assert!(!stdout.contains("ready"), "{extra:?} started: {stdout}");
     }
 }
+
+#[test]
+fn cli_router_refuses_cold_start_timeout_above_ceiling() {
+    let api = dead_backend().to_string();
+    for extra in [
+        vec!["--public", "--cold-start-timeout-ms", "60001"],
+        vec![
+            "--api",
+            api.as_str(),
+            "--scale-from-zero",
+            "--cold-start-timeout-ms",
+            "60001",
+        ],
+        vec!["--public", "--cold-start-timeout-ms", "0"],
+    ] {
+        let mut args = base_args(dead_backend());
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run service-router");
+        assert!(!out.status.success(), "{extra:?} must refuse to start");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("ready"), "{extra:?} started: {stdout}");
+        assert!(
+            stderr.contains("60000"),
+            "{extra:?} error should name the 60000 ms limit, got stderr: {stderr}"
+        );
+    }
+
+    // At the ceiling (60000 ms), startup succeeds cleanly.
+    let (_g, at) = spawn_router(&["--public", "--cold-start-timeout-ms", "60000"]);
+    assert_eq!(status(at, None), 502);
+}

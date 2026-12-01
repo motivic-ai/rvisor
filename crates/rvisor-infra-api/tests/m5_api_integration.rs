@@ -41,9 +41,10 @@ use rvisor_infra_api::{
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, LeaderTerm, LeaseTerm,
-    PlacementEpoch, PlacementRecord, RECORD_VERSION, TerminateRequest, TerminateResponse,
-    TerminateStatus, WorkerMessage,
+    AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+    FrameHeader, HashAlgorithm, HostArch, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -169,10 +170,17 @@ fn http_send(
         headers.push((k.trim().to_owned(), v.trim().to_owned()));
     }
 
-    let mut body_bytes = vec![0u8; content_length];
-    reader
-        .read_exact(&mut body_bytes)
-        .expect("read response body");
+    let body_bytes = if method == "HEAD" {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .expect("read HEAD response body");
+        buf
+    } else {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).expect("read response body");
+        buf
+    };
     let body = String::from_utf8(body_bytes).expect("utf-8 body");
     RawHttpResp {
         status,
@@ -1617,6 +1625,707 @@ fn frontend_readonly_json_surface_and_method_restrictions() {
     }
 }
 
+fn extract_all_job_ids(body: &str) -> Vec<JobId> {
+    let mut ids = Vec::new();
+    let mut rest = body;
+    let pat = r#""job_id":""#;
+    while let Some(pos) = rest.find(pat) {
+        rest = &rest[pos + pat.len()..];
+        let end = rest.find('"').expect("closing quote for job_id");
+        ids.push(parse_job_id_str(&rest[..end]));
+        rest = &rest[end + 1..];
+    }
+    ids
+}
+
+#[test]
+fn frontend_sandboxes_cursor_pagination_walk_forward_errors_tenancy_and_state_filter() {
+    let worker = MockWorker::start();
+    let (logs, _servers, ms_cfg) = start_three_shards(Some(worker.addr));
+    let terms = [LeaderTerm(10), LeaderTerm(20), LeaderTerm(30)];
+
+    let tenants = TenantRegistry::new();
+    let mut t1 = TenantRecord::new(10, "fe-page-one", TenantQuotaMode::SplitAcrossShards);
+    t1.on_demand = TierQuota::unlimited();
+    t1.spot = TierQuota::unlimited();
+    tenants.create_tenant(t1).unwrap();
+
+    let mut t2 = TenantRecord::new(20, "fe-page-two", TenantQuotaMode::SplitAcrossShards);
+    t2.on_demand = TierQuota::unlimited();
+    t2.spot = TierQuota::unlimited();
+    tenants.create_tenant(t2).unwrap();
+
+    let key1 = tenants.issue_api_key(10, "k1").unwrap().plaintext_key;
+    let key2 = tenants.issue_api_key(20, "k2").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::MultiShard(ms_cfg),
+        )
+        .with_api_key(Some("admin-page".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+
+    let auth1 = format!("Bearer {key1}");
+    let auth2 = format!("Bearer {key2}");
+    let auth_admin = "Bearer admin-page";
+
+    // 0. Empty list pagination: `next_cursor: null` and a `watermark` that `after=` accepts.
+    let empty_p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(empty_p1.status, 200, "empty p1={}", empty_p1.body);
+    assert!(extract_all_job_ids(&empty_p1.body).is_empty());
+    assert!(empty_p1.body.contains(r#""next_cursor":null"#));
+    assert_eq!(extract_json_u64(&empty_p1.body, "limit"), Some(10));
+    let empty_wm = extract_json_str(&empty_p1.body, "watermark").expect("empty watermark");
+
+    let empty_after = http_send(
+        addr,
+        "GET",
+        &format!("/v1/frontend/sandboxes?after={empty_wm}"),
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(empty_after.status, 200, "empty after={}", empty_after.body);
+    assert!(extract_all_job_ids(&empty_after.body).is_empty());
+    assert!(!empty_after.body.contains(r#""next_cursor""#));
+    assert_eq!(
+        extract_json_str(&empty_after.body, "watermark").as_deref(),
+        Some(empty_wm.as_str())
+    );
+
+    // Create 8 jobs for tenant 10 and 4 jobs for tenant 20 across the 3 shards.
+    let mut t1_initial = Vec::new();
+    for i in 1..=8u8 {
+        let (hex, _) = req_id_hex(i, 10);
+        let r = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+        );
+        assert_eq!(r.status, 201, "create t1[{i}] failed: {}", r.body);
+        t1_initial.push(parse_job_id_str(
+            &extract_json_str(&r.body, "job_id").unwrap(),
+        ));
+    }
+
+    let mut t2_initial = Vec::new();
+    for i in 1..=4u8 {
+        let (hex, _) = req_id_hex(i, 20);
+        let r = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth2),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+        );
+        assert_eq!(r.status, 201, "create t2[{i}] failed: {}", r.body);
+        t2_initial.push(parse_job_id_str(
+            &extract_json_str(&r.body, "job_id").unwrap(),
+        ));
+    }
+
+    // 1. Unpaginated response (no limit/cursor/after): identical shape to today.
+    let unpag = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(unpag.status, 200);
+    assert!(unpag.body.contains(r#""surface":"frontend_readonly_v1""#));
+    assert!(unpag.body.contains(r#""summary":{"#));
+    assert!(unpag.body.contains(r#""total":12"#));
+    assert!(!unpag.body.contains(r#""next_cursor""#));
+    assert!(!unpag.body.contains(r#""watermark""#));
+    assert!(!unpag.body.contains(r#""limit""#));
+
+    // 2. Multi-page backward walk as admin while creating new jobs between pages.
+    let p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=3",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(p1.status, 200, "p1={}", p1.body);
+    assert!(p1.body.contains(r#""surface":"frontend_readonly_v1""#));
+    assert_eq!(extract_json_u64(&p1.body, "limit"), Some(3));
+    assert!(!p1.body.contains(r#""summary""#));
+    let admin_wm = extract_json_str(&p1.body, "watermark").expect("watermark on p1");
+    let admin_p1_cursor = extract_json_str(&p1.body, "next_cursor").expect("next_cursor on p1");
+
+    // Create 2 new jobs mid-walk (must NOT appear in the backward walk, MUST appear in `after`).
+    let mut created_mid_walk = Vec::new();
+    for i in 101..=102u8 {
+        let (hex, _) = req_id_hex(i, 99);
+        let r = http_send(
+            addr,
+            "POST",
+            "/v1/sandboxes",
+            &[
+                ("Authorization", &auth1),
+                ("Content-Type", "application/json"),
+            ],
+            &format!(r#"{{"request_id":"{hex}","memory_mib":128}}"#),
+        );
+        assert_eq!(r.status, 201, "mid-walk create failed: {}", r.body);
+        created_mid_walk.push(parse_job_id_str(
+            &extract_json_str(&r.body, "job_id").unwrap(),
+        ));
+    }
+
+    let mut walked = extract_all_job_ids(&p1.body);
+    assert_eq!(walked.len(), 3);
+    let mut next_cur = Some(admin_p1_cursor.clone());
+    while let Some(tok) = next_cur {
+        let resp = http_send(
+            addr,
+            "GET",
+            &format!("/v1/frontend/sandboxes?limit=3&cursor={tok}"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(resp.status, 200, "walk page failed: {}", resp.body);
+        assert!(!resp.body.contains(r#""summary""#));
+        assert_eq!(extract_json_u64(&resp.body, "limit"), Some(3));
+        assert_eq!(
+            extract_json_str(&resp.body, "watermark").as_deref(),
+            Some(admin_wm.as_str())
+        );
+        let ids = extract_all_job_ids(&resp.body);
+        assert!(ids.len() <= 3);
+        walked.extend(ids);
+        if resp.body.contains(r#""next_cursor":null"#) {
+            next_cur = None;
+        } else {
+            next_cur = Some(extract_json_str(&resp.body, "next_cursor").expect("next_cursor"));
+        }
+    }
+
+    // Walk order must be strictly descending by (sequence, shard).
+    for w in walked.windows(2) {
+        assert!(
+            (w[0].sequence, w[0].shard) > (w[1].sequence, w[1].shard),
+            "expected strictly descending order: {:?} then {:?}",
+            w[0],
+            w[1]
+        );
+    }
+    let expected_initial: HashSet<JobId> = t1_initial
+        .iter()
+        .chain(t2_initial.iter())
+        .copied()
+        .collect();
+    let walked_set: HashSet<JobId> = walked.iter().copied().collect();
+    assert_eq!(walked.len(), expected_initial.len());
+    assert_eq!(walked_set, expected_initial);
+    for id in &created_mid_walk {
+        assert!(!walked_set.contains(id), "mid-walk job leaked into walk");
+    }
+
+    // Forward read (`after=<watermark>`) returns the 2 mid-walk jobs oldest-first, omits `next_cursor`.
+    let mut cur_wm = admin_wm.clone();
+    let mut fwd_seen = Vec::new();
+    loop {
+        let resp = http_send(
+            addr,
+            "GET",
+            &format!("/v1/frontend/sandboxes?after={cur_wm}&limit=1"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(resp.status, 200, "forward page failed: {}", resp.body);
+        assert!(!resp.body.contains(r#""next_cursor""#));
+        assert!(!resp.body.contains(r#""summary""#));
+        assert_eq!(extract_json_u64(&resp.body, "limit"), Some(1));
+        let new_wm = extract_json_str(&resp.body, "watermark").expect("forward watermark");
+        let ids = extract_all_job_ids(&resp.body);
+        if ids.is_empty() {
+            assert_eq!(
+                new_wm, cur_wm,
+                "watermark should stay unchanged when caught up"
+            );
+            break;
+        }
+        assert_eq!(ids.len(), 1);
+        fwd_seen.extend(ids);
+        cur_wm = new_wm;
+    }
+    assert_eq!(fwd_seen.len(), 2);
+    assert!(
+        (fwd_seen[0].sequence, fwd_seen[0].shard) < (fwd_seen[1].sequence, fwd_seen[1].shard),
+        "forward read must be oldest first: {fwd_seen:?}"
+    );
+    let fwd_set: HashSet<JobId> = fwd_seen.iter().copied().collect();
+    let expected_mid: HashSet<JobId> = created_mid_walk.iter().copied().collect();
+    assert_eq!(fwd_set, expected_mid);
+
+    // Default limit (100) when `after` is passed without `limit`.
+    let default_lim = http_send(
+        addr,
+        "GET",
+        &format!("/v1/frontend/sandboxes?after={cur_wm}"),
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(default_lim.status, 200);
+    assert_eq!(extract_json_u64(&default_lim.body, "limit"), Some(100));
+
+    // HEAD on paginated requests returns 200 JSON with empty body and GET's Content-Length.
+    for path in [
+        "/v1/frontend/sandboxes?limit=3".to_owned(),
+        format!("/v1/frontend/sandboxes?limit=3&cursor={admin_p1_cursor}"),
+        format!("/v1/frontend/sandboxes?after={cur_wm}"),
+    ] {
+        let get_r = http_send(addr, "GET", &path, &[("Authorization", auth_admin)], "");
+        let head_r = http_send(addr, "HEAD", &path, &[("Authorization", auth_admin)], "");
+        assert_eq!(head_r.status, 200, "HEAD {path} failed");
+        assert_eq!(head_r.header("content-type"), Some("application/json"));
+        assert!(head_r.body.is_empty(), "HEAD {path} must not send a body");
+        assert_eq!(
+            head_r.header("content-length"),
+            Some(get_r.body.len().to_string().as_str())
+        );
+    }
+
+    // 3. `limit` clamping and 400 error cases.
+    let clamped = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=9999",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(clamped.status, 200);
+    assert_eq!(extract_json_u64(&clamped.body, "limit"), Some(500));
+
+    for (path, expected_err) in [
+        ("/v1/frontend/sandboxes?limit=0", "invalid_request"),
+        ("/v1/frontend/sandboxes?limit=abc", "invalid_request"),
+        ("/v1/frontend/sandboxes?limit=-3", "invalid_request"),
+        ("/v1/frontend/sandboxes?limit=", "invalid_request"),
+        ("/v1/frontend/sandboxes?state=bogus", "invalid_request"),
+        (
+            "/v1/frontend/sandboxes?limit=2&state=bogus",
+            "invalid_request",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}&after={admin_wm}"),
+            "invalid_request",
+        ),
+        (
+            "/v1/frontend/sandboxes?cursor=not!valid!b64",
+            "invalid_cursor",
+        ),
+        ("/v1/frontend/sandboxes?cursor=", "invalid_cursor"),
+        ("/v1/frontend/sandboxes?after=AAAA", "invalid_cursor"),
+        (
+            &format!("/v1/frontend/sandboxes?cursor={admin_wm}"),
+            "invalid_cursor",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?after={admin_p1_cursor}"),
+            "invalid_cursor",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}&state=pending"),
+            "invalid_cursor",
+        ),
+        (
+            &format!("/v1/frontend/sandboxes?after={admin_wm}&state=running"),
+            "invalid_cursor",
+        ),
+    ] {
+        let r = http_send(addr, "GET", path, &[("Authorization", auth_admin)], "");
+        assert_eq!(
+            r.status, 400,
+            "GET {path} expected 400, got {}: {}",
+            r.status, r.body
+        );
+        assert_eq!(
+            extract_json_str(&r.body, "error").as_deref(),
+            Some(expected_err),
+            "GET {path} body={}",
+            r.body
+        );
+    }
+
+    // 4. Tenant isolation & scope binding: tenant 10 pages never contain tenant 20 jobs,
+    //    and tenant 10's tokens are refused for tenant 20 and for admin.
+    let t1_p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=3",
+        &[("Authorization", &auth1)],
+        "",
+    );
+    assert_eq!(t1_p1.status, 200);
+    let t1_cursor = extract_json_str(&t1_p1.body, "next_cursor").expect("t1 next_cursor");
+    let t1_wm = extract_json_str(&t1_p1.body, "watermark").expect("t1 watermark");
+
+    // Walk all pages for tenant 10 and assert no tenant 20 job appears.
+    let t2_set: HashSet<JobId> = t2_initial.iter().copied().collect();
+    let mut t1_seen: HashSet<JobId> = extract_all_job_ids(&t1_p1.body).into_iter().collect();
+    let mut t1_next = Some(t1_cursor.clone());
+    while let Some(tok) = t1_next {
+        let r = http_send(
+            addr,
+            "GET",
+            &format!("/v1/frontend/sandboxes?limit=3&cursor={tok}"),
+            &[("Authorization", &auth1)],
+            "",
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            extract_json_str(&r.body, "watermark").as_deref(),
+            Some(t1_wm.as_str())
+        );
+        for id in extract_all_job_ids(&r.body) {
+            assert!(!t2_set.contains(&id), "tenant 10 saw tenant 20 job {id:?}");
+            assert!(t1_seen.insert(id));
+        }
+        if r.body.contains(r#""next_cursor":null"#) {
+            t1_next = None;
+        } else {
+            t1_next = Some(extract_json_str(&r.body, "next_cursor").unwrap());
+        }
+    }
+    let expected_t1: HashSet<JobId> = t1_initial
+        .iter()
+        .chain(created_mid_walk.iter())
+        .copied()
+        .collect();
+    assert_eq!(t1_seen, expected_t1);
+
+    // Tenant 10's cursor and watermark are refused for tenant 20 and for admin.
+    for other_auth in [&auth2 as &str, auth_admin] {
+        for path in [
+            format!("/v1/frontend/sandboxes?cursor={t1_cursor}"),
+            format!("/v1/frontend/sandboxes?after={t1_wm}"),
+        ] {
+            let r = http_send(addr, "GET", &path, &[("Authorization", other_auth)], "");
+            assert_eq!(
+                r.status, 400,
+                "cross-scope {path} should be 400: {}",
+                r.body
+            );
+            assert_eq!(
+                extract_json_str(&r.body, "error").as_deref(),
+                Some("invalid_cursor")
+            );
+        }
+    }
+    // Admin's cursor and watermark are refused for tenant 10.
+    for path in [
+        format!("/v1/frontend/sandboxes?cursor={admin_p1_cursor}"),
+        format!("/v1/frontend/sandboxes?after={admin_wm}"),
+    ] {
+        let r = http_send(addr, "GET", &path, &[("Authorization", &auth1)], "");
+        assert_eq!(
+            r.status, 400,
+            "admin token used by tenant should be 400: {}",
+            r.body
+        );
+        assert_eq!(
+            extract_json_str(&r.body, "error").as_deref(),
+            Some("invalid_cursor")
+        );
+    }
+
+    // 5. `state` filter: transition jobs into Placed, Running, and Exited states.
+    let placed_id = t1_initial[0];
+    let running_id = t1_initial[1];
+    let exited_id = t1_initial[2];
+
+    for jid in [placed_id, running_id, exited_id] {
+        let s = jid.shard as usize;
+        logs[s]
+            .append_placement(
+                terms[s],
+                PlacementRecord::assigned(jid, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+            )
+            .unwrap();
+    }
+    logs[running_id.shard as usize].report_ready(ReadyReport {
+        job_id: running_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: "unix:///run/fe-run.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    logs[exited_id.shard as usize]
+        .append_exit(
+            terms[exited_id.shard as usize],
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: exited_id,
+                reason: ExitReason::Exited,
+                worker_id: 77,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+
+    for (st, expected_id) in [
+        ("placed", placed_id),
+        ("running", running_id),
+        ("exited", exited_id),
+    ] {
+        let r = http_send(
+            addr,
+            "GET",
+            &format!("/v1/frontend/sandboxes?limit=10&state={st}"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(r.status, 200, "state={st} failed: {}", r.body);
+        let ids = extract_all_job_ids(&r.body);
+        assert_eq!(
+            ids,
+            vec![expected_id],
+            "state={st} returned wrong jobs: {}",
+            r.body
+        );
+        assert!(r.body.contains(&format!(r#""state":"{st}""#)));
+    }
+
+    // Pending filter returns all remaining 11 pending jobs across pages, and a state-filtered
+    // cursor is rejected if presented without `state` or with a different `state`.
+    let pend_p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=5&state=pending",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(pend_p1.status, 200);
+    let pend_cur = extract_json_str(&pend_p1.body, "next_cursor").expect("pending cursor");
+    let mut pend_ids = extract_all_job_ids(&pend_p1.body);
+    let mut pnext = Some(pend_cur.clone());
+    while let Some(tok) = pnext {
+        let r = http_send(
+            addr,
+            "GET",
+            &format!("/v1/frontend/sandboxes?limit=5&state=pending&cursor={tok}"),
+            &[("Authorization", auth_admin)],
+            "",
+        );
+        assert_eq!(r.status, 200);
+        pend_ids.extend(extract_all_job_ids(&r.body));
+        if r.body.contains(r#""next_cursor":null"#) {
+            pnext = None;
+        } else {
+            pnext = Some(extract_json_str(&r.body, "next_cursor").unwrap());
+        }
+    }
+    assert_eq!(pend_ids.len(), 11);
+    for id in [placed_id, running_id, exited_id] {
+        assert!(!pend_ids.contains(&id));
+    }
+
+    // Mismatched `state` with cursor -> 400 invalid_cursor.
+    for path in [
+        format!("/v1/frontend/sandboxes?cursor={pend_cur}"),
+        format!("/v1/frontend/sandboxes?cursor={pend_cur}&state=running"),
+    ] {
+        let r = http_send(addr, "GET", &path, &[("Authorization", auth_admin)], "");
+        assert_eq!(r.status, 400, "state mismatch on {path}: {}", r.body);
+        assert_eq!(
+            extract_json_str(&r.body, "error").as_deref(),
+            Some("invalid_cursor")
+        );
+    }
+
+    // `state=<valid>` with no other parameter keeps the legacy envelope with a filtered summary
+    // and ascending `(shard, sequence)` order.
+    let unpag_running = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?state=running",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(
+        unpag_running.status, 200,
+        "unpag running={}",
+        unpag_running.body
+    );
+    assert!(
+        unpag_running
+            .body
+            .contains(r#""surface":"frontend_readonly_v1""#)
+    );
+    assert!(unpag_running.body.contains(r#""summary":{"#));
+    assert!(!unpag_running.body.contains(r#""limit""#));
+    assert!(!unpag_running.body.contains(r#""next_cursor""#));
+    assert!(!unpag_running.body.contains(r#""watermark""#));
+    assert_eq!(extract_all_job_ids(&unpag_running.body), vec![running_id]);
+    assert_eq!(extract_json_u64(&unpag_running.body, "total"), Some(1));
+    assert_eq!(extract_json_u64(&unpag_running.body, "running"), Some(1));
+    assert_eq!(extract_json_u64(&unpag_running.body, "pending"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_running.body, "placed"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_running.body, "exited"), Some(0));
+    assert_eq!(
+        extract_json_u64(&unpag_running.body, "shard_count"),
+        Some(3)
+    );
+
+    let unpag_pending = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?state=pending",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(unpag_pending.status, 200);
+    assert!(unpag_pending.body.contains(r#""summary":{"#));
+    assert!(!unpag_pending.body.contains(r#""limit""#));
+    assert!(!unpag_pending.body.contains(r#""next_cursor""#));
+    assert!(!unpag_pending.body.contains(r#""watermark""#));
+    let unpag_pend_ids = extract_all_job_ids(&unpag_pending.body);
+    assert_eq!(unpag_pend_ids.len(), 11);
+    for w in unpag_pend_ids.windows(2) {
+        assert!(
+            (w[0].shard, w[0].sequence) < (w[1].shard, w[1].sequence),
+            "unpaginated state=pending not sorted by (shard, sequence): {:?} then {:?}",
+            w[0],
+            w[1]
+        );
+    }
+    assert_eq!(extract_json_u64(&unpag_pending.body, "total"), Some(11));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "pending"), Some(11));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "placed"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "running"), Some(0));
+    assert_eq!(extract_json_u64(&unpag_pending.body, "exited"), Some(0));
+}
+
+#[test]
+fn frontend_sandboxes_cursor_shard_ceiling_503_and_max_token_round_trip() {
+    let mut shards = Vec::with_capacity(513);
+    for sid in 0..513u16 {
+        let log = SharedShardLog::new(ShardLog::in_memory(sid, LeaderTerm(1)));
+        let tenant_id = if sid < 512 { 10 } else { 20 };
+        let mut rid = [0u8; 16];
+        rid[..2].copy_from_slice(&sid.to_le_bytes());
+        rid[2] = tenant_id as u8;
+        let req = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id,
+            request_id: rid,
+            manifest_digest: [0u8; 32],
+            spec_digest: [0u8; 32],
+            cpu_millis: 1000,
+            memory_mib: 128,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+        };
+        log.append_create(Some(LeaderTerm(1)), req, 1).unwrap();
+        shards.push((sid, log));
+    }
+
+    let tenants = TenantRegistry::new();
+    let mut t10 = TenantRecord::new(10, "max-shards-t10", TenantQuotaMode::SplitAcrossShards);
+    t10.on_demand = TierQuota::unlimited();
+    tenants.create_tenant(t10).unwrap();
+    let key10 = tenants.issue_api_key(10, "k10").unwrap().plaintext_key;
+
+    let api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedMultiShard(shards),
+        )
+        .with_api_key(Some("admin-ceiling".into()))
+        .with_tenants(tenants),
+    )
+    .expect("start api");
+    let addr = api.local_addr();
+    let auth10 = format!("Bearer {key10}");
+    let auth_admin = "Bearer admin-ceiling";
+
+    // Tenant 10 spans exactly 512 shards: page 1 succeeds and its cursor fits the HTTP request line.
+    let p1 = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", &auth10)],
+        "",
+    );
+    assert_eq!(p1.status, 200, "512-shard p1 failed: {}", p1.body);
+    let next_cur = extract_json_str(&p1.body, "next_cursor").expect("512-shard next_cursor");
+    let p2 = http_send(
+        addr,
+        "GET",
+        &format!("/v1/frontend/sandboxes?limit=10&cursor={next_cur}"),
+        &[("Authorization", &auth10)],
+        "",
+    );
+    assert_eq!(p2.status, 200, "512-shard p2 failed: {}", p2.body);
+    assert_eq!(extract_all_job_ids(&p2.body).len(), 10);
+
+    // Admin sees 513 shards: paginated request returns 503 cursor_unavailable, never an oversized token.
+    let over = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes?limit=10",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(over.status, 503, "513-shard expected 503: {}", over.body);
+    assert_eq!(over.header("content-type"), Some("application/json"));
+    assert_eq!(
+        extract_json_str(&over.body, "error").as_deref(),
+        Some("cursor_unavailable")
+    );
+
+    // Unpaginated request still succeeds across all 513 shards.
+    let unpag = http_send(
+        addr,
+        "GET",
+        "/v1/frontend/sandboxes",
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(unpag.status, 200);
+    assert_eq!(extract_json_u64(&unpag.body, "total"), Some(513));
+}
+
 #[test]
 fn cli_multi_shard_flag_serves_three_shards_end_to_end() {
     let tmp = TempDir::new("rvisor-m5-cli-shards");
@@ -3031,6 +3740,8 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                         balancing_policy: BalancingPolicy::LeastInFlight,
                         scale_from_zero: true,
                         drain_timeout_ms: 5_000,
+                        hold_timeout_ms: None,
+                        max_held: None,
                         auth_mode: Default::default(),
                         replicas: vec![ReplicaEndpoint {
                             job_id: self.woken_job_id,
@@ -3156,6 +3867,8 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 7),
@@ -3603,6 +4316,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::LeastInFlight,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![
                     ReplicaEndpoint {
@@ -3643,6 +4358,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -3664,6 +4381,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -3795,6 +4514,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(2, 9),

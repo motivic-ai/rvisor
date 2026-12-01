@@ -76,9 +76,10 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, EgressBlock, EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory,
-    IpCidr, LocationEntry, LocationLookup, ManualClock, MockUpstreamResolver, MonotonicClock,
-    NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, ShmNicError, Switch, SwitchConfig,
-    UdpTunnelTransport, UpstreamResolver, WardenNicDriver, WardenNicPumpConfig, WardenShmNicPump,
+    IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet, MockUpstreamResolver,
+    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, ShmNicError,
+    Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver, WardenNicDriver,
+    WardenNicPumpConfig, WardenShmNicPump,
 };
 
 const GUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1664,7 +1665,9 @@ fn run_4layer_live_guest<P: Platform + 'static>(platform: Arc<P>, platform_label
         worker_addr: switch.local_tunnel_addr(),
         region_id,
         epoch: PlacementEpoch(1),
+        tenant_id,
         network_id,
+        mesh_ids: MeshSet::EMPTY,
     });
     edge_dir.set_location(
         job_id,

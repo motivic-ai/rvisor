@@ -35,7 +35,7 @@ use rvisor_infra_edge::tunnel::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
     DedicatedIngressIp, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MockUpstreamResolver,
+    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MeshSet, MockUpstreamResolver,
     MovedPayload as SwitchMovedPayload, NicFrame, NicFrameFlags, NonceGenerator, RateLimits,
     SandboxRegistration, Switch, SwitchConfig, TransportMeta, TunnelCrypto,
     TunnelFlags as SwitchTunnelFlags, TunnelHeader as SwitchTunnelHeader,
@@ -350,6 +350,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         sandbox_id,
         PlacementEpoch(2),
         network_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");
@@ -675,7 +676,8 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
             SwitchTunnelFlags::DEDICATED_INGRESS
                 .union(SwitchTunnelFlags::EGRESS_RETURN)
                 .union(SwitchTunnelFlags::CONTROL_ENDPOINT)
-                .union(SwitchTunnelFlags::EGRESS_OUTBOUND),
+                .union(SwitchTunnelFlags::EGRESS_OUTBOUND)
+                .union(SwitchTunnelFlags::EDGE_INGRESS),
             payload.len() as u32,
         );
         sw_hdr.version = version;
@@ -689,7 +691,8 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
             EdgeTunnelFlags::DEDICATED_INGRESS
                 .union(EdgeTunnelFlags::EGRESS_RETURN)
                 .union(EdgeTunnelFlags::CONTROL_ENDPOINT)
-                .union(EdgeTunnelFlags::EGRESS_OUTBOUND),
+                .union(EdgeTunnelFlags::EGRESS_OUTBOUND)
+                .union(EdgeTunnelFlags::EDGE_INGRESS),
             payload.len() as u32,
         );
         edge_hdr.version = version;
@@ -703,6 +706,17 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         assert_eq!(SwitchTunnelHeader::decode(&edge_raw).unwrap(), sw_hdr);
         assert_eq!(EdgeTunnelHeader::decode(&sw_raw).unwrap(), edge_hdr);
     }
+
+    assert_eq!(
+        rvisor_worker_switch::DEFAULT_EDGE_INGRESS_PREFIX,
+        rvisor_infra_edge::router::DEFAULT_EDGE_INGRESS_PREFIX_48,
+        "default edge-ingress /48 prefix must match across switch and edge"
+    );
+    assert_eq!(
+        rvisor_worker_switch::AddressConfig::default().edge_ingress_prefix,
+        EdgeRouterConfig::default().edge_ingress_prefix_48,
+        "default AddressConfig and EdgeRouterConfig edge-ingress prefixes must match"
+    );
 
     // 2. MovedPayload parity (IPv4 and IPv6)
     for addr_str in ["127.0.0.1:41234", "[2001:db8::42]:54321"] {

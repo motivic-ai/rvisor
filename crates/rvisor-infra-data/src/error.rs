@@ -6,7 +6,7 @@ use std::io;
 use rvisor_blob::BlobError;
 use rvisor_protocol::WireError;
 
-/// Wire status code carried in `RVDT` v1 response frame headers.
+/// Wire status code carried in `RVDT` v2 response frame headers.
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StatusCode {
