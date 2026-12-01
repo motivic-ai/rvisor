@@ -19,8 +19,9 @@
 //! - `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>[&epoch=<16-hex>]`
 //!   (Admin, `ingress_signer_token`, or scoped service router token)
 //!
-//! Every JSON response under `/v1/internal/ingress/` (and `GET /v1/ingress/lookup`) that
-//! carries `directory_version` also carries `directory_epoch` (16 lower-case hex digits).
+//! Every JSON response under `/v1/internal/ingress/` (and the edge's two lookups,
+//! `GET /v1/ingress/lookup` and `GET /v1/ingress/acme/<host>/<token>`) that carries
+//! `directory_version` also carries `directory_epoch` (16 lower-case hex digits).
 //! Versions compare only within one epoch; passing `epoch` on `/version` answers at once
 //! without parking when the epoch differs. Each API process holds its own in-memory
 //! directory, counter, and epoch.

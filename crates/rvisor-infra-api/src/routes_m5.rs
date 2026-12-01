@@ -1398,6 +1398,7 @@ fn handle_ingress_set_acme(
 
 fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let Some(ch) = state.ingress.lookup_acme_http01(host, token) else {
         let mut obj = JsonObject::new();
         obj.insert("error".into(), JsonValue::from("not_found"));
@@ -1406,6 +1407,7 @@ fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> Http
             JsonValue::from("ACME HTTP-01 challenge not found or domain revoked"),
         );
         obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+        obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
         return HttpResponse::json(404, "Not Found", &JsonValue::Object(obj));
     };
     let mut obj = JsonObject::new();
@@ -1416,6 +1418,7 @@ fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> Http
         JsonValue::from(ch.key_authorization),
     );
     obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+    obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 

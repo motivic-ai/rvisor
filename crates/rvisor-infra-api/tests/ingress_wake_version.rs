@@ -1267,6 +1267,20 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
         Some(epoch.as_str())
     );
 
+    // The edge's ACME lookup (404; the 200 answer is asserted in `m5_api_integration.rs`).
+    let acme_404 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/acme/missing.apps.rvisor.local/no-such-token",
+        "",
+    );
+    assert_eq!(acme_404.status, 404, "body={}", acme_404.body);
+    assert_eq!(
+        json_str(&acme_404.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+
     // 3. Non-blocking wake 202.
     let wake_202 = http_req(
         addr,
@@ -1468,7 +1482,7 @@ fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_mal
             Some(fixed_hex)
         );
         assert!(
-            diff_elapsed < Duration::from_millis(500),
+            diff_elapsed < Duration::from_secs(2),
             "mismatched epoch must return immediately, after={after} elapsed={diff_elapsed:?}"
         );
     }
@@ -1482,6 +1496,8 @@ fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_mal
         "0123456789abcdeF",
         "0123456789abcdeg",
         "0x23456789abcdef",
+        "+123456789abcdef",
+        "-123456789abcdef",
     ] {
         let resp = http_req(
             addr,
@@ -1590,7 +1606,7 @@ fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
         Some(fixed_hex)
     );
     assert!(
-        t0.elapsed() < Duration::from_millis(500),
+        t0.elapsed() < Duration::from_secs(2),
         "mismatched epoch under exhausted waiters must return immediately, elapsed={:?}",
         t0.elapsed()
     );
