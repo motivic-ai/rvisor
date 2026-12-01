@@ -7,22 +7,20 @@
 //! - `rootfs.ext4`: 64 MiB ext4 root filesystem built without root privileges
 //! - `MANIFEST`: pinned kernel version and SHA-256 digests of inputs and artifacts
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, Permissions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
 
 use crate::{
-    BUSYBOX_APK_SHA256_X86_64, EM_X86_64, FixtureArch, download_pinned, fetch_busybox, run_checked,
-    sha256_file, unique_tmp_path,
+    FixtureArch, download_pinned, run_checked, sha256_bytes, sha256_file, unique_tmp_path,
 };
 
 /// Bump whenever this builder's layout, init script, or build recipe changes.
-pub(crate) const VIVID_BUILDER_VERSION: &str = "1";
+pub(crate) const VIVID_BUILDER_VERSION: &str = "2";
 
 /// Pinned Linux 6.1 LTS release from kernel.org (`cdn.kernel.org/pub/linux/kernel/v6.x/`).
 pub(crate) const VIVID_KERNEL_VERSION: &str = "6.1.193";
@@ -47,8 +45,22 @@ const ROOTFS_HASH_SEED: &str = "9a8b7c6d-5e4f-4321-89ab-fedcba987654";
 
 const STAMP_FILE: &str = ".vivid-build-stamp";
 const MANIFEST_FILE: &str = "MANIFEST";
+const KERNEL_OBJ_DIR_PREFIX: &str = "x86_64-vivid-kernel";
+
+const KERNEL_ARTIFACTS: [&str; 3] = ["vmlinux", "bzImage", "kernel.config"];
+const VIVID_ARTIFACTS: [&str; 5] = [
+    "vmlinux",
+    "bzImage",
+    "kernel.config",
+    "rootfs.ext4",
+    MANIFEST_FILE,
+];
 
 const VIVID_INIT_SCRIPT: &str = r#"#!/bin/sh
+# Vivid guest PID 1 init: mounts /proc, /sys, /dev, /run, and /tmp, writes
+# VIVID-FIXTURE-READY if /dev/console is a character device, then checks
+# vivid.exit=reboot BEFORE execing /sbin/rvisor-vivid-agent (or /bin/sh).
+# Execing the agent as PID 1 intentionally panics the guest if the agent exits.
 export PATH=/sbin:/bin
 
 is_mounted() {
@@ -76,7 +88,9 @@ if ! is_mounted /tmp; then
     mount -t tmpfs tmpfs /tmp
 fi
 
-echo "VIVID-FIXTURE-READY" > /dev/console
+if [ -c /dev/console ]; then
+    echo "VIVID-FIXTURE-READY" > /dev/console
+fi
 
 cmdline=""
 if [ -r /proc/cmdline ]; then
@@ -94,7 +108,10 @@ if [ -x /sbin/rvisor-vivid-agent ]; then
     exec /sbin/rvisor-vivid-agent
 fi
 
-exec /bin/sh </dev/console >/dev/console 2>&1
+if [ -c /dev/console ]; then
+    exec /bin/sh </dev/console >/dev/console 2>&1
+fi
+exec /bin/sh
 "#;
 
 /// BusyBox applets symlinked in `/bin` (pointing to `busybox`).
@@ -115,39 +132,29 @@ pub(crate) struct VividBuildOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BuildStamp {
-    pub(crate) builder_version: String,
-    pub(crate) kernel_version: String,
-    pub(crate) source_archive_sha256: String,
-    pub(crate) config_fragment_sha256: String,
-    pub(crate) busybox_sha256: String,
-    pub(crate) vivid_agent_sha256: Option<String>,
+    pub(crate) kernel_inputs_sha256: String,
+    pub(crate) rootfs_inputs_sha256: String,
+    pub(crate) artifacts: BTreeMap<String, String>,
 }
 
 impl BuildStamp {
     pub(crate) fn to_text(&self) -> String {
-        let agent = self.vivid_agent_sha256.as_deref().unwrap_or("none");
-        format!(
-            "builder_version={}\n\
-             kernel_version={}\n\
-             source_archive_sha256={}\n\
-             config_fragment_sha256={}\n\
-             busybox_sha256={}\n\
-             vivid_agent_sha256={agent}\n",
-            self.builder_version,
-            self.kernel_version,
-            self.source_archive_sha256,
-            self.config_fragment_sha256,
-            self.busybox_sha256,
-        )
+        let mut out = format!(
+            "kernel_inputs_sha256={}\nrootfs_inputs_sha256={}\n",
+            self.kernel_inputs_sha256, self.rootfs_inputs_sha256
+        );
+        for name in VIVID_ARTIFACTS {
+            if let Some(sha) = self.artifacts.get(name) {
+                out.push_str(&format!("{name}_sha256={sha}\n"));
+            }
+        }
+        out
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let mut builder_version = None;
-        let mut kernel_version = None;
-        let mut source_archive_sha256 = None;
-        let mut config_fragment_sha256 = None;
-        let mut busybox_sha256 = None;
-        let mut vivid_agent_sha256 = None;
+        let mut kernel_inputs_sha256 = None;
+        let mut rootfs_inputs_sha256 = None;
+        let mut artifacts = BTreeMap::new();
 
         for raw in text.lines() {
             let line = raw.trim();
@@ -155,42 +162,100 @@ impl BuildStamp {
                 continue;
             }
             let (key, val) = line.split_once('=')?;
+            if val.is_empty() {
+                return None;
+            }
             match key {
-                "builder_version" => builder_version = Some(val.to_owned()),
-                "kernel_version" => kernel_version = Some(val.to_owned()),
-                "source_archive_sha256" => source_archive_sha256 = Some(val.to_owned()),
-                "config_fragment_sha256" => config_fragment_sha256 = Some(val.to_owned()),
-                "busybox_sha256" => busybox_sha256 = Some(val.to_owned()),
-                "vivid_agent_sha256" => {
-                    vivid_agent_sha256 = Some(if val == "none" {
-                        None
-                    } else {
-                        Some(val.to_owned())
-                    });
+                "kernel_inputs_sha256" => kernel_inputs_sha256 = Some(val.to_owned()),
+                "rootfs_inputs_sha256" => rootfs_inputs_sha256 = Some(val.to_owned()),
+                _ => {
+                    let name = key.strip_suffix("_sha256")?;
+                    if !VIVID_ARTIFACTS.contains(&name) {
+                        return None;
+                    }
+                    artifacts.insert(name.to_owned(), val.to_owned());
                 }
-                _ => return None,
             }
         }
 
+        if VIVID_ARTIFACTS
+            .iter()
+            .any(|name| !artifacts.contains_key(*name))
+        {
+            return None;
+        }
+
         Some(Self {
-            builder_version: builder_version?,
-            kernel_version: kernel_version?,
-            source_archive_sha256: source_archive_sha256?,
-            config_fragment_sha256: config_fragment_sha256?,
-            busybox_sha256: busybox_sha256?,
-            vivid_agent_sha256: vivid_agent_sha256?,
+            kernel_inputs_sha256: kernel_inputs_sha256?,
+            rootfs_inputs_sha256: rootfs_inputs_sha256?,
+            artifacts,
         })
     }
+}
 
-    pub(crate) fn kernel_matches(&self, other: &Self) -> bool {
-        self.builder_version == other.builder_version
-            && self.kernel_version == other.kernel_version
-            && self.source_archive_sha256 == other.source_archive_sha256
-            && self.config_fragment_sha256 == other.config_fragment_sha256
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReuseDecision {
+    /// Stamp inputs and every artifact's on-disk digest match.
+    ReuseAll,
+    /// Kernel inputs and all kernel artifacts match the stamp; rebuild rootfs, MANIFEST, and stamp.
+    RebuildRootfs { reason: String },
+    /// Rebuild kernel, rootfs, MANIFEST, and stamp.
+    RebuildAll { reason: String },
+}
+
+pub(crate) fn decide_reuse(
+    existing_stamp: Option<&BuildStamp>,
+    desired_kernel_inputs: &str,
+    desired_rootfs_inputs: &str,
+    mut actual_digest: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<ReuseDecision, String> {
+    let Some(stamp) = existing_stamp else {
+        return Ok(ReuseDecision::RebuildAll {
+            reason: "missing or invalid build stamp".to_owned(),
+        });
+    };
+
+    if stamp.kernel_inputs_sha256 != desired_kernel_inputs {
+        return Ok(ReuseDecision::RebuildAll {
+            reason: "kernel inputs changed".to_owned(),
+        });
     }
 
-    pub(crate) fn matches(&self, other: &Self) -> bool {
-        self == other
+    for name in KERNEL_ARTIFACTS {
+        if let Some(reason) = check_artifact_digest(stamp, name, &mut actual_digest)? {
+            return Ok(ReuseDecision::RebuildAll { reason });
+        }
+    }
+
+    if stamp.rootfs_inputs_sha256 != desired_rootfs_inputs {
+        return Ok(ReuseDecision::RebuildRootfs {
+            reason: "rootfs inputs changed".to_owned(),
+        });
+    }
+
+    for name in ["rootfs.ext4", MANIFEST_FILE] {
+        if let Some(reason) = check_artifact_digest(stamp, name, &mut actual_digest)? {
+            return Ok(ReuseDecision::RebuildRootfs { reason });
+        }
+    }
+
+    Ok(ReuseDecision::ReuseAll)
+}
+
+fn check_artifact_digest(
+    stamp: &BuildStamp,
+    name: &str,
+    actual_digest: &mut impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let Some(expected) = stamp.artifacts.get(name) else {
+        return Ok(Some(format!("stamp missing digest for artifact `{name}`")));
+    };
+    match actual_digest(name)? {
+        None => Ok(Some(format!("missing artifact `{name}`"))),
+        Some(got) if got != *expected => Ok(Some(format!(
+            "artifact `{name}` digest mismatch (expected {expected}, got {got})"
+        ))),
+        Some(_) => Ok(None),
     }
 }
 
@@ -217,34 +282,72 @@ pub(crate) fn validate_vivid_arch(arch: FixtureArch, host_arch: &str) -> Result<
     }
 }
 
-/// Verifies that every `CONFIG_X=y` line in `fragment` is present as `CONFIG_X=y` in `dot_config`.
-/// Returns `Err(missing)` listing the dropped option names in fragment order.
-pub(crate) fn verify_config_fragment(fragment: &str, dot_config: &str) -> Result<(), Vec<String>> {
-    let enabled: HashSet<&str> = dot_config.lines().map(str::trim).collect();
-    let mut seen = HashSet::new();
-    let mut missing = Vec::new();
+fn is_config_symbol(s: &str) -> bool {
+    s.strip_prefix("CONFIG_").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
 
-    for raw in fragment.lines() {
+/// Verifies every active line in `fragment` against the resolved `dot_config`:
+/// - `CONFIG_X=y` must appear as `CONFIG_X=y` in `dot_config`.
+/// - `# CONFIG_X is not set` must be absent or unset (no `CONFIG_X=...` line) in `dot_config`.
+/// - Blank lines and other `#` comments are ignored.
+/// - Any other line (such as `=m` or `=<value>`) fails so nothing is silently unchecked.
+pub(crate) fn verify_config_fragment(fragment: &str, dot_config: &str) -> Result<(), Vec<String>> {
+    let mut resolved: HashMap<&str, &str> = HashMap::new();
+    for raw in dot_config.lines() {
         let line = raw.trim();
         if line.starts_with("CONFIG_")
-            && line.ends_with("=y")
-            && seen.insert(line)
-            && !enabled.contains(line)
+            && let Some((sym, val)) = line.split_once('=')
         {
-            let sym = line.strip_suffix("=y").unwrap_or(line);
-            missing.push(sym.to_owned());
+            resolved.insert(sym, val);
         }
     }
 
-    if missing.is_empty() {
+    let mut seen = HashSet::new();
+    let mut problems = Vec::new();
+
+    for raw in fragment.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sym) = line
+            .strip_prefix("# ")
+            .and_then(|s| s.strip_suffix(" is not set"))
+            .filter(|s| is_config_symbol(s))
+        {
+            if seen.insert(line)
+                && let Some(val) = resolved.get(sym)
+            {
+                problems.push(format!("{sym} (expected unset, got {sym}={val})"));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(sym) = line.strip_suffix("=y").filter(|s| is_config_symbol(s)) {
+            if seen.insert(line) && resolved.get(sym) != Some(&"y") {
+                problems.push(sym.to_owned());
+            }
+            continue;
+        }
+        if seen.insert(line) {
+            problems.push(format!("unsupported fragment line `{line}`"));
+        }
+    }
+
+    if problems.is_empty() {
         Ok(())
     } else {
-        Err(missing)
+        Err(problems)
     }
 }
 
 pub(crate) fn build_x86_64(
     root: &Path,
+    busybox_path: &Path,
     vivid_agent: Option<&Path>,
 ) -> Result<VividBuildOutcome, String> {
     let fragment_path = root.join(VIVID_CONFIG_FRAGMENT_REL);
@@ -255,6 +358,7 @@ pub(crate) fn build_x86_64(
         ));
     }
     let fragment_sha256 = sha256_file(&fragment_path)?;
+    let busybox_sha256 = sha256_file(busybox_path)?;
 
     let vivid_agent_sha256 = match vivid_agent {
         Some(path) => {
@@ -269,22 +373,24 @@ pub(crate) fn build_x86_64(
         None => None,
     };
 
-    // Reuse the pinned static x86-64 busybox fetched by the gate fixture code.
-    let musl_x86_64_dir = root
-        .join("target")
-        .join("fixtures")
-        .join("x86_64-linux-musl");
-    fs::create_dir_all(&musl_x86_64_dir)
-        .map_err(|e| format!("failed to create {}: {e}", musl_x86_64_dir.display()))?;
-    fetch_busybox(
-        root,
-        &musl_x86_64_dir,
-        "x86_64",
-        BUSYBOX_APK_SHA256_X86_64,
-        EM_X86_64,
+    let kernel_inputs_sha256 = sha256_bytes(
+        format!(
+            "builder_version={VIVID_BUILDER_VERSION}\n\
+             kernel_version={VIVID_KERNEL_VERSION}\n\
+             source_archive_sha256={VIVID_KERNEL_SHA256}\n\
+             config_fragment_sha256={fragment_sha256}\n"
+        )
+        .as_bytes(),
     )?;
-    let busybox_path = musl_x86_64_dir.join("busybox");
-    let busybox_sha256 = sha256_file(&busybox_path)?;
+    let rootfs_inputs_sha256 = sha256_bytes(
+        format!(
+            "builder_version={VIVID_BUILDER_VERSION}\n\
+             busybox_sha256={busybox_sha256}\n\
+             vivid_agent_sha256={}\n",
+            vivid_agent_sha256.as_deref().unwrap_or("none")
+        )
+        .as_bytes(),
+    )?;
 
     let out_dir = root.join("target").join("fixtures").join("x86_64-vivid");
     let vmlinux_dst = out_dir.join("vmlinux");
@@ -294,34 +400,24 @@ pub(crate) fn build_x86_64(
     let manifest_dst = out_dir.join(MANIFEST_FILE);
     let stamp_path = out_dir.join(STAMP_FILE);
 
-    let desired_stamp = BuildStamp {
-        builder_version: VIVID_BUILDER_VERSION.to_owned(),
-        kernel_version: VIVID_KERNEL_VERSION.to_owned(),
-        source_archive_sha256: VIVID_KERNEL_SHA256.to_owned(),
-        config_fragment_sha256: fragment_sha256.clone(),
-        busybox_sha256,
-        vivid_agent_sha256: vivid_agent_sha256.clone(),
-    };
-
     let existing_stamp = fs::read_to_string(&stamp_path)
         .ok()
         .and_then(|s| BuildStamp::parse(&s));
 
-    let all_artifacts_present = [
-        &vmlinux_dst,
-        &bzimage_dst,
-        &config_dst,
-        &rootfs_dst,
-        &manifest_dst,
-    ]
-    .iter()
-    .all(|p| is_non_empty_file(p));
+    let decision = decide_reuse(
+        existing_stamp.as_ref(),
+        &kernel_inputs_sha256,
+        &rootfs_inputs_sha256,
+        |name| {
+            let path = out_dir.join(name);
+            if !is_non_empty_file(&path) {
+                return Ok(None);
+            }
+            sha256_file(&path).map(Some)
+        },
+    )?;
 
-    if all_artifacts_present
-        && existing_stamp
-            .as_ref()
-            .is_some_and(|s| s.matches(&desired_stamp))
-    {
+    if decision == ReuseDecision::ReuseAll {
         return Ok(VividBuildOutcome {
             out_dir,
             reused: true,
@@ -336,7 +432,7 @@ pub(crate) fn build_x86_64(
         ));
     }
 
-    let mke2fs_bin = check_host_tools()?;
+    let tools = check_host_tools()?;
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
@@ -344,37 +440,34 @@ pub(crate) fn build_x86_64(
     fs::create_dir_all(&build_root)
         .map_err(|e| format!("failed to create {}: {e}", build_root.display()))?;
 
-    let kernel_artifacts_present = [&vmlinux_dst, &bzimage_dst, &config_dst]
-        .iter()
-        .all(|p| is_non_empty_file(p));
-    let kernel_reusable = kernel_artifacts_present
-        && existing_stamp
-            .as_ref()
-            .is_some_and(|s| s.kernel_matches(&desired_stamp));
+    // Remove the stamp and MANIFEST before mutating anything in out_dir so an interrupted
+    // or failed build can never leave an old stamp vouching for mixed or new artifacts.
+    remove_if_exists(&stamp_path)?;
+    remove_if_exists(&manifest_dst)?;
 
-    if kernel_reusable {
-        println!(
-            "==> Reusing cached Vivid Linux {VIVID_KERNEL_VERSION} kernel in {} (only rebuilding rootfs)",
-            out_dir.display()
-        );
-    } else {
-        build_kernel(
-            root,
-            &build_root,
-            &fragment_path,
-            &vmlinux_dst,
-            &bzimage_dst,
-            &config_dst,
-        )?;
+    match decision {
+        ReuseDecision::ReuseAll => unreachable!("returned above"),
+        ReuseDecision::RebuildRootfs { reason } => {
+            println!(
+                "==> Reusing cached Vivid Linux {VIVID_KERNEL_VERSION} kernel in {} ({reason}; rebuilding rootfs)",
+                out_dir.display()
+            );
+        }
+        ReuseDecision::RebuildAll { reason } => {
+            println!("==> Rebuilding Vivid fixture: {reason}");
+            build_kernel(
+                root,
+                &build_root,
+                &kernel_inputs_sha256,
+                &fragment_path,
+                &vmlinux_dst,
+                &bzimage_dst,
+                &config_dst,
+            )?;
+        }
     }
 
-    build_rootfs(
-        &build_root,
-        &mke2fs_bin,
-        &busybox_path,
-        vivid_agent,
-        &rootfs_dst,
-    )?;
+    build_rootfs(&build_root, &tools, busybox_path, vivid_agent, &rootfs_dst)?;
 
     let vmlinux_sha256 = sha256_file(&vmlinux_dst)?;
     let bzimage_sha256 = sha256_file(&bzimage_dst)?;
@@ -391,8 +484,27 @@ pub(crate) fn build_x86_64(
         &rootfs_sha256,
         vivid_agent_sha256.as_deref(),
     );
-    write_atomic(&manifest_dst, manifest_text.as_bytes())?;
-    write_atomic(&stamp_path, desired_stamp.to_text().as_bytes())?;
+    write_file_atomic(&manifest_dst, |tmp| {
+        fs::write(tmp, manifest_text.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))
+    })?;
+    let manifest_sha256 = sha256_file(&manifest_dst)?;
+
+    let stamp = BuildStamp {
+        kernel_inputs_sha256,
+        rootfs_inputs_sha256,
+        artifacts: BTreeMap::from([
+            ("vmlinux".to_owned(), vmlinux_sha256),
+            ("bzImage".to_owned(), bzimage_sha256),
+            ("kernel.config".to_owned(), config_sha256),
+            ("rootfs.ext4".to_owned(), rootfs_sha256),
+            (MANIFEST_FILE.to_owned(), manifest_sha256),
+        ]),
+    };
+    write_file_atomic(&stamp_path, |tmp| {
+        fs::write(tmp, stamp.to_text().as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))
+    })?;
 
     Ok(VividBuildOutcome {
         out_dir,
@@ -404,7 +516,20 @@ fn is_non_empty_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-fn check_host_tools() -> Result<PathBuf, String> {
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to remove {}: {e}", path.display())),
+    }
+}
+
+struct HostTools {
+    mke2fs: PathBuf,
+    debugfs: PathBuf,
+}
+
+fn check_host_tools() -> Result<HostTools, String> {
     let mut missing: Vec<&str> = Vec::new();
 
     let gcc_path = find_executable("gcc", &[]);
@@ -420,6 +545,10 @@ fn check_host_tools() -> Result<PathBuf, String> {
     if mke2fs_path.is_none() {
         missing.push("mke2fs");
     }
+    let debugfs_path = find_executable("debugfs", &["/usr/sbin", "/sbin"]);
+    if debugfs_path.is_none() {
+        missing.push("debugfs");
+    }
     if !has_gelf_header(gcc_path.as_deref()) {
         missing.push("gelf.h (libelf-dev / elfutils-libelf-devel)");
     }
@@ -431,7 +560,10 @@ fn check_host_tools() -> Result<PathBuf, String> {
         ));
     }
 
-    Ok(mke2fs_path.expect("checked above"))
+    Ok(HostTools {
+        mke2fs: mke2fs_path.expect("checked above"),
+        debugfs: debugfs_path.expect("checked above"),
+    })
 }
 
 fn find_executable(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
@@ -478,9 +610,41 @@ fn has_gelf_header(gcc_path: Option<&Path>) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
+fn cleanup_stale_kernel_obj_dirs(build_root: &Path, current_name: &str) -> Result<(), String> {
+    let entries = match fs::read_dir(build_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed to read {}: {e}", build_root.display())),
+    };
+    let digest_prefix = format!("{KERNEL_OBJ_DIR_PREFIX}-");
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to inspect {}: {e}", build_root.display()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_kernel_obj =
+            name_str == KERNEL_OBJ_DIR_PREFIX || name_str.starts_with(&digest_prefix);
+        if is_kernel_obj && name_str != current_name {
+            let path = entry.path();
+            if path.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| {
+                    format!(
+                        "failed to remove stale kernel object dir {}: {e}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_kernel(
     root: &Path,
     build_root: &Path,
+    kernel_inputs_sha256: &str,
     fragment_path: &Path,
     vmlinux_dst: &Path,
     bzimage_dst: &Path,
@@ -493,7 +657,9 @@ fn build_kernel(
 
     let src_dir = ensure_kernel_source_extracted(build_root, &archive_path)?;
 
-    let obj_dir = build_root.join("x86_64-vivid-kernel");
+    let obj_dir_name = format!("{KERNEL_OBJ_DIR_PREFIX}-{kernel_inputs_sha256}");
+    cleanup_stale_kernel_obj_dirs(build_root, &obj_dir_name)?;
+    let obj_dir = build_root.join(&obj_dir_name);
     if obj_dir.exists() {
         fs::remove_dir_all(&obj_dir)
             .map_err(|e| format!("failed to clean {}: {e}", obj_dir.display()))?;
@@ -521,10 +687,10 @@ fn build_kernel(
     let dot_config_path = obj_dir.join(".config");
     let dot_config_text = fs::read_to_string(&dot_config_path)
         .map_err(|e| format!("failed to read {}: {e}", dot_config_path.display()))?;
-    if let Err(missing) = verify_config_fragment(&fragment_text, &dot_config_text) {
+    if let Err(problems) = verify_config_fragment(&fragment_text, &dot_config_text) {
         return Err(format!(
-            "Vivid kernel config fragment options were silently dropped by Kconfig: {}",
-            missing.join(", ")
+            "Vivid kernel config fragment verification failed: {}",
+            problems.join(", ")
         ));
     }
 
@@ -544,9 +710,17 @@ fn build_kernel(
         .arg("bzImage");
     run_checked(&mut make_cmd, "build Vivid Linux kernel (vmlinux bzImage)")?;
 
-    copy_atomic(&obj_dir.join("vmlinux"), vmlinux_dst)?;
-    copy_atomic(&obj_dir.join("arch/x86/boot/bzImage"), bzimage_dst)?;
-    copy_atomic(&dot_config_path, config_dst)?;
+    for (src, dst) in [
+        (obj_dir.join("vmlinux"), vmlinux_dst),
+        (obj_dir.join("arch/x86/boot/bzImage"), bzimage_dst),
+        (dot_config_path, config_dst),
+    ] {
+        write_file_atomic(dst, |tmp| {
+            fs::copy(&src, tmp)
+                .map(|_| ())
+                .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), tmp.display()))
+        })?;
+    }
     Ok(())
 }
 
@@ -574,7 +748,11 @@ fn ensure_kernel_source_extracted(
         .map_err(|e| format!("failed to create {}: {e}", tmp_parent.display()))?;
 
     let mut tar = Command::new("tar");
-    tar.arg("-xJf").arg(archive_path).arg("-C").arg(&tmp_parent);
+    tar.arg("--no-same-owner")
+        .arg("-xJf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&tmp_parent);
     let res = run_checked(&mut tar, "extract Linux kernel archive").and_then(|()| {
         let extracted = tmp_parent.join(format!("linux-{VIVID_KERNEL_VERSION}"));
         if !extracted.is_dir() {
@@ -606,70 +784,113 @@ fn ensure_kernel_source_extracted(
 
 fn build_rootfs(
     build_root: &Path,
-    mke2fs_bin: &Path,
+    tools: &HostTools,
     busybox_path: &Path,
     vivid_agent: Option<&Path>,
     rootfs_dst: &Path,
 ) -> Result<(), String> {
     println!("==> Building 64 MiB ext4 Vivid root filesystem");
-    let staging = unique_tmp_path(&build_root.join("vivid-rootfs-staging"));
-    let tmp_img = unique_tmp_path(rootfs_dst);
+    let work_dir = unique_tmp_path(&build_root.join("vivid-rootfs"));
+    let staging = work_dir.join("tree");
+    let debugfs_cmds_path = work_dir.join("debugfs.cmds");
 
     let res = (|| -> Result<(), String> {
-        populate_rootfs_tree(&staging, busybox_path, vivid_agent)?;
+        fs::create_dir_all(&work_dir)
+            .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
+        let image_paths = populate_rootfs_tree(&staging, busybox_path, vivid_agent)?;
+        let debugfs_script = format_debugfs_commands(&image_paths, SOURCE_DATE_EPOCH);
+        fs::write(&debugfs_cmds_path, debugfs_script)
+            .map_err(|e| format!("failed to write {}: {e}", debugfs_cmds_path.display()))?;
 
-        let img_file = File::create(&tmp_img)
-            .map_err(|e| format!("failed to create {}: {e}", tmp_img.display()))?;
-        img_file
-            .set_len(ROOTFS_SIZE_BYTES)
-            .map_err(|e| format!("failed to size {}: {e}", tmp_img.display()))?;
-        drop(img_file);
+        let fake_time = SOURCE_DATE_EPOCH.to_string();
+        write_file_atomic(rootfs_dst, |tmp_img| {
+            let img_file = File::create(tmp_img)
+                .map_err(|e| format!("failed to create {}: {e}", tmp_img.display()))?;
+            img_file
+                .set_len(ROOTFS_SIZE_BYTES)
+                .map_err(|e| format!("failed to size {}: {e}", tmp_img.display()))?;
+            drop(img_file);
 
-        let mut mkfs = Command::new(mke2fs_bin);
-        mkfs.env("SOURCE_DATE_EPOCH", SOURCE_DATE_EPOCH.to_string())
-            .env("E2FSPROGS_FAKE_TIME", SOURCE_DATE_EPOCH.to_string())
-            .args([
-                "-t",
-                "ext4",
-                "-b",
-                "4096",
-                "-L",
-                "vivid-rootfs",
-                "-U",
-                ROOTFS_UUID,
-                "-E",
-                &format!("hash_seed={ROOTFS_HASH_SEED},root_owner=0:0"),
-                "-d",
-            ])
-            .arg(&staging)
-            .arg("-F")
-            .arg(&tmp_img);
-        run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
+            let mut mkfs = Command::new(&tools.mke2fs);
+            mkfs.env("E2FSPROGS_FAKE_TIME", &fake_time)
+                .args([
+                    "-t",
+                    "ext4",
+                    "-b",
+                    "4096",
+                    "-L",
+                    "vivid-rootfs",
+                    "-U",
+                    ROOTFS_UUID,
+                    "-E",
+                    &format!("hash_seed={ROOTFS_HASH_SEED},root_owner=0:0"),
+                    "-d",
+                ])
+                .arg(&staging)
+                .arg("-F")
+                .arg(tmp_img);
+            run_checked(&mut mkfs, "mke2fs -t ext4 (Vivid rootfs)")?;
 
-        fs::rename(&tmp_img, rootfs_dst).map_err(|e| {
-            format!(
-                "failed to atomically rename {} -> {}: {e}",
-                tmp_img.display(),
-                rootfs_dst.display()
-            )
+            let out = Command::new(&tools.debugfs)
+                .env("E2FSPROGS_FAKE_TIME", &fake_time)
+                .arg("-w")
+                .arg("-f")
+                .arg(&debugfs_cmds_path)
+                .arg(tmp_img)
+                .output()
+                .map_err(|e| format!("failed to spawn `debugfs`: {e}"))?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let unexpected_err: Vec<&str> = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("debugfs "))
+                .collect();
+            if !out.status.success() || !unexpected_err.is_empty() {
+                return Err(format!(
+                    "`debugfs -w` failed ({}): {}",
+                    out.status,
+                    if unexpected_err.is_empty() {
+                        stderr.trim().to_owned()
+                    } else {
+                        unexpected_err.join("; ")
+                    }
+                ));
+            }
+            Ok(())
         })
     })();
 
-    let _ = fs::remove_dir_all(&staging);
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_img);
-    }
+    let _ = fs::remove_dir_all(&work_dir);
     res
 }
 
+fn format_debugfs_commands(image_paths: &[String], epoch: u64) -> String {
+    let mut script = String::with_capacity(image_paths.len() * 192);
+    for path in image_paths {
+        script.push_str(&format!(
+            "set_inode_field {path} uid 0\n\
+             set_inode_field {path} gid 0\n\
+             set_inode_field {path} atime @{epoch}\n\
+             set_inode_field {path} ctime @{epoch}\n\
+             set_inode_field {path} mtime @{epoch}\n\
+             set_inode_field {path} crtime @{epoch}\n"
+        ));
+    }
+    script
+}
+
+/// Populates `staging` and returns every image path created (starting with `"/"`) so `debugfs`
+/// can normalize ownership and timestamps on every inode put into the image.
 fn populate_rootfs_tree(
     staging: &Path,
     busybox_path: &Path,
     vivid_agent: Option<&Path>,
-) -> Result<(), String> {
-    let fixed_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(SOURCE_DATE_EPOCH);
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
 
     create_dir_mode(staging, 0o755)?;
+    paths.push("/".to_owned());
+
     for (rel, mode) in [
         ("bin", 0o755),
         ("sbin", 0o755),
@@ -682,6 +903,7 @@ fn populate_rootfs_tree(
         ("etc", 0o755),
     ] {
         create_dir_mode(&staging.join(rel), mode)?;
+        paths.push(format!("/{rel}"));
     }
 
     let bb_dst = staging.join("bin").join("busybox");
@@ -692,23 +914,27 @@ fn populate_rootfs_tree(
             bb_dst.display()
         )
     })?;
-    set_file_mode_and_mtime(&bb_dst, 0o755, fixed_mtime)?;
+    set_file_mode(&bb_dst, 0o755)?;
+    paths.push("/bin/busybox".to_owned());
 
     for applet in BUSYBOX_BIN_APPLETS {
         let link_path = staging.join("bin").join(applet);
         symlink("busybox", &link_path)
             .map_err(|e| format!("failed to symlink {}: {e}", link_path.display()))?;
+        paths.push(format!("/bin/{applet}"));
     }
     for applet in BUSYBOX_SBIN_APPLETS {
         let link_path = staging.join("sbin").join(applet);
         symlink("../bin/busybox", &link_path)
             .map_err(|e| format!("failed to symlink {}: {e}", link_path.display()))?;
+        paths.push(format!("/sbin/{applet}"));
     }
 
     let init_dst = staging.join("sbin").join("vivid-init");
     fs::write(&init_dst, VIVID_INIT_SCRIPT)
         .map_err(|e| format!("failed to write {}: {e}", init_dst.display()))?;
-    set_file_mode_and_mtime(&init_dst, 0o755, fixed_mtime)?;
+    set_file_mode(&init_dst, 0o755)?;
+    paths.push("/sbin/vivid-init".to_owned());
 
     if let Some(agent_src) = vivid_agent {
         let agent_dst = staging.join("sbin").join("rvisor-vivid-agent");
@@ -719,66 +945,37 @@ fn populate_rootfs_tree(
                 agent_dst.display()
             )
         })?;
-        set_file_mode_and_mtime(&agent_dst, 0o755, fixed_mtime)?;
+        set_file_mode(&agent_dst, 0o755)?;
+        paths.push("/sbin/rvisor-vivid-agent".to_owned());
     }
 
-    // Re-apply directory mtimes after populating their entries.
-    for rel in [
-        "bin", "sbin", "proc", "sys", "dev", "run", "tmp", "root", "etc",
-    ] {
-        let _ = File::open(staging.join(rel)).and_then(|f| f.set_modified(fixed_mtime));
-    }
-    let _ = File::open(staging).and_then(|f| f.set_modified(fixed_mtime));
-
-    Ok(())
+    Ok(paths)
 }
 
 fn create_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
     fs::create_dir(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    set_file_mode(path, mode)
+}
+
+fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
     fs::set_permissions(path, Permissions::from_mode(mode))
         .map_err(|e| format!("failed to chmod {}: {e}", path.display()))
 }
 
-fn set_file_mode_and_mtime(path: &Path, mode: u32, mtime: SystemTime) -> Result<(), String> {
-    fs::set_permissions(path, Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
-    File::open(path)
-        .and_then(|f| f.set_modified(mtime))
-        .map_err(|e| format!("failed to set mtime on {}: {e}", path.display()))
-}
-
-fn copy_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+fn write_file_atomic(
+    dst: &Path,
+    write_tmp: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let tmp = unique_tmp_path(dst);
-    let res = fs::copy(src, &tmp)
-        .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), tmp.display()))
-        .and_then(|_| {
-            fs::rename(&tmp, dst).map_err(|e| {
-                format!(
-                    "failed to atomically rename {} -> {}: {e}",
-                    tmp.display(),
-                    dst.display()
-                )
-            })
-        });
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
-}
-
-fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = unique_tmp_path(dst);
-    let res = fs::write(&tmp, bytes)
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))
-        .and_then(|()| {
-            fs::rename(&tmp, dst).map_err(|e| {
-                format!(
-                    "failed to atomically rename {} -> {}: {e}",
-                    tmp.display(),
-                    dst.display()
-                )
-            })
-        });
+    let res = write_tmp(&tmp).and_then(|()| {
+        fs::rename(&tmp, dst).map_err(|e| {
+            format!(
+                "failed to atomically rename {} -> {}: {e}",
+                tmp.display(),
+                dst.display()
+            )
+        })
+    });
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -815,6 +1012,20 @@ fn format_manifest(
 mod tests {
     use super::*;
 
+    fn sample_stamp() -> BuildStamp {
+        BuildStamp {
+            kernel_inputs_sha256: "kern_in".to_owned(),
+            rootfs_inputs_sha256: "rfs_in".to_owned(),
+            artifacts: BTreeMap::from([
+                ("vmlinux".to_owned(), "sha_vmlinux".to_owned()),
+                ("bzImage".to_owned(), "sha_bzimage".to_owned()),
+                ("kernel.config".to_owned(), "sha_config".to_owned()),
+                ("rootfs.ext4".to_owned(), "sha_rootfs".to_owned()),
+                (MANIFEST_FILE.to_owned(), "sha_manifest".to_owned()),
+            ]),
+        }
+    }
+
     #[test]
     fn validate_vivid_arch_rejects_arm64_and_all_and_allows_x86_64() {
         assert!(validate_vivid_arch(FixtureArch::X86_64, "x86_64").is_ok());
@@ -841,82 +1052,229 @@ mod tests {
     }
 
     #[test]
-    fn verify_config_fragment_detects_silently_dropped_options() {
+    fn verify_config_fragment_checks_y_unset_and_rejects_other_lines() {
         let fragment = "\
 # comment
+
 CONFIG_64BIT=y
 CONFIG_VIRTIO_MMIO=y
 CONFIG_VIRTIO_NET=y
 # CONFIG_MODULES is not set
-CONFIG_NR_CPUS=64
+# CONFIG_ACPI is not set
 ";
         let ok_config = "\
 CONFIG_64BIT=y
 CONFIG_VIRTIO_MMIO=y
 CONFIG_VIRTIO_NET=y
+# CONFIG_MODULES is not set
 CONFIG_OTHER=y
 ";
         assert_eq!(verify_config_fragment(fragment, ok_config), Ok(()));
 
-        let dropped_config = "\
+        // Dropped =y and violated `# CONFIG_X is not set`.
+        let bad_config = "\
 CONFIG_64BIT=y
 # CONFIG_VIRTIO_MMIO is not set
 CONFIG_VIRTIO_NET=m
+CONFIG_MODULES=y
+CONFIG_ACPI=m
 ";
-        let missing = verify_config_fragment(fragment, dropped_config).unwrap_err();
+        let problems = verify_config_fragment(fragment, bad_config).unwrap_err();
         assert_eq!(
-            missing,
+            problems,
             vec![
                 "CONFIG_VIRTIO_MMIO".to_owned(),
-                "CONFIG_VIRTIO_NET".to_owned()
+                "CONFIG_VIRTIO_NET".to_owned(),
+                "CONFIG_MODULES (expected unset, got CONFIG_MODULES=y)".to_owned(),
+                "CONFIG_ACPI (expected unset, got CONFIG_ACPI=m)".to_owned(),
+            ]
+        );
+
+        // Unsupported lines (=m, numeric value, string value, malformed) must fail.
+        let unsupported_fragment = "\
+# ok comment
+CONFIG_64BIT=y
+CONFIG_NR_CPUS=64
+CONFIG_FOO=m
+CONFIG_BAR=\"baz\"
+not_a_config_line
+";
+        let unsupported = verify_config_fragment(unsupported_fragment, ok_config).unwrap_err();
+        assert_eq!(
+            unsupported,
+            vec![
+                "unsupported fragment line `CONFIG_NR_CPUS=64`".to_owned(),
+                "unsupported fragment line `CONFIG_FOO=m`".to_owned(),
+                "unsupported fragment line `CONFIG_BAR=\"baz\"`".to_owned(),
+                "unsupported fragment line `not_a_config_line`".to_owned(),
             ]
         );
     }
 
     #[test]
-    fn build_stamp_roundtrips_and_detects_changes() {
-        let base = BuildStamp {
-            builder_version: "1".to_owned(),
-            kernel_version: "6.1.193".to_owned(),
-            source_archive_sha256: "aaa".to_owned(),
-            config_fragment_sha256: "bbb".to_owned(),
-            busybox_sha256: "ccc".to_owned(),
-            vivid_agent_sha256: None,
-        };
+    fn build_stamp_roundtrips_and_rejects_malformed() {
+        let base = sample_stamp();
         let parsed = BuildStamp::parse(&base.to_text()).expect("parse valid stamp");
         assert_eq!(parsed, base);
-        assert!(parsed.matches(&base));
-        assert!(parsed.kernel_matches(&base));
 
-        // Changing builder version invalidates both kernel and full stamp.
-        let mut diff_builder = base.clone();
-        diff_builder.builder_version = "2".to_owned();
-        assert!(!base.matches(&diff_builder));
-        assert!(!base.kernel_matches(&diff_builder));
-
-        // Changing source archive digest invalidates both kernel and full stamp.
-        let mut diff_src = base.clone();
-        diff_src.source_archive_sha256 = "zzz".to_owned();
-        assert!(!base.matches(&diff_src));
-        assert!(!base.kernel_matches(&diff_src));
-
-        // Changing config fragment digest invalidates both kernel and full stamp.
-        let mut diff_frag = base.clone();
-        diff_frag.config_fragment_sha256 = "yyy".to_owned();
-        assert!(!base.matches(&diff_frag));
-        assert!(!base.kernel_matches(&diff_frag));
-
-        // Adding a vivid agent invalidates the full stamp (rootfs) while keeping kernel reusable.
-        let mut with_agent = base.clone();
-        with_agent.vivid_agent_sha256 = Some("ddd".to_owned());
-        let parsed_agent = BuildStamp::parse(&with_agent.to_text()).expect("parse agent stamp");
-        assert_eq!(parsed_agent, with_agent);
-        assert!(!base.matches(&with_agent));
-        assert!(base.kernel_matches(&with_agent));
-
-        // Malformed or partial stamp fails to parse.
-        assert!(BuildStamp::parse("builder_version=1\n").is_none());
+        // Missing artifact digests, empty values, or unknown keys fail to parse.
+        assert!(BuildStamp::parse("kernel_inputs_sha256=a\nrootfs_inputs_sha256=b\n").is_none());
         assert!(BuildStamp::parse("unknown_key=1\n").is_none());
+        let truncated = base.to_text().replace("MANIFEST_sha256=sha_manifest\n", "");
+        assert!(BuildStamp::parse(&truncated).is_none());
+        let empty_val = base.to_text().replace("sha_vmlinux", "");
+        assert!(BuildStamp::parse(&empty_val).is_none());
+    }
+
+    #[test]
+    fn decide_reuse_covers_matching_changed_missing_corrupted_and_no_stamp() {
+        let stamp = sample_stamp();
+        let disk = stamp.artifacts.clone();
+
+        // Matching stamp and on-disk digests -> ReuseAll.
+        assert_eq!(
+            decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
+                Ok(disk.get(name).cloned())
+            })
+            .unwrap(),
+            ReuseDecision::ReuseAll
+        );
+
+        // Missing stamp -> RebuildAll.
+        assert!(matches!(
+            decide_reuse(None, "kern_in", "rfs_in", |name| Ok(disk
+                .get(name)
+                .cloned()))
+            .unwrap(),
+            ReuseDecision::RebuildAll { .. }
+        ));
+
+        // Changed kernel input -> RebuildAll.
+        assert!(matches!(
+            decide_reuse(Some(&stamp), "kern_in_new", "rfs_in", |name| {
+                Ok(disk.get(name).cloned())
+            })
+            .unwrap(),
+            ReuseDecision::RebuildAll { .. }
+        ));
+
+        // Changed rootfs input -> RebuildRootfs (kernel verified & reused).
+        assert!(matches!(
+            decide_reuse(Some(&stamp), "kern_in", "rfs_in_new", |name| {
+                Ok(disk.get(name).cloned())
+            })
+            .unwrap(),
+            ReuseDecision::RebuildRootfs { .. }
+        ));
+
+        // Missing kernel artifact -> RebuildAll naming the artifact.
+        let mut missing_vmlinux = disk.clone();
+        missing_vmlinux.remove("vmlinux");
+        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
+            Ok(missing_vmlinux.get(name).cloned())
+        })
+        .unwrap()
+        {
+            ReuseDecision::RebuildAll { reason } => {
+                assert!(reason.contains("vmlinux"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected RebuildAll, got {other:?}"),
+        }
+
+        // Missing rootfs artifact -> RebuildRootfs naming rootfs.ext4.
+        let mut missing_rootfs = disk.clone();
+        missing_rootfs.remove("rootfs.ext4");
+        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
+            Ok(missing_rootfs.get(name).cloned())
+        })
+        .unwrap()
+        {
+            ReuseDecision::RebuildRootfs { reason } => {
+                assert!(
+                    reason.contains("rootfs.ext4"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected RebuildRootfs, got {other:?}"),
+        }
+
+        // Corrupted kernel artifact (digest differs) -> RebuildAll naming bzImage.
+        let mut bad_bzimage = disk.clone();
+        bad_bzimage.insert("bzImage".to_owned(), "corrupted_sha".to_owned());
+        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
+            Ok(bad_bzimage.get(name).cloned())
+        })
+        .unwrap()
+        {
+            ReuseDecision::RebuildAll { reason } => {
+                assert!(
+                    reason.contains("bzImage") && reason.contains("corrupted_sha"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected RebuildAll, got {other:?}"),
+        }
+
+        // Corrupted MANIFEST (digest differs) -> RebuildRootfs naming MANIFEST.
+        let mut bad_manifest = disk;
+        bad_manifest.insert(MANIFEST_FILE.to_owned(), "wrong_manifest".to_owned());
+        match decide_reuse(Some(&stamp), "kern_in", "rfs_in", |name| {
+            Ok(bad_manifest.get(name).cloned())
+        })
+        .unwrap()
+        {
+            ReuseDecision::RebuildRootfs { reason } => {
+                assert!(
+                    reason.contains(MANIFEST_FILE),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected RebuildRootfs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_debugfs_commands_sets_owner_and_timestamps() {
+        let paths = vec!["/".to_owned(), "/bin/sh".to_owned()];
+        let script = format_debugfs_commands(&paths, 1_795_392_000);
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "set_inode_field / uid 0",
+                "set_inode_field / gid 0",
+                "set_inode_field / atime @1795392000",
+                "set_inode_field / ctime @1795392000",
+                "set_inode_field / mtime @1795392000",
+                "set_inode_field / crtime @1795392000",
+                "set_inode_field /bin/sh uid 0",
+                "set_inode_field /bin/sh gid 0",
+                "set_inode_field /bin/sh atime @1795392000",
+                "set_inode_field /bin/sh ctime @1795392000",
+                "set_inode_field /bin/sh mtime @1795392000",
+                "set_inode_field /bin/sh crtime @1795392000",
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_kernel_obj_dirs_removes_only_other_kernel_dirs() {
+        let dir = unique_tmp_path(&env::temp_dir().join("xtask-vivid-obj-cleanup"));
+        fs::create_dir_all(dir.join("x86_64-vivid-kernel")).unwrap();
+        fs::create_dir_all(dir.join("x86_64-vivid-kernel-olddigest")).unwrap();
+        fs::create_dir_all(dir.join("x86_64-vivid-kernel-curdigest")).unwrap();
+        fs::create_dir_all(dir.join("linux-6.1.193")).unwrap();
+        fs::create_dir_all(dir.join("firecracker-v1.18.0")).unwrap();
+
+        cleanup_stale_kernel_obj_dirs(&dir, "x86_64-vivid-kernel-curdigest").unwrap();
+
+        assert!(!dir.join("x86_64-vivid-kernel").exists());
+        assert!(!dir.join("x86_64-vivid-kernel-olddigest").exists());
+        assert!(dir.join("x86_64-vivid-kernel-curdigest").is_dir());
+        assert!(dir.join("linux-6.1.193").is_dir());
+        assert!(dir.join("firecracker-v1.18.0").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

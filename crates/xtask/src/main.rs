@@ -787,13 +787,14 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
     if parsed.vivid {
         vivid_fixture::validate_vivid_arch(parsed.arch, env::consts::ARCH)?;
     }
-    match parsed.arch {
+    let x86_64_dir = match parsed.arch {
         FixtureArch::Arm64 => {
             let out_dir = build_arm64_fixtures(root)?;
             println!(
                 "==> Built musl-static arm64 fixtures in {}",
                 out_dir.display()
             );
+            None
         }
         FixtureArch::X86_64 => {
             let out_dir = build_x86_64_fixtures(root)?;
@@ -801,6 +802,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 out_dir.display()
             );
+            Some(out_dir)
         }
         FixtureArch::All => {
             let arm_dir = build_arm64_fixtures(root)?;
@@ -813,6 +815,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static x86_64 fixtures in {}",
                 x86_dir.display()
             );
+            Some(x86_dir)
         }
         FixtureArch::Auto => {
             let dirs = build_fixtures(root)?;
@@ -820,7 +823,7 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built musl-static arm64 fixtures in {}",
                 dirs.arm64.display()
             );
-            if let Some(x86_dir) = dirs.x86_64 {
+            if let Some(x86_dir) = &dirs.x86_64 {
                 println!(
                     "==> Built musl-static x86_64 fixtures in {}",
                     x86_dir.display()
@@ -830,8 +833,9 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                     "==> Skipped x86_64 fixture (`{MUSL_X86_64_TARGET}` not installed; run `rustup target add {MUSL_X86_64_TARGET}` to enable)"
                 );
             }
+            dirs.x86_64
         }
-    }
+    };
     if parsed.ubuntu {
         let arches: &[&str] = match parsed.arch {
             FixtureArch::Arm64 => &["aarch64"],
@@ -849,10 +853,27 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
         }
     }
     if parsed.vivid {
-        let outcome = vivid_fixture::build_x86_64(root, parsed.vivid_agent.as_deref())?;
+        let busybox_dir = match x86_64_dir {
+            Some(dir) => dir,
+            None => {
+                let dir = root
+                    .join("target")
+                    .join("fixtures")
+                    .join("x86_64-linux-musl");
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+                fetch_busybox(root, &dir, "x86_64", BUSYBOX_APK_SHA256_X86_64, EM_X86_64)?;
+                dir
+            }
+        };
+        let outcome = vivid_fixture::build_x86_64(
+            root,
+            &busybox_dir.join("busybox"),
+            parsed.vivid_agent.as_deref(),
+        )?;
         if outcome.reused {
             println!(
-                "==> Reusing cached x86_64 Vivid fixture in {} (stamp unchanged)",
+                "==> Reusing cached x86_64 Vivid fixture in {} (stamp and artifact digests verified)",
                 outcome.out_dir.display()
             );
         } else {
@@ -1388,6 +1409,29 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     match text.split_whitespace().next() {
         Some(hex) if out.status.success() => Ok(hex.to_owned()),
         _ => Err(format!("failed to hash {}", path.display())),
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> Result<String, String> {
+    let run = |prog: &str, args: &[&str]| -> std::io::Result<std::process::Output> {
+        let mut child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes)?;
+        }
+        child.wait_with_output()
+    };
+    let out = run("sha256sum", &[])
+        .or_else(|_| run("shasum", &["-a", "256"]))
+        .map_err(|e| format!("failed to spawn sha256sum or shasum: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.split_whitespace().next() {
+        Some(hex) if out.status.success() => Ok(hex.to_owned()),
+        _ => Err("failed to hash input bytes".to_owned()),
     }
 }
 
