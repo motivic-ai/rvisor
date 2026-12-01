@@ -55,6 +55,7 @@ class _MockControlPlane:
         self._lock = threading.Lock()
         self._next_seq = 1
         self._next_snap = 1
+        self.snapshots: set[str] = set()
         self.sandboxes: dict[str, dict[str, Any]] = {}
         self.sandbox_resources: dict[str, tuple[int, int]] = {}
         self.idempotency: dict[str, str] = {}
@@ -832,10 +833,12 @@ class _MockControlPlane:
                         with parent._lock:
                             n = parent._next_snap
                             parent._next_snap += 1
+                            digest = f"{n:064x}"
+                            sb["last_snapshot"] = digest
+                            parent.snapshots.add(digest)
                             if snap_mode == "stop":
                                 sb["state"] = "stopped"
                         snap_id = f"snap-{n}"
-                        digest = f"{n:064x}"
                         self._send_json(
                             200,
                             {
@@ -1274,6 +1277,40 @@ class _MockControlPlane:
                         self._send_json(404, {"error": "not_found", "message": "service token not found"})
                         return
                     self._send_json(200, {"revoked": True, "token_id": tok_id}, force_close=force_close)
+                    return
+                if path.startswith("/v1/snapshots/"):
+                    raw_digest = path.removeprefix("/v1/snapshots/")
+                    if "/" in raw_digest or not raw_digest:
+                        self._send_json(404, {"error": "not_found", "message": "unknown route"})
+                        return
+                    digest = raw_digest.lower()
+                    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest) or digest == "0" * 64:
+                        self._send_json(
+                            400,
+                            {
+                                "error": "invalid_manifest_digest",
+                                "message": "manifest_digest must be a non-zero 64-hex digest",
+                            },
+                        )
+                        return
+                    with parent._lock:
+                        existed = digest in parent.snapshots
+                        parent.snapshots.discard(digest)
+                    if not existed:
+                        self._send_json(
+                            404,
+                            {
+                                "error": "snapshot_not_found",
+                                "message": f"snapshot manifest `{digest}` not found",
+                            },
+                            force_close=force_close,
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {"deleted": True, "manifest_digest": digest},
+                        force_close=force_close,
+                    )
                     return
                 self._send_json(404, {"error": "not_found", "message": "unknown DELETE path"})
 

@@ -1336,23 +1336,14 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
         String::from_utf8_lossy(&snap_stop.stderr)
     );
     let stop_digest = json_str(&snap_stop, "manifest_digest");
-    assert_eq!(
-        json_str(&run_cli(&url, None, &["--json", "get", &job_id]), "state"),
-        "stopped"
-    );
+    let stopped_info = run_cli(&url, None, &["--json", "get", &job_id]);
+    assert_eq!(json_str(&stopped_info, "state"), "stopped");
+    assert_eq!(json_str(&stopped_info, "last_snapshot"), stop_digest);
 
     let resumed = run_cli(
         &url,
         None,
-        &[
-            "--json",
-            "sandbox",
-            "resume",
-            &job_id,
-            "--manifest-digest",
-            &stop_digest,
-            "--wait-ready",
-        ],
+        &["--json", "sandbox", "resume", &job_id, "--wait-ready"],
     );
     assert!(
         resumed.status.success(),
@@ -1361,6 +1352,21 @@ fn cli_m3_snapshot_clone_and_resume_against_sim() {
     );
     assert_eq!(json_str(&resumed, "job_id"), job_id);
     assert_eq!(json_str(&resumed, "state"), "running");
+
+    // 3b. `rvisor snapshot delete <hex64>` deletes the manifest and returns 404 on repeat.
+    let del_ok = run_cli(&url, None, &["--json", "snapshot", "delete", &stop_digest]);
+    assert!(
+        del_ok.status.success(),
+        "snapshot delete failed: {}",
+        String::from_utf8_lossy(&del_ok.stderr)
+    );
+    assert_eq!(json_str(&del_ok, "manifest_digest"), stop_digest);
+    assert_eq!(
+        run_cli(&url, None, &["snapshot", "delete", &stop_digest])
+            .status
+            .code(),
+        Some(3)
+    );
 
     // 4. Error cases: missing --manifest-digest on clone, invalid snapshot mode, missing ID on resume.
     assert_eq!(run_cli(&url, None, &["clone"]).status.code(), Some(2));
