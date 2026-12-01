@@ -28,7 +28,7 @@ use rvisor_worker_switch::{
     TransportMeta, UdpUpstreamResolver, build_ipv4_tcp_packet, build_tls_client_hello,
     parse_ip_packet, tcp_flags,
 };
-use support::{EAGAIN, REGION, WAIT, World, wait_until};
+use support::{EAGAIN, REGION, WAIT, World, wait_until, wait_until_for};
 
 /// What the sandbox dials to reach this host's loopback.
 const DIALLED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
@@ -1278,8 +1278,10 @@ fn stalled_flows_pin_a_bounded_amount_of_host_socket_memory() {
     // buffer upwards, then stop reading. The uplink's host sockets must stay within their fixed
     // buffers (the kernel doubles `SO_RCVBUF`), whatever autotuning would have done.
     const FLOWS: usize = 24;
+    const TARGET: usize = 4 << 20;
     let world = loopback_world();
     let (listener, port) = host_listener();
+    let stop = Arc::new(AtomicBool::new(false));
     let mut flows = Vec::new();
     let mut writers = Vec::new();
     for _ in 0..FLOWS {
@@ -1287,36 +1289,57 @@ fn stalled_flows_pin_a_bounded_amount_of_host_socket_memory() {
         let sock = sandbox.connect(dialled(port));
         let mut conn = accept(&listener);
         let uplink_port = conn.peer_addr().unwrap().port();
+        let stop = Arc::clone(&stop);
         writers.push(thread::spawn(move || {
             let chunk = vec![0x5au8; 256 << 10];
-            conn.set_write_timeout(Some(Duration::from_secs(3)))
+            conn.set_write_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
-            while conn.write_all(&chunk).is_ok() {}
+            while !stop.load(Ordering::Acquire) {
+                match conn.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
         }));
         flows.push((sandbox, sock, uplink_port));
     }
     let mut buf = vec![0u8; 256 << 10];
-    for (sandbox, sock, _) in &flows {
-        let mut got = 0usize;
-        wait_until("a guest's first 4 MiB", || {
-            if let Some(n) = sandbox.recv_some(*sock, &mut buf) {
-                got += n;
+    let mut got = [0usize; FLOWS];
+    wait_until_for("all guests' first 4 MiB", Duration::from_secs(120), || {
+        let mut all_done = true;
+        for (i, (sandbox, sock, _)) in flows.iter().enumerate() {
+            while got[i] < TARGET {
+                match sandbox.recv_some(*sock, &mut buf) {
+                    Some(0) => panic!("flow {i} hit end of stream after {} bytes", got[i]),
+                    Some(n) => got[i] += n,
+                    None => break,
+                }
             }
-            got >= 4 << 20
-        });
-    }
+            if got[i] < TARGET {
+                all_done = false;
+            }
+        }
+        all_done
+    });
     thread::sleep(Duration::from_millis(1500));
     let cap = 2 * HostUplinkConfig::default().host_recv_buffer;
     let queued: Vec<usize> = flows
         .iter()
         .map(|(_, _, p)| loopback_rx_queue(*p, port).expect("the uplink's host socket"))
         .collect();
+    stop.store(true, Ordering::Release);
+    for w in writers {
+        w.join().unwrap();
+    }
     let most = *queued.iter().max().unwrap();
     assert!(
         most <= cap,
         "a host socket queues {most} bytes (cap {cap}): {queued:?}"
     );
-    for w in writers {
-        w.join().unwrap();
-    }
 }
