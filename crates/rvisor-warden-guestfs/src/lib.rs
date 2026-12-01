@@ -743,7 +743,8 @@ impl GuestFs {
     }
 
     /// Install or clear the [`GuestReadySink`] notified when `/run/rvisor/ready`
-    /// transitions from `0` to `1`. Returns `true` if readiness was already declared.
+    /// transitions from `0` to `1`. Returns `true` if readiness was already declared; a
+    /// write racing the install can do both, so the caller must tolerate a second wake.
     pub fn set_ready_sink(&self, sink: Option<Arc<dyn GuestReadySink>>) -> bool {
         self.ready.set_sink(sink)
     }

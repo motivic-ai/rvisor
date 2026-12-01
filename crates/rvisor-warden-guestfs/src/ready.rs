@@ -51,9 +51,13 @@ impl ReadyState {
     }
 
     /// Install or clear the readiness sink; returns whether readiness was already declared.
+    /// A write racing the install can both make this return `true` and call the sink.
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn GuestReadySink>>) -> bool {
-        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = sink;
+        let previous = {
+            let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, sink)
+        };
+        drop(previous);
         self.ready.load(Ordering::Acquire)
     }
 }
