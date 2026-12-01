@@ -11,6 +11,7 @@ readme.workspace = true
 rvisor-blob = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-ring = { workspace = true }
+rvisor-warden-gpu = { workspace = true }
 rustix = { workspace = true }
 
 [lints]

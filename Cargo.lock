@@ -1006,6 +1006,7 @@ dependencies = [
  "rvisor-blob",
  "rvisor-protocol",
  "rvisor-ring",
+ "rvisor-warden-gpu",
 ]
 
 [[package]]

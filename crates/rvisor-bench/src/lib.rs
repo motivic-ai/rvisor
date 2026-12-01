@@ -168,6 +168,7 @@ mod tests {
             runsc_version: None,
             runsc_platform: "systrap".to_owned(),
             rvisor_platform: "systrap".to_owned(),
+            image_source: None,
             iters: 1,
             warmup: 0,
             rows: vec![],
