@@ -9,6 +9,12 @@ on:
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
   merge_group:
+  workflow_dispatch:
+    inputs:
+      modal:
+        description: Run both Linux jobs on single-use Modal VMs
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -24,7 +30,12 @@ env:
 jobs:
   linux:
     name: Linux (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    # A per-attempt label binds each one-job runner to this CI matrix entry.
+    runs-on: >-
+      ${{ (vars.RVISOR_CI_PROVIDER == 'modal' || inputs.modal == true ||
+           contains(github.event.pull_request.labels.*.name, 'ci:modal')) &&
+          format('rvisor-modal-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.arch) ||
+          matrix.runner }}
     timeout-minutes: 30
     env:
       # Cap concurrent rustc/linker jobs across ALL steps (not only Step 14) so
@@ -45,8 +56,14 @@ jobs:
             nextest_threads: "3"
 
     steps:
+      - name: Configure Modal VM build parallelism
+        if: startsWith(runner.name, 'rvisor-modal-')
+        run: |
+          echo 'CARGO_BUILD_JOBS=8' >> "$GITHUB_ENV"
+          echo 'RVISOR_TEST_THREADS=4' >> "$GITHUB_ENV"
+
       - name: Checkout repository
-        uses: useblacksmith/checkout@v1 # v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
 
@@ -104,7 +121,7 @@ jobs:
         if: steps.plan.outputs.check != 'false'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-debug0
+          shared-key: ${{ startsWith(runner.name, 'rvisor-modal-') && 'ci-modal-debug0' || 'ci-debug0' }}
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -169,7 +186,7 @@ jobs:
           echo "=== Phase 1 complete ==="
           df -h /
           free -h
-          echo "=== Phase 2: run filtered tests (test-threads=${{ matrix.nextest_threads }}) ==="
+          echo "=== Phase 2: run filtered tests (test-threads=${RVISOR_TEST_THREADS:-${{ matrix.nextest_threads }}}) ==="
           filter="$TEST_FILTER"
           if [ "${{ steps.plan.outputs.stack }}" != "false" ] || [ "${{ steps.plan.outputs.warden }}" != "false" ]; then
             if [ -n "$filter" ]; then
@@ -182,7 +199,7 @@ jobs:
           if [ -n "$filter" ]; then
             extra=(-E "$filter")
           fi
-          cargo nextest run --no-tests=pass --test-threads ${{ matrix.nextest_threads }} --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
+          cargo nextest run --no-tests=pass --test-threads ${RVISOR_TEST_THREADS:-${{ matrix.nextest_threads }}} --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
 
       - name: Run doc tests (main pushes only)
         if: github.ref == 'refs/heads/main' && steps.plan.outputs.tests != 'none'
