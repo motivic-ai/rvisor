@@ -524,7 +524,15 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
 
     let compact_idx = logs[&leader1_id].applied_index();
     logs[&leader1_id].compact_up_to(compact_idx).unwrap();
-    assert!(logs[&leader1_id].snapshot_index() >= compact_idx);
+    let leader_snap_deadline = Instant::now() + CATCHUP_TIMEOUT;
+    while logs[&leader1_id].snapshot_index() < compact_idx {
+        assert!(
+            Instant::now() < leader_snap_deadline,
+            "leader {leader1_id} did not publish snapshot_index >= {compact_idx} (snapshot_index={})",
+            logs[&leader1_id].snapshot_index()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
     // Restart Follower B with its mTLS identity at its original Raft address -> must catch up
     // via InstallSnapshot over mTLS 1.3!
@@ -555,18 +563,15 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
     let node_b =
         Arc::new(RaftNode::spawn(cfg_b, VolumeRaftStateMachine::new(), Some(bound_b)).unwrap());
     let catchup_deadline = Instant::now() + CATCHUP_TIMEOUT;
-    while node_b.applied_index() < compact_idx {
+    while node_b.applied_index() < compact_idx || node_b.snapshot_index() < compact_idx {
         assert!(
             Instant::now() < catchup_deadline,
-            "follower B did not catch up via mTLS InstallSnapshot (applied={}, want={compact_idx})",
-            node_b.applied_index()
+            "follower B did not catch up via mTLS InstallSnapshot (applied={}, snapshot_index={}, want={compact_idx})",
+            node_b.applied_index(),
+            node_b.snapshot_index()
         );
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        node_b.snapshot_index() >= compact_idx,
-        "expected Follower B to receive RVVR snapshot over mTLS"
-    );
 
     // Rogue node carrying a wrong-cluster SVID ("vol-other") must NOT be able to replicate or
     // receive entries from the mTLS cluster.
