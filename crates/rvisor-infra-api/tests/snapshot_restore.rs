@@ -818,8 +818,7 @@ fn http_restore_from_another_tenants_manifest_is_404_like_an_unknown_one() {
     // Owners restore from their own manifests, through any API front on the same log: the
     // record is in the log, so a front started later (a restart, another replica) agrees.
     let replica = start_api(stack.log_server.local_addr(), true);
-    for addr in [stack.api.local_addr(), replica.local_addr()] {
-        let rid = addr.port() as u8;
+    for (rid, addr) in [(0x50, stack.api.local_addr()), (0x51, replica.local_addr())] {
         let (status, body) = http_as(
             addr,
             Some(KEY_A),
@@ -1613,6 +1612,91 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
     assert!(body.contains(&id), "{body}");
     assert!(!body.contains(&manifest_hex()), "{body}");
     assert_eq!(stack.worker.snapshots.lock().unwrap().len(), snaps_before);
+
+    // A resume that names no manifest does not fall back to incarnation 1's; naming it works.
+    let (status, body) = http(
+        stack.api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &format!(
+            r#"{{"mode":"resume","job_id":"{id}","request_id":"000000000000000000000000000000bd","tier":"on-demand","memory_mib":64}}"#
+        ),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("recorded no manifest"), "{body}");
+    assert_eq!(stack.log.query_job(job).incarnation, 2);
+    let (status, body) = http(
+        stack.api.local_addr(),
+        "POST",
+        "/v1/sandboxes",
+        &resume_body(job, "000000000000000000000000000000be"),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(stack.log.query_job(job).incarnation, 3);
+}
+
+#[test]
+fn stop_snapshot_whose_exit_lands_before_the_recheck_answers_like_a_stopped_job() {
+    let stack = InterceptingStack::start();
+    let worker_exit = |job: JobId| ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: job,
+        reason: ExitReason::Moved,
+        worker_id: WORKER,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1,
+    };
+    // Lands the worker's own exit once the worker has answered the stop, before the API reads
+    // the job again.
+    let land_exit_after_worker = |job: JobId| {
+        let seen = stack.worker.snapshots.lock().unwrap().len();
+        let snapshots = Arc::clone(&stack.worker.snapshots);
+        let landed = Arc::new(AtomicBool::new(false));
+        let landed_c = Arc::clone(&landed);
+        stack.log_server.set_hook(Some(Box::new(move |log, msg| {
+            if matches!(msg, ControlMessage::QueryJob { .. })
+                && snapshots.lock().unwrap().len() > seen
+                && !landed_c.swap(true, Ordering::AcqRel)
+            {
+                log.append_exit(TERM, worker_exit(job))
+                    .expect("record worker exit");
+            }
+            InterceptAction::Pass
+        })));
+        landed
+    };
+
+    // The first attempt records the manifest and loses the exit append.
+    let job = stack.create_running("000000000000000000000000000000bb");
+    let path = format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence);
+    stack.log_server.set_hook(Some(Box::new(|_, msg| {
+        if matches!(msg, ControlMessage::AppendExit { .. }) {
+            InterceptAction::DropConn
+        } else {
+            InterceptAction::Pass
+        }
+    })));
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 503, "{body}");
+
+    // The retry reads the job as running; the stop is in the log by the time it reads again.
+    stack.worker.set_status(SnapshotStatus::AlreadyExited);
+    let landed = land_exit_after_worker(job);
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(landed.load(Ordering::Acquire));
+
+    // The same race for a job whose stop recorded no manifest names that, not `not_running`.
+    let job = stack.create_running("000000000000000000000000000000bc");
+    let path = format!("/v1/sandboxes/{}:{}/snapshot", job.shard, job.sequence);
+    let landed = land_exit_after_worker(job);
+    let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains(r#""error":"stop_not_recorded""#), "{body}");
+    assert!(landed.load(Ordering::Acquire));
 }
 
 #[test]

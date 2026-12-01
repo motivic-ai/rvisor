@@ -627,6 +627,13 @@ impl ControlMessage {
                         payload.push(0);
                     }
                     Some(digest) => {
+                        if *last_snapshot_incarnation == 0
+                            || *last_snapshot_incarnation > *incarnation
+                        {
+                            return Err(WireError::InvalidField(
+                                "query_job_reply.last_snapshot_incarnation",
+                            ));
+                        }
                         payload.push(1);
                         payload.extend_from_slice(digest);
                         put_u64(&mut payload, *last_snapshot_incarnation);
@@ -1082,6 +1089,13 @@ impl ControlMessage {
                     }
                 };
                 let incarnation = cur.get_u64()?;
+                if last_snapshot.is_some()
+                    && (last_snapshot_incarnation == 0 || last_snapshot_incarnation > incarnation)
+                {
+                    return Err(WireError::InvalidField(
+                        "query_job_reply.last_snapshot_incarnation",
+                    ));
+                }
                 let result = cur.get_opt_blob_id("query_job_reply.result_present")?;
                 Self::QueryJobReply {
                     found,

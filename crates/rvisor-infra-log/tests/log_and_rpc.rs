@@ -2842,6 +2842,33 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         ))
     ));
 
+    // A digest tagged with incarnation 0, or with one above the job's own, is refused on both ends.
+    let tag_at = payload_some.len() - 17;
+    for bad in [0u64, 4] {
+        let mut patched = payload_some.to_vec();
+        patched[tag_at..tag_at + 8].copy_from_slice(&bad.to_le_bytes());
+        assert!(matches!(
+            ControlMessage::decode_payload(16, &patched),
+            Err(WireError::InvalidField(
+                "query_job_reply.last_snapshot_incarnation"
+            ))
+        ));
+        let mut bad_reply = reply_some.clone();
+        if let ControlMessage::QueryJobReply {
+            last_snapshot_incarnation,
+            ..
+        } = &mut bad_reply
+        {
+            *last_snapshot_incarnation = bad;
+        }
+        assert!(matches!(
+            bad_reply.encode_frame(1),
+            Err(WireError::InvalidField(
+                "query_job_reply.last_snapshot_incarnation"
+            ))
+        ));
+    }
+
     let reply_with_result = ControlMessage::QueryJobReply {
         found: true,
         job_id: JobId::new(1, 5),
