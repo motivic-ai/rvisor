@@ -1997,11 +1997,11 @@ fn revalidate_with_open_fd_does_not_clobber_rematerialized_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 8: Vfs::link records Unsupported without corrupting existing inode mappings
+// Test 8: Vfs::link is refused with EPERM and leaves the existing inode alone
 // ---------------------------------------------------------------------------
 
 #[test]
-fn link_records_unsupported_without_corrupting_mappings() {
+fn link_is_refused_with_eperm_and_records_nothing() {
     let server = SharedMockVolumeServer::new(808);
     let blobs = MockBlobStore::new();
     let sb = SandboxVfs::new();
@@ -2023,16 +2023,121 @@ fn link_records_unsupported_without_corrupting_mappings() {
         .unwrap();
     sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
 
-    // Calling Vfs::link triggers `on_entry_created` with the already-mapped `orig.txt` inode.
-    // VolumeFs must record `VolumeClientError::Unsupported` and preserve `orig.txt`'s mapping.
-    let _ = sb
-        .vfs
-        .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/hardlink.txt");
-    let err = handle.take_last_error();
-    assert!(
-        matches!(err, Some(VolumeClientError::Unsupported(_))),
-        "expected Unsupported error on Vfs::link, got {err:?}"
+    let listing_before = sb.list_names(b"/vol");
+    assert_eq!(listing_before, vec![".", "..", "orig.txt"]);
+
+    // Linking a regular file onto a new name is refused by `!b.allows_hard_links()` -> EPERM;
+    // linking onto an existing name hits `exists_in_backing` -> EEXIST.
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/hardlink.txt"),
+        Err(Errno::EPERM)
     );
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/vol/orig.txt"),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/vol/hardlink.txt")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        sb.vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/orig.txt")
+            .unwrap()
+            .nlink,
+        1
+    );
+    assert_eq!(sb.list_names(b"/vol"), listing_before);
+
+    // Linking a symlink (not a directory -> hits `!b.allows_hard_links()` -> EPERM) and
+    // linking a directory (`is_dir(tmode)` check in `Filesystem::link_inode` -> EPERM).
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"orig.txt", b"/vol/sym")
+        .unwrap();
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/sub", 0o755)
+        .unwrap();
+    let listing_with_sym_and_dir = sb.list_names(b"/vol");
+    assert_eq!(
+        listing_with_sym_and_dir,
+        vec![".", "..", "orig.txt", "sub", "sym"]
+    );
+
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/sym", b"/vol/sym_link"),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/vol/sym_link")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/sub", b"/vol/sub_link"),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/vol/sub_link")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+
+    // Cross-filesystem links with the root MemFs mounted at `/` fail with EXDEV in both
+    // directions (`Vfs::link_at` checks `target.mount != rp.parent.mount` before `link_inode`).
+    let outside_fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/outside.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, outside_fd).unwrap();
+
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/vol/orig.txt", b"/cross_out.txt"),
+        Err(Errno::EXDEV)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/cross_out.txt")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        sb.vfs
+            .link(&sb.thread, sb.ctx, b"/outside.txt", b"/vol/cross_in.txt"),
+        Err(Errno::EXDEV)
+    );
+    assert_eq!(
+        sb.vfs
+            .lstat(&sb.thread, sb.ctx, b"/vol/cross_in.txt")
+            .map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+
+    assert_eq!(sb.list_names(b"/vol"), listing_with_sym_and_dir);
+    assert_eq!(
+        sb.vfs
+            .stat(&sb.thread, sb.ctx, b"/vol/orig.txt")
+            .unwrap()
+            .nlink,
+        1
+    );
+    let err = handle.take_last_error();
+    assert!(err.is_none(), "a refused link records nothing, got {err:?}");
 
     // Original file must remain intact and readable with its original payload.
     let rfd = sb

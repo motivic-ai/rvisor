@@ -1594,6 +1594,7 @@ fn not_found_query_status(job_id: JobId) -> JobQueryStatus {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        last_snapshot_incarnation: 0,
         incarnation: 0,
         result: None,
     }
