@@ -3988,11 +3988,14 @@ fn apply_volume_mutation(
                 np.entries.get(new_name).copied()
             };
 
-            if old_parent == new_parent && old_name == new_name {
-                return Ok(VolumeResponse::Unit);
-            }
-            if dst_existing == Some(src_ino) {
-                return Ok(VolumeResponse::Unit);
+            if (old_parent == new_parent && old_name == new_name) || dst_existing == Some(src_ino) {
+                let attr = vol
+                    .inodes
+                    .get(&src_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
+                    .attr
+                    .clone();
+                return Ok(VolumeResponse::Attr { attr });
             }
 
             let src_kind = vol
@@ -4071,14 +4074,19 @@ fn apply_volume_mutation(
                 }
                 np.attr.mtime_unix_ms = now_ms;
             }
-            if let Some(src) = vol.inodes.get_mut(&src_ino) {
+            let attr = {
+                let src = vol
+                    .inodes
+                    .get_mut(&src_ino)
+                    .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?;
                 src.attr.parent = *new_parent;
-            }
+                src.attr.clone()
+            };
 
             vol.mark_dirty_inode(*old_parent);
             vol.mark_dirty_inode(*new_parent);
             vol.mark_dirty_inode(src_ino);
-            Ok(VolumeResponse::Unit)
+            Ok(VolumeResponse::Attr { attr })
         }
         VolumeRequest::Setattr {
             inode,
@@ -6082,5 +6090,58 @@ mod tests {
             "expected recall_heap compaction to prune released entries, got {}",
             guard.recall_heap.len()
         );
+    }
+
+    #[test]
+    fn rename_noop_same_inode_destination_returns_attr() {
+        let mut vol = VolumeState::new(VolumeConfig::default(), 1_000, CowVolumeTree::default());
+        let cfg = VolumeServiceConfig::default();
+        let job = JobId::new(1, 1);
+
+        let created = match apply_volume_mutation(
+            &mut vol,
+            &cfg,
+            job,
+            1_000,
+            &VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "orig".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr,
+            other => panic!("expected Attr, got {other:?}"),
+        };
+
+        // Inject a second directory entry pointing to the same inode to exercise the
+        // `dst_existing == Some(src_ino)` no-op path directly.
+        vol.inodes
+            .get_mut(&ROOT_INODE)
+            .unwrap()
+            .entries
+            .insert("alias".into(), created.inode);
+
+        let resp = apply_volume_mutation(
+            &mut vol,
+            &cfg,
+            job,
+            2_000,
+            &VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "orig".into(),
+                new_parent: ROOT_INODE,
+                new_name: "alias".into(),
+            },
+        )
+        .unwrap();
+        match resp {
+            VolumeResponse::Attr { attr } => assert_eq!(attr, created),
+            other => panic!("expected Attr on same-inode no-op rename, got {other:?}"),
+        }
     }
 }
