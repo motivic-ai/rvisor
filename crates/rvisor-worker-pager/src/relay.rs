@@ -407,9 +407,12 @@ impl SessionOwnership {
             && let Some(sid) = session_id
             && sid != 0
         {
-            if let Some(old_sid) = self.by_owner.insert((job_id, volume_id), sid)
-                && old_sid != sid
+            if let Some(&cur_sid) = self.by_owner.get(&(job_id, volume_id))
+                && cur_sid >= sid
             {
+                return;
+            }
+            if let Some(old_sid) = self.by_owner.insert((job_id, volume_id), sid) {
                 self.by_session.remove(&old_sid);
             }
             self.by_session.insert(sid, (job_id, volume_id));
@@ -1148,5 +1151,33 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .revoke_job(job_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ownership_keeps_newer_session_id_on_out_of_order_open_replies() {
+        let mut own = SessionOwnership::default();
+        let job = JobId::new(1, 77);
+        let vol = 42u64;
+
+        let tok_older = own.begin_open(job);
+        let tok_newer = own.begin_open(job);
+
+        // Newer session reply arrives first, older (fenced) reply arrives second.
+        own.finish_open(tok_newer, job, vol, Some(20));
+        own.finish_open(tok_older, job, vol, Some(10));
+
+        assert!(
+            own.is_owned_by(20, job, vol),
+            "newer session id must remain owned when older reply arrives out of order"
+        );
+        assert!(
+            !own.is_owned_by(10, job, vol),
+            "older out-of-order session id must not replace newer session id"
+        );
     }
 }

@@ -45,7 +45,7 @@ pub use proto::{
     VolumeGcRoots, VolumeId, VolumeMessage, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
     WireVolumeError, is_supported_volume_version, negotiate_volume_version,
 };
-pub use raft_sm::{VolumeRaftStateMachine, validate_raft_state_dir};
+pub use raft_sm::{VolumeRaftFatalHandle, VolumeRaftStateMachine, validate_raft_state_dir};
 pub use server::{BoundAddress, ListenEndpoint, VolumeClient, VolumeServer, VolumeServerHandle};
 pub use service::{
     SnapshotRecord, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeService,

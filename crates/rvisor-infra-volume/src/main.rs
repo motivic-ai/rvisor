@@ -599,15 +599,17 @@ fn start_raft(
         cfg = cfg.with_peer_mtls(mtls);
     }
 
-    let node = RaftNode::spawn(
-        cfg,
-        VolumeRaftStateMachine::with_config(service_cfg.clone()).with_stop_signal(Arc::clone(stop)),
-        Some(bound),
-    )
-    .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
+    let sm =
+        VolumeRaftStateMachine::with_config(service_cfg.clone()).with_stop_signal(Arc::clone(stop));
+    let fatal_handle = sm.fatal_handle();
+    let node = RaftNode::spawn(cfg, sm, Some(bound))
+        .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
 
     Ok((
-        Arc::new(RaftVolumeLog::from_node(Arc::new(node))),
+        Arc::new(RaftVolumeLog::from_node_with_handle(
+            Arc::new(node),
+            fatal_handle,
+        )),
         bound_raft_addr,
     ))
 }
@@ -789,7 +791,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to initialize volume service: {e}"))?,
     );
 
-    let mut server = VolumeServer::bind(endpoint, service)
+    let mut server = VolumeServer::bind(endpoint, Arc::clone(&service))
         .map_err(|e| format!("failed to bind listener: {e}"))?;
     if let Some(tls_cfg) = rvvm_tls_cfg {
         server = server
@@ -798,11 +800,6 @@ fn run() -> Result<(), String> {
     }
 
     let bound_client_addr = server.bound_addr().to_string();
-    if let Some(addr_file) = &cli.addr_file {
-        server
-            .write_addr_file(addr_file)
-            .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
-    }
 
     let mut helper_threads: Vec<thread::JoinHandle<()>> = Vec::new();
     if let (Some(rl), Some(raft)) = (&raft_log, &cli.raft) {
@@ -847,6 +844,10 @@ fn run() -> Result<(), String> {
                         let snap = rl_bg.snapshot_index();
                         if applied.saturating_sub(snap) >= compact_every {
                             let _ = rl_bg.compact_up_to(applied);
+                            if rl_bg.fatal_error().is_some() {
+                                stop_bg.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
@@ -855,6 +856,21 @@ fn run() -> Result<(), String> {
                 helper_threads.push(h);
             }
         }
+    }
+
+    if let Some(fatal) = service.fatal_error() {
+        stop.store(true, Ordering::SeqCst);
+        for h in helper_threads {
+            let _ = h.join();
+        }
+        raft_guard.shutdown_now();
+        return Err(format!("volume server halted before listening: {fatal}"));
+    }
+
+    if let Some(addr_file) = &cli.addr_file {
+        server
+            .write_addr_file(addr_file)
+            .map_err(|e| format!("failed to write addr file {}: {e}", addr_file.display()))?;
     }
 
     if let Some(raddr) = bound_raft_addr {

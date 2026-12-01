@@ -9,9 +9,12 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 
-use rvisor_infra_log::raft::{EntryKind, RaftWal, StateMachine, WalDurability};
+use rvisor_infra_log::raft::{
+    EntryKind, RaftNode, RaftWal, ReplicatedLog, StateMachine, WalDurability,
+};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
@@ -57,11 +60,148 @@ fn encode_apply_error(msg: &str) -> Vec<u8> {
     out
 }
 
+type ShutdownHookFn = Box<dyn Fn() + Send + Sync>;
+
+struct HookSlot {
+    hook: Option<ShutdownHookFn>,
+    triggered: bool,
+    fired: bool,
+}
+
+struct FatalShutdownState {
+    fatal_error: OnceLock<String>,
+    hook: Mutex<HookSlot>,
+    shutdown_join: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+}
+
+/// Shared handle to a [`VolumeRaftStateMachine`]'s latched fatal decode error and Raft node-halt
+/// hook.
+///
+/// Capture via [`VolumeRaftStateMachine::fatal_handle`] *before* calling [`RaftNode::spawn`] and
+/// pass to [`crate::RaftVolumeLog::from_node_with_handle`] so the latched error message can never
+/// be lost when the node stops itself immediately upon latching a fatal decode error.
+#[derive(Clone)]
+pub struct VolumeRaftFatalHandle {
+    inner: Arc<FatalShutdownState>,
+}
+
+impl std::fmt::Debug for VolumeRaftFatalHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeRaftFatalHandle")
+            .field("fatal_error", &self.inner.fatal_error.get())
+            .finish()
+    }
+}
+
+impl VolumeRaftFatalHandle {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(FatalShutdownState {
+                fatal_error: OnceLock::new(),
+                hook: Mutex::new(HookSlot {
+                    hook: None,
+                    triggered: false,
+                    fired: false,
+                }),
+                shutdown_join: Arc::new(Mutex::new(None)),
+            }),
+        }
+    }
+
+    /// Return the latched fatal decode error message, if any.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.inner.fatal_error.get().cloned()
+    }
+
+    /// Return `true` if a fatal decode error has been latched.
+    pub fn is_fatal(&self) -> bool {
+        self.inner.fatal_error.get().is_some()
+    }
+
+    /// Install a shutdown hook holding a [`std::sync::Weak`] reference to `node` so that the
+    /// moment [`VolumeRaftStateMachine::apply`] latches a fatal decode error (or immediately if
+    /// one was already latched), `node`'s peer transport is isolated and `node.shutdown()` is
+    /// invoked from a dedicated thread (avoiding self-join deadlock on the Raft actor thread).
+    pub fn bind_node(&self, node: &Arc<RaftNode<VolumeRaftStateMachine>>) {
+        let weak = Arc::downgrade(node);
+        let join_slot = Arc::clone(&self.inner.shutdown_join);
+        let hook: ShutdownHookFn = Box::new(move || {
+            let Some(node) = weak.upgrade() else {
+                return;
+            };
+            // Isolate peer sockets synchronously (deadlock-free leaf lock on TcpTransport's
+            // active_streams) so no further AppendEntriesResp, votes, or heartbeats leave the
+            // node even before the halt thread is scheduled.
+            node.set_partitioned(true);
+            // Spawn a dedicated thread to call `node.shutdown()`, since `StateMachine::apply`
+            // runs on the Raft actor thread and `RaftNode::shutdown()` joins that thread.
+            let node_id = node.node_id();
+            let spawned = thread::Builder::new()
+                .name(format!("rvisor-vol-raft-halt-{node_id}"))
+                .spawn(move || {
+                    node.shutdown();
+                });
+            if let Ok(handle) = spawned {
+                let mut guard = join_slot.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(handle);
+            }
+        });
+
+        let to_fire = {
+            let mut slot = self.inner.hook.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.fired {
+                None
+            } else if slot.triggered {
+                slot.fired = true;
+                Some(hook)
+            } else {
+                slot.hook = Some(hook);
+                None
+            }
+        };
+        if let Some(f) = to_fire {
+            f();
+        }
+    }
+
+    fn trigger_shutdown(&self) {
+        let to_fire = {
+            let mut slot = self.inner.hook.lock().unwrap_or_else(|e| e.into_inner());
+            slot.triggered = true;
+            if !slot.fired
+                && let Some(f) = slot.hook.take()
+            {
+                slot.fired = true;
+                Some(f)
+            } else {
+                None
+            }
+        };
+        if let Some(f) = to_fire {
+            f();
+        }
+    }
+
+    /// Wait for any spawned poison-shutdown thread to finish joining the Raft actor and flushing
+    /// the WAL writer.
+    pub(crate) fn join_shutdown(&self) {
+        if let Some(handle) = self
+            .inner
+            .shutdown_join
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-volume`.
 pub struct VolumeRaftStateMachine {
     core: VolumeStateMachineCore,
     applied_bytes: Arc<AtomicU64>,
-    fatal_error: Arc<OnceLock<String>>,
+    fatal: VolumeRaftFatalHandle,
     stop_signal: Option<Arc<AtomicBool>>,
 }
 
@@ -77,7 +217,7 @@ impl std::fmt::Debug for VolumeRaftStateMachine {
             .field("last_applied_index", &self.core.last_applied_index())
             .field("last_applied_term", &self.core.last_applied_term())
             .field("volumes", &self.core.volume_count())
-            .field("fatal_error", &self.fatal_error.get())
+            .field("fatal_error", &self.fatal.inner.fatal_error.get())
             .finish()
     }
 }
@@ -94,7 +234,7 @@ impl VolumeRaftStateMachine {
         Self {
             core: VolumeStateMachineCore::new(config),
             applied_bytes: Arc::new(AtomicU64::new(0)),
-            fatal_error: Arc::new(OnceLock::new()),
+            fatal: VolumeRaftFatalHandle::new(),
             stop_signal: None,
         }
     }
@@ -109,11 +249,14 @@ impl VolumeRaftStateMachine {
     /// Return the fatal decode error message if this state machine has halted due to an
     /// undecodable committed log record.
     pub fn fatal_error(&self) -> Option<&str> {
-        self.fatal_error.get().map(String::as_str)
+        self.fatal.inner.fatal_error.get().map(String::as_str)
     }
 
-    pub(crate) fn fatal_error_handle(&self) -> Arc<OnceLock<String>> {
-        Arc::clone(&self.fatal_error)
+    /// Return a cloneable handle sharing this state machine's latched fatal error and node-halt
+    /// hook. Capture before [`RaftNode::spawn`] and pass to
+    /// [`crate::RaftVolumeLog::from_node_with_handle`].
+    pub fn fatal_handle(&self) -> VolumeRaftFatalHandle {
+        self.fatal.clone()
     }
 
     /// Highest Raft log index applied to this state machine (`0` if empty).
@@ -160,7 +303,7 @@ impl VolumeRaftStateMachine {
 
 impl StateMachine for VolumeRaftStateMachine {
     fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8> {
-        if let Some(msg) = self.fatal_error.get() {
+        if let Some(msg) = self.fatal.inner.fatal_error.get() {
             return encode_apply_error(msg);
         }
         if index <= self.core.last_applied_index() {
@@ -172,30 +315,31 @@ impl StateMachine for VolumeRaftStateMachine {
             Ok(()) => Vec::new(),
             Err(ApplyError::Command(err)) => encode_apply_error(&err.to_string()),
             Err(ApplyError::FatalDecode { message }) => {
-                let _ = self.fatal_error.set(message.clone());
+                let _ = self.fatal.inner.fatal_error.set(message.clone());
                 if let Some(ref stop) = self.stop_signal {
                     stop.store(true, Ordering::SeqCst);
                 }
+                self.fatal.trigger_shutdown();
                 encode_apply_error(&message)
             }
         }
     }
 
     fn on_leader_noop(&mut self, term: LeaderTerm) {
-        if self.fatal_error.get().is_none() {
+        if self.fatal.inner.fatal_error.get().is_none() {
             self.core.on_leader_noop(term);
         }
     }
 
     fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
-        if let Some(msg) = self.fatal_error.get() {
+        if let Some(msg) = self.fatal.inner.fatal_error.get() {
             return Err(msg.clone());
         }
         self.core.encode_snapshot().map_err(|e| e.to_string())
     }
 
     fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
-        if self.fatal_error.get().is_some() {
+        if self.fatal.inner.fatal_error.get().is_some() {
             return None;
         }
         let frozen = self.capture_frozen_snapshot();
@@ -217,7 +361,7 @@ impl StateMachine for VolumeRaftStateMachine {
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if let Some(msg) = self.fatal_error.get() {
+        if let Some(msg) = self.fatal.inner.fatal_error.get() {
             return Err(msg.clone());
         }
         self.core.restore_snapshot(bytes).map_err(|e| e.to_string())

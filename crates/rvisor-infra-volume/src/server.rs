@@ -500,11 +500,15 @@ fn handle_connection(mut stream: ServerStream, service: Arc<VolumeService>, stop
                 message: "unexpected message kind sent from client".into(),
             })),
         };
-        if reply.write_to(&mut stream, header.correlation_id).is_err() {
+        if let Some(fatal) = service.fatal_error() {
+            stop.store(true, Ordering::SeqCst);
+            let err_reply = VolumeMessage::Response(Err(WireVolumeError::from(
+                &VolumeError::CorruptLog(fatal),
+            )));
+            let _ = err_reply.write_to(&mut stream, header.correlation_id);
             break;
         }
-        if service.fatal_error().is_some() {
-            stop.store(true, Ordering::SeqCst);
+        if reply.write_to(&mut stream, header.correlation_id).is_err() {
             break;
         }
     }

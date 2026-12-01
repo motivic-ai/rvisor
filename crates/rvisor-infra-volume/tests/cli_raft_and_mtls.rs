@@ -2074,26 +2074,34 @@ fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
     }
 
     let vol_bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
-    let mut child = Command::new(vol_bin)
-        .arg("--blob-dir")
-        .arg(&blob_dir)
-        .arg("--state-dir")
-        .arg(&state_dir)
-        .arg("--node-id")
-        .arg("1")
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--raft-listen")
-        .arg("127.0.0.1:0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn rvisor-infra-volume binary");
+    let mut child_guard = ChildGuard(Some(
+        Command::new(vol_bin)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--node-id")
+            .arg("1")
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--raft-listen")
+            .arg("127.0.0.1:0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rvisor-infra-volume binary"),
+    ));
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let exited = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
+        if let Some(status) = child_guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
             break Some(status);
         }
         if Instant::now() >= deadline {
@@ -2103,6 +2111,7 @@ fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
     };
 
     if exited.is_none() {
+        let mut child = child_guard.0.take().expect("child");
         let _ = child.kill();
         let out = child.wait_with_output().unwrap();
         panic!(
@@ -2111,7 +2120,12 @@ fn raft_cli_refuses_v1_wal_state_dir_at_startup_before_listening() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let out = child.wait_with_output().unwrap();
+    let out = child_guard
+        .0
+        .take()
+        .expect("child")
+        .wait_with_output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(

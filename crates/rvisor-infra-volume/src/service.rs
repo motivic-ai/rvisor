@@ -1222,6 +1222,9 @@ impl VolumeService {
             return Err(VolumeError::CorruptLog(msg));
         }
         let state = load_service_state_from_log(&*store, &*log, &config)?;
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let initial_applied = state.last_applied_index;
         Ok(Self {
             store,
@@ -1265,6 +1268,7 @@ impl VolumeService {
     pub fn sync_from_log(&self) -> Result<u64, VolumeError> {
         self.check_not_fatal()?;
         for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+            self.check_not_fatal()?;
             let current_idx = self.last_applied_index();
             if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
                 && snap_idx > current_idx
@@ -1277,7 +1281,9 @@ impl VolumeService {
                 }
                 hydrate_cow_trees_from_store(&mut restored, &*self.store);
                 let tail = self.log.replay_from(snap_idx.saturating_add(1))?;
-                if self.log.compacted_up_to() > snap_idx {
+                let compacted_after = self.log.compacted_up_to();
+                self.check_not_fatal()?;
+                if compacted_after > snap_idx {
                     // Compaction raced ahead of our snapshot before `replay_from` ran; retry from
                     // a newer snapshot so no entries in `(snap_idx, compacted_up_to]` are skipped.
                     continue;
@@ -1298,6 +1304,7 @@ impl VolumeService {
                     restored.last_applied_index = entry.index;
                 }
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.check_not_fatal()?;
                 if restored.last_applied_index > guard.last_applied_index {
                     *guard = restored;
                     self.condvar.notify_all();
@@ -1309,15 +1316,18 @@ impl VolumeService {
 
             let entries = self.log.replay_from(current_idx.saturating_add(1))?;
             let compacted_after = self.log.compacted_up_to();
+            self.check_not_fatal()?;
             if compacted_after > current_idx {
                 // Log compacted past our local state before `replay_from` ran; loop to pick up
                 // a covering snapshot (or fail closed if none exists).
                 continue;
             }
             if entries.is_empty() {
+                self.check_not_fatal()?;
                 return Ok(self.last_applied_index());
             }
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.check_not_fatal()?;
             let mut advanced = false;
             for entry in entries {
                 if entry.index <= guard.last_applied_index {
@@ -1340,9 +1350,11 @@ impl VolumeService {
             }
             self.last_synced_log_index
                 .fetch_max(guard.last_applied_index, Ordering::Release);
+            self.check_not_fatal()?;
             return Ok(guard.last_applied_index);
         }
 
+        self.check_not_fatal()?;
         let current_idx = self.last_applied_index();
         let compacted = self.log.compacted_up_to();
         Err(VolumeError::CorruptLog(format!(
@@ -1443,10 +1455,12 @@ impl VolumeService {
     pub fn tick_timeouts(&self) -> Result<usize, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let revoked = self.tick_timeouts_locked(&mut guard)?;
         if revoked > 0 {
             self.condvar.notify_all();
         }
+        self.check_not_fatal()?;
         Ok(revoked)
     }
 
@@ -1603,6 +1617,7 @@ impl VolumeService {
             .now_unix_ms()
             .saturating_add(self.config.leader_grace_ms);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         self.append_and_apply_locked(
             &mut guard,
             LogCommand::LeaderChange {
@@ -1610,6 +1625,7 @@ impl VolumeService {
                 grace_until_ms,
             },
         )?;
+        self.check_not_fatal()?;
         Ok(term)
     }
 
@@ -1696,6 +1712,7 @@ impl VolumeService {
                 self.last_synced_term.store(term_after, Ordering::Release);
             }
         }
+        self.check_not_fatal()?;
         Ok(())
     }
 
@@ -1704,6 +1721,7 @@ impl VolumeService {
     pub fn flush_volume(&self, volume_id: VolumeId) -> Result<BlobId, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let log_index = guard.last_applied_index;
         let root_blob = {
             let vol = guard
@@ -1727,6 +1745,7 @@ impl VolumeService {
                 log_index,
             },
         )?;
+        self.check_not_fatal()?;
         Ok(root_blob)
     }
 
@@ -1801,16 +1820,20 @@ impl VolumeService {
         volume_id: VolumeId,
         snapshot_id: SnapshotId,
     ) -> Result<BlobId, VolumeError> {
+        self.check_not_fatal()?;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let vol = guard
             .volumes
             .get(&volume_id)
             .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-        vol.snapshots
+        let root = vol
+            .snapshots
             .iter()
             .find(|s| s.snapshot_id == snapshot_id)
             .map(|s| s.root_blob)
-            .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))
+            .ok_or_else(|| VolumeError::NotFound(format!("snapshot {snapshot_id}")))?;
+        self.check_not_fatal()?;
+        Ok(root)
     }
 
     /// Read full logical bytes of regular file `inode` from `volume_id` using local in-memory
@@ -1821,6 +1844,7 @@ impl VolumeService {
         volume_id: VolumeId,
         inode: InodeId,
     ) -> Result<Vec<u8>, VolumeError> {
+        self.check_not_fatal()?;
         let node = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let vol = guard
@@ -1832,7 +1856,9 @@ impl VolumeService {
                 .cloned()
                 .ok_or_else(|| VolumeError::NotFound(format!("inode {inode}")))?
         };
-        read_inode_bytes(&*self.store, self.external_store.as_deref(), &node)
+        let bytes = read_inode_bytes(&*self.store, self.external_store.as_deref(), &node)?;
+        self.check_not_fatal()?;
+        Ok(bytes)
     }
 
     /// Read full logical bytes of regular file `inode` from an immutable snapshot `root_blob`.
@@ -1857,6 +1883,7 @@ impl VolumeService {
         volume_id: VolumeId,
         inode: InodeId,
     ) -> Result<Vec<(JobId, ByteRangeLock)>, VolumeError> {
+        self.check_not_fatal()?;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let vol = guard
             .volumes
@@ -1883,6 +1910,7 @@ impl VolumeService {
                 }
             }
         }
+        self.check_not_fatal()?;
         Ok(out)
     }
 
@@ -1890,6 +1918,7 @@ impl VolumeService {
     pub fn execute(&self, env: VolumeRequestEnvelope) -> Result<VolumeResponse, VolumeError> {
         self.ensure_leader_synced()?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_not_fatal()?;
         let _ = self.tick_timeouts_locked(&mut guard)?;
 
         let result = match env.request {
@@ -2046,6 +2075,7 @@ impl VolumeService {
         };
 
         if result.is_ok() {
+            self.check_not_fatal()?;
             self.condvar.notify_all();
         }
         result
@@ -2056,8 +2086,10 @@ impl VolumeService {
         state: &mut ServiceState,
         cmd: LogCommand,
     ) -> Result<(u64, VolumeResponse), VolumeError> {
+        self.check_not_fatal()?;
         let encoded = cmd.encode()?;
         let idx = self.log.append(&encoded)?;
+        self.check_not_fatal()?;
         let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
         state.last_applied_index = idx;
         self.last_synced_log_index.fetch_max(idx, Ordering::Release);
@@ -5089,6 +5121,9 @@ fn load_service_state_from_log(
 ) -> Result<ServiceState, VolumeError> {
     let mut last_base_idx = 0u64;
     for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let (mut state, base_idx) = match log.state_snapshot()? {
             Some((snap_idx, snap_bytes)) if snap_idx > 0 => {
                 let (decoded_idx, _term, mut restored) = decode_service_snapshot(&snap_bytes)?;
@@ -5105,7 +5140,11 @@ fn load_service_state_from_log(
         last_base_idx = base_idx;
 
         let entries = log.replay_from(base_idx.saturating_add(1))?;
-        if log.compacted_up_to() > base_idx {
+        let compacted = log.compacted_up_to();
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
+        if compacted > base_idx {
             // Compaction raced ahead of `base_idx` before `replay_from` completed; retry from
             // a fresher snapshot (or fail closed if stateless).
             continue;
@@ -5118,9 +5157,15 @@ fn load_service_state_from_log(
             apply_log_command(&mut state, store, config, entry.index, cmd, true)?;
             state.last_applied_index = entry.index;
         }
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         return Ok(state);
     }
 
+    if let Some(msg) = log.fatal_error() {
+        return Err(VolumeError::CorruptLog(msg));
+    }
     let compacted = log.compacted_up_to();
     Err(VolumeError::CorruptLog(format!(
         "volume log compacted up to {compacted} past base index {last_base_idx} without a covering state snapshot"
