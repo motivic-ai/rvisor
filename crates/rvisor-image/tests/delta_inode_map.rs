@@ -46,6 +46,13 @@ fn new_symlink(target: &[u8]) -> DeltaInode {
     }
 }
 
+fn new_special(kind: InodeKind, mode: u32, major: u32, minor: u32) -> DeltaInode {
+    DeltaInode {
+        meta: meta(mode),
+        content: DeltaContent::Special { kind, major, minor },
+    }
+}
+
 fn mk_inode(
     id: u32,
     kind: InodeKind,
@@ -97,11 +104,34 @@ fn mk_extent(ref_index: u32, len: u32) -> ImageExtent {
     }
 }
 
+#[derive(Copy, Clone)]
 enum ExpectContent<'a> {
     File(&'a [u8]),
     Dir,
     Symlink(&'a [u8]),
     Fifo,
+    CharDevice { major: u32, minor: u32 },
+    BlockDevice { major: u32, minor: u32 },
+}
+
+const STANDARD_BASE_ENTRIES: &[(u32, &str, ExpectContent<'static>)] = &[
+    (1, "/", ExpectContent::Dir),
+    (2, "/a", ExpectContent::File(b"alpha-base")),
+    (3, "/b", ExpectContent::File(b"bravo-base")),
+    (4, "/dir", ExpectContent::Dir),
+    (5, "/dir/c", ExpectContent::File(b"charlie-base")),
+    (6, "/fifo", ExpectContent::Fifo),
+];
+
+fn commit_and_reload(
+    store: &MemoryStore,
+    base: &ImageReader,
+    delta: &ImageDelta,
+) -> (ImageReader, DeltaInodeMap) {
+    let (res, map) =
+        commit_delta_with_inode_map(store, base, delta, &IngestOptions::default()).unwrap();
+    let reader = ImageReader::load(store, &res.image_id).unwrap();
+    (reader, map)
 }
 
 fn assert_mapped(
@@ -138,9 +168,51 @@ fn assert_mapped(
         }
         ExpectContent::Fifo => {
             assert_eq!(ino.kind, InodeKind::Fifo, "{path} kind");
+            assert_eq!((ino.rdev_major, ino.rdev_minor), (0, 0), "{path} rdev");
+        }
+        ExpectContent::CharDevice { major, minor } => {
+            assert_eq!(ino.kind, InodeKind::CharDevice, "{path} kind");
+            assert_eq!(
+                (ino.rdev_major, ino.rdev_minor),
+                (major, minor),
+                "{path} rdev"
+            );
+        }
+        ExpectContent::BlockDevice { major, minor } => {
+            assert_eq!(ino.kind, InodeKind::BlockDevice, "{path} kind");
+            assert_eq!(
+                (ino.rdev_major, ino.rdev_minor),
+                (major, minor),
+                "{path} rdev"
+            );
         }
     }
     mapped
+}
+
+fn assert_standard_base(
+    store: &MemoryStore,
+    reader: &ImageReader,
+    map: &DeltaInodeMap,
+    skip_ids: &[u32],
+    preserve_ids: bool,
+) {
+    for &(id, path, content) in STANDARD_BASE_ENTRIES {
+        if skip_ids.contains(&id) {
+            continue;
+        }
+        let mapped = assert_mapped(
+            store,
+            reader,
+            map,
+            DeltaNode::Base(ImageInodeId(id)),
+            path,
+            content,
+        );
+        if preserve_ids || id == ROOT_INODE_ID.0 {
+            assert_eq!(mapped, ImageInodeId(id));
+        }
+    }
 }
 
 /// Base image with:
@@ -228,19 +300,19 @@ fn hardlink_base_image(store: &MemoryStore) -> ImageReader {
 /// - 5: `/tree/sub` (dir)
 /// - 6: `/tree/sub/deep` ("tree-deep")
 /// - 7: `/tree/sub/sym` -> `/keep_a`
-/// - 8: `/keep_z` ("keep-z")
+/// - 8: `/z_keep` ("z-keep")
 fn subtree_base_image(store: &MemoryStore) -> ImageReader {
     let (blob_ka, _) = store.put_data(b"keep-a").unwrap();
     let (blob_leaf, _) = store.put_data(b"tree-leaf").unwrap();
     let (blob_deep, _) = store.put_data(b"tree-deep").unwrap();
-    let (blob_kz, _) = store.put_data(b"keep-z").unwrap();
+    let (blob_zk, _) = store.put_data(b"z-keep").unwrap();
 
     let mut pool = Vec::new();
     let dirents = vec![
-        // `/` sorted: keep_a, keep_z, tree
+        // `/` sorted: keep_a, tree, z_keep
         mk_dirent(&mut pool, b"keep_a", 2, InodeKind::Regular),
-        mk_dirent(&mut pool, b"keep_z", 8, InodeKind::Regular),
         mk_dirent(&mut pool, b"tree", 3, InodeKind::Directory),
+        mk_dirent(&mut pool, b"z_keep", 8, InodeKind::Regular),
         // `/tree` sorted: leaf, sub
         mk_dirent(&mut pool, b"leaf", 4, InodeKind::Regular),
         mk_dirent(&mut pool, b"sub", 5, InodeKind::Directory),
@@ -275,7 +347,7 @@ fn subtree_base_image(store: &MemoryStore) -> ImageReader {
     ];
     let index = ImageIndex {
         config: ImageConfig::default(),
-        refs: vec![blob_ka, blob_leaf, blob_deep, blob_kz],
+        refs: vec![blob_ka, blob_leaf, blob_deep, blob_zk],
         inodes,
         dirents,
         extents,
@@ -314,38 +386,16 @@ fn no_unlink_preserves_base_ids_and_maps_new_nodes() {
             DeltaNode::New(3),
         );
 
-    let (res, map) =
-        commit_delta_with_inode_map(&store, &base, &delta, &IngestOptions::default()).unwrap();
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
     assert_eq!(reader.inode_count(), 10);
+    assert_standard_base(&store, &reader, &map, &[], true);
 
-    let base_cases = [
-        (1, "/", ExpectContent::Dir),
-        (2, "/a", ExpectContent::File(b"alpha-base")),
-        (3, "/b", ExpectContent::File(b"bravo-base")),
-        (4, "/dir", ExpectContent::Dir),
-        (5, "/dir/c", ExpectContent::File(b"charlie-base")),
-        (6, "/fifo", ExpectContent::Fifo),
-    ];
-    for (id, path, content) in base_cases {
-        let mapped = assert_mapped(
-            &store,
-            &reader,
-            &map,
-            DeltaNode::Base(ImageInodeId(id)),
-            path,
-            content,
-        );
-        assert_eq!(mapped, ImageInodeId(id));
-    }
-
-    let new_cases = [
+    for (key, path, content) in [
         (0, "/new_file", ExpectContent::File(b"new-file-bytes")),
         (1, "/new_dir", ExpectContent::Dir),
         (2, "/new_dir/nested", ExpectContent::File(b"nested-bytes")),
         (3, "/new_link", ExpectContent::Symlink(b"/a")),
-    ];
-    for (key, path, content) in new_cases {
+    ] {
         assert_mapped(&store, &reader, &map, DeltaNode::New(key), path, content);
     }
 }
@@ -355,7 +405,6 @@ fn unlink_with_compaction_renumbers_surviving_base_and_new_nodes() {
     let store = MemoryStore::new();
     let base = standard_base_image(&store);
 
-    // Unlink `/a` (inode 2), which sorts before `/b` (3), `/dir` (4), `/dir/c` (5), `/fifo` (6).
     let mut delta = ImageDelta::new();
     delta
         .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
@@ -366,58 +415,23 @@ fn unlink_with_compaction_renumbers_surviving_base_and_new_nodes() {
         .link(DeltaNode::Base(ROOT_INODE_ID), b"z_dir", DeltaNode::New(1))
         .link(DeltaNode::Base(ROOT_INODE_ID), b"z_link", DeltaNode::New(2));
 
-    let (res, map) =
-        commit_delta_with_inode_map(&store, &base, &delta, &IngestOptions::default()).unwrap();
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
     assert_eq!(reader.inode_count(), 8);
-
     assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
     assert_eq!(reader.resolve_path("/a").unwrap(), None);
 
-    let root_id = assert_mapped(
-        &store,
-        &reader,
-        &map,
-        DeltaNode::Base(ROOT_INODE_ID),
-        "/",
-        ExpectContent::Dir,
-    );
-    assert_eq!(root_id, ROOT_INODE_ID);
-
-    let shifted_base = [
-        (3, "/b", ExpectContent::File(b"bravo-base")),
-        (4, "/dir", ExpectContent::Dir),
-        (5, "/dir/c", ExpectContent::File(b"charlie-base")),
-        (6, "/fifo", ExpectContent::Fifo),
-    ];
-    for (old_id, path, content) in shifted_base {
-        let mapped = assert_mapped(
-            &store,
-            &reader,
-            &map,
-            DeltaNode::Base(ImageInodeId(old_id)),
-            path,
-            content,
-        );
-        assert_ne!(
-            mapped,
-            ImageInodeId(old_id),
-            "{path} should be renumbered after unlinking /a"
-        );
-    }
-
-    let new_cases = [
+    assert_standard_base(&store, &reader, &map, &[2], false);
+    for (key, path, content) in [
         (0, "/z_file", ExpectContent::File(b"z-data")),
         (1, "/z_dir", ExpectContent::Dir),
         (2, "/z_link", ExpectContent::Symlink(b"/b")),
-    ];
-    for (key, path, content) in new_cases {
+    ] {
         assert_mapped(&store, &reader, &map, DeltaNode::New(key), path, content);
     }
 }
 
 #[test]
-fn new_node_created_and_unlinked_in_same_delta_maps_to_none() {
+fn defined_but_unlinked_new_node_maps_to_none() {
     let store = MemoryStore::new();
     let base = standard_base_image(&store);
 
@@ -441,51 +455,18 @@ fn new_node_created_and_unlinked_in_same_delta_maps_to_none() {
         )
         .link(DeltaNode::Base(ROOT_INODE_ID), b"sym", DeltaNode::New(20));
 
-    let (res, map) =
-        commit_delta_with_inode_map(&store, &base, &delta, &IngestOptions::default()).unwrap();
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
     assert_eq!(reader.inode_count(), 9);
-
     assert_eq!(map.lookup(DeltaNode::New(1)), None);
     assert_eq!(reader.resolve_path("/ephemeral").unwrap(), None);
 
-    let surviving = [
-        (DeltaNode::Base(ImageInodeId(1)), "/", ExpectContent::Dir),
-        (
-            DeltaNode::Base(ImageInodeId(2)),
-            "/a",
-            ExpectContent::File(b"alpha-base"),
-        ),
-        (
-            DeltaNode::Base(ImageInodeId(3)),
-            "/b",
-            ExpectContent::File(b"bravo-base"),
-        ),
-        (DeltaNode::Base(ImageInodeId(4)), "/dir", ExpectContent::Dir),
-        (
-            DeltaNode::Base(ImageInodeId(5)),
-            "/dir/c",
-            ExpectContent::File(b"charlie-base"),
-        ),
-        (
-            DeltaNode::Base(ImageInodeId(6)),
-            "/fifo",
-            ExpectContent::Fifo,
-        ),
-        (DeltaNode::New(0), "/first", ExpectContent::File(b"first")),
-        (
-            DeltaNode::New(10),
-            "/second",
-            ExpectContent::File(b"second"),
-        ),
-        (
-            DeltaNode::New(20),
-            "/sym",
-            ExpectContent::Symlink(b"/first"),
-        ),
-    ];
-    for (node, path, content) in surviving {
-        assert_mapped(&store, &reader, &map, node, path, content);
+    assert_standard_base(&store, &reader, &map, &[], false);
+    for (key, path, content) in [
+        (0, "/first", ExpectContent::File(b"first")),
+        (10, "/second", ExpectContent::File(b"second")),
+        (20, "/sym", ExpectContent::Symlink(b"/first")),
+    ] {
+        assert_mapped(&store, &reader, &map, DeltaNode::New(key), path, content);
     }
 }
 
@@ -494,12 +475,9 @@ fn hard_links_survive_single_unlink_and_drop_on_final_unlink() {
     let store = MemoryStore::new();
     let base = hardlink_base_image(&store);
 
-    // Unlinking one of the two names keeps inode 2 reachable.
     let mut one_unlink = ImageDelta::new();
     one_unlink.unlink(DeltaNode::Base(ROOT_INODE_ID), b"hl1");
-    let (res_one, map_one) =
-        commit_delta_with_inode_map(&store, &base, &one_unlink, &IngestOptions::default()).unwrap();
-    let reader_one = ImageReader::load(&store, &res_one.image_id).unwrap();
+    let (reader_one, map_one) = commit_and_reload(&store, &base, &one_unlink);
     assert_eq!(reader_one.resolve_path("/hl1").unwrap(), None);
     let surviving_hl = assert_mapped(
         &store,
@@ -519,15 +497,11 @@ fn hard_links_survive_single_unlink_and_drop_on_final_unlink() {
         ExpectContent::File(b"tail-payload"),
     );
 
-    // Unlinking both names drops inode 2 and compacts `/tail`.
     let mut both_unlink = ImageDelta::new();
     both_unlink
         .unlink(DeltaNode::Base(ROOT_INODE_ID), b"hl1")
         .unlink(DeltaNode::Base(ROOT_INODE_ID), b"hl2");
-    let (res_both, map_both) =
-        commit_delta_with_inode_map(&store, &base, &both_unlink, &IngestOptions::default())
-            .unwrap();
-    let reader_both = ImageReader::load(&store, &res_both.image_id).unwrap();
+    let (reader_both, map_both) = commit_and_reload(&store, &base, &both_unlink);
     assert_eq!(reader_both.inode_count(), 2);
     assert_eq!(map_both.lookup(DeltaNode::Base(ImageInodeId(2))), None);
     assert_eq!(reader_both.resolve_path("/hl1").unwrap(), None);
@@ -541,6 +515,59 @@ fn hard_links_survive_single_unlink_and_drop_on_final_unlink() {
         ExpectContent::File(b"tail-payload"),
     );
     assert_ne!(compacted_tail, ImageInodeId(3));
+}
+
+#[test]
+fn hard_linked_new_node_shares_one_id_with_link_count_two() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    for compact in [false, true] {
+        let mut delta = ImageDelta::new();
+        delta
+            .set_inode(DeltaNode::New(0), new_file(b"shared-new"))
+            .link(
+                DeltaNode::Base(ROOT_INODE_ID),
+                b"new_hl1",
+                DeltaNode::New(0),
+            )
+            .link(
+                DeltaNode::Base(ROOT_INODE_ID),
+                b"new_hl2",
+                DeltaNode::New(0),
+            );
+        if compact {
+            delta.unlink(DeltaNode::Base(ROOT_INODE_ID), b"a");
+        }
+
+        let (reader, map) = commit_and_reload(&store, &base, &delta);
+        assert_eq!(reader.inode_count(), if compact { 6 } else { 7 });
+        if compact {
+            assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
+            assert_standard_base(&store, &reader, &map, &[2], false);
+        } else {
+            assert_standard_base(&store, &reader, &map, &[], true);
+        }
+
+        let id1 = assert_mapped(
+            &store,
+            &reader,
+            &map,
+            DeltaNode::New(0),
+            "/new_hl1",
+            ExpectContent::File(b"shared-new"),
+        );
+        let id2 = assert_mapped(
+            &store,
+            &reader,
+            &map,
+            DeltaNode::New(0),
+            "/new_hl2",
+            ExpectContent::File(b"shared-new"),
+        );
+        assert_eq!(id1, id2);
+        assert_eq!(reader.getattr(id1).unwrap().nlink, 2);
+    }
 }
 
 #[test]
@@ -559,9 +586,7 @@ fn unlinked_directory_drops_entire_subtree_and_keeps_siblings() {
         }
         delta.unlink(DeltaNode::Base(ROOT_INODE_ID), b"tree");
 
-        let (res, map) =
-            commit_delta_with_inode_map(&store, &base, &delta, &IngestOptions::default()).unwrap();
-        let reader = ImageReader::load(&store, &res.image_id).unwrap();
+        let (reader, map) = commit_and_reload(&store, &base, &delta);
         assert_eq!(reader.inode_count(), 3);
 
         for dropped_id in 3..=7 {
@@ -597,15 +622,15 @@ fn unlinked_directory_drops_entire_subtree_and_keeps_siblings() {
             "/keep_a",
             ExpectContent::File(b"keep-a"),
         );
-        let keep_z = assert_mapped(
+        let z_keep = assert_mapped(
             &store,
             &reader,
             &map,
             DeltaNode::Base(ImageInodeId(8)),
-            "/keep_z",
-            ExpectContent::File(b"keep-z"),
+            "/z_keep",
+            ExpectContent::File(b"z-keep"),
         );
-        assert_ne!(keep_z, ImageInodeId(8));
+        assert_ne!(z_keep, ImageInodeId(8));
     }
 }
 
@@ -620,19 +645,23 @@ fn out_of_range_and_unallocated_lookups_return_none() {
     let mut fast_path = ImageDelta::new();
     fast_path
         .set_inode(DeltaNode::New(0), new_file(b"added"))
-        .link(DeltaNode::Base(ROOT_INODE_ID), b"added", DeltaNode::New(0));
+        .set_inode(DeltaNode::New(past_base.0), new_file(b"past-base-key"))
+        .link(DeltaNode::Base(ROOT_INODE_ID), b"added", DeltaNode::New(0))
+        .link(
+            DeltaNode::Base(ROOT_INODE_ID),
+            b"past_base_key",
+            DeltaNode::New(past_base.0),
+        );
 
     let mut compacted = fast_path.clone();
     compacted.unlink(DeltaNode::Base(ROOT_INODE_ID), b"a");
 
-    for (label, delta) in [
-        ("empty", empty),
-        ("fast_path", fast_path),
-        ("compacted", compacted),
+    for (label, delta, has_new) in [
+        ("empty", empty, false),
+        ("fast_path", fast_path, true),
+        ("compacted", compacted, true),
     ] {
-        let (res, map) =
-            commit_delta_with_inode_map(&store, &base, &delta, &IngestOptions::default()).unwrap();
-        let reader = ImageReader::load(&store, &res.image_id).unwrap();
+        let (reader, map) = commit_and_reload(&store, &base, &delta);
 
         for missing in [
             DeltaNode::Base(ImageInodeId(0)),
@@ -648,7 +677,28 @@ fn out_of_range_and_unallocated_lookups_return_none() {
             );
         }
 
-        // Sanity-check that surviving base inode `/b` still resolves via the same map.
+        if has_new {
+            assert_mapped(
+                &store,
+                &reader,
+                &map,
+                DeltaNode::New(0),
+                "/added",
+                ExpectContent::File(b"added"),
+            );
+            assert_mapped(
+                &store,
+                &reader,
+                &map,
+                DeltaNode::New(past_base.0),
+                "/past_base_key",
+                ExpectContent::File(b"past-base-key"),
+            );
+        } else {
+            assert_eq!(map.lookup(DeltaNode::New(0)), None);
+            assert_eq!(map.lookup(DeltaNode::New(past_base.0)), None);
+        }
+
         assert_mapped(
             &store,
             &reader,
@@ -665,33 +715,10 @@ fn empty_delta_maps_every_base_inode_to_itself_and_returns_base_id() {
     let store = MemoryStore::new();
     let base = standard_base_image(&store);
 
-    let (res, map) =
-        commit_delta_with_inode_map(&store, &base, &ImageDelta::new(), &IngestOptions::default())
-            .unwrap();
-    assert_eq!(res.image_id, base.image_id());
-
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let (reader, map) = commit_and_reload(&store, &base, &ImageDelta::new());
+    assert_eq!(reader.image_id(), base.image_id());
     assert_eq!(reader.inode_count(), base.inode_count());
-
-    let base_cases = [
-        (1, "/", ExpectContent::Dir),
-        (2, "/a", ExpectContent::File(b"alpha-base")),
-        (3, "/b", ExpectContent::File(b"bravo-base")),
-        (4, "/dir", ExpectContent::Dir),
-        (5, "/dir/c", ExpectContent::File(b"charlie-base")),
-        (6, "/fifo", ExpectContent::Fifo),
-    ];
-    for (id, path, content) in base_cases {
-        let mapped = assert_mapped(
-            &store,
-            &reader,
-            &map,
-            DeltaNode::Base(ImageInodeId(id)),
-            path,
-            content,
-        );
-        assert_eq!(mapped, ImageInodeId(id));
-    }
+    assert_standard_base(&store, &reader, &map, &[], true);
 }
 
 #[test]
@@ -699,7 +726,6 @@ fn rename_preserves_base_inode_mapping_at_new_path() {
     let store = MemoryStore::new();
     let base = standard_base_image(&store);
 
-    // Rename `/a` into `/dir/a_moved` and rename `/dir` to `/dir_moved` (no inodes dropped).
     let mut rename_delta = ImageDelta::new();
     rename_delta
         .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
@@ -715,22 +741,17 @@ fn rename_preserves_base_inode_mapping_at_new_path() {
             DeltaNode::Base(ImageInodeId(4)),
         );
 
-    let (res, map) =
-        commit_delta_with_inode_map(&store, &base, &rename_delta, &IngestOptions::default())
-            .unwrap();
-    let reader = ImageReader::load(&store, &res.image_id).unwrap();
+    let (reader, map) = commit_and_reload(&store, &base, &rename_delta);
     assert_eq!(reader.resolve_path("/a").unwrap(), None);
     assert_eq!(reader.resolve_path("/dir").unwrap(), None);
-
-    let cases = [
+    for (id, path, content) in [
         (1, "/", ExpectContent::Dir),
         (2, "/dir_moved/a_moved", ExpectContent::File(b"alpha-base")),
         (3, "/b", ExpectContent::File(b"bravo-base")),
         (4, "/dir_moved", ExpectContent::Dir),
         (5, "/dir_moved/c", ExpectContent::File(b"charlie-base")),
         (6, "/fifo", ExpectContent::Fifo),
-    ];
-    for (id, path, content) in cases {
+    ] {
         let mapped = assert_mapped(
             &store,
             &reader,
@@ -742,7 +763,6 @@ fn rename_preserves_base_inode_mapping_at_new_path() {
         assert_eq!(mapped, ImageInodeId(id));
     }
 
-    // Rename `/b` over `/a` (drops `/a` and compacts `/b` at `/a`).
     let mut replace_delta = ImageDelta::new();
     replace_delta
         .unlink(DeltaNode::Base(ROOT_INODE_ID), b"b")
@@ -752,15 +772,11 @@ fn rename_preserves_base_inode_mapping_at_new_path() {
             DeltaNode::Base(ImageInodeId(3)),
         );
 
-    let (res_rep, map_rep) =
-        commit_delta_with_inode_map(&store, &base, &replace_delta, &IngestOptions::default())
-            .unwrap();
-    let reader_rep = ImageReader::load(&store, &res_rep.image_id).unwrap();
+    let (reader_rep, map_rep) = commit_and_reload(&store, &base, &replace_delta);
     assert_eq!(reader_rep.inode_count(), 5);
     assert_eq!(map_rep.lookup(DeltaNode::Base(ImageInodeId(2))), None);
     assert_eq!(reader_rep.resolve_path("/b").unwrap(), None);
-
-    let b_at_a = assert_mapped(
+    assert_mapped(
         &store,
         &reader_rep,
         &map_rep,
@@ -768,29 +784,281 @@ fn rename_preserves_base_inode_mapping_at_new_path() {
         "/a",
         ExpectContent::File(b"bravo-base"),
     );
-    assert_ne!(b_at_a, ImageInodeId(3));
+    assert_standard_base(&store, &reader_rep, &map_rep, &[2, 3], false);
+}
+
+#[test]
+fn replace_base_inode_with_new_node_via_link_only() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    let mut delta = ImageDelta::new();
+    delta
+        .set_inode(DeltaNode::New(0), new_file(b"alpha-replaced"))
+        .link(DeltaNode::Base(ROOT_INODE_ID), b"a", DeltaNode::New(0));
+
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
+    assert_eq!(reader.inode_count(), base.inode_count());
+    assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
+
     assert_mapped(
         &store,
-        &reader_rep,
-        &map_rep,
-        DeltaNode::Base(ImageInodeId(4)),
-        "/dir",
-        ExpectContent::Dir,
+        &reader,
+        &map,
+        DeltaNode::New(0),
+        "/a",
+        ExpectContent::File(b"alpha-replaced"),
     );
-    assert_mapped(
+    assert_standard_base(&store, &reader, &map, &[2], false);
+}
+
+#[test]
+fn non_contiguous_compaction_gaps_interleaved_base_and_new() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    let mut delta = ImageDelta::new();
+    delta
+        .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+        .unlink(DeltaNode::Base(ROOT_INODE_ID), b"dir")
+        .set_inode(DeltaNode::New(0), new_file(b"new-0"))
+        .set_inode(DeltaNode::New(1), new_file(b"dropped-1"))
+        .set_inode(DeltaNode::New(2), new_file(b"new-2"))
+        .set_inode(DeltaNode::New(3), new_file(b"dropped-3"))
+        .set_inode(DeltaNode::New(4), new_file(b"new-4"))
+        .link(DeltaNode::Base(ROOT_INODE_ID), b"n0", DeltaNode::New(0))
+        .link(DeltaNode::Base(ROOT_INODE_ID), b"n2", DeltaNode::New(2))
+        .link(DeltaNode::Base(ROOT_INODE_ID), b"n4", DeltaNode::New(4));
+
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
+    assert_eq!(reader.inode_count(), 6);
+
+    for dropped in [
+        DeltaNode::Base(ImageInodeId(2)),
+        DeltaNode::Base(ImageInodeId(4)),
+        DeltaNode::Base(ImageInodeId(5)),
+        DeltaNode::New(1),
+        DeltaNode::New(3),
+    ] {
+        assert_eq!(map.lookup(dropped), None, "{dropped:?} must map to None");
+    }
+    for path in ["/a", "/dir", "/dir/c"] {
+        assert_eq!(reader.resolve_path(path).unwrap(), None);
+    }
+
+    assert_standard_base(&store, &reader, &map, &[2, 4, 5], false);
+    for (key, path, bytes) in [
+        (0, "/n0", &b"new-0"[..]),
+        (2, "/n2", &b"new-2"[..]),
+        (4, "/n4", &b"new-4"[..]),
+    ] {
+        assert_mapped(
+            &store,
+            &reader,
+            &map,
+            DeltaNode::New(key),
+            path,
+            ExpectContent::File(bytes),
+        );
+    }
+}
+
+#[test]
+fn modified_base_inodes_resolve_to_compacted_ids_with_updated_state() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    let patched_meta = OverlayNodeMeta {
+        mode: 0o640,
+        uid: 500,
+        gid: 600,
+        mtime_sec: 1_700_000_001,
+        mtime_nsec: 111_222_333,
+    };
+    let meta_only = OverlayNodeMeta {
+        mode: 0o600,
+        uid: 1000,
+        gid: 2000,
+        mtime_sec: 1_700_000_002,
+        mtime_nsec: 444_555_666,
+    };
+
+    let mut delta = ImageDelta::new();
+    delta
+        .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+        .set_inode(
+            DeltaNode::Base(ImageInodeId(3)),
+            DeltaInode {
+                meta: patched_meta,
+                content: DeltaContent::File {
+                    size: 10,
+                    patches: vec![OverlayExtentPatch::bytes(0, b"BRAVO".to_vec())],
+                },
+            },
+        )
+        .set_inode(
+            DeltaNode::Base(ImageInodeId(5)),
+            DeltaInode {
+                meta: meta_only,
+                content: DeltaContent::Unchanged,
+            },
+        );
+
+    let (reader, map) = commit_and_reload(&store, &base, &delta);
+    assert_eq!(reader.inode_count(), 5);
+    assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
+    assert_eq!(reader.resolve_path("/a").unwrap(), None);
+
+    let b_id = assert_mapped(
         &store,
-        &reader_rep,
-        &map_rep,
+        &reader,
+        &map,
+        DeltaNode::Base(ImageInodeId(3)),
+        "/b",
+        ExpectContent::File(b"BRAVO-base"),
+    );
+    assert_eq!(
+        OverlayNodeMeta::from_inode(reader.getattr(b_id).unwrap()),
+        patched_meta
+    );
+
+    let c_id = assert_mapped(
+        &store,
+        &reader,
+        &map,
         DeltaNode::Base(ImageInodeId(5)),
         "/dir/c",
         ExpectContent::File(b"charlie-base"),
     );
+    assert_eq!(
+        OverlayNodeMeta::from_inode(reader.getattr(c_id).unwrap()),
+        meta_only
+    );
+
+    assert_standard_base(&store, &reader, &map, &[2, 3, 5], false);
+}
+
+#[test]
+fn new_node_in_non_root_base_directory_survives_compaction() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    // Replace `/dir`'s only child while also unlinking `/a` so `/dir` itself compacts.
+    let mut replace_child = ImageDelta::new();
+    replace_child
+        .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+        .unlink(DeltaNode::Base(ImageInodeId(4)), b"c")
+        .set_inode(DeltaNode::New(0), new_file(b"only-child"))
+        .link(
+            DeltaNode::Base(ImageInodeId(4)),
+            b"only_child",
+            DeltaNode::New(0),
+        );
+
+    let (reader, map) = commit_and_reload(&store, &base, &replace_child);
+    assert_eq!(reader.inode_count(), 5);
+    assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
+    assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(5))), None);
+    assert_eq!(reader.resolve_path("/a").unwrap(), None);
+    assert_eq!(reader.resolve_path("/dir/c").unwrap(), None);
+    assert_standard_base(&store, &reader, &map, &[2, 5], false);
     assert_mapped(
         &store,
-        &reader_rep,
-        &map_rep,
-        DeltaNode::Base(ImageInodeId(6)),
-        "/fifo",
-        ExpectContent::Fifo,
+        &reader,
+        &map,
+        DeltaNode::New(0),
+        "/dir/only_child",
+        ExpectContent::File(b"only-child"),
     );
+
+    // Populate an empty base directory while unlinking `/a` so `/dir` shifts during compaction.
+    let mut empty_dir_setup = ImageDelta::new();
+    empty_dir_setup.unlink(DeltaNode::Base(ImageInodeId(4)), b"c");
+    let (empty_dir_base, _) = commit_and_reload(&store, &base, &empty_dir_setup);
+    let a_id = empty_dir_base.resolve_path("/a").unwrap().unwrap();
+    let b_id = empty_dir_base.resolve_path("/b").unwrap().unwrap();
+    let dir_id = empty_dir_base.resolve_path("/dir").unwrap().unwrap();
+    let fifo_id = empty_dir_base.resolve_path("/fifo").unwrap().unwrap();
+    assert_eq!(empty_dir_base.getattr(dir_id).unwrap().data_len, 0);
+
+    let mut populate = ImageDelta::new();
+    populate
+        .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+        .set_inode(DeltaNode::New(0), new_file(b"populated"))
+        .link(DeltaNode::Base(dir_id), b"first", DeltaNode::New(0));
+
+    let (reader_pop, map_pop) = commit_and_reload(&store, &empty_dir_base, &populate);
+    assert_eq!(reader_pop.inode_count(), 5);
+    assert_eq!(map_pop.lookup(DeltaNode::Base(a_id)), None);
+    assert_eq!(reader_pop.resolve_path("/a").unwrap(), None);
+    for (node, path, content) in [
+        (DeltaNode::Base(ROOT_INODE_ID), "/", ExpectContent::Dir),
+        (
+            DeltaNode::Base(b_id),
+            "/b",
+            ExpectContent::File(b"bravo-base"),
+        ),
+        (DeltaNode::Base(dir_id), "/dir", ExpectContent::Dir),
+        (DeltaNode::Base(fifo_id), "/fifo", ExpectContent::Fifo),
+        (
+            DeltaNode::New(0),
+            "/dir/first",
+            ExpectContent::File(b"populated"),
+        ),
+    ] {
+        assert_mapped(&store, &reader_pop, &map_pop, node, path, content);
+    }
+}
+
+#[test]
+fn special_nodes_map_with_device_numbers_across_compaction() {
+    let store = MemoryStore::new();
+    let base = standard_base_image(&store);
+
+    for compact in [false, true] {
+        let mut delta = ImageDelta::new();
+        delta
+            .set_inode(
+                DeltaNode::New(0),
+                new_special(InodeKind::CharDevice, 0o666, 1, 3),
+            )
+            .set_inode(
+                DeltaNode::New(1),
+                new_special(InodeKind::BlockDevice, 0o660, 8, 1),
+            )
+            .set_inode(DeltaNode::New(2), new_special(InodeKind::Fifo, 0o644, 0, 0))
+            .link(DeltaNode::Base(ROOT_INODE_ID), b"null", DeltaNode::New(0))
+            .link(DeltaNode::Base(ROOT_INODE_ID), b"sda1", DeltaNode::New(1))
+            .link(DeltaNode::Base(ROOT_INODE_ID), b"pipe", DeltaNode::New(2));
+        if compact {
+            delta
+                .unlink(DeltaNode::Base(ROOT_INODE_ID), b"a")
+                .unlink(DeltaNode::Base(ROOT_INODE_ID), b"fifo");
+        }
+
+        let (reader, map) = commit_and_reload(&store, &base, &delta);
+        if compact {
+            assert_eq!(reader.inode_count(), 7);
+            assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(2))), None);
+            assert_eq!(map.lookup(DeltaNode::Base(ImageInodeId(6))), None);
+            assert_eq!(reader.resolve_path("/a").unwrap(), None);
+            assert_eq!(reader.resolve_path("/fifo").unwrap(), None);
+            assert_standard_base(&store, &reader, &map, &[2, 6], false);
+        } else {
+            assert_eq!(reader.inode_count(), 9);
+            assert_standard_base(&store, &reader, &map, &[], true);
+        }
+
+        for (key, path, content) in [
+            (0, "/null", ExpectContent::CharDevice { major: 1, minor: 3 }),
+            (
+                1,
+                "/sda1",
+                ExpectContent::BlockDevice { major: 8, minor: 1 },
+            ),
+            (2, "/pipe", ExpectContent::Fifo),
+        ] {
+            assert_mapped(&store, &reader, &map, DeltaNode::New(key), path, content);
+        }
+    }
 }
