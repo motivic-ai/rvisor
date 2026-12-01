@@ -48,6 +48,7 @@ To compare two warden builds, start a disposable, idle single-worker stack whose
 ```bash
 (
   set -euo pipefail
+  [[ -L "$WARDEN_LINK" && -x "$BASELINE_WARDEN" && -x "$CANDIDATE_WARDEN" ]]
   original=$(readlink -f "$WARDEN_LINK")
   swap_dir=$(mktemp -d "$(dirname "$WARDEN_LINK")/.cohort-swap.XXXXXXXX")
   swap() {
