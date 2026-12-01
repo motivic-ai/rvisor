@@ -1,24 +1,31 @@
-//! X.509-SVID mTLS 1.3 helpers for `rvisor-worker-data` upstream connections to `rvisor-infra-data`.
+//! X.509-SVID mTLS 1.3 helpers and live PEM hot-reload coordination for `rvisor-worker-data`
+//! upstream connections to `rvisor-infra-data`.
 //!
 //! Enforces:
-//! - Fail-closed PEM loading of leaf X.509-SVID certificate chains, PKCS#8 Ed25519 private keys,
-//!   and CA trust bundles with key-to-certificate matching and trust-chain verification at load time.
 //! - TLS 1.3-only mutual authentication with session resumption disabled so every new upstream
 //!   connection performs fresh X.509-SVID chain, expiration, and SPIFFE role/region/shard checks.
+//! - Live `SIGHUP` and optional periodic PEM hot-reload through [`rvisor_infra_svid::pem::PemSvidReloader`].
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rvisor_infra_svid::pem::{PemSvidError, PemSvidReloader, SvidPemPaths};
+#[cfg(unix)]
+use rvisor_infra_svid::pem::{PemSvidReloadHandle, spawn_sighup_reloader_with_hook};
 use rvisor_infra_svid::{
-    Ed25519KeyMaterial, LeafSvid, ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole,
-    SvidRoleKind, SvidServerCertVerifier, TrustBundle, TrustBundleStore, now_unix_secs,
+    ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole, SvidRoleKind, SvidRotationWorker,
+    SvidServerCertVerifier, TrustBundleStore,
 };
 
 use crate::error::WorkerDataError;
+use crate::upstream::SocketDataUpstreamRelay;
 
 /// Default TLS SNI server name used when connecting to internal `rvisor-infra-data` servers.
 pub const DEFAULT_DATA_TLS_SERVER_NAME: &str = "rvisor-data.internal";
@@ -26,6 +33,9 @@ pub const DEFAULT_DATA_TLS_SERVER_NAME: &str = "rvisor-data.internal";
 /// Default SPIFFE `SvidRole::Log` shard identifier for `rvisor-infra-data` servers
 /// (`spiffe://<trust_domain>/region/<region>/log/data/<node>`).
 pub const DEFAULT_DATA_SVID_SHARD: &str = "data";
+
+/// Default on-disk X.509-SVID PEM hot-reload polling interval in milliseconds (`5_000 ms`).
+pub const DEFAULT_SVID_RELOAD_INTERVAL_MS: u64 = 5_000;
 
 /// Parses a hostname or IP string into an owned TLS [`ServerName`].
 pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, WorkerDataError> {
@@ -39,155 +49,96 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, WorkerDataEr
     })
 }
 
-/// Fail-closed PEM loader for a workload leaf X.509-SVID, its Ed25519 PKCS#8 private key,
-/// and the trust-domain CA bundle.
-///
-/// Verifies at load time that:
-/// - the certificate chain is non-empty and valid DER/PEM,
-/// - the private key is a valid PKCS#8 Ed25519 key whose public key matches the leaf certificate,
-/// - the leaf certificate carries a SPIFFE URI SAN belonging to `expected_trust_domain`,
-/// - the trust bundle is non-empty and verifies the leaf chain at the current wall-clock time,
-/// - the leaf converts cleanly into a `rustls` `CertifiedKey`.
-pub fn load_svid_from_pem_files(
-    cert_path: &Path,
-    key_path: &Path,
-    trust_bundle_path: &Path,
-    expected_trust_domain: &str,
-) -> Result<(LeafSvid, TrustBundle), WorkerDataError> {
-    if expected_trust_domain.trim().is_empty() {
-        return Err(WorkerDataError::InvalidConfig(
-            "expected_trust_domain must not be empty".into(),
-        ));
-    }
-
-    let cert_iter = CertificateDer::pem_file_iter(cert_path).map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "failed to read TLS certificate PEM file {}: {e}",
-            cert_path.display()
-        ))
-    })?;
-    let mut chain = Vec::new();
-    for item in cert_iter {
-        let cert = item.map_err(|e| {
-            WorkerDataError::InvalidConfig(format!(
-                "failed to parse certificate in {}: {e}",
-                cert_path.display()
-            ))
-        })?;
-        chain.push(cert);
-    }
-    if chain.is_empty() {
-        return Err(WorkerDataError::InvalidConfig(format!(
-            "TLS certificate PEM file {} contains no certificates",
-            cert_path.display()
-        )));
-    }
-
-    let private_key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "failed to read TLS private key PEM file {}: {e}",
-            key_path.display()
-        ))
-    })?;
-    let pkcs8_der = match private_key {
-        PrivateKeyDer::Pkcs8(der) => der.secret_pkcs8_der().to_vec(),
-        _ => {
-            return Err(WorkerDataError::InvalidConfig(format!(
-                "TLS private key {} must be a PKCS#8 Ed25519 private key",
-                key_path.display()
-            )));
+pub(crate) fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> WorkerDataError {
+    match err {
+        PemSvidError::ChainVerificationFailed(_) => WorkerDataError::InvalidConfig(format!(
+            "{} against trust bundle {} ({err})",
+            paths.cert_chain.display(),
+            paths.trust_bundle.display()
+        )),
+        PemSvidError::TrustDomainMismatch { .. } => {
+            WorkerDataError::InvalidConfig(format!("{} ({err})", paths.cert_chain.display()))
         }
+        other => WorkerDataError::InvalidConfig(other.to_string()),
+    }
+}
+
+pub(crate) fn fingerprint_pem_files(paths: &SvidPemPaths) -> io::Result<u64> {
+    let mut h = DefaultHasher::new();
+    for path in [&paths.cert_chain, &paths.private_key, &paths.trust_bundle] {
+        fs::read(path)?.hash(&mut h);
+    }
+    Ok(h.finish())
+}
+
+pub(crate) struct TlsReloaderGuard {
+    #[cfg(unix)]
+    _sighup: PemSvidReloadHandle,
+    _periodic: Option<SvidRotationWorker>,
+}
+
+pub(crate) fn spawn_tls_reloader(
+    reloader: PemSvidReloader,
+    relay: Arc<SocketDataUpstreamRelay>,
+    initial_fp: Option<u64>,
+    reload_interval_ms: u64,
+) -> Result<TlsReloaderGuard, WorkerDataError> {
+    let last_fp = Arc::new(Mutex::new(initial_fp));
+
+    #[cfg(unix)]
+    let _sighup = {
+        let r = Arc::clone(&relay);
+        let fp_slot = Arc::clone(&last_fp);
+        spawn_sighup_reloader_with_hook(reloader.clone(), move |res| {
+            // The SIGHUP reload ran outside `last_fp`'s lock, so it may have raced a periodic
+            // one: forget the fingerprint and let the next tick re-read the files.
+            *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            match res {
+                Ok(id) => {
+                    r.evict_idle_connections();
+                    eprintln!("rvisor-worker-data: reloaded SVID {id}");
+                }
+                Err(e) => eprintln!("rvisor-worker-data: SVID reload failed: {e}"),
+            }
+        })
+        .map_err(|e| WorkerDataError::InvalidConfig(e.to_string()))?
     };
-    let key_mat = Ed25519KeyMaterial::from_pkcs8_der(pkcs8_der).map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "invalid Ed25519 PKCS#8 private key in {}: {e}",
-            key_path.display()
-        ))
-    })?;
 
-    let bundle_iter = CertificateDer::pem_file_iter(trust_bundle_path).map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "failed to read TLS trust bundle PEM file {}: {e}",
-            trust_bundle_path.display()
-        ))
-    })?;
-    let mut anchors = Vec::new();
-    for item in bundle_iter {
-        let cert = item.map_err(|e| {
-            WorkerDataError::InvalidConfig(format!(
-                "failed to parse trust anchor in {}: {e}",
-                trust_bundle_path.display()
-            ))
-        })?;
-        anchors.push(cert);
-    }
-    if anchors.is_empty() {
-        return Err(WorkerDataError::InvalidConfig(format!(
-            "TLS trust bundle PEM file {} contains no trust anchors",
-            trust_bundle_path.display()
-        )));
-    }
+    let _periodic = (reload_interval_ms > 0)
+        .then(|| {
+            let mut last_err = None;
+            SvidRotationWorker::spawn(Duration::from_millis(reload_interval_ms), move || {
+                let mut last_fp = last_fp.lock().unwrap_or_else(|e| e.into_inner());
+                let fp = fingerprint_pem_files(reloader.paths()).ok();
+                if fp.is_some() && *last_fp == fp {
+                    last_err = None;
+                    return;
+                }
+                match reloader.reload_now() {
+                    Ok(id) => {
+                        relay.evict_idle_connections();
+                        *last_fp = fp;
+                        last_err = None;
+                        eprintln!("rvisor-worker-data: reloaded SVID {id}");
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if last_err.as_deref() != Some(msg.as_str()) {
+                            eprintln!("rvisor-worker-data: SVID reload failed: {msg}");
+                            last_err = Some(msg);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| WorkerDataError::InvalidConfig(format!("SVID reloader: {e}")))
+        })
+        .transpose()?;
 
-    let trust_bundle =
-        TrustBundle::from_der_anchors(expected_trust_domain, &anchors).map_err(|e| {
-            WorkerDataError::InvalidConfig(format!(
-                "invalid TLS trust bundle {}: {e}",
-                trust_bundle_path.display()
-            ))
-        })?;
-
-    let parsed_leaf = ParsedCert::from_der(chain[0].as_ref()).map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "failed to parse leaf X.509-SVID in {}: {e}",
-            cert_path.display()
-        ))
-    })?;
-    if parsed_leaf.public_key != *key_mat.public_key() {
-        return Err(WorkerDataError::InvalidConfig(format!(
-            "leaf certificate {} public key does not match private key {}",
-            cert_path.display(),
-            key_path.display()
-        )));
-    }
-
-    let svid_id = parsed_leaf.spiffe_id().map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "leaf certificate {} missing valid SPIFFE URI SAN: {e}",
-            cert_path.display()
-        ))
-    })?;
-    if svid_id.trust_domain != expected_trust_domain {
-        return Err(WorkerDataError::InvalidConfig(format!(
-            "leaf certificate trust domain '{}' does not match expected '{expected_trust_domain}'",
-            svid_id.trust_domain
-        )));
-    }
-
-    let intermediates: Vec<&[u8]> = chain[1..].iter().map(|c| c.as_ref()).collect();
-    trust_bundle
-        .verify_leaf_chain(chain[0].as_ref(), &intermediates, now_unix_secs())
-        .map_err(|e| {
-            WorkerDataError::InvalidConfig(format!(
-                "leaf certificate {} failed trust-bundle verification: {e}",
-                cert_path.display()
-            ))
-        })?;
-
-    let leaf = LeafSvid {
-        svid_id,
-        cert_chain_der: chain,
-        private_key_pkcs8_der: key_mat.pkcs8_der().to_vec(),
-        not_before_unix_secs: parsed_leaf.not_before_unix_secs,
-        not_after_unix_secs: parsed_leaf.not_after_unix_secs,
-    };
-    let _ = leaf.to_certified_key().map_err(|e| {
-        WorkerDataError::InvalidConfig(format!(
-            "leaf SVID {} could not construct rustls CertifiedKey: {e}",
-            cert_path.display()
-        ))
-    })?;
-
-    Ok((leaf, trust_bundle))
+    Ok(TlsReloaderGuard {
+        #[cfg(unix)]
+        _sighup,
+        _periodic,
+    })
 }
 
 #[derive(Debug)]
