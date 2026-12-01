@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 spec = importlib.util.spec_from_file_location("rvisor_ci_runners", Path(__file__).parents[1] / "modal/runners.py")
 runners = importlib.util.module_from_spec(spec)
 modal = Mock()
-for name in ("ConnectionError", "TimeoutError", "ServiceError", "InternalError"):
+for name in ("ConnectionError", "TimeoutError", "ServiceError", "InternalError", "NotFoundError", "AlreadyExistsError"):
     setattr(modal.exception, name, type(name, (Exception,), {}))
 with patch.dict(sys.modules, {"modal": modal}):
     spec.loader.exec_module(runners)
@@ -109,6 +109,40 @@ class ModalPilot(unittest.TestCase):
                 runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
         sandbox.terminate.assert_not_called()
         self.assertFalse(any(call.kwargs.get("method") == "DELETE" for call in api.call_args_list))
+
+    def test_memory_fork_receives_its_own_registration_after_restoring(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        handoff = Mock()
+        handoff.wait.return_value = 0
+        release = Mock()
+        release.wait.return_value = 0
+        sb.exec.side_effect = [handoff, release]
+        api = Mock(side_effect=[{"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "one-use"},
+                                {"status": "in_progress", "runner_id": 22}, {"status": "completed"}, None])
+        template = {"arm64": {"filesystem": "im-example", "memory": "sn-example"}}
+        with patch.object(runners, "gh", api), patch.object(runners, "vm") as create, patch("time.sleep"), \
+             patch.object(runners.modal.Sandbox, "_experimental_from_snapshot", return_value=sb) as restore:
+            runners.provision("org/repo", None, template, self.jobs[0], "arm64", self.jobs[0]["labels"][0], True)
+        create.assert_not_called()
+        self.assertEqual(restore.call_args.kwargs["name"], "rvisor-modal-81")
+        handoff.stdin.write.assert_called_once_with("one-use\n")
+        sb.stdin.write.assert_not_called()
+        self.assertEqual(sb.exec.call_args.args, ("touch", "/run/rvisor-ci/assigned"))
+
+    def test_expired_memory_uses_the_paired_filesystem_and_a_fresh_jit(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        api = Mock(side_effect=[{"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "one-use"},
+                                {"status": "completed"}, None])
+        template = {"arm64": {"filesystem": "im-example", "memory": "sn-expired"}}
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sb) as create, \
+             patch.object(runners.modal.Image, "from_id") as image, \
+             patch.object(runners.modal.Sandbox, "_experimental_from_snapshot", side_effect=modal.exception.NotFoundError()):
+            runners.provision("org/repo", None, template, self.jobs[0], "arm64", self.jobs[0]["labels"][0], True)
+        image.assert_called_once_with("im-example")
+        self.assertEqual(create.call_args.kwargs["name"], "rvisor-modal-81")
+        sb.stdin.write.assert_called_once_with("one-use\n")
 
     def test_unexpected_job_assignment_cannot_release_the_vm(self):
         sandbox = Mock()

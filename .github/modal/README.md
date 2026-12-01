@@ -14,3 +14,14 @@ Use a repository label named `ci:modal` on a pilot pull request before pushing i
 Set the GitHub repository Actions variable `RVISOR_CI_PROVIDER=modal` to route ordinary pull requests, merge-group jobs and main pushes to the supervisor. Keep it running on an always-on control machine before selecting this default. Clearing the variable routes subsequent ordinary runs to Blacksmith. Refresh the snapshots after changing the runner bootstrap or before their 30-day expiry. Use a private path for the snapshot manifest. Its contents are workspace-specific.
 
 If the supervisor restarts, it can reattach to an assigned VM and release its worker. An unreleased worker exits after two minutes. A provisioning failure is retried up to three times per job while other jobs continue. If capacity or credentials are restored after that, cancel a still-queued run and use GitHub’s re-run action to get a fresh attempt.
+
+### Compiled main snapshots
+
+Use `warm.py` with the toolchain manifest to build a new pair of native caches from the public main branch. It runs the repository checks and compiles the workspace tests before requesting a filesystem and memory snapshot of each VM. Clippy uses its own Cargo target directory so switching between linting and compiling test binaries preserves each set of artifacts. The seed never registers as a GitHub runner. Before checkout, each fork refreshes Git’s cached file metadata so a filesystem restore preserves the modification times on unchanged source. Each fork checks out its assigned revision normally, restores the compiled target directory after checkout, and receives a new JIT registration. Cargo checks fingerprints for the revision it is about to build. Each fork has its own writable build directory.
+
+```sh
+uv run .github/modal/warm.py --images ~/.config/rvisor-ci/images.json --out ~/.config/rvisor-ci/warm.json
+uv run .github/modal/runners.py serve --images ~/.config/rvisor-ci/warm.json
+```
+
+The default uses memory on x86-64 and the compiled filesystem on Arm64. In three repeats, median build preparation took 13.5s from memory versus 47.3s from disk on x86-64. The Arm64 ranges overlapped, with medians of 18.7s and 17.8s. Use `--restore memory` or `--restore filesystem` to force one mode on both architectures. [Measurements and reproduction](BENCHMARKS.md) After seven days Modal expires the memory snapshot and the supervisor can use its paired 30-day filesystem snapshot. Refresh from current main to pick up new dependencies, toolchains and workspace artifacts. Each seed is built without a PR checkout, job credentials or a registered listener. [Modal snapshot semantics](https://modal.com/docs/guide/sandbox-snapshots)
