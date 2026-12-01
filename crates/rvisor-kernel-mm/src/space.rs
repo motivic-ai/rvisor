@@ -4516,6 +4516,27 @@ impl<P: Platform> MmManager<P> {
         start_va: u64,
         end_va: u64,
     ) -> Result<Vec<(u64, ExtentSlice)>, MmError> {
+        self.resident_runs_filtered(as_handle, start_va, end_va, false)
+    }
+
+    /// Resident private CoW overrides of a file mapping. Clean cache mappings will
+    /// continue to fault from the backing inode and must retain that identity.
+    pub fn private_file_overrides(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        end_va: u64,
+    ) -> Result<Vec<(u64, ExtentSlice)>, MmError> {
+        self.resident_runs_filtered(as_handle, start_va, end_va, true)
+    }
+
+    fn resident_runs_filtered(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start_va: u64,
+        end_va: u64,
+        cow_only: bool,
+    ) -> Result<Vec<(u64, ExtentSlice)>, MmError> {
         if !start_va.is_multiple_of(self.layout.page_size)
             || !end_va.is_multiple_of(self.layout.page_size)
         {
@@ -4537,6 +4558,9 @@ impl<P: Platform> MmManager<P> {
         let range = active.overlapping_range(start_va, end_va);
         let mut out = Vec::with_capacity(range.len());
         for run in &active.runs()[range] {
+            if cow_only && !run.is_cow_private {
+                continue;
+            }
             let ov_start = run.start_va.max(start_va);
             let ov_end = run.end_va().min(end_va);
             if ov_start >= ov_end {

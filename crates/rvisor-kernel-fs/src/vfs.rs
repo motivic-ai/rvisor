@@ -101,7 +101,7 @@ impl Vfs {
     /// Construct a new [`Vfs`] sharing an existing sandbox [`TaskTables`] (so wait queues,
     /// `TaskWaiterTable`, `DeferredPool`, and `sandbox_epoch` are shared with task/syscall layers).
     pub fn with_tasks(tasks: Arc<TaskTables>) -> Result<Arc<Self>, HostError> {
-        Self::with_mem_store(tasks, MemFileStore::new())
+        Self::with_file_stores(tasks, MemFileStore::new(), ExtentFileStore::new())
     }
 
     /// [`Self::with_tasks`] with `MemFs` / `TmpFs` file bytes in `content` (the sandbox's
@@ -110,12 +110,19 @@ impl Vfs {
         tasks: Arc<TaskTables>,
         content: Arc<dyn FileContentHost>,
     ) -> Result<Arc<Self>, HostError> {
-        Self::with_mem_store(tasks, MemFileStore::with_content_host(content))
+        Self::with_file_stores(
+            tasks,
+            MemFileStore::with_content_host(content),
+            ExtentFileStore::new(),
+        )
     }
 
-    fn with_mem_store(
+    /// Construct the task-bound VFS using the same extent store as a prepared
+    /// image root. Its file descriptions and restored VMAs share a page cache.
+    pub fn with_file_stores(
         tasks: Arc<TaskTables>,
         mem_store: Arc<MemFileStore>,
+        extent_store: Arc<ExtentFileStore>,
     ) -> Result<Arc<Self>, HostError> {
         let quiescence = Arc::clone(tasks.quiescence());
         let core_tables = TableSet::new(Arc::clone(&quiescence));
@@ -123,7 +130,6 @@ impl Vfs {
         let files = FileDescriptionTable::new(&core_tables)?;
         let fs_contexts = FsContextTable::new(&core_tables)?;
         let ops = FileOpsRegistry::new();
-        let extent_store = ExtentFileStore::new();
         let attr_store = AttrFileStore::new();
         let epoll = EpollRegistry::new(Arc::clone(&tasks));
         let pipes = PipeStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
