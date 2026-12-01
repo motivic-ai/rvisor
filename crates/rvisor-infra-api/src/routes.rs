@@ -1048,6 +1048,11 @@ fn handle_create_sandbox(
     wants_json: bool,
 ) -> HttpResponse {
     let accept_ns = stage_trace::stamp();
+    let stream_shell =
+        req.query_param("stream_shell") == Some("1") && console::console_upgrade_requested(req);
+    if stream_shell && let Err(response) = console::attach_options(req, wants_json) {
+        return response;
+    }
     let mut parsed = match parse_create_request(req) {
         Ok(p) => p,
         Err(CreateParseError::InvalidRequest(msg)) => {
@@ -1393,7 +1398,7 @@ fn handle_create_sandbox(
         .and_then(|q| q.create_request)
         .map_or(parsed.spec_digest, |r| r.spec_digest);
 
-    let wait_ready = parsed.wait_ready.unwrap_or(false);
+    let wait_ready = stream_shell || parsed.wait_ready.unwrap_or(false);
     let wait_timeout_ms = parsed
         .wait_timeout_ms
         .unwrap_or(state.default_wait_timeout_ms);
@@ -1417,6 +1422,15 @@ fn handle_create_sandbox(
                 ready_status.failed_code,
                 &ready_status.failed_message,
             );
+        }
+
+        if stream_shell && ready_status.ready {
+            let id = format_job_id(outcome.job_id);
+            let response = console::handle_attach(&id, req, auth, state, wants_json);
+            if response.upgrade.is_some() {
+                return response.with_header("X-Rvisor-Job-Id", id);
+            }
+            // Creation succeeded. Return its ID so the client can retry attach or terminate it.
         }
 
         let (runtime, tier, preemption, batch_deadline) = if outcome.deduplicated {
