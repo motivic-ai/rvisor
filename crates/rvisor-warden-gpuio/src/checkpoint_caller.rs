@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 
 use crate::cuda_checkpoint::{
     CUDA_ERROR_ILLEGAL_STATE, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_OUT_OF_MEMORY,
-    CuCheckpointState, CudaCheckpointError, LibcudaCheckpoint, validate_pid,
+    CUDA_ERROR_TIMEOUT, CuCheckpointState, CudaCheckpointError, LibcudaCheckpoint,
 };
 
 /// Wire magic bytes framing CUDA checkpoint caller messages (`"RVGC"`).
@@ -35,6 +35,9 @@ pub const MAX_UUID_PAIRS: usize = 64;
 
 /// Maximum UTF-8 byte length of a display-only error detail string in a response.
 pub const MAX_DETAIL_LEN: usize = 256;
+
+const _: () = assert!(8 + MAX_UUID_PAIRS * 32 <= MAX_PAYLOAD_LEN);
+const _: () = assert!(1 + 4 + 2 + MAX_DETAIL_LEN <= MAX_PAYLOAD_LEN);
 
 /// Direction discriminant in [`FrameHeader`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -135,27 +138,13 @@ pub enum CodecError {
     UnsupportedVersion(u16),
     /// Wire op byte was not a known [`CheckpointOp`].
     UnsupportedOp(u8),
-    /// Wire `msg_kind` byte was invalid or mismatched request vs response.
-    InvalidMessageKind(u8),
     /// Frame or declared payload exceeded [`MAX_FRAME_LEN`] / [`MAX_PAYLOAD_LEN`].
     FrameTooLarge { len: usize, max: usize },
     /// Input ended before the expected number of bytes was read.
     Truncated { expected: usize, actual: usize },
     /// Unexpected bytes remained after decoding a frame or payload.
     TrailingBytes(usize),
-    /// `Restore` carried more than [`MAX_UUID_PAIRS`] GPU UUID pairs.
-    TooManyUuidPairs { count: usize, max: usize },
-    /// Response detail string exceeded [`MAX_DETAIL_LEN`] bytes.
-    DetailTooLong { len: usize, max: usize },
-    /// Unknown [`ResponseStatus`] discriminant.
-    InvalidStatus(u8),
-    /// Unknown [`CuCheckpointState`] discriminant.
-    InvalidState(u32),
-    /// Target PID was non-positive (`<= 0`).
-    InvalidPid(i32),
-    /// Restore thread ID was zero.
-    InvalidRestoreTid(u32),
-    /// Any other structural violation (invalid UTF-8, invalid bool, op/body mismatch).
+    /// Any structural or field validation error.
     Malformed(String),
 }
 
@@ -165,7 +154,6 @@ impl fmt::Display for CodecError {
             Self::BadMagic(m) => write!(f, "invalid RVGC frame magic: {m:02x?}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported RVGC wire version {v}"),
             Self::UnsupportedOp(op) => write!(f, "unsupported RVGC op {op}"),
-            Self::InvalidMessageKind(k) => write!(f, "invalid RVGC message kind {k}"),
             Self::FrameTooLarge { len, max } => {
                 write!(f, "RVGC frame length {len} exceeds maximum {max}")
             }
@@ -176,16 +164,6 @@ impl fmt::Display for CodecError {
                 )
             }
             Self::TrailingBytes(n) => write!(f, "unexpected {n} trailing byte(s) in RVGC frame"),
-            Self::TooManyUuidPairs { count, max } => {
-                write!(f, "restore UUID pair count {count} exceeds maximum {max}")
-            }
-            Self::DetailTooLong { len, max } => {
-                write!(f, "response detail length {len} exceeds maximum {max}")
-            }
-            Self::InvalidStatus(s) => write!(f, "unknown RVGC response status {s}"),
-            Self::InvalidState(s) => write!(f, "unknown CUDA checkpoint state {s}"),
-            Self::InvalidPid(pid) => write!(f, "invalid target PID {pid} (must be > 0)"),
-            Self::InvalidRestoreTid(tid) => write!(f, "invalid restore TID {tid} (must be > 0)"),
             Self::Malformed(msg) => write!(f, "malformed RVGC frame: {msg}"),
         }
     }
@@ -226,8 +204,8 @@ impl FrameHeader {
             return Err(CodecError::BadMagic(magic));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let msg_kind =
-            MessageKind::from_u8(bytes[6]).ok_or(CodecError::InvalidMessageKind(bytes[6]))?;
+        let msg_kind = MessageKind::from_u8(bytes[6])
+            .ok_or_else(|| CodecError::Malformed(format!("invalid message kind {}", bytes[6])))?;
         let raw_op = bytes[7];
         let seq = u64::from_le_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
@@ -235,7 +213,7 @@ impl FrameHeader {
         let payload_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         if (payload_len as usize) > MAX_PAYLOAD_LEN {
             return Err(CodecError::FrameTooLarge {
-                len: FRAME_HEADER_LEN + payload_len as usize,
+                len: FRAME_HEADER_LEN.saturating_add(payload_len as usize),
                 max: MAX_FRAME_LEN,
             });
         }
@@ -247,6 +225,34 @@ impl FrameHeader {
             payload_len,
         })
     }
+}
+
+fn split_frame(frame: &[u8]) -> Result<(FrameHeader, &[u8]), CodecError> {
+    if frame.len() > MAX_FRAME_LEN {
+        return Err(CodecError::FrameTooLarge {
+            len: frame.len(),
+            max: MAX_FRAME_LEN,
+        });
+    }
+    let raw_hdr: &[u8; FRAME_HEADER_LEN] = frame
+        .get(..FRAME_HEADER_LEN)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(CodecError::Truncated {
+            expected: FRAME_HEADER_LEN,
+            actual: frame.len(),
+        })?;
+    let header = FrameHeader::decode(raw_hdr)?;
+    let expected_total = FRAME_HEADER_LEN + header.payload_len as usize;
+    if frame.len() < expected_total {
+        return Err(CodecError::Truncated {
+            expected: expected_total,
+            actual: frame.len(),
+        });
+    }
+    if frame.len() > expected_total {
+        return Err(CodecError::TrailingBytes(frame.len() - expected_total));
+    }
+    Ok((header, &frame[FRAME_HEADER_LEN..]))
 }
 
 /// Operation-specific parameters for a [`Request`].
@@ -290,7 +296,10 @@ impl Request {
     /// Encode this request into a complete `"RVGC"` v1 wire frame.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         if self.pid <= 0 {
-            return Err(CodecError::InvalidPid(self.pid));
+            return Err(CodecError::Malformed(format!(
+                "invalid target PID {} (must be > 0)",
+                self.pid
+            )));
         }
 
         let payload_len = match &self.kind {
@@ -301,21 +310,14 @@ impl Request {
             RequestKind::Lock { .. } => 8,
             RequestKind::Restore { uuid_pairs } => {
                 if uuid_pairs.len() > MAX_UUID_PAIRS {
-                    return Err(CodecError::TooManyUuidPairs {
-                        count: uuid_pairs.len(),
-                        max: MAX_UUID_PAIRS,
-                    });
+                    return Err(CodecError::Malformed(format!(
+                        "restore UUID pair count {} exceeds maximum {MAX_UUID_PAIRS}",
+                        uuid_pairs.len()
+                    )));
                 }
                 8 + uuid_pairs.len() * 32
             }
         };
-
-        if payload_len > MAX_PAYLOAD_LEN {
-            return Err(CodecError::FrameTooLarge {
-                len: FRAME_HEADER_LEN + payload_len,
-                max: MAX_FRAME_LEN,
-            });
-        }
 
         let header = FrameHeader {
             version: CHECKPOINT_CALLER_VERSION,
@@ -349,36 +351,16 @@ impl Request {
 
     /// Decode and strictly validate a complete `"RVGC"` v1 request frame.
     pub fn decode(frame: &[u8]) -> Result<Self, CodecError> {
-        if frame.len() > MAX_FRAME_LEN {
-            return Err(CodecError::FrameTooLarge {
-                len: frame.len(),
-                max: MAX_FRAME_LEN,
-            });
-        }
-        if frame.len() < FRAME_HEADER_LEN {
-            return Err(CodecError::Truncated {
-                expected: FRAME_HEADER_LEN,
-                actual: frame.len(),
-            });
-        }
-        let raw_hdr: [u8; FRAME_HEADER_LEN] = frame[..FRAME_HEADER_LEN].try_into().unwrap();
-        let header = FrameHeader::decode(&raw_hdr)?;
-        let expected_total = FRAME_HEADER_LEN + header.payload_len as usize;
-        if frame.len() < expected_total {
-            return Err(CodecError::Truncated {
-                expected: expected_total,
-                actual: frame.len(),
-            });
-        }
-        if frame.len() > expected_total {
-            return Err(CodecError::TrailingBytes(frame.len() - expected_total));
-        }
-        Self::decode_parts(&header, &frame[FRAME_HEADER_LEN..])
+        let (header, payload) = split_frame(frame)?;
+        Self::decode_parts(&header, payload)
     }
 
     fn decode_parts(header: &FrameHeader, payload: &[u8]) -> Result<Self, CodecError> {
         if header.msg_kind != MessageKind::Request {
-            return Err(CodecError::InvalidMessageKind(header.msg_kind as u8));
+            return Err(CodecError::Malformed(format!(
+                "expected request message kind, got {}",
+                header.msg_kind as u8
+            )));
         }
         if header.version != CHECKPOINT_CALLER_VERSION {
             return Err(CodecError::UnsupportedVersion(header.version));
@@ -389,7 +371,9 @@ impl Request {
         let mut cur = Cursor::new(payload);
         let pid = cur.get_i32()?;
         if pid <= 0 {
-            return Err(CodecError::InvalidPid(pid));
+            return Err(CodecError::Malformed(format!(
+                "invalid target PID {pid} (must be > 0)"
+            )));
         }
 
         let kind = match op {
@@ -402,10 +386,9 @@ impl Request {
             CheckpointOp::Restore => {
                 let count = cur.get_u32()? as usize;
                 if count > MAX_UUID_PAIRS {
-                    return Err(CodecError::TooManyUuidPairs {
-                        count,
-                        max: MAX_UUID_PAIRS,
-                    });
+                    return Err(CodecError::Malformed(format!(
+                        "restore UUID pair count {count} exceeds maximum {MAX_UUID_PAIRS}"
+                    )));
                 }
                 let needed = count * 32;
                 if cur.remaining() < needed {
@@ -488,8 +471,9 @@ impl Response {
 
     /// Encode this response into a complete `"RVGC"` v1 wire frame.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        let mut payload = Vec::with_capacity(64);
-        payload.push(self.body.status() as u8);
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + 64);
+        out.resize(FRAME_HEADER_LEN, 0);
+        out.push(self.body.status() as u8);
 
         match &self.body {
             ResponseBody::Ack => {
@@ -513,7 +497,7 @@ impl Response {
                         "State response requires GetState op".into(),
                     ));
                 }
-                payload.extend_from_slice(&(*state as u32).to_le_bytes());
+                out.extend_from_slice(&(*state as u32).to_le_bytes());
             }
             ResponseBody::RestoreThreadId(tid) => {
                 if self.op != Some(CheckpointOp::GetRestoreThreadId) {
@@ -522,21 +506,33 @@ impl Response {
                     ));
                 }
                 match tid {
-                    None => payload.push(0),
-                    Some(0) => return Err(CodecError::InvalidRestoreTid(0)),
+                    None => out.push(0),
+                    Some(0) => {
+                        return Err(CodecError::Malformed(
+                            "invalid restore TID 0 (must be > 0)".into(),
+                        ));
+                    }
                     Some(t) => {
-                        payload.push(1);
-                        payload.extend_from_slice(&t.to_le_bytes());
+                        out.push(1);
+                        out.extend_from_slice(&t.to_le_bytes());
                     }
                 }
             }
-            ResponseBody::LockTimeout { detail } | ResponseBody::NotSupported { detail } => {
-                if self.op.is_none() {
+            ResponseBody::LockTimeout { detail } => {
+                if self.op != Some(CheckpointOp::Lock) {
                     return Err(CodecError::Malformed(
-                        "operation error response requires a known op".into(),
+                        "LockTimeout response requires Lock op".into(),
                     ));
                 }
-                put_detail(&mut payload, detail)?;
+                put_detail(&mut out, detail)?;
+            }
+            ResponseBody::NotSupported { detail } => {
+                if self.op.is_none() {
+                    return Err(CodecError::Malformed(
+                        "NotSupported response requires a known op".into(),
+                    ));
+                }
+                put_detail(&mut out, detail)?;
             }
             ResponseBody::CudaError { code, detail } => {
                 if self.op.is_none() {
@@ -544,21 +540,14 @@ impl Response {
                         "CudaError response requires a known op".into(),
                     ));
                 }
-                payload.extend_from_slice(&code.to_le_bytes());
-                put_detail(&mut payload, detail)?;
+                out.extend_from_slice(&code.to_le_bytes());
+                put_detail(&mut out, detail)?;
             }
             ResponseBody::MalformedRequest { detail }
             | ResponseBody::UnsupportedVersion { detail }
             | ResponseBody::UnsupportedOp { detail } => {
-                put_detail(&mut payload, detail)?;
+                put_detail(&mut out, detail)?;
             }
-        }
-
-        if payload.len() > MAX_PAYLOAD_LEN {
-            return Err(CodecError::FrameTooLarge {
-                len: FRAME_HEADER_LEN + payload.len(),
-                max: MAX_FRAME_LEN,
-            });
         }
 
         let header = FrameHeader {
@@ -566,45 +555,23 @@ impl Response {
             msg_kind: MessageKind::Response,
             raw_op: self.op.map_or(0, |op| op as u8),
             seq: self.seq,
-            payload_len: payload.len() as u32,
+            payload_len: (out.len() - FRAME_HEADER_LEN) as u32,
         };
-        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-        out.extend_from_slice(&header.encode());
-        out.extend_from_slice(&payload);
+        out[..FRAME_HEADER_LEN].copy_from_slice(&header.encode());
         Ok(out)
     }
 
     /// Decode and strictly validate a complete `"RVGC"` v1 response frame.
     pub fn decode(frame: &[u8]) -> Result<Self, CodecError> {
-        if frame.len() > MAX_FRAME_LEN {
-            return Err(CodecError::FrameTooLarge {
-                len: frame.len(),
-                max: MAX_FRAME_LEN,
-            });
-        }
-        if frame.len() < FRAME_HEADER_LEN {
-            return Err(CodecError::Truncated {
-                expected: FRAME_HEADER_LEN,
-                actual: frame.len(),
-            });
-        }
-        let raw_hdr: [u8; FRAME_HEADER_LEN] = frame[..FRAME_HEADER_LEN].try_into().unwrap();
-        let header = FrameHeader::decode(&raw_hdr)?;
+        let (header, payload) = split_frame(frame)?;
         if header.msg_kind != MessageKind::Response {
-            return Err(CodecError::InvalidMessageKind(header.msg_kind as u8));
+            return Err(CodecError::Malformed(format!(
+                "expected response message kind, got {}",
+                header.msg_kind as u8
+            )));
         }
         if header.version != CHECKPOINT_CALLER_VERSION {
             return Err(CodecError::UnsupportedVersion(header.version));
-        }
-        let expected_total = FRAME_HEADER_LEN + header.payload_len as usize;
-        if frame.len() < expected_total {
-            return Err(CodecError::Truncated {
-                expected: expected_total,
-                actual: frame.len(),
-            });
-        }
-        if frame.len() > expected_total {
-            return Err(CodecError::TrailingBytes(frame.len() - expected_total));
         }
 
         let op = if header.raw_op == 0 {
@@ -616,17 +583,19 @@ impl Response {
             )
         };
 
-        let mut cur = Cursor::new(&frame[FRAME_HEADER_LEN..]);
+        let mut cur = Cursor::new(payload);
         let raw_status = cur.get_u8()?;
-        let status =
-            ResponseStatus::from_u8(raw_status).ok_or(CodecError::InvalidStatus(raw_status))?;
+        let status = ResponseStatus::from_u8(raw_status).ok_or_else(|| {
+            CodecError::Malformed(format!("unknown response status {raw_status}"))
+        })?;
 
         let body = match status {
             ResponseStatus::Ok => match op {
                 Some(CheckpointOp::GetState) => {
                     let raw_state = cur.get_u32()?;
-                    let state = CuCheckpointState::try_from_u32(raw_state)
-                        .ok_or(CodecError::InvalidState(raw_state))?;
+                    let state = CuCheckpointState::try_from_u32(raw_state).ok_or_else(|| {
+                        CodecError::Malformed(format!("unknown CUDA checkpoint state {raw_state}"))
+                    })?;
                     ResponseBody::State(state)
                 }
                 Some(CheckpointOp::GetRestoreThreadId) => {
@@ -635,7 +604,9 @@ impl Response {
                         1 => {
                             let t = cur.get_u32()?;
                             if t == 0 {
-                                return Err(CodecError::InvalidRestoreTid(0));
+                                return Err(CodecError::Malformed(
+                                    "invalid restore TID 0 (must be > 0)".into(),
+                                ));
                             }
                             Some(t)
                         }
@@ -660,9 +631,9 @@ impl Response {
                 }
             },
             ResponseStatus::LockTimeout => {
-                if op.is_none() {
+                if op != Some(CheckpointOp::Lock) {
                     return Err(CodecError::Malformed(
-                        "LockTimeout response must carry a known op".into(),
+                        "LockTimeout response requires Lock op".into(),
                     ));
                 }
                 ResponseBody::LockTimeout {
@@ -711,10 +682,10 @@ impl Response {
 
 fn put_detail(out: &mut Vec<u8>, detail: &str) -> Result<(), CodecError> {
     if detail.len() > MAX_DETAIL_LEN {
-        return Err(CodecError::DetailTooLong {
-            len: detail.len(),
-            max: MAX_DETAIL_LEN,
-        });
+        return Err(CodecError::Malformed(format!(
+            "response detail length {} exceeds maximum {MAX_DETAIL_LEN}",
+            detail.len()
+        )));
     }
     out.extend_from_slice(&(detail.len() as u16).to_le_bytes());
     out.extend_from_slice(detail.as_bytes());
@@ -787,10 +758,9 @@ impl<'a> Cursor<'a> {
     fn get_detail(&mut self) -> Result<String, CodecError> {
         let len = self.get_u16()? as usize;
         if len > MAX_DETAIL_LEN {
-            return Err(CodecError::DetailTooLong {
-                len,
-                max: MAX_DETAIL_LEN,
-            });
+            return Err(CodecError::Malformed(format!(
+                "response detail length {len} exceeds maximum {MAX_DETAIL_LEN}"
+            )));
         }
         let raw = self.take(len)?;
         std::str::from_utf8(raw)
@@ -880,24 +850,6 @@ fn read_header<R: Read>(reader: &mut R) -> io::Result<HeaderRead> {
     Ok(HeaderRead::Header(buf))
 }
 
-fn read_exact_bytes<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
-    let mut read = 0usize;
-    while read < buf.len() {
-        match reader.read(&mut buf[read..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated RVGC request payload",
-                ));
-            }
-            Ok(n) => read += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 fn write_response<W: Write>(writer: &mut W, resp: &Response) -> io::Result<()> {
     let encoded = resp
         .encode()
@@ -906,10 +858,14 @@ fn write_response<W: Write>(writer: &mut W, resp: &Response) -> io::Result<()> {
     writer.flush()
 }
 
-fn map_callee_error(err: CudaCheckpointError) -> ResponseBody {
+fn map_callee_error(op: CheckpointOp, err: CudaCheckpointError) -> ResponseBody {
     match err {
-        CudaCheckpointError::Timeout => ResponseBody::LockTimeout {
+        CudaCheckpointError::Timeout if op == CheckpointOp::Lock => ResponseBody::LockTimeout {
             detail: "lock timed out".into(),
+        },
+        CudaCheckpointError::Timeout => ResponseBody::CudaError {
+            code: CUDA_ERROR_TIMEOUT,
+            detail: "timed out".into(),
         },
         CudaCheckpointError::NotSupported => ResponseBody::NotSupported {
             detail: "CUDA checkpoint API not supported".into(),
@@ -940,46 +896,39 @@ fn map_callee_error(err: CudaCheckpointError) -> ResponseBody {
 
 fn dispatch_request<C: CudaCheckpointCallee + ?Sized>(req: &Request, callee: &mut C) -> Response {
     let op = req.kind.op();
-    let body = if validate_pid(req.pid).is_err() {
-        ResponseBody::MalformedRequest {
-            detail: "invalid target PID".into(),
-        }
-    } else {
-        match &req.kind {
-            RequestKind::GetState => match callee.get_state(req.pid) {
-                Ok(state) => ResponseBody::State(state),
-                Err(err) => map_callee_error(err),
-            },
-            RequestKind::GetRestoreThreadId => match callee.get_restore_tid(req.pid) {
-                Ok(Some(0)) => ResponseBody::CudaError {
-                    code: CUDA_ERROR_INVALID_VALUE,
-                    detail: "callee returned invalid restore TID 0".into(),
-                },
-                Ok(tid) => ResponseBody::RestoreThreadId(tid),
-                Err(err) => map_callee_error(err),
-            },
-            RequestKind::Lock { timeout_ms } => match callee.lock(req.pid, *timeout_ms) {
-                Ok(()) => ResponseBody::Ack,
-                Err(err) => map_callee_error(err),
-            },
-            RequestKind::Checkpoint => match callee.checkpoint(req.pid) {
-                Ok(()) => ResponseBody::Ack,
-                Err(err) => map_callee_error(err),
-            },
-            RequestKind::Restore { uuid_pairs } => match callee.restore(req.pid, uuid_pairs) {
-                Ok(()) => ResponseBody::Ack,
-                Err(err) => map_callee_error(err),
-            },
-            RequestKind::Unlock => match callee.unlock(req.pid) {
-                Ok(()) => ResponseBody::Ack,
-                Err(err) => map_callee_error(err),
-            },
-        }
+    let res = match &req.kind {
+        RequestKind::GetState => callee.get_state(req.pid).map(ResponseBody::State),
+        RequestKind::GetRestoreThreadId => match callee.get_restore_tid(req.pid) {
+            Ok(Some(0)) => Ok(ResponseBody::CudaError {
+                code: CUDA_ERROR_INVALID_VALUE,
+                detail: "callee returned invalid restore TID 0".into(),
+            }),
+            Ok(tid) => Ok(ResponseBody::RestoreThreadId(tid)),
+            Err(err) => Err(err),
+        },
+        RequestKind::Lock { timeout_ms } => callee
+            .lock(req.pid, *timeout_ms)
+            .map(|()| ResponseBody::Ack),
+        RequestKind::Checkpoint => callee.checkpoint(req.pid).map(|()| ResponseBody::Ack),
+        RequestKind::Restore { uuid_pairs } => callee
+            .restore(req.pid, uuid_pairs)
+            .map(|()| ResponseBody::Ack),
+        RequestKind::Unlock => callee.unlock(req.pid).map(|()| ResponseBody::Ack),
     };
     Response {
         seq: req.seq,
         op: Some(op),
-        body,
+        body: res.unwrap_or_else(|err| map_callee_error(op, err)),
+    }
+}
+
+fn malformed_response(seq: u64, op: Option<CheckpointOp>, detail: String) -> Response {
+    Response {
+        seq,
+        op,
+        body: ResponseBody::MalformedRequest {
+            detail: truncate_utf8(&detail, MAX_DETAIL_LEN),
+        },
     }
 }
 
@@ -996,21 +945,16 @@ where
     W: Write,
     C: CudaCheckpointCallee + ?Sized,
 {
-    // Single fixed-size scratch buffer; never allocates from untrusted frame lengths.
     let mut payload_buf = [0u8; MAX_PAYLOAD_LEN];
 
     loop {
         let raw_hdr = match read_header(reader)? {
             HeaderRead::Eof => return Ok(()),
             HeaderRead::Truncated => {
-                let resp = Response {
-                    seq: 0,
-                    op: None,
-                    body: ResponseBody::MalformedRequest {
-                        detail: "truncated request header".into(),
-                    },
-                };
-                let _ = write_response(writer, &resp);
+                let _ = write_response(
+                    writer,
+                    &malformed_response(0, None, "truncated request header".into()),
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "truncated RVGC request header",
@@ -1022,33 +966,25 @@ where
         let header = match FrameHeader::decode(&raw_hdr) {
             Ok(h) => h,
             Err(err) => {
-                // Framing is no longer trustworthy; notify peer best-effort and stop.
-                let resp = Response {
-                    seq: 0,
-                    op: None,
-                    body: ResponseBody::MalformedRequest {
-                        detail: truncate_utf8(&err.to_string(), MAX_DETAIL_LEN),
-                    },
-                };
-                let _ = write_response(writer, &resp);
+                let _ = write_response(writer, &malformed_response(0, None, err.to_string()));
                 return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
             }
         };
 
         let payload = &mut payload_buf[..header.payload_len as usize];
-        if let Err(err) = read_exact_bytes(reader, payload) {
-            let resp = Response {
-                seq: header.seq,
-                op: CheckpointOp::from_u8(header.raw_op),
-                body: ResponseBody::MalformedRequest {
-                    detail: "truncated request payload".into(),
-                },
+        if let Err(err) = reader.read_exact(payload) {
+            let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
+                "truncated request payload".into()
+            } else {
+                format!("payload read error: {err}")
             };
-            let _ = write_response(writer, &resp);
+            let _ = write_response(
+                writer,
+                &malformed_response(header.seq, CheckpointOp::from_u8(header.raw_op), detail),
+            );
             return Err(err);
         }
 
-        // Framing is intact; every failure from here keeps the connection synchronized.
         let resp = match Request::decode_parts(&header, payload) {
             Ok(req) => dispatch_request(&req, callee),
             Err(CodecError::UnsupportedVersion(v)) => Response {
@@ -1065,13 +1001,11 @@ where
                     detail: truncate_utf8(&format!("unsupported op {op}"), MAX_DETAIL_LEN),
                 },
             },
-            Err(err) => Response {
-                seq: header.seq,
-                op: CheckpointOp::from_u8(header.raw_op),
-                body: ResponseBody::MalformedRequest {
-                    detail: truncate_utf8(&err.to_string(), MAX_DETAIL_LEN),
-                },
-            },
+            Err(err) => malformed_response(
+                header.seq,
+                CheckpointOp::from_u8(header.raw_op),
+                err.to_string(),
+            ),
         };
         write_response(writer, &resp)?;
     }
@@ -1081,7 +1015,19 @@ where
 mod tests {
     use std::io::Cursor as IoCursor;
 
+    use super::CheckpointOp as Op;
+    use super::CuCheckpointState as St;
+    use super::RequestKind as Rk;
+    use super::ResponseBody as Rb;
     use super::*;
+
+    fn req(seq: u64, pid: i32, kind: RequestKind) -> Request {
+        Request { seq, pid, kind }
+    }
+
+    fn resp(seq: u64, op: Option<CheckpointOp>, body: ResponseBody) -> Response {
+        Response { seq, op, body }
+    }
 
     fn sample_uuid(seed: u8) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -1098,67 +1044,40 @@ mod tests {
             .collect();
 
         let requests = vec![
-            Request {
-                seq: 1,
-                pid: 42,
-                kind: RequestKind::GetState,
-            },
-            Request {
-                seq: 2,
-                pid: 42,
-                kind: RequestKind::GetRestoreThreadId,
-            },
-            Request {
-                seq: 3,
-                pid: 42,
-                kind: RequestKind::Lock { timeout_ms: 0 },
-            },
-            Request {
-                seq: 4,
-                pid: i32::MAX,
-                kind: RequestKind::Lock {
+            req(1, 42, Rk::GetState),
+            req(2, 42, Rk::GetRestoreThreadId),
+            req(3, 42, Rk::Lock { timeout_ms: 0 }),
+            req(
+                4,
+                i32::MAX,
+                Rk::Lock {
                     timeout_ms: u32::MAX,
                 },
-            },
-            Request {
-                seq: 5,
-                pid: 100,
-                kind: RequestKind::Checkpoint,
-            },
-            Request {
-                seq: 6,
-                pid: 100,
-                kind: RequestKind::Restore {
-                    uuid_pairs: Vec::new(),
-                },
-            },
-            Request {
-                seq: 7,
-                pid: 100,
-                kind: RequestKind::Restore {
+            ),
+            req(5, 100, Rk::Checkpoint),
+            req(6, 100, Rk::Restore { uuid_pairs: vec![] }),
+            req(
+                7,
+                100,
+                Rk::Restore {
                     uuid_pairs: vec![(sample_uuid(1), sample_uuid(2))],
                 },
-            },
-            Request {
-                seq: 8,
-                pid: 100,
-                kind: RequestKind::Restore {
+            ),
+            req(
+                8,
+                100,
+                Rk::Restore {
                     uuid_pairs: max_pairs,
                 },
-            },
-            Request {
-                seq: u64::MAX,
-                pid: 1,
-                kind: RequestKind::Unlock,
-            },
+            ),
+            req(u64::MAX, 1, Rk::Unlock),
         ];
 
-        for req in &requests {
-            let encoded = req.encode().expect("encode request");
+        for r in &requests {
+            let encoded = r.encode().expect("encode request");
             assert!(encoded.len() <= MAX_FRAME_LEN);
             let decoded = Request::decode(&encoded).expect("decode request");
-            assert_eq!(&decoded, req);
-            // Determinism: re-encoding produces byte-identical output.
+            assert_eq!(&decoded, r);
             assert_eq!(decoded.encode().unwrap(), encoded);
         }
     }
@@ -1167,198 +1086,150 @@ mod tests {
     fn response_roundtrip_all_statuses_and_results() {
         let max_detail = "x".repeat(MAX_DETAIL_LEN);
         let responses = vec![
-            Response {
-                seq: 1,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Running),
-            },
-            Response {
-                seq: 2,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Locked),
-            },
-            Response {
-                seq: 3,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Checkpointed),
-            },
-            Response {
-                seq: 4,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Failed),
-            },
-            Response {
-                seq: 5,
-                op: Some(CheckpointOp::GetRestoreThreadId),
-                body: ResponseBody::RestoreThreadId(None),
-            },
-            Response {
-                seq: 6,
-                op: Some(CheckpointOp::GetRestoreThreadId),
-                body: ResponseBody::RestoreThreadId(Some(98765)),
-            },
-            Response {
-                seq: 7,
-                op: Some(CheckpointOp::Lock),
-                body: ResponseBody::Ack,
-            },
-            Response {
-                seq: 8,
-                op: Some(CheckpointOp::Checkpoint),
-                body: ResponseBody::Ack,
-            },
-            Response {
-                seq: 9,
-                op: Some(CheckpointOp::Restore),
-                body: ResponseBody::Ack,
-            },
-            Response {
-                seq: 10,
-                op: Some(CheckpointOp::Unlock),
-                body: ResponseBody::Ack,
-            },
-            Response {
-                seq: 11,
-                op: Some(CheckpointOp::Lock),
-                body: ResponseBody::LockTimeout {
+            resp(1, Some(Op::GetState), Rb::State(St::Running)),
+            resp(2, Some(Op::GetState), Rb::State(St::Locked)),
+            resp(3, Some(Op::GetState), Rb::State(St::Checkpointed)),
+            resp(4, Some(Op::GetState), Rb::State(St::Failed)),
+            resp(5, Some(Op::GetRestoreThreadId), Rb::RestoreThreadId(None)),
+            resp(
+                6,
+                Some(Op::GetRestoreThreadId),
+                Rb::RestoreThreadId(Some(98765)),
+            ),
+            resp(7, Some(Op::Lock), Rb::Ack),
+            resp(8, Some(Op::Checkpoint), Rb::Ack),
+            resp(9, Some(Op::Restore), Rb::Ack),
+            resp(10, Some(Op::Unlock), Rb::Ack),
+            resp(
+                11,
+                Some(Op::Lock),
+                Rb::LockTimeout {
                     detail: "timed out".into(),
                 },
-            },
-            Response {
-                seq: 12,
-                op: Some(CheckpointOp::Checkpoint),
-                body: ResponseBody::NotSupported {
+            ),
+            resp(
+                12,
+                Some(Op::Checkpoint),
+                Rb::NotSupported {
                     detail: String::new(),
                 },
-            },
-            Response {
-                seq: 13,
-                op: Some(CheckpointOp::Restore),
-                body: ResponseBody::CudaError {
+            ),
+            resp(
+                13,
+                Some(Op::Restore),
+                Rb::CudaError {
                     code: CUDA_ERROR_ILLEGAL_STATE,
                     detail: max_detail,
                 },
-            },
-            Response {
-                seq: 14,
-                op: Some(CheckpointOp::Unlock),
-                body: ResponseBody::CudaError {
+            ),
+            resp(
+                14,
+                Some(Op::Unlock),
+                Rb::CudaError {
                     code: -1,
                     detail: "negative code".into(),
                 },
-            },
-            Response {
-                seq: 15,
-                op: None,
-                body: ResponseBody::MalformedRequest {
+            ),
+            resp(
+                15,
+                None,
+                Rb::MalformedRequest {
                     detail: "bad framing".into(),
                 },
-            },
-            Response {
-                seq: 16,
-                op: Some(CheckpointOp::Lock),
-                body: ResponseBody::MalformedRequest {
+            ),
+            resp(
+                16,
+                Some(Op::Lock),
+                Rb::MalformedRequest {
                     detail: "invalid pid".into(),
                 },
-            },
-            Response {
-                seq: 17,
-                op: None,
-                body: ResponseBody::UnsupportedVersion {
+            ),
+            resp(
+                17,
+                None,
+                Rb::UnsupportedVersion {
                     detail: "v9".into(),
                 },
-            },
-            Response {
-                seq: 18,
-                op: None,
-                body: ResponseBody::UnsupportedOp {
+            ),
+            resp(
+                18,
+                None,
+                Rb::UnsupportedOp {
                     detail: "op 99".into(),
                 },
-            },
+            ),
         ];
 
-        for resp in &responses {
-            let encoded = resp.encode().expect("encode response");
+        for r in &responses {
+            let encoded = r.encode().expect("encode response");
             assert!(encoded.len() <= MAX_FRAME_LEN);
             let decoded = Response::decode(&encoded).expect("decode response");
-            assert_eq!(&decoded, resp);
+            assert_eq!(&decoded, r);
             assert_eq!(decoded.encode().unwrap(), encoded);
         }
     }
 
     #[test]
     fn every_truncation_length_is_rejected() {
-        let req_bytes = Request {
-            seq: 9,
-            pid: 123,
-            kind: RequestKind::Restore {
+        let req_bytes = req(
+            9,
+            123,
+            Rk::Restore {
                 uuid_pairs: vec![(sample_uuid(10), sample_uuid(20))],
             },
-        }
+        )
         .encode()
         .unwrap();
 
         for cut in 0..req_bytes.len() {
-            assert!(
-                matches!(
-                    Request::decode(&req_bytes[..cut]),
-                    Err(CodecError::Truncated { .. })
-                ),
-                "request truncation at {cut} must fail"
-            );
+            assert!(matches!(
+                Request::decode(&req_bytes[..cut]),
+                Err(CodecError::Truncated { .. })
+            ));
         }
 
         let resp_samples = [
-            Response {
-                seq: 1,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Locked),
-            }
+            resp(1, Some(Op::GetState), Rb::State(St::Locked))
+                .encode()
+                .unwrap(),
+            resp(
+                2,
+                Some(Op::GetRestoreThreadId),
+                Rb::RestoreThreadId(Some(777)),
+            )
             .encode()
             .unwrap(),
-            Response {
-                seq: 2,
-                op: Some(CheckpointOp::GetRestoreThreadId),
-                body: ResponseBody::RestoreThreadId(Some(777)),
-            }
-            .encode()
-            .unwrap(),
-            Response {
-                seq: 3,
-                op: Some(CheckpointOp::Checkpoint),
-                body: ResponseBody::CudaError {
+            resp(
+                3,
+                Some(Op::Checkpoint),
+                Rb::CudaError {
                     code: 401,
                     detail: "illegal state".into(),
                 },
-            }
+            )
             .encode()
             .unwrap(),
         ];
 
         for sample in &resp_samples {
             for cut in 0..sample.len() {
-                assert!(
-                    matches!(
-                        Response::decode(&sample[..cut]),
-                        Err(CodecError::Truncated { .. })
-                    ),
-                    "response truncation at {cut} must fail"
-                );
+                assert!(matches!(
+                    Response::decode(&sample[..cut]),
+                    Err(CodecError::Truncated { .. })
+                ));
             }
         }
     }
 
+    fn is_malformed<T>(r: Result<T, CodecError>) -> bool {
+        matches!(r, Err(CodecError::Malformed(_)))
+    }
+
     #[test]
     fn rejects_bad_magic_version_oversize_trailing_and_invalid_fields() {
-        let valid_req = Request {
-            seq: 1,
-            pid: 10,
-            kind: RequestKind::Lock { timeout_ms: 500 },
-        }
-        .encode()
-        .unwrap();
+        let valid_req = req(1, 10, Rk::Lock { timeout_ms: 500 }).encode().unwrap();
+        let valid_resp = resp(1, Some(Op::Lock), Rb::Ack).encode().unwrap();
 
-        // Bad magic.
         let mut bad_magic = valid_req.clone();
         bad_magic[0] = b'X';
         assert_eq!(
@@ -1366,7 +1237,6 @@ mod tests {
             Err(CodecError::BadMagic(*b"XVGC"))
         );
 
-        // Bad version.
         for bad_ver in [0u16, 2, u16::MAX] {
             let mut buf = valid_req.clone();
             buf[4..6].copy_from_slice(&bad_ver.to_le_bytes());
@@ -1376,30 +1246,17 @@ mod tests {
             );
         }
 
-        // Wrong message kind (response decoded as request, request decoded as response).
-        let valid_resp = Response {
-            seq: 1,
-            op: Some(CheckpointOp::Lock),
-            body: ResponseBody::Ack,
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            Request::decode(&valid_resp),
-            Err(CodecError::InvalidMessageKind(MessageKind::Response as u8))
-        );
-        assert_eq!(
-            Response::decode(&valid_req),
-            Err(CodecError::InvalidMessageKind(MessageKind::Request as u8))
-        );
+        assert!(is_malformed(Request::decode(&valid_resp)));
+        assert!(is_malformed(Response::decode(&valid_req)));
 
-        // Oversize declared length in header and oversize total buffer.
-        let mut oversize_hdr = valid_req.clone();
-        oversize_hdr[16..20].copy_from_slice(&((MAX_PAYLOAD_LEN + 1) as u32).to_le_bytes());
-        assert!(matches!(
-            Request::decode(&oversize_hdr),
-            Err(CodecError::FrameTooLarge { .. })
-        ));
+        for bad_len in [(MAX_PAYLOAD_LEN + 1) as u32, u32::MAX] {
+            let mut hdr = valid_req.clone();
+            hdr[16..20].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(matches!(
+                Request::decode(&hdr),
+                Err(CodecError::FrameTooLarge { .. })
+            ));
+        }
         let huge_buf = vec![0u8; MAX_FRAME_LEN + 1];
         assert!(matches!(
             Request::decode(&huge_buf),
@@ -1410,7 +1267,6 @@ mod tests {
             Err(CodecError::FrameTooLarge { .. })
         ));
 
-        // Trailing bytes after declared frame.
         let mut trailing_req = valid_req.clone();
         trailing_req.push(0);
         assert_eq!(
@@ -1423,8 +1279,6 @@ mod tests {
             Response::decode(&trailing_resp),
             Err(CodecError::TrailingBytes(2))
         );
-
-        // Trailing bytes inside declared payload_len.
         let mut inner_trailing = valid_req.clone();
         inner_trailing.push(0);
         inner_trailing[16..20].copy_from_slice(&9u32.to_le_bytes());
@@ -1433,7 +1287,6 @@ mod tests {
             Err(CodecError::TrailingBytes(1))
         );
 
-        // Unknown op in request (0 and 7) and response (7).
         for bad_op in [0u8, 7, 255] {
             let mut buf = valid_req.clone();
             buf[7] = bad_op;
@@ -1449,69 +1302,77 @@ mod tests {
             Err(CodecError::UnsupportedOp(7))
         );
 
-        // Unknown status in response.
         let mut bad_status = valid_resp.clone();
         bad_status[FRAME_HEADER_LEN] = 7;
-        assert_eq!(
-            Response::decode(&bad_status),
-            Err(CodecError::InvalidStatus(7))
-        );
+        assert!(is_malformed(Response::decode(&bad_status)));
 
-        // Invalid CuCheckpointState in GetState response.
-        let mut bad_state = Response {
-            seq: 1,
-            op: Some(CheckpointOp::GetState),
-            body: ResponseBody::State(CuCheckpointState::Running),
-        }
+        // LockTimeout is valid only for CheckpointOp::Lock (encode and decode).
+        let lock_timeout_raw = resp(
+            1,
+            Some(Op::Lock),
+            Rb::LockTimeout {
+                detail: "late".into(),
+            },
+        )
         .encode()
         .unwrap();
-        bad_state[FRAME_HEADER_LEN + 1..FRAME_HEADER_LEN + 5].copy_from_slice(&99u32.to_le_bytes());
-        assert_eq!(
-            Response::decode(&bad_state),
-            Err(CodecError::InvalidState(99))
-        );
-
-        // Invalid restore TID (0) and invalid option tag (2).
-        let mut zero_tid = Response {
-            seq: 1,
-            op: Some(CheckpointOp::GetRestoreThreadId),
-            body: ResponseBody::RestoreThreadId(Some(1)),
+        for bad_op in [
+            None,
+            Some(Op::GetState),
+            Some(Op::GetRestoreThreadId),
+            Some(Op::Checkpoint),
+            Some(Op::Restore),
+            Some(Op::Unlock),
+        ] {
+            assert!(is_malformed(
+                resp(
+                    1,
+                    bad_op,
+                    Rb::LockTimeout {
+                        detail: "late".into()
+                    }
+                )
+                .encode()
+            ));
+            let mut raw = lock_timeout_raw.clone();
+            raw[7] = bad_op.map_or(0, |op| op as u8);
+            assert!(is_malformed(Response::decode(&raw)));
         }
+
+        let mut bad_state = resp(1, Some(Op::GetState), Rb::State(St::Running))
+            .encode()
+            .unwrap();
+        bad_state[FRAME_HEADER_LEN + 1..FRAME_HEADER_LEN + 5].copy_from_slice(&99u32.to_le_bytes());
+        assert!(is_malformed(Response::decode(&bad_state)));
+
+        let mut zero_tid = resp(
+            1,
+            Some(Op::GetRestoreThreadId),
+            Rb::RestoreThreadId(Some(1)),
+        )
         .encode()
         .unwrap();
         zero_tid[FRAME_HEADER_LEN + 2..FRAME_HEADER_LEN + 6].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(
-            Response::decode(&zero_tid),
-            Err(CodecError::InvalidRestoreTid(0))
-        );
+        assert!(is_malformed(Response::decode(&zero_tid)));
         let mut bad_tag = zero_tid.clone();
         bad_tag[FRAME_HEADER_LEN + 1] = 2;
-        assert!(matches!(
-            Response::decode(&bad_tag),
-            Err(CodecError::Malformed(_))
-        ));
+        assert!(is_malformed(Response::decode(&bad_tag)));
 
-        // Too many UUID pairs (encode and decode).
         let too_many_pairs = vec![([0u8; 16], [1u8; 16]); MAX_UUID_PAIRS + 1];
-        assert_eq!(
-            Request {
-                seq: 1,
-                pid: 10,
-                kind: RequestKind::Restore {
-                    uuid_pairs: too_many_pairs,
-                },
-            }
-            .encode(),
-            Err(CodecError::TooManyUuidPairs {
-                count: MAX_UUID_PAIRS + 1,
-                max: MAX_UUID_PAIRS,
-            })
-        );
-        // Crafted frame claiming MAX_UUID_PAIRS + 1 pairs within MAX_FRAME_LEN.
+        assert!(is_malformed(
+            req(
+                1,
+                10,
+                Rk::Restore {
+                    uuid_pairs: too_many_pairs
+                }
+            )
+            .encode()
+        ));
         let mut crafted = FrameHeader {
             version: CHECKPOINT_CALLER_VERSION,
             msg_kind: MessageKind::Request,
-            raw_op: CheckpointOp::Restore as u8,
+            raw_op: Op::Restore as u8,
             seq: 1,
             payload_len: 8,
         }
@@ -1519,67 +1380,38 @@ mod tests {
         .to_vec();
         crafted.extend_from_slice(&10i32.to_le_bytes());
         crafted.extend_from_slice(&((MAX_UUID_PAIRS + 1) as u32).to_le_bytes());
-        assert_eq!(
-            Request::decode(&crafted),
-            Err(CodecError::TooManyUuidPairs {
-                count: MAX_UUID_PAIRS + 1,
-                max: MAX_UUID_PAIRS,
-            })
-        );
+        assert!(is_malformed(Request::decode(&crafted)));
 
-        // Invalid PID (0 and -1) on encode and decode.
+        let base_get = req(1, 1, Rk::GetState).encode().unwrap();
         for bad_pid in [0, -1, i32::MIN] {
-            assert_eq!(
-                Request {
-                    seq: 1,
-                    pid: bad_pid,
-                    kind: RequestKind::GetState,
-                }
-                .encode(),
-                Err(CodecError::InvalidPid(bad_pid))
-            );
-            let mut raw = Request {
-                seq: 1,
-                pid: 1,
-                kind: RequestKind::GetState,
-            }
-            .encode()
-            .unwrap();
+            assert!(is_malformed(req(1, bad_pid, Rk::GetState).encode()));
+            let mut raw = base_get.clone();
             raw[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 4].copy_from_slice(&bad_pid.to_le_bytes());
-            assert_eq!(Request::decode(&raw), Err(CodecError::InvalidPid(bad_pid)));
+            assert!(is_malformed(Request::decode(&raw)));
         }
 
-        // Oversize detail string (encode and decode) and invalid UTF-8 detail.
-        assert_eq!(
-            Response {
-                seq: 1,
-                op: None,
-                body: ResponseBody::MalformedRequest {
-                    detail: "a".repeat(MAX_DETAIL_LEN + 1),
-                },
-            }
-            .encode(),
-            Err(CodecError::DetailTooLong {
-                len: MAX_DETAIL_LEN + 1,
-                max: MAX_DETAIL_LEN,
-            })
-        );
-        let mut bad_utf8 = Response {
-            seq: 1,
-            op: None,
-            body: ResponseBody::MalformedRequest {
+        assert!(is_malformed(
+            resp(
+                1,
+                None,
+                Rb::MalformedRequest {
+                    detail: "a".repeat(MAX_DETAIL_LEN + 1)
+                }
+            )
+            .encode()
+        ));
+        let mut bad_utf8 = resp(
+            1,
+            None,
+            Rb::MalformedRequest {
                 detail: "ab".into(),
             },
-        }
+        )
         .encode()
         .unwrap();
         let len = bad_utf8.len();
-        bad_utf8[len - 2] = 0xFF;
-        bad_utf8[len - 1] = 0xFE;
-        assert!(matches!(
-            Response::decode(&bad_utf8),
-            Err(CodecError::Malformed(_))
-        ));
+        bad_utf8[len - 2..].copy_from_slice(&[0xFF, 0xFE]);
+        assert!(is_malformed(Response::decode(&bad_utf8)));
     }
 
     struct DummyCallee {
@@ -1594,7 +1426,7 @@ mod tests {
             Ok(Some(555))
         }
         fn lock(&mut self, _pid: i32, _timeout_ms: u32) -> Result<(), CudaCheckpointError> {
-            self.state = CuCheckpointState::Locked;
+            self.state = St::Locked;
             Ok(())
         }
         fn checkpoint(&mut self, _pid: i32) -> Result<(), CudaCheckpointError> {
@@ -1608,7 +1440,7 @@ mod tests {
             Ok(())
         }
         fn unlock(&mut self, _pid: i32) -> Result<(), CudaCheckpointError> {
-            self.state = CuCheckpointState::Running;
+            self.state = St::Running;
             Ok(())
         }
     }
@@ -1629,89 +1461,117 @@ mod tests {
 
     #[test]
     fn serve_keeps_connection_on_framed_errors_and_stops_on_broken_framing() {
-        let mut callee = DummyCallee {
-            state: CuCheckpointState::Running,
-        };
+        let mut callee = DummyCallee { state: St::Running };
 
-        // Empty stream -> clean EOF.
         let mut empty = IoCursor::new(Vec::<u8>::new());
         let mut out = Vec::new();
         serve(&mut empty, &mut out, &mut callee).unwrap();
         assert!(out.is_empty());
 
-        // Framed bad version + framed unknown op + framed invalid PID + valid GetState.
-        let mut bad_ver = Request {
-            seq: 10,
-            pid: 1,
-            kind: RequestKind::GetState,
-        }
-        .encode()
-        .unwrap();
+        let mut bad_ver = req(10, 1, Rk::GetState).encode().unwrap();
         bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
-
-        let mut bad_op = Request {
-            seq: 11,
-            pid: 1,
-            kind: RequestKind::GetState,
-        }
-        .encode()
-        .unwrap();
+        let mut bad_op = req(11, 1, Rk::GetState).encode().unwrap();
         bad_op[7] = 99;
-
-        let mut bad_pid = Request {
-            seq: 12,
-            pid: 1,
-            kind: RequestKind::GetState,
-        }
-        .encode()
-        .unwrap();
+        let mut bad_pid = req(12, 1, Rk::GetState).encode().unwrap();
         bad_pid[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 4].copy_from_slice(&0i32.to_le_bytes());
-
-        let good_req = Request {
-            seq: 13,
-            pid: 1,
-            kind: RequestKind::GetState,
-        }
-        .encode()
-        .unwrap();
+        let good_req = req(13, 1, Rk::GetState).encode().unwrap();
 
         let mut stream = Vec::new();
-        stream.extend_from_slice(&bad_ver);
-        stream.extend_from_slice(&bad_op);
-        stream.extend_from_slice(&bad_pid);
-        stream.extend_from_slice(&good_req);
+        for f in [&bad_ver, &bad_op, &bad_pid, &good_req] {
+            stream.extend_from_slice(f);
+        }
 
-        let mut reader = IoCursor::new(stream);
         let mut writer = Vec::new();
-        serve(&mut reader, &mut writer, &mut callee).unwrap();
-
+        serve(&mut IoCursor::new(stream), &mut writer, &mut callee).unwrap();
         let responses = read_all_responses(&writer);
         assert_eq!(responses.len(), 4);
-        assert_eq!(responses[0].seq, 10);
-        assert_eq!(responses[0].status(), ResponseStatus::UnsupportedVersion);
-        assert_eq!(responses[1].seq, 11);
-        assert_eq!(responses[1].status(), ResponseStatus::UnsupportedOp);
-        assert_eq!(responses[2].seq, 12);
-        assert_eq!(responses[2].status(), ResponseStatus::MalformedRequest);
+        assert_eq!(
+            (responses[0].seq, responses[0].status()),
+            (10, ResponseStatus::UnsupportedVersion)
+        );
+        assert_eq!(
+            (responses[1].seq, responses[1].status()),
+            (11, ResponseStatus::UnsupportedOp)
+        );
+        assert_eq!(
+            (responses[2].seq, responses[2].status()),
+            (12, ResponseStatus::MalformedRequest)
+        );
         assert_eq!(
             responses[3],
-            Response {
-                seq: 13,
-                op: Some(CheckpointOp::GetState),
-                body: ResponseBody::State(CuCheckpointState::Running),
-            }
+            resp(13, Some(Op::GetState), Rb::State(St::Running))
         );
 
-        // Broken framing (bad magic) followed by a valid request -> responds MalformedRequest
-        // and stops without processing the following request.
         let mut broken = b"NOPE".repeat(5).to_vec();
         broken.extend_from_slice(&good_req);
-        let mut reader = IoCursor::new(broken);
         let mut writer = Vec::new();
-        let err = serve(&mut reader, &mut writer, &mut callee).unwrap_err();
+        let err = serve(&mut IoCursor::new(broken), &mut writer, &mut callee).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let responses = read_all_responses(&writer);
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].status(), ResponseStatus::MalformedRequest);
+    }
+
+    #[test]
+    fn serve_handles_mid_header_eof_mid_payload_eof_and_payload_io_error() {
+        let mut callee = DummyCallee { state: St::Running };
+        let valid = req(7, 42, Rk::Lock { timeout_ms: 100 }).encode().unwrap();
+
+        let mut writer = Vec::new();
+        let err = serve(
+            &mut IoCursor::new(valid[..8].to_vec()),
+            &mut writer,
+            &mut callee,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let responses = read_all_responses(&writer);
+        assert_eq!(responses.len(), 1);
+        assert_eq!((responses[0].seq, responses[0].op), (0, None));
+        assert!(matches!(
+            &responses[0].body,
+            Rb::MalformedRequest { detail } if detail.contains("truncated request header")
+        ));
+
+        let mut writer = Vec::new();
+        let err = serve(
+            &mut IoCursor::new(valid[..FRAME_HEADER_LEN + 3].to_vec()),
+            &mut writer,
+            &mut callee,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let responses = read_all_responses(&writer);
+        assert_eq!(responses.len(), 1);
+        assert_eq!((responses[0].seq, responses[0].op), (7, Some(Op::Lock)));
+        assert!(matches!(
+            &responses[0].body,
+            Rb::MalformedRequest { detail } if detail.contains("truncated request payload")
+        ));
+
+        struct FailAfterHeader(Vec<u8>, usize);
+        impl Read for FailAfterHeader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.1 < self.0.len() {
+                    let n = (self.0.len() - self.1).min(buf.len());
+                    buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+                    self.1 += n;
+                    return Ok(n);
+                }
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer reset"))
+            }
+        }
+        let mut reader = FailAfterHeader(valid[..FRAME_HEADER_LEN].to_vec(), 0);
+        let mut writer = Vec::new();
+        let err = serve(&mut reader, &mut writer, &mut callee).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        let responses = read_all_responses(&writer);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].seq, 7);
+        assert!(matches!(
+            &responses[0].body,
+            Rb::MalformedRequest { detail }
+                if !detail.contains("truncated") && detail.contains("peer reset")
+        ));
     }
 }

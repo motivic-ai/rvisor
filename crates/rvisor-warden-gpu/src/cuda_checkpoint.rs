@@ -600,8 +600,8 @@ mod remote {
     use std::time::{Duration, Instant};
 
     use rvisor_warden_gpuio::checkpoint_caller::{
-        FRAME_HEADER_LEN, FrameHeader, MAX_FRAME_LEN, MAX_UUID_PAIRS, MessageKind, Request,
-        RequestKind, Response, ResponseBody,
+        FRAME_HEADER_LEN, FrameHeader, MAX_FRAME_LEN, MessageKind, Request, RequestKind, Response,
+        ResponseBody,
     };
     use rvisor_warden_gpuio::cuda_checkpoint::{
         CUDA_ERROR_ILLEGAL_STATE, CUDA_ERROR_NOT_READY, CUDA_ERROR_OUT_OF_MEMORY,
@@ -700,6 +700,7 @@ mod remote {
 
     impl CheckpointChannel for UnixStream {
         fn round_trip(&mut self, request: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
+            self.set_nonblocking(false)?;
             write_all_with_deadline(self, request, deadline)?;
 
             let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
@@ -825,67 +826,11 @@ mod remote {
         }
     }
 
-    fn format_cuda_error(code: i32, detail: &str) -> String {
+    fn format_detail(prefix: &str, detail: &str) -> String {
         if detail.is_empty() {
-            format!("remote CUDA error {code}")
+            prefix.into()
         } else {
-            format!("remote CUDA error {code}: {detail}")
-        }
-    }
-
-    fn format_not_supported(detail: &str) -> String {
-        if detail.is_empty() {
-            "remote CUDA checkpoint API not supported".into()
-        } else {
-            format!("remote CUDA checkpoint API not supported: {detail}")
-        }
-    }
-
-    fn map_remote_error(
-        tgid: u32,
-        body: ResponseBody,
-        expected_state: &'static str,
-        is_lock: bool,
-    ) -> CudaDriverError {
-        match body {
-            ResponseBody::LockTimeout { .. } if is_lock => CudaDriverError::LockTimeout { tgid },
-            ResponseBody::LockTimeout { detail } => {
-                make_error(tgid, false, format!("unexpected lock timeout: {detail}"))
-            }
-            ResponseBody::NotSupported { detail } => {
-                make_error(tgid, is_lock, format_not_supported(&detail))
-            }
-            ResponseBody::CudaError { code, .. }
-                if is_lock && (code == CUDA_ERROR_NOT_READY || code == CUDA_ERROR_TIMEOUT) =>
-            {
-                CudaDriverError::LockTimeout { tgid }
-            }
-            ResponseBody::CudaError {
-                code: CUDA_ERROR_ILLEGAL_STATE,
-                ..
-            } => CudaDriverError::InvalidState {
-                tgid,
-                expected: expected_state,
-            },
-            ResponseBody::CudaError {
-                code: CUDA_ERROR_OUT_OF_MEMORY,
-                ..
-            } => make_error(
-                tgid,
-                is_lock,
-                "CUDA checkpoint out of memory (driver did not report byte counts)".into(),
-            ),
-            ResponseBody::CudaError { code, detail } => {
-                make_error(tgid, is_lock, format_cuda_error(code, &detail))
-            }
-            ResponseBody::MalformedRequest { detail }
-            | ResponseBody::UnsupportedVersion { detail }
-            | ResponseBody::UnsupportedOp { detail } => {
-                make_error(tgid, is_lock, format!("remote protocol error: {detail}"))
-            }
-            ResponseBody::Ack | ResponseBody::State(_) | ResponseBody::RestoreThreadId(_) => {
-                make_error(tgid, is_lock, "unexpected response body for op".into())
-            }
+            format!("{prefix}: {detail}")
         }
     }
 
@@ -898,13 +843,23 @@ mod remote {
     impl<C: CheckpointChannel> RemoteCudaCheckpointDriver<C> {
         /// Query the current [`CuCheckpointState`] of CUDA process `tgid` on the callee.
         pub fn get_state(&self, tgid: u32) -> Result<CuCheckpointState, CudaDriverError> {
-            match self.call(tgid, RequestKind::GetState, self.timeouts.get_state, false)? {
+            match self.call(
+                tgid,
+                RequestKind::GetState,
+                self.timeouts.get_state,
+                "running",
+                false,
+            )? {
                 ResponseBody::State(state) => Ok(state),
-                other => Err(map_remote_error(tgid, other, "running", false)),
+                _ => Err(make_error(tgid, false, "unexpected response body".into())),
             }
         }
 
-        fn check_not_poisoned(&self, tgid: u32, is_lock: bool) -> Result<(), CudaDriverError> {
+        fn lock_live(
+            &self,
+            tgid: u32,
+            is_lock: bool,
+        ) -> Result<std::sync::MutexGuard<'_, RemoteDriverState<C>>, CudaDriverError> {
             let guard = self.state.lock().map_err(|_| {
                 make_error(
                     tgid,
@@ -919,7 +874,21 @@ mod remote {
                     format!("remote checkpoint channel poisoned: {reason}"),
                 ));
             }
-            Ok(())
+            Ok(guard)
+        }
+
+        fn call_ack(
+            &self,
+            tgid: u32,
+            kind: RequestKind,
+            budget: Duration,
+            expected_state: &'static str,
+            is_lock: bool,
+        ) -> Result<(), CudaDriverError> {
+            match self.call(tgid, kind, budget, expected_state, is_lock)? {
+                ResponseBody::Ack => Ok(()),
+                _ => Err(make_error(tgid, is_lock, "unexpected response body".into())),
+            }
         }
 
         fn call(
@@ -927,97 +896,118 @@ mod remote {
             tgid: u32,
             kind: RequestKind,
             budget: Duration,
+            expected_state: &'static str,
             is_lock: bool,
         ) -> Result<ResponseBody, CudaDriverError> {
-            let mut guard = self.state.lock().map_err(|_| {
-                make_error(
-                    tgid,
-                    is_lock,
-                    "remote checkpoint driver mutex poisoned".into(),
-                )
-            })?;
-            if let Some(reason) = &guard.poisoned {
-                return Err(make_error(
-                    tgid,
-                    is_lock,
-                    format!("remote checkpoint channel poisoned: {reason}"),
-                ));
-            }
+            let mut guard = self.lock_live(tgid, is_lock)?;
+            let poison = |state: &mut RemoteDriverState<C>, msg: String| {
+                state.poisoned = Some(msg.clone());
+                make_error(tgid, is_lock, msg)
+            };
 
             let pid =
                 tgid_to_pid(tgid).map_err(|err| make_error(tgid, is_lock, err.to_string()))?;
             let expected_op = kind.op();
             let seq = guard.next_seq;
-            let req = Request { seq, pid, kind };
-            let req_bytes = req
+            let req_bytes = Request { seq, pid, kind }
                 .encode()
                 .map_err(|err| make_error(tgid, is_lock, err.to_string()))?;
             guard.next_seq = seq.wrapping_add(1);
 
             let deadline = deadline_from(budget);
-            let resp_bytes = match guard.channel.round_trip(&req_bytes, deadline) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let msg = format!("checkpoint channel I/O error: {err}");
-                    guard.poisoned = Some(msg.clone());
-                    return Err(make_error(tgid, is_lock, msg));
-                }
-            };
+            let resp_bytes = guard
+                .channel
+                .round_trip(&req_bytes, deadline)
+                .map_err(|err| {
+                    poison(&mut guard, format!("checkpoint channel I/O error: {err}"))
+                })?;
 
             if Instant::now() > deadline {
-                let msg = "checkpoint response arrived past deadline".to_owned();
-                guard.poisoned = Some(msg.clone());
-                return Err(make_error(tgid, is_lock, msg));
+                return Err(poison(
+                    &mut guard,
+                    "checkpoint response arrived past deadline".into(),
+                ));
             }
-
             if resp_bytes.len() > MAX_FRAME_LEN {
-                let msg = format!(
-                    "checkpoint response length {} exceeds max {MAX_FRAME_LEN}",
-                    resp_bytes.len()
-                );
-                guard.poisoned = Some(msg.clone());
-                return Err(make_error(tgid, is_lock, msg));
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response length {} exceeds max {MAX_FRAME_LEN}",
+                        resp_bytes.len()
+                    ),
+                ));
             }
-
-            let resp = match Response::decode(&resp_bytes) {
-                Ok(r) => r,
-                Err(err) => {
-                    let msg = format!("malformed checkpoint response: {err}");
-                    guard.poisoned = Some(msg.clone());
-                    return Err(make_error(tgid, is_lock, msg));
-                }
-            };
-
+            let resp = Response::decode(&resp_bytes).map_err(|err| {
+                poison(&mut guard, format!("malformed checkpoint response: {err}"))
+            })?;
             if resp.seq != seq {
-                let msg = format!(
-                    "checkpoint response sequence mismatch: expected {seq}, got {}",
-                    resp.seq
-                );
-                guard.poisoned = Some(msg.clone());
-                return Err(make_error(tgid, is_lock, msg));
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response sequence mismatch: expected {seq}, got {}",
+                        resp.seq
+                    ),
+                ));
+            }
+            if resp.op.is_some_and(|op| op != expected_op) {
+                return Err(poison(
+                    &mut guard,
+                    format!(
+                        "checkpoint response op mismatch: expected {expected_op:?}, got {:?}",
+                        resp.op
+                    ),
+                ));
             }
 
-            if resp.op != Some(expected_op) {
-                let msg = format!(
-                    "checkpoint response op mismatch: expected {expected_op:?}, got {:?}",
-                    resp.op
-                );
-                guard.poisoned = Some(msg.clone());
-                return Err(make_error(tgid, is_lock, msg));
+            match resp.body {
+                ResponseBody::UnsupportedOp { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail("remote unsupported op", &detail),
+                )),
+                ResponseBody::MalformedRequest { detail } => Err(poison(
+                    &mut guard,
+                    format_detail("remote malformed request", &detail),
+                )),
+                ResponseBody::UnsupportedVersion { detail } => Err(poison(
+                    &mut guard,
+                    format_detail("remote unsupported version", &detail),
+                )),
+                ResponseBody::LockTimeout { .. } => Err(CudaDriverError::LockTimeout { tgid }),
+                ResponseBody::NotSupported { detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail("remote CUDA checkpoint API not supported", &detail),
+                )),
+                ResponseBody::CudaError { code, .. }
+                    if is_lock && (code == CUDA_ERROR_NOT_READY || code == CUDA_ERROR_TIMEOUT) =>
+                {
+                    Err(CudaDriverError::LockTimeout { tgid })
+                }
+                ResponseBody::CudaError {
+                    code: CUDA_ERROR_ILLEGAL_STATE,
+                    ..
+                } => Err(CudaDriverError::InvalidState {
+                    tgid,
+                    expected: expected_state,
+                }),
+                ResponseBody::CudaError {
+                    code: CUDA_ERROR_OUT_OF_MEMORY,
+                    ..
+                } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    "CUDA checkpoint out of memory (driver did not report byte counts)".into(),
+                )),
+                ResponseBody::CudaError { code, detail } => Err(make_error(
+                    tgid,
+                    is_lock,
+                    format_detail(&format!("remote CUDA error {code}"), &detail),
+                )),
+                body @ (ResponseBody::Ack
+                | ResponseBody::State(_)
+                | ResponseBody::RestoreThreadId(_)) => Ok(body),
             }
-
-            if matches!(
-                resp.body,
-                ResponseBody::MalformedRequest { .. }
-                    | ResponseBody::UnsupportedVersion { .. }
-                    | ResponseBody::UnsupportedOp { .. }
-            ) {
-                let err = map_remote_error(tgid, resp.body, "running", is_lock);
-                guard.poisoned = Some(err.to_string());
-                return Err(err);
-            }
-
-            Ok(resp.body)
         }
     }
 
@@ -1034,17 +1024,23 @@ mod remote {
                 Duration::from_millis(u64::from(timeout_ms))
                     .saturating_add(self.timeouts.lock_margin)
             };
-            match self.call(tgid, RequestKind::Lock { timeout_ms }, budget, true)? {
-                ResponseBody::Ack => Ok(()),
-                other => Err(map_remote_error(tgid, other, "running", true)),
-            }
+            self.call_ack(
+                tgid,
+                RequestKind::Lock { timeout_ms },
+                budget,
+                "running",
+                true,
+            )
         }
 
         fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
-            match self.call(tgid, RequestKind::Unlock, self.timeouts.unlock, false)? {
-                ResponseBody::Ack => Ok(()),
-                other => Err(map_remote_error(tgid, other, "locked", false)),
-            }
+            self.call_ack(
+                tgid,
+                RequestKind::Unlock,
+                self.timeouts.unlock,
+                "locked",
+                false,
+            )
         }
 
         fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
@@ -1052,10 +1048,11 @@ mod remote {
                 tgid,
                 RequestKind::GetRestoreThreadId,
                 self.timeouts.get_restore_thread_id,
+                "running",
                 false,
             )? {
                 ResponseBody::RestoreThreadId(tid) => Ok(tid),
-                other => Err(map_remote_error(tgid, other, "running", false)),
+                _ => Err(make_error(tgid, false, "unexpected response body".into())),
             }
         }
 
@@ -1066,26 +1063,25 @@ mod remote {
             _process_ctrl: &mut dyn SandboxProcessControl,
             _custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
         ) -> Result<CheckpointArtifact, CudaDriverError> {
-            self.check_not_poisoned(tgid, false)?;
+            drop(self.lock_live(tgid, false)?);
             if mode == CheckpointStorageMode::CustomStorage {
                 return Err(CudaDriverError::StorageError(
                     "R615+ custom storage API not supported by RemoteCudaCheckpointDriver".into(),
                 ));
             }
-            match self.call(
+            self.call_ack(
                 tgid,
                 RequestKind::Checkpoint,
                 self.timeouts.checkpoint,
+                "locked",
                 false,
-            )? {
-                ResponseBody::Ack => Ok(CheckpointArtifact {
-                    tgid,
-                    opaque_driver_bytes: Vec::new(),
-                    guest_ram_bytes: 0,
-                    custom_extents: Vec::new(),
-                }),
-                other => Err(map_remote_error(tgid, other, "locked", false)),
-            }
+            )?;
+            Ok(CheckpointArtifact {
+                tgid,
+                opaque_driver_bytes: Vec::new(),
+                guest_ram_bytes: 0,
+                custom_extents: Vec::new(),
+            })
         }
 
         fn restore_process<'s>(
@@ -1096,7 +1092,7 @@ mod remote {
             _process_ctrl: &mut dyn SandboxProcessControl,
             _custom_sink: Option<&(dyn CustomStorageSink + 's)>,
         ) -> Result<(), CudaDriverError> {
-            self.check_not_poisoned(tgid, false)?;
+            drop(self.lock_live(tgid, false)?);
             if artifact.tgid != tgid {
                 return Err(CudaDriverError::OperationFailed {
                     tgid,
@@ -1107,24 +1103,13 @@ mod remote {
                 });
             }
             let pairs = remapping_to_uuid_pairs(remapping);
-            if pairs.len() > MAX_UUID_PAIRS {
-                return Err(CudaDriverError::OperationFailed {
-                    tgid,
-                    reason: format!(
-                        "restore UUID pair count {} exceeds wire maximum {MAX_UUID_PAIRS}",
-                        pairs.len()
-                    ),
-                });
-            }
-            match self.call(
+            self.call_ack(
                 tgid,
                 RequestKind::Restore { uuid_pairs: pairs },
                 self.timeouts.restore,
+                "checkpointed",
                 false,
-            )? {
-                ResponseBody::Ack => Ok(()),
-                other => Err(map_remote_error(tgid, other, "checkpointed", false)),
-            }
+            )
         }
     }
 }

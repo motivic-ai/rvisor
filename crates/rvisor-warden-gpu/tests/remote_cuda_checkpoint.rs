@@ -29,7 +29,7 @@ use rvisor_warden_gpu::snapshot::{
 };
 use rvisor_warden_gpuio::checkpoint_caller::{
     CHECKPOINT_CALLER_VERSION, CheckpointOp, FRAME_HEADER_LEN, FrameHeader, MAX_PAYLOAD_LEN,
-    MessageKind, Request, Response, ResponseBody,
+    MessageKind, Request, Response, ResponseBody, ResponseStatus,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -160,25 +160,37 @@ fn callee_binary() -> &'static Path {
 }
 
 fn spawn_scripted_callee(sock_path: &Path, extra_args: &[&str]) -> Reaped {
+    let mut args = vec!["--scripted"];
+    args.extend_from_slice(extra_args);
+    spawn_callee(sock_path, &args)
+}
+
+fn spawn_callee(sock_path: &Path, args: &[&str]) -> Reaped {
     let mut cmd = Command::new(callee_binary());
     cmd.arg("--socket")
         .arg(sock_path)
-        .arg("--scripted")
-        .args(extra_args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = Reaped(cmd.spawn().expect("spawn cuda_checkpoint_callee"));
     let stdout = child.0.stdout.take().expect("piped stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .expect("read READY line from callee");
-    assert!(
-        n > 0 && line.trim() == "READY",
-        "callee failed to signal READY (got `{line}`)"
-    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let res = BufReader::new(stdout)
+            .read_line(&mut line)
+            .map(|n| (n, line));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok((n, line))) => assert!(
+            n > 0 && line.trim() == "READY",
+            "callee failed to signal READY (got `{line}`)"
+        ),
+        Ok(Err(err)) => panic!("read READY line from callee: {err}"),
+        Err(_) => panic!("timed out waiting for callee READY"),
+    }
     child
 }
 
@@ -728,5 +740,326 @@ fn snapshot_orchestrator_runs_over_remote_driver() {
     assert!(
         recorded.contains(&format!("restore 100 {expected_pair}")),
         "expected `{expected_pair}` in record file, got `{recorded}`"
+    );
+}
+
+#[test]
+fn lock_timeout_on_get_state_poisons_driver() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let handle = thread::spawn(move || {
+        let req = read_one_request(&mut server);
+        // Craft a wire response carrying LockTimeout for GetState (rejected by Response::decode).
+        let detail = b"bogus";
+        let payload_len = (1 + 2 + detail.len()) as u32;
+        let hdr = FrameHeader {
+            version: CHECKPOINT_CALLER_VERSION,
+            msg_kind: MessageKind::Response,
+            raw_op: CheckpointOp::GetState as u8,
+            seq: req.seq,
+            payload_len,
+        }
+        .encode();
+        let mut frame = hdr.to_vec();
+        frame.push(ResponseStatus::LockTimeout as u8);
+        frame.extend_from_slice(&(detail.len() as u16).to_le_bytes());
+        frame.extend_from_slice(detail);
+        let _ = server.write_all(&frame);
+    });
+
+    let driver = RemoteCudaCheckpointDriver::new(client);
+    assert!(matches!(
+        driver.get_state(10),
+        Err(CudaDriverError::OperationFailed { tgid: 10, .. })
+    ));
+    assert!(driver.is_poisoned());
+    assert!(matches!(
+        driver.get_state(10),
+        Err(CudaDriverError::OperationFailed { tgid: 10, ref reason }) if reason.contains("poisoned")
+    ));
+    drop(driver);
+    handle.join().unwrap();
+}
+
+#[test]
+fn protocol_errors_report_detail_and_unsupported_op_does_not_poison() {
+    // UnsupportedOp with op: None names the callee's error and leaves the connection healthy.
+    {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let req1 = read_one_request(&mut server);
+            let err_resp = Response {
+                seq: req1.seq,
+                op: None,
+                body: ResponseBody::UnsupportedOp {
+                    detail: "unsupported op 99".into(),
+                },
+            }
+            .encode()
+            .unwrap();
+            server.write_all(&err_resp).unwrap();
+
+            let req2 = read_one_request(&mut server);
+            let ok_resp = Response {
+                seq: req2.seq,
+                op: Some(CheckpointOp::GetState),
+                body: ResponseBody::State(CuCheckpointState::Running),
+            }
+            .encode()
+            .unwrap();
+            server.write_all(&ok_resp).unwrap();
+        });
+
+        let driver = RemoteCudaCheckpointDriver::new(client);
+        let err = driver.get_state(10).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CudaDriverError::OperationFailed { tgid: 10, reason }
+                    if reason.contains("unsupported op 99") && !reason.contains("op mismatch")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(!driver.is_poisoned());
+        assert_eq!(driver.get_state(10).unwrap(), CuCheckpointState::Running);
+        assert!(!driver.is_poisoned());
+        handle.join().unwrap();
+    }
+
+    // MalformedRequest and UnsupportedVersion with op: None report detail and poison the driver.
+    for (body, expected_detail) in [
+        (
+            ResponseBody::MalformedRequest {
+                detail: "bad payload".into(),
+            },
+            "bad payload",
+        ),
+        (
+            ResponseBody::UnsupportedVersion {
+                detail: "unsupported version 9".into(),
+            },
+            "unsupported version 9",
+        ),
+    ] {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let req = read_one_request(&mut server);
+            let resp = Response {
+                seq: req.seq,
+                op: None,
+                body,
+            }
+            .encode()
+            .unwrap();
+            let _ = server.write_all(&resp);
+        });
+
+        let driver = RemoteCudaCheckpointDriver::new(client);
+        let err = driver.get_state(10).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CudaDriverError::OperationFailed { tgid: 10, reason }
+                    if reason.contains(expected_detail) && !reason.contains("op mismatch")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(driver.is_poisoned());
+        assert!(driver.get_state(10).is_err());
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn nonblocking_unix_stream_round_trips_normally() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        let req = read_one_request(&mut server);
+        thread::sleep(Duration::from_millis(15));
+        let resp = Response {
+            seq: req.seq,
+            op: Some(CheckpointOp::GetState),
+            body: ResponseBody::State(CuCheckpointState::Running),
+        }
+        .encode()
+        .unwrap();
+        server.write_all(&resp).unwrap();
+    });
+
+    let timeouts = RemoteCheckpointTimeouts {
+        get_state: Duration::from_millis(500),
+        ..RemoteCheckpointTimeouts::default()
+    };
+    let driver = RemoteCudaCheckpointDriver::with_timeouts(client, timeouts);
+    assert_eq!(driver.get_state(10).unwrap(), CuCheckpointState::Running);
+    assert!(!driver.is_poisoned());
+    handle.join().unwrap();
+}
+
+#[test]
+fn slowloris_trickle_exceeds_deadline_and_poisons() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let req = read_one_request(&mut server);
+        let resp = Response {
+            seq: req.seq,
+            op: Some(CheckpointOp::GetState),
+            body: ResponseBody::State(CuCheckpointState::Running),
+        }
+        .encode()
+        .unwrap();
+        for b in &resp {
+            if server.write_all(&[*b]).is_err() {
+                break;
+            }
+            if done_rx.recv_timeout(Duration::from_millis(10)).is_ok() {
+                break;
+            }
+        }
+    });
+
+    let timeouts = RemoteCheckpointTimeouts {
+        get_state: Duration::from_millis(60),
+        ..RemoteCheckpointTimeouts::default()
+    };
+    let driver = RemoteCudaCheckpointDriver::with_timeouts(client, timeouts);
+    let t0 = Instant::now();
+    let err = driver.get_state(10).unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(matches!(
+        err,
+        CudaDriverError::OperationFailed { tgid: 10, .. }
+    ));
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(1),
+        "expected trickle deadline around 60ms, got {elapsed:?}"
+    );
+    assert!(driver.is_poisoned());
+
+    let t1 = Instant::now();
+    assert!(driver.get_state(10).is_err());
+    assert!(t1.elapsed() < Duration::from_millis(25));
+
+    let _ = done_tx.send(());
+    drop(driver);
+    handle.join().unwrap();
+}
+
+#[test]
+fn write_timeout_when_peer_never_reads_poisons() {
+    let (mut client, _server) = UnixStream::pair().unwrap();
+    // Fill the socket send buffer completely so the request write blocks until the deadline.
+    client.set_nonblocking(true).unwrap();
+    let chunk = [0xAAu8; 65536];
+    loop {
+        match client.write(&chunk) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("prefill write failed: {e}"),
+        }
+    }
+    loop {
+        match client.write(&[0xAA]) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("prefill tail write failed: {e}"),
+        }
+    }
+    client.set_nonblocking(false).unwrap();
+
+    let timeouts = RemoteCheckpointTimeouts {
+        get_state: Duration::from_millis(60),
+        ..RemoteCheckpointTimeouts::default()
+    };
+    let driver = RemoteCudaCheckpointDriver::with_timeouts(client, timeouts);
+    let t0 = Instant::now();
+    let err = driver.get_state(10).unwrap_err();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            &err,
+            CudaDriverError::OperationFailed { tgid: 10, reason }
+                if reason.contains("write timed out")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(1),
+        "expected write timeout around 60ms, got {elapsed:?}"
+    );
+    assert!(driver.is_poisoned());
+
+    let t1 = Instant::now();
+    assert!(driver.get_state(10).is_err());
+    assert!(t1.elapsed() < Duration::from_millis(25));
+}
+
+#[test]
+fn restore_thread_id_none_over_the_wire() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    let handle = thread::spawn(move || {
+        let req = read_one_request(&mut server);
+        let resp = Response {
+            seq: req.seq,
+            op: Some(CheckpointOp::GetRestoreThreadId),
+            body: ResponseBody::RestoreThreadId(None),
+        }
+        .encode()
+        .unwrap();
+        server.write_all(&resp).unwrap();
+    });
+
+    let driver = RemoteCudaCheckpointDriver::new(client);
+    assert_eq!(driver.get_restore_thread_id(10).unwrap(), None);
+    assert!(!driver.is_poisoned());
+    handle.join().unwrap();
+}
+
+/// Live test gated by `RVISOR_REQUIRE_CUDA_CHECKPOINT=1` and `RVISOR_CUDA_CHECKPOINT_PID=<pid>`:
+/// the callee process issues the calls through the real `libcuda.so.1`.
+#[test]
+fn live_real_callee_roundtrip() {
+    if std::env::var_os("RVISOR_REQUIRE_CUDA_CHECKPOINT").is_none_or(|v| v != "1") {
+        println!("skipping live_real_callee_roundtrip (RVISOR_REQUIRE_CUDA_CHECKPOINT != 1)");
+        return;
+    }
+    let pid: u32 = std::env::var("RVISOR_CUDA_CHECKPOINT_PID")
+        .expect("RVISOR_REQUIRE_CUDA_CHECKPOINT=1 requires RVISOR_CUDA_CHECKPOINT_PID")
+        .trim()
+        .parse()
+        .expect("RVISOR_CUDA_CHECKPOINT_PID must be a valid u32");
+
+    let tmp = UniqueTempDir::new("remote-ckpt-live");
+    let sock = tmp.path.join("callee.sock");
+    let _child = spawn_callee(&sock, &[]);
+    let stream = UnixStream::connect(&sock).expect("connect to callee socket");
+    let mut driver = RemoteCudaCheckpointDriver::new(stream);
+    let mut ctrl = DummyProcessControl;
+
+    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Running);
+    let pause = Instant::now();
+    driver.lock_process(pid, Duration::from_secs(10)).unwrap();
+    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Locked);
+    let restore_tid = driver.get_restore_thread_id(pid).unwrap();
+    let artifact = driver
+        .checkpoint_process(pid, CheckpointStorageMode::GuestRam, &mut ctrl, None)
+        .unwrap();
+    assert_eq!(
+        driver.get_state(pid).unwrap(),
+        CuCheckpointState::Checkpointed
+    );
+    driver
+        .restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None)
+        .unwrap();
+    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Locked);
+    driver.unlock_process(pid).unwrap();
+    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Running);
+    assert!(!driver.is_poisoned());
+    println!(
+        "live remote cycle on pid {pid}: lock->unlock {:.2} ms, restore thread {restore_tid:?}",
+        pause.elapsed().as_secs_f64() * 1000.0
     );
 }
