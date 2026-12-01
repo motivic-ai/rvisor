@@ -397,12 +397,17 @@ impl SnapshotManifest {
         }
 
         let has_image = self.fs_roots.iter().any(|r| r.fs_kind == RVIM_FS_KIND);
+        if has_image && self.format_version <= LAST_VERSION_WITHOUT_IMAGE_FILES {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "an {RVIM_FS_KIND} root needs manifest version {} or later, got {}",
+                LAST_VERSION_WITHOUT_IMAGE_FILES + 1,
+                self.format_version
+            )));
+        }
         for vma in self.memory_spaces.iter().flat_map(|s| &s.vmas) {
             if let Some(oid) = vma.file_object_id
                 && crate::extent_tree::is_image_file(oid)
-                && (self.format_version <= LAST_VERSION_WITHOUT_IMAGE_FILES
-                    || !has_image
-                    || crate::extent_tree::image_file_inode(oid).is_none())
+                && (!has_image || crate::extent_tree::image_file_inode(oid).is_none())
             {
                 return Err(SnapshotError::InvalidManifest(
                     "invalid image inode reference or missing image root".into(),
