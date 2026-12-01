@@ -67,7 +67,7 @@ pub(crate) fn spawn_tunnel_watcher(
     thread::Builder::new()
         .name("rvisor-api-tunnel-watcher".to_owned())
         .spawn(move || {
-            let mut cursor: Option<JobId> = None;
+            let mut pending: Vec<JobId> = Vec::new();
             loop {
                 let (lock, cv) = &*wake;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -82,43 +82,36 @@ pub(crate) fn spawn_tunnel_watcher(
                 }
                 drop(guard);
 
-                reconcile_tunnels_once(&state, budget, &mut cursor);
+                reconcile_tunnels_once(&state, budget, &mut pending);
             }
         })
 }
 
-/// Run one bounded round-robin reconciliation pass over jobs that own tunnel routes without
-/// holding the directory lock across `query_job`. After a transport error from one shard,
-/// remaining jobs on that shard are skipped for the rest of the round.
-pub(crate) fn reconcile_tunnels_once(state: &ApiState, budget: usize, cursor: &mut Option<JobId>) {
-    let jobs = state.ingress.tunnel_owner_jobs();
-    if jobs.is_empty() {
-        *cursor = None;
-        state.tunnel_watch_rounds.fetch_add(1, Ordering::Release);
-        return;
+/// Run one bounded reconciliation round without holding the directory lock across `query_job`.
+///
+/// `pending` holds the jobs of the current sweep not yet examined. When it is empty a new sweep
+/// starts from every job that owns a tunnel now, so a job present at the start of a sweep is
+/// examined before any job is examined twice, whatever is created or removed meanwhile. After a
+/// transport error from one shard, that shard's remaining jobs are skipped for the round and
+/// examined again in the next sweep.
+pub(crate) fn reconcile_tunnels_once(state: &ApiState, budget: usize, pending: &mut Vec<JobId>) {
+    if pending.is_empty() {
+        *pending = state.ingress.tunnel_owner_jobs();
+        pending.reverse();
     }
-
-    let start = match *cursor {
-        None => 0,
-        Some(prev) => jobs.partition_point(|&id| id <= prev) % jobs.len(),
-    };
-    let limit = budget.max(1);
     let mut examined = 0usize;
     let mut failed_shards: HashSet<ShardId> = HashSet::new();
-
-    for offset in 0..jobs.len() {
-        if examined >= limit {
-            break;
-        }
+    while examined < budget.max(1) {
         if state.stop.load(Ordering::Acquire) {
             return;
         }
-        let job_id = jobs[(start + offset) % jobs.len()];
+        let Some(job_id) = pending.pop() else {
+            break;
+        };
         if failed_shards.contains(&job_id.shard) {
             continue;
         }
         examined += 1;
-        *cursor = Some(job_id);
         let Ok(status) = state.backend.query_job(job_id) else {
             failed_shards.insert(job_id.shard);
             continue;

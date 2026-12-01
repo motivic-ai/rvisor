@@ -173,11 +173,16 @@ struct StoredToken {
     metadata: ServiceTokenMetadata,
     salt: [u8; 16],
     hash: [u8; 32],
+    /// Set by [`ServiceTokenStore::set_derived_service_token`]: bounded by what derives it,
+    /// not counted against [`MAX_SERVICE_TOKENS_PER_TENANT`].
+    derived: bool,
 }
 
 #[derive(Default)]
 struct TenantTokens {
     ids: HashSet<String>,
+    /// How many of `ids` are derived tokens.
+    derived: usize,
     /// Store-wide sequence number of this tenant's last change; never repeats while non-empty.
     version: u64,
 }
@@ -193,7 +198,9 @@ impl StoreInner {
     fn insert(&mut self, token_id: String, stored: StoredToken) {
         self.seq += 1;
         let t = self.tenants.entry(stored.metadata.tenant_id).or_default();
-        t.ids.insert(token_id.clone());
+        if t.ids.insert(token_id.clone()) && stored.derived {
+            t.derived += 1;
+        }
         t.version = self.seq;
         self.tokens.insert(token_id, stored);
     }
@@ -205,7 +212,9 @@ impl StoreInner {
         self.seq += 1;
         let tid = stored.metadata.tenant_id;
         if let Some(t) = self.tenants.get_mut(&tid) {
-            t.ids.remove(token_id);
+            if t.ids.remove(token_id) && stored.derived {
+                t.derived -= 1;
+            }
             t.version = self.seq;
             if t.ids.is_empty() {
                 self.tenants.remove(&tid);
@@ -280,10 +289,14 @@ impl ServiceTokenStore {
             metadata: metadata.clone(),
             salt,
             hash: service_token_hash(&salt, &token),
+            derived: false,
         };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let count = guard.tenants.get(&tenant_id).map_or(0, |t| t.ids.len());
+        let count = guard
+            .tenants
+            .get(&tenant_id)
+            .map_or(0, |t| t.ids.len() - t.derived);
         if count >= MAX_SERVICE_TOKENS_PER_TENANT {
             return Err(ServiceAuthError::TooManyTokens(tenant_id));
         }
@@ -327,7 +340,8 @@ impl ServiceTokenStore {
     }
 
     /// Atomically replace every token scoped to `service_id` for `tenant_id` with one
-    /// caller-derived token (storing only a fresh random salt and its salted SHA-256).
+    /// caller-derived token (storing only a fresh random salt and its salted SHA-256). The
+    /// caller bounds how many it derives; they do not use the tenant's issued-token limit.
     pub(crate) fn set_derived_service_token(
         &self,
         tenant_id: TenantId,
@@ -361,6 +375,7 @@ impl ServiceTokenStore {
             metadata,
             salt,
             hash: service_token_hash(&salt, token),
+            derived: true,
         };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -371,10 +386,6 @@ impl ServiceTokenStore {
             )
             .map(|t| t.metadata.token_id.clone())
             .collect();
-        let count = guard.tenants.get(&tenant_id).map_or(0, |t| t.ids.len());
-        if count.saturating_sub(doomed.len()) >= MAX_SERVICE_TOKENS_PER_TENANT {
-            return Err(ServiceAuthError::TooManyTokens(tenant_id));
-        }
         if guard.tokens.contains_key(token_id) && !doomed.iter().any(|id| id == token_id) {
             return Err(ServiceAuthError::RngFailed(
                 "service token id collision".to_owned(),
@@ -991,6 +1002,22 @@ mod tests {
         let last = last.unwrap();
         assert!(store.revoke(7, &ServiceTokenScope::Workspace, &last.metadata.token_id));
         assert!(store.issue(7, ServiceTokenScope::Workspace, "").is_ok());
+
+        // Derived tokens neither need room under the limit nor take any.
+        let derived = format_service_token("tn_a_1", &"ab".repeat(32));
+        store
+            .set_derived_service_token(7, "tunnel-a", "tn_a_1", &derived, "tunnel")
+            .unwrap();
+        assert!(store.verify(7, "tunnel-a", &derived).is_some());
+        assert_eq!(
+            store.issue(7, ServiceTokenScope::Workspace, ""),
+            Err(ServiceAuthError::TooManyTokens(7))
+        );
+        assert_eq!(store.revoke_service(7, "tunnel-a"), 1);
+        assert_eq!(
+            store.issue(7, ServiceTokenScope::Workspace, ""),
+            Err(ServiceAuthError::TooManyTokens(7))
+        );
     }
 
     #[test]

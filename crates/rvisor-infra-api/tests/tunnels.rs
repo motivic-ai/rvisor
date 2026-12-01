@@ -1076,6 +1076,13 @@ fn tunnel_rotate_idempotency_errors_and_verification() {
             extract_json_str(&bad.body, "error").as_deref(),
             Some("tunnel_generation_conflict")
         );
+        assert_eq!(
+            extract_json_str(&bad.body, "tunnel_id").as_deref(),
+            Some(tid.as_str()),
+            "{}",
+            bad.body
+        );
+        assert_eq!(extract_json_u64(&bad.body, "generation"), Some(3));
     }
 
     // Stale tunnel_id -> 404 not_found.
@@ -1123,6 +1130,70 @@ fn tunnel_rotate_idempotency_errors_and_verification() {
         extract_json_str(&pub_rot.body, "error").as_deref(),
         Some("tunnel_not_token_auth")
     );
+
+    c.api.shutdown();
+}
+
+#[test]
+fn tunnel_rotate_on_exited_sandbox_and_delete_with_empty_id_are_refused() {
+    // A long interval keeps the watcher from removing the exited sandbox's tunnel first.
+    let mut c = start_test_api_with_interval(Duration::from_secs(60));
+    let addr = c.api.local_addr();
+    let (id_str, job_id) = create_sandbox(addr, &c.auth_a1, 0x19);
+    place_job(&c.log, job_id, 1, 1);
+    let json = [
+        ("Authorization", c.auth_a1.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let put = http_send(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080"),
+        &json,
+        "{}",
+    );
+    assert_eq!(put.status, 201, "{}", put.body);
+    let tid = extract_json_str(&put.body, "tunnel_id").unwrap();
+
+    // An empty `tunnel_id` is refused, not read as "whatever is on the port".
+    let del = http_send(
+        addr,
+        "DELETE",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080?tunnel_id="),
+        &json,
+        "",
+    );
+    assert_eq!(del.status, 400, "{}", del.body);
+    assert_eq!(
+        extract_json_str(&del.body, "error").as_deref(),
+        Some("invalid_request")
+    );
+    let get = http_send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{id_str}/tunnels/8080"),
+        &[("Authorization", c.auth_a1.as_str())],
+        "",
+    );
+    assert_eq!(get.status, 200, "{}", get.body);
+    assert_eq!(get.body, put.body);
+
+    // Gone for good: rotating the live tunnel is `not_running`, a stale id is `not_found`.
+    exit_job(&c.log, job_id, 1, 1, ExitReason::Exited);
+    for (tunnel_id, status, error) in [
+        (tid.as_str(), 409, "not_running"),
+        ("00000000000000000000000000000000", 404, "not_found"),
+    ] {
+        let rot = http_send(
+            addr,
+            "POST",
+            &format!("/v1/sandboxes/{id_str}/tunnels/8080/rotate"),
+            &json,
+            &format!(r#"{{"tunnel_id":"{tunnel_id}","from_generation":1}}"#),
+        );
+        assert_eq!(rot.status, status, "{}", rot.body);
+        assert_eq!(extract_json_str(&rot.body, "error").as_deref(), Some(error));
+    }
 
     c.api.shutdown();
 }
