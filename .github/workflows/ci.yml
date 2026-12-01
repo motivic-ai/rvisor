@@ -15,6 +15,10 @@ on:
         description: Run both Linux jobs on single-use Modal VMs
         type: boolean
         default: true
+      main_steps:
+        description: Include main-push doc tests and release scoreboards
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -30,10 +34,11 @@ env:
 jobs:
   linux:
     name: Linux (${{ matrix.arch }})
-    # A per-attempt label binds each one-job runner to this CI matrix entry.
+    # The supervisor verifies the runner and job IDs before releasing repository steps.
     runs-on: >-
-      ${{ (vars.RVISOR_CI_PROVIDER == 'modal' || inputs.modal == true ||
-           contains(github.event.pull_request.labels.*.name, 'ci:modal')) &&
+      ${{ ((github.event_name == 'workflow_dispatch' && inputs.modal) ||
+           (github.event_name != 'workflow_dispatch' && (vars.RVISOR_CI_PROVIDER == 'modal' ||
+           contains(github.event.pull_request.labels.*.name, 'ci:modal')))) &&
           format('rvisor-modal-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.arch) ||
           matrix.runner }}
     timeout-minutes: 30
@@ -206,12 +211,12 @@ jobs:
           cargo nextest run --no-tests=pass --test-threads ${RVISOR_TEST_THREADS:-${{ matrix.nextest_threads }}} --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
 
       - name: Run doc tests (main pushes only)
-        if: github.ref == 'refs/heads/main' && steps.plan.outputs.tests != 'none'
+        if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.tests != 'none'
         timeout-minutes: 10
         run: cargo test --doc ${{ steps.plan.outputs.tests }}
 
       - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
-        if: github.ref == 'refs/heads/main' && steps.plan.outputs.stack != 'false'
+        if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
 
       - name: Build local stack binaries once (debug profile)
@@ -308,7 +313,7 @@ jobs:
           cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass --run-ignored all -E 'package(rvisor-conformance) & binary(acceptance_i1)'
 
       - name: Run 3-column runtime scoreboard with live rvisor-warden (main pushes only; avoids --release rebuild on PRs/queue)
-        if: github.ref == 'refs/heads/main' && steps.plan.outputs.warden != 'false'
+        if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.warden != 'false'
         timeout-minutes: 5
         run: |
           set -euo pipefail

@@ -1,0 +1,80 @@
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location("rvisor_ci_runners", Path(__file__).parents[1] / "modal/runners.py")
+runners = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, {"modal": Mock()}):
+    spec.loader.exec_module(runners)
+
+
+class ModalPilot(unittest.TestCase):
+    def setUp(self):
+        self.run = {"id": 11, "run_attempt": 2, "workflow_id": 9, "status": "queued", "event": "pull_request",
+                    "head_sha": "current", "pull_requests": [{"number": 7}]}
+        self.pr = {"head": {"sha": "current"}, "base": {"repo": {"full_name": "org/repo"}},
+                   "state": "open", "labels": []}
+        self.jobs = [{"id": 81, "name": "Linux (arm64)", "status": "queued", "labels": ["rvisor-modal-11-2-arm64"]}]
+        self.routes = {
+            "repos/org/repo/actions/runs/11": self.run,
+            "repos/org/repo/actions/variables/RVISOR_CI_PROVIDER": None,
+            "repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100": {"jobs": self.jobs, "total_count": 1},
+            "repos/org/repo/pulls/7": self.pr,
+        }
+
+    def select(self):
+        with patch.object(runners, "gh", side_effect=lambda path, **kw: self.routes[path]):
+            return [j["id"] for j, _, _ in runners.queued("org/repo", 11, 9)[0]]
+
+    def test_forged_labels_do_not_opt_in_a_fork(self):
+        self.assertEqual(self.select(), [])
+
+    def test_only_the_current_labeled_pr_head_can_start_the_job(self):
+        self.pr["labels"] = [{"name": "ci:modal"}]
+        self.assertEqual(self.select(), [81])
+        self.pr["head"]["sha"] = "different"
+        self.assertEqual(self.select(), [])
+
+    def test_ambiguous_matrix_selector_is_refused(self):
+        self.pr["labels"] = [{"name": "ci:modal"}]
+        self.jobs.append(dict(self.jobs[0], name="different", id=82))
+        self.assertEqual(self.select(), [])
+
+    def test_default_provider_allows_normal_prs_but_only_main_pushes(self):
+        self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value": "modal"}
+        self.assertEqual(self.select(), [81])
+        self.run.update(event="push", head_branch="unrelated")
+        self.assertEqual(self.select(), [])
+        self.run["head_branch"] = "main"
+        self.assertEqual(self.select(), [81])
+
+    def test_a_transient_observation_error_does_not_kill_a_build(self):
+        sandbox = Mock()
+        sandbox.poll.return_value = None
+        sandbox.exec.return_value.wait.return_value = 0
+        api = Mock(side_effect=[
+            {"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "one-use"},
+            runners.GitHubUnavailable("temporary"), {"status": "in_progress", "runner_id": 22},
+            {"status": "completed", "runner_id": 22}, None,
+        ])
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox), patch("time.sleep"):
+            runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned")
+        sandbox.terminate.assert_called_once()
+        self.assertEqual(api.call_args.args[0], "repos/org/repo/actions/runners/22")
+
+    def test_unexpected_job_assignment_cannot_release_the_vm(self):
+        sandbox = Mock()
+        sandbox.poll.return_value = None
+        api = Mock(side_effect=[
+            {"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "one-use"},
+            {"status": "in_progress", "runner_id": 23}, None,
+        ])
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox), \
+             patch("time.monotonic", side_effect=[0, 151]):
+            with self.assertRaisesRegex(RuntimeError, "did not receive"):
+                runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        sandbox.exec.assert_not_called()
+        sandbox.terminate.assert_called_once()

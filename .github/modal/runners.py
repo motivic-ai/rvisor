@@ -15,17 +15,14 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from urllib.parse import urlencode
 
 import modal
 
 HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
-RUNNER = """set -eu
-IFS= read -r -t 120 jit
-cd /home/runner/actions
-exec sudo -Hu runner env PATH="/home/runner/.cargo/bin:$PATH" \
-    bash -c 'umask 022; exec ./run.sh --jitconfig "$1"' bash "$jit"
-"""
+class GitHubUnavailable(RuntimeError):
+    """A transport, rate-limit or server failure that can be retried."""
 
 
 def gh(path, payload=None, method=None, *, missing_ok=False):
@@ -34,12 +31,19 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
         command.extend(["--method", method])
     if payload is not None:
         command.extend(["--input", "-"])
-    result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                            text=True, capture_output=True, timeout=45)
+    try:
+        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                                text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubUnavailable(f"GitHub timed out on {path}") from exc
     if result.returncode:
         if missing_ok and "HTTP 404" in result.stderr:
             return None
-        raise RuntimeError(f"GitHub API {path}: {result.stderr.strip()}")
+        error = result.stderr.strip()
+        status = re.search(r"HTTP (\d{3})", error)
+        if not status or int(status[1]) in (408, 429) or int(status[1]) >= 500 or "rate limit" in error.lower():
+            raise GitHubUnavailable(f"GitHub API {path}: {error}")
+        raise RuntimeError(f"GitHub API {path}: {error}")
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
@@ -84,7 +88,7 @@ def provision(repo, app, images, job, arch, label):
     # Neither the local GitHub token nor the Modal profile is in its environment.
     name = f"rvisor-modal-{job['id']}"
     try:
-        sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", RUNNER, name=name)
+        sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
     except modal.exception.AlreadyExistsError:
         # A previous supervisor may have delivered the JIT config just before restarting.
         return
@@ -103,17 +107,26 @@ def provision(repo, app, images, job, arch, label):
         runner_id = config["runner"]["id"]
         send(sb.stdin, config["encoded_jit_config"] + "\n")
         print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
-        # GitHub reports the CI result separately. Bound the idle wait if a queued job is cancelled.
-        start = time.monotonic()
+        started = time.monotonic()
+        assigned = False
         while sb.poll() is None:
-            if time.monotonic() - start > 60:
+            try:
                 current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-                if current["status"] == "completed":
-                    break
-                if current["status"] == "queued" and time.monotonic() - start > 300:
-                    raise RuntimeError(f"runner did not pick up job {job['id']}")
-            time.sleep(10)
-        if gh(f"repos/{repo}/actions/jobs/{job['id']}")["status"] == "queued":
+            except GitHubUnavailable as error:
+                print(error, flush=True)
+                time.sleep(10)
+                continue
+            if current["status"] == "completed":
+                break
+            if not assigned:
+                if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
+                        raise RuntimeError(f"could not release job {job['id']}")
+                    assigned = True
+                elif time.monotonic() - started > 150:
+                    raise RuntimeError(f"runner did not receive job {job['id']}")
+            time.sleep(20 if assigned else 2)
+        if not assigned and gh(f"repos/{repo}/actions/jobs/{job['id']}")["status"] == "queued":
             raise RuntimeError(f"runner exited before accepting job {job['id']}")
     finally:
         try:
@@ -121,6 +134,33 @@ def provision(repo, app, images, job, arch, label):
         finally:
             if runner_id is not None:
                 gh(f"repos/{repo}/actions/runners/{runner_id}", method="DELETE", missing_ok=True)
+
+
+def authorized(repo, run, default_modal):
+    # Workflow content and jobs are supplied by the PR author. Read the opt-in
+    # from GitHub's repository/PR records independently before allocating a VM.
+    event = run["event"]
+    if event == "workflow_dispatch":
+        return True  # GitHub requires repository write access to dispatch a workflow.
+    if event == "push":
+        return default_modal and run["head_branch"] == "main"
+    if event == "merge_group":
+        return default_modal
+    if event != "pull_request":
+        return False
+    if default_modal:
+        return True
+    prs = run["pull_requests"]
+    if not prs and run.get("head_repository"):
+        head = run["head_repository"]["owner"]["login"] + ":" + run["head_branch"]
+        prs = gh(f"repos/{repo}/pulls?" + urlencode({"state": "open", "head": head}))
+    for item in prs:
+        pr = gh(f"repos/{repo}/pulls/{item['number']}")
+        if (pr["state"] == "open" and pr["head"]["sha"] == run["head_sha"]
+                and pr["base"]["repo"]["full_name"] == repo
+                and any(v["name"] == "ci:modal" for v in pr["labels"])):
+            return True
+    return False
 
 
 def queued(repo, run_id, workflow_id):
@@ -139,16 +179,24 @@ def queued(repo, run_id, workflow_id):
                     break
                 page += 1
     jobs = []
+    if runs and any(run["status"] != "completed" for run in runs):
+        setting = gh(f"repos/{repo}/actions/variables/RVISOR_CI_PROVIDER", missing_ok=True)
+        default_modal = bool(setting and setting["value"] == "modal")
     for run in runs:
         if run["status"] == "completed":
             continue
-        for job in gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")["jobs"]:
-            if job["status"] != "queued":
+        result = gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+        if result["total_count"] > len(result["jobs"]):
+            continue  # The known CI matrix fits on one page; never authorize an ambiguous selector.
+        for arch in ARCHES:
+            label = f"rvisor-modal-{run['id']}-{run['run_attempt']}-{arch}"
+            matches = [j for j in result["jobs"] if label in j["labels"]]
+            if len(matches) != 1:
                 continue
-            for arch in ARCHES:
-                label = f"rvisor-modal-{run['id']}-{run['run_attempt']}-{arch}"
-                if job["name"] == f"Linux ({arch})" and job["labels"] == [label]:
-                    jobs.append((job, arch, label))
+            job = matches[0]
+            if (job["status"] == "queued" and job["name"] == f"Linux ({arch})"
+                    and job["labels"] == [label] and authorized(repo, run, default_modal)):
+                jobs.append((job, arch, label))
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
 
@@ -159,20 +207,38 @@ def serve(args, app):
     workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
         active = {}
+        failures = {}
         while True:
             for job_id, future in list(active.items()):
                 if future.done():
-                    future.result()
+                    try:
+                        future.result()
+                    except Exception as error:
+                        count = failures.get(job_id, (0, 0))[0] + 1
+                        failures[job_id] = count, time.monotonic() + 15 * count
+                        print(f"Job {job_id}, provisioning attempt {count}: {error}", flush=True)
+                        if args.run and count >= 3:
+                            raise
                     del active[job_id]
             if len(active) >= args.max_runners:
                 time.sleep(10)
                 continue
-            jobs, conclusion = queued(args.repo, args.run, workflow_id)
+            try:
+                jobs, conclusion = queued(args.repo, args.run, workflow_id)
+            except GitHubUnavailable as error:
+                print(error, flush=True)
+                time.sleep(15)
+                continue
             if conclusion and not active:
                 if conclusion != "success":
                     raise SystemExit(f"GitHub run {args.run}: {conclusion}")
                 return
+            pending = {j["id"] for j, _, _ in jobs} | active.keys()
+            failures = {key: value for key, value in failures.items() if key in pending}
             for job, arch, label in jobs:
+                count, next_attempt = failures.get(job["id"], (0, 0))
+                if count >= 3 or time.monotonic() < next_attempt:
+                    continue
                 if job["id"] not in active and len(active) < args.max_runners:
                     active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label)
             time.sleep(10)
