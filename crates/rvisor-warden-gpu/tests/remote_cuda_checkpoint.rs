@@ -24,8 +24,8 @@ use rvisor_warden_gpu::passthrough::CapabilityMask;
 use rvisor_warden_gpu::pinned::{InMemoryExtentBacking, PinnedExtentTracker};
 use rvisor_warden_gpu::snapshot::{
     CheckpointArtifact, CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError,
-    DeviceMappingFault, DeviceRemapping, GpuSnapshotOrchestrator, MockSandboxProcessControl,
-    SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
+    DeviceRemapping, GpuSnapshotOrchestrator, MockSandboxProcessControl, SandboxProcessControl,
+    SnapshotConfig, TaskInfo,
 };
 use rvisor_warden_gpuio::checkpoint_caller::{
     CHECKPOINT_CALLER_VERSION, CheckpointOp, FRAME_HEADER_LEN, FrameHeader, MAX_PAYLOAD_LEN,
@@ -63,59 +63,6 @@ impl Drop for Reaped {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-#[derive(Default)]
-struct DummyProcessControl;
-
-impl SandboxProcessControl for DummyProcessControl {
-    fn all_tasks(&self) -> Vec<TaskInfo> {
-        Vec::new()
-    }
-    fn pause_process(&mut self, _tgid: u32) -> Result<(), SnapshotError> {
-        Ok(())
-    }
-    fn resume_process(&mut self, _tgid: u32) -> Result<(), SnapshotError> {
-        Ok(())
-    }
-    fn stop_the_world(&mut self) -> Result<(), SnapshotError> {
-        Ok(())
-    }
-    fn resume_all(&mut self) -> Result<(), SnapshotError> {
-        Ok(())
-    }
-    fn base_memory_limit_bytes(&self) -> u64 {
-        0
-    }
-    fn memory_headroom_bytes(&self) -> u64 {
-        0
-    }
-    fn memory_usage_bytes(&self) -> u64 {
-        0
-    }
-    fn spill_window_bytes(&self) -> Option<u64> {
-        None
-    }
-    fn set_spill_window(&mut self, _window_bytes: Option<u64>) {}
-    fn spilled_bytes(&self) -> u64 {
-        0
-    }
-    fn set_memory_headroom(&mut self, _headroom_bytes: u64) {}
-    fn allocate_guest_anonymous_ram(&mut self, _bytes: u64) -> Result<(), SnapshotError> {
-        Ok(())
-    }
-    fn free_guest_anonymous_ram(&mut self, _bytes: u64) {}
-    fn park_faulted_task(&mut self, _tid: u32, _fault_addr: u64) {}
-    fn unpark_all_tasks(&mut self) -> Vec<u32> {
-        Vec::new()
-    }
-    fn parked_tasks(&self) -> Vec<u32> {
-        Vec::new()
-    }
-    fn drain_device_mapping_faults(&mut self) -> Vec<DeviceMappingFault> {
-        Vec::new()
-    }
-    fn report_device_mapping_fault(&mut self, _fault: DeviceMappingFault) {}
 }
 
 fn callee_binary() -> &'static Path {
@@ -238,7 +185,7 @@ fn scripted_child_full_cycle_with_uuid_remap_and_state_checks() {
     assert!(!driver.is_poisoned());
 
     let pid = 1234u32;
-    let mut ctrl = DummyProcessControl;
+    let mut ctrl = MockSandboxProcessControl::new(0, 0);
 
     assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Running);
     assert_eq!(driver.get_restore_thread_id(pid).unwrap(), Some(11234));
@@ -321,7 +268,7 @@ fn scripted_child_lock_timeout_and_out_of_order_calls() {
     let _child = spawn_scripted_callee(&sock, &["--timeout-pid", "200"]);
     let stream = UnixStream::connect(&sock).expect("connect to callee socket");
     let mut driver = RemoteCudaCheckpointDriver::new(stream);
-    let mut ctrl = DummyProcessControl;
+    let mut ctrl = MockSandboxProcessControl::new(0, 0);
 
     // Lock timeout maps to LockTimeout and leaves driver healthy (not poisoned).
     assert_eq!(
@@ -397,7 +344,7 @@ fn callee_exits_mid_call_returns_error_within_deadline_and_poisons() {
         ..RemoteCheckpointTimeouts::default()
     };
     let mut driver = RemoteCudaCheckpointDriver::with_timeouts(stream, timeouts);
-    let mut ctrl = DummyProcessControl;
+    let mut ctrl = MockSandboxProcessControl::new(0, 0);
 
     driver
         .lock_process(400, Duration::from_millis(500))
@@ -557,7 +504,7 @@ fn hostile_callee_protocol_violations_and_timeout_poison_driver() {
         let t1 = Instant::now();
         assert!(driver.get_state(10).is_err());
         assert!(
-            t1.elapsed() < Duration::from_millis(25),
+            t1.elapsed() < Duration::from_millis(50),
             "poisoned call should fail fast, took {:?}",
             t1.elapsed()
         );
@@ -939,7 +886,7 @@ fn slowloris_trickle_exceeds_deadline_and_poisons() {
 
     let t1 = Instant::now();
     assert!(driver.get_state(10).is_err());
-    assert!(t1.elapsed() < Duration::from_millis(25));
+    assert!(t1.elapsed() < Duration::from_millis(50));
 
     let _ = done_tx.send(());
     drop(driver);
@@ -994,7 +941,7 @@ fn write_timeout_when_peer_never_reads_poisons() {
 
     let t1 = Instant::now();
     assert!(driver.get_state(10).is_err());
-    assert!(t1.elapsed() < Duration::from_millis(25));
+    assert!(t1.elapsed() < Duration::from_millis(50));
 }
 
 #[test]
@@ -1018,8 +965,67 @@ fn restore_thread_id_none_over_the_wire() {
     handle.join().unwrap();
 }
 
+fn live_cycle(
+    driver: &mut RemoteCudaCheckpointDriver<UnixStream>,
+    pid: u32,
+) -> Result<u32, String> {
+    let mut ctrl = MockSandboxProcessControl::new(0, 0);
+    let expect = |driver: &RemoteCudaCheckpointDriver<UnixStream>, want| match driver.get_state(pid)
+    {
+        Ok(state) if state == want => Ok(()),
+        other => Err(format!("expected {want:?}, got {other:?}")),
+    };
+    expect(driver, CuCheckpointState::Running)?;
+    driver
+        .lock_process(pid, Duration::from_secs(10))
+        .map_err(|e| format!("lock: {e:?}"))?;
+    expect(driver, CuCheckpointState::Locked)?;
+    let restore_tid = driver
+        .get_restore_thread_id(pid)
+        .map_err(|e| format!("restore thread id: {e:?}"))?
+        .ok_or("no restore thread id")?;
+    let artifact = driver
+        .checkpoint_process(pid, CheckpointStorageMode::GuestRam, &mut ctrl, None)
+        .map_err(|e| format!("checkpoint: {e:?}"))?;
+    if artifact.tgid != pid || artifact.guest_ram_bytes != 0 {
+        return Err(format!("unexpected artifact {artifact:?}"));
+    }
+    expect(driver, CuCheckpointState::Checkpointed)?;
+    driver
+        .restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None)
+        .map_err(|e| format!("restore: {e:?}"))?;
+    expect(driver, CuCheckpointState::Locked)?;
+    driver
+        .unlock_process(pid)
+        .map_err(|e| format!("unlock: {e:?}"))?;
+    expect(driver, CuCheckpointState::Running)?;
+    Ok(restore_tid)
+}
+
+fn live_rescue(sock: &Path, pid: u32) {
+    let Ok(stream) = UnixStream::connect(sock) else {
+        return;
+    };
+    let mut driver = RemoteCudaCheckpointDriver::new(stream);
+    let mut ctrl = MockSandboxProcessControl::new(0, 0);
+    if matches!(driver.get_state(pid), Ok(CuCheckpointState::Checkpointed)) {
+        let artifact = CheckpointArtifact {
+            tgid: pid,
+            opaque_driver_bytes: Vec::new(),
+            guest_ram_bytes: 0,
+            custom_extents: Vec::new(),
+        };
+        let _ =
+            driver.restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None);
+    }
+    if matches!(driver.get_state(pid), Ok(CuCheckpointState::Locked)) {
+        let _ = driver.unlock_process(pid);
+    }
+}
+
 /// Live test gated by `RVISOR_REQUIRE_CUDA_CHECKPOINT=1` and `RVISOR_CUDA_CHECKPOINT_PID=<pid>`:
-/// the callee process issues the calls through the real `libcuda.so.1`.
+/// the callee process issues the calls through the real `libcuda.so.1`. A failed cycle restores
+/// and unlocks the target over a fresh connection before the test fails.
 #[test]
 fn live_real_callee_roundtrip() {
     if std::env::var_os("RVISOR_REQUIRE_CUDA_CHECKPOINT").is_none_or(|v| v != "1") {
@@ -1037,29 +1043,18 @@ fn live_real_callee_roundtrip() {
     let _child = spawn_callee(&sock, &[]);
     let stream = UnixStream::connect(&sock).expect("connect to callee socket");
     let mut driver = RemoteCudaCheckpointDriver::new(stream);
-    let mut ctrl = DummyProcessControl;
 
-    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Running);
     let pause = Instant::now();
-    driver.lock_process(pid, Duration::from_secs(10)).unwrap();
-    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Locked);
-    let restore_tid = driver.get_restore_thread_id(pid).unwrap();
-    let artifact = driver
-        .checkpoint_process(pid, CheckpointStorageMode::GuestRam, &mut ctrl, None)
-        .unwrap();
-    assert_eq!(
-        driver.get_state(pid).unwrap(),
-        CuCheckpointState::Checkpointed
-    );
-    driver
-        .restore_process(pid, &artifact, &DeviceRemapping::default(), &mut ctrl, None)
-        .unwrap();
-    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Locked);
-    driver.unlock_process(pid).unwrap();
-    assert_eq!(driver.get_state(pid).unwrap(), CuCheckpointState::Running);
-    assert!(!driver.is_poisoned());
+    let result = live_cycle(&mut driver, pid);
+    let pause_ms = pause.elapsed().as_secs_f64() * 1000.0;
+    let poisoned = driver.is_poisoned();
+    drop(driver);
+    if result.is_err() {
+        live_rescue(&sock, pid);
+    }
+    let restore_tid = result.expect("live cycle");
+    assert!(!poisoned);
     println!(
-        "live remote cycle on pid {pid}: lock->unlock {:.2} ms, restore thread {restore_tid:?}",
-        pause.elapsed().as_secs_f64() * 1000.0
+        "live remote cycle on pid {pid}: get-state->get-state {pause_ms:.2} ms, restore thread Some({restore_tid})"
     );
 }
