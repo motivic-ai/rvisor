@@ -59,3 +59,12 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 - **Test BOTH fixtures:** The standard musl `spinloop` sets `SA_RESTORER` and masks a broken trampoline page; `spinloop-raw-sigaction` verifies the Rule H2 trampoline page end to end.
 - **Atomic exit journal:** Write the `ExitRecord` via temp-file + rename so a restarting worker never reads a truncated journal file or loses an exit that happened while the worker was down.
 - **No leaked stub processes or resources:** Ensure every exit path (normal exit, signal exit, control error, or `Terminate`) reaps stub processes and releases host memory regions cleanly.
+
+## Shared Volumes (`--volume`)
+
+- Direct `--image` mode and control-socket mode accept repeatable `--volume <volume-id>,<guest-path>[,ro]` when `--pager-socket <path>` is configured (plus `--job-id` and optional `--volume-epoch <n>`, default `1`, in direct `--image` mode; control mode uses the start message's job id and placement epoch).
+- Guest mount paths must be absolute, normalized, not `/`, and not under `/proc`, `/sys`, `/dev`, or `/run/rvisor`; duplicate or overlapping guest paths and mountpoints traversing image symlinks are rejected before the guest runs.
+- Volume RPCs and extent blobs share the sandbox's `WardenPagerBlobStore` session through a per-sandbox `VolumeFsRegistry`. A per-sandbox recall thread polls `poll_and_handle_recalls(true)` and joins before teardown runs `sync_mount` and unmounts every volume; a failed final publish is reported on stderr and makes direct-mode exit non-zero.
+- Live snapshots fail closed in `FsSnapshotGuard` (across all `SnapshotParts` combinations) while any shared volume is mounted.
+- `--export-root` and `--volume` cannot be combined: an exported root is not tested with a volume mounted over it.
+

@@ -2,6 +2,8 @@
 set -euo pipefail
 chgrp runner /dev/net/tun
 chmod g+rw /dev/net/tun
+# The kernel sized this for the memory the VM booted with; the VM is given more as it works.
+sysctl -q -w net.ipv4.tcp_mem='92568 123424 185136'
 install -d -m 0755 /run/rvisor-ci
 cd /home/runner/actions
 mv bin/Runner.Worker bin/Runner.Worker.real

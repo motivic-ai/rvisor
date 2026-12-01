@@ -16,9 +16,11 @@ When more jobs wait than `--max-runners` allows, the coordinator first reattache
 
 Each time a queued job is given a slot the log says which class it is and how long it waited (`Job <id>: ordinary job waited 412 s for a slot`). `python3 .github/modal/queue_wait.py < <coordinator log>` prints the count, median, 90th percentile and maximum by class.
 
+A VM boots with little memory and is given more as it works, and the kernel sizes its machine-wide TCP memory limit (`net.ipv4.tcp_mem`) once, at boot: about 7 MiB on these VMs. A test that holds a few MiB in sockets then stalls or has its connections reset. `start.sh` and the shard set-up therefore set the limit to what a 4 GiB machine computes for itself (`92568 123424 185136` pages) before anything runs as the runner user.
+
 Reattach or restart the coordinator to release or observe assigned JIT jobs after a short outage. For a lasting outage, the operator can remove `RVISOR_CI_PROVIDER`, then cancel the stranded ordinary run and re-run it with the hosted selection. An explicitly labelled pull request also needs a fresh unlabelled event (remove the label before the next push), since re-running retains the original event. Re-dispatch an explicitly requested Modal workflow with its Modal input disabled. Already executing native VMs can continue after the local supervisor disconnects.
 
-Refresh the seed and warm manifests on a schedule shorter than the seven-day memory snapshot lifetime. Keep the state and unpublished candidates private. The same checkout can produce replacement templates with:
+Memory restores inherit the seed VM’s resource request and limit. Refresh the warm templates for both architectures when the runner resource shape changes. Refresh the seed and warm manifests on a schedule shorter than the seven-day memory snapshot lifetime. Keep the state and unpublished candidates private. The same checkout can produce replacement templates with:
 
 ```sh
 uv run .github/modal/runners.py prepare --app rvisor-ci-runners --images "$state/images-next.json"
