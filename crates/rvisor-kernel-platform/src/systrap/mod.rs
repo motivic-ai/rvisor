@@ -57,6 +57,23 @@ pub struct SeccompTrapConfig {
     /// `handover_lifeline_ns` nanoseconds, exiting on EOF once the last warden holding
     /// the socket exits.
     pub handover_lifeline_ns: u64,
+    /// Target number of pre-booted, unused stub processes kept ready for
+    /// `new_address_space` on x86-64, capped at [`Self::MAX_STUB_POOL_SIZE`] (`8`).
+    ///
+    /// `0` disables the pool and spawns no refill thread. arm64 ignores this field.
+    pub stub_pool_size: usize,
+}
+
+fn env_stub_pool_size() -> Option<usize> {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("RVISOR_SYSTRAP_STUB_POOL")
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.min(SeccompTrapConfig::MAX_STUB_POOL_SIZE))
+    })
 }
 
 impl SeccompTrapConfig {
@@ -65,6 +82,13 @@ impl SeccompTrapConfig {
 
     /// Default number of traps before a syscall site is patched.
     pub const DEFAULT_PATCH_THRESHOLD: u32 = 16;
+
+    /// Maximum number of pre-booted stubs kept in the x86-64 systrap stub pool.
+    pub const MAX_STUB_POOL_SIZE: usize = 8;
+
+    /// Default number of pre-booted stubs kept in the x86-64 systrap stub pool
+    /// (`BENCHMARKS.md`, "x86-64 `SeccompTrapPlatform` fresh-stub pool").
+    pub const DEFAULT_STUB_POOL_SIZE: usize = 1;
 
     /// Pure-futex configuration (`spin_ns = 0`, zero busy-spinning).
     #[inline]
@@ -80,6 +104,7 @@ impl SeccompTrapConfig {
             adaptive: false,
             patch_threshold: Self::DEFAULT_PATCH_THRESHOLD,
             handover_lifeline_ns: 0,
+            stub_pool_size: Self::DEFAULT_STUB_POOL_SIZE,
         }
     }
 
@@ -111,19 +136,38 @@ impl SeccompTrapConfig {
             ..self
         }
     }
+
+    /// Set the x86-64 stub pool target size (`0` = off, capped at
+    /// [`Self::MAX_STUB_POOL_SIZE`]). Ignored on arm64.
+    #[inline]
+    pub const fn with_stub_pool_size(self, size: usize) -> Self {
+        let capped = if size > Self::MAX_STUB_POOL_SIZE {
+            Self::MAX_STUB_POOL_SIZE
+        } else {
+            size
+        };
+        Self {
+            stub_pool_size: capped,
+            ..self
+        }
+    }
 }
 
 impl Default for SeccompTrapConfig {
     /// Adaptive spin window [`Self::DEFAULT_SPIN_NS`] and patching after
-    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps; `RVISOR_SYSTRAP_PATCH=0` in the
-    /// environment turns patching off (A/B runs of the whole warden).
+    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps; `RVISOR_SYSTRAP_PATCH=0` turns patching
+    /// off and `RVISOR_SYSTRAP_STUB_POOL=N` overrides the x86-64 stub pool target
+    /// (capped at [`Self::MAX_STUB_POOL_SIZE`]).
     fn default() -> Self {
         let off = std::env::var_os("RVISOR_SYSTRAP_PATCH").is_some_and(|v| v == "0");
-        Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS).with_patch_threshold(if off {
-            0
-        } else {
-            Self::DEFAULT_PATCH_THRESHOLD
-        })
+        let stub_pool_size = env_stub_pool_size().unwrap_or(Self::DEFAULT_STUB_POOL_SIZE);
+        Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS)
+            .with_patch_threshold(if off {
+                0
+            } else {
+                Self::DEFAULT_PATCH_THRESHOLD
+            })
+            .with_stub_pool_size(stub_pool_size)
     }
 }
 
@@ -155,5 +199,16 @@ mod tests {
                 .handover_lifeline_ns,
             100_000_000
         );
+        assert_eq!(
+            SeccompTrapConfig::pure_futex().stub_pool_size,
+            SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE
+        );
+        assert_eq!(def.with_stub_pool_size(0).stub_pool_size, 0);
+        assert_eq!(def.with_stub_pool_size(3).stub_pool_size, 3);
+        assert_eq!(
+            def.with_stub_pool_size(100).stub_pool_size,
+            SeccompTrapConfig::MAX_STUB_POOL_SIZE
+        );
+        assert!(def.stub_pool_size <= SeccompTrapConfig::MAX_STUB_POOL_SIZE);
     }
 }
