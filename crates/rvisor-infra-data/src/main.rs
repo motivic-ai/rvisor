@@ -9,14 +9,14 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, LocalDirStore, MemoryStore, hash_data};
+use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_data::service::DEFAULT_RAFT_MAX_SNAPSHOT_BYTES;
 use rvisor_infra_data::{
     DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
@@ -29,7 +29,11 @@ use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_LEASE_MARGIN_MS,
     MIN_LEASE_MARGIN_MS, NodeId, RaftConfig, RaftNode, WalDurability,
 };
-use rvisor_infra_svid::{SvidRoleKind, SvidRotationWorker};
+use rvisor_infra_svid::SvidRoleKind;
+#[cfg(unix)]
+use rvisor_infra_svid::{
+    PemReloadOutcome, PemReloadTrigger, PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader,
+};
 
 const PEER_ADDR_FILE_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(3_000);
@@ -603,134 +607,44 @@ fn start_raft(
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
-#[derive(Default)]
-struct PemReloadState {
-    last_fp: Option<[BlobId; 3]>,
-    last_err: Option<String>,
-}
-
-#[derive(Clone)]
-struct PemReloadTarget {
-    mtls: DataNodeMtlsConfig,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    trust_bundle_path: PathBuf,
-    require_log_role: bool,
-    state: Arc<Mutex<PemReloadState>>,
-}
-
-fn pem_files_fingerprint(cert: &Path, key: &Path, bundle: &Path) -> Result<[BlobId; 3], String> {
-    let read = |p: &Path, label: &str| {
-        fs::read(p).map_err(|e| format!("failed to read {label} {}: {e}", p.display()))
-    };
-    Ok([
-        hash_data(&read(cert, "TLS cert")?),
-        hash_data(&read(key, "TLS key")?),
-        hash_data(&read(bundle, "TLS trust bundle")?),
-    ])
-}
-
-impl PemReloadTarget {
-    fn reload(&self, on_sighup: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let fp = match pem_files_fingerprint(
-            &self.cert_path,
-            &self.key_path,
-            &self.trust_bundle_path,
-        ) {
-            Ok(fp) => Some(fp),
-            Err(msg) if !on_sighup => {
-                if state.last_err.as_deref() != Some(msg.as_str()) {
-                    eprintln!(
-                        "rvisor-infra-data: periodic TLS reload failed (retaining active identity): {msg}"
-                    );
-                    state.last_err = Some(msg);
-                }
-                return;
-            }
-            Err(_) => None,
-        };
-        if !on_sighup && state.last_fp == fp {
-            state.last_err = None;
-            return;
+#[cfg(unix)]
+fn spawn_tls_reloader(
+    reloader: PemSvidReloader,
+    reload_interval_ms: u64,
+) -> Result<PemSvidReloadHandle, String> {
+    let interval = (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms));
+    let mut last_periodic_err: Option<String> = None;
+    spawn_pem_reloader(reloader, interval, move |trigger, res| match res {
+        Ok(PemReloadOutcome::Swapped(svid_id)) => {
+            last_periodic_err = None;
+            let suffix = match trigger {
+                PemReloadTrigger::Sighup => " on SIGHUP",
+                PemReloadTrigger::Interval => "",
+            };
+            eprintln!(
+                "rvisor-infra-data: reloaded TLS SVID and trust bundle{suffix} (identity={})",
+                svid_id.to_spiffe_uri()
+            );
         }
-        match self.mtls.reload_from_pem_files(
-            &self.cert_path,
-            &self.key_path,
-            &self.trust_bundle_path,
-            self.require_log_role,
-        ) {
-            Ok(svid_id) => {
-                state.last_fp = fp;
-                state.last_err = None;
-                let trigger = if on_sighup { " on SIGHUP" } else { "" };
+        Ok(PemReloadOutcome::Unchanged) => {
+            last_periodic_err = None;
+        }
+        Err(err) if trigger == PemReloadTrigger::Sighup => {
+            eprintln!(
+                "rvisor-infra-data: SIGHUP TLS reload failed (retaining active identity): {err}"
+            );
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if last_periodic_err.as_deref() != Some(msg.as_str()) {
                 eprintln!(
-                    "rvisor-infra-data: reloaded TLS SVID and trust bundle{trigger} (identity={})",
-                    svid_id.to_spiffe_uri()
+                    "rvisor-infra-data: periodic TLS reload failed (retaining active identity): {msg}"
                 );
-            }
-            Err(err) if on_sighup => {
-                eprintln!(
-                    "rvisor-infra-data: SIGHUP TLS reload failed (retaining active identity): {err}"
-                );
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if state.last_err.as_deref() != Some(msg.as_str()) {
-                    eprintln!(
-                        "rvisor-infra-data: periodic TLS reload failed (retaining active identity): {msg}"
-                    );
-                    state.last_err = Some(msg);
-                }
+                last_periodic_err = Some(msg);
             }
         }
-    }
-}
-
-#[cfg(unix)]
-struct SighupReloadGuard {
-    signal_handle: signal_hook::iterator::Handle,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl Drop for SighupReloadGuard {
-    fn drop(&mut self) {
-        self.signal_handle.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[cfg(unix)]
-fn spawn_sighup_reload_thread(target: PemReloadTarget) -> Result<SighupReloadGuard, String> {
-    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])
-        .map_err(|e| format!("failed to install SIGHUP handler: {e}"))?;
-    let signal_handle = signals.handle();
-    let handle = thread::Builder::new()
-        .name("svid-pem-sighup".to_owned())
-        .spawn(move || {
-            for _sig in signals.forever() {
-                target.reload(true);
-            }
-        })
-        .map_err(|e| {
-            signal_handle.close();
-            format!("failed to spawn SIGHUP reloader thread: {e}")
-        })?;
-    Ok(SighupReloadGuard {
-        signal_handle,
-        handle: Some(handle),
     })
-}
-
-fn spawn_interval_reload_worker(
-    target: PemReloadTarget,
-    interval: Duration,
-) -> Result<SvidRotationWorker, String> {
-    SvidRotationWorker::spawn(interval, move || target.reload(false))
-        .map_err(|e| format!("failed to spawn periodic TLS reloader thread: {e}"))
+    .map_err(|e| format!("failed to start TLS SVID reloader: {e}"))
 }
 
 /// First SIGTERM or SIGINT sets `stop`; a second one finds it set and exits at once. A watchdog
@@ -761,9 +675,6 @@ fn run() -> Result<(), String> {
         print!("{}", usage());
         return Ok(());
     };
-    let initial_pem_fp = cli.tls.as_ref().and_then(|tls| {
-        pem_files_fingerprint(&tls.cert_path, &tls.key_path, &tls.trust_bundle_path).ok()
-    });
     let mtls = match cli.tls {
         Some(ref tls) => Some(
             DataNodeMtlsConfig::from_pem_files(
@@ -786,29 +697,12 @@ fn run() -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     stop_on_signals(&stop, cli.shutdown_timeout + SHUTDOWN_HARD_SLACK)?;
-    let reload_target = match (&mtls, &cli.tls) {
-        (Some(mtls), Some(tls)) => Some(PemReloadTarget {
-            mtls: mtls.clone(),
-            cert_path: tls.cert_path.clone(),
-            key_path: tls.key_path.clone(),
-            trust_bundle_path: tls.trust_bundle_path.clone(),
-            require_log_role: cli.raft.is_some(),
-            state: Arc::new(Mutex::new(PemReloadState {
-                last_fp: initial_pem_fp,
-                last_err: None,
-            })),
-        }),
-        _ => None,
-    };
     #[cfg(unix)]
-    let sighup_guard = reload_target
-        .clone()
-        .map(spawn_sighup_reload_thread)
-        .transpose()?;
-    let interval_reload_guard = match (reload_target, &cli.tls) {
-        (Some(target), Some(tls)) if tls.reload_interval_ms > 0 => Some(
-            spawn_interval_reload_worker(target, Duration::from_millis(tls.reload_interval_ms))?,
-        ),
+    let pem_reload_guard = match (&mtls, &cli.tls) {
+        (Some(mtls), Some(tls)) => Some(spawn_tls_reloader(
+            mtls.reloader().clone(),
+            tls.reload_interval_ms,
+        )?),
         _ => None,
     };
     // A peer waiting on `@<path>` must never read the address of a previous run.
@@ -931,8 +825,7 @@ fn run() -> Result<(), String> {
 
     let served = server.serve_until(Arc::clone(&stop));
     #[cfg(unix)]
-    drop(sighup_guard);
-    drop(interval_reload_guard);
+    drop(pem_reload_guard);
     if let Some(raft_log) = &raft_log {
         raft_log.shutdown();
     }

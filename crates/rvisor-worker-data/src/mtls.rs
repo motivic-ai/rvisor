@@ -6,22 +6,19 @@
 //!   connection performs fresh X.509-SVID chain, expiration, and SPIFFE role/region/shard checks.
 //! - Live `SIGHUP` and optional periodic PEM hot-reload through [`rvisor_infra_svid::pem::PemSvidReloader`].
 
-use std::collections::hash_map::DefaultHasher;
-use std::fs;
-use std::hash::{Hash, Hasher};
-use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-use rvisor_infra_svid::pem::{PemSvidError, PemSvidReloader, SvidPemPaths};
+use rvisor_infra_svid::pem::{PemReloadOutcome, PemReloadTrigger, PemSvidError, SvidPemPaths};
 #[cfg(unix)]
-use rvisor_infra_svid::pem::{PemSvidReloadHandle, spawn_sighup_reloader_with_hook};
+use rvisor_infra_svid::pem::{PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader};
 use rvisor_infra_svid::{
-    ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole, SvidRoleKind, SvidRotationWorker,
-    SvidServerCertVerifier, TrustBundleStore,
+    ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole, SvidRoleKind, SvidServerCertVerifier,
+    TrustBundleStore,
 };
 
 use crate::error::WorkerDataError;
@@ -63,82 +60,46 @@ pub(crate) fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> Wor
     }
 }
 
-pub(crate) fn fingerprint_pem_files(paths: &SvidPemPaths) -> io::Result<u64> {
-    let mut h = DefaultHasher::new();
-    for path in [&paths.cert_chain, &paths.private_key, &paths.trust_bundle] {
-        fs::read(path)?.hash(&mut h);
-    }
-    Ok(h.finish())
-}
-
-pub(crate) struct TlsReloaderGuard {
-    #[cfg(unix)]
-    _sighup: PemSvidReloadHandle,
-    _periodic: Option<SvidRotationWorker>,
-}
-
+#[cfg(unix)]
 pub(crate) fn spawn_tls_reloader(
     reloader: PemSvidReloader,
     relay: Arc<SocketDataUpstreamRelay>,
-    initial_fp: Option<u64>,
     reload_interval_ms: u64,
-) -> Result<TlsReloaderGuard, WorkerDataError> {
-    let last_fp = Arc::new(Mutex::new(initial_fp));
-
-    #[cfg(unix)]
-    let _sighup = {
-        let r = Arc::clone(&relay);
-        let fp_slot = Arc::clone(&last_fp);
-        spawn_sighup_reloader_with_hook(reloader.clone(), move |res| {
-            // The SIGHUP reload ran outside `last_fp`'s lock, so it may have raced a periodic
-            // one: forget the fingerprint and let the next tick re-read the files.
-            *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            match res {
-                Ok(id) => {
-                    r.evict_idle_connections();
-                    eprintln!("rvisor-worker-data: reloaded SVID {id}");
-                }
-                Err(e) => eprintln!("rvisor-worker-data: SVID reload failed: {e}"),
-            }
-        })
-        .map_err(|e| WorkerDataError::InvalidConfig(e.to_string()))?
-    };
-
-    let _periodic = (reload_interval_ms > 0)
-        .then(|| {
-            let mut last_err = None;
-            SvidRotationWorker::spawn(Duration::from_millis(reload_interval_ms), move || {
-                let mut last_fp = last_fp.lock().unwrap_or_else(|e| e.into_inner());
-                let fp = fingerprint_pem_files(reloader.paths()).ok();
-                if fp.is_some() && *last_fp == fp {
-                    last_err = None;
-                    return;
-                }
-                match reloader.reload_now() {
-                    Ok(id) => {
-                        relay.evict_idle_connections();
-                        *last_fp = fp;
-                        last_err = None;
-                        eprintln!("rvisor-worker-data: reloaded SVID {id}");
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if last_err.as_deref() != Some(msg.as_str()) {
-                            eprintln!("rvisor-worker-data: SVID reload failed: {msg}");
-                            last_err = Some(msg);
-                        }
-                    }
-                }
-            })
-            .map_err(|e| WorkerDataError::InvalidConfig(format!("SVID reloader: {e}")))
-        })
-        .transpose()?;
-
-    Ok(TlsReloaderGuard {
-        #[cfg(unix)]
-        _sighup,
-        _periodic,
+) -> Result<PemSvidReloadHandle, WorkerDataError> {
+    let interval = (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms));
+    let mut last_periodic_err = None;
+    spawn_pem_reloader(reloader, interval, move |trigger, res| {
+        handle_reload_event(&relay, &mut last_periodic_err, trigger, res);
     })
+    .map_err(|e| WorkerDataError::InvalidConfig(e.to_string()))
+}
+
+fn handle_reload_event(
+    relay: &SocketDataUpstreamRelay,
+    last_periodic_err: &mut Option<String>,
+    trigger: PemReloadTrigger,
+    res: Result<&PemReloadOutcome, &PemSvidError>,
+) {
+    match res {
+        Ok(PemReloadOutcome::Swapped(id)) => {
+            relay.evict_idle_connections();
+            *last_periodic_err = None;
+            eprintln!("rvisor-worker-data: reloaded SVID {id}");
+        }
+        Ok(PemReloadOutcome::Unchanged) => {
+            *last_periodic_err = None;
+        }
+        Err(e) if trigger == PemReloadTrigger::Sighup => {
+            eprintln!("rvisor-worker-data: SVID reload failed: {e}");
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if last_periodic_err.as_deref() != Some(msg.as_str()) {
+                eprintln!("rvisor-worker-data: SVID reload failed: {msg}");
+                *last_periodic_err = Some(msg);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -275,4 +236,71 @@ pub fn build_data_upstream_client_tls(
         .with_client_cert_resolver(resolver);
     cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upstream::UpstreamEndpoint;
+    use rvisor_infra_svid::SvidId;
+
+    #[test]
+    fn reload_hook_evicts_pool_only_on_swapped_and_tracks_periodic_errors() {
+        let relay =
+            SocketDataUpstreamRelay::new_cluster(vec![UpstreamEndpoint::Tcp("127.0.0.1:1".into())])
+                .expect("relay");
+        let id = SvidId::from_role("rvisor.test", &SvidRole::worker("us-west", "w1")).unwrap();
+        let err = PemSvidError::ReloadFailed("bad pem".into());
+        let mut last_err = None;
+
+        // Unchanged does not evict.
+        handle_reload_event(
+            &relay,
+            &mut last_err,
+            PemReloadTrigger::Interval,
+            Ok(&PemReloadOutcome::Unchanged),
+        );
+        assert_eq!(relay.pool_epoch(), 0);
+        assert!(last_err.is_none());
+
+        // Interval error does not evict and records error for deduplication.
+        handle_reload_event(&relay, &mut last_err, PemReloadTrigger::Interval, Err(&err));
+        assert_eq!(relay.pool_epoch(), 0);
+        assert_eq!(last_err.as_deref(), Some(err.to_string().as_str()));
+
+        // SIGHUP error does not evict.
+        handle_reload_event(&relay, &mut last_err, PemReloadTrigger::Sighup, Err(&err));
+        assert_eq!(relay.pool_epoch(), 0);
+
+        // Unchanged clears recorded periodic error without evicting.
+        handle_reload_event(
+            &relay,
+            &mut last_err,
+            PemReloadTrigger::Interval,
+            Ok(&PemReloadOutcome::Unchanged),
+        );
+        assert_eq!(relay.pool_epoch(), 0);
+        assert!(last_err.is_none());
+
+        // Swapped (Interval and SIGHUP) evicts and clears recorded periodic error.
+        last_err = Some("stale".into());
+        handle_reload_event(
+            &relay,
+            &mut last_err,
+            PemReloadTrigger::Interval,
+            Ok(&PemReloadOutcome::Swapped(id.clone())),
+        );
+        assert_eq!(relay.pool_epoch(), 1);
+        assert!(last_err.is_none());
+
+        last_err = Some("stale".into());
+        handle_reload_event(
+            &relay,
+            &mut last_err,
+            PemReloadTrigger::Sighup,
+            Ok(&PemReloadOutcome::Swapped(id)),
+        );
+        assert_eq!(relay.pool_epoch(), 2);
+        assert!(last_err.is_none());
+    }
 }

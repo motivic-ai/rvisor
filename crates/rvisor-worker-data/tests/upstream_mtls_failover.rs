@@ -1816,3 +1816,62 @@ fn cli_binary_interval_hot_rotates_client_svid() {
     assert!(status.success(), "expected clean exit, got {status}");
     server.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_binary_sighup_unchanged_reloads_and_long_interval_exits_promptly() {
+    let dir = TempTestDir::new("cli-sighup-unchanged");
+    let auth = new_authority(TRUST_DOMAIN);
+    let bundle = auth.trust_bundle_store().current();
+    let (server, addr, observed) = spawn_recording_mtls_data_server(&auth);
+
+    let leaf_a = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let serial_a = leaf_serial(&leaf_a);
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf_a, &bundle).expect("write leaf A");
+
+    let sock_path = dir.path().join("relay.sock");
+    let stderr_path = dir.path().join("relay-stderr.log");
+    let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 60_000, stderr_path);
+    let mut client = connect_unix_with_retry(&sock_path, 13, Duration::from_secs(10));
+
+    let reply_1 = client
+        .upstream_relay(0, &build_ping_frame(1, 300))
+        .expect("ping 1");
+    assert_eq!(
+        decode_rvdt_response(&reply_1).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        &[(leaf_a.svid_id.clone(), serial_a.clone())]
+    );
+
+    // SIGHUP always attempts a reload even when files are unchanged, evicting the idle pool.
+    child.send_sighup();
+    child.wait_for_stderr("reloaded SVID", Duration::from_secs(10));
+
+    let reply_2 = client
+        .upstream_relay(0, &build_ping_frame(2, 301))
+        .expect("ping 2 after unchanged SIGHUP");
+    assert_eq!(
+        decode_rvdt_response(&reply_2).0.status,
+        DataStatusCode::Ok as u16
+    );
+    {
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (leaf_a.svid_id, serial_a));
+    }
+
+    // RAII reload handle wakes and joins promptly despite the 60s interval.
+    drop(client);
+    let stop_start = Instant::now();
+    let status = child.close_stdin_and_wait(Duration::from_secs(5));
+    assert!(status.success(), "expected clean exit, got {status}");
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(5),
+        "shutdown waited on long reload interval"
+    );
+    server.shutdown();
+}
