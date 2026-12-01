@@ -157,8 +157,10 @@ no step ever waits on another client.
     number below the reader's highest `seek_earliest` position. In `server`
     cursor mode, ambiguous reads (including unmatched `start` records) excuse
     `ring_dropped_append` by at most the sum of their `meta.max_items`
-    (counting from `max(high_seq + 1, last_seek)` or the lowest acknowledged
-    sequence when neither exists through the highest acknowledged sequence,
+    (counting from the highest of `high_seq + 1`, the reader's last
+    `seek_earliest` position and the `earliest_seq` of its last lag report, or
+    the lowest acknowledged sequence when none exists, through the highest
+    acknowledged sequence,
     never cleared by later acknowledged reads because a timed-out fetch can
     execute late; an ambiguous read with `max_items` omitted or `0` remains
     unboundedly exempt for older histories and unbounded reads).
@@ -227,14 +229,22 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
 ### Incomplete runs
 
 A drain ends when `drain_idle_rounds` reads in a row come back empty. It gives
-up when `--drain-timeout` seconds (default 20) pass without one delivered item,
-however long the whole drain takes; a final read gives up after
-`final_read_timeout_s`. Either raises `WorkloadIncomplete`.
+up when `--drain-timeout` seconds (default 20; keep it above a second, since
+the empty reads that end a drain also take time) pass without progress, however
+long the whole drain takes. Progress is a queue item this drain has not been
+handed before, or a ring read that goes past the highest sequence number this
+drain has seen, so a service that hands out the same thing forever does not
+keep a drain alive. After an ambiguous queue claim the drain waits out the
+visibility timeout once more, and no longer than that however many claims stay
+ambiguous. A drain also stops after `drain_cap_s` (30 minutes) in any case, and
+a final read gives up after `final_read_timeout_s`. Each of these raises
+`WorkloadIncomplete`.
 
 `run` then still checks every history, prints every `RESULT` line with
 `incomplete=1` on the workloads that gave up, lists them under `incomplete` in
-`summary.json` and on standard error, and exits with status `3`, whatever the
-checker found. What was left behind is not told apart from what was lost: the
-`violations` count of an incomplete workload, and a later `check` of its
-history, may report `queue_dropped_item` or `ring_dropped_append` for items
-that were only never read.
+`summary.json` (whose `ok` is then `false`) and on standard error. What an
+incomplete workload left behind is not told apart from what was lost: its
+`violations` count, and a later `check` of its history, may report
+`queue_dropped_item` or `ring_dropped_append` for items that were only never
+read. The exit status is `1` if a workload that completed has a violation,
+otherwise `3` if any workload is incomplete, otherwise `0`.

@@ -67,6 +67,7 @@ from data_workloads.workloads import (
     WorkloadConfig,
     WorkloadIncomplete,
     _drain_until_idle,
+    _raise_first,
     encode_item_payload,
     run_workload_threaded,
 )
@@ -2630,6 +2631,25 @@ class RingCheckerFollowupTests(unittest.TestCase):
             self.assertEqual(by_kind["ring_seek_regression"]["count"], 2, msg=f"mode={mode}")
             self.assertIn("ring_seq_not_increasing", by_kind, msg=f"mode={mode}")
 
+    def test_ring_lag_report_floors_what_an_ambiguous_read_must_cover(self) -> None:
+        # The seek after the lag report is lost, so only the report says the ring starts at 98.
+        for seek_outcome in (OUTCOME_AMBIGUOUS, OUTCOME_REJECTED):
+            for max_items, legal in ((4, True), (3, False)):
+                b = _PairBuilder()
+                recs = [r for i in range(102) for r in self._append(b, "a0", i, i)]
+                recs.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=max_items))
+                lagged = {"lagged": True, "requested_seq": 2, "earliest_seq": 98, "tail_seq": 102}
+                recs.extend(self._read(b, lagged, "server", max_items=max_items))
+                recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", None, seek_outcome))
+                recs.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=max_items))
+                recs.extend(self._read(b, [], "server", drain=True, max_items=max_items))
+                summary = check_history_records(recs)
+                msg = f"seek={seek_outcome} max_items={max_items}"
+                if legal:
+                    self.assertTrue(summary["ok"], msg=msg + json.dumps(summary, indent=2))
+                else:
+                    self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT), msg=msg)
+
     def test_ring_drain_sleeps_on_repeated_lag_until_timeout(self) -> None:
         read_calls = 0
         seek_calls = 0
@@ -2673,15 +2693,116 @@ class RingCheckerFollowupTests(unittest.TestCase):
             labels={"runtime": "stub", "consistency": "linearizable", "durability": "memory"},
         )
         rdr = RingReaderClient(_AlwaysLagAdapter(), cfg, "r0", 0)  # type: ignore[arg-type]
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(WorkloadIncomplete):
             rdr.drain(rec)
         self.assertEqual(seek_calls, read_calls)
         self.assertGreaterEqual(read_calls, 1)
         self.assertLessEqual(read_calls, 20)
 
 
+class _FakeTime:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _StubAdapter:
+    name = "stub"
+
+    def __init__(self, port: object) -> None:
+        self._port = port
+
+    def open_queue(self, name: str) -> object:
+        return self._port
+
+    def open_ring(self, name: str) -> object:
+        return self._port
+
+
+def _stub_recorder(workload: str) -> InMemoryRecorder:
+    return InMemoryRecorder(
+        workload=workload,
+        adapter="stub",
+        labels={"runtime": "stub", "consistency": "linearizable", "durability": "memory"},
+    )
+
+
 class DrainTimeoutTests(unittest.TestCase):
     """A drain gives up only when it stops making progress, and the CLI reports that as incomplete."""
+
+    def test_queue_drain_gives_up_on_a_queue_that_redelivers_one_item_forever(self) -> None:
+        class _Queue:
+            def get(self, timeout: float = 0.0) -> bytes:
+                return encode_item_payload("p0:0", 24)
+
+            def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
+                return [encode_item_payload("p0:0", 24)]
+
+        cfg = WorkloadConfig(name_prefix="redeliver", drain_idle_rounds=2, drain_timeout_s=0.05)
+        for cls, wl in (
+            (QueueConsumerClient, WORKLOAD_QUEUE_MPMC),
+            (QueueRevisionsConsumerClient, WORKLOAD_QUEUE_REVISIONS),
+        ):
+            t0 = time.monotonic()
+            with self.assertRaises(WorkloadIncomplete, msg=wl):
+                cls(_StubAdapter(_Queue()), cfg, "c0", 0).drain(_stub_recorder(wl))  # type: ignore[arg-type]
+            self.assertLess(time.monotonic() - t0, 2.0, msg=wl)
+
+    def test_ring_drain_gives_up_on_a_ring_that_repeats_one_entry_forever(self) -> None:
+        class _Ring:
+            def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                return [(0, encode_item_payload("a0:0", 24))]
+
+        cfg = WorkloadConfig(name_prefix="repeat", drain_idle_rounds=2, drain_timeout_s=0.05)
+        t0 = time.monotonic()
+        with self.assertRaises(WorkloadIncomplete):
+            RingReaderClient(_StubAdapter(_Ring()), cfg, "r0", 0).drain(  # type: ignore[arg-type]
+                _stub_recorder(WORKLOAD_RING_FANOUT)
+            )
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_drain_gives_up_when_every_claim_stays_ambiguous(self) -> None:
+        fake = _FakeTime()
+        cfg = WorkloadConfig(drain_timeout_s=20.0)
+
+        def step() -> tuple[str, int]:
+            self.assertLess(fake.now, 1000.0, "the wait for an ambiguous claim was extended without bound")
+            fake.now += 0.1
+            return OUTCOME_AMBIGUOUS, 0
+
+        with mock.patch("data_workloads.workloads.time", fake), self.assertRaises(WorkloadIncomplete):
+            _drain_until_idle(
+                step, cfg, "ambiguous", min_wait_until_fn=lambda: fake.now + 15.5, max_extension_s=15.5
+            )
+        self.assertGreaterEqual(fake.now, 20.0 + 15.5)
+        self.assertLess(fake.now, 60.0)
+
+    def test_drain_stops_at_the_overall_cap_even_while_items_keep_arriving(self) -> None:
+        fake = _FakeTime()
+        cfg = WorkloadConfig(drain_timeout_s=20.0, drain_cap_s=100.0)
+
+        def step() -> tuple[str, int]:
+            self.assertLess(fake.now, 1000.0, "the overall cap was not applied")
+            fake.now += 1.0
+            return OUTCOME_OK, 1
+
+        with mock.patch("data_workloads.workloads.time", fake):
+            with self.assertRaisesRegex(WorkloadIncomplete, "still running after 100.0s"):
+                _drain_until_idle(step, cfg, "endless")
+        self.assertLess(fake.now, 110.0)
+
+    def test_an_incomplete_client_does_not_hide_another_clients_error(self) -> None:
+        incomplete, crash = WorkloadIncomplete("gave up"), ValueError("truncated item payload")
+        with self.assertRaises(ValueError):
+            _raise_first([incomplete, crash])
+        with self.assertRaises(WorkloadIncomplete):
+            _raise_first([incomplete, WorkloadIncomplete("also gave up")])
+        _raise_first([])
 
     def test_drain_outlasts_its_timeout_while_items_keep_arriving(self) -> None:
         cfg = WorkloadConfig(drain_idle_rounds=2, drain_timeout_s=0.05)
@@ -2753,6 +2874,7 @@ class DrainTimeoutTests(unittest.TestCase):
             )
             summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual(rc, 3)
+        self.assertFalse(summary["ok"])
         rows = {}
         for ln in out_buf.getvalue().splitlines():
             if ln.startswith("RESULT "):
@@ -2764,11 +2886,38 @@ class DrainTimeoutTests(unittest.TestCase):
         self.assertIn("incomplete: queue_mpmc: queue_mpmc drain made no progress", err_buf.getvalue())
         self.assertNotIn("Traceback", err_buf.getvalue())
 
-    def test_cli_refuses_a_non_positive_drain_timeout(self) -> None:
-        with contextlib.redirect_stderr(io.StringIO()) as err_buf:
-            rc = cli_main(["run", "--adapter", "memory", "--drain-timeout", "0"])
-        self.assertEqual(rc, 2)
-        self.assertIn("--drain-timeout", err_buf.getvalue())
+    def test_cli_exits_1_only_for_a_violation_in_a_workload_that_completed(self) -> None:
+        def _give_up(workload: str, *a: object, **k: object) -> None:
+            run_workload_threaded(workload, *a, **k)  # type: ignore[arg-type]
+            if workload == WORKLOAD_QUEUE_MPMC:
+                raise WorkloadIncomplete("gave up")
+
+        for violated, want in ((WORKLOAD_DICT_RW, 1), (WORKLOAD_QUEUE_MPMC, 3)):
+
+            def _check(paths: list[Path], violated: str = violated) -> dict:
+                summary = check_history_files(paths)
+                summary["workloads"][violated]["violation_count"] = 1
+                summary["ok"] = False
+                return summary
+
+            with (
+                tempfile.TemporaryDirectory(prefix="dw-exit-") as tmp,
+                mock.patch("data_workloads.__main__.run_workload_threaded", _give_up),
+                mock.patch("data_workloads.__main__.check_history_files", _check),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = cli_main(
+                    ["run", "--adapter", "memory", "--workloads", "dict_rw,queue_mpmc", "--out-dir", tmp]
+                )
+            self.assertEqual(rc, want, msg=violated)
+
+    def test_cli_refuses_a_drain_timeout_that_is_not_a_positive_number(self) -> None:
+        for bad in ("0", "-1", "nan", "inf"):
+            with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                rc = cli_main(["run", "--adapter", "memory", "--drain-timeout", bad])
+            self.assertEqual(rc, 2, msg=bad)
+            self.assertIn("--drain-timeout", err_buf.getvalue(), msg=bad)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -29,6 +30,10 @@ from .workloads import (
     run_workload_threaded,
     validate_capabilities,
 )
+
+
+def _positive(x: float) -> bool:
+    return math.isfinite(x) and x > 0.0
 
 
 def _parse_workloads(raw: str) -> list[str]:
@@ -130,20 +135,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if ops_per_client is not None and ops_per_client < 1:
         print("error: --ops must be >= 1", file=sys.stderr)
         return 2
-    if duration_s is not None and duration_s <= 0.0:
+    if duration_s is not None and not _positive(duration_s):
         print("error: --duration must be > 0", file=sys.stderr)
         return 2
     if post_mark_duration_s is not None:
-        if post_mark_duration_s <= 0.0:
+        if not _positive(post_mark_duration_s):
             print("error: --post-mark-duration must be > 0", file=sys.stderr)
             return 2
         if not args.mark_file:
             print("error: --post-mark-duration requires --mark-file", file=sys.stderr)
             return 2
-    if args.queue_visibility_timeout < 0.0:
+    if not (math.isfinite(args.queue_visibility_timeout) and args.queue_visibility_timeout >= 0.0):
         print("error: --queue-visibility-timeout must be >= 0", file=sys.stderr)
         return 2
-    if args.drain_timeout <= 0.0:
+    if not _positive(args.drain_timeout):
         print("error: --drain-timeout must be > 0", file=sys.stderr)
         return 2
 
@@ -250,7 +255,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 _run_one(wl, hpath)
 
         summary = check_history_files(history_files)
+        violated = any(
+            info["violation_count"] for wl, info in summary["workloads"].items() if wl not in incomplete
+        )
         summary["incomplete"] = incomplete
+        summary["ok"] = bool(summary["ok"]) and not incomplete
         summary_text = json.dumps(summary, indent=2, sort_keys=True)
         (out_dir / "summary.json").write_text(summary_text + "\n", encoding="utf-8")
 
@@ -263,9 +272,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if not summary["ok"]:
             print(summary_text, file=sys.stderr)
 
-        if incomplete:
-            return 3
-        return 0 if summary["ok"] else 1
+        if violated:
+            return 1
+        return 3 if incomplete else 0
     except BadHistoryError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -74,7 +74,7 @@ class WorkloadIncomplete(TimeoutError):
     """A drain or final read gave up, so the history is not checkable for lost writes."""
 
 
-_DRAIN_RETRY = "retry"
+_DRAIN_STALE = "stale"
 
 
 @dataclass(frozen=True)
@@ -96,6 +96,7 @@ class WorkloadConfig:
     revision_switch_fraction: float = 0.5
     drain_idle_rounds: int = 3
     drain_timeout_s: float = 20.0
+    drain_cap_s: float = 1800.0
     counter_delta: int = 1
     lock_ttl_s: float = 0.2
     lock_acquire_timeout_s: float = 1.5
@@ -284,12 +285,17 @@ def _drain_until_idle(
     *,
     idle_sleep_s: float = 0.0,
     min_wait_until_fn: Callable[[], float | None] | None = None,
+    max_extension_s: float = 0.0,
 ) -> None:
     """Step until `drain_idle_rounds` empty steps in a row.
 
-    `step_fn` returns `(OUTCOME_OK, n)`; any other outcome is retried after a backoff and is
-    neither progress nor an idle round. Gives up after `drain_timeout_s` without progress.
+    `step_fn` returns `(OUTCOME_OK, n)` for `n` new items, `(_DRAIN_STALE, 0)` for a step that
+    was neither empty nor new, and any other outcome for a step to retry after a backoff. Only
+    new items are progress. Gives up after `drain_timeout_s` without progress (plus at most
+    `max_extension_s` and a margin while `min_wait_until_fn` asks to wait), and after
+    `drain_cap_s` in any case.
     """
+    cap = time.monotonic() + config.drain_cap_s
     stalled_at = time.monotonic() + config.drain_timeout_s
     idle = 0
     backoff = config.retry_backoff_s
@@ -297,7 +303,8 @@ def _drain_until_idle(
         min_until = min_wait_until_fn() if min_wait_until_fn is not None else None
         deadline = stalled_at
         if min_until is not None:
-            deadline = max(deadline, min_until + max(5.0, config.drain_timeout_s * 0.5))
+            margin = max(5.0, config.drain_timeout_s * 0.5)
+            deadline = max(deadline, min(min_until, stalled_at + max_extension_s) + margin)
         now = time.monotonic()
         if idle >= config.drain_idle_rounds and (min_until is None or now >= min_until):
             return
@@ -305,6 +312,8 @@ def _drain_until_idle(
             raise WorkloadIncomplete(
                 f"{label} drain made no progress for {config.drain_timeout_s}s"
             )
+        if now >= cap:
+            raise WorkloadIncomplete(f"{label} drain still running after {config.drain_cap_s}s")
         outcome, count = step_fn()
         if outcome == OUTCOME_OK:
             backoff = config.retry_backoff_s
@@ -318,6 +327,8 @@ def _drain_until_idle(
             else:
                 idle = 0
                 stalled_at = time.monotonic() + config.drain_timeout_s
+        elif outcome == _DRAIN_STALE:
+            idle = 0
         else:
             idle = 0
             backoff = _backoff_sleep(backoff, config, deadline)
@@ -481,8 +492,20 @@ def _queue_get_step(
     intended_ns: int | None,
     extra_meta: dict[str, Any] | None = None,
     ambig_claim_state: _AmbiguousClaimState | None = None,
+    seen: set[str] | None = None,
 ) -> tuple[str, int]:
+    """With `seen` (a drain), a delivery of only already-seen items is `_DRAIN_STALE`."""
     start_meta: dict[str, Any] = {"max_items": batch_n, **(extra_meta or {})}
+
+    def _result(outcome: str, ids: list[str]) -> tuple[str, int]:
+        if outcome != OUTCOME_OK or not ids:
+            return outcome, 0
+        if seen is not None:
+            fresh = [i for i in ids if i not in seen]
+            seen.update(fresh)
+            if not fresh:
+                return _DRAIN_STALE, 0
+        return outcome, len(ids)
 
     def _ambig(exc: Ambiguous) -> dict[str, Any]:
         decoded = _decode_ambig_items(exc.items)
@@ -497,14 +520,14 @@ def _queue_get_step(
             intended_ns=intended_ns, start_meta=start_meta,
             end_key=lambda iid: iid, end_value=lambda iid: iid, ambig_meta=_ambig,
         )
-        return outcome, (1 if outcome == OUTCOME_OK and item_id is not None else 0)
+        return _result(outcome, [] if item_id is None else [item_id])
     outcome, item_ids = _recorded_op(
         recorder, workload, client_id, "get_many", None, None,
         lambda: [decode_item_payload(r) for r in queue.get_many(batch_n, timeout=timeout)],
         intended_ns=intended_ns, start_meta=start_meta,
         end_key=lambda iids: iids[0] if iids else None, end_value=lambda iids: iids, ambig_meta=_ambig,
     )
-    return outcome, (len(item_ids) if outcome == OUTCOME_OK and item_ids is not None else 0)
+    return _result(outcome, item_ids or [])
 
 
 class QueueProducerClient:
@@ -548,25 +571,32 @@ class QueueConsumerClient:
     def saw_ambiguous_claim(self) -> bool:
         return self._ambig_claim_state.seen
 
+    def _step(
+        self, recorder: Any, timeout: float, intended_ns: int | None, seen: set[str] | None = None
+    ) -> tuple[str, int]:
+        self._steps += 1
+        return _queue_get_step(
+            recorder, WORKLOAD_QUEUE_MPMC, self._client_id, self._queue,
+            _batch_size(self._config, self._steps), timeout, intended_ns,
+            ambig_claim_state=self._ambig_claim_state, seen=seen,
+        )
+
     def step(
         self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
     ) -> tuple[str, int]:
-        self._steps += 1
         eff_t = self._config.queue_get_timeout_s if timeout is None else float(timeout)
-        return _queue_get_step(
-            recorder, WORKLOAD_QUEUE_MPMC, self._client_id, self._queue,
-            _batch_size(self._config, self._steps), eff_t, intended_ns,
-            ambig_claim_state=self._ambig_claim_state,
-        )
+        return self._step(recorder, eff_t, intended_ns)
 
     def drain(self, recorder: Any) -> None:
         drain_t = max(0.05, min(0.25, self._config.queue_get_timeout_s * 2.0))
         vis_s = _queue_visibility_timeout_s(self._queue, self._config)
+        seen: set[str] = set()
         _drain_until_idle(
-            lambda: self.step(recorder, timeout=drain_t),
+            lambda: self._step(recorder, drain_t, None, seen),
             self._config,
             "queue_mpmc",
             min_wait_until_fn=lambda: self._ambig_claim_state.min_drain_until(vis_s),
+            max_extension_s=vis_s + 0.5,
         )
 
 
@@ -649,13 +679,20 @@ class QueueRevisionsConsumerClient:
         self._steps = 0
         self._q_idx = 0
 
-    def _step_q(self, recorder: Any, q_idx: int, timeout: float, intended_ns: int | None) -> tuple[str, int]:
+    def _step_q(
+        self,
+        recorder: Any,
+        q_idx: int,
+        timeout: float,
+        intended_ns: int | None,
+        seen: set[str] | None = None,
+    ) -> tuple[str, int]:
         self._steps += 1
         qname, queue = self._queues[q_idx]
         return _queue_get_step(
             recorder, WORKLOAD_QUEUE_REVISIONS, self._client_id, queue,
             _batch_size(self._config, self._steps), timeout, intended_ns,
-            extra_meta={"queue": qname}, ambig_claim_state=self._ambig_claim_state,
+            extra_meta={"queue": qname}, ambig_claim_state=self._ambig_claim_state, seen=seen,
         )
 
     def step(
@@ -669,13 +706,15 @@ class QueueRevisionsConsumerClient:
 
     def drain(self, recorder: Any) -> None:
         drain_t = max(0.05, min(0.25, self._config.queue_get_timeout_s * 2.0))
+        seen: set[str] = set()
         for q_idx in (0, 1):
             vis_s = _queue_visibility_timeout_s(self._queues[q_idx][1], self._config)
             _drain_until_idle(
-                lambda i=q_idx: self._step_q(recorder, i, drain_t, None),
+                lambda i=q_idx: self._step_q(recorder, i, drain_t, None, seen),
                 self._config,
                 "queue_revisions",
                 min_wait_until_fn=lambda v=vis_s: self._ambig_claim_state.min_drain_until(v),
+                max_extension_s=vis_s + 0.5,
             )
 
 
@@ -877,7 +916,8 @@ class RingReaderClient:
         timeout: float | None = None,
         intended_ns: int | None = None,
         drain: bool = False,
-    ) -> tuple[str, int, bool]:
+    ) -> tuple[str, int, bool, int]:
+        """Returns `(outcome, entries read, sought after a lag report, highest seq read or -1)`."""
         eff_t = self._config.ring_read_timeout_s if timeout is None else float(timeout)
         use_server = self._cursor_mode == "server"
 
@@ -912,22 +952,37 @@ class RingReaderClient:
                 recorder, WORKLOAD_RING_FANOUT, self._client_id, "seek_earliest", self._client_id,
                 None, lambda: int(self._ring.seek_earliest(self._client_id)), end_value=lambda c: c,
             )
-            return seek_outcome, 0, True
-        return outcome, (len(res[1]) if outcome == OUTCOME_OK and res is not None else 0), False
+            return seek_outcome, 0, True, -1
+        entries = res[1] if outcome == OUTCOME_OK and res is not None else []
+        return outcome, len(entries), False, max((e[0] for e in entries), default=-1)
 
     def step(
         self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
     ) -> tuple[str, int]:
-        outcome, count, _ = self._step(recorder, timeout=timeout, intended_ns=intended_ns)
+        outcome, count, _, _ = self._step(recorder, timeout=timeout, intended_ns=intended_ns)
         return outcome, count
 
     def drain(self, recorder: Any) -> None:
-        def drain_step() -> tuple[str, int]:
-            # A lag report followed by a seek is not an empty read, and not progress either.
-            outcome, count, sought = self._step(recorder, drain=True)
-            return (_DRAIN_RETRY if outcome == OUTCOME_OK and sought else outcome), count
+        idle_sleep_s = 0.01
+        high = -1
 
-        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
+        def drain_step() -> tuple[str, int]:
+            # Progress is a read that goes past the highest sequence number this drain has seen.
+            # A lag report followed by a seek, or a read of entries already seen, is neither that
+            # nor an empty read.
+            nonlocal high
+            outcome, count, sought, top = self._step(recorder, drain=True)
+            if outcome != OUTCOME_OK:
+                return outcome, 0
+            if sought:
+                time.sleep(idle_sleep_s)
+                return _DRAIN_STALE, 0
+            if count and top <= high:
+                return _DRAIN_STALE, 0
+            high = max(high, top)
+            return outcome, count
+
+        _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=idle_sleep_s)
 
 
 # ---------------------------------------------------------------------------
@@ -963,12 +1018,16 @@ def _spawn_guarded(
     return threads
 
 
+def _raise_first(errors: list[BaseException]) -> None:
+    if errors:
+        raise next((e for e in errors if not isinstance(e, WorkloadIncomplete)), errors[0])
+
+
 def _run_parallel(tasks: list[Callable[[], Any]]) -> None:
     errors: list[BaseException] = []
     for t in _spawn_guarded(tasks, errors, threading.Lock()):
         t.join()
-    if errors:
-        raise errors[0]
+    _raise_first(errors)
 
 
 def _run_producer_consumer(
@@ -996,8 +1055,7 @@ def _run_producer_consumer(
     done.set()
     for t in cons_threads:
         t.join()
-    if errors:
-        raise errors[0]
+    _raise_first(errors)
 
 
 def run_workload_threaded(

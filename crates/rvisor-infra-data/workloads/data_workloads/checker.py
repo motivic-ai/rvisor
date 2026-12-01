@@ -654,6 +654,7 @@ class _RingTracker:
         self.high_seq: dict[str, int] = {}
         self.expected_after_seek: dict[str, int | None] = {}
         self.last_seek: dict[str, int] = {}
+        self.lag_earliest: dict[str, int] = {}
         self.server_ambiguous_budget: dict[str, int] = {}
         self.server_ambiguous_unbounded: set[str] = set()
         self.seen_ambig_seq: dict[int, str] = {}
@@ -741,6 +742,9 @@ class _RingTracker:
         if isinstance(val, dict) and val.get("lagged"):
             self.expected_after_seek[reader] = None
             self.lag_events += 1
+            earliest = val.get("earliest_seq")
+            if _is_int(earliest):
+                self.lag_earliest[reader] = max(self.lag_earliest.get(reader, earliest), earliest)
             return
         if not isinstance(val, list):
             raise BadHistoryError(f"ring_fanout read value must be list or lagged dict, got {val!r}")
@@ -835,15 +839,16 @@ class _RingTracker:
                         {"reader": reader, "high_seq": high, "max_acked_seq": max_acked},
                     )
             else:
-                last_seek = self.last_seek.get(reader)
-                if high is not None and last_seek is not None:
-                    next_unread = max(high + 1, last_seek)
-                elif high is not None:
-                    next_unread = high + 1
-                elif last_seek is not None:
-                    next_unread = last_seek
-                else:
-                    next_unread = min_acked
+                floors = [
+                    f
+                    for f in (
+                        None if high is None else high + 1,
+                        self.last_seek.get(reader),
+                        self.lag_earliest.get(reader),
+                    )
+                    if f is not None
+                ]
+                next_unread = max(floors, default=min_acked)
                 short_by = max_acked - next_unread + 1
                 if short_by > budget:
                     vt.add(
