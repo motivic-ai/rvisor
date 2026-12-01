@@ -47,7 +47,9 @@ pub use kvm::{
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use kvm::arm64::{Arm64BootState, Arm64IrqChip, Arm64VcpuConfig, Arm64VmConfig};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use kvm::x86_64::{X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};
+pub use kvm::x86_64::{
+    X86_64BootState, X86_64IrqChip, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use kvm::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
 #[cfg(all(

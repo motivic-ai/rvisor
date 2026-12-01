@@ -16,12 +16,26 @@ use super::machine_state::{
 use super::uapi::{
     KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
     KVM_PIT_SPEAKER_DUMMY, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_TSS_ADDR, KvmPitConfig, KvmRegs, KvmSregs,
+    KVM_SET_TSS_ADDR, KvmDtable, KvmPitConfig, KvmRegs, KvmSegment, KvmSregs,
 };
 
 const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
+
+const CR0_PE: u64 = 1 << 0;
+const CR0_MP: u64 = 1 << 1;
+const CR0_ET: u64 = 1 << 4;
+const CR0_NE: u64 = 1 << 5;
+const CR0_WP: u64 = 1 << 16;
+const CR0_AM: u64 = 1 << 18;
+const CR0_PG: u64 = 1 << 31;
+const CR4_PAE: u64 = 1 << 5;
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
+
+const LONG_MODE_CS_SELECTOR: u16 = 0x10;
+const LONG_MODE_DATA_SELECTOR: u16 = 0x18;
 
 /// Linux x86-64 KVM machine architecture marker.
 pub struct X86_64;
@@ -40,13 +54,30 @@ pub struct X86_64IrqChip {
     pub(super) save_msrs: Vec<u32>,
 }
 
-/// Initial boot register state for an x86-64 KVM vCPU.
+/// Initial register state of the boot vCPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86_64BootState {
     /// Initial instruction pointer.
     pub rip: u64,
     /// Initial `rsi` value (e.g. boot parameters pointer).
     pub rsi: u64,
+    /// `None`: 16-bit real mode at `rip`. `Some`: 64-bit mode with paging on.
+    pub long_mode: Option<X86_64LongMode>,
+}
+
+/// What 64-bit entry needs beyond `rip` and `rsi`. The tables these point at
+/// are in guest RAM and are the caller's to write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86_64LongMode {
+    /// Guest physical address of the top-level page table.
+    pub cr3: u64,
+    /// Guest physical address of a descriptor table whose selector `0x10` is a
+    /// flat 64-bit code segment and `0x18` a flat data segment.
+    pub gdt_base: u64,
+    /// Byte limit (size minus one) of the descriptor table at `gdt_base`.
+    pub gdt_limit: u16,
+    /// Initial stack pointer.
+    pub rsp: u64,
 }
 
 const _: () = {
@@ -54,12 +85,74 @@ const _: () = {
     let _ = assert_send_sync::<Machine<X86_64>>;
 };
 
+const fn long_mode_cs_segment() -> KvmSegment {
+    KvmSegment {
+        base: 0,
+        limit: 0xffff_ffff,
+        selector: LONG_MODE_CS_SELECTOR,
+        typ: 11,
+        present: 1,
+        dpl: 0,
+        db: 0,
+        s: 1,
+        l: 1,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
+const fn long_mode_data_segment() -> KvmSegment {
+    KvmSegment {
+        base: 0,
+        limit: 0xffff_ffff,
+        selector: LONG_MODE_DATA_SELECTOR,
+        typ: 3,
+        present: 1,
+        dpl: 0,
+        db: 1,
+        s: 1,
+        l: 0,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
 fn apply_boot_state(vcpu: &VcpuGuard<'_>, boot: &X86_64BootState) -> Result<(), PlatformError> {
     let mut sregs = KvmSregs::default();
     kvm_ioctl(vcpu.as_raw_fd(), KVM_GET_SREGS, (&raw mut sregs) as c_long)
         .map_err(errno_to_platform_error)?;
-    sregs.cs.base = 0;
-    sregs.cs.selector = 0;
+
+    let rsp = match boot.long_mode {
+        None => {
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            0
+        }
+        Some(lm) => {
+            sregs.cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_AM | CR0_PG;
+            sregs.cr3 = lm.cr3;
+            sregs.cr4 = CR4_PAE;
+            sregs.efer = EFER_LME | EFER_LMA;
+            sregs.cs = long_mode_cs_segment();
+            let data = long_mode_data_segment();
+            sregs.ds = data;
+            sregs.es = data;
+            sregs.ss = data;
+            sregs.fs = data;
+            sregs.gs = data;
+            sregs.gdt = KvmDtable {
+                base: lm.gdt_base,
+                limit: lm.gdt_limit,
+                padding: [0; 3],
+            };
+            lm.rsp
+        }
+    };
+
     kvm_ioctl(
         vcpu.as_raw_fd(),
         KVM_SET_SREGS,
@@ -70,6 +163,7 @@ fn apply_boot_state(vcpu: &VcpuGuard<'_>, boot: &X86_64BootState) -> Result<(), 
     let regs = KvmRegs {
         rip: boot.rip,
         rsi: boot.rsi,
+        rsp,
         rflags: 2,
         ..KvmRegs::default()
     };
@@ -288,6 +382,7 @@ mod tests {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_vcpu_boot_state");
