@@ -113,7 +113,8 @@ pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
         | VolumeClientError::UnexpectedResponse(_)
         | VolumeClientError::Wire(_)
         | VolumeClientError::Ring(_)
-        | VolumeClientError::NotLeader(_) => Errno::EIO,
+        | VolumeClientError::NotLeader(_)
+        | VolumeClientError::InconsistentState(_) => Errno::EIO,
         VolumeClientError::Remote { code, .. } => match code {
             crate::error::wire_code::NO_SUCH_VOLUME | crate::error::wire_code::NOT_FOUND => {
                 Errno::ENOENT
@@ -1610,9 +1611,10 @@ impl FsBacking for VolumeFsBacking {
     ///
     /// - Local-only symlinks register in `local_symlinks` + `local_symlink_names`.
     /// - Entries created via `create_entry_in_backing` attach their live `Handle<Inode>`.
-    /// - Hardlinks (`Filesystem::link_inode`, which bypasses `create_entry_in_backing` and
-    ///   reuses an already-live inode) record `VolumeClientError::Unsupported` without
-    ///   mutating existing volume mappings.
+    /// - If the volume inode is already attached (a create raced a concurrent rename or
+    ///   unlink of the same name before `Filesystem::create_entry` re-acquired the parent
+    ///   guard), record `VolumeClientError::InconsistentState` without mutating existing
+    ///   volume mappings.
     fn on_entry_created(
         &self,
         parent_ino: u64,
@@ -1624,37 +1626,37 @@ impl FsBacking for VolumeFsBacking {
     ) {
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
         if is_symlink(mode) {
-            if !guard.local_symlinks.contains(&child_ino) {
-                guard.local_symlinks.insert(child_ino);
-                guard
-                    .local_symlink_names
-                    .insert((parent_ino, name.to_vec()), child_ino);
-            } else {
-                drop(guard);
-                self.state.record_error(VolumeClientError::Unsupported(
-                    "hardlinks are not supported by volume protocol v1".into(),
-                ));
-            }
+            guard.local_symlinks.insert(child_ino);
+            guard
+                .local_symlink_names
+                .insert((parent_ino, name.to_vec()), child_ino);
             return;
         }
         if let Some(meta) = guard.entry_meta.get_mut(&child_ino) {
             if meta.inode.is_some() {
+                let vol_ino = meta.vol_ino;
                 drop(guard);
-                self.state.record_error(VolumeClientError::Unsupported(
-                    "hardlinks are not supported by volume protocol v1".into(),
-                ));
+                self.state
+                    .record_error(VolumeClientError::InconsistentState(format!(
+                        "entry created for volume inode {vol_ino} that is already attached \
+                         (create raced a rename or unlink of the same name)"
+                    )));
                 return;
             }
             meta.inode = child_inode.is_valid().then_some(child_inode);
             let vol_ino = meta.vol_ino;
             guard.register_live_inode(vol_ino, child_inode);
-        } else if guard.vfs_to_vol.contains_key(&child_ino)
-            || (backend_id != 0 && guard.backend_to_vol.contains_key(&backend_id))
-        {
+        } else if let Some(vol_ino) = guard.vfs_to_vol.get(&child_ino).copied().or_else(|| {
+            (backend_id != 0)
+                .then(|| guard.backend_to_vol.get(&backend_id).copied())
+                .flatten()
+        }) {
             drop(guard);
-            self.state.record_error(VolumeClientError::Unsupported(
-                "hardlinks are not supported by volume protocol v1".into(),
-            ));
+            self.state
+                .record_error(VolumeClientError::InconsistentState(format!(
+                    "entry created for volume inode {vol_ino} that is already attached \
+                     (create raced a rename or unlink of the same name)"
+                )));
         }
     }
 
@@ -2168,5 +2170,303 @@ impl VolumeFs {
         mount_path: &[u8],
     ) -> Result<(), Errno> {
         vfs.umount_at(thread, fs_ctx, mount_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct UnusedMountOps;
+
+    impl VolumeMountOps for UnusedMountOps {
+        fn lookup(&self, _parent: InodeId, _name: &str) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn readdir(&self, _dir: InodeId) -> Result<Vec<DirEntry>, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn getattr(&self, _inode: InodeId) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn cached_attr(&self, _inode: InodeId) -> Option<InodeAttr> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn setattr(
+            &self,
+            _inode: InodeId,
+            _mode: Option<u32>,
+            _uid: Option<u32>,
+            _gid: Option<u32>,
+            _size: Option<u64>,
+            _mtime_unix_ms: Option<u64>,
+            _atime_unix_ms: Option<u64>,
+        ) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn create(
+            &self,
+            _parent: InodeId,
+            _name: &str,
+            _mode: u32,
+            _uid: u32,
+            _gid: u32,
+        ) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn mkdir(
+            &self,
+            _parent: InodeId,
+            _name: &str,
+            _mode: u32,
+            _uid: u32,
+            _gid: u32,
+        ) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn unlink(
+            &self,
+            _parent: InodeId,
+            _name: &str,
+            _is_dir: bool,
+        ) -> Result<(), VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn rename(
+            &self,
+            _old_parent: InodeId,
+            _old_name: &str,
+            _new_parent: InodeId,
+            _new_name: &str,
+        ) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn open(
+            &self,
+            _inode: InodeId,
+            _flags: VolOpenFlags,
+        ) -> Result<OpenHandle, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn read(
+            &self,
+            _handle: OpenHandle,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Vec<u8>, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn write(
+            &self,
+            _handle: OpenHandle,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<usize, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn write_append(
+            &self,
+            _handle: OpenHandle,
+            _vol_ino: InodeId,
+            _data: &[u8],
+        ) -> Result<(usize, u64), VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn close(&self, _handle: OpenHandle) -> Result<(), VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn fsync_file(&self, _inode: InodeId) -> Result<(), VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn fsync_dir(&self, _dir_inode: InodeId) -> Result<u32, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn publish_dirty(&self, _inode: InodeId) -> Result<u64, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn dirty_bytes(&self, _inode: InodeId) -> u64 {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn is_unpublished_dir_file(&self, _inode: InodeId) -> bool {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn effective_attr(&self, _attr: InodeAttr) -> InodeAttr {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn truncate(
+            &self,
+            _inode: InodeId,
+            _new_size: u64,
+        ) -> Result<InodeAttr, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn poll_and_handle_recalls(
+            &self,
+            _poll_service: bool,
+        ) -> Result<Vec<RecallOutcome>, VolumeClientError> {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+        fn export_mount_state(&self) -> VolumeMountSnapshot {
+            unreachable!("on_entry_created must not issue mount RPCs")
+        }
+    }
+
+    fn test_backing() -> (Arc<VolumeFsState>, VolumeFsBacking) {
+        let registry = VolumeFsRegistry::new();
+        let state = Arc::new(VolumeFsState::new(
+            1,
+            VolumeFsConfig::default(),
+            Arc::new(UnusedMountOps),
+        ));
+        registry.register_mount(Arc::clone(&state));
+        let backing = VolumeFsBacking {
+            state: Arc::clone(&state),
+            registry,
+        };
+        (state, backing)
+    }
+
+    fn assert_already_attached_error(err: VolumeClientError, expected_vol_ino: InodeId) {
+        let msg = match &err {
+            VolumeClientError::InconsistentState(msg) => msg.as_str(),
+            other => panic!("expected InconsistentState, got {other:?}"),
+        };
+        assert!(
+            msg.contains(&expected_vol_ino.to_string()),
+            "error message should name inode {expected_vol_ino}: {msg}"
+        );
+        assert!(
+            msg.contains("already attached"),
+            "error message should say inode is already attached: {msg}"
+        );
+        assert!(
+            msg.contains("rename or unlink"),
+            "error message should mention create racing rename or unlink: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("hardlink"),
+            "error message must not claim hardlinks: {msg}"
+        );
+        assert_eq!(volume_err_to_errno(err), Errno::EIO);
+    }
+
+    #[test]
+    fn on_entry_created_records_inconsistent_state_when_inode_already_attached() {
+        let (state, backing) = test_backing();
+        let existing_inode = Handle::<Inode>::from_raw_parts(1, 1);
+        let duplicate_inode = Handle::<Inode>::from_raw_parts(2, 1);
+
+        // Case 1: entry_meta already holds a live inode (create raced a rename).
+        let vol_ino_1 = 42;
+        let bid_1 = pack_backend_id(1, 1);
+        {
+            let mut guard = state.table.write().unwrap();
+            guard.link_vfs_to_vol(vol_ino_1, vol_ino_1);
+            guard.backend_to_vol.insert(bid_1, vol_ino_1);
+            guard.vol_to_backend.insert(vol_ino_1, bid_1);
+            guard.register_live_inode(vol_ino_1, existing_inode);
+            guard.entry_meta.insert(
+                vol_ino_1,
+                CachedEntryMeta {
+                    inode: Some(existing_inode),
+                    vol_ino: vol_ino_1,
+                    parent_vol_ino: ROOT_INODE,
+                    name: "bar".into(),
+                    attr: InodeAttr {
+                        inode: vol_ino_1,
+                        parent: ROOT_INODE,
+                        kind: VolFileKind::Regular,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                        mtime_unix_ms: 1,
+                        atime_unix_ms: 1,
+                        nlink: 1,
+                    },
+                },
+            );
+        }
+
+        backing.on_entry_created(
+            ROOT_INODE,
+            b"foo",
+            vol_ino_1,
+            duplicate_inode,
+            S_IFREG | 0o644,
+            bid_1,
+        );
+
+        let err = state
+            .last_error
+            .lock()
+            .unwrap()
+            .take()
+            .expect("must record error when entry_meta already has a live inode");
+        assert_already_attached_error(err, vol_ino_1);
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(guard.entry_meta[&vol_ino_1].inode, Some(existing_inode));
+            assert!(!guard.live_vol_inodes[&vol_ino_1].contains(&duplicate_inode));
+        }
+
+        // Case 2: entry_meta was removed, but vfs_to_vol still maps the inode (create raced an unlink).
+        let vol_ino_2 = 43;
+        {
+            let mut guard = state.table.write().unwrap();
+            guard.link_vfs_to_vol(vol_ino_2, vol_ino_2);
+        }
+
+        backing.on_entry_created(
+            ROOT_INODE,
+            b"unlinked",
+            vol_ino_2,
+            duplicate_inode,
+            S_IFREG | 0o644,
+            0,
+        );
+
+        let err = state
+            .last_error
+            .lock()
+            .unwrap()
+            .take()
+            .expect("must record error when vfs_to_vol already maps the inode");
+        assert_already_attached_error(err, vol_ino_2);
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(guard.vfs_to_vol.get(&vol_ino_2), Some(&vol_ino_2));
+            assert!(!guard.entry_meta.contains_key(&vol_ino_2));
+        }
+
+        // Case 3: entry_meta and vfs_to_vol are absent, but backend_to_vol still maps backend_id.
+        let vol_ino_3 = 44;
+        let bid_3 = pack_backend_id(1, 3);
+        {
+            let mut guard = state.table.write().unwrap();
+            guard.backend_to_vol.insert(bid_3, vol_ino_3);
+            guard.vol_to_backend.insert(vol_ino_3, bid_3);
+        }
+
+        backing.on_entry_created(
+            ROOT_INODE,
+            b"unlinked_bid",
+            999,
+            duplicate_inode,
+            S_IFREG | 0o644,
+            bid_3,
+        );
+
+        let err = state
+            .last_error
+            .lock()
+            .unwrap()
+            .take()
+            .expect("must record error when backend_to_vol already maps backend_id");
+        assert_already_attached_error(err, vol_ino_3);
+        {
+            let guard = state.table.read().unwrap();
+            assert_eq!(guard.backend_to_vol.get(&bid_3), Some(&vol_ino_3));
+        }
     }
 }
