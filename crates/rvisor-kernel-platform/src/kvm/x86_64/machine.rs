@@ -1,8 +1,10 @@
 //! Linux x86-64 [`MachineArch`] implementation for full-VM KVM guests.
 
 use core::ffi::c_long;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::os::fd::AsRawFd;
 
+use rvisor_kernel_arch::x86_64::PAGE_SIZE;
 use rvisor_kernel_core::PlatformError;
 
 use super::super::dirty_ring::VcpuDirtyRing;
@@ -52,9 +54,15 @@ pub struct X86_64VcpuConfig;
 #[derive(Debug)]
 pub struct X86_64IrqChip {
     pub(super) save_msrs: Vec<u32>,
+    boot_state_set: AtomicBool,
 }
 
 /// Initial register state of the boot vCPU.
+///
+/// [`MachineArch::set_boot_state`] is single-shot on x86-64: after a call
+/// succeeds on a machine, any further call on the same machine returns
+/// [`PlatformError::InvalidArgument`]. A call that fails its checks before
+/// changing vCPU state does not consume that shot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86_64BootState {
     /// Initial instruction pointer.
@@ -67,11 +75,17 @@ pub struct X86_64BootState {
 
 /// What 64-bit entry needs beyond `rip` and `rsi`. The tables these point at
 /// are in guest RAM and are the caller's to write.
+///
+/// A table entry or descriptor-table address that leads outside RAM makes the
+/// guest fault without end. `run` then returns only when the vCPU is kicked, as
+/// for any guest loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct X86_64LongMode {
-    /// Guest physical address of the top-level page table.
+    /// Guest physical address of the top-level page table; must be 4 KiB
+    /// aligned and lie wholly inside one registered RAM slot.
     pub cr3: u64,
-    /// Guest physical address of a descriptor table whose selector `0x10` is a
+    /// Linear address (equal to the guest physical address under the identity
+    /// map the caller writes) of a descriptor table whose selector `0x10` is a
     /// flat 64-bit code segment and `0x18` a flat data segment.
     pub gdt_base: u64,
     /// Byte limit (size minus one) of the descriptor table at `gdt_base`.
@@ -121,6 +135,24 @@ const fn long_mode_data_segment() -> KvmSegment {
     }
 }
 
+const fn long_mode_tr_segment() -> KvmSegment {
+    KvmSegment {
+        base: 0,
+        limit: 0xffff,
+        selector: 0,
+        typ: 11,
+        present: 1,
+        dpl: 0,
+        db: 0,
+        s: 0,
+        l: 0,
+        g: 0,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
 fn apply_boot_state(vcpu: &VcpuGuard<'_>, boot: &X86_64BootState) -> Result<(), PlatformError> {
     let mut sregs = KvmSregs::default();
     kvm_ioctl(vcpu.as_raw_fd(), KVM_GET_SREGS, (&raw mut sregs) as c_long)
@@ -144,6 +176,7 @@ fn apply_boot_state(vcpu: &VcpuGuard<'_>, boot: &X86_64BootState) -> Result<(), 
             sregs.ss = data;
             sregs.fs = data;
             sregs.gs = data;
+            sregs.tr = long_mode_tr_segment();
             sregs.gdt = KvmDtable {
                 base: lm.gdt_base,
                 limit: lm.gdt_limit,
@@ -268,7 +301,10 @@ impl MachineArch for X86_64 {
 
         Ok(Machine {
             vcpus: vcpu_fds,
-            irqchip: X86_64IrqChip { save_msrs },
+            irqchip: X86_64IrqChip {
+                save_msrs,
+                boot_state_set: AtomicBool::new(false),
+            },
             config: (vm_cfg.clone(), vcpus.to_vec()),
             vm,
         })
@@ -282,10 +318,17 @@ impl MachineArch for X86_64 {
         for vcpu in &m.vcpus {
             guards.push(vcpu.lock()?);
         }
-        if m.vcpus.iter().any(VcpuFd::has_run) {
+        if m.vcpus.iter().any(VcpuFd::has_run) || m.irqchip.boot_state_set.load(Ordering::Acquire) {
             return Err(PlatformError::InvalidArgument);
         }
-        apply_boot_state(&guards[0], boot)
+        if let Some(lm) = boot.long_mode
+            && (!lm.cr3.is_multiple_of(PAGE_SIZE) || !m.vm.contains_ram_range(lm.cr3, PAGE_SIZE))
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+        apply_boot_state(&guards[0], boot)?;
+        m.irqchip.boot_state_set.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn irq_line(_chip: &Self::IrqChip, device_index: u32) -> Option<u32> {
