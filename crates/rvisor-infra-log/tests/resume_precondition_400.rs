@@ -422,6 +422,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
             exit_count: 1,
             last_snapshot,
             incarnation: 3,
+            result: None,
         };
         let frame = msg.encode_frame(99).unwrap();
         let (_, decoded) = ControlMessage::decode_frame(&frame).unwrap();

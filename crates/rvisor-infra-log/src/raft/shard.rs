@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
-    Attempt, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WorkerId,
+    Attempt, BlobId, Digest, ExitReason, ExitRecord, JobCreateRequest, JobId, LeaderTerm,
+    PlacementEpoch, PlacementKind, PlacementRecord, RECORD_VERSION, ShardId, TenantId, WireError,
+    WorkerId,
 };
 
 use crate::error::LogError;
@@ -70,8 +71,11 @@ pub enum ShardCommand {
     },
     /// Commit a [`PlacementRecord`] (`Assigned`, `MoveIntent`, or `MoveAborted`).
     Placement(PlacementRecord),
-    /// Commit an [`ExitRecord`].
-    Exit(ExitRecord),
+    /// Commit an [`ExitRecord`] with an optional result blob.
+    Exit {
+        record: ExitRecord,
+        result: Option<BlobId>,
+    },
     /// Open a two-phase live-move intent from `source_worker_id` to `target_worker_id`.
     MoveBegin {
         job_id: JobId,
@@ -167,11 +171,25 @@ impl ShardCommand {
                 out.extend_from_slice(&encoded);
                 Ok(out)
             }
-            Self::Exit(rec) => {
-                let encoded = rec.encode().map_err(|e| RaftError::Wire(e.to_string()))?;
-                let mut out = Vec::with_capacity(1 + ExitRecord::WIRE_LEN);
+            Self::Exit { record, result } => {
+                let encoded = record
+                    .encode()
+                    .map_err(|e| RaftError::Wire(e.to_string()))?;
+                let extra = if result.is_some() {
+                    1 + BlobId::WIRE_LEN
+                } else {
+                    1
+                };
+                let mut out = Vec::with_capacity(1 + ExitRecord::WIRE_LEN + extra);
                 out.push(CMD_EXIT);
                 out.extend_from_slice(&encoded);
+                match result {
+                    None => out.push(0),
+                    Some(blob) => {
+                        out.push(1);
+                        out.extend_from_slice(&blob.to_bytes());
+                    }
+                }
                 Ok(out)
             }
             Self::MoveBegin {
@@ -649,14 +667,32 @@ impl ShardStateMachine {
     }
 
     fn apply_exit(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
-        if body.len() != ExitRecord::WIRE_LEN {
+        if body.len() < ExitRecord::WIRE_LEN + 1 {
             return encode_err_reply("invalid exit command length");
         }
-        let rec = match ExitRecord::decode(body) {
+        let rec = match ExitRecord::decode(&body[..ExitRecord::WIRE_LEN]) {
             Ok(r) => r,
             Err(e) => return encode_err_reply(&e.to_string()),
         };
-        match self.log.append_exit(active_term, rec) {
+        let result = match body[ExitRecord::WIRE_LEN] {
+            0 => {
+                if body.len() != ExitRecord::WIRE_LEN + 1 {
+                    return encode_err_reply("invalid exit command length");
+                }
+                None
+            }
+            1 => {
+                let expected = ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN;
+                if body.len() != expected {
+                    return encode_err_reply("invalid exit command length");
+                }
+                Some(BlobId::from_bytes(
+                    body[ExitRecord::WIRE_LEN + 1..expected].try_into().unwrap(),
+                ))
+            }
+            _ => return encode_err_reply("invalid exit result presence byte"),
+        };
+        match self.log.append_exit_with_result(active_term, rec, result) {
             Ok(outcome) => {
                 if matches!(outcome, ExitOutcome::Recorded { .. }) {
                     self.control_ports.remove(&rec.job_id.sequence);
@@ -1272,6 +1308,26 @@ impl ReplicatedShardLog {
     /// `Deduplicated` / validation error) without proposing to Raft, matching v1 replicas
     /// bit-for-bit and preventing mixed-version divergence.
     pub fn append_exit(&self, record: ExitRecord) -> Result<ExitOutcome, RaftError> {
+        self.append_exit_with_result(record, None)
+    }
+
+    /// Replicate and apply an [`ExitRecord`] together with an optional result blob.
+    pub fn append_exit_with_result(
+        &self,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, RaftError> {
+        if let Some(blob) = result {
+            if blob.is_zero() {
+                return Err(RaftError::StateMachine(
+                    LogError::Wire(WireError::InvalidField("exit.result must be non-zero"))
+                        .to_string(),
+                ));
+            }
+            if let Err(err) = blob.tag.algorithm() {
+                return Err(RaftError::StateMachine(LogError::Wire(err).to_string()));
+            }
+        }
         if record.reason == ExitReason::Moved {
             let eff = self.ensure_effective_version_activated()?;
             if eff < SHARD_SM_VERSION_V2 {
@@ -1283,7 +1339,7 @@ impl ReplicatedShardLog {
                     .map_err(|e| RaftError::StateMachine(e.to_string()));
             }
         }
-        let payload = ShardCommand::Exit(record).encode()?;
+        let payload = ShardCommand::Exit { record, result }.encode()?;
         let receipt = self.node.propose(payload)?;
         decode_exit_reply(&receipt.response)
     }
@@ -1434,12 +1490,12 @@ impl ReplicatedShardLog {
             .linearizable_query(move |sm| sm.log.job(job_id).cloned())
     }
 
-    /// Linearizable query returning manifest/spec blob roots for every live job,
-    /// stopped job with a snapshot, and owner-recorded snapshot manifest.
+    /// Linearizable query returning manifest/spec/result blob roots for every live job,
+    /// stopped job with a snapshot, job with a recorded result, and owner-recorded snapshot manifest.
     pub fn live_job_roots(&self) -> Result<Vec<LiveJobRoot>, RaftError> {
         self.node.linearizable_query(|sm| {
             let mut roots = sm.log.live_job_roots();
-            roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob));
+            roots.sort_unstable_by_key(|r| (r.job_id, r.manifest_blob, r.spec_blob, r.result_blob));
             roots
         })
     }
@@ -1954,7 +2010,12 @@ mod tests {
             reason: ExitReason::Moved,
             exited_at_unix_ms: 2000,
         };
-        let moved_cmd = ShardCommand::Exit(moved_rec).encode().unwrap();
+        let moved_cmd = ShardCommand::Exit {
+            record: moved_rec,
+            result: None,
+        }
+        .encode()
+        .unwrap();
         assert_eq!(
             decode_exit_reply(&sm.apply(4, LeaderTerm(1), &moved_cmd)).unwrap(),
             ExitOutcome::NonTerminalMoved { record: moved_rec }
@@ -2087,5 +2148,136 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert_eq!(v2_sm.state_machine_version(), SHARD_SM_VERSION_V1);
+    }
+
+    #[test]
+    fn apply_exit_with_result_stale_duplicate_encoding_bounds_and_snapshot_restore() {
+        let tag = rvisor_protocol::BlobTag::new(
+            rvisor_protocol::HashAlgorithm::Sha256Leaf,
+            rvisor_protocol::BlobClass::Index,
+        );
+        let r_stale = BlobId::new(tag, [0x90; 32]);
+        let r1 = BlobId::new(tag, [0x91; 32]);
+        let r2 = BlobId::new(tag, [0x92; 32]);
+
+        let create_cmd = ShardCommand::CreateBatch {
+            now_unix_ms: 1_000,
+            requests: vec![make_req(7, 1)],
+        }
+        .encode()
+        .unwrap();
+
+        let mut sm = ShardStateMachine::new(7);
+        sm.apply(1, LeaderTerm(1), &create_cmd);
+        let job_id = JobId::new(7, 1);
+
+        let place_cmd = ShardCommand::Placement(PlacementRecord::assigned(
+            job_id,
+            10,
+            Attempt(2),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .encode()
+        .unwrap();
+        check_ok_reply(&sm.apply(2, LeaderTerm(1), &place_cmd)).unwrap();
+
+        let exit_rec = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(2),
+            attempt: Attempt(2),
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: 2_000,
+        };
+
+        // Strict Raft CMD_EXIT wire lengths: 1 + 64 + 1 for None, 1 + 64 + 1 + 33 for Some.
+        let none_cmd = ShardCommand::Exit {
+            record: exit_rec,
+            result: None,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(none_cmd.len(), 1 + ExitRecord::WIRE_LEN + 1);
+        let some_cmd = ShardCommand::Exit {
+            record: exit_rec,
+            result: Some(r1),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            some_cmd.len(),
+            1 + ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN
+        );
+
+        // Truncated, over-long, and invalid-presence CMD_EXIT payloads are refused.
+        assert!(
+            decode_exit_reply(&sm.apply(3, LeaderTerm(1), &none_cmd[..none_cmd.len() - 1]))
+                .is_err()
+        );
+        let mut overlong_none = none_cmd.clone();
+        overlong_none.push(0);
+        assert!(decode_exit_reply(&sm.apply(4, LeaderTerm(1), &overlong_none)).is_err());
+        let mut bad_presence = none_cmd.clone();
+        *bad_presence.last_mut().unwrap() = 2;
+        assert!(decode_exit_reply(&sm.apply(5, LeaderTerm(1), &bad_presence)).is_err());
+        assert!(
+            decode_exit_reply(&sm.apply(
+                6,
+                LeaderTerm(1),
+                &some_cmd[..1 + ExitRecord::WIRE_LEN + 1]
+            ))
+            .is_err()
+        );
+        assert!(
+            decode_exit_reply(&sm.apply(7, LeaderTerm(1), &some_cmd[..some_cmd.len() - 1]))
+                .is_err()
+        );
+        let mut overlong_some = some_cmd.clone();
+        overlong_some.push(0);
+        assert!(decode_exit_reply(&sm.apply(8, LeaderTerm(1), &overlong_some)).is_err());
+        assert_eq!(sm.log.job(job_id).unwrap().result, None);
+
+        // Stale exit carrying a result is rejected and leaves no result.
+        let stale_cmd = ShardCommand::Exit {
+            record: ExitRecord {
+                worker_id: 9,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                ..exit_rec
+            },
+            result: Some(r_stale),
+        }
+        .encode()
+        .unwrap();
+        assert!(decode_exit_reply(&sm.apply(9, LeaderTerm(1), &stale_cmd)).is_err());
+        assert_eq!(sm.log.job(job_id).unwrap().result, None);
+
+        // Current placement exit records r1; duplicate exit with r2 keeps r1.
+        assert!(matches!(
+            decode_exit_reply(&sm.apply(10, LeaderTerm(1), &some_cmd)).unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+        assert_eq!(sm.log.job(job_id).unwrap().result, Some(r1));
+
+        let dup_cmd = ShardCommand::Exit {
+            record: exit_rec,
+            result: Some(r2),
+        }
+        .encode()
+        .unwrap();
+        assert!(matches!(
+            decode_exit_reply(&sm.apply(11, LeaderTerm(1), &dup_cmd)).unwrap(),
+            ExitOutcome::Deduplicated { .. }
+        ));
+        assert_eq!(sm.log.job(job_id).unwrap().result, Some(r1));
+
+        let snap = sm.encode_snapshot().unwrap();
+        let mut restored = ShardStateMachine::new(7);
+        restored.restore_snapshot(&snap).unwrap();
+        assert_eq!(restored.log.job(job_id).unwrap().result, Some(r1));
     }
 }
