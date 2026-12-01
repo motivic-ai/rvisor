@@ -2,7 +2,7 @@
 
 //! Guest-side exec agent for Vivid microVMs (`--stdio` transport in this slice).
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn main() {
     use std::env;
     use std::io;
@@ -32,8 +32,8 @@ fn main() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("rvisor-vivid-agent requires a Unix guest");
+    eprintln!("rvisor-vivid-agent requires a Linux guest");
     std::process::exit(1);
 }

@@ -25,7 +25,7 @@
 //! # }
 //! ```
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod agent;
 pub mod cgroup;
 pub mod error;

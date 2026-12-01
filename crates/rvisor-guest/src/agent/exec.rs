@@ -1,21 +1,20 @@
 //! Subprocess execution, bounded pipe collection, timeout enforcement, and process-group cleanup.
 
 use std::io::{self, ErrorKind, Read};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, kill_process_group, pidfd_open};
 use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 
 use super::{AgentConfig, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_PATH, MAX_EXEC_TIMEOUT_MS};
 
 const READ_BATCH: usize = 16 * 1024;
-const POLL_SLICE: Duration = Duration::from_millis(5);
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
@@ -48,13 +47,11 @@ impl ActiveExecs {
             g.1.clone()
         };
         for ctrl in list {
-            let pgid = {
-                let s = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.cancelled.store(true, Ordering::Release);
-                s.pgid
-            };
-            if let Some(pgid) = pgid {
+            let s = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.cancelled.store(true, Ordering::Release);
+            if let Some(pgid) = s.pgid {
                 let _ = kill_process_group(pgid, Signal::KILL);
+                let _ = kill_process(pgid, Signal::KILL);
             }
         }
     }
@@ -89,6 +86,13 @@ enum ExecFail {
 enum ReadStep {
     More,
     Eof,
+}
+
+#[derive(Default)]
+struct PollReady {
+    pidfd: bool,
+    stdout: bool,
+    stderr: bool,
 }
 
 /// Run one decoded `WardenExec` request. Returns `None` if cancelled by session shutdown.
@@ -137,6 +141,17 @@ pub(super) fn run_exec(
     };
 
     let pgid = Pid::from_child(&child);
+    let mut pidfd = match pidfd_open(pgid, PidfdFlags::empty()) {
+        Ok(fd) => Some(fd),
+        Err(err) => {
+            let _ = kill_process_group(pgid, Signal::KILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            let io_err = io::Error::from(err);
+            return Some(failed(io_errno(&io_err), format!("sandbox exec: {io_err}")));
+        }
+    };
+
     let already_cancelled = {
         let mut s = control.state.lock().unwrap_or_else(|e| e.into_inner());
         s.pgid = Some(pgid);
@@ -162,43 +177,20 @@ pub(super) fn run_exec(
             break Err(ExecFail::Cancelled);
         }
 
-        if exit_status.is_none() {
-            if Instant::now() >= deadline {
-                break Err(ExecFail::TimedOut);
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    control.state.lock().unwrap_or_else(|e| e.into_inner()).pgid = None;
-                    exit_status = Some(st);
-                    drain_deadline = Some(
-                        Instant::now()
-                            .checked_add(POST_EXIT_DRAIN)
-                            .map_or(deadline, |d| d.min(deadline)),
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => break Err(ExecFail::Io(e)),
-            }
-        }
-
-        if stdout_pipe.is_none() && stderr_pipe.is_none() {
-            if let Some(st) = exit_status {
-                break Ok(WardenExecResult::Exited {
-                    exit_code: exit_code(st),
-                    stdout,
-                    stderr,
-                });
-            }
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break Err(ExecFail::TimedOut);
-            };
-            thread::sleep(rem.min(POLL_SLICE));
-            continue;
+        if stdout_pipe.is_none()
+            && stderr_pipe.is_none()
+            && let Some(st) = exit_status
+        {
+            break Ok(WardenExecResult::Exited {
+                exit_code: exit_code(st),
+                stdout,
+                stderr,
+            });
         }
 
         let wait = if let Some(dd) = drain_deadline {
             match dd.checked_duration_since(Instant::now()) {
-                Some(rem) => rem.min(POLL_SLICE),
+                Some(rem) => rem,
                 None => {
                     if drained_after_exit {
                         let st = exit_status.expect("exit_status set with drain_deadline");
@@ -215,23 +207,36 @@ pub(super) fn run_exec(
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break Err(ExecFail::TimedOut);
             };
-            rem.min(POLL_SLICE)
+            rem
         };
 
-        let (out_ready, err_ready) =
-            match poll_pipes(stdout_pipe.as_ref(), stderr_pipe.as_ref(), wait) {
-                Ok(ready) => ready,
-                Err(e) => break Err(ExecFail::Io(e)),
-            };
+        let already_exited = exit_status.is_some();
+        let ready = match poll_fds(
+            pidfd.as_ref(),
+            stdout_pipe.as_ref(),
+            stderr_pipe.as_ref(),
+            wait,
+        ) {
+            Ok(ready) => ready,
+            Err(e) => break Err(ExecFail::Io(e)),
+        };
 
-        if out_ready && let Some(pipe) = stdout_pipe.as_mut() {
+        if control.cancelled.load(Ordering::Acquire) {
+            break Err(ExecFail::Cancelled);
+        }
+
+        if ready.stdout
+            && let Some(pipe) = stdout_pipe.as_mut()
+        {
             match read_pipe_once(pipe, &mut stdout, &mut tmp) {
                 Ok(ReadStep::More) => {}
                 Ok(ReadStep::Eof) => stdout_pipe = None,
                 Err(e) => break Err(e),
             }
         }
-        if err_ready && let Some(pipe) = stderr_pipe.as_mut() {
+        if ready.stderr
+            && let Some(pipe) = stderr_pipe.as_mut()
+        {
             match read_pipe_once(pipe, &mut stderr, &mut tmp) {
                 Ok(ReadStep::More) => {}
                 Ok(ReadStep::Eof) => stderr_pipe = None,
@@ -239,11 +244,28 @@ pub(super) fn run_exec(
             }
         }
 
-        if exit_status.is_some() {
+        if ready.pidfd && exit_status.is_none() {
+            match try_reap(&mut child, &control) {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    pidfd = None;
+                    drain_deadline = Some(
+                        Instant::now()
+                            .checked_add(POST_EXIT_DRAIN)
+                            .map_or(deadline, |d| d.min(deadline)),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => break Err(ExecFail::Io(e)),
+            }
+        }
+
+        if already_exited {
             drained_after_exit = true;
         }
     };
 
+    drop(pidfd);
     drop(stdout_pipe);
     drop(stderr_pipe);
 
@@ -258,42 +280,69 @@ pub(super) fn run_exec(
     }
 }
 
-fn poll_pipes(
+fn poll_fds(
+    pidfd: Option<&OwnedFd>,
     stdout: Option<&ChildStdout>,
     stderr: Option<&ChildStderr>,
     timeout: Duration,
-) -> io::Result<(bool, bool)> {
+) -> io::Result<PollReady> {
+    let first: BorrowedFd<'_> = if let Some(fd) = pidfd {
+        fd.as_fd()
+    } else if let Some(fd) = stdout {
+        fd.as_fd()
+    } else if let Some(fd) = stderr {
+        fd.as_fd()
+    } else {
+        return Ok(PollReady::default());
+    };
+
+    let mut fds = [
+        PollFd::from_borrowed_fd(first, PollFlags::empty()),
+        PollFd::from_borrowed_fd(first, PollFlags::empty()),
+        PollFd::from_borrowed_fd(first, PollFlags::empty()),
+    ];
+    let mut len = 0usize;
+    let mut pidfd_idx = None;
+    let mut stdout_idx = None;
+    let mut stderr_idx = None;
+    if let Some(fd) = pidfd {
+        pidfd_idx = Some(len);
+        fds[len] = PollFd::new(fd, PollFlags::IN);
+        len += 1;
+    }
+    if let Some(fd) = stdout {
+        stdout_idx = Some(len);
+        fds[len] = PollFd::new(fd, PollFlags::IN);
+        len += 1;
+    }
+    if let Some(fd) = stderr {
+        stderr_idx = Some(len);
+        fds[len] = PollFd::new(fd, PollFlags::IN);
+        len += 1;
+    }
+
     let ts = Timespec {
         tv_sec: timeout.as_secs() as _,
         tv_nsec: timeout.subsec_nanos() as _,
     };
-    match (stdout, stderr) {
-        (Some(o), Some(e)) => {
-            let mut fds = [PollFd::new(o, PollFlags::IN), PollFd::new(e, PollFlags::IN)];
-            match poll(&mut fds, Some(&ts)) {
-                Ok(_) => Ok((!fds[0].revents().is_empty(), !fds[1].revents().is_empty())),
-                Err(rustix::io::Errno::INTR) => Ok((false, false)),
-                Err(err) => Err(io::Error::from(err)),
-            }
-        }
-        (Some(o), None) => {
-            let mut fds = [PollFd::new(o, PollFlags::IN)];
-            match poll(&mut fds, Some(&ts)) {
-                Ok(_) => Ok((!fds[0].revents().is_empty(), false)),
-                Err(rustix::io::Errno::INTR) => Ok((false, false)),
-                Err(err) => Err(io::Error::from(err)),
-            }
-        }
-        (None, Some(e)) => {
-            let mut fds = [PollFd::new(e, PollFlags::IN)];
-            match poll(&mut fds, Some(&ts)) {
-                Ok(_) => Ok((false, !fds[0].revents().is_empty())),
-                Err(rustix::io::Errno::INTR) => Ok((false, false)),
-                Err(err) => Err(io::Error::from(err)),
-            }
-        }
-        (None, None) => Ok((false, false)),
+    match poll(&mut fds[..len], Some(&ts)) {
+        Ok(_) => Ok(PollReady {
+            pidfd: pidfd_idx.is_some_and(|i| !fds[i].revents().is_empty()),
+            stdout: stdout_idx.is_some_and(|i| !fds[i].revents().is_empty()),
+            stderr: stderr_idx.is_some_and(|i| !fds[i].revents().is_empty()),
+        }),
+        Err(rustix::io::Errno::INTR) => Ok(PollReady::default()),
+        Err(err) => Err(io::Error::from(err)),
     }
+}
+
+fn try_reap(child: &mut Child, control: &ExecControl) -> io::Result<Option<ExitStatus>> {
+    let mut s = control.state.lock().unwrap_or_else(|e| e.into_inner());
+    let status = child.try_wait()?;
+    if status.is_some() {
+        s.pgid = None;
+    }
+    Ok(status)
 }
 
 fn read_pipe_once<R: Read>(
