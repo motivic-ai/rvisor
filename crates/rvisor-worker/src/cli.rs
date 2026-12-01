@@ -20,6 +20,7 @@ pub enum Personality {
     Gpuio,
     Data,
     Bare,
+    ImageBuild,
 }
 
 impl Personality {
@@ -32,6 +33,7 @@ impl Personality {
             "gpuio" => Some(Self::Gpuio),
             "data" => Some(Self::Data),
             "bare" => Some(Self::Bare),
+            "image-build" => Some(Self::ImageBuild),
             _ => None,
         }
     }
@@ -60,6 +62,7 @@ impl Personality {
             Self::Gpuio => "gpuio",
             Self::Data => "data",
             Self::Bare => "bare",
+            Self::ImageBuild => "image-build",
         }
     }
 
@@ -67,7 +70,7 @@ impl Personality {
     pub const fn usage(self) -> &'static str {
         match self {
             Self::Worker => {
-                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data|bare>] [OPTIONS]\n\n\
+                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data|bare|image-build>] [OPTIONS]\n\n\
                  Per-machine worker bundle supervisor.\n\n\
                  Required options (worker personality):\n\
                    --control-plane <host:port>   Control-plane endpoint to join\n\
@@ -137,6 +140,12 @@ impl Personality {
                  --exit-journal <path> --job-dir <dir>\n\n\
                  Started by the worker for one bare job: runs the job's executable with no \
                  warden, kills it when the lease runs out, and speaks the warden control protocol.\n"
+            }
+            Self::ImageBuild => {
+                "Usage: rvisor-worker --personality image-build --control-socket <path> --blob-dir <dir> \
+                 --exit-journal <path> --job-dir <dir>\n\n\
+                 Started by the worker for one image build job: executes the build spec against \
+                 the shared blob store, persists the receipt id, and speaks the warden control protocol.\n"
             }
         }
     }
@@ -473,18 +482,19 @@ where
             i += 1;
             let Some(val) = raw.get(i) else {
                 return Err(
-                    "--personality requires a value (worker|pager|switch|gpuio|data|bare)".into(),
+                    "--personality requires a value (worker|pager|switch|gpuio|data|bare|image-build)"
+                        .into(),
                 );
             };
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, bare, or image-build)"
                 )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, bare, or image-build)"
                 )
             })?;
         } else {
@@ -845,6 +855,7 @@ pub fn main_entry() -> i32 {
                 }
             },
             Personality::Bare => crate::bare::run_bare_main(&args),
+            Personality::ImageBuild => crate::bare::run_image_build_main(&args),
             Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
         },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {
@@ -1436,5 +1447,22 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn personality_image_build_extracts_and_forwards_rest() {
+        let act = parse_args(
+            "rvisor-worker",
+            ["--personality", "image-build", "--socket", "/a"],
+        )
+        .expect("image-build personality");
+        assert_eq!(
+            act,
+            CliAction::RunPersonality {
+                personality: Personality::ImageBuild,
+                args: vec!["--socket".into(), "/a".into()],
+            }
+        );
+        assert_eq!(Personality::ImageBuild.name(), "image-build");
     }
 }

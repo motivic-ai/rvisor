@@ -103,7 +103,7 @@ pub use scheduler::{
     CancelPlacementOutcome, DEFAULT_FENCE_MARGIN_MS, DEFAULT_LEASE_DURATION_MS,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_TELEMETRY_INTERVAL_MS, LogMode, MAX_LEASE_DURATION_MS,
     MAX_REFUSED_JOBS_HISTORY, MAX_SPAWN_BATCH_ITEMS, RefusalKind, SchedulerConfig, SchedulerServer,
-    UnsupportedJobKind, build_spawn_item, validate_schedulable_kind,
+    SpawnBuildError, UnsupportedJobKind, build_spawn_item, validate_schedulable_kind,
 };
 pub use table::{
     DEFAULT_JOIN_SHAPE_CLASS, MAX_REMEMBERED_LOCALITIES, REGION_FLAG_DRAINING,
