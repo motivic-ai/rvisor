@@ -14,6 +14,7 @@ pub mod ec2_fleet;
 pub mod error;
 pub mod fleet_cloud;
 pub mod fleet_core;
+pub mod function_actuator;
 pub mod function_discovery;
 pub mod gcp_spot;
 pub mod host;
@@ -86,6 +87,13 @@ pub use fleet_core::{
     AutoscalerCore, AutoscalerCoreConfig, AutoscalerFleetError, AutoscalerTickReport, DemandBucket,
     DrainStarted, FleetDemandSnapshot, LeaseToken, QuotaShortfall, SingletonLeaseState,
     StartupReconciliationReport, TrackedWorker,
+};
+pub use function_actuator::{
+    DEFAULT_FUNCTION_API_TIMEOUT, DEFAULT_FUNCTION_INTERVAL_MS, DEFAULT_FUNCTION_REFRESH_INTERVAL,
+    FUNCTIONS_SCALE_PATH, FunctionApiClient, FunctionApiError, FunctionPoolActuator,
+    FunctionPoolStatusEntry, FunctionPoolsStatusSnapshot, FunctionRoundReport,
+    HttpFunctionApiClient, PoolApiStatus, RevisionReplicaStatus, ScaleFunctionRequest,
+    ScaleQueueSample,
 };
 pub use function_discovery::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, DiscoveredFunction,

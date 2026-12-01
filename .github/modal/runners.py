@@ -6,6 +6,7 @@
 """Prepare credential-free VM snapshots; provision one GitHub JIT runner per CI job."""
 
 import argparse
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -23,6 +24,8 @@ import modal
 
 HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
+# An ordinary job that has waited this long is ordered with the merge queue entries.
+ORDINARY_WAIT_LIMIT = 30 * 60
 
 
 class GitHubUnavailable(RuntimeError):
@@ -81,7 +84,7 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
 
 def vm(app, arch, image, *args, **kwargs):
     return modal.Sandbox.create(
-        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(4096, 32768),
+        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(16384, 32768),
         timeout=2700, experimental_options={"performance_sensitive": True} if arch == "x86_64" else {},
         **kwargs,
     )
@@ -388,8 +391,20 @@ def queued(repo, run_id, workflow_id, seen=None):
             ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
             if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
                     and job["labels"] == [label] and authorized(repo, run, default_modal)):
-                jobs.append((job, arch, label))
+                # The branch name counts only in this repository: a fork can name a branch anything.
+                merge_queue = run["event"] == "merge_group" or (
+                    (run.get("head_branch") or "").startswith("trunk-merge/")
+                    and (run.get("head_repository") or {}).get("full_name") == repo)
+                jobs.append(({**job, "merge_queue": merge_queue}, arch, label))
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
+
+
+def waited(job, now):
+    # Seconds since GitHub created the job. A job without a time has waited longest.
+    try:
+        return now - calendar.timegm(time.strptime(job["created_at"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, TypeError, ValueError):
+        return math.inf
 
 
 def load_images(path):
@@ -469,13 +484,23 @@ def serve(args, app):
                         heartbeat.poll_succeeded(args.images)
                 except OSError as error:
                     print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
+            now = time.time()
+
             # A job already on a runner from here is reattached before queued work takes the slots.
-            # Queued work is taken oldest first; GitHub lists the newest run first.
-            for job, arch, label in sorted(jobs, key=lambda offer: (offer[0]["status"] != "in_progress", offer[0].get("created_at") or "")):
+            # Then merge queue entries, then the rest, oldest first in each; GitHub lists the newest run first.
+            def order(offer):
+                job, wait = offer[0], waited(offer[0], now)
+                return job["status"] != "in_progress", not (job.get("merge_queue") or wait >= ORDINARY_WAIT_LIMIT), -wait
+
+            for job, arch, label in sorted(jobs, key=order):
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
                 if job["id"] not in active and len(active) < args.max_runners:
+                    if job["status"] == "queued":
+                        kind = "merge queue" if job.get("merge_queue") else "ordinary"
+                        # This clock may be behind GitHub's by a little.
+                        print(f"Job {job['id']}: {kind} job waited {max(0.0, waited(job, now)):.0f} s for a slot", flush=True)
                     active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches, args.shards)
             time.sleep(10)
 

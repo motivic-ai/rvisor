@@ -116,7 +116,8 @@ no step ever waits on another client.
     (including in `claimed_items` on ambiguous gets).
 - **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
   `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
-  drain both.
+  drain both. A consumer stays on one queue until a read there comes back
+  empty, then moves to the other.
   - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
     queue is ever delivered (or claimed) from the other.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
@@ -143,16 +144,26 @@ no step ever waits on another client.
     not checked for `ring_dropped_append`.
   - Invariants: per-appender monotonic append sequences; ambiguous appends may
     appear at most at one sequence number; entries within one read are
-    consecutive; a reader's `seek_earliest` positions never go backwards; every
-    reader that finishes with an `ok` empty drain read observes the highest
-    acknowledged sequence number.
+    consecutive; a reader's `seek_earliest` positions never go backwards, and
+    no read in either cursor mode returns a sequence number below the reader's
+    highest `seek_earliest` position; every reader that finishes with an `ok`
+    empty drain read observes the highest acknowledged sequence number (in
+    `server` cursor mode, up to the ambiguous-read budget below).
   - In `client` cursor mode only: reads continue exactly where the previous
-    read ended, and the first non-empty read after `seek_earliest -> c` starts
-    at `c`. In `server` cursor mode neither is checked between reads, because a
-    leader change resets the stored cursor to the earliest retained entry
-    without a lag report, and a reader that had an ambiguous read is not
-    checked for `ring_dropped_append`, because the server may have advanced its
-    cursor past entries the client never received.
+    read ended, and the first non-empty read after `seek_earliest -> c` does
+    not skip past `c`. In `server` cursor mode neither is checked between
+    reads, because a leader change resets the stored cursor to the earliest
+    retained entry without a lag report; reads still cannot return a sequence
+    number below the reader's highest `seek_earliest` position. In `server`
+    cursor mode, ambiguous reads (including unmatched `start` records) excuse
+    `ring_dropped_append` by at most the sum of their `meta.max_items`
+    (counting from the highest of `high_seq + 1`, the reader's highest
+    `seek_earliest` position and the highest `earliest_seq` of its lag reports, or
+    the lowest acknowledged sequence when none exists, through the highest
+    acknowledged sequence,
+    never cleared by later acknowledged reads because a timed-out fetch can
+    execute late; an ambiguous read with `max_items` omitted or `0` remains
+    unboundedly exempt for older histories and unbounded reads).
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries
@@ -214,3 +225,30 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/s
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
   python3 -m data_workloads check /tmp/dw-out
 ```
+
+### Incomplete runs
+
+A drain ends when `drain_idle_rounds` reads in a row come back empty. It gives
+up when `--drain-timeout` seconds (default 20; keep it above a second, since
+the empty reads that end a drain also take time) pass without progress, however
+long the whole drain takes. Progress is a queue item this drain has not been
+handed before, or a ring read that goes past the highest sequence number this
+drain has seen, so a service that hands out the same thing forever does not
+keep a drain alive. A server-cursor ring reader whose stored cursor a leader
+change has reset reads the retained entries again; those reads count as
+progress while they keep moving forward, for up to three such resets in one
+drain. Anything else is retried after a short pause. After an ambiguous queue
+claim the drain waits out the
+visibility timeout once more, and no longer than that however many claims stay
+ambiguous. A drain also stops after `drain_cap_s` (30 minutes) in any case, and
+a final read gives up after `final_read_timeout_s`. Each of these raises
+`WorkloadIncomplete`.
+
+`run` then still checks every history, prints every `RESULT` line with
+`incomplete=1` on the workloads that gave up, lists them under `incomplete` in
+`summary.json` (whose `ok` is then `false`) and on standard error. What an
+incomplete workload left behind is not told apart from what was lost: its
+`violations` count, and a later `check` of its history, may report
+`queue_dropped_item` or `ring_dropped_append` for items that were only never
+read. The exit status is `1` if a workload that completed has a violation,
+otherwise `3` if any workload is incomplete, otherwise `0`.

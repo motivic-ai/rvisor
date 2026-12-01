@@ -1516,6 +1516,7 @@ fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
                 control_socket_path: journal_dir.join("missing.sock"),
                 exit_journal_path: journal_dir.join("missing.exit"),
                 runtime: JobRuntime::Rvisor,
+                is_image_build: false,
             }],
             completed_requests: Vec::new(),
             exit_outbox: Vec::new(),
