@@ -21,9 +21,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 if ! echo "$kernel_sha256  $kernel" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL -o "$work/vmlinuz-virt" "$kernel_url"
+    echo "$kernel_sha256  $work/vmlinuz-virt" | sha256sum --check --quiet
     mkdir -p "$(dirname "$kernel")"
-    curl -fsSL -o "$kernel" "$kernel_url"
-    echo "$kernel_sha256  $kernel" | sha256sum --check --quiet
+    mv -f "$work/vmlinuz-virt" "$kernel"
 fi
 [ -x "$busybox" ] || cargo xtask fixtures --arch arm64
 
@@ -46,6 +47,7 @@ cat > "$root/init" <<'EOF'
 /bin/busybox mount -t tmpfs tmp /tmp
 /bin/busybox uname -srm
 rc=0
+[ -c /dev/kvm ] || { echo "no /dev/kvm in the guest"; rc=1; }
 for t in /tests/*; do
     "$t" --test-threads=1 --nocapture || rc=1
 done
@@ -56,13 +58,15 @@ chmod +x "$root/init"
 (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) > "$work/initramfs.gz"
 
 qemu=(qemu-system-aarch64)
-if ! command -v qemu-system-aarch64 > /dev/null; then
+if command -v qemu-system-aarch64 > /dev/null; then
+    qemu-system-aarch64 --version | sed -n 1p
+else
     qemu=(docker run --rm -i -v "$work:$work:ro" -v "$kernel:$kernel:ro" "${EL2_QEMU_IMAGE:-alpine:3.21}"
-        sh -c 'apk add -q qemu-system-aarch64 > /dev/null && exec qemu-system-aarch64 "$@"' qemu)
+        sh -c 'apk add -q qemu-system-aarch64 > /dev/null && qemu-system-aarch64 --version | sed -n 1p &&
+            exec qemu-system-aarch64 "$@"' qemu)
 fi
-"${qemu[@]}" --version | head -n 1
 timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
     -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m 1024 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
     -append "console=ttyAMA0 quiet panic=-1" < /dev/null | tee "$work/console.log"
-grep -q '^el2-exit=0' "$work/console.log"
+tr -d '\r' < "$work/console.log" | grep -qx 'el2-exit=0'

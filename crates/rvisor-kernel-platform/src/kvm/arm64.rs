@@ -5,6 +5,7 @@
 //! MMIO read completion, no kick.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -56,9 +57,7 @@ const KVM_REG_ARM_CORE: u64 = 0x0000_0000_0010_0000;
 const KVM_REG_ARM64_CORE_U64: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE;
 
 // Byte offsets inside `struct kvm_regs` (`struct user_pt_regs` at offset 0).
-const KVM_REGS_OFF_SP: u64 = 31 * 8; // 248
 const KVM_REGS_OFF_PC: u64 = 32 * 8; // 256
-const KVM_REGS_OFF_PSTATE: u64 = 33 * 8; // 264
 
 // `kvm_run.exit_reason` values (`include/uapi/linux/kvm.h`).
 const KVM_EXIT_MMIO: u32 = 6;
@@ -66,7 +65,6 @@ const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
 
 // `kvm_run.system_event.type` values (`include/uapi/linux/kvm.h`).
 const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
-const KVM_SYSTEM_EVENT_RESET: u32 = 2;
 
 // Exact byte offsets inside `struct kvm_run` on Linux arm64 (`include/uapi/linux/kvm.h`).
 // Union begins at offset 32 (after request_interrupt_window..apic_base).
@@ -142,9 +140,9 @@ struct RamMapping {
 
 impl Drop for RamMapping {
     fn drop(&mut self) {
-        // SAFETY: `(self.base, self.len)` came from a successful anonymous `mmap`
-        // and this is the final `Arc` drop, after `vm_fd` (and all vCPU fds) and
-        // every `GuestRam` handle have already been dropped.
+        // SAFETY: `(self.base, self.len)` came from a successful anonymous `mmap` and this is
+        // the final `Arc` drop: no `GuestRam` handle is left, and the VM either never
+        // registered the range or has closed its descriptors.
         let _ = unsafe { sys::munmap(self.base, self.len) };
     }
 }
@@ -182,12 +180,8 @@ pub struct GuestRam {
 pub enum CoreReg {
     /// General-purpose register `x0`..`x30`.
     X(u8),
-    /// Stack pointer (`sp_el0`).
-    Sp,
     /// Program counter (`pc`).
     Pc,
-    /// Processor state (`pstate`).
-    Pstate,
 }
 
 /// Decoded exit reason returned by [`Vcpu::run`].
@@ -202,8 +196,6 @@ pub enum VcpuExit {
     },
     /// Guest requested system power-off (e.g. PSCI `SYSTEM_OFF`).
     Shutdown,
-    /// Guest requested system reset (e.g. PSCI `SYSTEM_RESET`).
-    Reset,
     /// Any other raw `kvm_run.exit_reason` value.
     Other(u32),
 }
@@ -402,55 +394,32 @@ impl Vm {
 }
 
 impl GuestRam {
-    /// Copy `bytes` into guest RAM starting at `offset` (panics if out of bounds).
-    ///
-    /// `&mut self` keeps two host threads from racing on the bytes; a running vCPU still can.
-    pub fn write(&mut self, offset: usize, bytes: &[u8]) {
-        let end = offset
-            .checked_add(bytes.len())
-            .expect("GuestRam::write offset overflow");
+    /// The bytes `offset..offset + len` (panics if out of bounds).
+    fn bytes(&self, offset: usize, len: usize) -> &[AtomicU8] {
+        let end = offset.checked_add(len).expect("guest RAM range overflows");
         assert!(
             end <= self.mapping.len,
-            "GuestRam::write out of bounds: {offset}..{end} exceeds {}",
+            "guest RAM range {offset}..{end} exceeds {}",
             self.mapping.len
         );
-        if bytes.is_empty() {
-            return;
-        }
-        // SAFETY: `[offset, end)` is within the live anonymous mapping owned by
-        // `self.mapping`, no Rust reference is formed over guest-shared memory, and
-        // `bytes` cannot overlap the private mapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                (self.mapping.base + offset) as *mut u8,
-                bytes.len(),
-            );
+        // SAFETY: the range lies inside the mapping this handle keeps alive. `AtomicU8` has the
+        // layout of `u8`, and atomic access stays defined while a vCPU or another handle
+        // writes the same bytes.
+        unsafe { core::slice::from_raw_parts((self.mapping.base + offset) as *const AtomicU8, len) }
+    }
+
+    /// Copy `bytes` into guest RAM starting at `offset` (panics if out of bounds).
+    pub fn write(&self, offset: usize, bytes: &[u8]) {
+        for (dst, src) in self.bytes(offset, bytes.len()).iter().zip(bytes) {
+            dst.store(*src, Ordering::Relaxed);
         }
     }
 
     /// Copy bytes from guest RAM starting at `offset` into `out` (panics if out of bounds).
     pub fn read(&self, offset: usize, out: &mut [u8]) {
-        let end = offset
-            .checked_add(out.len())
-            .expect("GuestRam::read offset overflow");
-        assert!(
-            end <= self.mapping.len,
-            "GuestRam::read out of bounds: {offset}..{end} exceeds {}",
-            self.mapping.len
-        );
-        if out.is_empty() {
-            return;
-        }
-        // SAFETY: `[offset, end)` is within the live anonymous mapping owned by
-        // `self.mapping`, no Rust reference is formed over guest-shared memory, and
-        // `out` cannot overlap the private mapping.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (self.mapping.base + offset) as *const u8,
-                out.as_mut_ptr(),
-                out.len(),
-            );
+        let src = self.bytes(offset, out.len());
+        for (dst, src) in out.iter_mut().zip(src) {
+            *dst = src.load(Ordering::Relaxed);
         }
     }
 }
@@ -461,9 +430,7 @@ impl CoreReg {
         let byte_offset = match self {
             Self::X(n) if n <= 30 => u64::from(n) * 8,
             Self::X(_) => return Err(PlatformError::InvalidArgument),
-            Self::Sp => KVM_REGS_OFF_SP,
             Self::Pc => KVM_REGS_OFF_PC,
-            Self::Pstate => KVM_REGS_OFF_PSTATE,
         };
         Ok(KVM_REG_ARM64_CORE_U64 | (byte_offset / 4))
     }
@@ -480,7 +447,7 @@ impl Drop for Vcpu {
 
 impl Vcpu {
     /// Write a 64-bit AArch64 core register via `KVM_SET_ONE_REG`.
-    pub fn set_core_reg(&self, reg: CoreReg, value: u64) -> Result<(), PlatformError> {
+    pub fn set_core_reg(&mut self, reg: CoreReg, value: u64) -> Result<(), PlatformError> {
         let id = reg.kvm_reg_id()?;
         let req = KvmOneReg {
             id,
@@ -558,7 +525,6 @@ impl Vcpu {
                     );
                     match event_type {
                         KVM_SYSTEM_EVENT_SHUTDOWN => Ok(VcpuExit::Shutdown),
-                        KVM_SYSTEM_EVENT_RESET => Ok(VcpuExit::Reset),
                         _ => Ok(VcpuExit::Other(exit_reason)),
                     }
                 }

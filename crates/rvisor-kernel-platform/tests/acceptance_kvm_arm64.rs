@@ -55,7 +55,7 @@ fn guest_code_bytes() -> &'static [u8] {
     let len = (end as usize)
         .checked_sub(start as usize)
         .expect("guest code labels out of order");
-    assert!(len >= 20 && len.is_multiple_of(4));
+    assert_eq!(len, 24);
     // SAFETY: `start..end` spans the static immutable bytes emitted by `global_asm!`.
     unsafe { core::slice::from_raw_parts(start, len) }
 }
@@ -78,7 +78,7 @@ fn vcpu_runs_guest_code_to_an_mmio_write() {
     };
 
     let code = guest_code_bytes();
-    let mut ram = vm.add_ram(RAM_GPA, RAM_LEN).expect("add_ram");
+    let ram = vm.add_ram(RAM_GPA, RAM_LEN).expect("add_ram");
     ram.write(0, code);
 
     let mut readback = vec![0u8; code.len()];
@@ -117,7 +117,7 @@ fn guest_psci_system_off_exits_as_shutdown() {
     };
 
     let code = guest_code_bytes();
-    let mut ram = vm.add_ram(RAM_GPA, RAM_LEN).expect("add_ram");
+    let ram = vm.add_ram(RAM_GPA, RAM_LEN).expect("add_ram");
     ram.write(0, code);
 
     let mut vcpu = vm.create_vcpu(0).expect("create_vcpu");
@@ -140,11 +140,11 @@ fn guest_psci_system_off_exits_as_shutdown() {
         "expected initial MMIO write exit, got {first:?}"
     );
 
+    // At the store or just past it: the kernel may defer the advance to the next `KVM_RUN`.
     let pc = vcpu.core_reg(CoreReg::Pc).expect("read pc");
     assert!(
-        (RAM_GPA..RAM_GPA + code.len() as u64).contains(&pc),
-        "expected PC {pc:#x} inside loaded code {RAM_GPA:#x}..{:#x}",
-        RAM_GPA + code.len() as u64
+        pc == RAM_GPA + 4 || pc == RAM_GPA + 8,
+        "PC {pc:#x} is not at or just past the store"
     );
 
     let second = vcpu.run().expect("second vcpu.run");
