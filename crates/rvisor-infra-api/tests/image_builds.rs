@@ -899,6 +899,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
 fn named_submit_retry_is_idempotent_after_cache_advances() {
     let tenants = TenantRegistry::new();
     let k1 = add_tenant(&tenants, 1, "t1");
+    let _k2 = add_tenant(&tenants, 2, "t2");
     let admin_key = "admin-retry-key";
     let stack = TestStack::new(|cfg, _, _| {
         cfg.with_tenants(tenants)
@@ -984,6 +985,9 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
             format!(
                 r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":2000,"request_id":"{req_id}"}}"#
             ),
+            format!(
+                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"sensitive":true,"request_id":"{req_id}"}}"#
+            ),
         ];
         for bad in conflict_bodies {
             let conflict = send_request(
@@ -1002,6 +1006,35 @@ fn named_submit_retry_is_idempotent_after_cache_advances() {
             assert_eq!(conflict.error(), Some("request_id_conflict"));
         }
         assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
+
+        // The admin key naming another tenant with the same request id and an identical body
+        // does not get this tenant's job.
+        if key == Some(admin_key) {
+            let up2 = send_request(
+                stack.addr(),
+                "POST",
+                "/v1/image-builds/contexts?tenant_id=2",
+                key,
+                &[],
+                &tar,
+            );
+            assert_eq!(up2.status, 201, "{}", up2.body);
+            assert_eq!(up2.field("context"), Some(ctx.as_str()));
+            let other = send_request(
+                stack.addr(),
+                "POST",
+                "/v1/image-builds",
+                key,
+                &[("Content-Type", "application/json")],
+                format!(
+                    r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"tenant_id":2,"request_id":"{req_id}"}}"#
+                )
+                .as_bytes(),
+            );
+            assert_eq!(other.status, 409, "{}", other.body);
+            assert_eq!(other.error(), Some("request_id_conflict"));
+            assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
+        }
 
         // Confirm the cache really did advance for a subsequent new request_id.
         let fresh_req_id = format!("{:032x}", 0xB000 + idx);
@@ -1741,7 +1774,6 @@ fn context_upload_chunked_extensions_and_framing_wire_budget() {
         assert_eq!(resp.error(), Some("context_too_large"));
         assert_eq!(resp.header("connection"), Some("close"));
         assert_socket_closed(&mut reader);
-        let _ = chunks_sent.load(Ordering::Acquire);
     }
 }
 

@@ -1457,9 +1457,11 @@ fn verify_recorded_image_build_retry(
     image_builds: &ImageBuildStore,
 ) -> Result<(), HttpResponse> {
     if recorded.kind != JobKind::ImageBuild
+        || recorded.tenant_id != expected.tenant_id
+        || recorded.runtime != expected.runtime
         || recorded.cpu_millis != expected.cpu_millis
         || recorded.memory_mib != expected.memory_mib
-        || recorded.flags.tier() != expected.flags.tier()
+        || recorded.flags != expected.flags
         || recorded.shape_class != expected.shape_class
         || recorded.policy_id != expected.policy_id
     {
