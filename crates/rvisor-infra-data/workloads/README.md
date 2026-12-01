@@ -54,8 +54,9 @@ runtimes.
 ### Required Labels (`Adapter.labels() -> dict[str, str]`)
 
 Every adapter returns at least `runtime`, `consistency` (`"linearizable"` /
-`"strong"` / `"serializable"` enables per-client monotonic Dict reads and
-observed-ambiguous rollback checks; `"stale_ok"` / `"eventual"` disables them),
+`"strong"` / `"serializable"` enables per-client monotonic Dict reads,
+observed-ambiguous rollback checks, and `dict_stale_final_read`; `"stale_ok"` /
+`"eventual"` disables them while still checking `dict_phantom_value`),
 and `durability`. Checking a `dict_rw` history that omits the `meta` header or
 `labels.consistency` fails with exit status `2` (bad input) rather than silently
 downgrading consistency checks.
@@ -93,13 +94,20 @@ that can block (`QueueConsumerClient`, `QueueRevisionsConsumerClient`,
 `LockFencingClient`, `RingReaderClient`) accept `timeout` from the caller, and
 no step ever waits on another client.
 
-- **`dict_rw`** (comparable): disjoint per-client keys, strictly increasing
-  versions, cross-client reads, final read phase.
-  - Invariants: reads only return written (`ok` or `ambiguous`) versions;
-    per-client monotonic reads (including read-your-own-writes) and no rollback
-    below any observed version under linearizable labels; final read matches
-    last `ok` write or a later `ambiguous` write (and is never below an already
-    observed version under linearizable labels).
+- **`dict_rw`** (comparable): disjoint per-client keys (`k:{client_index}:{slot}`),
+  strictly increasing versions, cross-client reads, final read phase.
+  - Driver requirements: `client_index` must be unique across processes (two
+    different clients putting the same key is rejected as a bad history with
+    exit status `2`), and final reads (`final_read()`) must start after every
+    client has finished its puts and gets.
+  - Invariants: reads only return written (`ok` or `ambiguous`) versions
+    (`dict_phantom_value`, enforced under every consistency label); under
+    linearizable labels, per-client monotonic reads (including
+    read-your-own-writes), no rollback below any version observed by a `get`,
+    and final reads match at least `max(last_acked, max_observed_get)` (or an
+    ambiguous write when no `ok` write or `get` observed a version). Under
+    non-linearizable labels (`stale_ok` / `eventual`), `dict_stale_final_read`
+    and `dict_non_monotonic_read` are skipped.
 - **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
   consumers remove (`get`/`get_many`) and drain.
   - Invariants: every `ok` put delivered once (unless covered by an ambiguous
@@ -113,8 +121,10 @@ no step ever waits on another client.
 - **`counter_contend`** (rvisor-only): concurrent increments + final read.
   - Invariants: every `ok` add return value lies within achievable delta bounds;
     when all observed deltas share a single non-zero sign, `ok` add return
-    values are unique and monotonic per client; final value lies within
-    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]` and does not roll
+    values are unique; when no negative delta is observed (or symmetrically no
+    positive delta), per-client `add` returns are monotonic (strict for non-zero
+    deltas, non-strict for zero deltas) and the final value lies within
+    `[acked_sum + ambig_neg_sum, acked_sum + ambig_pos_sum]` without rolling
     back past the extreme observed `add` value.
 - **`lock_fencing`** (rvisor-only): short-TTL lock contention with stalls past
   TTL, versioned-CAS register writes refusing stale tokens, and a final register
@@ -125,11 +135,17 @@ no step ever waits on another client.
     tokens.
 - **`ring_fanout`** (rvisor-only): unique appends + independent readers
   recovering via `seek_earliest` on `RingLagged`.
+  - Driver requirement: end every ring reader with `drain()` after all appenders
+    have stopped (`RingReaderClient.drain()` marks its reads with
+    `meta={"drain": True}`). A reader whose last operation is rejected,
+    ambiguous, unfinished, a lag report, or not an empty drain read is simply
+    not checked for `ring_dropped_append`.
   - Invariants: per-appender monotonic append sequences; ambiguous appends may
     appear at most at one sequence number; in `client` cursor mode, the first
-    non-empty read after `seek_earliest -> c` starts at `c`; every non-killed
-    reader without a trailing lag event observes the highest acknowledged
-    sequence number.
+    non-empty read after `seek_earliest -> c` starts at `c`; every reader that
+    finishes with an `ok` empty drain read observes the highest acknowledged
+    sequence number unless an `ok` `seek_earliest` advanced past it
+    (`seek_floor > max_acked`).
   - Default `cursor_mode="client"` tracks cursors client-side across failover;
     `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
     not replicated across Raft failover) and counts post-failover re-deliveries

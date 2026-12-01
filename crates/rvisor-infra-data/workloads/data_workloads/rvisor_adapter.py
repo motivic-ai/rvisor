@@ -66,13 +66,13 @@ def _canonicalize_endpoint(raw_url: str) -> str | None:
     if not raw:
         return None
     low = raw.lower()
-    if low.startswith("unix://"):
-        parsed = urllib.parse.urlsplit(raw)
-        return f"unix://{parsed.path}" if (not parsed.netloc and parsed.path) else None
-    if low.startswith("file://"):
-        parsed = urllib.parse.urlsplit(raw)
-        return f"file://{parsed.path}" if parsed.path else None
     try:
+        if low.startswith("unix://"):
+            parsed = urllib.parse.urlsplit(raw)
+            return f"unix://{parsed.path}" if (not parsed.netloc and parsed.path) else None
+        if low.startswith("file://"):
+            parsed = urllib.parse.urlsplit(raw)
+            return f"file://{parsed.path}" if parsed.path else None
         if "://" in raw:
             parsed = urllib.parse.urlsplit(raw)
             if parsed.scheme.lower() not in ("tcp", "rvdt"):

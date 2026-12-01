@@ -150,6 +150,7 @@ class _DictTracker:
         self.valid_versions: dict[str, set[int]] = defaultdict(set)
         self.last_acked: dict[str, int] = {}
         self.ambig_versions: dict[str, set[int]] = defaultdict(set)
+        self.key_writer: dict[str, str] = {}
         self.final_reads: list[tuple[str, int | None, dict[str, Any]]] = []
         self.max_observed: dict[str, int] = {}
         self.client_max_read: dict[tuple[str, str], int] = {}
@@ -164,6 +165,14 @@ class _DictTracker:
         key, value = rec.get("key"), rec.get("value")
         if op == "put":
             k = str(key)
+            client = str(rec["client"])
+            prev_writer = self.key_writer.get(k)
+            if prev_writer is None:
+                self.key_writer[k] = client
+            elif prev_writer != client:
+                raise BadHistoryError(
+                    f"dict_rw key {k!r} written by multiple clients: {prev_writer!r} and {client!r}"
+                )
             if not _is_int(value):
                 raise BadHistoryError(f"dict_rw put value must be int, got {value!r}")
             if outcome == OUTCOME_OK:
@@ -193,7 +202,7 @@ class _DictTracker:
                 raise BadHistoryError(f"dict_rw {op} value must be int or None, got {val!r}")
             if val not in self.valid_versions.get(k, ()):
                 vt.add("dict_phantom_value", f"key {k!r} unwritten version {val}", rec)
-            else:
+            elif op == "get":
                 prev_obs = self.max_observed.get(k)
                 if prev_obs is None or val > prev_obs:
                     self.max_observed[k] = val
@@ -206,24 +215,18 @@ class _DictTracker:
                 self.client_max_read[(client, k)] = obs
 
     def finalize(self, vt: _ViolationTracker) -> None:
+        if not self.linearizable:
+            return
         for k, val, rec in self.final_reads:
             la = self.last_acked.get(k)
             ambigs = self.ambig_versions.get(k, set())
-            if self.linearizable:
-                min_expected = max(la or 0, self.max_observed.get(k, 0))
-                if min_expected == 0:
-                    ok_final = val is None or val in ambigs
-                else:
-                    ok_final = val is not None and val >= min_expected and val in self.valid_versions.get(k, ())
-                expected_desc = min_expected if min_expected > 0 else None
+            min_expected = max(la or 0, self.max_observed.get(k, 0))
+            if min_expected == 0:
+                ok_final = val is None or val in ambigs
             else:
-                ok_final = (
-                    (val is None or val in ambigs)
-                    if la is None
-                    else (val == la or (val is not None and val > la and val in ambigs))
-                )
-                expected_desc = la
+                ok_final = val is not None and val >= min_expected and val in self.valid_versions.get(k, ())
             if not ok_final:
+                expected_desc = min_expected if min_expected > 0 else None
                 vt.add(
                     "dict_stale_final_read",
                     f"final read of {k!r} returned {val!r}, expected >= {expected_desc!r}",
@@ -420,6 +423,14 @@ class _CounterTracker:
     def all_negative(self) -> bool:
         return self.has_neg_delta and not self.has_pos_delta and not self.has_zero_delta
 
+    @property
+    def non_decreasing(self) -> bool:
+        return not self.has_neg_delta and (self.has_pos_delta or self.has_zero_delta)
+
+    @property
+    def non_increasing(self) -> bool:
+        return not self.has_pos_delta and (self.has_neg_delta or self.has_zero_delta)
+
     def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         del vt
         op, outcome = str(rec["op"]), str(rec["outcome"])
@@ -485,20 +496,22 @@ class _CounterTracker:
                 vt.add("counter_duplicate_add_value", f"duplicate counter add value {val}", rec)
             else:
                 self.seen_add_vals.add(val)
+
+        if self.non_decreasing or self.non_increasing:
             prev = self.client_last_add.get(client)
             if prev is not None:
-                if self.all_positive and val <= prev:
-                    vt.add("counter_non_monotonic_add", f"{client!r} add returned {val} after {prev}", rec)
-                elif self.all_negative and val >= prev:
-                    vt.add("counter_non_monotonic_add", f"{client!r} add returned {val} after {prev}", rec)
+                if self.non_decreasing and (val <= prev if delta > 0 else val < prev):
+                    vt.add("counter_non_monotonic_add", f"{client!r} add({delta}) returned {val} after {prev}", rec)
+                elif self.non_increasing and (val >= prev if delta < 0 else val > prev):
+                    vt.add("counter_non_monotonic_add", f"{client!r} add({delta}) returned {val} after {prev}", rec)
             self.client_last_add[client] = val
 
     def finalize(self, vt: _ViolationTracker) -> None:
         lo = self.acked_sum + self.ambig_neg_sum
         hi = self.acked_sum + self.ambig_pos_sum
-        if self.all_positive and self.max_add_val is not None:
+        if self.non_decreasing and self.max_add_val is not None:
             lo = max(lo, self.max_add_val)
-        elif self.all_negative and self.min_add_val is not None:
+        if self.non_increasing and self.min_add_val is not None:
             hi = min(hi, self.min_add_val)
         for final_val, rec in self.final_reads:
             if not (lo <= final_val <= hi):
@@ -643,18 +656,23 @@ class _RingTracker:
         self.appender_last_seq: dict[str, int] = {}
         self.readers: set[str] = set()
         self.reader_last_op_seq: dict[str, int] = {}
-        self.reader_killed: dict[str, bool] = {}
+        self.reader_drained: dict[str, bool] = {}
 
         self.prev_seq: dict[str, int] = {}
         self.high_seq: dict[str, int] = {}
         self.lagged_ok: dict[str, bool] = {}
         self.expected_after_seek: dict[str, int | None] = {}
-        self.lagged_after_last_nonempty: dict[str, bool] = {}
+        self.reader_seek_floor: dict[str, int] = {}
         self.seen_ambig_seq: dict[int, str] = {}
         self.seen_ambig_item_seq: dict[str, int] = {}
         self.lag_events = 0
         self.entries_read = 0
         self.ring_redelivered = 0
+
+    @staticmethod
+    def _reader_name(rec: Mapping[str, Any]) -> str:
+        key = rec.get("key")
+        return str(key) if key is not None else str(rec["client"])
 
     def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op, outcome, client = str(rec["op"]), str(rec["outcome"]), str(rec["client"])
@@ -679,31 +697,39 @@ class _RingTracker:
             elif outcome == OUTCOME_AMBIGUOUS:
                 self.ambig_appends.add(item_id)
         elif op in ("read", "seek_earliest"):
-            reader = str(key) if key is not None else client
+            reader = self._reader_name(rec)
             self.readers.add(reader)
             op_seq = int(rec["seq"])
             if op_seq >= self.reader_last_op_seq.get(reader, -1):
                 self.reader_last_op_seq[reader] = op_seq
-                self.reader_killed[reader] = rec.get("end_ns") is None
+                self.reader_drained[reader] = (
+                    op == "read"
+                    and outcome == OUTCOME_OK
+                    and rec.get("end_ns") is not None
+                    and (rec.get("meta") or {}).get("drain") is True
+                    and isinstance(value, list)
+                    and len(value) == 0
+                )
 
     def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op = str(rec["op"])
         if op == "seek_earliest":
-            reader, val = str(rec["key"]), rec.get("value")
+            reader, val = self._reader_name(rec), rec.get("value")
             if not _is_int(val):
                 raise BadHistoryError(f"ring_fanout seek_earliest value must be int, got {val!r}")
-            self.expected_after_seek[reader] = int(val)
+            seek_pos = int(val)
+            self.expected_after_seek[reader] = seek_pos
+            self.reader_seek_floor[reader] = seek_pos
             self.lagged_ok[reader] = False
             return
         if op != "read":
             return
 
-        reader, val = str(rec["key"]), rec.get("value")
+        reader, val = self._reader_name(rec), rec.get("value")
         cursor_mode = str((rec.get("meta") or {}).get("cursor_mode", "client"))
         if isinstance(val, dict) and val.get("lagged"):
             self.lagged_ok[reader] = cursor_mode == "server"
             self.expected_after_seek[reader] = None
-            self.lagged_after_last_nonempty[reader] = True
             self.lag_events += 1
             return
         if not isinstance(val, list):
@@ -781,22 +807,22 @@ class _RingTracker:
 
         self.expected_after_seek[reader] = None
         self.lagged_ok[reader] = False
-        self.lagged_after_last_nonempty[reader] = False
 
     def finalize(self, vt: _ViolationTracker) -> None:
         if not self.acked_appends:
             return
         max_acked = max(self.acked_appends)
         for reader in sorted(self.readers):
-            if self.reader_killed.get(reader, False):
+            if not self.reader_drained.get(reader, False):
                 continue
-            if self.lagged_after_last_nonempty.get(reader, False):
+            seek_floor = self.reader_seek_floor.get(reader)
+            if seek_floor is not None and seek_floor > max_acked:
                 continue
             high = self.high_seq.get(reader)
             if high is None or high < max_acked:
                 vt.add(
                     "ring_dropped_append",
-                    f"reader {reader!r} finished at high_seq={high!r}, below highest acked seq {max_acked}",
+                    f"reader {reader!r} drained at high_seq={high!r}, below highest acked seq {max_acked}",
                     {"reader": reader, "high_seq": high, "max_acked_seq": max_acked},
                 )
 

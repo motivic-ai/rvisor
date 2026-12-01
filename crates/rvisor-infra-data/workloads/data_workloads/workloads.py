@@ -209,6 +209,11 @@ def _recorded_op(
     return outcome, result
 
 
+def _mark_seen_at(recorder: Any) -> float | None:
+    mark_fn = getattr(recorder, "mark_seen_at", None)
+    return mark_fn() if callable(mark_fn) else None
+
+
 def _effective_deadline(
     started_at: float, config: WorkloadConfig, recorder: Any
 ) -> float | None:
@@ -218,8 +223,7 @@ def _effective_deadline(
         else started_at + 120.0
     )
     if config.post_mark_duration_s is not None:
-        mark_fn = getattr(recorder, "mark_seen_at", None)
-        marked_at = mark_fn() if callable(mark_fn) else None
+        marked_at = _mark_seen_at(recorder)
         if marked_at is not None:
             return min(cap, marked_at + max(0.001, float(config.post_mark_duration_s)))
     return cap
@@ -589,8 +593,7 @@ class QueueRevisionsProducerClient:
                 if self._switch_event is not None:
                     self._switch_event.set()
             elif self._switch_after_mark_s is not None and recorder is not None:
-                mark_fn = getattr(recorder, "mark_seen_at", None)
-                marked_at = mark_fn() if callable(mark_fn) else None
+                marked_at = _mark_seen_at(recorder)
                 if marked_at is not None and time.monotonic() >= marked_at + self._switch_after_mark_s:
                     self._revision = 2
                     if self._switch_event is not None:
@@ -628,10 +631,6 @@ class QueueRevisionsConsumerClient:
         ]
         self._ambig_claim_state = ambig_claim_state if ambig_claim_state is not None else _AmbiguousClaimState()
         self._steps = 0
-
-    @property
-    def saw_ambiguous_claim(self) -> bool:
-        return self._ambig_claim_state.seen
 
     def _step_q(self, recorder: Any, q_idx: int, timeout: float, intended_ns: int | None) -> tuple[str, int]:
         self._steps += 1
@@ -851,8 +850,13 @@ class RingReaderClient:
         self._cursor_mode = mode
         self._ring: RingPort = adapter.open_ring(f"{config.name_prefix}:ring_fanout")
 
-    def step(
-        self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
+    def _step(
+        self,
+        recorder: Any,
+        *,
+        timeout: float | None = None,
+        intended_ns: int | None = None,
+        drain: bool = False,
     ) -> tuple[str, int]:
         eff_t = self._config.ring_read_timeout_s if timeout is None else float(timeout)
         use_server = self._cursor_mode == "server"
@@ -872,9 +876,12 @@ class RingReaderClient:
                     "tail_seq": exc.tail_seq,
                 }
 
+        start_meta: dict[str, Any] = {"cursor_mode": self._cursor_mode}
+        if drain:
+            start_meta["drain"] = True
         outcome, res = _recorded_op(
             recorder, WORKLOAD_RING_FANOUT, self._client_id, "read", self._client_id, None,
-            _do_read, intended_ns=intended_ns, start_meta={"cursor_mode": self._cursor_mode},
+            _do_read, intended_ns=intended_ns, start_meta=start_meta,
             end_value=lambda r: r[1],
         )
         if outcome == OUTCOME_OK and res is not None and res[0]:
@@ -885,9 +892,14 @@ class RingReaderClient:
             return seek_outcome, 0
         return outcome, (len(res[1]) if outcome == OUTCOME_OK and res is not None else 0)
 
+    def step(
+        self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None
+    ) -> tuple[str, int]:
+        return self._step(recorder, timeout=timeout, intended_ns=intended_ns, drain=False)
+
     def drain(self, recorder: Any) -> None:
         _drain_until_idle(
-            lambda: self.step(recorder), self._config, "ring_fanout", idle_sleep_s=0.01
+            lambda: self._step(recorder, drain=True), self._config, "ring_fanout", idle_sleep_s=0.01
         )
 
 
@@ -1002,21 +1014,14 @@ def run_workload_threaded(
             switch_after_mark_s = max(
                 0.01, float(config.post_mark_duration_s) * float(config.revision_switch_fraction)
             )
-            if config.duration_s is not None:
-                timer = threading.Timer(
-                    max(0.01, float(config.duration_s) * float(config.revision_switch_fraction)),
-                    switch_ev.set,
-                )
-                timer.daemon = True
-                timer.start()
-        elif config.duration_s is not None:
+        if config.duration_s is not None:
             timer = threading.Timer(
                 max(0.01, float(config.duration_s) * float(config.revision_switch_fraction)),
                 switch_ev.set,
             )
             timer.daemon = True
             timer.start()
-        elif config.ops_per_client is not None:
+        elif switch_after_mark_s is None and config.ops_per_client is not None:
             switch_steps = max(1, int(config.ops_per_client * float(config.revision_switch_fraction)))
         prods = [
             QueueRevisionsProducerClient(

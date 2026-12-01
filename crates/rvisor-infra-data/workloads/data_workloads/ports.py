@@ -111,7 +111,12 @@ class LockPort(Protocol):
 
 @runtime_checkable
 class RingPort(Protocol):
-    """Bounded append-log ring buffer with per-reader cursors (rvisor-only)."""
+    """Bounded append-log ring buffer with per-reader cursors (rvisor-only).
+
+    Drivers using `RingReaderClient` should end every ring reader with `drain()`
+    after all appenders have stopped so the checker can verify `ring_dropped_append`;
+    a reader stopped without draining is simply not checked for dropped appends.
+    """
 
     def append(self, item: bytes) -> int: ...
 

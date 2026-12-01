@@ -157,6 +157,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         duration_s=duration_s,
         post_mark_duration_s=post_mark_duration_s,
         payload_bytes=args.payload_bytes,
+        queue_visibility_timeout_s=args.queue_visibility_timeout,
         seed=args.seed,
         lock_ttl_s=args.lock_ttl,
         lock_acquire_timeout_s=args.lock_acquire_timeout,

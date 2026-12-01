@@ -41,8 +41,9 @@ from data_workloads.ports import (
     CAP_QUEUE,
     FullAdapter,
     Rejected,
+    RingLagged,
 )
-from data_workloads.rvisor_adapter import RvisorAdapter, _is_lock_wait_timeout
+from data_workloads.rvisor_adapter import RvisorAdapter, _canonicalize_endpoint, _is_lock_wait_timeout
 from data_workloads.workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
@@ -997,8 +998,24 @@ class SyntheticHistoryRegressionTests(unittest.TestCase):
             *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
             *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
             *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:2", 2, OUTCOME_OK, start_value="a0:2"),
-            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [], OUTCOME_OK, start_meta={"cursor_mode": "client"}),
-            *b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", [], OUTCOME_OK, start_meta={"cursor_mode": "client"}),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client", "drain": True},
+            ),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client", "drain": True},
+            ),
         ]
         summary = check_history_records(recs)
         self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
@@ -1443,9 +1460,11 @@ class _StubSdk:
         self.counter_add_fn = lambda delta, durable: 1
         self.counter_get_fn = lambda stale_ok: 1
         self.dict_get_fn = lambda key, stale_ok: b"v"
+        self.dict_transaction_fn = lambda expected, writes, durable: 1
         self.queue_get_many_fn = lambda n, timeout, auto_ack, consumer: []
         self.queue_ack_fn = lambda *dids: len(dids)
         self.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: self._LockRes(1)
+        self.ring_read_fn = lambda reader, from_seq, max_items, timeout: []
 
     def DataClient(self, *, url: str, timeout: float = 10.0) -> object:
         sdk = self
@@ -1483,6 +1502,9 @@ class _StubSdk:
             def put(self, key: str, raw: bytes, *, durable: bool = True) -> None:
                 pass
 
+            def transaction(self, expected: dict, writes: dict, *, durable: bool = True) -> int:
+                return sdk.dict_transaction_fn(expected, writes, durable)
+
         return _DictObj()
 
     def Counter(self, name: str, **kwargs: object) -> object:
@@ -1514,6 +1536,22 @@ class _StubSdk:
             object_id = 42
 
         return _LockObj()
+
+    def Ring(self, name: str, **kwargs: object) -> object:
+        sdk = self
+
+        class _RingObj:
+            def read(
+                self,
+                *,
+                reader: str,
+                from_seq: int | None = None,
+                max_items: int = 16,
+                timeout: float = 0.0,
+            ):
+                return sdk.ring_read_fn(reader, from_seq, max_items, timeout)
+
+        return _RingObj()
 
 
 class RvisorAdapterErrorMappingTests(unittest.TestCase):
@@ -1644,6 +1682,36 @@ class RvisorAdapterErrorMappingTests(unittest.TestCase):
         # Full ack -> returns payloads cleanly.
         sdk.queue_ack_fn = lambda *dids: len(dids)
         self.assertEqual(q.get_many(2, timeout=0.05), [b"p1", b"p2"])
+
+    def test_ring_read_lagged_and_dict_cas_conflict_mapping(self) -> None:
+        sdk, adapter = self._make_adapter()
+
+        # Ring.read: RingLaggedError maps to RingLagged with seq fields preserved.
+        ring = adapter.open_ring("r")
+        sdk.ring_read_fn = lambda rdr, fs, m, t: (_ for _ in ()).throw(
+            sdk.RingLaggedError("lagged", requested_seq=2, earliest_seq=7, tail_seq=12)
+        )
+        with self.assertRaises(RingLagged) as cm_lag:
+            ring.read("r0", 8)
+        self.assertEqual(cm_lag.exception.requested_seq, 2)
+        self.assertEqual(cm_lag.exception.earliest_seq, 7)
+        self.assertEqual(cm_lag.exception.tail_seq, 12)
+
+        # Dict.cas: TxConflictError maps to (False, 0); success maps to (True, version).
+        d = adapter.open_dict("d")
+        sdk.dict_transaction_fn = lambda exp, w, dur: (_ for _ in ()).throw(sdk.TxConflictError("conflict"))
+        self.assertEqual(d.cas("k", 1, b"v"), (False, 0))
+
+        sdk.dict_transaction_fn = lambda exp, w, dur: 5
+        self.assertEqual(d.cas("k", 1, b"v"), (True, 5))
+
+        sdk.dict_transaction_fn = lambda exp, w, dur: (_ for _ in ()).throw(sdk.DataTimeoutError("timeout"))
+        with self.assertRaises(Ambiguous):
+            d.cas("k", 1, b"v")
+
+        # Malformed bracketed unix:// and file:// hints return None instead of raising ValueError.
+        self.assertIsNone(_canonicalize_endpoint("unix://[::1"))
+        self.assertIsNone(_canonicalize_endpoint("file://[::1"))
 
 
 class WorkloadBehaviorTests(unittest.TestCase):
@@ -1785,6 +1853,345 @@ class WorkloadBehaviorTests(unittest.TestCase):
             self.assertGreater(info["ok_before_mark"], 0)
             self.assertGreater(info["ok_after_mark"], 0)
             self.assertEqual(set(info["metrics"]["queues"].keys()), {"fnq:pm@1", "fnq:pm@2"})
+
+
+class Review2RegressionTests(unittest.TestCase):
+    """Regression tests for second-review findings (ring, dict, counter)."""
+
+    def test_viol_1_ring_tail_dropped_after_seek_earliest(self) -> None:
+        for mode in ("client", "server"):
+            b = _PairBuilder()
+            recs: list[dict] = []
+            for i in range(10):
+                recs.extend(
+                    b.op(WORKLOAD_RING_FANOUT, "a0", "append", f"a0:{i}", i, OUTCOME_OK, start_value=f"a0:{i}")
+                )
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    [[0, "a0:0"]],
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode},
+                )
+            )
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    {"lagged": True, "requested_seq": 1, "earliest_seq": 5, "tail_seq": 10},
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode},
+                )
+            )
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 5, OUTCOME_OK))
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    [],
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode, "drain": True},
+                )
+            )
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    [],
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode, "drain": True},
+                )
+            )
+            summary = check_history_records(recs)
+            self.assertFalse(summary["ok"], msg=f"mode={mode}: {json.dumps(summary, indent=2)}")
+            self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+    def test_legal_1_ring_rejected_last_read(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [[0, "a0:0"]],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            ),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                None,
+                OUTCOME_REJECTED,
+                start_meta={"cursor_mode": "client", "drain": True},
+                meta={"error": "not leader"},
+            ),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_legal_2_ring_reader_stops_before_final_append(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [[0, "a0:0"]],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            ),
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:1", 1, OUTCOME_OK, start_value="a0:1"),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_legal_8_ring_reader_key_none(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                None,
+                [[0, "a0:0"]],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            ),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                None,
+                [],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client", "drain": True},
+            ),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_legal_3_dict_stale_ok_final_read(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {
+                "type": "meta",
+                "workload": WORKLOAD_DICT_RW,
+                "adapter": "rvisor",
+                "labels": {"runtime": "rvisor", "consistency": "stale_ok", "durability": "raft"},
+            },
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 2, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+        # Phantom value on final_get still fails under stale_ok.
+        b2 = _PairBuilder()
+        phantom = [
+            {
+                "type": "meta",
+                "workload": WORKLOAD_DICT_RW,
+                "adapter": "rvisor",
+                "labels": {"runtime": "rvisor", "consistency": "stale_ok", "durability": "raft"},
+            },
+            *b2.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b2.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 99, OUTCOME_OK),
+        ]
+        s_ph = check_history_records(phantom)
+        self.assertFalse(s_ph["ok"], msg=json.dumps(s_ph, indent=2))
+        self.assertIn("dict_phantom_value", _violation_kinds(s_ph, WORKLOAD_DICT_RW))
+
+    def test_legal_7_dict_ambig_commits_between_two_final_gets(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 2, OUTCOME_AMBIGUOUS),
+            *b.op(WORKLOAD_DICT_RW, "c0", "final_get", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c1", "final_get", "k:0:0", 2, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+
+    def test_viol_2_counter_rollback_with_zero_delta(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", None, OUTCOME_AMBIGUOUS, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c2", "add", "ctr", 2, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 3, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 2, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("counter_final_out_of_range", _violation_kinds(summary, WORKLOAD_COUNTER_CONTEND))
+
+    def test_viol_5_counter_non_monotonic_add_with_zero_delta(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 2, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 2, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 2, OUTCOME_OK),
+        ]
+        summary = check_history_records(recs)
+        self.assertFalse(summary["ok"], msg=json.dumps(summary, indent=2))
+        self.assertIn("counter_non_monotonic_add", _violation_kinds(summary, WORKLOAD_COUNTER_CONTEND))
+
+    def test_dict_two_clients_writing_same_key_is_bad_history(self) -> None:
+        b = _PairBuilder()
+        recs = [
+            {"type": "meta", "workload": WORKLOAD_DICT_RW, "adapter": "t", "labels": {"consistency": "linearizable"}},
+            *b.op(WORKLOAD_DICT_RW, "c0", "put", "k:0:0", 1, OUTCOME_OK),
+            *b.op(WORKLOAD_DICT_RW, "c1", "put", "k:0:0", 2, OUTCOME_OK),
+        ]
+        with self.assertRaises(BadHistoryError) as cm:
+            check_history_records(recs)
+        msg = str(cm.exception)
+        self.assertIn("k:0:0", msg)
+        self.assertIn("c0", msg)
+        self.assertIn("c1", msg)
+
+        with tempfile.TemporaryDirectory(prefix="dw-two-writers-") as tmp:
+            p = Path(tmp) / "dict_two_writers.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                rc = cli_main(["check", str(p)])
+            self.assertEqual(rc, 2)
+            self.assertIn("k:0:0", buf_err.getvalue())
+
+    def test_ring_seek_past_max_acked_and_ambiguous_drain_are_legal(self) -> None:
+        # All acked appends (0..4) fell out of retention before seek_earliest -> 6: excused.
+        for mode in ("client", "server"):
+            b = _PairBuilder()
+            recs: list[dict] = []
+            for i in range(5):
+                recs.extend(
+                    b.op(WORKLOAD_RING_FANOUT, "a0", "append", f"a0:{i}", i, OUTCOME_OK, start_value=f"a0:{i}")
+                )
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    {"lagged": True, "requested_seq": 0, "earliest_seq": 6, "tail_seq": 6},
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode},
+                )
+            )
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+            recs.extend(
+                b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    [],
+                    OUTCOME_OK,
+                    start_meta={"cursor_mode": mode, "drain": True},
+                )
+            )
+            summary = check_history_records(recs)
+            self.assertTrue(summary["ok"], msg=f"mode={mode}: {json.dumps(summary, indent=2)}")
+
+        # Ambiguous final drain read is not checked for dropped appends.
+        b = _PairBuilder()
+        ambig_last = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                None,
+                OUTCOME_AMBIGUOUS,
+                start_meta={"cursor_mode": "client", "drain": True},
+            ),
+        ]
+        self.assertTrue(check_history_records(ambig_last)["ok"])
+
+        # Non-drain empty read before a later append is not checked for dropped appends.
+        b = _PairBuilder()
+        nondrain_empty = [
+            *b.op(WORKLOAD_RING_FANOUT, "a0", "append", "a0:0", 0, OUTCOME_OK, start_value="a0:0"),
+            *b.op(
+                WORKLOAD_RING_FANOUT,
+                "r0",
+                "read",
+                "r0",
+                [],
+                OUTCOME_OK,
+                start_meta={"cursor_mode": "client"},
+            ),
+        ]
+        self.assertTrue(check_history_records(nondrain_empty)["ok"])
+
+    def test_counter_non_increasing_and_zero_delta_order(self) -> None:
+        # Non-increasing (negative + zero) rollback is caught.
+        b = _PairBuilder()
+        neg_rb = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -1, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", None, OUTCOME_AMBIGUOUS, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c2", "add", "ctr", -2, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -3, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", -2, OUTCOME_OK),
+        ]
+        s_neg_rb = check_history_records(neg_rb)
+        self.assertFalse(s_neg_rb["ok"])
+        self.assertIn("counter_final_out_of_range", _violation_kinds(s_neg_rb, WORKLOAD_COUNTER_CONTEND))
+
+        # Non-strict order for delta == 0 on same client is legal; regression on delta == 0 is caught.
+        b = _PairBuilder()
+        ok_zero = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 2, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 2, OUTCOME_OK),
+        ]
+        self.assertTrue(check_history_records(ok_zero)["ok"])
+
+        b = _PairBuilder()
+        bad_zero_reg = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 2, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", 1, OUTCOME_OK, start_value=1, start_meta={"delta": 1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", 1, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", 2, OUTCOME_OK),
+        ]
+        s_bad_zero = check_history_records(bad_zero_reg)
+        self.assertFalse(s_bad_zero["ok"])
+        self.assertIn("counter_non_monotonic_add", _violation_kinds(s_bad_zero, WORKLOAD_COUNTER_CONTEND))
+
+        # Non-increasing (negative + zero) per-client non-monotonic add is caught.
+        b = _PairBuilder()
+        bad_neg_mono = [
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -2, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c1", "add", "ctr", -2, OUTCOME_OK, start_value=0, start_meta={"delta": 0}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "add", "ctr", -1, OUTCOME_OK, start_value=-1, start_meta={"delta": -1}),
+            *b.op(WORKLOAD_COUNTER_CONTEND, "c0", "final_get", "ctr", -2, OUTCOME_OK),
+        ]
+        s_bad_neg = check_history_records(bad_neg_mono)
+        self.assertFalse(s_bad_neg["ok"])
+        self.assertIn("counter_non_monotonic_add", _violation_kinds(s_bad_neg, WORKLOAD_COUNTER_CONTEND))
 
 
 if __name__ == "__main__":
