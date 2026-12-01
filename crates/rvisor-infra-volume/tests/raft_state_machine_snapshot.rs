@@ -243,6 +243,36 @@ fn wait_applied(
     }
 }
 
+/// Wait for `node.snapshot_index()` to reach `target_index`.
+///
+/// `RaftNode::snapshot_index()` publishes `core.persisted_snapshot_index()`, which advances
+/// asynchronously once the WAL writer thread acknowledges snapshot persistence (`on_persisted`)
+/// and the actor runs `publish_status()` at the end of its turn. By contrast,
+/// `RaftNode::applied_index()` advances immediately when `on_install_snapshot` applies the
+/// snapshot in memory, and `compact_up_to()` resolves its caller in step 1 of the actor loop
+/// before `publish_status()` runs at step 5. Polling `snapshot_index()` avoids racing either
+/// transition on loaded or slower-I/O hosts.
+fn wait_snapshot_index(
+    node: &RaftNode<VolumeRaftStateMachine>,
+    target_index: u64,
+    timeout: Duration,
+) -> u64 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snap = node.snapshot_index();
+        if snap >= target_index {
+            return snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {} failed to persist snapshot_index >= {target_index} (currently snapshot_index={snap}, applied_index={})",
+            node.node_id(),
+            node.applied_index()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn create_and_write_file(
     svc: &VolumeService,
     store: &LocalDirStore,
@@ -633,11 +663,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     let compact_idx = leader1_log.last_index();
     assert!(compact_idx > before_kill_idx + 20);
     leader1_log.compact_up_to(compact_idx).unwrap();
-    assert!(
-        leader1.snapshot_index() >= compact_idx,
-        "leader1 snapshot_index {} should reach compact_idx {compact_idx}",
-        leader1.snapshot_index()
-    );
+    wait_snapshot_index(&leader1, compact_idx, CATCHUP_TIMEOUT);
 
     // 3. Write 3 more files AFTER compaction so Follower C must receive InstallSnapshot + tail.
     for i in 0..3u8 {
@@ -659,11 +685,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     // 4. Restart lagging Follower C and verify it catches up via InstallSnapshot + tail entries.
     let follower_c = cluster.restart_node(follower_c_id);
     wait_applied(&follower_c, final_idx, CATCHUP_TIMEOUT);
-    assert!(
-        follower_c.snapshot_index() >= compact_idx,
-        "lagging follower C must have received InstallSnapshot (snapshot_index={} < compact_idx={compact_idx})",
-        follower_c.snapshot_index()
-    );
+    wait_snapshot_index(&follower_c, compact_idx, CATCHUP_TIMEOUT);
 
     // 5. Transfer leadership directly to Follower C, confirm linearizable read_index, and open
     // VolumeService from its stateful RaftVolumeLog.
@@ -971,7 +993,7 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
 
     let compact_idx = leader1_log.last_index();
     leader1_log.compact_up_to(compact_idx).unwrap();
-    assert!(leader1.snapshot_index() >= compact_idx);
+    wait_snapshot_index(&leader1, compact_idx, CATCHUP_TIMEOUT);
 
     // Spawn brand-new 4th node as learner with empty state_dir and add it to the cluster.
     let learner_id: NodeId = 4;
@@ -995,10 +1017,7 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
 
     leader1_log.add_learner(learner_id, learner_addr).unwrap();
     wait_applied(&learner, compact_idx, CATCHUP_TIMEOUT);
-    assert!(
-        learner.snapshot_index() >= compact_idx,
-        "new learner must catch up via InstallSnapshot"
-    );
+    wait_snapshot_index(&learner, compact_idx, CATCHUP_TIMEOUT);
 
     leader1_log.promote_learner(learner_id).unwrap();
     let new_leader_id = leader1_log

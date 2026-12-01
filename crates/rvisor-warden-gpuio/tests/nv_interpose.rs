@@ -1,4 +1,5 @@
-#![cfg(target_os = "linux")]
+// Requires dynamically-linked glibc Linux (`LD_PRELOAD` `cdylib` and `libc::close_range`).
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 //! Keeps the `nv_interpose` example alive without a GPU: this test binary runs itself under
 //! `LD_PRELOAD` against a stand-in device root (regular files and a FIFO where the device

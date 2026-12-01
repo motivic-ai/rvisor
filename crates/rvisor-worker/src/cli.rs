@@ -93,6 +93,9 @@ impl Personality {
                    --peer-key-file <path>        Key shared with the API that authenticates console requests\n\
                    --cgroup-root <path>          Writable cgroup v2 directory for per-job limits and kill\n\
                    --pager-admin-sock <path>     Worker-only pager admin Unix socket for job registration\n\
+                   --data-socket <path>          Forward sandbox /run/rvisor/data to rvisor-infra-data Unix socket\n\
+                   --data-worker-socket <path>   Connect sandbox /run/rvisor/data to local worker-data relay socket\n\
+                   --data-namespace-prefix <str> Per-tenant --data-namespace prefix (default: tenant)\n\
                    --gpu-broker-cgroup-parent <dir> Parent cgroup v2 dir for confined gpuio brokers\n\
                    --gpu-broker-uid <uid>        Non-root UID for confined gpuio broker processes\n\
                    --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
@@ -201,6 +204,18 @@ pub struct WorkerConfig {
     /// `JobRuntime::Rvisor` sandbox (with `SO_PEERCRED` UID/PID) before guest start and
     /// unregistering it on `on_exit_committed`.
     pub pager_admin_sock: Option<PathBuf>,
+    /// Optional host Unix socket (`--data-socket <path>`) forwarded into each
+    /// `JobRuntime::Rvisor` sandbox's `/run/rvisor/data` with per-tenant
+    /// `--data-namespace`. Mutually exclusive with `data_worker_socket`.
+    pub data_socket: Option<PathBuf>,
+    /// Optional local `WorkerDataDaemon` / `rvisor-worker --personality data` relay
+    /// socket (`--data-worker-socket <path>`) wired into each `JobRuntime::Rvisor`
+    /// sandbox's `/run/rvisor/data` over `rvisor-ring` shared memory with per-tenant
+    /// `--data-namespace`. Mutually exclusive with `data_socket`.
+    pub data_worker_socket: Option<PathBuf>,
+    /// Optional prefix for per-tenant `--data-namespace` (`--data-namespace-prefix`).
+    /// Defaults to `"tenant"`, producing `"{prefix}-{tenant_id}"` (e.g. `"tenant-42"`).
+    pub data_namespace_prefix: Option<String>,
     /// Optional parent cgroup v2 directory for confined `gpuio` brokers
     /// (`--gpu-broker-cgroup-parent`). When set together with non-root
     /// `gpu_broker_uid` / `gpu_broker_gid`, `worker::run` constructs a
@@ -259,6 +274,9 @@ impl fmt::Debug for WorkerConfig {
             .field("peer_key_file", &self.peer_key_file)
             .field("cgroup_root", &self.cgroup_root)
             .field("pager_admin_sock", &self.pager_admin_sock)
+            .field("data_socket", &self.data_socket)
+            .field("data_worker_socket", &self.data_worker_socket)
+            .field("data_namespace_prefix", &self.data_namespace_prefix)
             .field("gpu_broker_cgroup_parent", &self.gpu_broker_cgroup_parent)
             .field("gpu_broker_uid", &self.gpu_broker_uid)
             .field("gpu_broker_gid", &self.gpu_broker_gid)
@@ -312,6 +330,9 @@ impl PartialEq for WorkerConfig {
             && self.peer_key_file == other.peer_key_file
             && self.cgroup_root == other.cgroup_root
             && self.pager_admin_sock == other.pager_admin_sock
+            && self.data_socket == other.data_socket
+            && self.data_worker_socket == other.data_worker_socket
+            && self.data_namespace_prefix == other.data_namespace_prefix
             && self.gpu_broker_cgroup_parent == other.gpu_broker_cgroup_parent
             && self.gpu_broker_uid == other.gpu_broker_uid
             && self.gpu_broker_gid == other.gpu_broker_gid
@@ -353,6 +374,24 @@ impl WorkerConfig {
     /// Configure the worker-only pager admin Unix socket (`--pager-admin-sock`).
     pub fn with_pager_admin_sock(mut self, path: impl Into<PathBuf>) -> Self {
         self.pager_admin_sock = Some(path.into());
+        self
+    }
+
+    /// Configure the host `rvisor-infra-data` Unix socket (`--data-socket`).
+    pub fn with_data_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.data_socket = Some(path.into());
+        self
+    }
+
+    /// Configure the local `rvisor-worker --personality data` relay socket (`--data-worker-socket`).
+    pub fn with_data_worker_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.data_worker_socket = Some(path.into());
+        self
+    }
+
+    /// Configure the per-tenant `--data-namespace` prefix (`--data-namespace-prefix`).
+    pub fn with_data_namespace_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.data_namespace_prefix = Some(prefix.into());
         self
     }
 
@@ -491,6 +530,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut peer_key_file: Option<PathBuf> = None;
     let mut cgroup_root: Option<PathBuf> = None;
     let mut pager_admin_sock: Option<PathBuf> = None;
+    let mut data_socket: Option<PathBuf> = None;
+    let mut data_worker_socket: Option<PathBuf> = None;
+    let mut data_namespace_prefix: Option<String> = None;
     let mut gpu_broker_cgroup_parent: Option<PathBuf> = None;
     let mut gpu_broker_uid: Option<u32> = None;
     let mut gpu_broker_gid: Option<u32> = None;
@@ -593,6 +635,25 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             "--pager-admin-sock" => {
                 pager_admin_sock = Some(PathBuf::from(next_val("--pager-admin-sock")?));
             }
+            "--data-socket" => {
+                let raw = next_val("--data-socket")?;
+                if raw.is_empty() {
+                    return Err("`--data-socket` path must not be empty".into());
+                }
+                data_socket = Some(PathBuf::from(raw));
+            }
+            "--data-worker-socket" => {
+                let raw = next_val("--data-worker-socket")?;
+                if raw.is_empty() {
+                    return Err("`--data-worker-socket` path must not be empty".into());
+                }
+                data_worker_socket = Some(PathBuf::from(raw));
+            }
+            "--data-namespace-prefix" => {
+                let raw = next_val("--data-namespace-prefix")?;
+                crate::worker::validate_data_namespace_prefix(&raw)?;
+                data_namespace_prefix = Some(raw);
+            }
             "--gpu-broker-cgroup-parent" => {
                 gpu_broker_cgroup_parent =
                     Some(PathBuf::from(next_val("--gpu-broker-cgroup-parent")?));
@@ -692,6 +753,16 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         );
     }
 
+    if data_socket.is_some() && data_worker_socket.is_some() {
+        return Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into());
+    }
+    if data_namespace_prefix.is_some() && data_socket.is_none() && data_worker_socket.is_none() {
+        return Err(
+            "`--data-namespace-prefix` requires `--data-socket <path>` or `--data-worker-socket <path>`"
+                .into(),
+        );
+    }
+
     Ok(WorkerConfig {
         control_plane,
         listen,
@@ -715,6 +786,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         peer_key_file,
         cgroup_root,
         pager_admin_sock,
+        data_socket,
+        data_worker_socket,
+        data_namespace_prefix,
         gpu_broker_cgroup_parent,
         gpu_broker_uid,
         gpu_broker_gid,
@@ -910,6 +984,9 @@ mod tests {
                 peer_key_file: None,
                 cgroup_root: None,
                 pager_admin_sock: None,
+                data_socket: None,
+                data_worker_socket: None,
+                data_namespace_prefix: None,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,
@@ -1119,6 +1196,9 @@ mod tests {
                 peer_key_file: None,
                 cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/rvisor.slice")),
                 pager_admin_sock: None,
+                data_socket: None,
+                data_worker_socket: None,
+                data_namespace_prefix: None,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,
@@ -1216,5 +1296,145 @@ mod tests {
         let err = parse_args("rvisor-worker", base.iter().chain(&["--pager-admin-sock"]))
             .expect_err("missing value for --pager-admin-sock must fail");
         assert!(err.contains("--pager-admin-sock"), "{err}");
+    }
+
+    #[test]
+    fn parse_worker_data_flags_and_validation() {
+        let base = [
+            "--control-plane=127.0.0.1:7000",
+            "--listen=127.0.0.1:0",
+            "--blob-dir=/tmp/b",
+            "--journal-dir=/tmp/j",
+        ];
+
+        // --data-socket (space and '=' forms) with optional --data-namespace-prefix.
+        let CliAction::RunWorker(cfg_ds) = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&[
+                "--data-socket",
+                "/run/rvisor/infra-data.sock",
+                "--data-namespace-prefix",
+                "prod-tenant",
+            ]),
+        )
+        .expect("parse --data-socket with prefix") else {
+            panic!("expected RunWorker");
+        };
+        assert_eq!(
+            cfg_ds.data_socket,
+            Some(PathBuf::from("/run/rvisor/infra-data.sock"))
+        );
+        assert_eq!(cfg_ds.data_worker_socket, None);
+        assert_eq!(cfg_ds.data_namespace_prefix.as_deref(), Some("prod-tenant"));
+
+        // --data-worker-socket ('=' form) with '=' prefix.
+        let CliAction::RunWorker(cfg_dws) = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&[
+                "--data-worker-socket=/run/rvisor/worker-data.sock",
+                "--data-namespace-prefix=org_a.ns:1/t",
+            ]),
+        )
+        .expect("parse --data-worker-socket with prefix") else {
+            panic!("expected RunWorker");
+        };
+        assert_eq!(cfg_dws.data_socket, None);
+        assert_eq!(
+            cfg_dws.data_worker_socket,
+            Some(PathBuf::from("/run/rvisor/worker-data.sock"))
+        );
+        assert_eq!(
+            cfg_dws.data_namespace_prefix.as_deref(),
+            Some("org_a.ns:1/t")
+        );
+
+        // Builder helpers.
+        let built = cfg_dws
+            .with_data_socket("/run/rvisor/override-data.sock")
+            .with_data_worker_socket("/run/rvisor/override-worker-data.sock")
+            .with_data_namespace_prefix("custom");
+        assert_eq!(
+            built.data_socket,
+            Some(PathBuf::from("/run/rvisor/override-data.sock"))
+        );
+        assert_eq!(
+            built.data_worker_socket,
+            Some(PathBuf::from("/run/rvisor/override-worker-data.sock"))
+        );
+        assert_eq!(built.data_namespace_prefix.as_deref(), Some("custom"));
+
+        // Mutually exclusive --data-socket + --data-worker-socket must fail at parse time.
+        let err = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&[
+                "--data-socket",
+                "/tmp/a.sock",
+                "--data-worker-socket",
+                "/tmp/b.sock",
+            ]),
+        )
+        .expect_err("mutually exclusive data sockets must fail");
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        // --data-namespace-prefix without a data socket must fail at parse time.
+        let err = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&["--data-namespace-prefix", "tenant"]),
+        )
+        .expect_err("--data-namespace-prefix without data socket must fail");
+        assert!(err.contains("--data-namespace-prefix"), "{err}");
+
+        // Empty paths and missing values must fail.
+        for bad in [
+            vec!["--data-socket"],
+            vec!["--data-socket="],
+            vec!["--data-worker-socket"],
+            vec!["--data-worker-socket="],
+            vec!["--data-namespace-prefix"],
+            vec!["--data-socket=/tmp/a.sock", "--data-namespace-prefix="],
+        ] {
+            assert!(
+                parse_args("rvisor-worker", base.iter().copied().chain(bad.clone())).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // Invalid prefix characters (whitespace, NUL, non-ASCII, punctuation) and overlong prefix.
+        let too_long = "a".repeat(crate::worker::MAX_DATA_NAMESPACE_PREFIX_LEN + 1);
+        for bad_prefix in [
+            "bad space",
+            "bad\0nul",
+            "bad\tline",
+            "bad$shell",
+            "café",
+            too_long.as_str(),
+        ] {
+            assert!(
+                parse_args(
+                    "rvisor-worker",
+                    base.iter().chain(&[
+                        "--data-worker-socket=/tmp/d.sock",
+                        "--data-namespace-prefix",
+                        bad_prefix,
+                    ]),
+                )
+                .is_err(),
+                "expected invalid prefix error for `{bad_prefix}`"
+            );
+        }
+
+        // Exact max-length prefix succeeds.
+        let max_ok = "a".repeat(crate::worker::MAX_DATA_NAMESPACE_PREFIX_LEN);
+        assert!(
+            parse_args(
+                "rvisor-worker",
+                base.iter().chain(&[
+                    "--data-worker-socket=/tmp/d.sock",
+                    "--data-namespace-prefix",
+                    max_ok.as_str(),
+                ]),
+            )
+            .is_ok()
+        );
     }
 }
