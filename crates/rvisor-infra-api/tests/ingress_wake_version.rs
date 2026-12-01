@@ -1181,3 +1181,432 @@ fn scoped_router_token_non_blocking_wakeup_allows_own_service_and_refuses_other(
     assert!(recorder.take_scaled().is_empty());
     assert!(api.wake_demand("svc-beta").is_none());
 }
+
+// ============================================================================
+// 4. Directory epoch across internal ingress responses and version long-poll
+// ============================================================================
+
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let needle = format!(r#""{key}":"#);
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn assert_is_16_lower_hex(val: &str) {
+    assert_eq!(
+        val.len(),
+        16,
+        "directory_epoch must be 16 hex digits, got `{val}`"
+    );
+    assert!(
+        val.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "directory_epoch must be lower-case hex, got `{val}`"
+    );
+}
+
+#[test]
+fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
+    let (api, _tenant_key) = start_api(None);
+    let addr = api.local_addr();
+
+    // Public route creation stays unchanged (no directory_epoch).
+    let route_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(route_resp.status, 201, "body={}", route_resp.body);
+    assert!(
+        !route_resp.body.contains("directory_epoch"),
+        "public route response must not carry directory_epoch: {}",
+        route_resp.body
+    );
+
+    // 1. Lookup answer (200).
+    let lookup_ok = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=epoch.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(lookup_ok.status, 200, "body={}", lookup_ok.body);
+    let epoch = json_str(&lookup_ok.body, "directory_epoch").expect("lookup directory_epoch");
+    assert_is_16_lower_hex(&epoch);
+    assert_eq!(epoch, api.ingress().directory_epoch_hex());
+
+    // 2. Lookup error envelopes (404 not_found and 400 invalid_hostname).
+    let lookup_404 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=missing.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(lookup_404.status, 404, "body={}", lookup_404.body);
+    assert_eq!(
+        json_str(&lookup_404.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+
+    let lookup_400 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=invalid..host",
+        "",
+    );
+    assert_eq!(lookup_400.status, 400, "body={}", lookup_400.body);
+    assert_eq!(
+        json_str(&lookup_400.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+
+    // 3. Non-blocking wake 202.
+    let wake_202 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-epoch","queued":1,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(wake_202.status, 202, "body={}", wake_202.body);
+    assert_eq!(
+        json_str(&wake_202.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+
+    // 4. Version answer (200).
+    let ver_1 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(ver_1.status, 200, "body={}", ver_1.body);
+    assert_eq!(
+        json_str(&ver_1.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+    let v1 = json_u64(&ver_1.body, "directory_version").expect("v1");
+
+    // Service-auth snapshot (200) and error (404) also carry the same epoch.
+    let sa_ok = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/service-auth?service_id=svc-epoch",
+        "",
+    );
+    assert_eq!(sa_ok.status, 200, "body={}", sa_ok.body);
+    assert_eq!(
+        json_str(&sa_ok.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+    let sa_404 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/service-auth?service_id=no-such-svc",
+        "",
+    );
+    assert_eq!(sa_404.status, 404, "body={}", sa_404.body);
+    assert_eq!(
+        json_str(&sa_404.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+
+    // Epoch stays unchanged across a version bump on the same server.
+    let bump = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
+    );
+    assert_eq!(bump.status, 201, "body={}", bump.body);
+
+    let ver_2 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(ver_2.status, 200, "body={}", ver_2.body);
+    assert!(json_u64(&ver_2.body, "directory_version").unwrap() > v1);
+    assert_eq!(
+        json_str(&ver_2.body, "directory_epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+}
+
+#[test]
+fn two_servers_have_distinct_epochs_random_and_fixed() {
+    // Random epochs from default OS-backed constructor differ across two servers.
+    let (srv_a, _) = start_api(None);
+    let (srv_b, _) = start_api(None);
+
+    let resp_a = http_req(
+        srv_a.local_addr(),
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    let resp_b = http_req(
+        srv_b.local_addr(),
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(resp_a.status, 200, "body={}", resp_a.body);
+    assert_eq!(resp_b.status, 200, "body={}", resp_b.body);
+    let epoch_a = json_str(&resp_a.body, "directory_epoch").expect("epoch_a");
+    let epoch_b = json_str(&resp_b.body, "directory_epoch").expect("epoch_b");
+    assert_is_16_lower_hex(&epoch_a);
+    assert_is_16_lower_hex(&epoch_b);
+    assert_ne!(epoch_a, epoch_b, "random epochs should differ");
+
+    // Fixed epochs via `IngressDirectory::with_epoch` are echoed zero-padded.
+    let start_fixed = |epoch: u64| {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+            .with_api_key(Some(ADMIN_KEY.into()))
+            .with_ingress(IngressDirectory::with_epoch("apps.rvisor.local", epoch).unwrap());
+        ApiServer::start(cfg).expect("start api")
+    };
+    let fixed_1 = start_fixed(0x0000_0000_0000_002a);
+    let fixed_2 = start_fixed(0xdead_beef_cafe_babe);
+
+    let r1 = http_req(
+        fixed_1.local_addr(),
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    let r2 = http_req(
+        fixed_2.local_addr(),
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(r1.status, 200, "body={}", r1.body);
+    assert_eq!(r2.status, 200, "body={}", r2.body);
+    assert_eq!(
+        json_str(&r1.body, "directory_epoch").as_deref(),
+        Some("000000000000002a")
+    );
+    assert_eq!(
+        json_str(&r2.body, "directory_epoch").as_deref(),
+        Some("deadbeefcafebabe")
+    );
+}
+
+#[test]
+fn version_long_poll_epoch_matching_parks_mismatched_returns_immediately_and_malformed_400() {
+    let fixed_epoch = 0x0123_4567_89ab_cdef;
+    let fixed_hex = "0123456789abcdef";
+    let other_hex = "fedcba9876543210";
+
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress(IngressDirectory::with_epoch("apps.rvisor.local", fixed_epoch).unwrap());
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+    let v0 = api.ingress().directory_version();
+
+    // 1. Matching epoch with after == current version parks until timeout.
+    let t_match = Instant::now();
+    let matched = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=150&epoch={fixed_hex}"),
+        "",
+    );
+    let match_elapsed = t_match.elapsed();
+    assert_eq!(matched.status, 200, "body={}", matched.body);
+    assert_eq!(json_u64(&matched.body, "directory_version"), Some(v0));
+    assert_eq!(
+        json_str(&matched.body, "directory_epoch").as_deref(),
+        Some(fixed_hex)
+    );
+    assert!(
+        match_elapsed >= Duration::from_millis(100),
+        "matching epoch should park until timeout, elapsed={match_elapsed:?}"
+    );
+
+    // 2. Different epoch with after == current version (and after > current version) returns
+    //    immediately with the server's epoch and current version.
+    for after in [v0, v0 + 1000] {
+        let t_diff = Instant::now();
+        let diff = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!(
+                "/v1/internal/ingress/version?after={after}&timeout_ms=5000&epoch={other_hex}"
+            ),
+            "",
+        );
+        let diff_elapsed = t_diff.elapsed();
+        assert_eq!(diff.status, 200, "after={after} body={}", diff.body);
+        assert_eq!(json_u64(&diff.body, "directory_version"), Some(v0));
+        assert_eq!(
+            json_str(&diff.body, "directory_epoch").as_deref(),
+            Some(fixed_hex)
+        );
+        assert!(
+            diff_elapsed < Duration::from_millis(500),
+            "mismatched epoch must return immediately, after={after} elapsed={diff_elapsed:?}"
+        );
+    }
+
+    // 3. Malformed epoch (wrong length, upper-case, non-hex) answers 400 invalid_request.
+    for bad_epoch in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "0123456789abcdeF",
+        "0123456789abcdeg",
+        "0x23456789abcdef",
+    ] {
+        let resp = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=100&epoch={bad_epoch}"),
+            "",
+        );
+        assert_eq!(
+            resp.status, 400,
+            "bad_epoch=`{bad_epoch}` body={}",
+            resp.body
+        );
+        assert_eq!(
+            json_str(&resp.body, "error").as_deref(),
+            Some("invalid_request"),
+            "bad_epoch=`{bad_epoch}` body={}",
+            resp.body
+        );
+        assert_eq!(
+            json_str(&resp.body, "directory_epoch").as_deref(),
+            Some(fixed_hex),
+            "bad_epoch=`{bad_epoch}` body={}",
+            resp.body
+        );
+    }
+}
+
+#[test]
+fn version_long_poll_mismatched_epoch_succeeds_when_waiter_limit_exhausted() {
+    let fixed_epoch = 0x1111_2222_3333_4444;
+    let fixed_hex = "1111222233334444";
+    let other_hex = "5555666677778888";
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            TENANT_ID,
+            "tenant-epoch-cap",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::with_epoch("apps.rvisor.local", fixed_epoch).unwrap())
+        .with_max_version_waiters(2);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+    let v0 = api.ingress().directory_version();
+
+    // Exhaust the 2 waiter slots with matching-epoch parked long-polls.
+    let s1 = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        "",
+        Duration::from_secs(10),
+    );
+    let s2 = connect_and_send_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        "",
+        Duration::from_secs(10),
+    );
+    let w1 = thread::spawn(move || read_http_resp(s1));
+    let w2 = thread::spawn(move || read_http_resp(s2));
+    wait_for_parked_waiters(&api, 2, Duration::from_secs(5));
+
+    // Confirm a matching-epoch waiter is rejected with 503 too_many_waiters (carrying epoch).
+    let rejected = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={fixed_hex}"),
+        "",
+    );
+    assert_eq!(rejected.status, 503, "body={}", rejected.body);
+    assert_eq!(
+        json_str(&rejected.body, "error").as_deref(),
+        Some("too_many_waiters")
+    );
+    assert_eq!(
+        json_str(&rejected.body, "directory_epoch").as_deref(),
+        Some(fixed_hex)
+    );
+
+    // Mismatched-epoch request answers 200 immediately without consuming a waiter slot.
+    let t0 = Instant::now();
+    let mismatch = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000&epoch={other_hex}"),
+        "",
+    );
+    assert_eq!(mismatch.status, 200, "body={}", mismatch.body);
+    assert_eq!(json_u64(&mismatch.body, "directory_version"), Some(v0));
+    assert_eq!(
+        json_str(&mismatch.body, "directory_epoch").as_deref(),
+        Some(fixed_hex)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "mismatched epoch under exhausted waiters must return immediately, elapsed={:?}",
+        t0.elapsed()
+    );
+    assert_eq!(api.parked_version_waiters(), 2);
+
+    // Release parked waiters cleanly by bumping the directory version.
+    let bump = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"cap.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-cap","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(bump.status, 201, "body={}", bump.body);
+    let r1 = w1.join().expect("w1");
+    let r2 = w2.join().expect("w2");
+    assert_eq!(r1.status, 200, "r1={}", r1.body);
+    assert_eq!(r2.status, 200, "r2={}", r2.body);
+}
