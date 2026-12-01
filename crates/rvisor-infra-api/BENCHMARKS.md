@@ -441,3 +441,113 @@ inline, same spec  n=2000: p50 532.4 us, p95 743.9 us, p99 1715.0 us, mean 593.5
 ```
 
 **What it says:** with the verified read, a create whose spec is stored costs +23.5 to +24.4 µs at p50 over `spec_digest`, and one that writes a new spec +94.7 to +98.6 µs; the `spec_digest` p50 moved by 27 µs between trials, so the write's cost is settled and the read's is at the edge of the spread (same sign and size in all three). **Decision:** keep the verified read: correctness first (a torn file is rewritten), and it costs about a quarter of an unconditional write here. Not measured: an unconditional `put` of an already-stored spec as its own column; the "new spec" column (a read that misses plus a write) is the nearest same-run figure.
+
+---
+
+## Arm 8: the request loop split for a streamed body, `main` vs the image-build routes
+
+The context upload (`POST /v1/image-builds/contexts`) made `serve_connection` in `src/http.rs` read a request's head first, then either stream the body (that one route) or read it under the 1 MiB limit as before, and moved the chunked decoder's line parsing into helpers both paths share. Every request takes the new loop, so the existing routes were measured before and after.
+
+**Command:** `cargo bench -p rvisor-infra-api --bench api_perf`, whole benchmark, at each commit. Rows below are the arms that go through the request loop: the multi-shard keep-alive create ingest, the signer's live HTTP rows (the cheapest request the API serves, about 47 µs, so the loop's share is largest there), the HTTP/1.1 rows of the HTTP-against-RVRP arm, and the fresh-connection row of arm 6. The in-process arms and the RVRP rows do not touch it and are not repeated here.
+**Commits:** "main" is `3191567d`; "branch" is `f4e362be` (the image-build routes and their review fixes with that `main` merged in, so the two differ by this change only). Two source trees and two target directories on one machine, run alternately in one session: main, branch, main, branch, main, branch.
+**Build:** `bench` profile, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`.
+**Machine:** x86-64 cloud VM, Intel Xeon 6975P-C, 96 CPUs available to the process (192 listed, one thread per core), 743 GiB RAM, `ext4`, Linux 7.0.0. Shared host: 1-, 5- and 15-minute load averages of 15, 12 and 8 at the end of the session (other builds), which widens the tails.
+
+Range over the three trials of each side (creates/s unless marked):
+
+| row | per second, main | per second, branch | p50 µs, main | p50 µs, branch | p99 µs, main | p99 µs, branch |
+|---|---|---|---|---|---|---|
+| `shards=1 c=1 bw= 0us` | 8,059.6–8,467.2 | 8,223.9–8,375.3 | 115.3–121.2 | 115.4–119.0 | 142.8–154.9 | 142.3–163.5 |
+| `shards=4 c=1 bw= 0us` | 6,046.5–7,230.2 | 5,186.4–6,790.5 | 127.1–135.4 | 128.6–140.0 | 349.8–560.1 | 436.7–738.3 |
+| `shards=1 c=8 bw= 0us` | 44,988.6–45,130.3 | 44,468.5–46,560.0 | 155.4–159.4 | 153.0–158.0 | 380.6–452.3 | 339.0–439.8 |
+| `shards=4 c=8 bw= 0us` | 37,178.5–37,679.7 | 37,063.5–40,998.0 | 177.6–181.5 | 168.4–172.5 | 554.6–587.4 | 484.3–628.6 |
+| `shards=1 c=8 bw=500us` | 11,233.3–11,349.6 | 11,064.3–11,331.4 | 698.1–700.2 | 699.6–700.0 | 840.8–970.4 | 853.3–1,276.8 |
+| `shards=4 c=8 bw=500us` | 11,305.5–11,449.8 | 11,193.6–11,538.0 | 703.6–710.0 | 701.2–710.3 | 1,004.2–1,066.1 | 1,062.4–1,099.1 |
+| `HTTP POST /v1/internal/ingress/sign c=1` (signs/s) | 19,506.2–21,039.9 | 19,926.9–20,824.0 | 46.3–48.8 | 46.5–47.5 | 65.1–76.3 | 64.6–70.4 |
+| `HTTP POST /v1/internal/ingress/sign c=8` (signs/s) | 141,528.2–155,827.7 | 148,168.1–153,224.9 | 48.0–48.5 | 48.1–48.5 | 68.0–70.6 | 67.8–75.2 |
+| `HTTP/1.1 JSON c=1 (1 conn)` | 4,591.2–7,153.9 | 6,530.9–7,697.9 | 125.8–139.6 | 120.3–125.8 | 382.8–758.6 | 345.8–553.4 |
+| `HTTP/1.1 JSON c=8 (8 conns)` | 41,167.0–48,374.7 | 46,644.1–47,043.3 | 150.6–155.2 | 147.5–150.4 | 325.6–526.9 | 355.2–416.9 |
+| `fresh-conn c=1 (arm 6; no throughput printed)` |  |  | 360.7–372.3 | 359.6–379.0 | 855.5–942.4 | 934.5–953.0 |
+
+Raw output (verbatim, the rows named above from each run):
+
+```
+# trial 1, main
+  shards=1 c=1  bw=  0us (N=4000):    8467.2 creates/s | p50= 115.26 us | p95= 133.44 us | p99= 142.75 us | mean= 117.73 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    7230.2 creates/s | p50= 127.08 us | p95= 255.49 us | p99= 349.79 us | mean= 137.92 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   45077.6 creates/s | p50= 156.98 us | p95= 251.66 us | p99= 380.60 us | mean= 172.65 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   37679.7 creates/s | p50= 177.62 us | p95= 403.72 us | p99= 587.40 us | mean= 208.12 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11349.6 creates/s | p50= 698.06 us | p95= 739.02 us | p99= 840.83 us | mean= 702.57 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11331.9 creates/s | p50= 708.77 us | p95= 879.48 us | p99=1066.12 us | mean= 695.71 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   19506.2 signs/s | p50=  48.79 us | p95=  61.21 us | p99=  76.34 us | mean=  51.08 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  141528.2 signs/s | p50=  48.51 us | p95=  60.20 us | p99=  70.62 us | mean=  51.32 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    7153.9 creates/s | p50= 125.82 us | p95= 282.39 us | p99= 382.78 us | mean= 139.40 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   48374.7 creates/s | p50= 150.72 us | p95= 251.44 us | p99= 325.62 us | mean= 162.69 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 368.6 us, p95 784.3 us, p99 942.4 us, mean 422.1 us
+# trial 1, branch
+  shards=1 c=1  bw=  0us (N=4000):    8223.9 creates/s | p50= 115.36 us | p95= 135.56 us | p99= 163.51 us | mean= 121.24 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    5306.6 creates/s | p50= 140.02 us | p95= 422.88 us | p99= 738.27 us | mean= 188.01 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   44468.5 creates/s | p50= 157.99 us | p95= 249.93 us | p99= 439.80 us | mean= 175.74 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   37063.5 creates/s | p50= 172.53 us | p95= 373.76 us | p99= 628.59 us | mean= 207.75 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11064.3 creates/s | p50= 700.01 us | p95= 744.13 us | p99=1276.82 us | mean= 720.74 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11367.6 creates/s | p50= 707.05 us | p95= 876.97 us | p99=1062.38 us | mean= 690.46 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   20703.2 signs/s | p50=  46.92 us | p95=  55.40 us | p99=  64.61 us | mean=  48.10 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  149229.7 signs/s | p50=  48.48 us | p95=  59.61 us | p99=  68.37 us | mean=  50.27 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    6530.9 creates/s | p50= 124.52 us | p95= 335.78 us | p99= 553.44 us | mean= 152.78 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   46644.1 creates/s | p50= 150.45 us | p95= 242.73 us | p99= 355.23 us | mean= 162.06 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 379.0 us, p95 788.9 us, p99 953.0 us, mean 441.8 us
+# trial 2, main
+  shards=1 c=1  bw=  0us (N=4000):    8101.1 creates/s | p50= 119.57 us | p95= 137.81 us | p99= 154.94 us | mean= 123.07 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    6437.4 creates/s | p50= 135.36 us | p95= 315.41 us | p99= 560.14 us | mean= 154.91 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   44988.6 creates/s | p50= 155.41 us | p95= 251.14 us | p99= 452.26 us | mean= 175.13 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   37521.0 creates/s | p50= 177.86 us | p95= 391.32 us | p99= 554.57 us | mean= 206.76 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11307.3 creates/s | p50= 700.22 us | p95= 741.52 us | p99= 855.90 us | mean= 705.45 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11449.8 creates/s | p50= 703.60 us | p95= 853.76 us | p99=1004.21 us | mean= 684.90 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   21039.9 signs/s | p50=  46.26 us | p95=  53.95 us | p99=  65.07 us | mean=  47.32 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  155827.7 signs/s | p50=  47.96 us | p95=  58.44 us | p99=  67.98 us | mean=  49.59 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    4591.2 creates/s | p50= 139.59 us | p95= 594.34 us | p99= 758.63 us | mean= 217.32 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   41167.0 creates/s | p50= 150.59 us | p95= 272.63 us | p99= 526.85 us | mean= 182.24 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 360.7 us, p95 644.7 us, p99 855.5 us, mean 398.4 us
+# trial 2, branch
+  shards=1 c=1  bw=  0us (N=4000):    8242.4 creates/s | p50= 119.05 us | p95= 136.40 us | p99= 147.91 us | mean= 120.89 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    6790.5 creates/s | p50= 128.59 us | p95= 312.77 us | p99= 436.66 us | mean= 146.86 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   46560.0 creates/s | p50= 153.00 us | p95= 239.80 us | p99= 338.99 us | mean= 167.84 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   39984.2 creates/s | p50= 170.55 us | p95= 364.53 us | p99= 508.52 us | mean= 196.60 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11295.5 creates/s | p50= 699.63 us | p95= 739.83 us | p99=1004.22 us | mean= 706.69 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11538.0 creates/s | p50= 701.16 us | p95= 869.89 us | p99=1068.68 us | mean= 678.39 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   19926.9 signs/s | p50=  47.53 us | p95=  57.99 us | p99=  70.39 us | mean=  49.99 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  153224.9 signs/s | p50=  48.15 us | p95=  59.06 us | p99=  67.79 us | mean=  49.67 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    7697.9 creates/s | p50= 120.31 us | p95= 150.30 us | p99= 345.82 us | mean= 129.59 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   46973.6 creates/s | p50= 150.09 us | p95= 240.18 us | p99= 416.91 us | mean= 163.55 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 371.7 us, p95 780.3 us, p99 948.5 us, mean 425.3 us
+# trial 3, main
+  shards=1 c=1  bw=  0us (N=4000):    8059.6 creates/s | p50= 121.25 us | p95= 139.83 us | p99= 153.22 us | mean= 123.70 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    6046.5 creates/s | p50= 135.14 us | p95= 353.30 us | p99= 552.33 us | mean= 164.96 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   45130.3 creates/s | p50= 159.38 us | p95= 241.76 us | p99= 382.67 us | mean= 173.21 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   37178.5 creates/s | p50= 181.53 us | p95= 393.97 us | p99= 559.91 us | mean= 209.57 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11233.3 creates/s | p50= 699.00 us | p95= 745.18 us | p99= 970.37 us | mean= 708.37 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11305.5 creates/s | p50= 709.96 us | p95= 873.04 us | p99=1047.72 us | mean= 690.66 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   20212.3 signs/s | p50=  47.97 us | p95=  57.58 us | p99=  68.24 us | mean=  49.31 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  155234.2 signs/s | p50=  48.40 us | p95=  60.06 us | p99=  69.02 us | mean=  50.00 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    5346.7 creates/s | p50= 137.13 us | p95= 419.83 us | p99= 697.03 us | mean= 186.64 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   44815.2 creates/s | p50= 155.23 us | p95= 273.26 us | p99= 453.91 us | mean= 170.52 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 372.3 us, p95 742.8 us, p99 915.8 us, mean 422.1 us
+# trial 3, branch
+  shards=1 c=1  bw=  0us (N=4000):    8375.3 creates/s | p50= 116.12 us | p95= 132.52 us | p99= 142.33 us | mean= 119.08 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=1  bw=  0us (N=4000):    5186.4 creates/s | p50= 138.07 us | p95= 484.65 us | p99= 709.80 us | mean= 192.41 us | dups=0 losses=0 | dist=[1007, 1146, 983, 1064]
+  shards=1 c=8  bw=  0us (N=4000):   46423.0 creates/s | p50= 154.35 us | p95= 249.27 us | p99= 350.87 us | mean= 169.76 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=  0us (N=4000):   40998.0 creates/s | p50= 168.36 us | p95= 339.89 us | p99= 484.26 us | mean= 190.07 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  shards=1 c=8  bw=500us (N=4000):   11331.4 creates/s | p50= 699.78 us | p95= 741.17 us | p99= 853.26 us | mean= 703.53 us | dups=0 losses=0 | dist=[4200]
+  shards=4 c=8  bw=500us (N=4000):   11193.6 creates/s | p50= 710.33 us | p95= 894.63 us | p99=1099.08 us | mean= 692.46 us | dups=0 losses=0 | dist=[1042, 1066, 1045, 1047]
+  HTTP POST /v1/internal/ingress/sign c=1  (N=4000, R=1000):   20824.0 signs/s | p50=  46.45 us | p95=  55.14 us | p99=  65.55 us | mean=  47.87 us
+  HTTP POST /v1/internal/ingress/sign c=8  (N=4000, R=1000):  148168.1 signs/s | p50=  48.49 us | p95=  61.34 us | p99=  75.23 us | mean=  50.92 us
+  HTTP/1.1 JSON  c=1 (1 conn)      (N=2000):    6845.5 creates/s | p50= 125.78 us | p95= 317.92 us | p99= 524.58 us | mean= 145.73 us | dups=0 losses=0 | dist=[539, 570, 522, 569]
+  HTTP/1.1 JSON  c=8 (8 conns)     (N=2000):   47043.3 creates/s | p50= 147.48 us | p95= 245.06 us | p99= 406.82 us | mean= 161.54 us | dups=0 losses=0 | dist=[550, 508, 596, 546]
+fresh-conn c=1 n=2000: p50 359.6 us, p95 662.2 us, p99 934.5 us, mean 398.7 us
+```
+
+An earlier run of the same procedure, at `main` `6bf37bbe` against the branch before its review fixes (`4957bb76`), under a load average of 3 to 5, gave the same picture: throughput ranges overlapped in every row but `shards=1 c=1`, where the branch was 1 to 6 percent higher. Its rows are in the pull request (#1659), not here.
+
+**Decision:** the split request loop and the shared chunk helpers are kept. No row shows a cost: the throughput ranges of the two commits overlap in every row, and the signer rows, where a change in the loop would show most, agree to within the trial-to-trial spread (p50 46.3 to 48.8 µs on main, 46.5 to 47.5 µs on the branch at `c=1`). In three rows the branch's p50 range lies below main's (`shards=4 c=8`, and both HTTP/1.1 JSON rows, by 2 to 5 percent); on a shared host with rows that vary by 20 to 56 percent between trials of one commit, that is not evidence of a gain and nothing is claimed from it.
+
+**Not measured:** the streamed upload itself (throughput, memory while streaming), a chunked request through the buffered path (the benchmark's clients send `Content-Length`), arm64, and a host without other tenants.
