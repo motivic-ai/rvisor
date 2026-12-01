@@ -3075,3 +3075,18 @@ The original 96-CPU worker ran the uninterrupted 32-sandbox control at harness r
 The uninterrupted baseline ready loop returned 22.82 sandboxes/s, close to the 23.38/s seen in the smaller batches on this machine. Handle-only calls returned faster in the last quarter of the burst. Output from the last-created sandbox reached the client a median 82.95 ms after the final handle returned. Each all-verified duration includes 32 separately issued guest exec calls. Cross-machine variation was substantial for handle-only calls. The two worker configurations are reported separately.
 
 On the combined release, all 32 ready returns took a median 413.35 ms and sandbox 32 returned its proof by 423.94 ms. The ready-return rate rose from 22.82/s to 77.42/s with the same retained cohort size and resource requests. For handle-only calls, the baseline and combined trial ranges overlap. All 192 guest checks and terminations succeeded on the combined release.
+
+### Counterbalanced warden comparison on the 96-CPU worker
+
+The same server hosted a disposable local stack to check whether benchmark order explained the ready-return difference. Each pair used one API, scheduler, worker and seeded image. The [counterbalanced benchmark command](serial_create/README.md) issued 32 serial ready creates before probing the last-created guest and the remaining 31 guests. The measurement checked the worker inventory before and after each batch. All batches had zero active jobs and all 96 CPUs and 761,667 MiB available at their boundaries. The warden SHA-256 values were `b7eecb229aeb983ee3a5b3ef61591be8c752d5d7c7dcbf263cf3f30331db976d` (baseline) and `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34` (combined). The client verified the selected binary before each batch. The guest workload, harness revision, SDK and optimized warden sources were the same as in the 96-CPU test above.
+
+| Pair | Warden | Ready returns/s | 32 returns ms | Last-created verified ms | All 32 verified ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | baseline | 23.41 | 1367.06 | 1375.62 | 1815.68 |
+| 1 | combined | 87.58 | 365.38 | 380.02 | 850.22 |
+| 2 | combined | 71.14 | 449.84 | 459.44 | 963.83 |
+| 2 | baseline | 23.64 | 1353.45 | 1365.14 | 1835.60 |
+| 3 | baseline | 22.29 | 1435.34 | 1446.60 | 1913.80 |
+| 3 | combined | 81.83 | 391.05 | 404.08 | 957.27 |
+
+The median rates were 23.41 baseline and 81.83 combined ready returns/s. The paired saving across 32 creates was 1001.68 ms (range 903.61–1044.29 ms), or 31.30 ms per create. All 192 guest proofs and terminations completed. The measured change covers the full warden release and create path on this machine.

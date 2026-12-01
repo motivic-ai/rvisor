@@ -42,3 +42,36 @@ python "$bench/report.py" target/serial-create/burst.jsonl
 ```
 
 The burst report gives first and last quarter return rates, time from the first request until all handles return, time until the last-created sandbox returns a verified command, and the delay between those last two events. It then checks all remaining sandboxes serially and records the total time. These command receipts put upper bounds on guest readiness.
+
+To compare two warden builds, start a disposable, idle single-worker stack whose launcher resolves a warden symlink for each sandbox. On the Linux client worker, export that stack's `RVISOR_API_URL`, API credentials, seeded image alias, initial `WARDEN_LINK`, `BASELINE_WARDEN`, and `CANDIDATE_WARDEN`. Use the following counterbalanced series from the checkout. Each invocation runs the same 32-sandbox create loop and finishes its cleanup before the next warden swap.
+
+```bash
+(
+  set -euo pipefail
+  original=$(readlink -f "$WARDEN_LINK")
+  swap_dir=$(mktemp -d "$(dirname "$WARDEN_LINK")/.cohort-swap.XXXXXXXX")
+  swap() {
+    ln -s "$(readlink -f "$1")" "$swap_dir/next"
+    mv -Tf "$swap_dir/next" "$WARDEN_LINK"
+  }
+  trap 'swap "$original"; rmdir "$swap_dir"' EXIT
+  out=$(mktemp -d "${TMPDIR:-/tmp}/serial-create.XXXXXXXX")
+  for pair in 1 2 3; do
+    order=(baseline candidate)
+    if (( pair % 2 == 0 )); then order=(candidate baseline); fi
+    for variant in "${order[@]}"; do
+      binary=$BASELINE_WARDEN
+      if [[ $variant == candidate ]]; then binary=$CANDIDATE_WARDEN; fi
+      swap "$binary"
+      sha256sum "$WARDEN_LINK"
+      python crates/rvisor-bench/serial_create/cohort.py \
+        --platform rvisor-ready --rvisor-image "$RVISOR_IMAGE_ALIAS" \
+        --sizes 32 --loop create --probe-last-first --out "$out/$variant-$pair.jsonl"
+    done
+  done
+  for variant in baseline candidate; do
+    python crates/rvisor-bench/serial_create/report.py "$out"/"$variant"-*.jsonl
+  done
+  echo "$out"
+)
+```
