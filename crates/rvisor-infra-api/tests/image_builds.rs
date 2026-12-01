@@ -895,6 +895,141 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     assert_eq!(spec_of(j_t2).cache_index_blob, None);
 }
 
+#[test]
+fn named_submit_retry_is_idempotent_after_cache_advances() {
+    let tenants = TenantRegistry::new();
+    let k1 = add_tenant(&tenants, 1, "t1");
+    let admin_key = "admin-retry-key";
+    let stack = TestStack::new(|cfg, _, _| {
+        cfg.with_tenants(tenants)
+            .with_api_key(Some(admin_key.to_owned()))
+    });
+    let tar = simple_context_tar();
+
+    // Exercise both a registered tenant key (known_request_job fast path) and the admin key
+    // targeting DEFAULT_TENANT_ID (shard-log dedup path without known_requests).
+    for (idx, key) in [Some(k1.as_str()), Some(admin_key)].into_iter().enumerate() {
+        let up = send_request(
+            stack.addr(),
+            "POST",
+            "/v1/image-builds/contexts",
+            key,
+            &[],
+            &tar,
+        );
+        assert_eq!(up.status, 201, "upload case {idx}: {}", up.body);
+        let ctx = up.field("context").unwrap().to_owned();
+
+        let req_id = format!("{:032x}", 0xA000 + idx);
+        let jobs_before = stack.log.list_jobs().len();
+        let submit_body = format!(
+            r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
+        );
+
+        let sub1 = send_request(
+            stack.addr(),
+            "POST",
+            "/v1/image-builds",
+            key,
+            &[("Content-Type", "application/json")],
+            submit_body.as_bytes(),
+        );
+        assert_eq!(sub1.status, 202, "submit case {idx}: {}", sub1.body);
+        let job1_str = sub1.field("job_id").unwrap().to_owned();
+        let job1 = parse_job_id_str(&job1_str);
+        assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
+
+        // Complete and poll the build so the named cache advances.
+        let (r1_id, r1) = store_receipt(&stack.store, format!("retry-{idx}").as_bytes(), 0, 1, 1);
+        record_placement(&stack.log, job1);
+        record_exit(&stack.log, job1, ExitReason::Exited, 0, Some(r1_id));
+        let poll = send_request(
+            stack.addr(),
+            "GET",
+            &format!("/v1/image-builds/{job1_str}"),
+            key,
+            &[],
+            b"",
+        );
+        assert_eq!(poll.status, 200, "poll case {idx}: {}", poll.body);
+
+        // Retry identical submit after cache advance: 202, same job_id, no second log record.
+        let retry = send_request(
+            stack.addr(),
+            "POST",
+            "/v1/image-builds",
+            key,
+            &[("Content-Type", "application/json")],
+            submit_body.as_bytes(),
+        );
+        assert_eq!(retry.status, 202, "retry case {idx}: {}", retry.body);
+        assert_eq!(retry.field("job_id"), Some(job1_str.as_str()));
+        assert_eq!(
+            stack.log.list_jobs().len(),
+            jobs_before + 1,
+            "idempotent retry must not append a second create record on the log"
+        );
+
+        // Any change in caller-sent fields with the same request_id still returns 409.
+        let conflict_bodies = [
+            format!(
+                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile.alt","cpu_millis":1500,"request_id":"{req_id}"}}"#
+            ),
+            format!(
+                r#"{{"context":"{ctx}","name":"other-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
+            ),
+            format!(
+                r#"{{"context":"{ctx}","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{req_id}"}}"#
+            ),
+            format!(
+                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":2000,"request_id":"{req_id}"}}"#
+            ),
+        ];
+        for bad in conflict_bodies {
+            let conflict = send_request(
+                stack.addr(),
+                "POST",
+                "/v1/image-builds",
+                key,
+                &[("Content-Type", "application/json")],
+                bad.as_bytes(),
+            );
+            assert_eq!(
+                conflict.status, 409,
+                "case {idx} conflict body={bad}: {}",
+                conflict.body
+            );
+            assert_eq!(conflict.error(), Some("request_id_conflict"));
+        }
+        assert_eq!(stack.log.list_jobs().len(), jobs_before + 1);
+
+        // Confirm the cache really did advance for a subsequent new request_id.
+        let fresh_req_id = format!("{:032x}", 0xB000 + idx);
+        let sub2 = send_request(
+            stack.addr(),
+            "POST",
+            "/v1/image-builds",
+            key,
+            &[("Content-Type", "application/json")],
+            format!(
+                r#"{{"context":"{ctx}","name":"retry-img","dockerfile_path":"Dockerfile","cpu_millis":1500,"request_id":"{fresh_req_id}"}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(sub2.status, 202, "fresh submit case {idx}: {}", sub2.body);
+        let job2 = parse_job_id_str(sub2.field("job_id").unwrap());
+        assert_ne!(job2, job1);
+        let req2 = stack.log.query_job(job2).create_request.unwrap();
+        let spec2 = ImageBuildSpec::load(
+            stack.store.as_ref(),
+            &BlobId::new(req2.blob_tag, req2.spec_digest),
+        )
+        .unwrap();
+        assert_eq!(spec2.cache_index_blob, Some(r1.build_index));
+        assert_eq!(stack.log.list_jobs().len(), jobs_before + 2);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Authorization matrix
 // ---------------------------------------------------------------------------

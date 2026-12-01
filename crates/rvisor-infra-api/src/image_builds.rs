@@ -45,7 +45,7 @@ use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, backend_unavailable_response, batch_start_deadline, create_deadline,
     ensure_batch_tier_enabled, exit_reason_str, format_job_id, generate_request_id, get_non_null,
-    names_other_spec, now_unix_ms, parse_job_id, parse_job_tier, parse_json_u32, parse_request_id,
+    now_unix_ms, parse_job_id, parse_job_tier, parse_json_u32, parse_request_id,
     quota_denial_response, request_id_conflict, submit_routed_create,
 };
 use crate::spec::{format_blob_id_hex, looks_like_id, parse_blob_id_hex};
@@ -123,7 +123,7 @@ struct NamedCacheEntry {
 struct ImageBuildState {
     contexts: HashMap<u64, HashMap<BlobId, ContextRecord>>,
     named_cache: HashMap<u64, HashMap<String, NamedCacheEntry>>,
-    job_names: HashMap<JobId, (u64, String)>,
+    job_names: HashMap<JobId, (u64, Option<String>)>,
     tenant_job_order: HashMap<u64, VecDeque<JobId>>,
     built_images: HashMap<u64, HashSet<BlobId>>,
     tenant_image_order: HashMap<u64, VecDeque<BlobId>>,
@@ -349,7 +349,7 @@ impl ImageBuildStore {
             .map(|entry| entry.build_index)
     }
 
-    pub(crate) fn record_job_name(&self, job_id: JobId, tenant_id: u64, name: String) {
+    pub(crate) fn record_job_name(&self, job_id: JobId, tenant_id: u64, name: Option<String>) {
         let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = &mut *guard;
         if state.job_names.contains_key(&job_id) {
@@ -363,6 +363,15 @@ impl ImageBuildStore {
         }
         order.push_back(job_id);
         state.job_names.insert(job_id, (tenant_id, name));
+    }
+
+    pub(crate) fn lookup_job_name(&self, job_id: JobId, tenant_id: u64) -> Option<Option<String>> {
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .job_names
+            .get(&job_id)
+            .filter(|(tid, _)| *tid == tenant_id)
+            .map(|(_, name)| name.clone())
     }
 
     /// Record a successful build's receipt for `owner_tenant_id`.
@@ -405,7 +414,7 @@ impl ImageBuildStore {
             .job_names
             .get(&job_id)
             .filter(|(tid, _)| *tid == owner_tenant_id)
-            .map(|(_, name)| name.clone());
+            .and_then(|(_, name)| name.clone());
         if let Some(name) = name {
             let tenant_cache = state.named_cache.entry(owner_tenant_id).or_default();
             match tenant_cache.get_mut(&name) {
@@ -625,72 +634,17 @@ fn handle_submit_image_build(
         Err(err) => return blob_store_unavailable(&err),
     }
 
-    if let Some(ref name) = parsed.name
-        && let Err(ImageBuildStoreError::TooManyBuildNames { limit }) = state
-            .image_builds
-            .check_named_cache_capacity(effective_tenant_id, name)
-    {
-        return HttpResponse::error(
-            true,
-            429,
-            "Too Many Requests",
-            "too_many_build_names",
-            &format!("tenant has reached the limit of {limit} distinct build cache names"),
-        );
-    }
-
-    let cache_index_blob = if let Some(ref name) = parsed.name {
-        match state
-            .image_builds
-            .lookup_named_cache(effective_tenant_id, name)
-        {
-            Some(index_id) => match specs.blob_store().head(&index_id) {
-                Ok(Some(_)) => Some(index_id),
-                Ok(None) => None,
-                Err(err) => return blob_store_unavailable(&err),
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let spec = ImageBuildSpec {
+    let caller_spec = ImageBuildSpec {
         context_blob: parsed.context,
         base_image,
         dockerfile_path: parsed.dockerfile_path,
         build_args: parsed.build_args,
         target_stage: parsed.target_stage,
         target_platform: parsed.platform,
-        cache_index_blob,
+        cache_index_blob: None,
         stage_base_blobs: BTreeMap::new(),
         no_cache: parsed.no_cache,
     };
-
-    let spec_bytes = match spec.to_envelope() {
-        Ok(env) => match env.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return HttpResponse::error(
-                    true,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    &format!("invalid image build spec: {err}"),
-                );
-            }
-        },
-        Err(err) => {
-            return HttpResponse::error(
-                true,
-                400,
-                "Bad Request",
-                "invalid_request",
-                &format!("invalid image build spec: {err}"),
-            );
-        }
-    };
-    let spec_id = hash_index(&spec_bytes);
 
     let now_ms = now_unix_ms();
     let batch_start_deadline_unix_ms =
@@ -715,14 +669,14 @@ fn handle_submit_image_build(
     let request_id = parsed.request_id.unwrap_or_else(generate_request_id);
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
-        blob_tag: spec_id.tag,
+        blob_tag: hash_index(&[]).tag,
         kind: JobKind::ImageBuild,
         runtime: JobRuntime::Rvisor,
         shape_class: parsed.shape_class,
         tenant_id: effective_tenant_id,
         request_id,
         manifest_digest: [0u8; 32],
-        spec_digest: spec_id.digest,
+        spec_digest: [0u8; 32],
         cpu_millis: parsed.cpu_millis,
         memory_mib: parsed.memory_mib,
         deadline_unix_ms,
@@ -749,6 +703,10 @@ fn handle_submit_image_build(
         return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
     }
 
+    let expected_job_req = job_req;
+    let expected_name = parsed.name.as_deref();
+    let mut verified_known_retry = false;
+
     let submitted = match submit_routed_create(
         state,
         auth,
@@ -756,8 +714,8 @@ fn handle_submit_image_build(
         now_ms,
         true,
         Some(accept_ns),
-        spec_id.digest,
-        |target_shard, log_request_id, reservation, _job_req, _requested_spec_digest| {
+        [0u8; 32],
+        |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
             match state.tenants.known_request_job(
                 target_shard,
                 effective_tenant_id,
@@ -770,14 +728,59 @@ fn handle_submit_image_build(
                         .query_job(job)
                         .map_err(|err| backend_unavailable_response(&err, true))?
                         .create_request;
-                    if recorded.is_some_and(|r| {
-                        r.kind != JobKind::ImageBuild
-                            || names_other_spec(r.spec_digest, spec_id.digest)
-                    }) {
+                    let Some(r) = recorded else {
                         return Err(request_id_conflict(true));
-                    }
+                    };
+                    verify_recorded_image_build_retry(
+                        &r,
+                        job,
+                        effective_tenant_id,
+                        &expected_job_req,
+                        &caller_spec,
+                        expected_name,
+                        specs,
+                        &state.image_builds,
+                    )?;
+                    job_req.blob_tag = r.blob_tag;
+                    job_req.spec_digest = r.spec_digest;
+                    *requested_spec_digest = r.spec_digest;
+                    verified_known_retry = true;
                 }
                 None => {
+                    if let Some(name) = expected_name
+                        && let Err(ImageBuildStoreError::TooManyBuildNames { limit }) = state
+                            .image_builds
+                            .check_named_cache_capacity(effective_tenant_id, name)
+                    {
+                        return Err(HttpResponse::error(
+                            true,
+                            429,
+                            "Too Many Requests",
+                            "too_many_build_names",
+                            &format!(
+                                "tenant has reached the limit of {limit} distinct build cache names"
+                            ),
+                        ));
+                    }
+                    let cache_index_blob = if let Some(name) = expected_name {
+                        match state
+                            .image_builds
+                            .lookup_named_cache(effective_tenant_id, name)
+                        {
+                            Some(index_id) => match specs.blob_store().head(&index_id) {
+                                Ok(Some(_)) => Some(index_id),
+                                Ok(None) => None,
+                                Err(err) => return Err(blob_store_unavailable(&err)),
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut spec = caller_spec.clone();
+                    spec.cache_index_blob = cache_index_blob;
+                    let spec_bytes = encode_image_build_spec(&spec)?;
+                    let spec_id = hash_index(&spec_bytes);
                     if !reservation.is_charged()
                         && let Err(denial) = state
                             .tenants
@@ -787,6 +790,8 @@ fn handle_submit_image_build(
                     }
                     put_blob_idempotent(specs.blob_store().as_ref(), &spec_id, &spec_bytes)
                         .map_err(|err| blob_store_unavailable(&err))?;
+                    job_req.blob_tag = spec_id.tag;
+                    job_req.spec_digest = spec_id.digest;
                 }
             }
             Ok(())
@@ -796,24 +801,35 @@ fn handle_submit_image_build(
         Err(err) => return err.into_response(),
     };
 
-    if submitted
-        .verified_dedup_status
-        .as_ref()
-        .and_then(|q| q.create_request)
-        .is_some_and(|r| r.kind != JobKind::ImageBuild)
-    {
-        return request_id_conflict(true);
+    let outcome = submitted.outcome;
+    if outcome.deduplicated && !verified_known_retry {
+        let Some(recorded) = submitted
+            .verified_dedup_status
+            .as_ref()
+            .and_then(|q| q.create_request)
+        else {
+            return request_id_conflict(true);
+        };
+        if let Err(resp) = verify_recorded_image_build_retry(
+            &recorded,
+            outcome.job_id,
+            effective_tenant_id,
+            &expected_job_req,
+            &caller_spec,
+            expected_name,
+            specs,
+            &state.image_builds,
+        ) {
+            return resp;
+        }
     }
 
-    let outcome = submitted.outcome;
     state
         .image_builds
         .mark_context_referenced(effective_tenant_id, parsed.context);
-    if let Some(name) = parsed.name {
-        state
-            .image_builds
-            .record_job_name(outcome.job_id, effective_tenant_id, name);
-    }
+    state
+        .image_builds
+        .record_job_name(outcome.job_id, effective_tenant_id, parsed.name);
 
     let state_str = if outcome.deduplicated {
         submitted
@@ -1393,6 +1409,81 @@ fn validate_build_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "invalid `name` `{name}`: 1..={MAX_BUILD_NAME_LEN} of [A-Za-z0-9._-], starting with alphanumeric"
         ));
+    }
+    Ok(())
+}
+
+fn encode_image_build_spec(spec: &ImageBuildSpec) -> Result<Vec<u8>, HttpResponse> {
+    let env = spec.to_envelope().map_err(|err| {
+        HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &format!("invalid image build spec: {err}"),
+        )
+    })?;
+    env.encode().map_err(|err| {
+        HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            &format!("invalid image build spec: {err}"),
+        )
+    })
+}
+
+fn specs_match_ignoring_cache(a: &ImageBuildSpec, b: &ImageBuildSpec) -> bool {
+    a.context_blob == b.context_blob
+        && a.base_image == b.base_image
+        && a.dockerfile_path == b.dockerfile_path
+        && a.build_args == b.build_args
+        && a.target_stage == b.target_stage
+        && a.target_platform == b.target_platform
+        && a.stage_base_blobs == b.stage_base_blobs
+        && a.no_cache == b.no_cache
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_recorded_image_build_retry(
+    recorded: &JobCreateRequest,
+    recorded_job_id: JobId,
+    effective_tenant_id: u64,
+    expected: &JobCreateRequest,
+    expected_spec: &ImageBuildSpec,
+    expected_name: Option<&str>,
+    specs: &crate::spec::SpecStore,
+    image_builds: &ImageBuildStore,
+) -> Result<(), HttpResponse> {
+    if recorded.kind != JobKind::ImageBuild
+        || recorded.cpu_millis != expected.cpu_millis
+        || recorded.memory_mib != expected.memory_mib
+        || recorded.flags.tier() != expected.flags.tier()
+        || recorded.shape_class != expected.shape_class
+        || recorded.policy_id != expected.policy_id
+    {
+        return Err(request_id_conflict(true));
+    }
+    if let Some(recorded_name) = image_builds.lookup_job_name(recorded_job_id, effective_tenant_id)
+        && recorded_name.as_deref() != expected_name
+    {
+        return Err(request_id_conflict(true));
+    }
+    let recorded_spec_id = BlobId::new(recorded.blob_tag, recorded.spec_digest);
+    let recorded_spec = match ImageBuildSpec::load(specs.blob_store().as_ref(), &recorded_spec_id) {
+        Ok(s) => s,
+        Err(ImageError::Blob(
+            err @ (BlobError::Io(_)
+            | BlobError::HttpStatus { .. }
+            | BlobError::DurabilityNotMet(_)
+            | BlobError::Unauthorized(_)
+            | BlobError::InvalidConfig(_)),
+        )) => return Err(blob_store_unavailable(&err)),
+        Err(_) => return Err(request_id_conflict(true)),
+    };
+    if !specs_match_ignoring_cache(&recorded_spec, expected_spec) {
+        return Err(request_id_conflict(true));
     }
     Ok(())
 }
