@@ -5,7 +5,7 @@ import {
   computeNiceTicks,
   formatAxisNumber,
   formatCoresValue,
-  formatLocalTimeTick,
+  formatUtcTimeTick,
   formatMemoryValue,
   MIB_BYTES,
   type SeriesPoint,
@@ -112,9 +112,9 @@ function ChartAxes({
   const spanMs = Math.max(0, xMax - xMin);
   const xMid = (xMin + xMax) / 2;
   const xTicks: { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[] = [
-    { x: PAD_LEFT, label: formatLocalTimeTick(xMin, spanMs), anchor: 'start' },
-    { x: PAD_LEFT + PLOT_W / 2, label: formatLocalTimeTick(xMid, spanMs), anchor: 'middle' },
-    { x: PAD_LEFT + PLOT_W, label: formatLocalTimeTick(xMax, spanMs), anchor: 'end' },
+    { x: PAD_LEFT, label: formatUtcTimeTick(xMin, spanMs), anchor: 'start' },
+    { x: PAD_LEFT + PLOT_W / 2, label: formatUtcTimeTick(xMid, spanMs), anchor: 'middle' },
+    { x: PAD_LEFT + PLOT_W, label: formatUtcTimeTick(xMax, spanMs), anchor: 'end' },
   ];
 
   return (

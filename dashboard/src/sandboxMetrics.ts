@@ -303,12 +303,12 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-export function formatLocalTimeTick(unixMs: number, spanMs: number): string {
+export function formatUtcTimeTick(unixMs: number, spanMs: number): string {
   const d = new Date(unixMs);
-  const hh = pad2(d.getHours());
-  const mm = pad2(d.getMinutes());
+  const hh = pad2(d.getUTCHours());
+  const mm = pad2(d.getUTCMinutes());
   if (spanMs < 10 * 60_000) {
-    return `${hh}:${mm}:${pad2(d.getSeconds())}`;
+    return `${hh}:${mm}:${pad2(d.getUTCSeconds())}`;
   }
   return `${hh}:${mm}`;
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildMetricSeries,
   chooseMemoryUnit,
+  formatUtcTimeTick,
   GIB_BYTES,
   MIB_BYTES,
   parseSandboxMetricsResponse,
@@ -236,5 +237,11 @@ describe('buildMetricSeries', () => {
     expect(chooseMemoryUnit(GIB_BYTES - 1)).toEqual({ unit: 'MiB', divisor: MIB_BYTES });
     expect(chooseMemoryUnit(GIB_BYTES)).toEqual({ unit: 'GiB', divisor: GIB_BYTES });
     expect(chooseMemoryUnit(2 * GIB_BYTES)).toEqual({ unit: 'GiB', divisor: GIB_BYTES });
+  });
+
+  it('labels the time axis in UTC, like the time range above it', () => {
+    const t = Date.UTC(2026, 11, 1, 20, 5, 9);
+    expect(formatUtcTimeTick(t, 60 * 60_000)).toBe('20:05');
+    expect(formatUtcTimeTick(t, 5 * 60_000)).toBe('20:05:09');
   });
 });
