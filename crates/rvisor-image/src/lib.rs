@@ -25,8 +25,10 @@ pub mod spec;
 pub use build::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
     BuildContext, BuildIndex, BuildOptions, BuildPlan, BuildStagePlan, BuildStep, BuildStepKind,
-    CopyFrom, CopySourceFs, MIN_BUILD_INDEX_VERSION, STEP_CACHE_KEY_DOMAIN, StepCacheKey,
-    StepParent, compute_step_cache_key, ingest_build_context, ingest_build_context_with_ignore,
+    CopyFrom, CopySourceFs, MAX_PLAN_RETAINED_BYTES, MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS,
+    MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_WORKDIR_BYTES, MIN_BUILD_INDEX_VERSION,
+    STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key, ingest_build_context,
+    ingest_build_context_with_ignore,
 };
 pub use delta::{
     DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,

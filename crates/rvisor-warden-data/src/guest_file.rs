@@ -1,7 +1,7 @@
 //! Guest-visible data file (`/run/rvisor/data`).
 //!
 //! A character-device node. Each open file description owns one host Unix-socket connection to
-//! the data service (`rvisor-infra-data`, `RVDT` v1): guest `write(2)` carries request frames,
+//! the data service (`rvisor-infra-data`, `RVDT` v2): guest `write(2)` carries request frames,
 //! guest `read(2)` returns reply bytes. `pread`/`pwrite`/`lseek` fail with `ESPIPE`, as on a
 //! socket.
 //!

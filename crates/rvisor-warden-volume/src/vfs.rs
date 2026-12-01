@@ -23,10 +23,8 @@
 //!   or `Link` (hardlink) RPCs:
 //!   - Symlinks created via `Vfs::symlink` are kept locally in the mount's `Filesystem` table
 //!     and merged during `readdir`.
-//!   - Hardlinks (`Vfs::link` / `Filesystem::link_inode`) are detected in `on_entry_created`
-//!     and record [`VolumeClientError::Unsupported`] (`EOPNOTSUPP`) in
-//!     [`VolumeFs::last_error`] without issuing `mount.create(...)` or corrupting the
-//!     existing inode's volume mappings.
+//!   - Hardlinks are refused: `FsBacking::allows_hard_links` is `false`, so `link(2)` fails
+//!     with `EPERM` before any entry is created and nothing is recorded.
 //! - **Directory `fsync(2)`:** Regular files dispatch `Vfs::fsync` (`fsync(2)` /
 //!   `fdatasync(2)`) through [`FileOps::fsync`] on [`VOLUME_FILE_KIND`]. Directories use the
 //!   built-in `FileKind::DIRECTORY`; callers needing an explicit directory-lease batch flush
@@ -1129,6 +1127,10 @@ impl FsBacking for VolumeFsBacking {
 
     fn allows_namespace_mutations(&self) -> bool {
         true
+    }
+
+    fn allows_hard_links(&self) -> bool {
+        false
     }
 
     fn needs_revalidate(&self) -> bool {

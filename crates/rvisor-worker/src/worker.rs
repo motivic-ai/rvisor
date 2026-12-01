@@ -2008,8 +2008,11 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
-    // 2. Bind `--listen` directly without DNS lookups for IP literals.
+    // 2. Bind the switch tunnel UDP socket (with `--net`), then `--listen`, without DNS
+    // lookups for IP literals. The tunnel address is then known for `JoinRequest`, and a
+    // worker that cannot bind it exits before it listens or joins.
     let bind_start = Instant::now();
+    let bound_net = config.net.as_ref().map(WorkerNet::bind).transpose()?;
     let listener = bind_tcp_fast(&config.listen)?;
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
@@ -2167,15 +2170,17 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
              every sandbox on this worker shares --net-tenant's network"
         );
     }
-    let net = match &config.net {
-        Some(cfg) => Some(WorkerNet::start(
-            cfg,
-            join_resp.worker_id,
-            config.region_id,
-            join_resp.tunnel_key,
-        )?),
-        None => None,
-    };
+    let net = bound_net
+        .zip(config.net.as_ref())
+        .map(|(bound, cfg)| {
+            bound.start(
+                cfg,
+                join_resp.worker_id,
+                config.region_id,
+                join_resp.tunnel_key,
+            )
+        })
+        .transpose()?;
 
     // Start the pre-started idle warden pool strictly OFF the join critical path.
     // Disabled when `data_config.is_some()` because per-tenant `--data-namespace`

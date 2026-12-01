@@ -1961,6 +1961,14 @@ mod tests {
             .unwrap();
         assert!(follower.shard_log().manifest_owned(1, &[0xA1; 32]));
         assert!(!follower.shard_log().manifest_owned(2, &[0xA1; 32]));
+        assert_eq!(
+            follower
+                .shard_log()
+                .job(JobId::new(7, 1))
+                .unwrap()
+                .last_snapshot_incarnation,
+            1
+        );
     }
 
     #[test]

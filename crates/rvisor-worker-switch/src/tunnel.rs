@@ -98,6 +98,7 @@ impl TunnelMessageType {
 /// - bit 5 (`0x0020`): `EGRESS_OUTBOUND`
 /// - bit 6 (`0x0040`): `ENCRYPTED`
 /// - bit 7 (`0x0080`): `AUTHENTICATED`
+/// - bit 8 (`0x0100`): `EDGE_INGRESS`
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct TunnelFlags(pub u16);
@@ -123,6 +124,8 @@ impl TunnelFlags {
     /// Header + payload are authenticated with an appended 32-byte HMAC-SHA256 tag
     /// using the intra-region `tunnel_key`.
     pub const AUTHENTICATED: Self = Self(1 << 7);
+    /// Edge-initiated ingress packet (edge -> switch) or its reply (switch -> edge).
+    pub const EDGE_INGRESS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {

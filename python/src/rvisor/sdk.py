@@ -99,6 +99,7 @@ from .errors import (
     LockTakenError,
     NotFoundError,
     NotLeaderError,
+    RevisionConflictError,
     RingLaggedError,
     RvisorError,
     TimeoutError,
@@ -118,6 +119,7 @@ from .types import (
     CreateMode,
     CustomDomainRecord,
     DeleteAliasResponse,
+    DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
     ExecResult,
     ExitReason,
@@ -128,6 +130,12 @@ from .types import (
     FrontendSandboxesSummary,
     FrontendWorkersResponse,
     FrontendWorkersSummary,
+    FunctionPool,
+    FunctionPoolList,
+    FunctionQueueSample,
+    FunctionRevision,
+    FunctionRevisionStatus,
+    FunctionStatus,
     GpuConstraint,
     GuestArch,
     GuestOs,
@@ -139,9 +147,11 @@ from .types import (
     JobRuntime,
     JobTier,
     PreemptionOutcome,
+    RetireFunctionRevisionResponse,
     RevokedServiceToken,
     SandboxExit,
     SandboxInfo,
+    ScaleFunctionResponse,
     SchedulingConstraints,
     ServiceAuthMode,
     ServiceTokenList,
@@ -1677,6 +1687,15 @@ class _RvisorNamespace:
     StoreCertificateRequest = StoreCertificateRequest
     CertificateMetadata = CertificateMetadata
     CertificateList = CertificateList
+    FunctionPool = FunctionPool
+    FunctionPoolList = FunctionPoolList
+    FunctionRevision = FunctionRevision
+    FunctionQueueSample = FunctionQueueSample
+    FunctionRevisionStatus = FunctionRevisionStatus
+    FunctionStatus = FunctionStatus
+    RetireFunctionRevisionResponse = RetireFunctionRevisionResponse
+    ScaleFunctionResponse = ScaleFunctionResponse
+    DeleteFunctionPoolResponse = DeleteFunctionPoolResponse
 
     # Compute primitives (Issue #210 / #212)
     Function = staticmethod(Function)
@@ -1744,6 +1763,7 @@ class _RvisorNamespace:
     TransportError = TransportError
     ApiError = ApiError
     NotFoundError = NotFoundError
+    RevisionConflictError = RevisionConflictError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
     DataError = DataError
@@ -1779,7 +1799,7 @@ class _RvisorNamespace:
         timeout: float = 30.0,
         pool_size: int = 32,
     ) -> DataClient:
-        """Create an explicit binary `RVDT` v1 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
+        """Create an explicit binary `RVDT` v2 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
         return DataClient(url=url, timeout=timeout, pool_size=pool_size)
 
     @staticmethod

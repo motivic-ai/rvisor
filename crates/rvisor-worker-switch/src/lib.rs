@@ -23,12 +23,12 @@ pub mod upgrade;
 pub mod uplink;
 
 pub use address::{
-    AddressConfig, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP,
-    ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet, build_ipv4_udp_packet,
-    build_ipv6_tcp_packet, build_ipv6_udp_packet, format_sandbox_internal_name, internet_checksum,
-    ipv4_header_checksum, parse_ip_packet, parse_ip_packet_with_gso, parse_ipv6_prefix48,
-    parse_job_id_label, tcp_flags, transport_checksum_v4, transport_checksum_v6,
-    verify_ipv4_header_checksum, verify_tcp_checksum,
+    AddressConfig, DEFAULT_EDGE_INGRESS_PREFIX, INTERNAL_DNS_SUFFIX, IPPROTO_ICMP, IPPROTO_ICMPV6,
+    IPPROTO_TCP, IPPROTO_UDP, ParsedIpPacket, TransportMeta, build_ipv4_tcp_packet,
+    build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet,
+    format_sandbox_internal_name, internet_checksum, ipv4_header_checksum, parse_ip_packet,
+    parse_ip_packet_with_gso, parse_ipv6_prefix48, parse_job_id_label, tcp_flags,
+    transport_checksum_v4, transport_checksum_v6, verify_ipv4_header_checksum, verify_tcp_checksum,
 };
 pub use cli::run_cli;
 pub use crypto::{
@@ -87,8 +87,9 @@ pub use shm_nic::{
 };
 pub use switch::{
     CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
-    ImportedSandboxState, ManualClock, MonotonicClock, MoveInSummary, MoveOutSummary, ReturnError,
-    SandboxRegistration, Switch, SwitchConfig, SwitchError, SwitchStats, SystemMonotonicClock,
+    ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
+    MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
+    SwitchStats, SystemMonotonicClock,
 };
 pub use tunnel::{
     AEAD_ENVELOPE_OVERHEAD, AEAD_ENVELOPE_PREFIX_LEN, AeadEnvelopePrefix,
