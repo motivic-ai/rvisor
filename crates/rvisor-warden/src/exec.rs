@@ -1,0 +1,310 @@
+//! Launch a separate process in a running sandbox's VFS, task tables, MM and network.
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::kind::FsContext;
+use rvisor_kernel_fs::{FdTable, OpenFlags, Vfs};
+use rvisor_kernel_sys::{ElfLoadSpec, Executable, Kernel, NewTask, TaskExit};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_task::TaskHandleSet;
+use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
+
+pub(crate) const EXEC_ENV_KIND: &str = "exec_env_v1";
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const READ_BATCH: usize = 16 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct GuestExecutor {
+    kernel: Weak<Kernel>,
+    domain: Arc<QuiescenceDomain>,
+    teardown: Arc<RwLock<bool>>,
+    env: Arc<BTreeMap<String, String>>,
+    exited: Arc<AtomicBool>,
+}
+
+impl GuestExecutor {
+    pub(crate) fn new(
+        kernel: Weak<Kernel>,
+        domain: Arc<QuiescenceDomain>,
+        teardown: Arc<RwLock<bool>>,
+        env: Vec<Vec<u8>>,
+        exited: Arc<AtomicBool>,
+    ) -> Self {
+        let env = env
+            .into_iter()
+            .filter_map(|v| {
+                let v = String::from_utf8(v).ok()?;
+                let (k, v) = v.split_once('=')?;
+                Some((k.to_owned(), v.to_owned()))
+            })
+            .collect();
+        Self {
+            kernel,
+            domain,
+            teardown,
+            env: Arc::new(env),
+            exited,
+        }
+    }
+
+    pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
+        match self.execute(req) {
+            Ok(out) => out,
+            Err(errno) => WardenExecResult::Failed {
+                code: -errno.raw(),
+                message: format!(
+                    "sandbox exec: {}",
+                    std::io::Error::from_raw_os_error(errno.raw())
+                ),
+            },
+        }
+    }
+
+    fn execute(&self, req: WardenExec) -> Result<WardenExecResult, Errno> {
+        req.validate().map_err(|_| Errno::EINVAL)?;
+        let deadline = req
+            .timeout_ms
+            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        // Acquire the teardown gate before registering a thread. Sleeping in a
+        // host lock must never strand an online thread across a quiescent barrier.
+        let active = self.teardown.read().unwrap_or_else(|e| e.into_inner());
+        if !*active {
+            return Err(Errno::ESRCH);
+        }
+        let k = self.kernel.upgrade().ok_or(Errno::ESRCH)?;
+        let mut thread = self.domain.register();
+        let vfs = k.vfs().ok_or(Errno::ENOSYS)?;
+        let tasks = k.tasks();
+        let init = tasks.init_thread_group();
+        let init_task = tasks
+            .thread_group_meta(&thread, init)
+            .ok_or(Errno::ESRCH)?
+            .leader;
+        let handles = tasks.task_handles(&thread, init_task).ok_or(Errno::ESRCH)?;
+        let nofile = tasks
+            .rlimit(init, rvisor_kernel_task::resources::RLIMIT_NOFILE)?
+            .cur;
+        let ctx = vfs
+            .fs_contexts()
+            .clone_context(&thread, vfs.mounts(), handles.fs_context)?;
+        let files = FdTable::new(nofile.min(u32::MAX as u64) as u32);
+        let readers = FdTable::with_default_limit();
+        // Transfer the guest file table and fs context only once a task owns them.
+        let mut owned = Some(files);
+        let mut ctx_owned = true;
+        let running = (|| {
+            let files = owned.as_ref().unwrap();
+            if let Some(wd) = &req.workdir {
+                vfs.chdir(&thread, ctx, wd.as_bytes())?;
+            }
+            vfs.open(&thread, ctx, files, b"/dev/null", OpenFlags::RDONLY, 0)?;
+            for _ in 0..2 {
+                let (r, w) = vfs.create_pipe_files(&thread, 0)?;
+                // Newly allocated private tables have room for all three stdio FDs.
+                if let Err(e) = readers.alloc_fd(r.handle(), false) {
+                    vfs.unpin_file(&thread, r);
+                    vfs.unpin_file(&thread, w);
+                    return Err(e);
+                }
+                if let Err(e) = files.alloc_fd(w.handle(), false) {
+                    vfs.unpin_file(&thread, w);
+                    return Err(e);
+                }
+            }
+            let mut env = (*self.env).clone();
+            env.extend(req.env);
+            let path = env
+                .entry("PATH".into())
+                .or_insert_with(|| DEFAULT_PATH.into())
+                .clone();
+            let env: Vec<Vec<u8>> = env
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}").into_bytes())
+                .collect();
+            let mut argv: Vec<Vec<u8>> = req.argv.iter().map(|s| s.as_bytes().to_vec()).collect();
+            let (exe, resolved) = resolve(vfs, &thread, ctx, &req.argv[0], &path, &mut argv)?;
+            let argv: Vec<_> = argv.iter().map(Vec::as_slice).collect();
+            let env: Vec<_> = env.iter().map(Vec::as_slice).collect();
+            let mut spec = ElfLoadSpec::new(&argv, &env);
+            k.apply_exec_stack_limit(init, &mut spec);
+            spec.execfn = Some(resolved.as_bytes());
+            spec.vdso_base = k.mm().vdso_base();
+            (spec.hwcap, spec.hwcap2) = k.guest_hwcap();
+            rvisor_kernel_core::host()
+                .fill_random(&mut spec.random)
+                .map_err(|_| Errno::EIO)?;
+            let elf_mm = k.mm().elf_mm().ok_or(Errno::ENOSYS)?;
+            let space = k
+                .mm()
+                .create_address_space(&thread)
+                .map_err(|e| e.to_errno())?;
+            let loaded = match exe.load(elf_mm, space, &spec) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = k.mm().put_address_space(&thread, space);
+                    return Err(e);
+                }
+            };
+            let child = tasks.spawn_exec_process(
+                &thread,
+                TaskHandleSet {
+                    address_space: space,
+                    fs_context: ctx,
+                    credentials: handles.credentials,
+                    namespace: handles.namespace,
+                    ..Default::default()
+                },
+            );
+            let mut child = match child {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = k.mm().put_address_space(&thread, space);
+                    return Err(Errno::ESRCH);
+                }
+            };
+            loaded.install_into_task(tasks, &mut child.owner);
+            tasks.set_comm_from_exec_path(child.owner.handle(), resolved.as_bytes());
+            let registry = vfs.proc_processes();
+            registry.set_exe(child.tgid, &resolved);
+            registry.set_comm(child.tgid, resolved.rsplit('/').next().unwrap_or(&resolved));
+            registry.set_cmdline(child.tgid, req.argv.clone());
+            vfs.register_proc_files(child.tgid, files);
+            let group = child.thread_group;
+            let done = k.watch_supervised_exit(group);
+            ctx_owned = false;
+            let task = NewTask {
+                owner: child.owner,
+                thread_group: group,
+                address_space: space,
+                files: owned.take(),
+                fs_ctx: Some(ctx),
+            };
+            if let Err(task) = k.spawn(task) {
+                k.discard_task(task, &thread);
+                return Err(Errno::EAGAIN);
+            }
+            Ok((group, done))
+        })();
+        if let Some(files) = owned {
+            vfs.close_all_fds(&thread, &files);
+        }
+        if ctx_owned {
+            vfs.unpin_fs_context(&thread, ctx);
+        }
+        let result = running.and_then(|(group, done)| {
+            let result = collect(vfs, done, &readers, deadline, &self.exited, &mut thread);
+            k.finish_supervised(group, result.is_err(), &thread);
+            result
+        });
+        vfs.close_all_fds(&thread, &readers);
+        result
+    }
+}
+
+fn resolve<'a>(
+    vfs: &'a Vfs,
+    thread: &'a RegisteredThread,
+    ctx: Handle<FsContext>,
+    program: &str,
+    path: &str,
+    argv: &mut Vec<Vec<u8>>,
+) -> Result<(Executable<'a>, String), Errno> {
+    if program.contains('/') {
+        return Executable::open(vfs, thread, ctx, program.as_bytes(), argv)
+            .map(|exe| (exe, program.to_owned()));
+    }
+    let mut denied = false;
+    for dir in path.split(':') {
+        let file = if dir.is_empty() {
+            program.to_owned()
+        } else {
+            format!("{dir}/{program}")
+        };
+        match Executable::open(vfs, thread, ctx, file.as_bytes(), argv) {
+            Ok(exe) => return Ok((exe, file)),
+            Err(Errno::EACCES) => denied = true,
+            Err(Errno::ENOENT | Errno::ENOTDIR) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(if denied { Errno::EACCES } else { Errno::ENOENT })
+}
+
+enum ReadResult {
+    Data,
+    Empty,
+    Eof,
+}
+
+fn drain(
+    vfs: &Vfs,
+    thread: &RegisteredThread,
+    readers: &FdTable,
+    fd: u32,
+    buf: &mut Vec<u8>,
+) -> Result<ReadResult, Errno> {
+    let mut tmp = [0u8; READ_BATCH];
+    match vfs.read(thread, readers, fd, &mut tmp) {
+        Ok(n) if n > 0 => {
+            if n > MAX_EXEC_OUTPUT_BYTES.saturating_sub(buf.len()) {
+                return Err(Errno::E2BIG);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            Ok(ReadResult::Data)
+        }
+        Ok(_) => Ok(ReadResult::Eof),
+        Err(Errno::EAGAIN) => Ok(ReadResult::Empty),
+        Err(e) => Err(e),
+    }
+}
+
+fn collect(
+    vfs: &Vfs,
+    done: mpsc::Receiver<TaskExit>,
+    readers: &FdTable,
+    deadline: Option<Instant>,
+    exited: &AtomicBool,
+    thread: &mut RegisteredThread,
+) -> Result<WardenExecResult, Errno> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit = None;
+    loop {
+        if exited.load(Ordering::Acquire) {
+            return Err(Errno::ESRCH);
+        }
+        if deadline.is_some_and(|t| Instant::now() >= t) {
+            return Err(Errno(110));
+        }
+        let out = drain(vfs, thread, readers, 0, &mut stdout)?;
+        let err = drain(vfs, thread, readers, 1, &mut stderr)?;
+        if matches!(out, ReadResult::Data) || matches!(err, ReadResult::Data) {
+            thread.quiesce();
+            continue;
+        }
+        if let Some(exit) = exit {
+            if matches!((out, err), (ReadResult::Eof, ReadResult::Eof)) {
+                let code = match exit {
+                    TaskExit::Exited(c) | TaskExit::GroupExited(c) => c,
+                    TaskExit::Signaled { signo, .. } => 128 + signo,
+                };
+                return Ok(WardenExecResult::Exited {
+                    exit_code: code,
+                    stdout,
+                    stderr,
+                });
+            }
+            // A descendant can inherit a pipe after the command leader exits.
+            thread.while_offline(|| std::thread::sleep(Duration::from_millis(1)));
+        } else {
+            match thread.while_offline(|| done.recv_timeout(Duration::from_millis(1))) {
+                Ok(v) => exit = Some(v),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Errno::EIO),
+            }
+        }
+    }
+}

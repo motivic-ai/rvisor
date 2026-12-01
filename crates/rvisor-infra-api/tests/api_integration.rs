@@ -6,7 +6,7 @@
 //! - Remote `LogServer` create, resume, idempotent retry, and `wait_ready` (JSON & plain text)
 //! - Direct `WorkerMessage::TerminateRequest` TCP routing to mock workers verifying wire fields
 //! - `GET /v1/sandboxes/<id>` exit status (`exit_code`, `exit_count=1`), `GET /v1/sandboxes`, `GET /v1/workers`
-//! - Reserved M2/M3 routes (`/exec`, `/fork`) returning `501`
+//! - Guest exec validation and reserved fork route
 //! - Bearer authentication (`--api-key` and `RVISOR_API_KEY`) and explicit `--log` 503 behavior
 //! - HTTP/1.1 keep-alive, pipelining, chunked bodies, size limits (`413`/`431`), and prompt shutdown
 
@@ -821,25 +821,41 @@ fn reserved_m2_m3_routes_return_501() {
     .expect("start api");
     let addr = api.local_addr();
 
-    for action in ["exec", "fork"] {
-        let path = format!("/v1/sandboxes/0:1/{action}");
+    {
+        let path = "/v1/sandboxes/0:1/fork";
         let resp_json = http_send(
             addr,
             "POST",
-            &path,
+            path,
             &[("Content-Type", "application/json")],
             "{}",
         );
         assert_eq!(resp_json.status, 501, "path={path} body={}", resp_json.body);
         assert!(resp_json.body.contains(r#""error":"not_implemented""#));
 
-        let resp_txt = http_send(addr, "POST", &path, &[], "");
+        let resp_txt = http_send(addr, "POST", path, &[], "");
         assert_eq!(resp_txt.status, 501, "path={path} body={}", resp_txt.body);
         assert!(resp_txt.body.contains("error=not_implemented"));
 
-        let wrong_method = http_send(addr, "GET", &path, &[], "");
+        let wrong_method = http_send(addr, "GET", path, &[], "");
         assert_eq!(wrong_method.status, 405);
     }
+
+    let path = "/v1/sandboxes/0:1/exec";
+    let json = [("Content-Type", "application/json")];
+    assert_eq!(http_send(addr, "GET", path, &[], "").status, 405);
+    for body in [
+        "{}",
+        r#"{"cmd":[]}"#,
+        r#"{"cmd":["/bin/true"],"timeout_ms":0}"#,
+        r#"{"cmd":["/bin/true"],"env":{"BAD=KEY":"x"}}"#,
+    ] {
+        assert_eq!(http_send(addr, "POST", path, &json, body).status, 400);
+    }
+    assert_eq!(
+        http_send(addr, "POST", path, &json, r#"{"cmd":["/bin/true"]}"#).status,
+        404
+    );
 }
 
 #[test]
