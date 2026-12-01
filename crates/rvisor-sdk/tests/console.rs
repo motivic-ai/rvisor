@@ -33,7 +33,15 @@ fn serve_once<T: Send + 'static>(
             stream.read_exact(&mut byte).expect("request head");
             head.push(byte[0]);
         }
-        serve(String::from_utf8(head).unwrap(), stream)
+        let head = String::from_utf8(head).unwrap();
+        let body_len = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        let mut body = vec![0; body_len];
+        stream.read_exact(&mut body).unwrap();
+        serve(head, stream)
     });
     let client = Client::new(ClientConfig::new(url).with_api_key("console-test-key")).unwrap();
     (client, handle)
