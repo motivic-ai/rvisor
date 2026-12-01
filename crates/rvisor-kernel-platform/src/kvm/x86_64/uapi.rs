@@ -26,7 +26,6 @@ pub(super) const KVM_GET_PIT2: c_long = 0x8070_ae9f;
 pub(super) const KVM_SET_PIT2: c_long = 0x4070_aea0;
 
 pub(super) const KVM_PIT_SPEAKER_DUMMY: u32 = 1;
-pub(super) const KVM_CLOCK_REALTIME: u32 = 1 << 2;
 pub(super) const KVM_IRQCHIP_PIC_MASTER: u32 = 0;
 pub(super) const KVM_IRQCHIP_PIC_SLAVE: u32 = 1;
 pub(super) const KVM_IRQCHIP_IOAPIC: u32 = 2;
@@ -53,7 +52,6 @@ pub(super) const KVM_SET_XCRS: c_long = 0x4188_aea7;
 pub(super) const KVM_GET_XSAVE2: c_long = 0x9000_aecf;
 
 pub(super) const KVM_CAP_EXT_CPUID: c_long = 7;
-pub(super) const KVM_CAP_ADJUST_CLOCK: c_long = 39;
 pub(super) const KVM_CAP_XSAVE: c_long = 55;
 pub(super) const KVM_CAP_XCRS: c_long = 56;
 pub(super) const KVM_CAP_TSC_DEADLINE_TIMER: c_long = 72;

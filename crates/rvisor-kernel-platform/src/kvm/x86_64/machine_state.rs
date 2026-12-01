@@ -13,14 +13,14 @@ use super::super::sys::{
 use super::super::vm::Vm;
 use super::machine::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
 use super::uapi::{
-    KVM_CAP_ADJUST_CLOCK, KVM_CAP_XSAVE2, KVM_CLOCK_REALTIME, KVM_GET_CLOCK, KVM_GET_DEBUGREGS,
-    KVM_GET_IRQCHIP, KVM_GET_LAPIC, KVM_GET_MSR_INDEX_LIST, KVM_GET_MSRS, KVM_GET_PIT2,
-    KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_VCPU_EVENTS, KVM_GET_XCRS, KVM_GET_XSAVE, KVM_GET_XSAVE2,
-    KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_SET_CLOCK,
-    KVM_SET_DEBUGREGS, KVM_SET_IRQCHIP, KVM_SET_LAPIC, KVM_SET_MSRS, KVM_SET_PIT2, KVM_SET_REGS,
-    KVM_SET_SREGS, KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE, KVM_XSAVE_MAX_SIZE,
-    KvmClockData, KvmDebugregs, KvmIrqchip, KvmLapicState, KvmPitState2, KvmRegs, KvmSregs,
-    KvmVcpuEvents, KvmXcrs,
+    KVM_CAP_XSAVE2, KVM_GET_CLOCK, KVM_GET_DEBUGREGS, KVM_GET_IRQCHIP, KVM_GET_LAPIC,
+    KVM_GET_MSR_INDEX_LIST, KVM_GET_MSRS, KVM_GET_PIT2, KVM_GET_REGS, KVM_GET_SREGS,
+    KVM_GET_VCPU_EVENTS, KVM_GET_XCRS, KVM_GET_XSAVE, KVM_GET_XSAVE2, KVM_IRQCHIP_IOAPIC,
+    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_SET_CLOCK, KVM_SET_DEBUGREGS,
+    KVM_SET_IRQCHIP, KVM_SET_LAPIC, KVM_SET_MSRS, KVM_SET_PIT2, KVM_SET_REGS, KVM_SET_SREGS,
+    KVM_SET_VCPU_EVENTS, KVM_SET_XCRS, KVM_SET_XSAVE, KVM_XSAVE_MAX_SIZE, KvmClockData,
+    KvmDebugregs, KvmIrqchip, KvmLapicState, KvmPitState2, KvmRegs, KvmSregs, KvmVcpuEvents,
+    KvmXcrs,
 };
 
 const CONFIG_MAGIC: &[u8; 8] = b"RVXC0001";
@@ -33,29 +33,68 @@ const IRQCHIP_IDS: [u32; 3] = [
     KVM_IRQCHIP_IOAPIC,
 ];
 
-const WANTED_MSRS: &[u32] = &[
+// MSR_KVM_ASYNC_PF_ACK (0x4b56_4d07) and IA32_UCODE_REV (0x8b) are omitted: neither holds guest state.
+const LISTED_MSRS: &[u32] = &[
     0x0000_0010, // IA32_TSC
-    0x0000_001b, // IA32_APICBASE
-    0x0000_06e0, // IA32_TSC_DEADLINE
+    0x0000_003a, // IA32_FEATURE_CONTROL
+    0x0000_003b, // IA32_TSC_ADJUST
+    0x0000_0048, // IA32_SPEC_CTRL
+    0x0000_00e1, // IA32_UMWAIT_CONTROL
+    0x0000_0140, // MISC_FEATURES_ENABLES
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
     0x0000_0176, // IA32_SYSENTER_EIP
-    0x0000_0277, // IA32_PAT
     0x0000_01a0, // IA32_MISC_ENABLE
-    0xc000_0080, // EFER
+    0x0000_01c4, // IA32_XFD
+    0x0000_01c5, // IA32_XFD_ERR
+    0x0000_01d9, // IA32_DEBUGCTL
+    0x0000_0277, // IA32_PAT
+    0x0000_06e0, // IA32_TSC_DEADLINE
+    0x0000_0da0, // IA32_XSS
     0xc000_0081, // STAR
     0xc000_0082, // LSTAR
     0xc000_0083, // CSTAR
     0xc000_0084, // SFMASK
-    0xc000_0100, // FS_BASE
-    0xc000_0101, // GS_BASE
     0xc000_0102, // KERNEL_GS_BASE
     0xc000_0103, // TSC_AUX
-    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW
     0x4b56_4d00, // MSR_KVM_WALL_CLOCK_NEW
+    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW
+    0x4b56_4d06, // MSR_KVM_ASYNC_PF_INT
     0x4b56_4d02, // MSR_KVM_ASYNC_PF_EN
     0x4b56_4d03, // MSR_KVM_STEAL_TIME
     0x4b56_4d04, // MSR_KVM_PV_EOI_EN
+    0x4b56_4d05, // MSR_KVM_POLL_CONTROL
+];
+
+const ALWAYS_SAVED_MSRS: &[u32] = &[
+    0x0000_02ff, // MTRRdefType
+    0x0000_0200, // IA32_MTRR_PHYSBASE0
+    0x0000_0201, // IA32_MTRR_PHYSMASK0
+    0x0000_0202, // IA32_MTRR_PHYSBASE1
+    0x0000_0203, // IA32_MTRR_PHYSMASK1
+    0x0000_0204, // IA32_MTRR_PHYSBASE2
+    0x0000_0205, // IA32_MTRR_PHYSMASK2
+    0x0000_0206, // IA32_MTRR_PHYSBASE3
+    0x0000_0207, // IA32_MTRR_PHYSMASK3
+    0x0000_0208, // IA32_MTRR_PHYSBASE4
+    0x0000_0209, // IA32_MTRR_PHYSMASK4
+    0x0000_020a, // IA32_MTRR_PHYSBASE5
+    0x0000_020b, // IA32_MTRR_PHYSMASK5
+    0x0000_020c, // IA32_MTRR_PHYSBASE6
+    0x0000_020d, // IA32_MTRR_PHYSMASK6
+    0x0000_020e, // IA32_MTRR_PHYSBASE7
+    0x0000_020f, // IA32_MTRR_PHYSMASK7
+    0x0000_0250, // IA32_MTRR_FIX64K_00000
+    0x0000_0258, // IA32_MTRR_FIX16K_80000
+    0x0000_0259, // IA32_MTRR_FIX16K_A0000
+    0x0000_0268, // IA32_MTRR_FIX4K_C0000
+    0x0000_0269, // IA32_MTRR_FIX4K_C8000
+    0x0000_026a, // IA32_MTRR_FIX4K_D0000
+    0x0000_026b, // IA32_MTRR_FIX4K_D8000
+    0x0000_026c, // IA32_MTRR_FIX4K_E0000
+    0x0000_026d, // IA32_MTRR_FIX4K_E8000
+    0x0000_026e, // IA32_MTRR_FIX4K_F0000
+    0x0000_026f, // IA32_MTRR_FIX4K_F8000
 ];
 
 /// Marker for `#[repr(C)]` KVM UAPI structs made solely of explicit integer
@@ -122,23 +161,23 @@ pub(super) fn query_save_msrs(kvm_fd: RawFd) -> Result<Vec<u32>, PlatformError> 
         Ok(_) | Err(E2BIG) => hdr[0] as usize,
         Err(err) => return Err(errno_to_platform_error(err)),
     };
-    if nmsrs == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buf = vec![0u32; 1 + nmsrs];
-    buf[0] = u32::try_from(nmsrs).map_err(|_| PlatformError::Unsupported)?;
-    kvm_ioctl(kvm_fd, KVM_GET_MSR_INDEX_LIST, buf.as_mut_ptr() as c_long)
-        .map_err(errno_to_platform_error)?;
-    let actual = (buf[0] as usize).min(nmsrs);
-    let supported = &buf[1..1 + actual];
+    let mut msrs = Vec::with_capacity(LISTED_MSRS.len() + ALWAYS_SAVED_MSRS.len());
+    if nmsrs > 0 {
+        let mut buf = vec![0u32; 1 + nmsrs];
+        buf[0] = u32::try_from(nmsrs).map_err(|_| PlatformError::Unsupported)?;
+        kvm_ioctl(kvm_fd, KVM_GET_MSR_INDEX_LIST, buf.as_mut_ptr() as c_long)
+            .map_err(errno_to_platform_error)?;
+        let actual = (buf[0] as usize).min(nmsrs);
+        let supported = &buf[1..1 + actual];
 
-    let mut intersected = Vec::with_capacity(WANTED_MSRS.len());
-    for &msr in WANTED_MSRS {
-        if supported.contains(&msr) {
-            intersected.push(msr);
+        for &msr in LISTED_MSRS {
+            if supported.contains(&msr) {
+                msrs.push(msr);
+            }
         }
     }
-    Ok(intersected)
+    msrs.extend_from_slice(ALWAYS_SAVED_MSRS);
+    Ok(msrs)
 }
 
 fn vm_xsave_size(vm: &Vm) -> Result<(usize, bool), PlatformError> {
@@ -517,8 +556,12 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
 
     let (xsave_size, _) = vm_xsave_size(&m.vm)?;
     let decoded = decode_state(state, &m.config, xsave_size)?;
-    let saved_here = |&(index, _): &(u32, u64)| m.irqchip.save_msrs.contains(&index);
-    if !decoded.vcpus.iter().all(|v| v.msrs.iter().all(saved_here)) {
+    if !decoded.vcpus.iter().all(|v| {
+        v.msrs
+            .iter()
+            .map(|&(index, _)| index)
+            .eq(m.irqchip.save_msrs.iter().copied())
+    }) {
         return Err(PlatformError::InvalidArgument);
     }
 
@@ -531,15 +574,10 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
     kvm_ioctl(vm_fd, KVM_SET_PIT2, (&raw const decoded.pit2) as c_long)
         .map_err(errno_to_platform_error)?;
 
-    let adjust_cap = u32::try_from(m.vm.check_extension(KVM_CAP_ADJUST_CLOCK)).unwrap_or(0);
-    let mut clock_to_set = KvmClockData {
+    let clock_to_set = KvmClockData {
         clock: decoded.clock.clock,
         ..KvmClockData::default()
     };
-    if (decoded.clock.flags & KVM_CLOCK_REALTIME) != 0 && (adjust_cap & KVM_CLOCK_REALTIME) != 0 {
-        clock_to_set.flags = KVM_CLOCK_REALTIME;
-        clock_to_set.realtime = decoded.clock.realtime;
-    }
     kvm_ioctl(vm_fd, KVM_SET_CLOCK, (&raw const clock_to_set) as c_long)
         .map_err(errno_to_platform_error)?;
 
@@ -589,6 +627,13 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
 
         kvm_ioctl(
             vcpu_fd,
+            KVM_SET_REGS,
+            (&raw const vcpu_state.regs) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+
+        kvm_ioctl(
+            vcpu_fd,
             KVM_SET_VCPU_EVENTS,
             (&raw const vcpu_state.events) as c_long,
         )
@@ -605,13 +650,6 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
             vcpu_fd,
             KVM_SET_MP_STATE,
             (&raw const vcpu_state.mp_state) as c_long,
-        )
-        .map_err(errno_to_platform_error)?;
-
-        kvm_ioctl(
-            vcpu_fd,
-            KVM_SET_REGS,
-            (&raw const vcpu_state.regs) as c_long,
         )
         .map_err(errno_to_platform_error)?;
     }
