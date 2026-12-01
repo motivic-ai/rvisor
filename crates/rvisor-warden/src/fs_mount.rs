@@ -32,7 +32,7 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_mm::{FileBacking, MmManager};
 #[cfg(target_os = "linux")]
 use rvisor_kernel_platform::BackingRegistry;
-use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread};
+use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::{JobId, JobTier};
 use rvisor_warden_control::{HostCgroupSnapshot, HostMemoryEvents};
@@ -208,29 +208,60 @@ impl RootSource {
     }
 }
 
-pub(crate) fn mount_image_root(
-    vfs: &Arc<Vfs>,
+/// A root page cache can back restored memory mappings before the task tree is ready.
+pub(crate) struct PreparedImageRoot {
+    pub(crate) fs: Arc<ExtentFs>,
+    files: Arc<rvisor_kernel_fs::ExtentFileStore>,
+}
+
+impl PreparedImageRoot {
+    pub(crate) fn new(
+        quiescence: &Arc<QuiescenceDomain>,
+        thread: &RegisteredThread,
+        host: Arc<dyn FileContentHost>,
+        source: &RootSource,
+    ) -> Result<Option<Self>, WardenError> {
+        let source: Arc<dyn ExtentImageSource> = match source {
+            RootSource::Rvim(source) => source.clone(),
+            RootSource::Image(source) => Arc::clone(source),
+            _ => return Ok(None),
+        };
+        let files = rvisor_kernel_fs::ExtentFileStore::new();
+        let fs = ExtentFs::new(
+            Arc::clone(quiescence),
+            thread,
+            source,
+            Arc::clone(&files),
+            host,
+            ExtentFsConfig::default(),
+        )
+        .map_err(fs_err("create image root"))?;
+        Ok(Some(Self {
+            fs: Arc::new(fs),
+            files,
+        }))
+    }
+}
+
+/// Bind pipes, epoll, locks, and signal notifications to the actual restored
+/// task tables. Only the image page cache is needed during memory restore.
+fn build_root_vfs(
+    tasks: &Arc<TaskTables>,
     thread: &RegisteredThread,
     host: Arc<dyn FileContentHost>,
-    source: &RootSource,
-) -> Result<Option<Arc<ExtentFs>>, WardenError> {
-    let source: Arc<dyn ExtentImageSource> = match source {
-        RootSource::Rvim(source) => source.clone(),
-        RootSource::Image(source) => Arc::clone(source),
-        _ => return Ok(None),
+    image: Option<PreparedImageRoot>,
+) -> Result<(Arc<Vfs>, Option<Arc<ExtentFs>>), WardenError> {
+    let Some(image) = image else {
+        return Ok((Vfs::with_content_host(Arc::clone(tasks), host)?, None));
     };
-    let fs = ExtentFs::new(
-        Arc::clone(vfs.quiescence()),
-        thread,
-        source,
-        Arc::clone(vfs.extent_store()),
-        host,
-        ExtentFsConfig::default(),
-    )
-    .map_err(fs_err("create image root"))?;
-    vfs.mount_root(thread, fs.filesystem(), MountFlags::EMPTY)
+    let vfs = Vfs::with_file_stores(
+        Arc::clone(tasks),
+        rvisor_kernel_fs::MemFileStore::with_content_host(host),
+        image.files,
+    )?;
+    vfs.mount_root(thread, image.fs.filesystem(), MountFlags::EMPTY)
         .map_err(fs_err("mount image root"))?;
-    Ok(Some(Arc::new(fs)))
+    Ok((vfs, Some(image.fs)))
 }
 
 impl fmt::Debug for RootSource {
@@ -377,10 +408,14 @@ impl SandboxFs {
         content_host: Arc<dyn FileContentHost>,
         config: SandboxFsConfig,
     ) -> Result<Self, WardenError> {
-        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
+        let image = PreparedImageRoot::new(
+            tasks.quiescence(),
+            thread,
+            Arc::clone(&content_host),
+            &config.root,
+        )?;
+        let (vfs, extent_root) = build_root_vfs(tasks, thread, content_host, image)?;
         let quiescence = Arc::clone(vfs.quiescence());
-
-        let extent_root = mount_image_root(&vfs, thread, content_host, &config.root)?;
         let tmpfs_root = if extent_root.is_none() {
             let root = TmpFs::new(
                 Arc::clone(&quiescence),
@@ -541,13 +576,17 @@ impl SandboxFs {
         init_fd_table_id: u32,
         console_fds: Option<&ConsoleFdSnapshot>,
     ) -> Result<(Self, RestoredVfsState), WardenError> {
-        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
-        let extent_root = mount_image_root(&vfs, thread, content_host, &config.root)?;
-        Self::restore_mounted_vfs(
+        let image = PreparedImageRoot::new(
+            tasks.quiescence(),
+            thread,
+            Arc::clone(&content_host),
+            &config.root,
+        )?;
+        Self::restore_with_image_root(
             thread,
             tasks,
-            vfs,
-            extent_root,
+            content_host,
+            image,
             config,
             vfs_snapshot,
             init_fs_ctx_id,
@@ -557,11 +596,11 @@ impl SandboxFs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn restore_mounted_vfs(
+    pub(crate) fn restore_with_image_root(
         thread: &RegisteredThread,
         tasks: &Arc<TaskTables>,
-        vfs: Arc<Vfs>,
-        extent_root: Option<Arc<ExtentFs>>,
+        content_host: Arc<dyn FileContentHost>,
+        image: Option<PreparedImageRoot>,
         config: SandboxFsConfig,
         vfs_snapshot: &VfsSnapshot,
         init_fs_ctx_id: u32,
@@ -587,6 +626,7 @@ impl SandboxFs {
             ));
         }
 
+        let (vfs, extent_root) = build_root_vfs(tasks, thread, content_host, image)?;
         let quiescence = Arc::clone(vfs.quiescence());
         let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
@@ -2808,7 +2848,6 @@ mod tests {
     use rvisor_kernel_fs::{
         F_OFD_SETLK, F_SETLK, F_UNLCK, F_WRLCK, Flock, LOCK_EX, LOCK_NB, LOCK_UN, SEEK_SET,
     };
-    use rvisor_kernel_table::QuiescenceDomain;
 
     #[test]
     fn live_snapshot_of_a_sandbox_with_a_terminal_is_refused() {
