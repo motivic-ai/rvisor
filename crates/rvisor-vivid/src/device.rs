@@ -42,24 +42,30 @@ pub trait VirtioDevice: Send {
     /// At least one queue is validated and ready if [`Self::queue_max_sizes`] is non-empty.
     fn activate(&mut self, features: u64) -> Result<(), Error>;
 
-    /// Called when the driver writes `QueueNotify` for `queue` while the device is active.
+    /// Called when the driver notifies `queue` while the device is active.
+    ///
+    /// Returns `Ok(true)` if the device stopped due to a per-call work budget while more ready
+    /// work remains (so a device thread should re-schedule another pass after releasing its lock),
+    /// and `Ok(false)` otherwise.
     fn queue_notify(
         &mut self,
         queue: usize,
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error>;
+    ) -> Result<bool, Error>;
 
     /// Called when host-side activity may allow an active device to make progress without a
     /// guest queue notification.
+    ///
+    /// Returns `Ok(true)` if more budgeted work remains after this call.
     fn host_event(
         &mut self,
         _queues: &mut [Queue],
         _mem: &GuestMemory,
         _irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
-        Ok(())
+    ) -> Result<bool, Error> {
+        Ok(false)
     }
 
     /// Resets device-internal state after the driver writes `0` to `Status`.
