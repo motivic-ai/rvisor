@@ -1,15 +1,15 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-infra-svid`, `rvisor-infra-ami`, `rvisor-worker`.
-**Refreshed at:** `origin/main` `808ed8ef` (2026-11-30). `docs/swaths/control.md` is the handbook other swaths read.
+**Refreshed at:** `origin/main` `83f82355` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
 
 ---
 
-## Backlog & Phase 2 Status: 100% Complete on `main`
+## Backlog, Phase 2 & Phase 3A Status: 100% Complete on `main`
 
-Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`) AND every Phase 2 control PR (`#687`, `#794`, `#400`, `#419`, `#402` control halves, `#522`, `#976`, `#1041` live-AWS fixes, `#1092`) has landed on `main`.
+Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`), every Phase 2 control PR (`#687`, `#794`, `#400`, `#419`, `#402` control halves, `#522`, `#976`, `#1041` live-AWS fixes, `#1092`), AND every Phase 3A cross-swath integration PR (`#1129`, `#469` control items 1–2, `#1149`, `#1178`, `#1180`, `#1193`, `#1245`) has landed on `main`.
 
-### Completed & Merged on `main` (`808ed8ef`)
+### Completed & Merged on `main` (`83f82355`)
 
 - **Protocol (`rvisor-protocol`, `[contract][control]`):**
   - `#848` (`b3065fb0`, Closes `#695`): `WardenControlMessage::ConsoleResize` forwarding through `rvisor-worker` to `rvisor-warden`.
@@ -21,12 +21,13 @@ Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`) AN
   - `#657`: `RaftNode::transfer_leadership` (`#426`).
   - `#911`: snapshot manifest GC roots & owner tracking in WAL + `ShardLog` (`#402` log half).
   - `#935` (`b657b449`): Raft §7 chunked `InstallSnapshot`, `Arc<[u8]>` zero-copy snapshot sharing, streaming `raft.snap`.
-  - `#993` (Closes `#891`): off-loop async snapshot encoding (`StateMachine::begin_async_snapshot`), streaming `RVLS` v2 CRC-32 temp-file write/fsync, `WalWriter::enqueue_prewritten_snapshot` atomic rename + fast WAL rotation.
-  - `#1035` (`a6ccbb47`): `rvisor-infra-log::mtls` mTLS 1.3 SVID transport + shard isolation (`#687`, `#799`).
+  - `#993` (Closes `#891`) + `#1216` (`697cc867`, Closes `#1193`): off-loop async snapshot encoding (`StateMachine::begin_async_snapshot`), streaming `RVLS` v2 CRC-32 temp-file write/fsync, `WalWriter::enqueue_prewritten_snapshot` atomic rename + fast WAL rotation, and race-free unique async temp-file naming + `persisted_snapshot_index` tracking.
+  - `#1035` (`a6ccbb47`) + `#1225` (`f3dde926`, Part of `#1180`): `rvisor-infra-log::mtls` mTLS 1.3 SVID transport + shard isolation (`#687`, `#799`) and `RaftPeerMtlsConfig` / `BoundRaftNode::bind_with_mtls` / `RaftConfig::with_peer_mtls` generic Raft peer mTLS 1.3 transport hooks (already consumed by `rvisor-infra-data` and `rvisor-infra-volume`).
 - **Membership (`rvisor-infra-membership`):**
   - `#907`: `RegionStatusEvent` / `RegionState` (`Healthy -> Degraded -> Blackout -> Recovering`) tracker (`#687`, `#799`).
   - `#996`: `MembershipMtlsListener` / `MembershipMtlsConnector` mTLS 1.3 SVID transport + hot leaf rotation (`#687`, `#799`).
   - `#1060` (`bde9b29f`): ops-only `WorkerStatus::Cordoned` distinct from `Draining` across membership, scheduler, and autoscaler (`#687`).
+  - `#1198` (`3a87c2ac`, Part of `#1149`): `JOIN_GPU_CLASSES_VERSION = 4` GPU class propagation in membership records.
 - **Scheduler (`rvisor-infra-scheduler`):**
   - `#893` (Closes `#520`, `#521`, `#523`): exit retry queue, expiring worker exclusions with exponential backoff, and placed-job startup reload / lost-journal reconciliation.
   - `#920` (`5eda5baf`): two-ledger capacity (`guaranteed_free` / `effective_free`), Netfilter-style `HookChain` (`ArcSwap`) + `hook_chain` benchmark, `rvisor-infra-ami` + `rvisor-infra-svid` wiring (`#687`).
@@ -34,6 +35,7 @@ Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`) AN
   - `#1052` (`96331bfd`): `RegionBlackoutCoordinator` consuming `RegionStatusEvent` & `JobId::region_id` for cross-region failover (`#687`, `#799`).
   - `#1067` (`3915965a`): 5 built-in Netfilter `Hook` constraint placement stages + `build_production_placement_chain` (`#687`, `#794`).
   - `#1039` (`39bd5bbb`, Closes `#522`): scheduler terminal exit on `RefusalReason::Tombstoned` (paired with worker bounded pre-spawn terminate tombstones).
+  - `#1198` (`3a87c2ac`, Part of `#1149`): `JOIN_GPU_CLASSES_VERSION = 4` + `GpuClass` worker inventory filtering and placement.
 - **API (`rvisor-infra-api`):**
   - `#409` (`038375c6`): `[storage][control]` inline `POST /v1/sandboxes` (`image`, `argv`, `env`, `tty`) + `ColdBootSpec::tty` (`#356`).
   - `#705`: `/v1/workflows` CRUD and durable step-state run API.
@@ -45,18 +47,20 @@ Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`) AN
   - `#872` (`618314fb`): X.509-SVID `TwoLoopAuthority`, `AwsIidAttestor`, `BareMetalKeyAttestor`, `StaticTokenAttestor`, `AttachTicketIssuer` / `AttachTicketVerifier`, TLS 1.3 verifiers (`#687`, `#794`, `#799`).
   - `#873` (`372f0a5d`): frozen offline `MachineRegistry`, `VersionRolloutWindow`, `HostHardwareFacts` `Hello` verification (`#687`, `#794`).
   - `#942` (`c170e325`): Linux sysfs/procfs/PCI hardware probe (`collect_linux_host_facts`) + AMI boot hillclimbing evaluator (`evaluate_ami_candidate`, `#687`).
-  - `#946` (`55e42864`): `GcpIdTokenAttestor` + mTLS 1.3 TCP transport (`MtlsTcpAcceptor`, `MtlsTcpConnector`, `SvidRotationWorker`, `#687`).
+  - `#946` (`55e42864`) + `#1245` (`5a6c8e37`): `GcpIdTokenAttestor` (with strict base64url trailing-bit rejection for EdDSA JWT signatures) + mTLS 1.3 TCP transport (`MtlsTcpAcceptor`, `MtlsTcpConnector`, `SvidRotationWorker`, `#687`).
   - `#1044` (`6fa6f10f`): `SignedRevocationList`, `RevocationStore` TLS 1.3 verifier integration, and `FederatedTrustBundle` (`#687`, `#799`).
   - `#1047` (`f29b5b13`): `MachineCatalogSnapshot` canonical JSON import/export + arch-bit validator, Ed25519 `SignedAmiBundle`, and `AmiRolloutGate` (`#687`).
-  - `#1086` (`faf6288c`): pure-Rust zero-unsafe RFC 5652 BER/DER CMS/PKCS#7 `SignedData` verifier for live AWS EC2 `rsa2048` IID signatures (handling indefinite-length BER & constructed `OCTET STRING`, `MAX_AWS_IID_SIG_LEN = 4096`, `#1041`).
+  - `#1086` (`faf6288c`): pure-Rust zero-unsafe RFC 5652 BER/DER CMS/PKCS#7 `SignedData` verifier for live AWS EC2 `rsa2048` IID signatures (`#1041`).
+  - `#1198` (`3a87c2ac`, Part of `#1149`): GPU class mapping and AMI capability wiring.
 - **Autoscaler (`rvisor-infra-autoscaler`):**
   - `#729`: sans-I/O fleet `AutoscalerCore`, Worker/Job/Attach/Region state machines, singleton lease, `CloudDriver` + `BareMetalReservationDriver` (`#687`).
   - `#895` (`104de074`): deterministic DES fleet autoscaler backtester & benchmark (`#687`).
-  - `#951` (`4023d5fd`) + `#1084` (`926b0c95`): AWS EC2 `CreateFleet` instant-mode `CloudDriver` with SigV4 signing + live-AWS Query API (`2016-11-15`) wire-format fixes verified under `#1041` (`TagSpecification.1.*` singular, `<fleetInstanceSet>`, direct `<availabilityZone>`).
+  - `#951` (`4023d5fd`) + `#1084` (`926b0c95`): AWS EC2 `CreateFleet` instant-mode `CloudDriver` with SigV4 signing + live-AWS Query API (`2016-11-15`) wire-format fixes verified under `#1041`.
   - `#978`: `CloudReconciler`, `SpotNoticeHub`, and `ShadowPolicyRunner` live shadow mode (`#687`).
   - `#1043` (`aaaee32c`): `GcpSpotDriver` (`bulkInsert`), GCP/Azure preemption parsers, and `BurstingCloudRouter` (`#687`).
   - `#1069` (`0581c161`): `AzureSpotDriver` (VMSS Spot + Managed Identity OAuth2) + 3-cloud AWS/GCP/Azure bursting failover tests (`#687`).
   - `#1077` (`42bd35ab`): `RegionBlackoutScaler` + `RegionBlackoutCloudGuard` multi-region spillover (`#687`, `#799`).
+  - `#1198` (`3a87c2ac`, Part of `#1149`): GPU-class-aware autoscaling signals and shape selection.
 - **Worker (`rvisor-worker`):**
   - `#665`: `FamilyRegistrySnapshotHook` wired to durable `FamilyRegistry`.
   - `#683` (`745b93f3`): `rvisor-worker::image_build` runner over `rvisor-image::ImageBuildExecutor`.
@@ -66,38 +70,48 @@ Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`) AN
   - `#977` (`0e2e7f25`): `[network][control]` `SpawnItem::tenant_id` isolation & `rvisor-worker --egress-uplink host`.
   - `#983` (`7aed3376`, Closes `#331`, `#70`): unprivileged `GpuBrokerManager` inside per-job device cgroups + persisted `GpuScrubManager<FileCleanMarkStore>`.
   - `#1039` (`39bd5bbb`, Closes `#522`): bounded pre-spawn terminate tombstones (`MAX_TERMINATE_TOMBSTONES = 8192`).
-  - `#1053` (`63671c41`, Closes `#976`): `arm64_host_info()` + cross-crate `arm64_ami_cpu_caps_mask()` bit-constant lock test.
+  - `#1053` (`63671c41`, Closes `#976`) + `#1186` (`9cf57a8e`, Closes `#1129`): `arm64_host_info()` + `x86_64_host_info()` and cross-crate `arm64_ami_cpu_caps_mask()` / `x86_64_ami_cpu_caps_mask()` bit-constant lock tests, plus `m5_worker_scale` PID-file-after-bind race fix.
   - `#1058` (`d18f381b`): generic `CloudMetadataAdapter` (`AwsImdsV2Adapter`, `GcpMetadataAdapter`, `AzureScheduledEventsAdapter`, `MultiCloudMetadataPoller`, `#687`).
   - `#1064` (`b2c26908`): `rvisor-worker::mtls` + replay-guarded `WorkerAttachTicketGuard` (`#687`, `#794`, `#799`).
+  - `#1188` (`b188e02d`, Part of `#469`): `PagerLifecycleHook` (`--pager-admin-sock <path>`) with `(attempt, epoch)` fencing and real `PagerDaemon` `SO_PEERCRED` verification.
+  - `#1251` (`a0e595bf`, Closes `#1149`): GPU Step 11 `HostProbe::gpu_classes` (`JOIN_GPU_CLASSES_VERSION = 4`), confined `GpuBrokerManager` lifecycle & `--gpu-broker-*` CLI flags, persisted `GpuScrubManager<FileCleanMarkStore>` clean marks, and `exposure.gpu_bytes` accounting.
+  - `#1278` (`d8005435`, Closes `#1178`): GPU Step 13 spot reclaim `NotCheckpointable` policy/fallback (`drain_for_reclaim`, `SnapshotParts::FULL_GPU`) and `WorkerUpgradeCoordinator` live-upgrade `GpuBrokerManager` / `PersistedGpuScrubAdapter` handover adoption.
+  - `#1294` (`84790b69`, Closes `#1180`): `--data-socket` / `--data-worker-socket` (mutually exclusive) + `--data-namespace-prefix` forwarding per-tenant `--data-namespace <prefix>-<tenant_id>` strictly from `SpawnItem::tenant_id`, fail-closed pre-tenant protocol `< 3` guard, disabled idle pool pre-spawning when configured, and strict `JobRuntime::Bare` exclusion.
 
 ### Live AWS Hardware Smoke Run (`#1041` — Closed)
 
-Verified live AWS EC2 `CreateFleet`, `DescribeInstances`, `TerminateInstances`, `CloudReconciler`, `ImdsClient`, and `collect_linux_host_facts` (`missing_caps = 0x0` bit-for-bit on both `c7g.large` Graviton3 arm64 and `c7i.large` Sapphire Rapids x86-64). Both real AWS wire-format gaps uncovered during the smoke run are now fixed on `main` (`#1084` EC2 Query API XML/params, `#1086` BER CMS/PKCS#7 IID verifier).
+Verified live AWS EC2 `CreateFleet`, `DescribeInstances`, `TerminateInstances`, `CloudReconciler`, `ImdsClient`, and `collect_linux_host_facts` (`missing_caps = 0x0` bit-for-bit on both `c7g.large` Graviton3 arm64 and `c7i.large` Sapphire Rapids x86-64). Both real AWS wire-format gaps uncovered during the smoke run are fixed on `main` (`#1084` EC2 Query API XML/params, `#1086` BER CMS/PKCS#7 IID verifier).
 
 ---
 
-## Next Phase 3 Steps (Cross-Swath Integrations)
+## Next Phase 3B Steps (Production Binary & SVID mTLS Mesh Wiring)
 
-1. **x86-64 `Hello` host facts & `x86_64_ami_cpu_caps_mask()` bit-lock (`#1129`, in progress):**
-   - Mirror `#1053` for Linux x86-64 using `rvisor_kernel_platform::x86_64_host_info()` and `x86_64_ami_cpu_caps_mask()` (`#1042`), plus fix the PID-file-after-bind test race in `rvisor-worker/tests/m5_worker_scale.rs`.
-   - Verify: `cargo xtask test rvisor-worker x86_64_ami_caps_lock` + `m5_worker_scale`.
-2. **Worker pager registration lifecycle hook (`#469`, in progress):**
-   - Implement `PagerLifecycleHook` over `JobLifecycleHook` (`--pager-admin-sock <path>`) calling `PagerAdminClient::register` (`expected_peer_uid` / `expected_peer_pid`) on `after_spawn` and `unregister_sandbox` on `on_exit_committed`, strictly gated by `(attempt, epoch)` and verified against a real `PagerDaemon` with `SO_PEERCRED`.
-   - Verify: `cargo xtask test rvisor-worker pager_lifecycle_469`.
-3. **GPU Step 11: worker `HostProbe::gpu_classes`, confined broker lifecycle, `exposure.gpu_bytes`, and control-plane GPU-class placement (`#1149`):**
-   - Populate `HostProbe::gpu_classes` in `rvisor-worker/src/probe.rs` (`JOIN_GPU_CLASSES_VERSION = 4`), wire `GpuScrubManager<FileCleanMarkStore>` + confined `GpuBrokerManager` + `exposure.gpu_bytes` / `is_checkpointable`, and wire `JOIN_GPU_CLASSES_VERSION` + `GpuClass` filtering across scheduler, membership, autoscaler, and AMI.
-   - Verify: `cargo xtask test rvisor-worker`, `rvisor-infra-scheduler`, `rvisor-infra-membership`, `rvisor-infra-autoscaler`.
-4. **GPU Step 13: spot reclaim `NotCheckpointable` policy/fallback & live-upgrade `GpuBrokerManager` handover (`#1178`):**
-   - Default non-checkpointable GPU sandboxes (MIG/UVM/graphics) to `PreemptionOutcome::Terminate` on reclaimable workers, handle pre-lock `NotCheckpointable` refusals cleanly in the drain loop, and adopt live `PersistedGpuBrokerRecord`s across `WorkerUpgradeCoordinator` blue->green cutover.
-   - Verify: `cargo xtask test rvisor-worker`.
+Every Phase 2 library primitive and Phase 3A cross-swath integration is on `main`. Phase 3B wires the remaining Phase 2 library machinery into the runnable control-plane binaries so operators and end-to-end suites can run the full mTLS 1.3 mesh and fleet autoscaler directly via CLI flags:
+
+1. **Shared `rvisor-infra-svid::pem` PEM-file SVID loader & SIGHUP hot-reload (`rvisor-infra-svid`):**
+   - Provide canonical `SvidPemPaths`, `LoadedSvidPem`, `load_svid_from_pem_files`, `PemSvidReloader`, and Unix `spawn_sighup_reloader` (using `signal-hook`) in `rvisor-infra-svid` with fail-closed key-to-leaf binding, SPIFFE URI/trust-domain validation, and atomic leaf + trust-bundle reload on `SIGHUP`.
+   - Eliminates duplicated PEM loaders across control-plane (and optionally storage/data) binaries.
+   - Verify: `cargo xtask test rvisor-infra-svid`.
+2. **`rvisor-infra-autoscaler` production daemon CLI (`rvisor-infra-autoscaler`):**
+   - Replace the minimal `src/main.rs` stub with a real runnable daemon CLI (`--driver static|aws-fleet|gcp|azure|burst`, `--region`, `--shadow`, `--tick-interval-ms`, `--reconcile-interval-ms`, `--spot-notice-listen`, `--status-listen`, `--addr-file`, `--max-ticks`) wiring `AutoscalerCore`, `CloudReconciler`, `SpotNoticeHub`, `ShadowPolicyRunner`, `AwsEc2FleetDriver`, `GcpSpotDriver`, `AzureSpotDriver`, `BurstingCloudRouter`, and `RegionBlackoutScaler`.
+   - Verify: `cargo xtask test rvisor-infra-autoscaler` (including black-box binary CLI tests over ephemeral ports).
+3. **`rvisor-infra-log` binary SVID mTLS 1.3 + SIGHUP hot rotation + multi-node Raft CLI (`rvisor-infra-log`):**
+   - Wire `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` + `SIGHUP` reload into `LogServer` (`LogServer::bind_with_mtls`), `LogClient::connect_with_mtls`, and multi-node Raft (`--raft-node-id`, `--raft-listen`, `--raft-peer` using `RaftPeerMtlsConfig`), matching the fleet-wide CLI flag convention used by `rvisor-infra-volume`, `rvisor-infra-registry`, and `rvisor-infra-data`.
+   - Verify: `cargo xtask test rvisor-infra-log`.
+4. **`rvisor-infra-scheduler` & `rvisor-worker` binary SVID mTLS 1.3 + SIGHUP rotation + live-upgrade CLI (`rvisor-infra-scheduler`, `rvisor-worker`):**
+   - Wire `--tls-*` + `SIGHUP` hot leaf rotation into `SchedulerServer` (`SchedulerMtlsListener` + remote `--log` `LogClient::connect_with_mtls`) and `rvisor-worker` (`WorkerMtlsConnector` + `WorkerMtlsListener`), plus `--upgrade-handover-sock` for side-by-side live worker upgrades.
+   - Verify: `cargo xtask test rvisor-infra-scheduler` and `cargo xtask test rvisor-worker` (including live binary mTLS `log <-> scheduler <-> worker` + `SIGHUP` rotation integration tests).
+5. **`rvisor-infra-api` internal SVID mTLS 1.3 CLI (`rvisor-infra-api`):**
+   - Wire `--tls-*` + `SIGHUP` hot leaf rotation into `rvisor-infra-api` (`ApiMtlsConnector` for log shards and worker terminate/snapshot/console RPCs), completing end-to-end SVID mTLS 1.3 across all four runnable control-plane binaries (`log`, `scheduler`, `api`, `worker`).
+   - Verify: `cargo xtask test rvisor-infra-api`.
 
 ---
 
 ## Cross-Swath Coordination
 
-- **devex (`#794` closed, `#216` closed, `#1121`):** All `#794` wire schemas and API/worker/scheduler endpoints are merged on `main`; filed `#1121` for the `e2e/run_e2e.py` `rpc.http_rvrp_consistency` TOCTOU flake.
-- **network (`#12` closed, `#799`):** All control-side `#799` items are merged on `main`; control-lead sign-off posted on `#1100` (`StandbySwitch` U5 handover, queued in Trunk) and `#1175` (M6 Demo 1 `SystemUpstreamResolver` in `worker/src/net.rs`).
-- **platform (`#976` closed, `#1129`):** arm64 `Hello` bit-lock landed in `#1053`; x86-64 `Hello` bit-lock (`#1129`) in flight now.
-- **storage (`#161` closed, `#402` complete, `#469`):** Both control halves (`#911`, `#1065`) and storage's `#402` GC test (`#1062`) are merged on `main`; `#469` `PagerLifecycleHook` in flight now.
-- **gpu (`#331`/`#70` closed, `#1149`, `#1178`):** Step 11 (`#1149`) and Step 13 (`#1178`) queued next right behind `#1129` and `#469`.
-- **data (`#113` closed):** All data-service seams merged on `main` (and data has wired both `#935` chunked `InstallSnapshot` and `#993` async snapshots).
+- **devex (`#794`, `#216`, `#1181`):** All `#794` wire schemas and API/worker/scheduler endpoints are on `main`; notified devex on `#1181` that `#1294` (`#1180`) landed `rvisor-worker --data-socket` / `--data-worker-socket`.
+- **network (`#12`, `#799`):** All control-side `#799` items are on `main`.
+- **platform (`#976`, `#1129`):** Both arm64 (`#1053`) and x86-64 (`#1186`) `Hello` bit-locks are closed on `main`.
+- **storage (`#161`, `#402`, `#469`):** `#402` complete; `#469` Items 1–2 (`PagerLifecycleHook` + `SO_PEERCRED`) landed in `#1188`; `#469` remains open waiting on storage/kernel to add the warden pager ring-socket CLI flag (Item 3).
+- **gpu (`#331`, `#70`, `#1149`, `#1178`):** Step 11 (`#1198` + `#1251`) and Step 13 (`#1278`) are both closed on `main`.
+- **data (`#113`, `#1180`, `#1193`):** `#1193` (`#1216`) and both items of `#1180` (`#1225` Raft peer mTLS + `#1294` worker data-socket/namespace wiring) are closed on `main`.
