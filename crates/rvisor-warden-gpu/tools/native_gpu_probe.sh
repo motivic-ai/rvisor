@@ -128,8 +128,15 @@ if [ "$HAVE_NV" = 0 ]; then
 else
     for p in env q2 q3-sysmem q3-vidmem q4-flags0 q4-mps; do
         t=120
-        [ "$p" = q2 ] && t=180
-        run "native_gpu_probe --only $p" "$t" "$PROBE" --only "$p"
+        q2_args=()
+        if [ "$p" = q2 ]; then
+            t=180
+            if [ -n "${PROBE_SPIN_NS:-}" ]; then
+                t=600
+                q2_args=(--spin-ns "$PROBE_SPIN_NS")
+            fi
+        fi
+        run "native_gpu_probe --only $p${q2_args:+ ${q2_args[*]}}" "$t" "$PROBE" --only "$p" "${q2_args[@]}"
     done
 fi
 
