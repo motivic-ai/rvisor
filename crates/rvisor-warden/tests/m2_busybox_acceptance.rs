@@ -186,6 +186,44 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
         workdir: Some("/bin".into()),
         timeout_ms: Some(timeout_ms),
     };
+    let snapshotter = sandbox.live_snapshotter();
+    let (ready, checking) = std::sync::mpsc::channel();
+    let checkpoint = std::thread::spawn(move || {
+        let store: Arc<dyn rvisor_blob::BlobStore> = Arc::new(rvisor_blob::MemoryStore::new());
+        let arch = if cfg!(target_arch = "aarch64") {
+            rvisor_protocol::HostArch::Arm64
+        } else {
+            rvisor_protocol::HostArch::X86_64
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        ready.send(()).unwrap();
+        loop {
+            let opts = rvisor_warden_snapshot::CaptureOptions::durable_full(
+                rvisor_protocol::JobId::new(0, 1),
+                arch,
+            );
+            if let Err(err) = snapshotter.snapshot_live(&store, opts)
+                && err.to_string().contains("sandbox exec in progress")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "snapshot did not observe active exec"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    // If the first snapshot won the gate, retry the command until its guest is running.
+    checking.recv_timeout(Duration::from_secs(5)).unwrap();
+    while !checkpoint.is_finished() {
+        match sandbox.exec(request("sleep 0.15", 5000)) {
+            WardenExecResult::Failed { code: -16, .. } => std::thread::yield_now(),
+            WardenExecResult::Exited { exit_code: 0, .. } => {}
+            other => panic!("sleep failed: {other:?}"),
+        }
+    }
+    checkpoint.join().unwrap();
     let first = sandbox.exec(request(
         r#"echo "$BASE:$KEY:$PWD" > /marker; echo out; echo err >&2; exit 23"#,
         5000,
