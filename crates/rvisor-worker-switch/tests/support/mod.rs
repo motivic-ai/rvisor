@@ -36,8 +36,12 @@ pub const WAIT: Duration = Duration::from_secs(20);
 pub const EAGAIN: i32 = 11;
 pub const SO_ERROR: i32 = 4;
 
-pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
+pub fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_until_for(what, WAIT, done);
+}
+
+pub fn wait_until_for(what: &str, budget: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + budget;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(1));
