@@ -19,7 +19,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -275,6 +275,7 @@ pub struct SocketDataUpstreamRelay {
     handshake_timeout: Duration,
     failover_timeout: Duration,
     max_redirect_hops: usize,
+    pool_epoch: AtomicU64,
     pool: Mutex<Vec<PooledConn>>,
     avoid_until: Mutex<Vec<Option<Instant>>>,
 }
@@ -310,6 +311,7 @@ impl SocketDataUpstreamRelay {
             handshake_timeout: DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT,
             failover_timeout: DEFAULT_UPSTREAM_FAILOVER_TIMEOUT,
             max_redirect_hops: DEFAULT_MAX_REDIRECT_HOPS,
+            pool_epoch: AtomicU64::new(0),
             pool: Mutex::new(Vec::new()),
             avoid_until: Mutex::new(vec![None; avoid_len]),
         })
@@ -380,16 +382,27 @@ impl SocketDataUpstreamRelay {
         self.preferred_idx.load(Ordering::Relaxed) % self.endpoints.len()
     }
 
-    fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<UpstreamConn> {
+    /// Drops all idle pooled upstream connections and advances the pool epoch so any in-flight
+    /// connections established before a TLS rotation are closed upon completion rather than reused.
+    pub fn evict_idle_connections(&self) {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.iter()
-            .position(|p| p.endpoint_idx == endpoint_idx)
-            .map(|pos| pool.swap_remove(pos).conn)
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        pool.clear();
     }
 
-    fn return_pooled_conn(&self, endpoint_idx: usize, conn: UpstreamConn) {
+    fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<(u64, UpstreamConn)> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < MAX_POOLED_CONNECTIONS {
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
+        pool.iter()
+            .position(|p| p.endpoint_idx == endpoint_idx)
+            .map(|pos| (epoch, pool.swap_remove(pos).conn))
+    }
+
+    fn return_pooled_conn(&self, endpoint_idx: usize, conn_epoch: u64, conn: UpstreamConn) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if conn_epoch == self.pool_epoch.load(Ordering::Acquire)
+            && pool.len() < MAX_POOLED_CONNECTIONS
+        {
             pool.push(PooledConn { endpoint_idx, conn });
         }
     }
@@ -455,8 +468,12 @@ impl SocketDataUpstreamRelay {
         (current + 1) % n
     }
 
-    fn connect_endpoint(&self, endpoint_idx: usize) -> Result<UpstreamConn, WorkerDataError> {
-        match &self.endpoints[endpoint_idx] {
+    fn connect_endpoint(
+        &self,
+        endpoint_idx: usize,
+    ) -> Result<(u64, UpstreamConn), WorkerDataError> {
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
+        let conn = match &self.endpoints[endpoint_idx] {
             UpstreamEndpoint::Unix(path) => {
                 if self.tls.is_some() {
                     return Err(WorkerDataError::InvalidConfig(
@@ -471,7 +488,7 @@ impl SocketDataUpstreamRelay {
                 })?;
                 let conn = UpstreamConn::Unix(stream);
                 conn.set_io_timeout(self.io_timeout)?;
-                Ok(conn)
+                conn
             }
             UpstreamEndpoint::Tcp(addr) => {
                 let tcp = connect_tcp_with_timeout(addr, self.handshake_timeout)?;
@@ -488,9 +505,10 @@ impl SocketDataUpstreamRelay {
                     UpstreamConn::PlainTcp(tcp)
                 };
                 conn.set_io_timeout(self.io_timeout)?;
-                Ok(conn)
+                conn
             }
-        }
+        };
+        Ok((epoch, conn))
     }
 }
 
@@ -514,10 +532,10 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
 
         loop {
             // Borrow a pooled connection or establish a fresh one.
-            let mut conn = match self.take_pooled_conn(current_idx) {
-                Some(c) => c,
+            let (conn_epoch, mut conn) = match self.take_pooled_conn(current_idx) {
+                Some(pair) => pair,
                 None => match self.connect_endpoint(current_idx) {
-                    Ok(c) => c,
+                    Ok(pair) => pair,
                     Err(err) => {
                         // Case A: connect / TLS handshake failed BEFORE writing any request bytes.
                         // Safe to advance to another configured endpoint even for non-idempotent opcodes.
@@ -551,7 +569,7 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                     let status = u16::from_le_bytes([reply[10], reply[11]]);
                     if status == RVDT_STATUS_NOT_LEADER {
                         // Case B1: clean NotLeader rejection (request guaranteed NOT applied).
-                        self.return_pooled_conn(current_idx, conn);
+                        self.return_pooled_conn(current_idx, conn_epoch, conn);
                         let hint = decode_not_leader_hint(&reply[RVDT_HEADER_LEN..]);
                         if hops >= self.max_redirect_hops || Instant::now() >= deadline {
                             // Exhausted redirect budget: return the NotLeader reply frame directly.
@@ -604,7 +622,7 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
 
                     // Normal reply (Ok or application-level status): keep connection pooled and
                     // remember this endpoint as the preferred leader.
-                    self.return_pooled_conn(current_idx, conn);
+                    self.return_pooled_conn(current_idx, conn_epoch, conn);
                     self.preferred_idx.store(current_idx, Ordering::Relaxed);
                     return Ok(reply);
                 }
@@ -878,17 +896,24 @@ mod tests {
         for _ in 0..3 {
             let c0 = TcpStream::connect(a0).unwrap();
             let _ = l0.accept().unwrap();
-            relay.return_pooled_conn(0, UpstreamConn::PlainTcp(c0));
+            relay.return_pooled_conn(0, 0, UpstreamConn::PlainTcp(c0));
         }
         let c1 = TcpStream::connect(a1).unwrap();
         let _ = l1.accept().unwrap();
-        relay.return_pooled_conn(1, UpstreamConn::PlainTcp(c1));
+        relay.return_pooled_conn(1, 0, UpstreamConn::PlainTcp(c1));
 
         assert_eq!(relay.pool.lock().unwrap().len(), 4);
         relay.mark_avoid(0);
-        let pool = relay.pool.lock().unwrap();
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].endpoint_idx, 1);
+        {
+            let pool = relay.pool.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool[0].endpoint_idx, 1);
+        }
+
+        let (epoch, in_flight) = relay.take_pooled_conn(1).unwrap();
+        relay.evict_idle_connections();
+        relay.return_pooled_conn(1, epoch, in_flight);
+        assert_eq!(relay.pool.lock().unwrap().len(), 0);
     }
 
     #[test]
