@@ -4,6 +4,7 @@
 // runs chunked time-sliced filter passes so typing stays responsive, and clears row
 // flashes via a single shared timer.
 
+import { prunePaintedIds } from './metrics';
 import type { RawSandbox, SandboxExit, SandboxSummary, SortSpec } from './types';
 import { ALL_STATES } from './urlState';
 
@@ -38,8 +39,6 @@ export interface SandboxRecord {
   readonly _idLower: string;
   readonly _stateLower: string;
   readonly _stateRank: number;
-  readonly _version: number;
-  readonly _stateChangedVersion: number;
   /** Internal generation marker used during diffing; never affects rendered output. */
   _seenGen: number;
 }
@@ -62,7 +61,6 @@ export interface SandboxStoreSnapshot {
   readonly visibleItems: readonly SandboxRecord[];
   readonly isFiltering: boolean;
   readonly flashingIds: ReadonlySet<string>;
-  readonly dataRevision: number;
 }
 
 function parseJobIdParts(jobId: string): [number, number] {
@@ -112,69 +110,79 @@ function emptySummary(): SandboxSummary {
   };
 }
 
-function computeVisibleSync(
-  sortedById: readonly SandboxRecord[],
+interface FilterPass {
+  step(budgetMs: number): readonly SandboxRecord[] | null;
+}
+
+function createFilterPass(
+  source: readonly SandboxRecord[],
   filter: FilterSpec,
-): readonly SandboxRecord[] {
-  const n = sortedById.length;
-  if (n === 0 || filter.states.size === 0) {
-    return [];
-  }
-
-  const query = filter.q.trim().toLowerCase();
-  const useStateFilter = filter.states.size < ALL_STATES.length;
+): FilterPass {
+  const n = source.length;
+  const states = filter.states;
   const sort = filter.sort;
+  const query = filter.q.trim().toLowerCase();
+  const useStateFilter = states.size < ALL_STATES.length;
 
-  // Fast path: full list in natural id:asc order — zero copy.
+  if (n === 0 || states.size === 0) {
+    return { step: () => [] };
+  }
   if (!useStateFilter && !query && sort === 'id:asc') {
-    return sortedById;
+    return { step: () => source };
   }
 
-  if (sort === 'id:asc') {
-    const out: SandboxRecord[] = [];
-    for (let i = 0; i < n; i++) {
-      const rec = sortedById[i];
-      if (useStateFilter && !filter.states.has(rec.state)) continue;
-      if (query && !rec._idLower.includes(query) && !rec._stateLower.includes(query)) continue;
-      out.push(rec);
-    }
-    return out;
-  }
+  const isReverseId = sort === 'id:desc';
+  const isStateSort = sort === 'state:asc' || sort === 'state:desc';
+  const matched: SandboxRecord[] = [];
+  const buckets: SandboxRecord[][] | null = isStateSort
+    ? Array.from({ length: BUCKET_COUNT }, () => [])
+    : null;
+  let idx = isReverseId ? n - 1 : 0;
 
-  if (sort === 'id:desc') {
-    const out: SandboxRecord[] = [];
-    for (let i = n - 1; i >= 0; i--) {
-      const rec = sortedById[i];
-      if (useStateFilter && !filter.states.has(rec.state)) continue;
-      if (query && !rec._idLower.includes(query) && !rec._stateLower.includes(query)) continue;
-      out.push(rec);
-    }
-    return out;
-  }
+  return {
+    step(budgetMs: number): readonly SandboxRecord[] | null {
+      const checkBudget = Number.isFinite(budgetMs);
+      const sliceStart = checkBudget ? performance.now() : 0;
+      let checked = 0;
 
-  // state:asc or state:desc — bucket sort over already id:asc-ordered input preserves
-  // exact (shard, seq) ascending tie-breaker in O(N) without comparison sorting.
-  const buckets: SandboxRecord[][] = Array.from({ length: BUCKET_COUNT }, () => []);
-  for (let i = 0; i < n; i++) {
-    const rec = sortedById[i];
-    if (useStateFilter && !filter.states.has(rec.state)) continue;
-    if (query && !rec._idLower.includes(query) && !rec._stateLower.includes(query)) continue;
-    buckets[stateBucket(rec._stateRank)].push(rec);
-  }
+      while (isReverseId ? idx >= 0 : idx < n) {
+        const rec = source[isReverseId ? idx-- : idx++];
+        if (
+          (!useStateFilter || states.has(rec.state)) &&
+          (!query || rec._idLower.includes(query) || rec._stateLower.includes(query))
+        ) {
+          if (buckets) {
+            buckets[stateBucket(rec._stateRank)].push(rec);
+          } else {
+            matched.push(rec);
+          }
+        }
+        if (checkBudget) {
+          checked += 1;
+          if ((checked & SLICE_CHECK_MASK) === 0 && performance.now() - sliceStart >= budgetMs) {
+            return null;
+          }
+        }
+      }
 
-  const out: SandboxRecord[] = [];
-  if (sort === 'state:asc') {
-    for (let b = 0; b < BUCKET_COUNT; b++) {
-      const bucket = buckets[b];
-      for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
-    }
-  } else {
-    for (let b = BUCKET_COUNT - 1; b >= 0; b--) {
-      const bucket = buckets[b];
-      for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
-    }
-  }
-  return out;
+      if (!buckets) {
+        return matched;
+      }
+      const out: SandboxRecord[] = [];
+      if (sort === 'state:asc') {
+        for (let b = 0; b < BUCKET_COUNT; b++) {
+          const bucket = buckets[b];
+          for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
+        }
+      } else {
+        for (let b = BUCKET_COUNT - 1; b >= 0; b--) {
+          const bucket = buckets[b];
+          for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
+        }
+      }
+      return out;
+    },
+  };
 }
 
 export class SandboxStore {
@@ -185,7 +193,6 @@ export class SandboxStore {
   private visibleItems: readonly SandboxRecord[] = [];
   private isFiltering = false;
   private flashingIds: ReadonlySet<string> = new Set();
-  private dataRevision = 0;
 
   private gen = 0;
   private passId = 0;
@@ -212,7 +219,6 @@ export class SandboxStore {
       visibleItems: this.visibleItems,
       isFiltering: this.isFiltering,
       flashingIds: this.flashingIds,
-      dataRevision: this.dataRevision,
     };
   }
 
@@ -301,9 +307,9 @@ export class SandboxStore {
 
     const addedIds: string[] = [];
     const addedIdSet = new Set<string>();
+    const removedIds: string[] = [];
     const newFlashIds: string[] = [];
     let changedCount = 0;
-    let removedCount = 0;
 
     if (summary && typeof summary === 'object') {
       this.summary = {
@@ -351,8 +357,6 @@ export class SandboxStore {
           _idLower: id.toLowerCase(),
           _stateLower: state.toLowerCase(),
           _stateRank: STATE_ORDER[state] ?? 99,
-          _version: 1,
-          _stateChangedVersion: 0,
           _seenGen: gen,
         };
         this.byId.set(id, rec);
@@ -371,7 +375,6 @@ export class SandboxStore {
           existing._exitSig !== exitSig;
 
         if (dirty) {
-          const nextVersion = existing._version + 1;
           const nextRec: SandboxRecord = {
             job_id: id,
             state,
@@ -388,8 +391,6 @@ export class SandboxStore {
             _idLower: existing._idLower,
             _stateLower: state.toLowerCase(),
             _stateRank: STATE_ORDER[state] ?? 99,
-            _version: nextVersion,
-            _stateChangedVersion: stateChanged ? nextVersion : existing._stateChangedVersion,
             _seenGen: gen,
           };
           this.byId.set(id, nextRec);
@@ -407,11 +408,13 @@ export class SandboxStore {
     for (const [id, rec] of this.byId) {
       if (rec._seenGen !== gen) {
         this.byId.delete(id);
-        if (this.flashExpiry.delete(id)) {
-          // Removed rows should not linger in flashingIds.
-        }
-        removedCount += 1;
+        this.flashExpiry.delete(id);
+        removedIds.push(id);
       }
+    }
+    const removedCount = removedIds.length;
+    if (removedCount > 0) {
+      prunePaintedIds(removedIds);
     }
 
     // Incrementally maintain `sortedById` in O(N) instead of re-sorting 100k items.
@@ -481,9 +484,8 @@ export class SandboxStore {
       this.scheduleFlashCleanup(now);
     }
 
-    this.visibleItems = computeVisibleSync(this.sortedById, this.filter);
+    this.visibleItems = createFilterPass(this.sortedById, this.filter).step(Infinity)!;
     this.isFiltering = false;
-    this.dataRevision += 1;
     this.emit();
 
     return { addedIds, changedCount, removedCount };
@@ -504,118 +506,25 @@ export class SandboxStore {
     };
     this.cancelFilterPass();
     const passId = this.passId;
-
-    const source = this.sortedById;
-    const n = source.length;
-    const states = this.filter.states;
-    const sort = this.filter.sort;
-    const query = this.filter.q.trim().toLowerCase();
-    const useStateFilter = states.size < ALL_STATES.length;
-
-    if (n === 0 || states.size === 0) {
-      this.visibleItems = [];
-      this.isFiltering = false;
-      this.emit();
-      return;
-    }
-
-    if (!useStateFilter && !query && sort === 'id:asc') {
-      this.visibleItems = source;
-      this.isFiltering = false;
-      this.emit();
-      return;
-    }
-
-    const isStateSort = sort === 'state:asc' || sort === 'state:desc';
-    const isReverseId = sort === 'id:desc';
-    const matched: SandboxRecord[] = [];
-    const buckets: SandboxRecord[][] | null = isStateSort
-      ? Array.from({ length: BUCKET_COUNT }, () => [])
-      : null;
-
-    let idx = isReverseId ? n - 1 : 0;
-
-    const finish = () => {
-      if (passId !== this.passId) return;
-      if (buckets) {
-        const out: SandboxRecord[] = [];
-        if (sort === 'state:asc') {
-          for (let b = 0; b < BUCKET_COUNT; b++) {
-            const bucket = buckets[b];
-            for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
-          }
-        } else {
-          for (let b = BUCKET_COUNT - 1; b >= 0; b--) {
-            const bucket = buckets[b];
-            for (let i = 0; i < bucket.length; i++) out.push(bucket[i]);
-          }
-        }
-        this.visibleItems = out;
-      } else {
-        this.visibleItems = matched;
-      }
-      this.isFiltering = false;
-      this.emit();
-    };
+    const pass = createFilterPass(this.sortedById, this.filter);
 
     const runSlice = (isFirstSlice: boolean) => {
       this.filterTimer = null;
       if (passId !== this.passId) return;
 
-      const sliceStart = performance.now();
-      let checked = 0;
-
-      if (isReverseId) {
-        while (idx >= 0) {
-          const rec = source[idx--];
-          if (
-            (!useStateFilter || states.has(rec.state)) &&
-            (!query || rec._idLower.includes(query) || rec._stateLower.includes(query))
-          ) {
-            matched.push(rec);
-          }
-          checked += 1;
-          if (
-            (checked & SLICE_CHECK_MASK) === 0 &&
-            performance.now() - sliceStart >= SLICE_BUDGET_MS
-          ) {
-            if (isFirstSlice && !this.isFiltering) {
-              this.isFiltering = true;
-              this.emit();
-            }
-            this.filterTimer = setTimeout(() => runSlice(false), 0);
-            return;
-          }
+      const result = pass.step(SLICE_BUDGET_MS);
+      if (result === null) {
+        if (isFirstSlice && !this.isFiltering) {
+          this.isFiltering = true;
+          this.emit();
         }
-      } else {
-        while (idx < n) {
-          const rec = source[idx++];
-          if (
-            (!useStateFilter || states.has(rec.state)) &&
-            (!query || rec._idLower.includes(query) || rec._stateLower.includes(query))
-          ) {
-            if (buckets) {
-              buckets[stateBucket(rec._stateRank)].push(rec);
-            } else {
-              matched.push(rec);
-            }
-          }
-          checked += 1;
-          if (
-            (checked & SLICE_CHECK_MASK) === 0 &&
-            performance.now() - sliceStart >= SLICE_BUDGET_MS
-          ) {
-            if (isFirstSlice && !this.isFiltering) {
-              this.isFiltering = true;
-              this.emit();
-            }
-            this.filterTimer = setTimeout(() => runSlice(false), 0);
-            return;
-          }
-        }
+        this.filterTimer = setTimeout(() => runSlice(false), 0);
+        return;
       }
 
-      finish();
+      this.visibleItems = result;
+      this.isFiltering = false;
+      this.emit();
     };
 
     runSlice(true);

@@ -12,15 +12,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import random
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +28,9 @@ from typing import Callable
 SURFACE_NAME = "frontend_readonly_v1"
 DASHBOARD_DIR = Path(__file__).resolve().parent
 DIST_DIR = DASHBOARD_DIR / "dist"
+DEFAULT_MAX_UPSTREAM_BYTES = 64 * 1024 * 1024
+DEFAULT_UPSTREAM_DEADLINE_SECONDS = 30.0
+UPSTREAM_READ_CHUNK_BYTES = 65536
 
 ALLOWED_STATIC_EXTENSIONS = {
     ".html": "text/html; charset=utf-8",
@@ -697,6 +699,74 @@ class SyntheticDataset:
             return 200, _json_bytes({"surface": SURFACE_NAME, "quotas": quotas_list})
 
 
+class _UpstreamTooLargeError(Exception):
+    pass
+
+
+class _UpstreamTimeoutError(Exception):
+    pass
+
+
+def parse_api_url(api_url: str) -> urllib.parse.SplitResult:
+    raw = api_url.strip()
+    if not raw:
+        raise ValueError("RVISOR_API_URL is empty")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"unsupported RVISOR_API_URL scheme: {parsed.scheme or '(none)'}")
+    if not parsed.hostname:
+        raise ValueError("RVISOR_API_URL must include a host")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("RVISOR_API_URL has an invalid port") from exc
+    if parsed.query or parsed.fragment:
+        raise ValueError("RVISOR_API_URL must not include a query or fragment")
+    return parsed
+
+
+def _read_bounded_body(
+    conn: http.client.HTTPConnection,
+    resp: http.client.HTTPResponse,
+    *,
+    max_bytes: int,
+    deadline: float,
+) -> bytes:
+    content_length = resp.getheader("Content-Length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise _UpstreamTooLargeError()
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _UpstreamTimeoutError()
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
+        to_read = min(UPSTREAM_READ_CHUNK_BYTES, max_bytes - total + 1)
+        try:
+            # read1 performs at most one underlying read so trickled responses hit the total deadline.
+            chunk = resp.read1(to_read)
+        except TimeoutError as exc:
+            raise _UpstreamTimeoutError() from exc
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _UpstreamTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -710,12 +780,21 @@ class DashboardServer(ThreadingHTTPServer):
         api_key: str | None = None,
         synthetic: SyntheticDataset | None = None,
         quiet: bool = False,
+        max_upstream_bytes: int = DEFAULT_MAX_UPSTREAM_BYTES,
+        upstream_deadline_seconds: float = DEFAULT_UPSTREAM_DEADLINE_SECONDS,
     ) -> None:
+        if max_upstream_bytes <= 0:
+            raise ValueError("max_upstream_bytes must be > 0")
+        if upstream_deadline_seconds <= 0:
+            raise ValueError("upstream_deadline_seconds must be > 0")
         self.static_dir = static_dir.resolve()
-        self.api_url = api_url.rstrip("/") if api_url else None
+        self.api_parsed = parse_api_url(api_url) if api_url is not None else None
+        self.api_url = api_url.strip().rstrip("/") if api_url is not None else None
         self.api_key = api_key
         self.synthetic = synthetic
         self.quiet = quiet
+        self.max_upstream_bytes = max_upstream_bytes
+        self.upstream_deadline_seconds = float(upstream_deadline_seconds)
         super().__init__(server_address, DashboardRequestHandler)
 
 
@@ -750,28 +829,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _reject_method(self) -> None:
+        self.close_connection = True
         body = _error_json("method_not_allowed", "dashboard server is read-only; use GET or HEAD")
         self._send_bytes(
             HTTPStatus.METHOD_NOT_ALLOWED,
             "application/json",
             body,
-            extra_headers={"Allow": "GET, HEAD"},
+            extra_headers={"Allow": "GET, HEAD", "Connection": "close"},
         )
 
-    def do_POST(self) -> None:
-        self._reject_method()
-
-    def do_PUT(self) -> None:
-        self._reject_method()
-
-    def do_PATCH(self) -> None:
-        self._reject_method()
-
-    def do_DELETE(self) -> None:
-        self._reject_method()
-
-    def do_OPTIONS(self) -> None:
-        self._reject_method()
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("do_"):
+            return self._reject_method
+        raise AttributeError(name)
 
     def do_HEAD(self) -> None:
         self._handle_read(head_only=True)
@@ -779,16 +849,54 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._handle_read(head_only=False)
 
+    @staticmethod
+    def _is_valid_api_path(raw_path: str, decoded_path: str) -> bool:
+        if "\\" in decoded_path:
+            return False
+        if "%2f" in raw_path.lower() or "%2f" in decoded_path.lower():
+            return False
+        if any(seg in (".", "..") for seg in decoded_path.split("/")):
+            return False
+        return True
+
     def _handle_read(self, *, head_only: bool) -> None:
         parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path
-        if path == "/v1" or path.startswith("/v1/"):
-            if self.server.synthetic is not None:
-                self._handle_synthetic_api(path, parsed.query, head_only=head_only)
+        raw_path = parsed.path
+        decoded_path = urllib.parse.unquote(raw_path)
+        is_api = decoded_path == "/v1" or decoded_path.startswith("/v1/")
+
+        if _has_control_chars(decoded_path) or _has_control_chars(parsed.query):
+            if is_api:
+                self._send_bytes(
+                    400,
+                    "application/json",
+                    _error_json("bad_request", "invalid request path"),
+                    head_only=head_only,
+                )
             else:
-                self._handle_proxy_api(path, parsed.query, head_only=head_only)
+                self._send_bytes(
+                    400,
+                    "text/plain; charset=utf-8",
+                    b"bad path",
+                    head_only=head_only,
+                )
             return
-        self._handle_static(path, head_only=head_only)
+
+        if is_api:
+            if not self._is_valid_api_path(raw_path, decoded_path):
+                self._send_bytes(
+                    400,
+                    "application/json",
+                    _error_json("bad_request", "invalid API request path"),
+                    head_only=head_only,
+                )
+                return
+            if self.server.synthetic is not None:
+                self._handle_synthetic_api(decoded_path, parsed.query, head_only=head_only)
+            else:
+                self._handle_proxy_api(decoded_path, parsed.query, head_only=head_only)
+            return
+        self._handle_static(decoded_path, head_only=head_only)
 
     def _handle_synthetic_api(self, path: str, query: str, *, head_only: bool) -> None:
         ds = self.server.synthetic
@@ -798,7 +906,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "application/json", body, head_only=head_only)
             return
         if path.startswith("/v1/frontend/sandboxes/"):
-            id_str = urllib.parse.unquote(path[len("/v1/frontend/sandboxes/") :])
+            id_str = path[len("/v1/frontend/sandboxes/") :]
             if not id_str or "/" in id_str:
                 self._send_bytes(
                     404,
@@ -828,7 +936,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_proxy_api(self, path: str, query: str, *, head_only: bool) -> None:
-        if not self.server.api_url:
+        api_parsed = self.server.api_parsed
+        if api_parsed is None or api_parsed.hostname is None:
             self._send_bytes(
                 503,
                 "application/json",
@@ -837,49 +946,86 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        target = f"{self.server.api_url}{path}"
+        base_path = api_parsed.path.rstrip("/")
+        safe_path = urllib.parse.quote(path, safe="/:@!$&'()*+,;=-._~")
+        target_path = f"{base_path}{safe_path}"
         if query:
-            target = f"{target}?{query}"
+            target_path = f"{target_path}?{query}"
 
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "Connection": "close"}
         if self.server.api_key:
             headers["Authorization"] = f"Bearer {self.server.api_key}"
 
         method = "HEAD" if head_only else "GET"
-        req = urllib.request.Request(target, headers=headers, method=method)
+        deadline = time.monotonic() + self.server.upstream_deadline_seconds
+        remaining = deadline - time.monotonic()
+        conn: http.client.HTTPConnection
+        if api_parsed.scheme.lower() == "https":
+            conn = http.client.HTTPSConnection(
+                api_parsed.hostname, api_parsed.port, timeout=max(0.001, remaining)
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                api_parsed.hostname, api_parsed.port, timeout=max(0.001, remaining)
+            )
+
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                status = resp.status
-                ctype = resp.headers.get("Content-Type", "application/json")
-                body = b"" if head_only else resp.read()
-                if self.server.api_key and body:
-                    key_bytes = self.server.api_key.encode("utf-8")
-                    if key_bytes in body:
-                        body = body.replace(key_bytes, b"[redacted]")
-                self._send_bytes(status, ctype, body, head_only=head_only)
-        except urllib.error.HTTPError as err:
-            try:
-                ctype = (
-                    err.headers.get("Content-Type", "application/json")
-                    if err.headers
-                    else "application/json"
+            conn.request(method, target_path, headers=headers)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _UpstreamTimeoutError()
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            resp = conn.getresponse()
+            status = resp.status
+            if 300 <= status < 400:
+                self._send_bytes(
+                    502,
+                    "application/json",
+                    _json_bytes({"error": "upstream_redirect"}),
+                    head_only=head_only,
                 )
-                raw = b"" if head_only else err.read()
-            finally:
-                err.close()
-            # Ensure the bearer key can never leak even if an upstream echoed it.
-            if self.server.api_key and raw:
+                return
+
+            ctype = resp.getheader("Content-Type", "application/json")
+            body = (
+                b""
+                if head_only
+                else _read_bounded_body(
+                    conn,
+                    resp,
+                    max_bytes=self.server.max_upstream_bytes,
+                    deadline=deadline,
+                )
+            )
+            if self.server.api_key and body:
                 key_bytes = self.server.api_key.encode("utf-8")
-                if key_bytes in raw:
-                    raw = raw.replace(key_bytes, b"[redacted]")
-            self._send_bytes(err.code, ctype, raw, head_only=head_only)
-        except (urllib.error.URLError, TimeoutError, OSError):
+                if key_bytes in body:
+                    body = body.replace(key_bytes, b"[redacted]")
+            self._send_bytes(status, ctype, body, head_only=head_only)
+        except _UpstreamTooLargeError:
+            self._send_bytes(
+                502,
+                "application/json",
+                _json_bytes({"error": "upstream_too_large"}),
+                head_only=head_only,
+            )
+        except (_UpstreamTimeoutError, TimeoutError):
+            self._send_bytes(
+                504,
+                "application/json",
+                _json_bytes({"error": "upstream_timeout"}),
+                head_only=head_only,
+            )
+        except (http.client.HTTPException, OSError):
             self._send_bytes(
                 502,
                 "application/json",
                 _error_json("bad_gateway", "upstream API request failed"),
                 head_only=head_only,
             )
+        finally:
+            conn.close()
 
     def _is_navigation_request(self, rel: str) -> bool:
         """True only for browser HTML navigation requests to non-asset SPA paths."""
@@ -895,7 +1041,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         accept = (self.headers.get("Accept") or "").lower()
         return "text/html" in accept
 
-    def _handle_static(self, path: str, *, head_only: bool) -> None:
+    def _handle_static(self, decoded: str, *, head_only: bool) -> None:
         if not self.server.static_dir.is_dir():
             self._send_bytes(
                 503,
@@ -905,24 +1051,23 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        decoded = urllib.parse.unquote(path)
-        if "\x00" in decoded or "\\" in decoded:
+        if "\\" in decoded:
             self._send_bytes(400, "text/plain; charset=utf-8", b"bad path", head_only=head_only)
             return
 
         rel = "index.html" if decoded in ("", "/") else decoded.lstrip("/")
         candidate = (self.server.static_dir / rel).resolve()
         try:
-            candidate.relative_to(self.server.static_dir)
+            rel_resolved = candidate.relative_to(self.server.static_dir)
         except ValueError:
             self._send_bytes(403, "text/plain; charset=utf-8", b"forbidden", head_only=head_only)
             return
 
-        parts = [p for p in rel.split("/") if p]
-        if any(p.startswith(".") for p in parts):
+        resolved_parts = rel_resolved.parts
+        if any(p.startswith(".") for p in resolved_parts):
             self._send_bytes(404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
             return
-        if parts and parts[-1].lower() in DISALLOWED_FILENAMES:
+        if resolved_parts and resolved_parts[-1].lower() in DISALLOWED_FILENAMES:
             self._send_bytes(404, "text/plain; charset=utf-8", b"not found", head_only=head_only)
             return
 
@@ -937,7 +1082,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         index_path = self.server.static_dir / "index.html"
-        if rel == "index.html":
+        rel_posix = rel_resolved.as_posix()
+        if rel_posix == "index.html":
             self._send_bytes(
                 503,
                 "text/plain; charset=utf-8",
@@ -946,7 +1092,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self._is_navigation_request(rel):
+        if self._is_navigation_request(rel_posix):
             if not index_path.is_file():
                 self._send_bytes(
                     503,
@@ -999,6 +1145,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Shard count for synthetic mode (default: 4)",
     )
     p.add_argument(
+        "--max-upstream-bytes",
+        type=int,
+        default=DEFAULT_MAX_UPSTREAM_BYTES,
+        metavar="BYTES",
+        help=f"Maximum upstream response body size in bytes (default: {DEFAULT_MAX_UPSTREAM_BYTES})",
+    )
+    p.add_argument(
+        "--upstream-deadline-seconds",
+        type=float,
+        default=DEFAULT_UPSTREAM_DEADLINE_SECONDS,
+        metavar="SECONDS",
+        help=f"Total upstream request deadline in seconds (default: {DEFAULT_UPSTREAM_DEADLINE_SECONDS:g})",
+    )
+    p.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress per-request stderr logs",
@@ -1008,6 +1168,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+
+    if args.max_upstream_bytes <= 0:
+        sys.stderr.write("error: --max-upstream-bytes must be > 0\n")
+        return 2
+    if args.upstream_deadline_seconds <= 0:
+        sys.stderr.write("error: --upstream-deadline-seconds must be > 0\n")
+        return 2
 
     synthetic: SyntheticDataset | None = None
     api_url: str | None = None
@@ -1021,7 +1188,18 @@ def main(argv: list[str] | None = None) -> int:
             shard_count=args.shards,
         )
     else:
-        api_url = os.environ.get("RVISOR_API_URL")
+        raw_api_url = os.environ.get("RVISOR_API_URL")
+        if not raw_api_url:
+            sys.stderr.write(
+                "error: RVISOR_API_URL must be set to an http:// or https:// URL with a host\n"
+            )
+            return 2
+        try:
+            parse_api_url(raw_api_url)
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+        api_url = raw_api_url
         api_key = load_api_key()
 
     if not args.quiet and (not DIST_DIR.is_dir() or not (DIST_DIR / "index.html").is_file()):
@@ -1037,6 +1215,8 @@ def main(argv: list[str] | None = None) -> int:
         api_key=api_key,
         synthetic=synthetic,
         quiet=args.quiet,
+        max_upstream_bytes=args.max_upstream_bytes,
+        upstream_deadline_seconds=args.upstream_deadline_seconds,
     )
     host, port = server.server_address[:2]
     print(f"http://{host}:{port}", flush=True)

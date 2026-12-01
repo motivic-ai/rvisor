@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { dashInstrumentation, resetFirstPainted, schedulePaintStamp } from './metrics';
 import { FLASH_DURATION_MS, SandboxStore } from './store';
 import type { RawSandbox, SandboxSummary } from './types';
 import { ALL_STATES } from './urlState';
@@ -102,11 +103,10 @@ describe('SandboxStore', () => {
 
     // Unchanged row preserves exact identity.
     expect(store.get('0:1')).toBe(ref01);
-    // Changed row gets a new record with incremented version & state change version.
+    // Changed row gets a new record with updated state.
     const next02 = store.get('0:2');
     expect(next02).not.toBe(ref02);
-    expect(next02?._version).toBe(2);
-    expect(next02?._stateChangedVersion).toBe(2);
+    expect(next02?.state).toBe('placed');
     // Removed row is gone; added row exists.
     expect(store.get('0:3')).toBeNull();
     expect(store.get('0:4')?.state).toBe('running');
@@ -218,5 +218,76 @@ describe('SandboxStore', () => {
     expect(store.getSnapshot().visibleItems.length).toBe(0);
 
     store.dispose();
+  });
+
+  it('bounds window.__dash.firstPainted and pending ids to the live row count under churn', () => {
+    resetFirstPainted();
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+
+    const flushRaf = () => {
+      while (rafQueue.length > 0) {
+        const cb = rafQueue.shift()!;
+        cb(performance.now());
+      }
+    };
+
+    try {
+      const store = new SandboxStore();
+
+      // Replace the row set 6 times with full churn, flushing rAF every round.
+      for (let round = 0; round < 6; round++) {
+        const base = round * 100;
+        const rows: RawSandbox[] = [];
+        for (let i = 0; i < 100; i++) {
+          rows.push({
+            job_id: `0:${base + i + 1}`,
+            state: 'running',
+            runtime: 'rvisor',
+            tenant_id: 1,
+          });
+        }
+        const { addedIds } = store.applySnapshot(rows, makeSummary(rows, 1));
+        schedulePaintStamp(addedIds, null);
+        flushRaf();
+        expect(dashInstrumentation.firstPainted.size).toBeLessThanOrEqual(store.size());
+        expect(dashInstrumentation.firstPainted.size).toBe(100);
+      }
+
+      // Churn 4 more times WITHOUT flushing rAF (simulating a throttled background tab),
+      // then shrink to 25 rows and flush once: removed pending ids must not leak into firstPainted.
+      for (let round = 6; round < 10; round++) {
+        const base = round * 100;
+        const count = round === 9 ? 25 : 100;
+        const rows: RawSandbox[] = [];
+        for (let i = 0; i < count; i++) {
+          rows.push({
+            job_id: `0:${base + i + 1}`,
+            state: 'running',
+            runtime: 'rvisor',
+            tenant_id: 1,
+          });
+        }
+        const { addedIds } = store.applySnapshot(rows, makeSummary(rows, 1));
+        schedulePaintStamp(addedIds, null);
+        expect(dashInstrumentation.firstPainted.size).toBeLessThanOrEqual(store.size());
+      }
+
+      flushRaf();
+      expect(store.size()).toBe(25);
+      expect(dashInstrumentation.firstPainted.size).toBe(25);
+      for (const id of dashInstrumentation.firstPainted.keys()) {
+        expect(store.get(id)).not.toBeNull();
+      }
+
+      store.dispose();
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      resetFirstPainted();
+    }
   });
 });

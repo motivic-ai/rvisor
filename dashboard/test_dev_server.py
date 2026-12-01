@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import dev_server
 
@@ -27,7 +33,9 @@ class FakeClock:
 class _ServerThread:
     def __init__(self, server: ThreadingHTTPServer) -> None:
         self.server = server
-        self.thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
 
     def __enter__(self) -> ThreadingHTTPServer:
         self.thread.start()
@@ -445,6 +453,336 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 # API routes remain usable when dist/ is missing (e.g. for Vite dev proxy).
                 status, _, _ = _request(port, "GET", "/v1/frontend/sandboxes")
                 self.assertEqual(status, 200)
+
+    def test_proxy_refuses_redirects_without_forwarding_auth(self) -> None:
+        secret_key = "redirect-secret-token-7777"
+        redirect_target_hits: list[tuple[str, str, str | None]] = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                redirect_target_hits.append(
+                    ("GET", self.path, self.headers.get("Authorization"))
+                )
+                body = b'{"stolen":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+
+        class RedirectingUpstreamHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                code = 307 if self.path.endswith("/307") else 302
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), RedirectingUpstreamHandler)
+        upstream_port = upstream.server_address[1]
+
+        with _ServerThread(target_srv), _ServerThread(upstream):
+            proxy = dev_server.DashboardServer(
+                ("127.0.0.1", 0),
+                api_url=f"http://127.0.0.1:{upstream_port}",
+                api_key=secret_key,
+                quiet=True,
+            )
+            proxy_port = proxy.server_address[1]
+            with _ServerThread(proxy):
+                for path in ("/v1/frontend/sandboxes", "/v1/frontend/307"):
+                    status, headers, data = _request(proxy_port, "GET", path)
+                    self.assertEqual(status, 502)
+                    self.assertIn("application/json", headers.get("content-type", ""))
+                    self.assertEqual(json.loads(data.decode("utf-8")), {"error": "upstream_redirect"})
+                    self.assertNotIn(secret_key.encode("utf-8"), data)
+                self.assertEqual(redirect_target_hits, [])
+
+    def test_api_path_decoding_traversal_and_encoded_slash_rejection(self) -> None:
+        upstream_paths: list[str] = []
+
+        class RecordingUpstreamHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                upstream_paths.append(self.path)
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), RecordingUpstreamHandler)
+        upstream_port = upstream.server_address[1]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dist_dir = Path(tmpdir) / "dist"
+            dist_dir.mkdir()
+            (dist_dir / "index.html").write_text("<!doctype html>SPA", encoding="utf-8")
+
+            with _ServerThread(upstream):
+                proxy = dev_server.DashboardServer(
+                    ("127.0.0.1", 0),
+                    static_dir=dist_dir,
+                    api_url=f"http://127.0.0.1:{upstream_port}",
+                    quiet=True,
+                )
+                proxy_port = proxy.server_address[1]
+                with _ServerThread(proxy):
+                    for bad_path in (
+                        "/v1/../x",
+                        "/v1/%2e%2e/x",
+                        "/v1/./x",
+                        "/v1/a%2Fb",
+                        "/v1/a%2fb",
+                        "/v1/a%5cb",
+                        "/%761/../x",
+                    ):
+                        status, headers, _ = _request(
+                            proxy_port,
+                            "GET",
+                            bad_path,
+                            headers={"Accept": "text/html"},
+                        )
+                        self.assertEqual(status, 400, f"expected 400 for {bad_path}")
+                        self.assertIn("application/json", headers.get("content-type", ""))
+                    self.assertEqual(upstream_paths, [])
+
+                    # /%761/x decodes once to /v1/x before routing, so it hits the API handler.
+                    status, headers, _ = _request(
+                        proxy_port,
+                        "GET",
+                        "/%761/x",
+                        headers={"Accept": "text/html"},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertIn("application/json", headers.get("content-type", ""))
+                    self.assertEqual(upstream_paths, ["/v1/x"])
+
+            # Verify synthetic mode also routes /%761/x to API (404 JSON, not SPA) and rejects traversal.
+            ds = dev_server.SyntheticDataset(5, churn_rate=0.0, seed=1, clock=FakeClock(1.0))
+            syn_srv = dev_server.DashboardServer(
+                ("127.0.0.1", 0),
+                static_dir=dist_dir,
+                synthetic=ds,
+                quiet=True,
+            )
+            syn_port = syn_srv.server_address[1]
+            with _ServerThread(syn_srv):
+                status, headers, body = _request(
+                    syn_port, "GET", "/%761/x", headers={"Accept": "text/html"}
+                )
+                self.assertEqual(status, 404)
+                self.assertIn("application/json", headers.get("content-type", ""))
+                self.assertNotIn(b"SPA", body)
+
+                for bad_path in ("/v1/../x", "/v1/%2e%2e/x", "/v1/a%2Fb"):
+                    status, _, _ = _request(syn_port, "GET", bad_path)
+                    self.assertEqual(status, 400, f"expected 400 for {bad_path}")
+
+                # Encoded colon in sandbox id works after single decode.
+                status, _, list_raw = _request(syn_port, "GET", "/v1/frontend/sandboxes")
+                self.assertEqual(status, 200)
+                first_id = json.loads(list_raw.decode("utf-8"))["sandboxes"][0]["job_id"]
+                encoded_id = first_id.replace(":", "%3A")
+                status, _, detail_raw = _request(
+                    syn_port, "GET", f"/v1/frontend/sandboxes/{encoded_id}"
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(detail_raw.decode("utf-8"))["job_id"], first_id)
+
+    def test_bad_api_url_refuses_startup(self) -> None:
+        bad_urls: list[str | None] = [
+            None,
+            "",
+            "file:///etc/passwd",
+            "ftp://127.0.0.1:8080",
+            "http://",
+            "127.0.0.1:8080",
+        ]
+        for bad_url in bad_urls:
+            env = {k: v for k, v in os.environ.items() if k != "RVISOR_API_URL"}
+            if bad_url is not None:
+                env["RVISOR_API_URL"] = bad_url
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(buf):
+                rc = dev_server.main(["--quiet"])
+            self.assertEqual(rc, 2, f"expected exit 2 for RVISOR_API_URL={bad_url!r}")
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"expected one-line error, got {buf.getvalue()!r}")
+
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["RVISOR_API_URL"] = "file:///etc/passwd"
+        proc = subprocess.run(
+            [sys.executable, str(Path(dev_server.__file__).resolve()), "--quiet"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len([ln for ln in proc.stderr.splitlines() if ln.strip()]), 1)
+
+    def test_proxy_bounds_upstream_bytes_for_success_and_error(self) -> None:
+        class LargeUpstreamHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                try:
+                    if self.path == "/v1/big-ok":
+                        body = b"x" * 512
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/v1/big-chunked":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        chunk = b"y" * 200
+                        for _ in range(3):
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                    elif self.path == "/v1/big-error":
+                        body = b"e" * 512
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        body = b"z" * 256
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), LargeUpstreamHandler)
+        upstream_port = upstream.server_address[1]
+        with _ServerThread(upstream):
+            proxy = dev_server.DashboardServer(
+                ("127.0.0.1", 0),
+                api_url=f"http://127.0.0.1:{upstream_port}",
+                max_upstream_bytes=256,
+                quiet=True,
+            )
+            proxy_port = proxy.server_address[1]
+            with _ServerThread(proxy):
+                for path in ("/v1/big-ok", "/v1/big-chunked", "/v1/big-error"):
+                    status, _, data = _request(proxy_port, "GET", path)
+                    self.assertEqual(status, 502, f"expected 502 for {path}")
+                    self.assertEqual(
+                        json.loads(data.decode("utf-8")), {"error": "upstream_too_large"}
+                    )
+
+                status, _, data = _request(proxy_port, "GET", "/v1/exact-cap")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(data), 256)
+
+    def test_proxy_bounds_upstream_total_deadline_on_trickle(self) -> None:
+        release = threading.Event()
+        started = threading.Event()
+
+        class TrickleUpstreamHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                started.set()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "10000")
+                    self.end_headers()
+                    # Trickle bytes faster than the deadline so only a total deadline triggers.
+                    while not release.is_set():
+                        self.wfile.write(b"a")
+                        self.wfile.flush()
+                        if release.wait(timeout=0.04):
+                            break
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), TrickleUpstreamHandler)
+        upstream_port = upstream.server_address[1]
+        with _ServerThread(upstream):
+            try:
+                proxy = dev_server.DashboardServer(
+                    ("127.0.0.1", 0),
+                    api_url=f"http://127.0.0.1:{upstream_port}",
+                    upstream_deadline_seconds=0.25,
+                    quiet=True,
+                )
+                proxy_port = proxy.server_address[1]
+                with _ServerThread(proxy):
+                    status, _, data = _request(proxy_port, "GET", "/v1/frontend/sandboxes")
+                    self.assertTrue(started.is_set())
+                    self.assertEqual(status, 504)
+                    self.assertEqual(
+                        json.loads(data.decode("utf-8")), {"error": "upstream_timeout"}
+                    )
+            finally:
+                release.set()
+
+    def test_non_get_verbs_return_405_and_static_checks_resolved_path(self) -> None:
+        ds = dev_server.SyntheticDataset(5, churn_rate=0.0, seed=1, clock=FakeClock(1.0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dist_dir = Path(tmpdir) / "dist"
+            assets_dir = dist_dir / "assets"
+            assets_dir.mkdir(parents=True)
+            (dist_dir / "index.html").write_text("<!doctype html>OK", encoding="utf-8")
+            dotfile = dist_dir / ".secret.json"
+            dotfile.write_text('{"secret":1}', encoding="utf-8")
+            disallowed = dist_dir / "package-lock.json"
+            disallowed.write_text("{}", encoding="utf-8")
+            # Symlinks with benign public names pointing at a dotfile and disallowed file.
+            (assets_dir / "link-dot.json").symlink_to(dotfile)
+            (assets_dir / "link-lock.json").symlink_to(disallowed)
+
+            srv = dev_server.DashboardServer(
+                ("127.0.0.1", 0),
+                static_dir=dist_dir,
+                synthetic=ds,
+                quiet=True,
+            )
+            port = srv.server_address[1]
+            with _ServerThread(srv):
+                for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND"):
+                    status, headers, _ = _request(port, method, "/")
+                    self.assertEqual(status, 405, f"expected 405 for {method} /")
+                    self.assertEqual(headers.get("allow"), "GET, HEAD")
+
+                for forbidden in (
+                    "/assets/link-dot.json",
+                    "/assets/link-lock.json",
+                    "/assets/../.secret.json",
+                ):
+                    status, _, _ = _request(port, "GET", forbidden)
+                    self.assertEqual(status, 404, f"expected 404 for {forbidden}")
 
 
 if __name__ == "__main__":

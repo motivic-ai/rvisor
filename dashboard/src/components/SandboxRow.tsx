@@ -2,6 +2,10 @@ import { memo } from 'react';
 import { incrementRowRenders } from '../metrics';
 import type { SandboxRecord } from '../store';
 
+export function sandboxRowElementId(jobId: string): string {
+  return `sandbox-row-${encodeURIComponent(jobId)}`;
+}
+
 export interface SandboxRowProps {
   item: SandboxRecord;
   rowIndex: number;
@@ -32,6 +36,7 @@ export const SandboxRow = memo(function SandboxRow({
 
   return (
     <div
+      id={sandboxRowElementId(item.job_id)}
       className={rowClass}
       role="row"
       aria-rowindex={rowIndex + 2}

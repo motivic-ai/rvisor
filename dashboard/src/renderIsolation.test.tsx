@@ -1,7 +1,8 @@
-import { act, useSyncExternalStore } from 'react';
+import { act, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SandboxGrid } from './components/SandboxGrid';
+import { sandboxRowElementId } from './components/SandboxRow';
 import { dashInstrumentation, resetRowRenderCount } from './metrics';
 import { SandboxStore } from './store';
 import type { RawSandbox } from './types';
@@ -154,6 +155,62 @@ describe('SandboxRow memoization and virtualization', () => {
       root.render(<GridHarness store={store} selectedId="0:4" />);
     });
     expect(dashInstrumentation.renders - rendersBeforeMove).toBe(2);
+
+    store.dispose();
+  });
+
+  it('sets aria-activedescendant to the active rendered row on arrow-key navigation', async () => {
+    const store = new SandboxStore();
+    const rows = makeRows(500);
+    store.applySnapshot(rows, {
+      total: rows.length,
+      pending: 0,
+      placed: 0,
+      running: rows.length,
+      exited: 0,
+      shard_count: 1,
+    });
+
+    function InteractiveHarness() {
+      const snap = useSyncExternalStore(store.subscribe, store.getSnapshot);
+      const [selectedId, setSelectedId] = useState<string | null>(null);
+      return (
+        <SandboxGrid
+          items={snap.visibleItems}
+          flashingIds={snap.flashingIds}
+          selectedId={selectedId}
+          sort="id:asc"
+          scrollToSelectedSeq={0}
+          onSelect={setSelectedId}
+          onToggleSort={() => {}}
+        />
+      );
+    }
+
+    await act(async () => {
+      root.render(<InteractiveHarness />);
+    });
+
+    const viewport = container.querySelector<HTMLDivElement>('#vgrid-viewport')!;
+    expect(viewport.getAttribute('aria-activedescendant')).toBeNull();
+
+    await act(async () => {
+      viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:1'));
+    expect(document.getElementById(sandboxRowElementId('0:1'))?.dataset.jobId).toBe('0:1');
+
+    await act(async () => {
+      viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:2'));
+    expect(document.getElementById(sandboxRowElementId('0:2'))?.dataset.jobId).toBe('0:2');
+
+    await act(async () => {
+      viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(viewport.getAttribute('aria-activedescendant')).toBe(sandboxRowElementId('0:500'));
+    expect(document.getElementById(sandboxRowElementId('0:500'))?.dataset.jobId).toBe('0:500');
 
     store.dispose();
   });

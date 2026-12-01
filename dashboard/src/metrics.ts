@@ -55,7 +55,7 @@ const polls: PollRecord[] = [];
 const events: PerfEntryRecord[] = [];
 const longTasks: PerfEntryRecord[] = [];
 
-let pendingFirstPaintIds: string[] = [];
+const pendingFirstPaintIds = new Set<string>();
 let pendingPollRecords: PollRecord[] = [];
 let paintRafScheduled = false;
 
@@ -69,13 +69,19 @@ function flushPaintFrame(): void {
     pollBatch[i].painted = ts;
   }
 
-  const idBatch = pendingFirstPaintIds;
-  pendingFirstPaintIds = [];
-  for (let i = 0; i < idBatch.length; i++) {
-    const id = idBatch[i];
+  for (const id of pendingFirstPaintIds) {
     if (!firstPainted.has(id)) {
       firstPainted.set(id, ts);
     }
+  }
+  pendingFirstPaintIds.clear();
+}
+
+export function prunePaintedIds(removedIds: readonly string[]): void {
+  for (let i = 0; i < removedIds.length; i++) {
+    const id = removedIds[i];
+    firstPainted.delete(id);
+    pendingFirstPaintIds.delete(id);
   }
 }
 
@@ -88,10 +94,13 @@ export function schedulePaintStamp(
   }
   if (newIds && newIds.length > 0) {
     for (let i = 0; i < newIds.length; i++) {
-      pendingFirstPaintIds.push(newIds[i]);
+      const id = newIds[i];
+      if (!firstPainted.has(id)) {
+        pendingFirstPaintIds.add(id);
+      }
     }
   }
-  if (!paintRafScheduled && (pendingPollRecords.length > 0 || pendingFirstPaintIds.length > 0)) {
+  if (!paintRafScheduled && (pendingPollRecords.length > 0 || pendingFirstPaintIds.size > 0)) {
     paintRafScheduled = true;
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(flushPaintFrame);
@@ -138,12 +147,13 @@ export function incrementRowRenders(): void {
   rowRenderCount += 1;
 }
 
-export function getRowRenderCount(): number {
-  return rowRenderCount;
-}
-
 export function resetRowRenderCount(): void {
   rowRenderCount = 0;
+}
+
+export function resetFirstPainted(): void {
+  firstPainted.clear();
+  pendingFirstPaintIds.clear();
 }
 
 function initObservers(): void {

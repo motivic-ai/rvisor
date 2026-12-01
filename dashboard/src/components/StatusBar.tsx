@@ -51,8 +51,9 @@ export class StatusStore {
     this.emit();
   }
 
-  setError(httpStatus: number, lastGoodReadMs: number): void {
-    const codeText = httpStatus > 0 ? `HTTP ${httpStatus}` : 'Network error';
+  setError(httpStatus: number, lastGoodReadMs: number, detail?: string): void {
+    const base = httpStatus > 0 ? `HTTP ${httpStatus}` : 'Network error';
+    const codeText = detail ? `${base} (${detail})` : base;
     const lastText = fmtUtcClock(lastGoodReadMs);
     this.snapshot = {
       text: `${codeText} — last good read ${lastText} (showing cached data)`,

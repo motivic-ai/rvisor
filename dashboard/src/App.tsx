@@ -42,6 +42,7 @@ const textDecoder = new TextDecoder();
 
 interface FetchBytesResult {
   ok: boolean;
+  aborted: boolean;
   status: number;
   bytes: number;
   sent: number;
@@ -49,18 +50,51 @@ interface FetchBytesResult {
   buf: ArrayBuffer | null;
 }
 
-async function fetchJsonWithBytes(url: string): Promise<FetchBytesResult> {
+function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError';
+}
+
+function parseJsonObject(buf: ArrayBuffer): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(textDecoder.decode(buf));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJsonWithBytes(url: string, signal: AbortSignal): Promise<FetchBytesResult> {
   const sent = epochNow();
   try {
     const resp = await fetch(url, {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
+      signal,
     });
     const buf = await resp.arrayBuffer();
     const received = epochNow();
-    return { ok: resp.ok, status: resp.status, bytes: buf.byteLength, sent, received, buf };
-  } catch {
-    return { ok: false, status: 0, bytes: 0, sent, received: epochNow(), buf: null };
+    return {
+      ok: resp.ok,
+      aborted: false,
+      status: resp.status,
+      bytes: buf.byteLength,
+      sent,
+      received,
+      buf,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      aborted: signal.aborted || isAbortError(err),
+      status: 0,
+      bytes: 0,
+      sent,
+      received: epochNow(),
+      buf: null,
+    };
   }
 }
 
@@ -109,12 +143,25 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
   pausedRef.current = paused;
 
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pollInFlightRef = useRef<boolean>(false);
-  const pollQueuedRef = useRef<boolean>(false);
+  const pollGenRef = useRef<number>(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const lastGoodReadMsRef = useRef<number>(0);
   const detailFetchSeqRef = useRef<number>(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
   const lastDetailIdRef = useRef<string | null>(null);
   const unmountedRef = useRef<boolean>(false);
+
+  const cancelActivePoll = useCallback(() => {
+    pollGenRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (pollAbortRef.current !== null) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+  }, []);
 
   // Bind store total accessor to window.__dash.
   useEffect(() => {
@@ -137,28 +184,31 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
 
   const fetchSandboxDetail = useCallback(async (jobId: string) => {
     const seq = ++detailFetchSeqRef.current;
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
     if (lastDetailIdRef.current !== jobId) {
       lastDetailIdRef.current = jobId;
       setDetail(null);
       setDetailMessage('Loading sandbox detail…');
     }
 
-    // Literal `<shard>:<sequence>` path segment; guard against path separators.
-    if (jobId.includes('/') || jobId.includes('..')) {
-      setDetail(null);
-      setDetailMessage('Invalid sandbox id.');
-      return;
-    }
+    const isStale = () =>
+      unmountedRef.current ||
+      controller.signal.aborted ||
+      seq !== detailFetchSeqRef.current ||
+      urlStateRef.current.id !== jobId;
 
     try {
-      const resp = await fetch(`/v1/frontend/sandboxes/${jobId}`, {
+      const resp = await fetch(`/v1/frontend/sandboxes/${encodeURIComponent(jobId)}`, {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
+        signal: controller.signal,
       });
+      if (isStale()) return;
       const text = await resp.text();
-      if (unmountedRef.current || seq !== detailFetchSeqRef.current || urlStateRef.current.id !== jobId) {
-        return;
-      }
+      if (isStale()) return;
 
       if (!resp.ok) {
         let msg = `HTTP ${resp.status}`;
@@ -176,12 +226,16 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
       const data = JSON.parse(text) as SandboxDetail;
       setDetailMessage(null);
       setDetail(data);
-    } catch {
-      if (unmountedRef.current || seq !== detailFetchSeqRef.current || urlStateRef.current.id !== jobId) {
+    } catch (err) {
+      if (isStale() || isAbortError(err)) {
         return;
       }
       setDetail(null);
       setDetailMessage('Failed to load sandbox detail.');
+    } finally {
+      if (detailAbortRef.current === controller) {
+        detailAbortRef.current = null;
+      }
     }
   }, []);
 
@@ -201,32 +255,42 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
 
   const pollOnce = useCallback(async () => {
     if (unmountedRef.current) return;
-    if (pollInFlightRef.current) {
-      pollQueuedRef.current = true;
-      return;
-    }
-    pollInFlightRef.current = true;
+    cancelActivePoll();
+    const myGen = pollGenRef.current;
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    const isCurrent = () =>
+      !unmountedRef.current && myGen === pollGenRef.current && !controller.signal.aborted;
     const view = urlStateRef.current.view;
+
+    const recordErrorPoll = (res: FetchBytesResult, detailText?: string) => {
+      const applied = epochNow();
+      const rec = recordPoll({
+        sent: res.sent,
+        received: res.received,
+        applied,
+        bytes: res.bytes,
+        status: res.status,
+      });
+      schedulePaintStamp(null, rec);
+      statusStore.setError(res.status, lastGoodReadMsRef.current, detailText);
+    };
 
     try {
       if (view === 'sandboxes') {
-        const res = await fetchJsonWithBytes('/v1/frontend/sandboxes');
-        if (unmountedRef.current) return;
+        const res = await fetchJsonWithBytes('/v1/frontend/sandboxes', controller.signal);
+        if (!isCurrent() || res.aborted) return;
         if (!res.ok || !res.buf) {
-          const applied = epochNow();
-          const rec = recordPoll({
-            sent: res.sent,
-            received: res.received,
-            applied,
-            bytes: res.bytes,
-            status: res.status,
-          });
-          schedulePaintStamp(null, rec);
-          statusStore.setError(res.status, lastGoodReadMsRef.current);
+          recordErrorPoll(res);
           return;
         }
 
-        const data = JSON.parse(textDecoder.decode(res.buf)) as SandboxesResponse;
+        const parsedObj = parseJsonObject(res.buf);
+        if (!parsedObj || !Array.isArray(parsedObj.sandboxes)) {
+          recordErrorPoll(res, 'invalid JSON');
+          return;
+        }
+        const data = parsedObj as unknown as SandboxesResponse;
         const { addedIds } = store.applySnapshot(data.sandboxes, data.summary);
         const applied = epochNow();
         lastGoodReadMsRef.current = Date.now();
@@ -243,11 +307,15 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
         const totalCount = store.size();
         const readMs = lastGoodReadMsRef.current;
         const updateStatus = () => {
-          if (unmountedRef.current || urlStateRef.current.view !== 'sandboxes') return;
-          statusStore.setOk(
-            `Live · last read ${fmtUtcClock(readMs)}`,
-            `${fmtNum(totalCount)} sandboxes · ${fmtNum(dashInstrumentation.rows())} DOM rows`,
-          );
+          if (!isCurrent() || urlStateRef.current.view !== 'sandboxes') return;
+          if (pausedRef.current) {
+            statusStore.setPaused(readMs);
+          } else {
+            statusStore.setOk(
+              `Live · last read ${fmtUtcClock(readMs)}`,
+              `${fmtNum(totalCount)} sandboxes · ${fmtNum(dashInstrumentation.rows())} DOM rows`,
+            );
+          }
         };
         updateStatus();
         if (typeof requestAnimationFrame === 'function') {
@@ -259,8 +327,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           void fetchSandboxDetail(activeId);
         }
       } else if (view === 'workers') {
-        const res = await fetchJsonWithBytes('/v1/frontend/workers');
-        if (unmountedRef.current) return;
+        const res = await fetchJsonWithBytes('/v1/frontend/workers', controller.signal);
+        if (!isCurrent() || res.aborted) return;
         if (res.status === 403) {
           setWorkersForbidden(true);
           setWorkersData(null);
@@ -277,20 +345,16 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           return;
         }
         if (!res.ok || !res.buf) {
-          const applied = epochNow();
-          const rec = recordPoll({
-            sent: res.sent,
-            received: res.received,
-            applied,
-            bytes: res.bytes,
-            status: res.status,
-          });
-          schedulePaintStamp(null, rec);
-          statusStore.setError(res.status, lastGoodReadMsRef.current);
+          recordErrorPoll(res);
           return;
         }
 
-        const parsed = JSON.parse(textDecoder.decode(res.buf)) as WorkersResponse;
+        const parsedObj = parseJsonObject(res.buf);
+        if (!parsedObj || !Array.isArray(parsedObj.workers)) {
+          recordErrorPoll(res, 'invalid JSON');
+          return;
+        }
+        const parsed = parsedObj as unknown as WorkersResponse;
         setWorkersForbidden(false);
         setWorkersData(parsed);
         lastGoodReadMsRef.current = Date.now();
@@ -303,28 +367,28 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           status: res.status,
         });
         schedulePaintStamp(null, rec);
-        statusStore.setOk(
-          `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
-          `${fmtNum(parsed.workers?.length || 0)} workers`,
-        );
+        if (pausedRef.current) {
+          statusStore.setPaused(lastGoodReadMsRef.current);
+        } else {
+          statusStore.setOk(
+            `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
+            `${fmtNum(parsed.workers.length)} workers`,
+          );
+        }
       } else if (view === 'quotas') {
-        const res = await fetchJsonWithBytes('/v1/frontend/quotas');
-        if (unmountedRef.current) return;
+        const res = await fetchJsonWithBytes('/v1/frontend/quotas', controller.signal);
+        if (!isCurrent() || res.aborted) return;
         if (!res.ok || !res.buf) {
-          const applied = epochNow();
-          const rec = recordPoll({
-            sent: res.sent,
-            received: res.received,
-            applied,
-            bytes: res.bytes,
-            status: res.status,
-          });
-          schedulePaintStamp(null, rec);
-          statusStore.setError(res.status, lastGoodReadMsRef.current);
+          recordErrorPoll(res);
           return;
         }
 
-        const parsed = JSON.parse(textDecoder.decode(res.buf)) as QuotasResponse;
+        const parsedObj = parseJsonObject(res.buf);
+        if (!parsedObj || !Array.isArray(parsedObj.quotas)) {
+          recordErrorPoll(res, 'invalid JSON');
+          return;
+        }
+        const parsed = parsedObj as unknown as QuotasResponse;
         setQuotasData(parsed);
         lastGoodReadMsRef.current = Date.now();
         const applied = epochNow();
@@ -336,23 +400,24 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           status: res.status,
         });
         schedulePaintStamp(null, rec);
-        statusStore.setOk(
-          `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
-          `${fmtNum(parsed.quotas?.length || 0)} tenants`,
-        );
-      }
-    } finally {
-      pollInFlightRef.current = false;
-      if (!unmountedRef.current) {
-        if (pollQueuedRef.current) {
-          pollQueuedRef.current = false;
-          void pollOnceRef.current();
+        if (pausedRef.current) {
+          statusStore.setPaused(lastGoodReadMsRef.current);
         } else {
-          scheduleNextPoll();
+          statusStore.setOk(
+            `Live · last read ${fmtUtcClock(lastGoodReadMsRef.current)}`,
+            `${fmtNum(parsed.quotas.length)} tenants`,
+          );
         }
       }
+    } finally {
+      if (pollAbortRef.current === controller) {
+        pollAbortRef.current = null;
+      }
+      if (isCurrent()) {
+        scheduleNextPoll();
+      }
     }
-  }, [store, statusStore, fetchSandboxDetail, scheduleNextPoll]);
+  }, [cancelActivePoll, store, statusStore, fetchSandboxDetail, scheduleNextPoll]);
 
   pollOnceRef.current = pollOnce;
 
@@ -367,12 +432,11 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
     }
     return () => {
       unmountedRef.current = true;
-      if (pollTimerRef.current !== null) {
-        clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      cancelActivePoll();
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
     };
-  }, [autoPoll, fetchSandboxDetail, pollOnce]);
+  }, [autoPoll, cancelActivePoll, fetchSandboxDetail, pollOnce]);
 
   // Browser back/forward navigation via popstate.
   useEffect(() => {
@@ -392,16 +456,21 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
           }
         } else {
           lastDetailIdRef.current = null;
+          detailAbortRef.current?.abort();
+          detailAbortRef.current = null;
         }
       }
-      if (next.view !== prevView && autoPoll) {
-        void pollOnce();
+      if (next.view !== prevView) {
+        cancelActivePoll();
+        if (autoPoll && !pausedRef.current) {
+          void pollOnce();
+        }
       }
     };
 
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [autoPoll, fetchSandboxDetail, pollOnce]);
+  }, [autoPoll, cancelActivePoll, fetchSandboxDetail, pollOnce]);
 
   const commitUrlState = useCallback(
     (next: DashboardUrlState, options: { replace?: boolean } = {}) => {
@@ -417,11 +486,12 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
       if (urlStateRef.current.view === nextView) return;
       const next: DashboardUrlState = { ...urlStateRef.current, view: nextView };
       commitUrlState(next, { replace: false });
-      if (autoPoll) {
+      cancelActivePoll();
+      if (autoPoll && !pausedRef.current) {
         void pollOnce();
       }
     },
-    [autoPoll, commitUrlState, pollOnce],
+    [autoPoll, cancelActivePoll, commitUrlState, pollOnce],
   );
 
   const handleChangePollInterval = useCallback(
@@ -438,15 +508,12 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
     pausedRef.current = nextPaused;
     setPaused(nextPaused);
     if (nextPaused) {
-      if (pollTimerRef.current !== null) {
-        clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+      cancelActivePoll();
       statusStore.setPaused(lastGoodReadMsRef.current);
     } else if (autoPoll) {
       void pollOnce();
     }
-  }, [autoPoll, pollOnce, statusStore]);
+  }, [autoPoll, cancelActivePoll, pollOnce, statusStore]);
 
   const handleRefresh = useCallback(() => {
     void pollOnce();
@@ -506,6 +573,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
 
   const handleCloseDetail = useCallback(() => {
     lastDetailIdRef.current = null;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
     const next: DashboardUrlState = { ...urlStateRef.current, id: null };
     commitUrlState(next, { replace: false });
   }, [commitUrlState]);

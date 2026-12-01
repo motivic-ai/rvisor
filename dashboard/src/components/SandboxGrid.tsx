@@ -9,7 +9,7 @@ import {
 import { bindViewAccessors, type VisibleRange } from '../metrics';
 import type { SandboxRecord } from '../store';
 import type { SortSpec } from '../types';
-import { SandboxRow } from './SandboxRow';
+import { SandboxRow, sandboxRowElementId } from './SandboxRow';
 
 export const ROW_HEIGHT = 28;
 const OVERSCAN = 10;
@@ -108,11 +108,15 @@ export function SandboxGrid({
     const bottom = top + ROW_HEIGHT;
     const viewTop = vp.scrollTop;
     const viewBottom = viewTop + viewHeight;
+    const prevTop = viewTop;
 
     if (top < viewTop) {
       vp.scrollTop = top;
     } else if (bottom > viewBottom) {
       vp.scrollTop = Math.max(0, bottom - viewHeight);
+    }
+    if (vp.scrollTop !== prevTop) {
+      vp.dispatchEvent(new Event('scroll'));
     }
   }, []);
 
@@ -202,6 +206,17 @@ export function SandboxGrid({
   const stateAriaSort =
     sortCol === 'state' ? (sortDir === 'desc' ? 'descending' : 'ascending') : 'none';
 
+  let activeDescendantId: string | undefined;
+  if (selectedId !== null) {
+    for (let i = 0; i < virtualItems.length; i++) {
+      const item = items[virtualItems[i].index];
+      if (item && item.job_id === selectedId) {
+        activeDescendantId = sandboxRowElementId(item.job_id);
+        break;
+      }
+    }
+  }
+
   return (
     <div className="inventory-pane">
       <div
@@ -268,6 +283,7 @@ export function SandboxGrid({
           className="vgrid-viewport"
           tabIndex={0}
           aria-label="Sandbox rows"
+          aria-activedescendant={activeDescendantId}
           onKeyDown={handleKeyDown}
         >
           <div

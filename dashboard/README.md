@@ -19,7 +19,7 @@ All package versions in `package.json` are pinned without ranges. React tracks t
 | `@types/react` | `19.3.3` | TypeScript declarations for `react`. |
 | `@types/react-dom` | `19.3.0` | TypeScript declarations for `react-dom`. |
 | `vitest` | `5.1.2` | Single-run unit test runner integrated with Vite (`npm test`). |
-| `jsdom` | `29.1.1` | DOM test environment for Vitest row-memoization tests (latest line compatible with Node 22.13+). |
+| `jsdom` | `29.1.1` | DOM test environment for Vitest component and polling tests (latest line compatible with Node 22.13+). |
 
 ## Read-Only Surface and Authentication
 
@@ -56,7 +56,7 @@ RVISOR_API_KEY_FILE=/path/to/api.key \
 python3 dashboard/dev_server.py
 ```
 
-`RVISOR_API_KEY` is also accepted instead of `RVISOR_API_KEY_FILE`. The server binds `127.0.0.1` on an ephemeral port (`--port 0` by default), prints the listening URL to stdout, serves the built bundle from `dashboard/dist/`, forwards only `GET` and `HEAD` requests under `/v1/*`, rejects all other methods with `405 Method Not Allowed`, and never logs or returns the bearer key.
+`RVISOR_API_KEY` is also accepted instead of `RVISOR_API_KEY_FILE`. Without `--synthetic`, `RVISOR_API_URL` must be an `http://` or `https://` URL with a host (otherwise `dev_server.py` exits with status `2`). The server binds `127.0.0.1` on an ephemeral port (`--port 0` by default), prints the listening URL to stdout, serves the built bundle from `dashboard/dist/`, decodes each request path once before routing, rejects `/v1/` paths containing `.`/`..` segments, backslashes, or encoded slashes with `400`, forwards only `GET` and `HEAD` requests under `/v1/*`, rejects every other HTTP method on all paths with `405 Method Not Allowed`, never follows upstream `3xx` redirects (returning `502 {"error":"upstream_redirect"}`), bounds upstream response reads by `--max-upstream-bytes` (`502 {"error":"upstream_too_large"}`) and `--upstream-deadline-seconds` (`504 {"error":"upstream_timeout"}`), and never logs or returns the bearer key.
 
 ### Synthetic mode (100,000 sandboxes with live churn)
 
@@ -71,6 +71,8 @@ Options:
 - `--seed S` — seed for deterministic initial state and churn (default `1`).
 - `--shards K` — shard count (default `4`).
 - `--host` / `--port` — bind address and port (default `127.0.0.1` and `0`).
+- `--max-upstream-bytes BYTES` — maximum upstream proxy response size in bytes (default `67108864`, 64 MiB).
+- `--upstream-deadline-seconds SECONDS` — total upstream proxy request deadline in seconds (default `30`).
 
 ### Vite dev server with hot reload
 
@@ -122,7 +124,7 @@ Always-on, low-overhead instrumentation is exposed on `window.__dash` for browse
 - `window.__dash.rows()` — number of data row elements currently mounted in the virtualized list DOM.
 - `window.__dash.total()` — total number of sandboxes in the in-memory store.
 - `window.__dash.visibleRange()` — `{ start, end }` index bounds of the currently mounted window in the filtered/sorted list.
-- `window.__dash.firstPainted` — `Map<string, number>` mapping each sandbox `job_id` to epoch milliseconds (`performance.timeOrigin + performance.now()`) of the animation frame after the row model first contained that id.
+- `window.__dash.firstPainted` — `Map<string, number>` mapping each live sandbox `job_id` to epoch milliseconds (`performance.timeOrigin + performance.now()`) of the animation frame after the row model first contained that id. Entries for sandboxes that leave the store are deleted from this map and from the pending animation-frame set, so `firstPainted.size` stays bounded by `total()`.
 - `window.__dash.polls` — array (capped to the last 1,000 entries) of `{ sent, received, applied, painted, bytes, status }` with epoch-millisecond timestamps and raw HTTP response byte counts.
 - `window.__dash.events` — array (capped to the last 5,000 entries) of `{ name, duration, startTime }` collected from `PerformanceObserver` (`type: "event"`, `durationThreshold: 16`) where supported.
 - `window.__dash.longTasks` — array (capped to the last 5,000 entries) of `{ name, duration, startTime }` collected from `PerformanceObserver` (`type: "longtask"`) where supported.
