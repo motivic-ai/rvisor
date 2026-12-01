@@ -380,6 +380,51 @@ class ModalPilot(unittest.TestCase):
         pool = self.serve(scan, future, heartbeat=Mock())
         self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [84, 85])
 
+    def started(self, offers, now="2026-12-01T15:00:00Z"):
+        scans = []
+        def scan(*args):
+            scans.append(1)
+            if len(scans) == 2:
+                raise KeyboardInterrupt
+            return [(dict(self.jobs[0], id=job_id, status="queued", created_at=created_at, merge_queue=merge_queue),
+                     "arm64", self.jobs[0]["labels"][0]) for job_id, created_at, merge_queue in offers], None
+        future = Mock()
+        future.done.return_value = False
+        with patch("time.time", return_value=runners.calendar.timegm(runners.time.strptime(now, "%Y-%m-%dT%H:%M:%SZ"))), \
+             patch("builtins.print") as said:
+            pool = self.serve(scan, future, heartbeat=Mock())
+        return [call.args[4]["id"] for call in pool.submit.call_args_list], [call.args[0] for call in said.call_args_list]
+
+    def test_merge_queue_entries_are_started_before_older_ordinary_jobs_and_oldest_first_among_themselves(self):
+        ids, said = self.started([(81, "2026-12-01T14:40:00Z", False), (82, "2026-12-01T14:55:00Z", True),
+                                  (83, "2026-12-01T14:50:00Z", True), (84, "2026-12-01T14:45:00Z", False)])
+        self.assertEqual(ids, [83, 82])
+        self.assertEqual(said, ["Job 83: merge queue job waited 600 s for a slot", "Job 82: merge queue job waited 300 s for a slot"])
+
+    def test_an_ordinary_job_that_has_waited_thirty_minutes_is_ordered_with_the_merge_queue_entries(self):
+        offers = [(81, "2026-12-01T14:30:00Z", False), (82, "2026-12-01T14:55:00Z", True), (83, "2026-12-01T14:50:00Z", True)]
+        self.assertEqual(self.started(offers)[0], [81, 83])
+        self.assertEqual(self.started(offers, now="2026-12-01T14:59:59Z")[0], [83, 82])  # one second short of the limit
+
+    def test_with_no_merge_queue_entry_waiting_ordinary_jobs_take_the_slots_oldest_first(self):
+        ids, said = self.started([(82, "2026-12-01T14:55:00Z", False), (81, "2026-12-01T14:50:00Z", False)])
+        self.assertEqual(ids, [81, 82])
+        self.assertEqual(said[0], "Job 81: ordinary job waited 600 s for a slot")
+
+    def test_a_job_is_marked_as_a_merge_queue_entry_by_its_run(self):
+        self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
+        def marks():
+            with patch.object(runners, "gh", side_effect=lambda path, **kw: self.routes[path]):
+                return [j["merge_queue"] for j, _, _ in runners.queued("org/repo", 11, 9)[0]]
+        self.assertEqual(marks(), [False])
+        self.run["head_branch"] = "devex/trunk-merge/not-an-entry"
+        self.assertEqual(marks(), [False])
+        self.run["head_branch"] = "trunk-merge/pr-7/0000"
+        self.assertEqual(marks(), [True])
+        self.run.update(event="merge_group", head_branch="gh-readonly-queue/main/pr-7")
+        self.assertEqual(marks(), [True])
+        self.assertNotIn("merge_queue", self.jobs[0])  # the listing kept between scans is not changed
+
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
         beats = []
         def scan(*args):
