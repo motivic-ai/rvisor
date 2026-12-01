@@ -1,12 +1,12 @@
 # Data Swath — Roadmap (Phase 2 & Phase 3 Core Data Plane Complete)
 
 **Owned crates:** `rvisor-lease` (shared), `rvisor-infra-data` (infra), `rvisor-worker-data` (worker), `rvisor-warden-data` (warden). All four carry `#![forbid(unsafe_code)]`. `rvisor-lease` has zero external Rust dependencies beyond workspace crates (`rvisor-protocol`); `rvisor-worker-data` depends on `rustls` and `rustls-pki-types` (plus workspace `rvisor-ring`, `rvisor-lease`, `rvisor-infra-svid`) with zero runtime dependency on `rvisor-infra-data`; `rvisor-warden-data` depends on `mio` (plus workspace `rvisor-ring`, `rvisor-lease`, kernel crates) with zero runtime dependency on `rvisor-infra-data`; `rvisor-infra-data` depends on `crc32c` (unconditional per Decision 11 / PR `#1125`), `rustls`, `rustls-pki-types`, and Unix `signal-hook`.  
-**Related docs on `main` (`3e67bf19`):** `docs/swaths/data.md`, `crates/rvisor-infra-data/WIRE_PROTOCOL.md`, `crates/rvisor-infra-data/MULTIHOST.md`, `crates/rvisor-lease/BENCHMARKS.md`, `crates/rvisor-worker-data/BENCHMARKS.md`, `crates/rvisor-warden-data/BENCHMARKS.md`, `crates/rvisor-infra-data/BENCHMARKS.md`, `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md`.  
+**Related docs on `main` (`97205658`):** `docs/swaths/data.md`, `crates/rvisor-infra-data/WIRE_PROTOCOL.md`, `crates/rvisor-infra-data/MULTIHOST.md`, `crates/rvisor-lease/BENCHMARKS.md`, `crates/rvisor-worker-data/BENCHMARKS.md`, `crates/rvisor-warden-data/BENCHMARKS.md`, `crates/rvisor-infra-data/BENCHMARKS.md`, `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md`.  
 **Host verification note:** Local development runs below were executed on `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 on WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.3`. Real-hardware NVMe and quiet-machine runs were executed on rented AWS EC2 instances by the orchestrator (issues `#255`, `#473`, `#710`, `#972`). `arm64` unit/integration tests (including live stock-Ubuntu Python SDK E2E over `/run/rvisor/data` direct and hybrid `WorkerRelayDataFile` in PRs `#1159` and `#1313`, plus CLI mTLS 1.3 Raft in PR `#1276`) are verified via Blacksmith `Linux (arm64)` CI runners (no local `arm64` benchmarks).
 
 ---
 
-## 1. State on `main` (`3e67bf19`)
+## 1. State on `main` (`97205658`)
 
 ### Core crates, Phase 1, Phase 2 & Phase 3 Data Plane (all merged on `main`)
 - **Swath registration & crate scaffolding (PR #108):** 4 `#![forbid(unsafe_code)]` crates wired into workspace `Cargo.toml` and root `AGENTS.md`.
@@ -26,7 +26,7 @@
   - Multi-region fencing & full end-to-end internal mTLS 1.3: `(JobId, PlacementEpoch)` session/lease fencing + `RegionHealth` blackout/recovery tests (P2.5, PR `#923`); internal mTLS 1.3 (`rustls` + `rvisor-infra-svid` Ed25519 X.509-SVID + single-owner `BufferedConn`, P2.4, PR `#964`, `0.86–0.93×` plaintext on small/pipelined RPCs); **Raft inter-peer mTLS 1.3** via `DataRaftPeerMtlsConfig` (strict `shard == "data"`, zero-downtime `RotatingSvidStore` leaf rotation, PR `#1256` `84cdc548`, closing `#1253`, `0.988×–1.003×` on Raft writes and `0.901×` on lease reads); and **CLI PEM mTLS 1.3 across all 3 transports (`RVDT`, Raft peers, `--remote-region`) + early-registered live `SIGHUP` certificate/trust-bundle hot-rotation** (`DataNodeMtlsConfig`, `DataPeerShardServerVerifier`, `load_svid_from_pem_files`, `--tls-*` flags, PR `#1276` `14e50411`, `tests/cli_raft_mtls.rs`).
   - Durability, WAL & hardware verification: failed WAL sync truncate-or-`OutcomeUnknown` semantics (`#585`), Multi-Raft 1-vs-16 shard benchmark (`#644`), **Phase 2.6 AWS NVMe & quiet-machine hardware runs (issue `#972`, recorded in PR `#1078`)** settling all four engineering Open Decisions (Decisions 9–12 below), and **sole `Patient` WAL committer + unconditional hardware `crc32c` adoption** (`#1125`, `a61aa37c`, `-1,611` net LOC).
 - **Cross-swath integrations merged on `main`:**
-  - `devex`: Python SDK data primitives + `rvisor local up` + `e2e/run_e2e.py --tier data` (PR #144, #168), Python `DrainingError` (PR #570), Python `QueueStatsV2` (`0x0206`) & `file:///run/rvisor/data` character-device transport with `S_ISCHR` auto-default (PR #631), and **`rvisor local up` bridging `rvisor-infra-data` Unix socket into real `rvisor-worker` + `test -c /run/rvisor/data` E2E verification (PR `#1312` `32394fd2`, closing `#1181`)**.
+  - `devex`: Python SDK data primitives + `rvisor local up` + `e2e/run_e2e.py --tier data` (PR #144, #168), Python `DrainingError` (PR #570), Python `QueueStatsV2` (`0x0206`) & `file:///run/rvisor/data` character-device transport with `S_ISCHR` auto-default (PR #631), and **`rvisor local up` bridging `rvisor-infra-data` Unix socket into real `rvisor-worker` + `test -c /run/rvisor/data` E2E verification (PR `#1312` `32394fd2`, closing `#1181`)**, and `rvisor local up --data-relay` with a hardened `DataUnixBridge` (PR `#1335`).
   - `control`: `rvisor-worker --personality data` (PR #182), `JobRuntime::Bare` (PR #327), Raft follow-ups & sound leader leases (PR #434), `PoolAutoscaler` `QueueSignalPoller` reading `QueueStatsV2` (PR #611), `RaftNode::transfer_leadership` (PR #657), Raft heartbeat retry starvation fix (PR #709), Raft §7 chunked `InstallSnapshot` + `Arc<[u8]>` zero-copy snapshots (PR #935), **`rvisor-infra-log::raft` peer mTLS 1.3 hooks (PR `#1225` `f3dde926`)**, **`rvisor-worker` `--data-socket`/`--data-worker-socket`/`--data-namespace-prefix` forwarding to `rvisor-warden` (PR `#1294` `84790b69`, closing `#1180`)**, and canonical `rvisor_infra_svid::pem` loader/reloader (PR `#1314` `a82d3790`).
   - `storage`: atomic `LocalDirStore` conditional delete (PR #572), `rvisor-infra-registry` `DataServiceLiveRootSource` + `--data-addr` GC pinning for spilled data blobs (PR #586), and **SVID mTLS 1.3 wired into `DataServiceLiveRootSource` + CLI (PR `#1299` `aa4fe388`)**.
 
@@ -34,13 +34,22 @@
 
 ## 2. In Flight
 
-**Zero open code PRs** and **zero open `[to:data]` issues** remain (`#596`, `#988`, `#999`, `#1078`, `#1125`, `#1137`, `#1159`, `#1206`, `#1256`, `#1275`, `#1276`, `#1293`, `#1313` are all **merged on `main`**; cross-swath `#1180`, `#1181`, and `#1253` are all **closed**). Only this Markdown-only docs refresh PR (`data-phase3-docs-refresh`) is open.
+Work started from the roadmap scrum (`#1362`, start notice `#1363`). Nothing below is on `main` yet.
+
+- **Relay SVID rotation on the canonical loader** (branch `data/relay-svid-rotation`): `rvisor-worker-data` drops its crate-local PEM loader for `rvisor_infra_svid::pem` and reloads its leaf and trust bundle on `SIGHUP` and on `--tls-reload-interval-ms`. The same consolidation for `rvisor-infra-data` follows as its own pull request.
+- **Comparable primitive workloads and a history checker** (branch `data/primitive-workloads`): one Python workload definition over a thin adapter interface, a checker for loss, duplication and stale fencing tokens, and a three-node leader-kill test. Devex writes the Modal adapter and the open-loop fleet driver against the interface in `#1368`. Cross-worker saturation rows in `BENCHMARKS.md` follow from fleet runs.
+- **One input `Queue` per Function revision** (`#1369`): naming, stats and delete rule proposed to control and devex; no data wire change.
+
+Gated, not started:
+
+- **Per-job data grant.** `DataScope` built from a signed grant issued by control (`rvisor-infra-svid`). Waits on control's daemon mTLS work and an owner-approved claim set; the claim set needs `namespace`.
+- **Paginated `ListObjects`.** `0x0008` returns a whole namespace in one frame. A cursor variant waits on the owner's decision to list data objects in the dashboard inventory.
 
 ---
 
 ## 3. Phase 2 & Phase 3 Roadmap — Complete (and Optional Follow-Ups)
 
-Aligned with `design-notes/{contracts,milestones,README}.md` and hardware findings from issues `#710` and `#972`, **every Phase 2 item and every Phase 3 data-plane integration item is complete on `main`**:
+Following the hardware findings from issues `#710` and `#972`, **every Phase 2 item and every Phase 3 data-plane integration item is complete on `main`**:
 
 ### Phase 2 (Complete)
 - **P2.1 — Existing open-PR backlog drain:** **Complete** (`#412`, `#558`, `#596`, `#632`, `#646`, `#664`, `#670`, `#690` all merged; `#300` closed).
@@ -59,9 +68,9 @@ Aligned with `design-notes/{contracts,milestones,README}.md` and hardware findin
 - **P3.4 — Hybrid local-shm + regional-Raft fallback inside `WorkerRelayDataFile` with `DataScope`, `LeaseGuardian` & live Ubuntu Python SDK E2E:** **Complete** (`#1313` `3e67bf19`).
 - **P3.5 — Real-worker & `rvisor local up` `/run/rvisor/data` plumbing (`#1180` & `#1181`):** **Complete** (control `#1294` `84790b69` + devex `#1312` `32394fd2`).
 
-### Optional Post-Phase 3 Follow-Ups (Non-Blocking)
-1. **Optional consolidation onto canonical `rvisor_infra_svid::pem` (`#1314`) + periodic PEM reload (`--tls-reload-interval-ms`) & worker-relay live SVID hot-rotation:**
-   - `rvisor-infra-data` already supports live `SIGHUP` cert + trust-bundle hot-rotation (`#1276`); deduplicating its PEM loader onto `rvisor_infra_svid::pem` and adding `SIGHUP`/interval hot-rotation to `rvisor-worker-data`'s upstream mTLS client is an optional ergonomics polish.
+### Post-Phase 3 Follow-Ups
+1. **Consolidation onto canonical `rvisor_infra_svid::pem` (`#1314`) + periodic PEM reload (`--tls-reload-interval-ms`) & worker-relay live SVID hot-rotation (in flight, section 2):**
+   - `rvisor-infra-data` already supports live `SIGHUP` cert + trust-bundle hot-rotation (`#1276`); deduplicating its PEM loader onto `rvisor_infra_svid::pem` and adding `SIGHUP`/interval hot-rotation to `rvisor-worker-data`'s upstream mTLS client is in flight.
 2. **Optional post-`#999`/`#1137`/`#1125`/`#1256` AWS NVMe verification run:**
    - Re-run the 4-VM AWS NVMe `RingAppend 1024 B B=64 16c` heavy-write burst to measure peak RSS and tail latency with chunked >32 MiB off-loop async snapshots (`#999` + `#1137`), sole `Patient` + `crc32c` WAL (`#1125`), and full 3-transport mTLS 1.3 (`#1256` + `#1276`) active over real AWS NICs.
 
@@ -122,6 +131,8 @@ Aligned with `design-notes/{contracts,milestones,README}.md` and hardware findin
 
 1. **Product/SDK surface questions (`consistency='regional'|'global'` naming; whether `RWLock` is a permanent SDK commitment):**
    - **Settle by:** Owner confirmation (no engineering blocker).
+2. **Whether data objects (Dict, Queue, Ring, ...) appear in the dashboard inventory:**
+   - **Settle by:** Owner confirmation. A yes starts the cursor-paginated `ListObjects` variant.
 
 ---
 
@@ -154,6 +165,9 @@ Aligned with `design-notes/{contracts,milestones,README}.md` and hardware findin
 
 Open:
 - **The owner (open product questions):** the SDK word for cross-region consistency (`consistency='regional' | 'global'`), and whether `RWLock` stays a top-level SDK commitment.
+- **The owner:** whether data objects appear in the dashboard inventory.
+- **devex (`#1368`):** confirm the workload adapter contract for the parity harness and the Modal adapter.
+- **control, devex (`#1369`):** the Function revision identifier, and who creates and deletes the per-revision input queue.
 
 Answered and closed:
 - **kernel:** issue #300 closed by `[contract][data][kernel]` PR #596 (`c3df7f72`, `GuestFs::add_custom_node` + `--data-socket`) and PR #988 (`9d728ce8`, full M3/M8 + `--data-namespace` + `--data-worker-socket`); platform vDSO in PR #297.
