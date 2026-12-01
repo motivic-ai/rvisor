@@ -1048,6 +1048,12 @@ impl EdgeRouter {
         if ingress_addr.octets()[..6] != self.config.edge_ingress_prefix_48 {
             return None;
         }
+        if raw_packet.len() < 40
+            || (raw_packet[0] >> 4) != 6
+            || raw_packet[24..30] != self.config.data_prefix_48
+        {
+            return None;
+        }
         let Ok(ParsedPacket::Ipv6 { src_ip, dst_ip, .. }) = parse_ip_packet(raw_packet) else {
             return None;
         };
@@ -1069,44 +1075,6 @@ impl EdgeRouter {
             self.metrics.edge_ingress_routed += 1;
         }
         Some(outcome)
-    }
-
-    /// Allocating wrapper around [`Self::route_edge_ingress_packet_fast`].
-    pub fn route_edge_ingress_packet(
-        &mut self,
-        raw_packet: &[u8],
-        now: Instant,
-    ) -> Option<RouteAction> {
-        let mut frame = Vec::new();
-        let outcome = self.route_edge_ingress_packet_fast(raw_packet, now, &mut frame)?;
-        Some(match outcome {
-            FastRouteOutcome::ForwardToWorker {
-                worker_id,
-                worker_addr,
-                job_id,
-                epoch,
-            } => RouteAction::ForwardToWorker {
-                worker_id,
-                worker_addr,
-                job_id,
-                epoch,
-                frame,
-            },
-            FastRouteOutcome::HairpinToRegion {
-                target_region_id,
-                peer_edge_addr,
-                job_id,
-                epoch,
-            } => RouteAction::HairpinToRegion {
-                target_region_id,
-                peer_edge_addr,
-                job_id,
-                epoch,
-                frame,
-            },
-            FastRouteOutcome::Held(key) => RouteAction::Held { key },
-            FastRouteOutcome::Dropped(reason) => RouteAction::Dropped(reason),
-        })
     }
 
     /// Zero-allocation hot path for routing an inbound internet packet into a reusable `out_frame` buffer.
@@ -3679,7 +3647,28 @@ mod tests {
         );
         assert_eq!(router.metrics().edge_ingress_source_drops, 1);
 
-        // 3. Non-data-prefix destination returns None so existing routing handles it.
+        // 3. IPv4 packets, short packets, and IPv6 packets to non-data-prefix destinations
+        // return None so existing routing handles them without a second parse.
+        let v4_pkt = crate::packet::build_ipv4_tcp_packet(
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(203, 0, 113, 10),
+            40000,
+            443,
+            1,
+            0,
+            0x02,
+            &DEFAULT_DATA_PREFIX_48,
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&v4_pkt, now, &mut frame)
+                .is_none()
+        );
+        assert!(
+            router
+                .route_edge_ingress_packet_fast(&pkt[..39], now, &mut frame)
+                .is_none()
+        );
         let external_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
         let ext_pkt = crate::packet::build_ipv6_packet(
             ingress_addr,

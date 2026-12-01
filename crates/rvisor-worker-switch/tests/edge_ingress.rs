@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_worker_switch::{
-    EgressPolicy, EgressUplink, IPPROTO_ICMPV6, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, MAX_EDGE_INGRESS_PEERS, ManualClock, MeshSet,
-    MockUpstreamResolver, MovedPayload, NicFrame, NicFrameFlags, NonceGenerator, RateLimits,
-    SandboxRegistration, Switch, SwitchConfig, TransportMeta, TunnelCrypto, TunnelFlags,
-    TunnelHeader, TunnelMessageType, UdpTunnelTransport, VirtNicFrameHeader, WardenNicHandle,
-    build_ipv4_tcp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_tunnel_datagram,
-    encode_tunnel_datagram, parse_ip_packet, tcp_flags, transport_checksum_v6, verify_tcp_checksum,
+    EgressPolicy, EgressUplink, IPPROTO_ICMPV6, IPPROTO_TCP, ImportedSandboxState,
+    InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, MAX_EDGE_INGRESS_PEERS,
+    ManualClock, MeshSet, MockUpstreamResolver, MovedPayload, NicFrame, NicFrameFlags,
+    NonceGenerator, RateLimits, SandboxRegistration, Switch, SwitchConfig, TransportMeta,
+    TunnelCrypto, TunnelFlags, TunnelHeader, TunnelMessageType, UdpTunnelTransport,
+    VirtNicFrameHeader, WardenNicHandle, build_ipv4_tcp_packet, build_ipv6_tcp_packet,
+    build_ipv6_udp_packet, decode_tunnel_datagram, encode_tunnel_datagram, parse_ip_packet,
+    tcp_flags, transport_checksum_v6, verify_tcp_checksum,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -60,6 +61,31 @@ fn build_ipv6_icmpv6_packet(
     pkt
 }
 
+fn build_ipv6_with_ext_hdr_then_tcp(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    ext_next_hdr: u8,
+    ext_hdr: &[u8; 8],
+    src_port: u16,
+    dst_port: u16,
+    flags: u8,
+) -> Vec<u8> {
+    let tcp_pkt =
+        build_ipv6_tcp_packet(src_ip, dst_ip, src_port, dst_port, 10, 2, flags, 65535, &[]);
+    let tcp_segment = &tcp_pkt[40..];
+    let payload_len = ext_hdr.len() + tcp_segment.len();
+    let mut pkt = Vec::with_capacity(40 + payload_len);
+    pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+    pkt.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    pkt.push(ext_next_hdr);
+    pkt.push(64);
+    pkt.extend_from_slice(&src_ip.octets());
+    pkt.extend_from_slice(&dst_ip.octets());
+    pkt.extend_from_slice(ext_hdr);
+    pkt.extend_from_slice(tcp_segment);
+    pkt
+}
+
 #[derive(Default)]
 struct CountingUplink {
     sent: AtomicU64,
@@ -93,6 +119,11 @@ impl EdgePeer {
         }
     }
 
+    fn send_header(&self, dst: SocketAddr, hdr: TunnelHeader, inner: &[u8]) {
+        let wire = encode_tunnel_datagram(hdr, inner, &self.crypto, &self.nonce_gen).unwrap();
+        self.sock.send_to(&wire, dst).expect("send tunnel datagram");
+    }
+
     fn send_frame(
         &self,
         dst: SocketAddr,
@@ -111,8 +142,7 @@ impl EdgePeer {
             flags,
             inner.len() as u32,
         );
-        let wire = encode_tunnel_datagram(hdr, inner, &self.crypto, &self.nonce_gen).unwrap();
-        self.sock.send_to(&wire, dst).expect("send tunnel datagram");
+        self.send_header(dst, hdr, inner);
     }
 
     fn try_recv(&self) -> Option<(TunnelHeader, Vec<u8>)> {
@@ -381,6 +411,124 @@ fn inbound_edge_ingress_validation_auth_and_delivery() {
 }
 
 #[test]
+fn inbound_edge_ingress_rejects_unexpected_combinations() {
+    let auth_edge = EdgePeer::bind();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sw = spawn_switch(&[auth_edge.addr], clock);
+
+    let job_a = JobId::new(1, 150);
+    let (ip_a, warden_a) = register_sandbox(
+        &sw,
+        job_a,
+        111,
+        PlacementEpoch(3),
+        u64::MAX,
+        RateLimits::UNLIMITED,
+    );
+
+    let e1 = edge_ip(1);
+    let syn_to_a = build_ipv6_tcp_packet(e1, ip_a, 40100, 8080, 1, 0, tcp_flags::SYN, 65535, &[]);
+
+    let make_hdr = |msg_type: TunnelMessageType, src_region_id: u16, flags: TunnelFlags| {
+        let mut hdr = TunnelHeader::data(
+            job_a,
+            111,
+            PlacementEpoch(3),
+            src_region_id,
+            REGION,
+            flags,
+            syn_to_a.len() as u32,
+        );
+        hdr.msg_type = msg_type;
+        hdr
+    };
+
+    let cases: [(&str, TunnelHeader); 6] = [
+        (
+            "EDGE_INGRESS | CONTROL_ENDPOINT",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION,
+                TunnelFlags::EDGE_INGRESS.union(TunnelFlags::CONTROL_ENDPOINT),
+            ),
+        ),
+        (
+            "EDGE_INGRESS | DEDICATED_INGRESS",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION,
+                TunnelFlags::EDGE_INGRESS.union(TunnelFlags::DEDICATED_INGRESS),
+            ),
+        ),
+        (
+            "EDGE_INGRESS | EGRESS_RETURN",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION,
+                TunnelFlags::EDGE_INGRESS.union(TunnelFlags::EGRESS_RETURN),
+            ),
+        ),
+        (
+            "EDGE_INGRESS | HAIRPIN_RETURN",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION,
+                TunnelFlags::EDGE_INGRESS.union(TunnelFlags::HAIRPIN_RETURN),
+            ),
+        ),
+        (
+            "EDGE_INGRESS with HairpinEncap msg_type",
+            make_hdr(
+                TunnelMessageType::HairpinEncap,
+                REGION,
+                TunnelFlags::EDGE_INGRESS,
+            ),
+        ),
+        (
+            "EDGE_INGRESS with foreign src_region_id",
+            make_hdr(
+                TunnelMessageType::Data,
+                REGION + 1,
+                TunnelFlags::EDGE_INGRESS,
+            ),
+        ),
+    ];
+
+    for (idx, (label, hdr)) in cases.into_iter().enumerate() {
+        auth_edge.send_header(sw.local_tunnel_addr(), hdr, &syn_to_a);
+        let expected_drops = (idx + 1) as u64;
+        poll_until(label, &sw, || {
+            sw.stats().edge_ingress_invalid_drops == expected_drops
+        });
+        assert_eq!(
+            sw.stats().crypto_auth_drops,
+            0,
+            "{label}: must be dropped by edge-ingress gate, not crypto decode"
+        );
+        assert_eq!(sw.stats().edge_ingress_delivered, 0, "{label}");
+        assert_eq!(sw.edge_ingress_peer_count(), 0, "{label}");
+        assert!(recv_one(&warden_a).is_none(), "{label}: nothing delivered");
+    }
+
+    // Confirm a clean EDGE_INGRESS frame still delivers to the same sandbox.
+    auth_edge.send_frame(
+        sw.local_tunnel_addr(),
+        job_a,
+        111,
+        PlacementEpoch(3),
+        TunnelFlags::EDGE_INGRESS,
+        &syn_to_a,
+    );
+    let mut delivered = None;
+    poll_until("valid edge ingress frame after rejections", &sw, || {
+        delivered = recv_one(&warden_a);
+        delivered.is_some()
+    });
+    assert_eq!(delivered.unwrap().payload, syn_to_a);
+    assert_eq!(sw.stats().edge_ingress_delivered, 1);
+}
+
+#[test]
 fn replies_bypass_deny_all_and_uplink_and_filter_protocols_and_syn() {
     let edge = EdgePeer::bind();
     let clock = Arc::new(ManualClock::new(1_000));
@@ -583,6 +731,96 @@ fn replies_bypass_deny_all_and_uplink_and_filter_protocols_and_syn() {
     // Nothing went to the uplink and policy never dropped anything.
     assert_eq!(uplink.sent.load(Ordering::Relaxed), 0);
     assert_eq!(sw.stats().egress_policy_drops, 0);
+}
+
+#[test]
+fn replies_with_ipv6_extension_or_fragment_headers_are_dropped() {
+    let edge = EdgePeer::bind();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sw = spawn_switch(&[edge.addr], clock);
+
+    let job = JobId::new(2, 30);
+    let (sb_ip, warden) = register_sandbox(
+        &sw,
+        job,
+        888,
+        PlacementEpoch(1),
+        u64::MAX,
+        RateLimits::UNLIMITED,
+    );
+
+    let e1 = edge_ip(20);
+    let syn = build_ipv6_tcp_packet(e1, sb_ip, 52000, 80, 1, 0, tcp_flags::SYN, 65535, &[]);
+    edge.send_frame(
+        sw.local_tunnel_addr(),
+        job,
+        888,
+        PlacementEpoch(1),
+        TunnelFlags::EDGE_INGRESS,
+        &syn,
+    );
+    poll_until("initial SYN delivered", &sw, || recv_one(&warden).is_some());
+
+    // 1. IPv6 Hop-by-Hop Options (next header 0) followed by TCP ACK -> dropped.
+    const IPPROTO_HOPOPTS: u8 = 0;
+    let hop_by_hop_hdr: [u8; 8] = [IPPROTO_TCP, 0, 1, 4, 0, 0, 0, 0];
+    let hopopts_reply = build_ipv6_with_ext_hdr_then_tcp(
+        sb_ip,
+        e1,
+        IPPROTO_HOPOPTS,
+        &hop_by_hop_hdr,
+        80,
+        52000,
+        tcp_flags::PSH | tcp_flags::ACK,
+    );
+    warden.tx_send(NicFrame::new_ip(hopopts_reply)).unwrap();
+    poll_until("hop-by-hop extension header reply dropped", &sw, || {
+        sw.stats().edge_ingress_reply_proto_drops == 1
+    });
+    assert_eq!(sw.stats().edge_ingress_reply_forwarded, 0);
+    assert!(edge.try_recv().is_none());
+
+    // 2. IPv6 Fragment header (next header 44) followed by TCP ACK -> dropped.
+    const IPPROTO_FRAGMENT: u8 = 44;
+    let frag_hdr: [u8; 8] = [IPPROTO_TCP, 0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+    let frag_reply = build_ipv6_with_ext_hdr_then_tcp(
+        sb_ip,
+        e1,
+        IPPROTO_FRAGMENT,
+        &frag_hdr,
+        80,
+        52000,
+        tcp_flags::PSH | tcp_flags::ACK,
+    );
+    warden.tx_send(NicFrame::new_ip(frag_reply)).unwrap();
+    poll_until("fragment header reply dropped", &sw, || {
+        sw.stats().edge_ingress_reply_proto_drops == 2
+    });
+    assert_eq!(sw.stats().edge_ingress_reply_forwarded, 0);
+    assert!(edge.try_recv().is_none());
+
+    // 3. Plain IPv6 TCP ACK reply on the same flow still forwards normally.
+    let plain_reply = build_ipv6_tcp_packet(
+        sb_ip,
+        e1,
+        80,
+        52000,
+        10,
+        2,
+        tcp_flags::PSH | tcp_flags::ACK,
+        65535,
+        b"ok",
+    );
+    warden
+        .tx_send(NicFrame::new_ip(plain_reply.clone()))
+        .unwrap();
+    let mut got = None;
+    poll_until("plain TCP reply forwarded", &sw, || {
+        got = edge.try_recv();
+        got.is_some()
+    });
+    assert_eq!(got.unwrap().1, plain_reply);
+    assert_eq!(sw.stats().edge_ingress_reply_forwarded, 1);
 }
 
 #[test]

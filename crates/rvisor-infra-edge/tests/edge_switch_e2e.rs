@@ -707,6 +707,17 @@ fn canonical_rvtn_wire_format_bit_for_bit_parity() {
         assert_eq!(EdgeTunnelHeader::decode(&sw_raw).unwrap(), edge_hdr);
     }
 
+    assert_eq!(
+        rvisor_worker_switch::DEFAULT_EDGE_INGRESS_PREFIX,
+        rvisor_infra_edge::router::DEFAULT_EDGE_INGRESS_PREFIX_48,
+        "default edge-ingress /48 prefix must match across switch and edge"
+    );
+    assert_eq!(
+        rvisor_worker_switch::AddressConfig::default().edge_ingress_prefix,
+        EdgeRouterConfig::default().edge_ingress_prefix_48,
+        "default AddressConfig and EdgeRouterConfig edge-ingress prefixes must match"
+    );
+
     // 2. MovedPayload parity (IPv4 and IPv6)
     for addr_str in ["127.0.0.1:41234", "[2001:db8::42]:54321"] {
         let addr: SocketAddr = addr_str.parse().unwrap();

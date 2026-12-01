@@ -2367,7 +2367,13 @@ impl Switch {
                     .edge_ingress_unauthenticated_drops += 1;
                 return;
             }
-            if is_control {
+            if is_control
+                || is_dedicated_ingress
+                || is_egress_return
+                || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
+                || header.msg_type != TunnelMessageType::Data
+                || header.src_region_id != self.config.region_id
+            {
                 self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
                 return;
             }
@@ -2463,7 +2469,7 @@ impl Switch {
                     st.stats.control_endpoint_delivered += 1;
                     RxAction::Handled
                 } else {
-                    let extra_flags = if is_dedicated_ingress && !is_edge_ingress {
+                    let extra_flags = if is_dedicated_ingress {
                         NicFrameFlags::DEDICATED_INGRESS
                     } else {
                         NicFrameFlags::NORMAL
@@ -2502,7 +2508,7 @@ impl Switch {
                 } else if pending.buffered.len() < pending.cap {
                     let frame_flags = if is_control {
                         NicFrameFlags::CONTROL_ENDPOINT
-                    } else if is_dedicated_ingress && !is_edge_ingress {
+                    } else if is_dedicated_ingress {
                         NicFrameFlags::DEDICATED_INGRESS
                     } else {
                         NicFrameFlags::NORMAL
