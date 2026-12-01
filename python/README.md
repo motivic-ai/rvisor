@@ -4,6 +4,23 @@ Zero-dependency Python 3.10+ SDK for the rvisor control plane (`Client`, HTTP/1.
 
 Configure via `RVISOR_API_URL` and `RVISOR_API_KEY` (or `RVISOR_API_KEY_FILE`), or pass `url=` and `api_key=` to `Client`.
 
+## Pause and resume a sandbox
+
+`pause()` stops the sandbox after taking a durable snapshot and returns that snapshot.
+Both resume forms keep the job ID. A retained handle resumes in place and keeps its client.
+
+```python
+from rvisor import Sandbox
+
+sb = Sandbox()
+sb.pause()
+sb.resume()
+
+job_id = sb.id
+sb.pause()
+resumed = Sandbox.resume(job_id)  # Also works in a later process.
+```
+
 ## Function Pools
 
 A function pool holds numbered revisions backed by per-revision queues (`/v1/functions*`, `/v1/internal/functions*`).
