@@ -13,7 +13,7 @@ pub trait Interrupt {
 }
 
 /// Device-specific behaviour plugged into a [`crate::MmioTransport`].
-pub trait VirtioDevice {
+pub trait VirtioDevice: Send {
     /// Virtio device type identifier reported in `DeviceID` (e.g. 2 for block, 3 for console).
     fn device_type(&self) -> u32;
 
