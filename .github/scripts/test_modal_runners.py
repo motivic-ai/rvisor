@@ -1,5 +1,4 @@
 import importlib.util
-import json
 import os
 import tempfile
 from pathlib import Path
@@ -17,6 +16,34 @@ with patch.dict(sys.modules, {"modal": modal}):
 
 
 class ModalPilot(unittest.TestCase):
+    def test_lost_shard_claim_and_delivery_do_not_relaunch_or_terminate_the_jit(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        live, bench, pool = Mock(), Mock(), Mock()
+        lost = modal.exception.TimeoutError("lost acknowledgement")
+        live.offer.return_value = ("1" * 40, b"workflow")
+        live.claim.side_effect = [lost, True]
+        live.deliver.side_effect = [lost, None]
+        future = pool.submit.return_value
+        future.done.return_value = True
+        future.result.return_value = "checked coverage"
+        running = {"status":"in_progress","runner_id":22}
+        api = Mock(side_effect=[running, running, running, {"status":"completed"}, None])
+        config = {"runner":{"id":22}, "encoded_jit_config":"single"}
+        with patch.dict(sys.modules, {"live_shards":live,"shard_bench":bench}), \
+             patch.object(runners,"ThreadPoolExecutor",return_value=pool), \
+             patch.object(runners,"register",return_value=config), patch.object(runners,"gh",api), \
+             patch.object(runners,"vm",return_value=sb), patch.object(runners.modal.Image,"from_id"), patch("time.sleep"):
+            runners.provision("org/repo", None, {"arm64":{"filesystem":"im-fs"}}, self.jobs[0],
+                              "arm64", self.jobs[0]["labels"][0], shards=True)
+        self.assertEqual(live.claim.call_count,2)
+        pool.submit.assert_called_once()
+        self.assertEqual(live.deliver.call_count,2)
+        self.assertEqual(live.deliver.call_args_list[0],live.deliver.call_args_list[1])
+        self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
+        sb.terminate.assert_called_once()
+
     def test_refresh_uses_only_complete_valid_manifests_for_new_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "images.json"

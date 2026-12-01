@@ -10,7 +10,7 @@ STATE = "/run/rvisor-ci/shards"
 SHA = re.compile("[0-9a-f]{40}")
 # The replay implements the ordinary full-workspace gates in this exact workflow.
 # Review the gate mapping before accepting any workflow edits.
-WORKFLOW_SHA256 = "0588c2d7bebf09aa95caba6a1e4ca0f0c31cfd667c36eebbd6deaf0f6ed45562"
+WORKFLOW_SHA256 = "8c49dcda0a2910439ba86f18faa34744245d0265dc6cc626119184c7b450742f"
 
 
 def revision(repo, run, api):
@@ -55,13 +55,16 @@ def offer(repo, job, api):
 
 
 def publish_offer(sb, candidate):
-    return sb.exec("sh", "-ec", 'mkdir -p "$1"; printf "%s\\n" "$2" > "$1/offer"', "sh", STATE, candidate).wait() == 0
+    return sb.exec("sh", "-ec", 'mkdir -p "$1"; install -d -m 1777 "$1/gate"; '
+                   'printf "%s\\n" "$2" > "$1/offer"', "sh", STATE, candidate).wait() == 0
 
 
 def claim(sb):
-    # The runner withdraws a request with the same atomic mkdir if nobody accepts it.
-    return sb.exec("sh", "-c", 'test -f /tmp/rvisor-ci-request-shards && '
-                   'mkdir /tmp/rvisor-ci-shard-claim && mkdir "$1/accepted"', "sh", STATE).wait() == 0
+    # Either side publishes its choice with an atomic symlink. A lost reply can
+    # repeat the operation and observe the same decision without launching twice.
+    return sb.exec("sh", "-c", 'test -f /tmp/rvisor-ci-request-shards || exit 1; '
+                   'ln -s restored "$1/gate/owner" 2>/dev/null || :; '
+                   'test "$(readlink "$1/gate/owner")" = restored', "sh", STATE).wait() == 0
 
 
 def execute(repo, app, images, arch, candidate, workflow, owned):

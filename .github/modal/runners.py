@@ -127,6 +127,8 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
         except modal.exception.AlreadyExistsError:
             return  # Once assigned, the next poll can reattach to the existing VM.
     vm_exited = False
+    transient = (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
+                 modal.exception.ServiceError, modal.exception.InternalError)
     candidate = workflow = worker = future = owned = None
     try:
         if runner_id is None:
@@ -150,8 +152,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 exit_code = sb.poll()
                 vm_exited = exit_code is not None
                 current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-            except (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
-                    modal.exception.ServiceError, modal.exception.InternalError) as error:
+            except transient as error:
                 print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
                 continue
@@ -167,7 +168,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                         from shard_bench import OwnedGuests
                         try:
                             interrupted = (job["status"] == "in_progress" and sb.exec(
-                                "sh", "-c", 'test -d "$1/accepted" && ! test -f "$1/result"',
+                                "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
                                 "sh", live_shards.STATE).wait() == 0)
                             if interrupted:
                                 live_shards.deliver(sb, "native", "Shard supervisor restarted during this job", send)
@@ -186,19 +187,24 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                     assigned = True
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
-            if candidate and future is None and live_shards.claim(sb):
-                print(f"Job {job['id']}: sharding public {candidate} on {arch}", flush=True)
-                future = worker.submit(live_shards.execute, repo, app, images, arch, candidate, workflow, owned)
-            if future is not None and future.done():
-                try:
-                    status, message = "passed", future.result()
-                except modal.exception.NotFoundError as error:
-                    status, message = "native", f"Snapshot unavailable: {error}"
-                except Exception as error:
-                    status, message = "failed", str(error)
-                print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
-                live_shards.deliver(sb, status, message, send)
-                candidate = future = None
+            try:
+                if candidate and future is None and live_shards.claim(sb):
+                    print(f"Job {job['id']}: sharding public {candidate} on {arch}", flush=True)
+                    future = worker.submit(live_shards.execute, repo, app, images, arch, candidate, workflow, owned)
+                if future is not None and future.done():
+                    try:
+                        status, message = "passed", future.result()
+                    except modal.exception.NotFoundError as error:
+                        status, message = "native", f"Snapshot unavailable: {error}"
+                    except Exception as error:
+                        status, message = "failed", str(error)
+                    print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
+                    live_shards.deliver(sb, status, message, send)
+                    candidate = future = None
+            except transient as error:
+                # Both the claim and result write are idempotent when a remote
+                # command completed but the reply was lost. Keep the JIT VM alive.
+                print(f"Job {job['id']}: retrying shard handoff: {error}", flush=True)
             time.sleep(3 if candidate else 20 if assigned else 2)
     finally:
         if worker is not None:
@@ -313,6 +319,10 @@ def refresh_images(path, version, images):
 
 def serve(args, app):
     version, images = load_images(args.images)
+    heartbeat = None
+    if args.heartbeat:
+        from heartbeat import CoordinatorHeartbeat
+        heartbeat = CoordinatorHeartbeat(args.repo)
     workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
     memory_arches = {"auto": {"x86_64"}, "memory": set(ARCHES), "filesystem": set()}[args.restore]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
@@ -330,7 +340,7 @@ def serve(args, app):
                         if args.run and count >= 3:
                             raise
                     del active[job_id]
-            if len(active) >= args.max_runners:
+            if len(active) >= args.max_runners and not heartbeat:
                 time.sleep(10)
                 continue
             try:
@@ -345,8 +355,14 @@ def serve(args, app):
                 return
             pending = {j["id"] for j, _, _ in jobs} | active.keys()
             failures = {key: value for key, value in failures.items() if key in pending}
-            if jobs:
+            if jobs or heartbeat:
                 version, images = refresh_images(args.images, version, images)
+            if heartbeat:
+                try:
+                    if args.images.stat().st_mtime_ns == version:
+                        heartbeat.poll_succeeded(args.images)
+                except OSError as error:
+                    print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
             for job, arch, label in jobs:
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
@@ -368,10 +384,14 @@ def main():
     p.add_argument("--app", default="rvisor-ci-runners")
     p.add_argument("--repo", default="motivic-ai/rvisor")
     p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")
+    p.add_argument("--heartbeat", action="store_true",
+                   help="publish availability for default routing after successful global queue scans")
     p.add_argument("--shards", action="store_true",
                    help="offer eight restored workspace partitions and six gate VMs per eligible architecture")
     p.add_argument("--max-runners", type=int, default=2)
     args = p.parse_args()
+    if args.heartbeat and (args.action != "serve" or args.run is not None):
+        p.error("--heartbeat requires a repository-wide serve")
     if args.max_runners < 1:
         p.error("--max-runners must be positive")
     app = modal.App.lookup(args.app, create_if_missing=True)

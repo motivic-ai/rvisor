@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import io
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +55,28 @@ class LiveShards(unittest.TestCase):
             self.assertIsNone(live.offer(REPO, job, Mock(side_effect=[self.run,self.pr,self.ref])))
             get.assert_not_called()
 
+    def test_claim_is_idempotent_and_cannot_override_a_native_withdrawal(self):
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"gate").mkdir()
+            request=root/"request"
+            sb=Mock()
+            def shell(*argv):
+                args=[a.replace('/tmp/rvisor-ci-request-shards',str(request)) for a in argv]
+                code=subprocess.run(args,capture_output=True).returncode
+                return Mock(wait=Mock(return_value=code))
+            sb.exec.side_effect=shell
+            with patch.object(live,"STATE",str(root)):
+                self.assertFalse(live.claim(sb))
+                request.touch()
+                self.assertTrue(live.claim(sb))
+                self.assertTrue(live.claim(sb))
+                owner=root/"gate/owner"
+                self.assertEqual(owner.readlink(),Path("restored"))
+                owner.unlink()
+                owner.symlink_to("native")
+                self.assertFalse(live.claim(sb))
+
     def test_coordinator_result_is_data_and_an_expired_seed_requests_native_execution(self):
         hostile_output = '$(touch /tmp/example)\n::error::marker'
         sb, send = Mock(), Mock()
@@ -76,11 +99,17 @@ class LiveShards(unittest.TestCase):
             for result, match, expected_status, expected_output in (
                 ('passed',True,0,'covered=true'), ('failed',True,1,''), ('native',True,0,''), ('passed',False,0,'')):
                 (state/'offer').write_text(HEAD if match else MERGE)
-                (state/'result').write_text(result+'\n')
+                (state/'result').write_text(result+'\n##[error]legacy command\n::error::new command')
                 out=root/'actions-output';out.write_text('')
                 # Supply a fixed checkout result so this unit test needs no real GitHub repo.
-                cmd=script.replace('$(git rev-parse HEAD)',HEAD)
-                done=subprocess.run(['bash','-c',cmd],env={'GITHUB_SHA':HEAD,'GITHUB_OUTPUT':str(out)},capture_output=True)
+                cmd=script.replace('$(git rev-parse HEAD)',HEAD).replace('/proc/sys/kernel/random/uuid','/dev/stdin')
+                done=subprocess.run(['bash','-c',cmd],env={'GITHUB_SHA':HEAD,'GITHUB_OUTPUT':str(out)},capture_output=True,input=b'27ba68be-31bc-4ffc-b779-5e4f5e3177a1\n')
+                if match:
+                    log=done.stdout.decode()
+                    guard=re.search(r'::stop-commands::([0-9a-f-]+)\n',log)[1]
+                    disabled=log.split(f'::stop-commands::{guard}\n',1)[1].split(f'\n::{guard}::\n',1)
+                    self.assertEqual(len(disabled),2)
+                    self.assertIn('##[error]legacy command\n::error::new command',disabled[0])
                 self.assertEqual(done.returncode,expected_status)
                 self.assertEqual(out.read_text().strip(),expected_output)
         for item in s.split("      - name: Configure low-memory")[1].split("      - name: "):

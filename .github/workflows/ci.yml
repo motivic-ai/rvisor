@@ -135,17 +135,21 @@ jobs:
           [[ "$(cat "$state/offer")" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 0
           touch /tmp/rvisor-ci-request-shards
           for ((i=0; i<90; i++)); do
-            [[ -d "$state/accepted" || -f "$state/result" ]] && break
+            [[ -L "$state/gate/owner" || -f "$state/result" ]] && break
             sleep 1
           done
-          if [[ ! -d "$state/accepted" && ! -f "$state/result" ]]; then
+          if [[ ! -L "$state/gate/owner" && ! -f "$state/result" ]]; then
             # Withdraw atomically so a late supervisor cannot start the same suite.
-            if mkdir /tmp/rvisor-ci-shard-claim 2>/dev/null; then exit 0; fi
+            if ln -s native "$state/gate/owner" 2>/dev/null; then exit 0; fi
           fi
           echo "Waiting for the credential-free build and restored guest partitions"
           for ((i=0; i<1200; i++)); do
             if [[ -f "$state/result" ]]; then
-              sed -e 's/^/shards | /' "$state/result"
+              # Arbitrary test diagnostics may contain either GitHub command syntax.
+              guard=$(cat /proc/sys/kernel/random/uuid)
+              echo "::stop-commands::$guard"
+              cat "$state/result"
+              printf '\n::%s::\n' "$guard"
               case "$(head -n 1 "$state/result")" in
                 passed) echo "covered=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
                 native) exit 0 ;;
