@@ -507,6 +507,11 @@ impl FunctionPoolStore {
         name: &str,
         revision: u64,
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
+        if revision == 0 {
+            return Err(FunctionPoolError::InvalidInput(
+                "`revision` must be >= 1".to_owned(),
+            ));
+        }
         let key = (tenant_id, name.to_owned());
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get_mut(&key) else {
@@ -533,6 +538,11 @@ impl FunctionPoolStore {
         name: &str,
         revision: u64,
     ) -> Result<(), FunctionPoolError> {
+        if revision == 0 {
+            return Err(FunctionPoolError::InvalidInput(
+                "`revision` must be >= 1".to_owned(),
+            ));
+        }
         let key = (tenant_id, name.to_owned());
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get_mut(&key) else {
@@ -1113,8 +1123,11 @@ fn handle_rollback_function(
     };
 
     let Some(revision) = get_non_null(&obj, "revision").and_then(JsonValue::as_u64) else {
-        return bad_request("`revision` is required and must be a non-negative integer");
+        return bad_request("`revision` is required and must be >= 1");
     };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
 
     match state.functions.rollback_entry(tenant_id, name, revision) {
         Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
@@ -1139,6 +1152,9 @@ fn handle_retire_revision(
     let Ok(revision) = rev_str.parse::<u64>() else {
         return bad_request(&format!("invalid revision `{rev_str}`"));
     };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
 
     match state.functions.retire_revision(tenant_id, name, revision) {
         Ok(()) => {
@@ -1435,45 +1451,21 @@ mod tests {
         let store = FunctionPoolStore::new();
         let mut rec = FunctionPoolRecord::new(1, "infer", 101);
         rec.image = Some("registry.local/infer:v1".into());
-        rec.min_replicas = 2;
-        rec.buffer_replicas = 1;
-        let v1 = store.create(rec).unwrap();
-        assert_eq!(v1.revision, 1);
-        assert_eq!(store.revisions(1, "infer").unwrap().len(), 1);
+        store.create(rec).unwrap();
 
-        // Scaling-only update keeps revision 1.
-        let scaled = store
-            .update(
-                1,
-                "infer",
-                FunctionPoolUpdate {
-                    min_replicas: Some(3),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(scaled.revision, 1);
-        assert_eq!(scaled.min_replicas, 3);
-        assert_eq!(store.revisions(1, "infer").unwrap().len(), 1);
+        // Revision 0 is rejected before tenant lookup (no existence oracle).
+        for tid in [1u64, 2] {
+            assert!(matches!(
+                store.rollback(tid, "infer", 0),
+                Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains(">= 1")
+            ));
+            assert!(matches!(
+                store.retire_revision(tid, "infer", 0),
+                Err(FunctionPoolError::InvalidInput(ref msg)) if msg.contains(">= 1")
+            ));
+        }
 
-        // New image with same queue is refused and leaves state untouched.
-        let err = store
-            .update(
-                1,
-                "infer",
-                FunctionPoolUpdate {
-                    image: Some(Some("registry.local/infer:v2".into())),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, FunctionPoolError::InvalidInput(ref msg) if msg.contains("queue_object_id") && msg.contains("revision 1")),
-            "unexpected err: {err:?}"
-        );
-        assert_eq!(store.get(1, "infer").unwrap().revision, 1);
-
-        // expected_revision mismatch or scaling-only fails with RevisionConflict.
+        // Failed updates leave current record, revisions, and highest_revision untouched.
         assert!(matches!(
             store.update(
                 1,
@@ -1505,9 +1497,11 @@ mod tests {
                 actual: None,
             })
         ));
-        assert_eq!(store.get(1, "infer").unwrap().min_replicas, 3);
+        assert_eq!(store.get(1, "infer").unwrap().min_replicas, 0);
+        assert_eq!(store.revisions(1, "infer").unwrap().len(), 1);
 
-        // Matching expected_revision with new queue creates revision 2.
+        // Create rev 2, roll back to rev 1: rev 2's queue stays reserved across rollback,
+        // and highest_revision never goes backwards (next revision is 3, not 2).
         let v2 = store
             .update(
                 1,
@@ -1521,56 +1515,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v2.revision, 2);
-        assert_eq!(v2.queue_object_id, 102);
-        let revs = store.revisions(1, "infer").unwrap();
-        assert_eq!(revs.len(), 2);
-        assert_eq!(revs[0].revision, 1);
-        assert_eq!(revs[0].queue_object_id, 101);
-        assert_eq!(revs[1].revision, 2);
-        assert_eq!(revs[1].queue_object_id, 102);
+        assert_eq!(store.rollback(1, "infer", 1).unwrap().revision, 1);
 
-        // Reusing remembered revision 1's queue is refused.
         let err = store
             .update(
                 1,
                 "infer",
                 FunctionPoolUpdate {
                     image: Some(Some("registry.local/infer:v3".into())),
-                    queue_object_id: Some(101),
+                    queue_object_id: Some(102),
                     ..Default::default()
                 },
             )
             .unwrap_err();
-        assert!(
-            matches!(err, FunctionPoolError::InvalidInput(ref msg) if msg.contains("revision 1")),
-            "unexpected err: {err:?}"
-        );
+        assert!(matches!(
+            err,
+            FunctionPoolError::InvalidInput(ref msg) if msg.contains("revision 2")
+        ));
+        assert_eq!(store.get(1, "infer").unwrap().revision, 1);
 
-        // Rollback 2 -> 1 restores image & queue while preserving scaling settings.
-        let rb = store.rollback(1, "infer", 1).unwrap();
-        assert_eq!(rb.revision, 1);
-        assert_eq!(rb.queue_object_id, 101);
-        assert_eq!(rb.image.as_deref(), Some("registry.local/infer:v1"));
-        assert_eq!(rb.min_replicas, 3);
-        assert_eq!(rb.buffer_replicas, 1);
-
-        // Rolling back to current revision is a no-op; unknown is NotFound.
-        assert_eq!(store.rollback(1, "infer", 1).unwrap().revision, 1);
-        assert_eq!(
-            store.rollback(1, "infer", 99),
-            Err(FunctionPoolError::NotFound)
-        );
-        // Tenant isolation on rollback & retire.
-        assert_eq!(
-            store.rollback(2, "infer", 1),
-            Err(FunctionPoolError::NotFound)
-        );
-        assert_eq!(
-            store.retire_revision(2, "infer", 2),
-            Err(FunctionPoolError::NotFound)
-        );
-
-        // Next new revision after rollback is 3, not 2.
         let v3 = store
             .update(
                 1,
@@ -1584,40 +1547,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v3.revision, 3);
-
-        // Retire refuses current, removes remembered, returns NotFound for unknown.
-        assert!(matches!(
-            store.retire_revision(1, "infer", 3),
-            Err(FunctionPoolError::InvalidInput(_))
-        ));
         store.retire_revision(1, "infer", 2).unwrap();
-        assert_eq!(
-            store.retire_revision(1, "infer", 2),
-            Err(FunctionPoolError::NotFound)
-        );
 
-        // Fill up to MAX_FUNCTION_REVISIONS retained revisions (currently 2: rev 1 & rev 3).
-        let mut next_q = 200u64;
-        while store.revisions(1, "infer").unwrap().len() < MAX_FUNCTION_REVISIONS {
+        // Cap: fill to MAX_FUNCTION_REVISIONS, reject overflow atomically, retire frees one slot
+        // while highest_revision keeps advancing monotonically.
+        for q in 200u64..(200 + (MAX_FUNCTION_REVISIONS as u64 - 2)) {
             store
                 .update(
                     1,
                     "infer",
                     FunctionPoolUpdate {
-                        image: Some(Some(format!("registry.local/infer:q{next_q}"))),
-                        queue_object_id: Some(next_q),
+                        image: Some(Some(format!("registry.local/infer:q{q}"))),
+                        queue_object_id: Some(q),
                         ..Default::default()
                     },
                 )
                 .unwrap();
-            next_q += 1;
         }
         assert_eq!(
             store.revisions(1, "infer").unwrap().len(),
             MAX_FUNCTION_REVISIONS
         );
 
-        // 17th retained revision is refused and leaves count at MAX_FUNCTION_REVISIONS.
         let cap_err = store
             .update(
                 1,
@@ -1629,16 +1580,15 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(
-            matches!(cap_err, FunctionPoolError::InvalidInput(ref msg) if msg.contains("retire")),
-            "unexpected cap err: {cap_err:?}"
-        );
+        assert!(matches!(
+            cap_err,
+            FunctionPoolError::InvalidInput(ref msg) if msg.contains("retire")
+        ));
         assert_eq!(
             store.revisions(1, "infer").unwrap().len(),
             MAX_FUNCTION_REVISIONS
         );
 
-        // Retiring one frees a slot for a new revision.
         store.retire_revision(1, "infer", 1).unwrap();
         let after_retire = store
             .update(

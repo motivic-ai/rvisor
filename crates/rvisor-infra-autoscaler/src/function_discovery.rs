@@ -61,7 +61,7 @@ pub fn function_pool_id(tenant_id: TenantId, name: &str) -> String {
 /// append `:r<revision>`. Function names are restricted to `[a-z0-9-]` (never containing `:`),
 /// so the revision suffix cannot collide with another function's pool ID.
 pub fn function_revision_pool_id(tenant_id: TenantId, name: &str, revision: u64) -> String {
-    if revision <= 1 {
+    if revision == 1 {
         function_pool_id(tenant_id, name)
     } else {
         format!("fn:{tenant_id}:{name}:r{revision}")
@@ -863,18 +863,10 @@ pub fn parse_functions_snapshot(
     })?;
 
     let mut out = Vec::with_capacity(functions_arr.len());
-    let mut seen_keys: BTreeSet<(TenantId, String, u64)> = BTreeSet::new();
     let mut seen_pool_ids: BTreeSet<String> = BTreeSet::new();
 
     for (idx, item) in functions_arr.iter().enumerate() {
         let func = parse_discovered_function(item, idx)?;
-        let key = (func.tenant_id, func.name.clone(), func.revision);
-        if !seen_keys.insert(key) {
-            return Err(FunctionDiscoveryError::Parse(format!(
-                "duplicate function `(tenant_id={}, name={:?}, revision={})` in snapshot",
-                func.tenant_id, func.name, func.revision
-            )));
-        }
         let pool_id = func.pool_id();
         if !seen_pool_ids.insert(pool_id.clone()) {
             return Err(FunctionDiscoveryError::Parse(format!(

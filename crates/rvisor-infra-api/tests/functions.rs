@@ -16,13 +16,13 @@ use rvisor_protocol::LeaderTerm;
 const ADMIN_KEY: &str = "functions-admin-secret";
 const SIGNER_TOKEN: &str = "functions-signer-secret";
 
-fn send(
+fn send_raw(
     addr: SocketAddr,
     method: &str,
     path: &str,
     auth: Option<&str>,
     body: Option<&str>,
-) -> (u16, String) {
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -48,11 +48,35 @@ fn send(
         .expect("HTTP status code")
         .parse()
         .expect("numeric status");
-    let resp_body = resp
-        .split_once("\r\n\r\n")
-        .map_or("", |(_, b)| b)
-        .to_owned();
-    (status, resp_body)
+    let (headers, resp_body) = resp.split_once("\r\n\r\n").unwrap_or(("", ""));
+    (status, headers.to_owned(), resp_body.to_owned())
+}
+
+fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let (status, _, body) = send_raw(addr, method, path, auth, body);
+    (status, body)
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn internal_function_items(body: &str) -> Vec<&str> {
+    body.trim()
+        .strip_prefix(r#"{"functions":["#)
+        .and_then(|s| s.strip_suffix("]}"))
+        .expect("functions array wrapper")
+        .split("},{")
+        .collect()
 }
 
 fn start_api() -> (ApiServer, String, String) {
@@ -691,12 +715,7 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     //    min_replicas 0, buffer_replicas 0, current false.
     let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
     assert_eq!(st, 200, "body={internal}");
-    let items_inner = internal
-        .trim()
-        .strip_prefix(r#"{"functions":["#)
-        .and_then(|s| s.strip_suffix("]}"))
-        .expect("functions array wrapper");
-    let parts: Vec<&str> = items_inner.split("},{").collect();
+    let parts = internal_function_items(&internal);
     assert_eq!(parts.len(), 2, "expected 2 revision items, body={internal}");
     let current_item = parts
         .iter()
@@ -790,6 +809,26 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         "rev 2 should remain remembered: {rb_body}"
     );
 
+    // Internal discovery after rollback flips current/min_replicas/buffer_replicas between rev 1 and 2.
+    let (st, internal_rb) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "body={internal_rb}");
+    let rb_parts = internal_function_items(&internal_rb);
+    assert_eq!(rb_parts.len(), 2, "body={internal_rb}");
+    let rb_rev1 = rb_parts
+        .iter()
+        .find(|p| p.contains(r#""revision":1"#))
+        .expect("rev 1 after rollback");
+    assert!(rb_rev1.contains(r#""current":true"#), "{rb_rev1}");
+    assert!(rb_rev1.contains(r#""min_replicas":3"#), "{rb_rev1}");
+    assert!(rb_rev1.contains(r#""buffer_replicas":2"#), "{rb_rev1}");
+    let rb_rev2 = rb_parts
+        .iter()
+        .find(|p| p.contains(r#""revision":2"#))
+        .expect("rev 2 after rollback");
+    assert!(rb_rev2.contains(r#""current":false"#), "{rb_rev2}");
+    assert!(rb_rev2.contains(r#""min_replicas":0"#), "{rb_rev2}");
+    assert!(rb_rev2.contains(r#""buffer_replicas":0"#), "{rb_rev2}");
+
     // Rollback to current revision is a no-op 200; unknown revision is 404.
     let (st, _) = send(
         addr,
@@ -848,6 +887,49 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 404);
 
+    // Changing only spec_digest triggers a new revision (refused without a new queue, succeeds with one).
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"spec_digest":"sha256:rev4"}"#),
+    );
+    assert_eq!(st, 400);
+    let (st, v4_body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"spec_digest":"sha256:rev4","queue_object_id":1004}"#),
+    );
+    assert_eq!(st, 200, "body={v4_body}");
+    assert!(v4_body.contains(r#""revision":4"#), "body={v4_body}");
+    assert!(
+        v4_body.contains(r#""spec_digest":"sha256:rev4""#),
+        "body={v4_body}"
+    );
+    assert!(
+        v4_body.contains(r#""image":"registry.local/rev:v3""#),
+        "body={v4_body}"
+    );
+
+    // Changing only queue_object_id creates a new revision, and a retired revision's queue (1002)
+    // may be reused.
+    let (st, v5_body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"queue_object_id":1002}"#),
+    );
+    assert_eq!(st, 200, "body={v5_body}");
+    assert!(v5_body.contains(r#""revision":5"#), "body={v5_body}");
+    assert!(
+        v5_body.contains(r#""queue_object_id":1002"#),
+        "body={v5_body}"
+    );
+
     // Unknown subpaths still return 404.
     for bad_path in [
         "/v1/functions/rev-fn/unknown",
@@ -860,8 +942,8 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     }
 
     // 10. Cap: 17th retained revision is refused with 400.
-    // Currently rev-fn has 2 retained revisions (1 and 3); create 14 more -> 16 total.
-    for i in 0..14u64 {
+    // Currently rev-fn has 4 retained revisions (1, 3, 4, 5); create 12 more -> 16 total.
+    for i in 0..12u64 {
         let q = 2000 + i;
         let payload = format!(r#"{{"image":"registry.local/rev:c{i}","queue_object_id":{q}}}"#);
         let (st, body) = send(
@@ -882,4 +964,123 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
     );
     assert_eq!(st, 400, "expected 400 on 17th revision, body={cap_body}");
     assert!(cap_body.contains("retire"), "body={cap_body}");
+}
+
+#[test]
+fn revision_subroutes_methods_validation_auth_and_admin_tenant() {
+    let (api, key_a, key_b) = start_api();
+    let addr = api.local_addr();
+
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(r#"{"name":"rev-fn","image":"registry.local/rev:v1","queue_object_id":1001}"#),
+    );
+    assert_eq!(st, 201);
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002}"#),
+    );
+    assert_eq!(st, 200);
+
+    // 401 unauthenticated on both sub-routes.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback",
+        None,
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 401);
+    let (st, _) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/1",
+        None,
+        None,
+    );
+    assert_eq!(st, 401);
+
+    // 405 with exact Allow headers on both sub-routes.
+    let (st, hdrs, _) = send_raw(
+        addr,
+        "GET",
+        "/v1/functions/rev-fn/rollback",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 405);
+    assert_eq!(header_value(&hdrs, "allow"), Some("POST"));
+
+    let (st, hdrs, _) = send_raw(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/revisions/1",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 405);
+    assert_eq!(header_value(&hdrs, "allow"), Some("DELETE"));
+
+    // 400 on /rollback for zero, non-numeric, and malformed JSON (zero stays 400 cross-tenant).
+    for (auth, payload) in [
+        (&key_a, r#"{"revision":0}"#),
+        (&key_b, r#"{"revision":0}"#),
+        (&key_a, r#"{"revision":"abc"}"#),
+        (&key_a, "{not-json"),
+    ] {
+        let (st, body) = send(
+            addr,
+            "POST",
+            "/v1/functions/rev-fn/rollback",
+            Some(auth),
+            Some(payload),
+        );
+        assert_eq!(st, 400, "payload={payload}, body={body}");
+        assert!(body.contains("invalid_request"), "body={body}");
+        if payload == r#"{"revision":0}"# {
+            assert!(body.contains(">= 1"), "body={body}");
+        }
+    }
+
+    // 400 on /revisions/<n> for zero (including cross-tenant) and non-numeric revision.
+    for (auth, path) in [
+        (&key_a, "/v1/functions/rev-fn/revisions/0"),
+        (&key_b, "/v1/functions/rev-fn/revisions/0"),
+        (&key_a, "/v1/functions/rev-fn/revisions/abc"),
+    ] {
+        let (st, body) = send(addr, "DELETE", path, Some(auth), None);
+        assert_eq!(st, 400, "path={path}, body={body}");
+        assert!(body.contains("invalid_request"), "body={body}");
+        if path.ends_with("/0") {
+            assert!(body.contains(">= 1"), "body={body}");
+        }
+    }
+
+    // Admin can roll back and retire a tenant's function via ?tenant_id=.
+    let (st, rb_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback?tenant_id=1",
+        Some(ADMIN_KEY),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "body={rb_body}");
+    assert!(rb_body.contains(r#""revision":1"#), "body={rb_body}");
+
+    let (st, del_body) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/2?tenant_id=1",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 200, "body={del_body}");
+    assert!(del_body.contains(r#""deleted":true"#), "body={del_body}");
+    assert!(del_body.contains(r#""revision":2"#), "body={del_body}");
 }
