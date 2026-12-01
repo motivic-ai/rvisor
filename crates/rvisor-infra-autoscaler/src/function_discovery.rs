@@ -7,10 +7,10 @@
 //! # Fail-Safe Invariants
 //!
 //! - Any transport failure, timeout, non-`200` HTTP status, oversized response,
-//!   malformed JSON, unknown `tier`/`runtime`, duplicate `(tenant_id, name)`, or
+//!   malformed JSON, unknown `tier`/`runtime`, duplicate `(tenant_id, name, revision)`, or
 //!   invalid [`PoolScalerConfig`] aborts the sync and leaves `PoolAutoscaler` and
 //!   the client's managed-pool set completely untouched.
-//! - Only pools created by this client (`fn:<tenant_id>:<name>`) are tracked and
+//! - Only pools created by this client (`fn:<tenant_id>:<name>:r<revision>`) are tracked and
 //!   eligible for removal; unrelated service pools or manually registered pools in
 //!   [`PoolAutoscaler`] are never modified or deleted.
 
@@ -46,13 +46,14 @@ const MAX_JSON_DEPTH: usize = 32;
 /// Maximum length of the response-body preview included in `UnexpectedStatus` errors.
 const ERROR_BODY_PREVIEW_BYTES: usize = 256;
 
-/// Deterministically derive the [`PoolAutoscaler`] pool ID for a function.
+/// Deterministically derive the [`PoolAutoscaler`] pool ID for one revision of a function.
 ///
-/// Because `tenant_id` formats strictly as ASCII decimal digits (never containing `:`),
-/// the mapping `(tenant_id, name) -> "fn:{tenant_id}:{name}"` is injective and
+/// `tenant_id` and `revision` format as ASCII decimal digits and function names are
+/// restricted to `[a-z0-9-]`, so none contains `:` and the mapping
+/// `(tenant_id, name, revision) -> "fn:{tenant_id}:{name}:r{revision}"` is injective and
 /// disjoint from service pool identifiers.
-pub fn function_pool_id(tenant_id: TenantId, name: &str) -> String {
-    format!("fn:{tenant_id}:{name}")
+pub fn function_pool_id(tenant_id: TenantId, name: &str, revision: u64) -> String {
+    format!("fn:{tenant_id}:{name}:r{revision}")
 }
 
 /// Configuration for [`FunctionDiscoveryClient`].
@@ -203,6 +204,8 @@ impl From<FunctionDiscoveryError> for AutoscalerError {
 pub struct DiscoveredFunction {
     pub name: String,
     pub tenant_id: TenantId,
+    pub revision: u64,
+    pub current: bool,
     pub image: Option<String>,
     pub spec_digest: Option<String>,
     pub queue_object_id: u64,
@@ -224,9 +227,9 @@ pub struct DiscoveredFunction {
 }
 
 impl DiscoveredFunction {
-    /// Deterministic [`PoolAutoscaler`] pool identifier for this function.
+    /// Deterministic [`PoolAutoscaler`] pool identifier for this function revision.
     pub fn pool_id(&self) -> String {
-        function_pool_id(self.tenant_id, &self.name)
+        function_pool_id(self.tenant_id, &self.name, self.revision)
     }
 
     /// Build the [`PoolScalerConfig`] corresponding to this function's scaling parameters.
@@ -848,15 +851,14 @@ pub fn parse_functions_snapshot(
     })?;
 
     let mut out = Vec::with_capacity(functions_arr.len());
-    let mut seen_keys: BTreeSet<(TenantId, String)> = BTreeSet::new();
+    let mut seen_pool_ids: BTreeSet<String> = BTreeSet::new();
 
     for (idx, item) in functions_arr.iter().enumerate() {
         let func = parse_discovered_function(item, idx)?;
-        let key = (func.tenant_id, func.name.clone());
-        if !seen_keys.insert(key) {
+        let pool_id = func.pool_id();
+        if !seen_pool_ids.insert(pool_id.clone()) {
             return Err(FunctionDiscoveryError::Parse(format!(
-                "duplicate function `(tenant_id={}, name={:?})` in snapshot",
-                func.tenant_id, func.name
+                "duplicate pool_id `{pool_id}` in snapshot"
             )));
         }
         out.push(func);
@@ -880,6 +882,13 @@ fn parse_discovered_function(
         )));
     }
     let tenant_id = req_u64(obj, "tenant_id", index)?;
+    let revision = req_u64(obj, "revision", index)?;
+    if revision == 0 {
+        return Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].revision must be >= 1"
+        )));
+    }
+    let current = req_bool(obj, "current", index)?;
     let image = opt_string(obj, "image", index)?;
     let spec_digest = opt_string(obj, "spec_digest", index)?;
     if let Some(digest) = &spec_digest
@@ -915,6 +924,8 @@ fn parse_discovered_function(
     Ok(DiscoveredFunction {
         name,
         tenant_id,
+        revision,
+        current,
         image,
         spec_digest,
         queue_object_id,
@@ -1025,6 +1036,22 @@ fn opt_u64(
     }
 }
 
+fn req_bool(
+    obj: &BTreeMap<String, ExactJson>,
+    field: &str,
+    index: usize,
+) -> Result<bool, FunctionDiscoveryError> {
+    match obj.get(field) {
+        Some(ExactJson::Bool(b)) => Ok(*b),
+        Some(_) => Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].{field} must be a boolean"
+        ))),
+        None => Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].{field} is required"
+        ))),
+    }
+}
+
 fn req_u32(
     obj: &BTreeMap<String, ExactJson>,
     field: &str,
@@ -1042,7 +1069,7 @@ fn req_u32(
 #[derive(Debug)]
 enum ExactJson {
     Null,
-    Bool,
+    Bool(bool),
     Number(String),
     String(String),
     Array(Vec<ExactJson>),
@@ -1118,8 +1145,8 @@ impl<'a> ExactJsonParser<'a> {
         };
         match b {
             b'n' => self.parse_literal(b"null", ExactJson::Null),
-            b't' => self.parse_literal(b"true", ExactJson::Bool),
-            b'f' => self.parse_literal(b"false", ExactJson::Bool),
+            b't' => self.parse_literal(b"true", ExactJson::Bool(true)),
+            b'f' => self.parse_literal(b"false", ExactJson::Bool(false)),
             b'"' => self.parse_string().map(ExactJson::String),
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),

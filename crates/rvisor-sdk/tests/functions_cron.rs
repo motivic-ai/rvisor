@@ -470,6 +470,7 @@ fn live_api_functions_crud_isolation_and_internal_discovery() {
             "infer",
             &UpdateFunctionPoolRequest::new()
                 .with_image("registry.local/infer:v2")
+                .with_queue_object_id(79)
                 .with_tier(JobTier::OnDemand)
                 .with_min_replicas(2)
                 .with_max_replicas(32)
