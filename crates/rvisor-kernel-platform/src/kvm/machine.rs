@@ -1997,6 +1997,7 @@ mod tests {
 
         let sentinel = DirtyPage { slot: 7, page: 7 };
         let mut out = vec![sentinel];
+        let mut calls = 0usize;
         let err = take_dirty_with(
             &mut state,
             &mut out,
@@ -2005,8 +2006,9 @@ mod tests {
                 1
             },
             || Ok(1),
-            |slot, _, on_page| {
-                if slot == 0 {
+            |_, _, on_page| {
+                calls += 1;
+                if calls == 1 {
                     on_page(2);
                     Ok(())
                 } else {
@@ -2014,6 +2016,7 @@ mod tests {
                 }
             },
         );
+        assert_eq!(calls, 2);
         assert_eq!(err, Err(PlatformError::Backend(EIO)));
         assert_eq!(state.tracking, DirtyTrackingState::Failed);
         assert_eq!(state.pending_reset, 0);

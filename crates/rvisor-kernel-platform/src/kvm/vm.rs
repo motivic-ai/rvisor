@@ -314,6 +314,9 @@ impl Vm {
         let words = num_pages.div_ceil(64);
         buf.clear();
         buf.resize(words, 0);
+        // The kernel writes one bit per page of the slot, rounded up to whole
+        // 64-bit words: exactly `buf`. The caller holds the slot table lock, so
+        // `entry` is the slot KVM has.
         let log = KvmDirtyLog {
             slot,
             padding1: 0,

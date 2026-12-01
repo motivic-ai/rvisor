@@ -689,10 +689,6 @@ mod tests {
             }],
             "backup bitmap must report exactly the page written by KVM_DEV_ARM_ITS_SAVE_TABLES"
         );
-        eprintln!(
-            "backup_bitmap_collects_its_save_tables_write: table_gpa={table_gpa:#x}, reported={dirty:?}, page_bytes={}",
-            dirty_page_bytes()
-        );
 
         dirty.clear();
         machine
