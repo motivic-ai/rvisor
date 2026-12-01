@@ -43,7 +43,7 @@ use crate::port_blocks::{
 };
 use crate::proxy_tier::{
     BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
-    ScaleFromZeroCoordinator, ServicePool, WakeupError,
+    ScaleFromZeroCoordinator, ServicePool, WakeDemand, WakeupError,
 };
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
@@ -528,10 +528,10 @@ struct PoolReconcilingWakeup {
 }
 
 impl ReplicaWakeup for PoolReconcilingWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
         let resp = self
             .inner
-            .wakeup_service(service_id)
+            .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
         self.directory
