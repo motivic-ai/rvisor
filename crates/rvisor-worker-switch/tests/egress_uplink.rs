@@ -9,7 +9,7 @@
 
 mod support;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Shutdown, SocketAddr as StdSocketAddr, TcpListener, TcpStream, UdpSocket,
 };
@@ -738,40 +738,142 @@ fn loopback_rx_queue(local: u16, remote: u16) -> Option<usize> {
     })
 }
 
+/// Host-side writer threads driven by a shared stop flag, joined on drop even if a test unwinds.
+///
+/// Declare after `World` (and any sandboxes) so `Drop` stops and joins all writers before the
+/// uplink and its host sockets are torn down.
+struct WriterGuard {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<io::Result<u64>>>,
+}
+
+impl WriterGuard {
+    fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            handles: Vec::new(),
+        }
+    }
+
+    fn spawn(&mut self, mut conn: TcpStream) {
+        let stop = Arc::clone(&self.stop);
+        self.handles.push(thread::spawn(move || -> io::Result<u64> {
+            let chunk = vec![0x5au8; 256 << 10];
+            conn.set_write_timeout(Some(Duration::from_millis(200)))?;
+            let mut written = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                match conn.write(&chunk) {
+                    Ok(0) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            ErrorKind::WriteZero,
+                            "host writer wrote 0 bytes",
+                        ));
+                    }
+                    Ok(n) => written += n as u64,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(written)
+        }));
+    }
+
+    /// Signal all writers to stop, join every thread, and return their results in spawn order.
+    fn stop_and_join(mut self) -> Vec<io::Result<u64>> {
+        self.stop.store(true, Ordering::Release);
+        let mut results = Vec::with_capacity(self.handles.len());
+        let mut first_panic = None;
+        for (i, handle) in self.handles.drain(..).enumerate() {
+            match handle.join() {
+                Ok(res) => results.push(res),
+                Err(_) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(i);
+                    }
+                }
+            }
+        }
+        if let Some(i) = first_panic {
+            panic!("writer {i} panicked");
+        }
+        results
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let mut first_panic = None;
+        for (i, handle) in self.handles.drain(..).enumerate() {
+            if handle.join().is_err() && first_panic.is_none() {
+                first_panic = Some(i);
+            }
+        }
+        if let Some(i) = first_panic
+            && !thread::panicking()
+        {
+            panic!("writer {i} panicked");
+        }
+    }
+}
+
 #[test]
 fn a_host_socket_buffers_a_bounded_amount_for_a_guest_that_stops_reading() {
     // A guest downloads fast, so the kernel would autotune the host socket's receive buffer
     // up, then stops reading. The uplink stops reading the host socket; what the kernel then
     // queues on it must stay within the fixed buffer (the kernel doubles `SO_RCVBUF`).
     const BOUND: usize = 640 << 10;
+    const TARGET: usize = 16 << 20;
     let world = loopback_world();
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
     let sock = sandbox.connect(dialled(port));
-    let mut conn = accept(&listener);
+    let conn = accept(&listener);
     let uplink_port = conn.peer_addr().unwrap().port();
-    let writer = thread::spawn(move || {
-        let chunk = vec![0x5au8; 256 << 10];
-        conn.set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        while conn.write_all(&chunk).is_ok() {}
-    });
+    let mut writers = WriterGuard::new();
+    writers.spawn(conn);
     let mut buf = vec![0u8; 256 << 10];
     let mut got = 0usize;
     wait_until("the guest's first 16 MiB", || {
-        if let Some(n) = sandbox.recv_some(sock, &mut buf) {
-            got += n;
+        while got < TARGET {
+            match sandbox.recv_some(sock, &mut buf) {
+                Some(0) => panic!("guest hit end of stream after {got} bytes"),
+                Some(n) => got += n,
+                None => break,
+            }
         }
-        got >= 16 << 20
+        got >= TARGET
     });
     thread::sleep(Duration::from_millis(1500));
     let queued = loopback_rx_queue(uplink_port, port).expect("the uplink's host socket");
+    for (i, res) in writers.stop_and_join().into_iter().enumerate() {
+        let written = res.unwrap_or_else(|e| panic!("flow {i} writer failed: {e}"));
+        assert!(
+            written >= TARGET as u64,
+            "flow {i} writer wrote only {written} bytes (expected at least {TARGET})"
+        );
+    }
+    assert!(
+        queued > 0,
+        "the uplink's host socket receive queue is empty"
+    );
     assert!(
         queued <= BOUND,
         "{queued} bytes queued on the uplink's host socket"
     );
-    writer.join().unwrap();
     sandbox.close(sock);
 }
 
@@ -1281,32 +1383,14 @@ fn stalled_flows_pin_a_bounded_amount_of_host_socket_memory() {
     const TARGET: usize = 4 << 20;
     let world = loopback_world();
     let (listener, port) = host_listener();
-    let stop = Arc::new(AtomicBool::new(false));
     let mut flows = Vec::new();
-    let mut writers = Vec::new();
+    let mut writers = WriterGuard::new();
     for _ in 0..FLOWS {
         let sandbox = world.sandbox(allow_dialled());
         let sock = sandbox.connect(dialled(port));
-        let mut conn = accept(&listener);
+        let conn = accept(&listener);
         let uplink_port = conn.peer_addr().unwrap().port();
-        let stop = Arc::clone(&stop);
-        writers.push(thread::spawn(move || {
-            let chunk = vec![0x5au8; 256 << 10];
-            conn.set_write_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
-            while !stop.load(Ordering::Acquire) {
-                match conn.write(&chunk) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
-        }));
+        writers.spawn(conn);
         flows.push((sandbox, sock, uplink_port));
     }
     let mut buf = vec![0u8; 256 << 10];
@@ -1333,11 +1417,19 @@ fn stalled_flows_pin_a_bounded_amount_of_host_socket_memory() {
         .iter()
         .map(|(_, _, p)| loopback_rx_queue(*p, port).expect("the uplink's host socket"))
         .collect();
-    stop.store(true, Ordering::Release);
-    for w in writers {
-        w.join().unwrap();
+    for (i, res) in writers.stop_and_join().into_iter().enumerate() {
+        let written = res.unwrap_or_else(|e| panic!("flow {i} writer failed: {e}"));
+        assert!(
+            written >= TARGET as u64,
+            "flow {i} writer wrote only {written} bytes (expected at least {TARGET})"
+        );
     }
+    let least = *queued.iter().min().unwrap();
     let most = *queued.iter().max().unwrap();
+    assert!(
+        least > 0,
+        "a host socket had an empty receive queue (min {least}): {queued:?}"
+    );
     assert!(
         most <= cap,
         "a host socket queues {most} bytes (cap {cap}): {queued:?}"
