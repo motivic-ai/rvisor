@@ -1285,7 +1285,11 @@ impl Vfs {
             Ok(r) => r,
             Err(e) => {
                 self.unpin_path(thread, old_rp.parent);
-                return Err(e);
+                return Err(if flags & crate::abi::RENAME_NOREPLACE != 0 {
+                    root_exists(e)
+                } else {
+                    e
+                });
             }
         };
 
@@ -2007,7 +2011,7 @@ impl Vfs {
                 Some(&self.walk_stats),
             ) {
                 Ok(r) => r,
-                Err(e) => break Err(e),
+                Err(e) => break Err(root_exists(e)),
             };
 
             if rp.trailing_slash {
