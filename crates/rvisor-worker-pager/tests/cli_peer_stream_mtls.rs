@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 use rustls_pki_types::ServerName;
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
-    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
-    build_mtls_client_config, now_unix_secs,
+    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TrustBundleStore,
+    TwoLoopAuthority, build_mtls_client_config, now_unix_secs,
 };
 use rvisor_worker_pager::peer::{PeerStreamClient, PeerTransferToken};
-use rvisor_worker_pager::{PagerError, build_peer_stream_mtls_configs};
+use rvisor_worker_pager::{PagerError, build_peer_stream_mtls_configs, load_svid_from_pem_files};
 
 const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION: &str = "us-east-1";
@@ -378,5 +378,215 @@ fn cli_peer_listen_enforces_svid_mtls_worker_policy() {
     assert!(
         matches!(err, PagerError::Io(_)),
         "plaintext client must fail TLS handshake with Io error before RVPM handler, got {err:?}"
+    );
+}
+
+#[test]
+fn cli_pager_peer_listen_mtls_live_pem_hot_reload_survives_bad_write_and_root_rotation() {
+    let dir = TempDir::new("mtls-live-reload");
+    let now = now_unix_secs();
+    let mut authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("bootstrap TwoLoopAuthority");
+
+    let server_worker_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-reload-srv")).unwrap();
+    let client_worker_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-reload-cli")).unwrap();
+    let wrong_worker_id =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-other")).unwrap();
+
+    // Generation 1 credentials (Root G1).
+    let srv_leaf_g1 = authority
+        .issue_leaf(&server_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let cli_leaf_g1 = authority
+        .issue_leaf(&client_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let g1_bundle = authority.trust_bundle_store().current();
+    let g1_bundle_ders: Vec<Vec<u8>> = g1_bundle
+        .anchors()
+        .iter()
+        .map(|a| a.raw_der.clone())
+        .collect();
+    let g1_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&cli_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::exact(server_worker_id.clone()),
+    )
+    .expect("build G1 client TLS");
+
+    let (cert_pem, key_pem, bundle_pem) =
+        write_svid_pems(&dir.0, "pager", &srv_leaf_g1, &g1_bundle_ders);
+
+    // Direct API checks: Duration::ZERO rejected; wrong-identity reload rejected fail-closed.
+    let direct_mat =
+        load_svid_from_pem_files(&cert_pem, &key_pem, &bundle_pem, TRUST_DOMAIN).unwrap();
+    assert!(
+        direct_mat
+            .spawn_pem_reloader(
+                cert_pem.clone(),
+                key_pem.clone(),
+                bundle_pem.clone(),
+                Duration::ZERO,
+            )
+            .is_err(),
+        "Duration::ZERO reload interval must fail closed"
+    );
+    let wrong_leaf_check = authority
+        .issue_leaf(&wrong_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let (wc, wk, wb) = write_svid_pems(&dir.0, "wrong-check", &wrong_leaf_check, &g1_bundle_ders);
+    assert!(
+        direct_mat.reload_from_pem_files(&wc, &wk, &wb).is_err(),
+        "reload_from_pem_files must reject changed SPIFFE identity"
+    );
+    let cache_dir = dir.join("cache");
+    let peer_addr_file = dir.join("peer.addr");
+
+    // Partial TLS (--tls-reload-interval-ms alone) must fail closed.
+    let bad_status = Command::new(env!("CARGO_BIN_EXE_rvisor-worker-pager"))
+        .args([
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--tls-reload-interval-ms",
+            "50",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run pager with partial tls");
+    assert!(
+        !bad_status.success(),
+        "--tls-reload-interval-ms without required --tls-* flags must fail closed"
+    );
+
+    let _pager = ChildGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker-pager"))
+            .args([
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--peer-listen",
+                "127.0.0.1:0",
+                "--peer-addr-file",
+                peer_addr_file.to_str().unwrap(),
+                "--tls-cert",
+                cert_pem.to_str().unwrap(),
+                "--tls-key",
+                key_pem.to_str().unwrap(),
+                "--tls-trust-bundle",
+                bundle_pem.to_str().unwrap(),
+                "--tls-trust-domain",
+                TRUST_DOMAIN,
+                "--tls-region",
+                REGION,
+                "--tls-reload-interval-ms",
+                "25",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mTLS pager with --peer-listen and hot-reload"),
+    ));
+    let peer_addr = wait_socket_addr_file(&peer_addr_file);
+    let sni = ServerName::try_from("pager-peer.rvisor.internal").unwrap();
+
+    let g1_client = PeerStreamClient::new(peer_addr)
+        .with_timeout(Duration::from_secs(2))
+        .with_tls_config(sni.clone(), g1_client_tls);
+
+    // 1. G1 client completes TLS 1.3 handshake and reaches RVPM handler (structured Unauthorized).
+    let err = g1_client
+        .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
+        .expect_err("unknown transfer returns structured Unauthorized");
+    assert!(
+        matches!(err, PagerError::Unauthorized(_)),
+        "expected structured Unauthorized under G1, got {err:?}"
+    );
+
+    // 2. Corrupt key write + wrong SPIFFE identity write must fail safe (G1 stays active).
+    let saved_key = fs::read(&key_pem).unwrap();
+    fs::write(
+        &key_pem,
+        "-----BEGIN PRIVATE KEY-----\ncorrupt\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let err = g1_client
+        .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
+        .expect_err("G1 stays active after corrupt key write");
+    assert!(
+        matches!(err, PagerError::Unauthorized(_)),
+        "expected structured Unauthorized after corrupt write, got {err:?}"
+    );
+    fs::write(&key_pem, &saved_key).unwrap();
+
+    let wrong_leaf = authority
+        .issue_leaf(&wrong_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let _ = write_svid_pems(&dir.0, "pager", &wrong_leaf, &g1_bundle_ders);
+    thread::sleep(Duration::from_millis(80));
+    let err = g1_client
+        .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
+        .expect_err("G1 stays active after wrong SPIFFE ID write");
+    assert!(
+        matches!(err, PagerError::Unauthorized(_)),
+        "expected structured Unauthorized after wrong identity write, got {err:?}"
+    );
+
+    // 3. Full Loop 1 Root CA rotation + Loop 2 leaf renewal + G1 retirement without restart.
+    authority
+        .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+        .unwrap();
+    let srv_leaf_g2 = authority
+        .issue_leaf(&server_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let cli_leaf_g2 = authority
+        .issue_leaf(&client_worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    authority.retire_previous_root();
+
+    let g2_bundle = authority.trust_bundle_store().current();
+    assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+    let g2_bundle_ders: Vec<Vec<u8>> = g2_bundle
+        .anchors()
+        .iter()
+        .map(|a| a.raw_der.clone())
+        .collect();
+    let g2_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&cli_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::exact(server_worker_id),
+    )
+    .expect("build G2 client TLS");
+    let g2_client = PeerStreamClient::new(peer_addr)
+        .with_timeout(Duration::from_secs(2))
+        .with_tls_config(sni, g2_client_tls);
+
+    let _ = write_svid_pems(&dir.0, "pager", &srv_leaf_g2, &g2_bundle_ders);
+
+    // Poll until the running pager hot-reloads G2 (reaches RVPM Unauthorized instead of Io error).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match g2_client.release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32])) {
+            Err(PagerError::Unauthorized(_)) => break,
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+            other => panic!("G2 client did not reach RVPM handler after hot-reload: {other:?}"),
+        }
+    }
+
+    // Retired G1 client must now fail TLS 1.3 handshake with Io error before RVPM handler.
+    let err = g1_client
+        .release(42, "unknown-transfer", &PeerTransferToken::new([0x33; 32]))
+        .expect_err("retired G1 client must be rejected after G2 trust-bundle hot-reload");
+    assert!(
+        matches!(err, PagerError::Io(_)),
+        "expected TLS Io rejection for retired G1 client, got {err:?}"
     );
 }
