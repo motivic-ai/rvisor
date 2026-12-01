@@ -12,12 +12,12 @@ repository on the client host. Every host is Linux with `python3`, reached by no
 Every remote process is started in its own directory below a fresh run directory under
 `--work-dir`, with its pid and start time recorded there, and is stopped through that record,
 also when the run fails or this script is interrupted or sent SIGTERM. Afterwards each node's
-directory keeps `pid`, `stdout.log` and `stderr.log` (its `state` is removed), and the client's
-keeps those, the histories and `summary.json`.
+directory keeps `pid`, `stdout.log`, `stderr.log` and, unless it was killed, `exit` (its `state`
+is removed), and the client's keeps those, `mark`, the histories and `summary.json`.
 
 Exit status: that of `data_workloads run` (0 clean, 1 violation, 3 incomplete) when the run
 happened as described: every node up, the leader killed, every workload with acknowledged
-operations before and after the kill. Otherwise 2.
+operations before the kill and, in a clean run, after it. Otherwise 2.
 """
 
 from __future__ import annotations
@@ -52,17 +52,19 @@ with open("exit", "w") as f:
 def start_time(pid):
     try:
         with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[19]
+            fields = f.read().rsplit(")", 1)[1].split()
     except OSError:
         return None
+    return None if fields[0] == "Z" else fields[19]
 
 def running():
     try:
         with open(os.path.join(d, "pid")) as f:
             pid, started = f.read().split()
+        pid = int(pid)
     except (OSError, ValueError):
         return None
-    return int(pid) if int(pid) > 1 and start_time(pid) == started else None
+    return pid if pid > 1 and start_time(pid) == started else None
 
 def tail(name):
     try:
@@ -87,18 +89,21 @@ elif op == "start":
     with open(os.path.join(d, "pid"), "w") as f:
         f.write(f"{p.pid} {start_time(p.pid)}")
 elif op == "state":
+    # The wrapper writes `exit` before it ends, so look at the process first.
+    alive = running() is not None
     status = tail("exit")
-    print(json.dumps({
-        "alive": running() is not None,
-        "exit": int(status) if status else None,
-        "stderr": tail("stderr.log"),
-    }))
+    print(json.dumps({"alive": alive, "exit": int(status) if status else None, "stderr": tail("stderr.log")}))
 elif op == "stop":
+    if req.get("must_run") and running() is None:
+        sys.exit(f"{d}: not running")
     for sig in req["signals"]:
         pid = running()
         if pid is None:
             break
-        os.killpg(pid, getattr(signal, sig))
+        try:
+            os.killpg(pid, getattr(signal, sig))
+        except ProcessLookupError:
+            break
         for _ in range(30):
             if running() is None:
                 break
@@ -110,14 +115,14 @@ elif op == "stop":
 elif op == "touch":
     open(req["path"], "w").close()
 elif op == "read":
-    with open(req["path"]) as f:
+    with open(req["path"], errors="replace") as f:
         sys.stdout.write(f.read())
 else:
     sys.dont_write_bytecode = True
     sys.path[:0] = req["pythonpath"]
     if op == "workloads":
-        from data_workloads import ALL_WORKLOADS
-        print(json.dumps(list(ALL_WORKLOADS)))
+        from data_workloads import ALL_WORKLOADS, COMPARABLE_WORKLOADS
+        print(json.dumps({"all": list(ALL_WORKLOADS), "comparable": list(COMPARABLE_WORKLOADS)}))
     elif op == "leaders":
         from data_workloads.rvisor_adapter import RvisorAdapter
         deadline = time.monotonic() + req["wait_s"]
@@ -177,12 +182,11 @@ def run(args: argparse.Namespace, nodes: list[tuple[str, str]], started: list[tu
     work_dir, src = json.loads(remote(args.client, op="init", paths=[args.work_dir, args.src]))["paths"]
     client_dir = f"{work_dir}/{run_name}/client"
     pythonpath = [f"{src}/crates/rvisor-infra-data/workloads", f"{src}/python/src"]
-    workloads = json.loads(remote(args.client, op="workloads", pythonpath=pythonpath))
-    if args.workloads != "all":
-        unknown = sorted(set(args.workloads.split(",")) - set(workloads))
-        if unknown:
-            raise Failed(f"unknown workloads: {', '.join(unknown)}")
-        workloads = args.workloads.split(",")
+    known = json.loads(remote(args.client, op="workloads", pythonpath=pythonpath))
+    workloads = known.get(args.workloads) or args.workloads.split(",")
+    unknown = sorted(set(workloads) - set(known["all"]))
+    if unknown:
+        raise Failed(f"unknown workloads: {', '.join(unknown)}")
 
     def state(dest: str, d: str, what: str, *, must_run: bool) -> dict:
         s = json.loads(remote(dest, op="state", dir=d))
@@ -236,7 +240,7 @@ def run(args: argparse.Namespace, nodes: list[tuple[str, str]], started: list[tu
     state(args.client, client_dir, "the workload run", must_run=True)
     nodes_running(everyone)
     victim = leader()
-    remote(nodes[victim][0], op="stop", dir=dirs[victim], signals=["SIGKILL"])
+    remote(nodes[victim][0], op="stop", dir=dirs[victim], signals=["SIGKILL"], must_run=True)
     remote(args.client, op="touch", path=f"{client_dir}/mark")
     log(f"killed the leader, node {victim + 1}, and wrote the mark")
 
@@ -295,8 +299,8 @@ def main() -> int:
             ap.error("--node is SSH_DEST=ADDRESS with an IPv4 address")
     if any(d.startswith("-") for d in [args.client, *(dest for dest, _ in nodes)]):
         ap.error("an ssh destination cannot start with '-'")
-    if not (args.work_dir and args.src and args.node_bin and args.workloads and args.durability):
-        ap.error("--work-dir, --src, --node-bin, --workloads and --durability cannot be empty")
+    if not (args.client and args.work_dir and args.src and args.node_bin and args.workloads and args.durability):
+        ap.error("--client, --work-dir, --src, --node-bin, --workloads and --durability cannot be empty")
     for flag in ("kill_after", "after_kill", "drain_timeout"):
         if not (math.isfinite(getattr(args, flag)) and getattr(args, flag) > 0.0):
             ap.error(f"--{flag.replace('_', '-')} must be > 0")

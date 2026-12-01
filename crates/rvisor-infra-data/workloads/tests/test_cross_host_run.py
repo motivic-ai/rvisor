@@ -35,16 +35,19 @@ class CrossHostRunArgumentTests(unittest.TestCase):
             _NODES[:4] + ["--node", "=10.0.0.3"] + _REST,
             _NODES[:4] + ["--node", "c"] + _REST,
             _NODES[:4] + ["--node", "c=::1"] + _REST,
-            _NODES[:4] + ["--node", "-oProxyCommand=x=10.0.0.3"] + _REST,
+            _NODES[:4] + ["--node=-oProxyCommand=x=10.0.0.3"] + _REST,
+            _NODES + ["--client=-oProxyCommand=x", "--node-bin", "/x", "--src", "/y"],
+            _NODES + ["--client", "", "--node-bin", "/x", "--src", "/y"],
             _NODES + _REST + ["--work-dir", ""],
             _NODES + _REST + ["--kill-after", "0"],
             _NODES + _REST + ["--after-kill", "nan"],
             _NODES + _REST + ["--drain-timeout", "-1"],
             _NODES + _REST + ["--clients", "0"],
         ):
-            proc = _run(bad)
+            # Refused while parsing (the usage line), and no ssh to run if one slips through.
+            proc = _run(bad, PATH="/nonexistent-dir")
             self.assertEqual(proc.returncode, 2, msg=f"{bad}\n{proc.stderr}")
-            self.assertIn("error:", proc.stderr, msg=str(bad))
+            self.assertIn("usage:", proc.stderr, msg=str(bad))
 
     def test_a_missing_ssh_is_exit_2_not_a_traceback(self) -> None:
         proc = _run(_NODES + _REST, PATH="/nonexistent-dir")
@@ -53,7 +56,7 @@ class CrossHostRunArgumentTests(unittest.TestCase):
 
 
 _FAKE_PACKAGE = {
-    "__init__.py": 'ALL_WORKLOADS = ("w",)\n',
+    "__init__.py": 'ALL_WORKLOADS = ("w", "x")\nCOMPARABLE_WORKLOADS = ("w",)\n',
     "rvisor_adapter.py": """
 class _Counter:
     def get(self):
@@ -99,29 +102,35 @@ class CrossHostRunExitStatusTests(unittest.TestCase):
                 path.write_text("#!/bin/sh\n" + text)
                 path.chmod(0o755)
 
-            def run(case: tuple[int, tuple[int, int] | None, int]) -> None:
-                status, marks, want = case
+            def run(case: tuple[int, tuple[int, int] | None, str, int, str]) -> None:
+                status, marks, workloads, want, shown = case
                 summary = "" if marks is None else json.dumps(
                     {"workloads": {"w": {"ok_before_mark": marks[0], "ok_after_mark": marks[1]}}}
                 )
                 proc = _run(
                     ["--node", "a=127.0.0.1", "--node", "b=127.0.0.2", "--node", "c=127.0.0.3",
                      "--client", "c", "--node-bin", str(root / "node"), "--src", str(root / "src"),
-                     "--work-dir", str(root / f"work-{status}-{marks}"),
-                     "--kill-after", "0.2", "--after-kill", "0.2"],
+                     "--work-dir", str(root / f"work {case}"),
+                     "--kill-after", "0.2", "--after-kill", "0.2", "--workloads", workloads],
                     PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_EXIT=str(status), FAKE_SUMMARY=summary,
                 )
-                self.assertEqual(proc.returncode, want, msg=f"{case}\n{proc.stdout}\n{proc.stderr}")
-                self.assertIn("RESULT workload=w", proc.stdout, msg=str(case))
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, want, msg=f"{case}\n{output}")
+                self.assertIn(shown, output, msg=str(case))
 
+            result = "RESULT workload=w"
             cases = [
-                (0, (5, 5), 0),
-                (1, (5, 5), 1),
-                (3, (5, 0), 3),  # an incomplete run may have nothing acknowledged after the kill
-                (0, (5, 0), 2),
-                (0, (0, 5), 2),
-                (1, None, 2),  # the client crashed
-                (127, (5, 5), 2),
+                (0, (5, 5), "comparable", 0, result),
+                (1, (5, 5), "comparable", 1, result),
+                (3, (5, 0), "comparable", 3, result),  # incomplete: nothing after the kill is allowed
+                (0, (5, 0), "comparable", 2, result),
+                (0, (0, 5), "comparable", 2, result),
+                (1, None, "comparable", 2, result),  # the client crashed
+                (127, (5, 5), "comparable", 2, result),
+                # The summary must cover every workload asked for, by name or by set.
+                (0, (5, 5), "w", 0, result),
+                (0, (5, 5), "all", 2, "x has no acknowledged operation"),
+                (0, (5, 5), "w,nope", 2, "unknown workloads: nope"),
             ]
             with ThreadPoolExecutor(len(cases)) as pool:
                 list(pool.map(run, cases))
