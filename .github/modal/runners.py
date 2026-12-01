@@ -276,7 +276,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                         def decide():
                             # None for the native path, or an offer the VM now holds.
                             proposal = live_shards.offer(repo, job, gh)
-                            if proposal and not gave_up.is_set() and live_shards.publish_offer(sb, proposal[0]):
+                            if proposal and not gave_up.is_set() and live_shards.publish_offer(sb, proposal[0], fresh):
                                 return proposal
 
                         def patiently():
@@ -284,6 +284,8 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                                 try:
                                     return decide()
                                 except transient as error:
+                                    if gave_up.is_set() or sb.poll() is not None:
+                                        raise
                                     print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
                                     if gave_up.wait(2):
                                         raise
@@ -318,7 +320,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                         elif fresh:
                             # An offer that reached the VM unacknowledged would cost the job 90 s of waiting for a claim.
                             release = ("sh", "-c", 'rm -f "$1/offer"; touch /run/rvisor-ci/assigned', "sh", live_shards.STATE)
-                    if within(RELEASE_ANSWER_LIMIT, lambda: sb.exec(*release).wait()):
+                    if within(RELEASE_ANSWER_LIMIT, lambda: sb.exec(*release, timeout=RELEASE_ANSWER_LIMIT).wait()):
                         raise RuntimeError(f"could not release job {job['id']}")
                     assigned = True
                     held = waited(current, time.time(), "started_at")
