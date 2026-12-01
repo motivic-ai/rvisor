@@ -511,13 +511,23 @@ mod linux {
                 .unwrap();
             let proc = procfs.filesystem();
             let dir = CreateInodeSpec::directory(0o555);
-            let (sys, _) = proc
-                .create_entry(&thread, proc.root_dentry(), b"sys", &dir, false)
-                .unwrap();
+            let (sys, pinned_sys) =
+                match proc.create_entry(&thread, proc.root_dentry(), b"sys", &dir, false) {
+                    Ok((d, _)) => (d, false),
+                    Err(Errno::EEXIST) => (
+                        proc.lookup_child_pinned(&thread, proc.root_dentry(), b"sys")
+                            .unwrap(),
+                        true,
+                    ),
+                    Err(e) => panic!("create /proc/sys: {e:?}"),
+                };
             proc.create_entry(&thread, proc.root_dentry(), b"net", &dir, false)
                 .unwrap();
             proc.create_entry(&thread, sys, b"net", &dir, false)
                 .unwrap();
+            if pinned_sys {
+                proc.unpin_dentry(&thread, sys);
+            }
             proc_opt = Some(procfs);
         });
         let _proc = proc_opt.unwrap();

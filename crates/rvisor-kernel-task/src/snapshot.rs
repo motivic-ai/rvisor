@@ -18,7 +18,7 @@ use rvisor_kernel_core::kind::{Task, ThreadGroup};
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread, RowWriteGuard};
 
 use crate::futex::FUTEX_TID_MASK;
-use crate::resources::{NR_OPEN_MAX, RLIM_NLIMITS, RLIMIT_NOFILE, RLimit, TASK_COMM_LEN};
+use crate::resources::{NR_OPEN_HARD_MAX, RLIM_NLIMITS, RLIMIT_NOFILE, RLimit, TASK_COMM_LEN};
 use crate::signal::{PendingSignalQueue, PlainSigAction, QueuedSigInfo};
 use crate::tables::TaskTables;
 
@@ -165,7 +165,7 @@ impl TaskTables {
         state: &ProcessSnapshotState,
     ) -> Result<(), Errno> {
         let limits_ok = state.limits.iter().all(|l| l.cur <= l.max)
-            && state.limits[RLIMIT_NOFILE as usize].max <= NR_OPEN_MAX;
+            && state.limits[RLIMIT_NOFILE as usize].max <= NR_OPEN_HARD_MAX;
         if !limits_ok || state.dumpable > 2 || state.next_tid > FUTEX_TID_MASK {
             return Err(Errno::EINVAL);
         }
@@ -563,7 +563,7 @@ impl TaskTreeSnapshot {
                 ));
             }
             let limits_ok = tg.limits.iter().all(|l| l.cur <= l.max)
-                && tg.limits[RLIMIT_NOFILE as usize].max <= NR_OPEN_MAX;
+                && tg.limits[RLIMIT_NOFILE as usize].max <= NR_OPEN_HARD_MAX;
             if !limits_ok {
                 return Err(TaskTreeSnapshotError::Validation(
                     "invalid rlimits in thread group",

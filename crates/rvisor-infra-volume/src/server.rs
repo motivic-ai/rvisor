@@ -345,8 +345,6 @@ fn complete_server_handshake(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let deadline = Instant::now() + FRAME_IO_TIMEOUT;
-    stream.set_read_timeout(Some(IDLE_POLL_TIMEOUT))?;
-    stream.set_write_timeout(Some(FRAME_IO_TIMEOUT))?;
     while conn.is_handshaking() {
         if stop.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -354,13 +352,22 @@ fn complete_server_handshake(
                 "volume server shutting down during TLS handshake",
             ));
         }
-        if Instant::now() >= deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 "volume server TLS handshake timed out",
             ));
         }
+        stream.set_read_timeout(Some(IDLE_POLL_TIMEOUT.min(rem)))?;
+        stream.set_write_timeout(Some(rem))?;
         match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF during volume server TLS handshake",
+                ));
+            }
             Ok(_) => {}
             Err(e)
                 if matches!(
@@ -370,7 +377,21 @@ fn complete_server_handshake(
             {
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Flush any queued TLS alert (e.g. certificate_required / bad_certificate) so
+                // the peer observes the rejection cleanly without waiting for TCP FIN.
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1).min(rem)));
+                while conn.wants_write() {
+                    match conn.write_tls(stream) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(we) if we.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = stream.flush();
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -379,11 +400,38 @@ fn complete_server_handshake(
 fn complete_client_handshake(
     conn: &mut ClientConnection,
     stream: &mut TcpStream,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
     while conn.is_handshaking() {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "volume client TLS handshake timed out",
+                ));
+            }
+            stream.set_read_timeout(Some(rem))?;
+            stream.set_write_timeout(Some(rem))?;
+        }
         match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF during volume client TLS handshake",
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if deadline.is_some()
+                    && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+            {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("volume client TLS handshake timed out: {e}"),
+                ));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -601,7 +649,7 @@ impl VolumeClient {
         let _ = stream.set_nodelay(true);
         let mut conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| VolumeError::Io(io::Error::other(e)))?;
-        complete_client_handshake(&mut conn, &mut stream)?;
+        complete_client_handshake(&mut conn, &mut stream, None)?;
         Ok(Self {
             stream: ClientStream::TcpTls(Box::new(StreamOwned::new(conn, stream))),
             next_corr_id: 1,
@@ -611,9 +659,9 @@ impl VolumeClient {
     /// Connect to a TCP `rvisor-infra-volume` endpoint over TLS 1.3 mTLS with a connect and
     /// handshake timeout.
     ///
-    /// Rejects zero durations with [`VolumeError::InvalidArgument`] and applies `timeout` to both
-    /// the TCP connect and the socket read/write timeouts before running the TLS handshake so
-    /// peer-certificate rejection surfaces immediately at connect time.
+    /// Rejects zero durations with [`VolumeError::InvalidArgument`] and applies `timeout` as a
+    /// strict end-to-end deadline across TCP connect and TLS handshake completion so
+    /// peer-certificate rejection and stalled/trickling peers surface within `timeout`.
     pub fn connect_tcp_tls_timeout(
         addr: SocketAddr,
         timeout: Duration,
@@ -625,13 +673,14 @@ impl VolumeClient {
                 "volume server connect timeout must be non-zero".into(),
             ));
         }
+        let deadline = Instant::now() + timeout;
         let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
         let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
         let mut conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| VolumeError::Io(io::Error::other(e)))?;
-        complete_client_handshake(&mut conn, &mut stream)?;
+        complete_client_handshake(&mut conn, &mut stream, Some(deadline))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         Ok(Self {
             stream: ClientStream::TcpTls(Box::new(StreamOwned::new(conn, stream))),
             next_corr_id: 1,

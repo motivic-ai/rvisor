@@ -60,7 +60,10 @@ pub mod tables;
 pub mod wait;
 pub mod wait_queue;
 
-pub use caps::{CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_NICE, CapSets, TaskCaps};
+pub use caps::{
+    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, CAP_FULL_SET, CAP_LAST_CAP, CAP_SYS_ADMIN,
+    CAP_SYS_NICE, CapSets, TaskCaps,
+};
 pub use clock::{
     ClockId, ClockOffsets, ClockRebase, Deadline, SnapshotClocks, VvarClockSource,
     apply_signed_offset, timespec_to_nanos,
@@ -92,10 +95,11 @@ pub use process::{
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{
-    GroupResources, NR_OPEN_MAX, RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU,
-    RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE,
-    RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO, RLIMIT_RTTIME, RLIMIT_SIGPENDING,
-    RLIMIT_STACK, RLimit, SUID_DUMP_USER, TASK_COMM_LEN, TaskIdentity,
+    GroupResources, NR_OPEN_HARD_MAX, NR_OPEN_MAX, RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_AS,
+    RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_STACK, RLimit, SUID_DUMP_USER, TASK_COMM_LEN,
+    TaskIdentity,
 };
 pub use restart::{
     RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,

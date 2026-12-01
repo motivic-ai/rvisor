@@ -524,7 +524,15 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
 
     let compact_idx = logs[&leader1_id].applied_index();
     logs[&leader1_id].compact_up_to(compact_idx).unwrap();
-    assert!(logs[&leader1_id].snapshot_index() >= compact_idx);
+    let leader_snap_deadline = Instant::now() + CATCHUP_TIMEOUT;
+    while logs[&leader1_id].snapshot_index() < compact_idx {
+        assert!(
+            Instant::now() < leader_snap_deadline,
+            "leader {leader1_id} did not publish snapshot_index >= {compact_idx} (snapshot_index={})",
+            logs[&leader1_id].snapshot_index()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 
     // Restart Follower B with its mTLS identity at its original Raft address -> must catch up
     // via InstallSnapshot over mTLS 1.3!
@@ -555,18 +563,15 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
     let node_b =
         Arc::new(RaftNode::spawn(cfg_b, VolumeRaftStateMachine::new(), Some(bound_b)).unwrap());
     let catchup_deadline = Instant::now() + CATCHUP_TIMEOUT;
-    while node_b.applied_index() < compact_idx {
+    while node_b.applied_index() < compact_idx || node_b.snapshot_index() < compact_idx {
         assert!(
             Instant::now() < catchup_deadline,
-            "follower B did not catch up via mTLS InstallSnapshot (applied={}, want={compact_idx})",
-            node_b.applied_index()
+            "follower B did not catch up via mTLS InstallSnapshot (applied={}, snapshot_index={}, want={compact_idx})",
+            node_b.applied_index(),
+            node_b.snapshot_index()
         );
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        node_b.snapshot_index() >= compact_idx,
-        "expected Follower B to receive RVVR snapshot over mTLS"
-    );
 
     // Rogue node carrying a wrong-cluster SVID ("vol-other") must NOT be able to replicate or
     // receive entries from the mTLS cluster.
@@ -1222,4 +1227,119 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
         attr_after_failover,
         VolumeResponse::Getattr { attr, .. } if attr.inode == ino && (attr.mode & 0o777) == 0o600
     ));
+}
+
+#[test]
+fn volume_client_tls_handshake_bounds_trickling_and_eof_peers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    let now = now_unix_secs();
+    let authority = new_authority(now);
+    let worker_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "w-stall")).unwrap();
+    let worker_leaf = authority
+        .issue_leaf(&worker_id, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf).unwrap()),
+        authority.trust_bundle_store(),
+        PeerPolicy::roles_in_region(TRUST_DOMAIN, REGION, [SvidRoleKind::Log]),
+    )
+    .unwrap();
+    let sni = ServerName::try_from("rvisor-volume.internal").unwrap();
+
+    // 1. Trickling peer that sends 1 incomplete TLS record byte (0x16) and stalls.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    stall_listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let stall_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_bg.load(Ordering::Relaxed) {
+            match stall_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&[0x16]);
+                    let _ = s.flush();
+                    held.push(s);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    // 2. Immediate-EOF peer that accepts TCP and immediately closes without sending bytes.
+    let eof_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let eof_addr = eof_listener.local_addr().unwrap();
+    eof_listener.set_nonblocking(true).unwrap();
+    let stop_eof = Arc::clone(&stop);
+    let eof_thread = thread::spawn(move || {
+        while !stop_eof.load(Ordering::Relaxed) {
+            match eof_listener.accept() {
+                Ok((s, _)) => drop(s),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    struct StopGuard {
+        stop: Arc<AtomicBool>,
+        joins: Vec<thread::JoinHandle<()>>,
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for j in self.joins.drain(..) {
+                let _ = j.join();
+            }
+        }
+    }
+    let _guard = StopGuard {
+        stop,
+        joins: vec![stall_thread, eof_thread],
+    };
+
+    // Trickling peer must time out promptly within bounded timeout (not loop indefinitely).
+    let start = Instant::now();
+    let err = VolumeClient::connect_tcp_tls_timeout(
+        stall_addr,
+        Duration::from_millis(250),
+        sni.clone(),
+        Arc::clone(&worker_tls),
+    )
+    .err()
+    .expect("trickling TLS peer must time out");
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(err, VolumeError::Io(ref io_e) if io_e.kind() == std::io::ErrorKind::TimedOut),
+        "expected Io(TimedOut), got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "trickling TLS handshake exceeded timeout bound: elapsed={elapsed:?}"
+    );
+
+    // Immediate-EOF peer must fail promptly with EOF/connection error (never spin).
+    let start = Instant::now();
+    let err =
+        VolumeClient::connect_tcp_tls_timeout(eof_addr, Duration::from_secs(2), sni, worker_tls)
+            .err()
+            .expect("immediate-EOF peer must fail TLS handshake");
+    assert!(matches!(err, VolumeError::Io(_)), "got {err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "immediate-EOF peer spun instead of failing immediately"
+    );
 }

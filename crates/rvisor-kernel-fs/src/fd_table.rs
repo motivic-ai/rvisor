@@ -37,7 +37,7 @@ const FD_CHUNK_LEN: u32 = 1 << FD_CHUNK_SHIFT;
 pub const DEFAULT_NOFILE_LIMIT: u32 = 1024;
 
 /// Absolute maximum FD index supported by `SparseRadixArray` (`65536 * 256 = 16_777_216`).
-pub const MAX_FD_LIMIT: u32 = 1_048_576;
+pub const MAX_FD_LIMIT: u32 = 16_777_216;
 
 define_atomic_row! {
     /// Single 16-byte lock-free FD table slot stored inside `SparseRadixArray`.
