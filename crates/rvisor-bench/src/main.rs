@@ -1016,6 +1016,36 @@ enum GpuCliAction {
     },
 }
 
+fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+        _ => (arg, None),
+    }
+}
+
+fn take_flag_val(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{flag} requires an argument"))
+}
+
+fn reject_inline_val(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if inline.is_some() {
+        Err(format!("{flag} does not take a value"))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliAction, String> {
     let mut cfg = GpuBenchConfig::default();
     let mut json = false;
@@ -1023,30 +1053,28 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
     let mut compare: Option<PathBuf> = None;
     let mut i = 1;
 
-    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
-        *i += 1;
-        args.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("{flag} requires an argument"))
-    };
-
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(GpuCliAction::Help),
+        let raw_arg = args[i].as_str();
+        let (flag, inline) = split_long_flag(raw_arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_val(flag, inline)?;
+                return Ok(GpuCliAction::Help);
+            }
             "--iters" => {
-                let raw = take_val(args, &mut i, "--iters")?;
+                let raw = take_flag_val(args, &mut i, "--iters", inline)?;
                 cfg.iters = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --iters `{raw}`: {e}"))?;
             }
             "--warmup" => {
-                let raw = take_val(args, &mut i, "--warmup")?;
+                let raw = take_flag_val(args, &mut i, "--warmup", inline)?;
                 cfg.warmup = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --warmup `{raw}`: {e}"))?;
             }
             "--workloads" => {
-                let raw = take_val(args, &mut i, "--workloads")?;
+                let raw = take_flag_val(args, &mut i, "--workloads", inline)?;
                 let mut list = Vec::new();
                 for tok in raw.split(',') {
                     let tok = tok.trim();
@@ -1064,37 +1092,60 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
                 cfg.workloads = list;
             }
             "--runsc-bin" => {
-                cfg.runsc_bin = Some(PathBuf::from(take_val(args, &mut i, "--runsc-bin")?));
+                cfg.runsc_bin = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--runsc-bin",
+                    inline,
+                )?));
             }
             "--runsc-platform" => {
-                cfg.runsc_platform = take_val(args, &mut i, "--runsc-platform")?;
+                cfg.runsc_platform = take_flag_val(args, &mut i, "--runsc-platform", inline)?;
             }
-            "--skip-runsc" => cfg.skip_runsc = true,
+            "--skip-runsc" => {
+                reject_inline_val(flag, inline)?;
+                cfg.skip_runsc = true;
+            }
             "--warden-bin" => {
-                cfg.warden_bin = Some(PathBuf::from(take_val(args, &mut i, "--warden-bin")?));
+                cfg.warden_bin = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--warden-bin",
+                    inline,
+                )?));
             }
             "--broker-bin" => {
-                cfg.broker_bin = Some(PathBuf::from(take_val(args, &mut i, "--broker-bin")?));
+                cfg.broker_bin = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--broker-bin",
+                    inline,
+                )?));
             }
             "--rvisor-platform" | "--platform" => {
-                let flag = args[i].as_str();
-                cfg.rvisor_platform = take_val(args, &mut i, flag)?;
+                cfg.rvisor_platform = take_flag_val(args, &mut i, flag, inline)?;
             }
             "--image" => {
-                cfg.image = Some(take_val(args, &mut i, "--image")?);
+                cfg.image = Some(take_flag_val(args, &mut i, "--image", inline)?);
             }
             "--blob-dir" => {
-                cfg.blob_dir = Some(PathBuf::from(take_val(args, &mut i, "--blob-dir")?));
+                cfg.blob_dir = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--blob-dir",
+                    inline,
+                )?));
             }
             "--rootfs" => {
-                cfg.rootfs = Some(PathBuf::from(take_val(args, &mut i, "--rootfs")?));
+                cfg.rootfs = Some(PathBuf::from(take_flag_val(
+                    args, &mut i, "--rootfs", inline,
+                )?));
             }
             "--driver-layer" | "--nvidia-driver-layer" => {
-                let flag = args[i].as_str();
-                cfg.driver_layer = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+                cfg.driver_layer = Some(PathBuf::from(take_flag_val(args, &mut i, flag, inline)?));
             }
             "--guest-uuid" => {
-                let raw = take_val(args, &mut i, "--guest-uuid")?;
+                let raw = take_flag_val(args, &mut i, "--guest-uuid", inline)?;
                 if raw.eq_ignore_ascii_case("none") {
                     cfg.guest_uuid = None;
                 } else {
@@ -1102,7 +1153,7 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
                 }
             }
             "--guest-pci" => {
-                let raw = take_val(args, &mut i, "--guest-pci")?;
+                let raw = take_flag_val(args, &mut i, "--guest-pci", inline)?;
                 if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
                     cfg.guest_pci = None;
                 } else {
@@ -1110,15 +1161,43 @@ fn parse_gpu_args(args: &[String], torch_env: Option<PathBuf>) -> Result<GpuCliA
                 }
             }
             "--torch-python" => {
-                cfg.torch_python = Some(PathBuf::from(take_val(args, &mut i, "--torch-python")?));
+                cfg.torch_python = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--torch-python",
+                    inline,
+                )?));
             }
-            "--cold" => cfg.cold = true,
-            "--require-gpu" => cfg.require_gpu = true,
-            "--self-test" => cfg.self_test = true,
-            "--json" => json = true,
-            "--save" => save = Some(PathBuf::from(take_val(args, &mut i, "--save")?)),
-            "--compare" => compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?)),
-            other => return Err(format!("unknown `gpu` option: {other}")),
+            "--cold" => {
+                reject_inline_val(flag, inline)?;
+                cfg.cold = true;
+            }
+            "--require-gpu" => {
+                reject_inline_val(flag, inline)?;
+                cfg.require_gpu = true;
+            }
+            "--self-test" => {
+                reject_inline_val(flag, inline)?;
+                cfg.self_test = true;
+            }
+            "--json" => {
+                reject_inline_val(flag, inline)?;
+                json = true;
+            }
+            "--save" => {
+                save = Some(PathBuf::from(take_flag_val(
+                    args, &mut i, "--save", inline,
+                )?));
+            }
+            "--compare" => {
+                compare = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--compare",
+                    inline,
+                )?));
+            }
+            _ => return Err(format!("unknown `gpu` option: {raw_arg}")),
         }
         i += 1;
     }
@@ -1247,42 +1326,48 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
     let mut compare: Option<PathBuf> = None;
     let mut i = 1;
 
-    let take_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
-        *i += 1;
-        args.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("{flag} requires an argument"))
-    };
-
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(GpuSnapshotCliAction::Help),
+        let raw_arg = args[i].as_str();
+        let (flag, inline) = split_long_flag(raw_arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_val(flag, inline)?;
+                return Ok(GpuSnapshotCliAction::Help);
+            }
             "--vram-sizes" => {
-                let raw = take_val(args, &mut i, "--vram-sizes")?;
+                let raw = take_flag_val(args, &mut i, "--vram-sizes", inline)?;
                 cfg.vram_sizes = GpuSnapshotConfig::parse_vram_sizes(&raw)?;
             }
             "--runs" => {
-                let raw = take_val(args, &mut i, "--runs")?;
+                let raw = take_flag_val(args, &mut i, "--runs", inline)?;
                 cfg.runs = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --runs `{raw}`: {e}"))?;
             }
             "--warden" | "--warden-bin" => {
-                let flag = args[i].as_str();
-                cfg.warden = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+                cfg.warden = Some(PathBuf::from(take_flag_val(args, &mut i, flag, inline)?));
             }
             "--gpuio-broker" | "--broker-bin" => {
-                let flag = args[i].as_str();
-                cfg.gpuio_broker = Some(PathBuf::from(take_val(args, &mut i, flag)?));
+                cfg.gpuio_broker = Some(PathBuf::from(take_flag_val(args, &mut i, flag, inline)?));
             }
             "--cuda-probe" => {
-                cfg.cuda_probe = Some(PathBuf::from(take_val(args, &mut i, "--cuda-probe")?));
+                cfg.cuda_probe = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--cuda-probe",
+                    inline,
+                )?));
             }
             "--uvm-probe" => {
-                cfg.uvm_probe = Some(PathBuf::from(take_val(args, &mut i, "--uvm-probe")?));
+                cfg.uvm_probe = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--uvm-probe",
+                    inline,
+                )?));
             }
             "--gpu-uuids" => {
-                let raw = take_val(args, &mut i, "--gpu-uuids")?;
+                let raw = take_flag_val(args, &mut i, "--gpu-uuids", inline)?;
                 let uuids: Vec<String> = raw
                     .split(',')
                     .map(|s| s.trim().to_owned())
@@ -1294,7 +1379,12 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
                 cfg.gpu_uuids = uuids;
             }
             "--json" => {
-                if let Some(next) = args.get(i + 1)
+                if let Some(v) = inline {
+                    if v.is_empty() {
+                        return Err("--json requires a non-empty path".to_owned());
+                    }
+                    json_path = Some(PathBuf::from(v));
+                } else if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
                 {
                     i += 1;
@@ -1304,21 +1394,37 @@ fn parse_gpu_snapshot_args(args: &[String]) -> Result<GpuSnapshotCliAction, Stri
                 }
             }
             "--save" => {
-                json_path = Some(PathBuf::from(take_val(args, &mut i, "--save")?));
+                json_path = Some(PathBuf::from(take_flag_val(
+                    args, &mut i, "--save", inline,
+                )?));
             }
             "--compare" => {
-                compare = Some(PathBuf::from(take_val(args, &mut i, "--compare")?));
+                compare = Some(PathBuf::from(take_flag_val(
+                    args,
+                    &mut i,
+                    "--compare",
+                    inline,
+                )?));
             }
             "--max-regression-pct" => {
-                let raw = take_val(args, &mut i, "--max-regression-pct")?;
+                let raw = take_flag_val(args, &mut i, "--max-regression-pct", inline)?;
                 cfg.max_regression_pct = raw
                     .parse::<f64>()
                     .map_err(|e| format!("invalid --max-regression-pct `{raw}`: {e}"))?;
             }
-            "--allow-unavailable" => cfg.allow_unavailable = true,
-            "--require-native" => cfg.allow_unavailable = false,
-            "--self-test" => cfg.self_test = true,
-            other => return Err(format!("unknown `gpu-snapshot` option: {other}")),
+            "--allow-unavailable" => {
+                reject_inline_val(flag, inline)?;
+                cfg.allow_unavailable = true;
+            }
+            "--require-native" => {
+                reject_inline_val(flag, inline)?;
+                cfg.allow_unavailable = false;
+            }
+            "--self-test" => {
+                reject_inline_val(flag, inline)?;
+                cfg.self_test = true;
+            }
+            _ => return Err(format!("unknown `gpu-snapshot` option: {raw_arg}")),
         }
         i += 1;
     }
@@ -1630,10 +1736,102 @@ mod tests {
         assert!(parse_gpu_args(&s(&["gpu", "--workloads", "nope"]), None).is_err());
         assert!(parse_gpu_args(&s(&["gpu", "--image", "deadbeef"]), None).is_err());
         assert!(parse_gpu_args(&s(&["gpu", "--unknown-flag"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--self-test=1"]), None).is_err());
+        assert!(parse_gpu_args(&s(&["gpu", "--skip-runsc=true"]), None).is_err());
         assert_eq!(
             parse_gpu_args(&s(&["gpu", "--help"]), None).unwrap(),
             GpuCliAction::Help
         );
+    }
+
+    #[test]
+    fn gpu_cli_accepts_equals_spelling() {
+        let eq = parse_gpu_args(
+            &s(&[
+                "gpu",
+                "--iters=5",
+                "--warmup=2",
+                "--workloads=nvidia-smi,ckpt_cycle",
+                "--runsc-bin=/opt/runsc",
+                "--runsc-platform=kvm",
+                "--warden-bin=/opt/warden",
+                "--broker-bin=/opt/broker",
+                "--rvisor-platform=ptrace",
+                "--image=abc123",
+                "--blob-dir=/tmp/blobs",
+                "--driver-layer=/tmp/layer",
+                "--guest-uuid=none",
+                "--guest-pci=none",
+                "--save=/tmp/out.json",
+                "--compare=/tmp/base.json",
+            ]),
+            None,
+        )
+        .unwrap();
+        let sp = parse_gpu_args(
+            &s(&[
+                "gpu",
+                "--iters",
+                "5",
+                "--warmup",
+                "2",
+                "--workloads",
+                "nvidia-smi,ckpt_cycle",
+                "--runsc-bin",
+                "/opt/runsc",
+                "--runsc-platform",
+                "kvm",
+                "--warden-bin",
+                "/opt/warden",
+                "--broker-bin",
+                "/opt/broker",
+                "--rvisor-platform",
+                "ptrace",
+                "--image",
+                "abc123",
+                "--blob-dir",
+                "/tmp/blobs",
+                "--driver-layer",
+                "/tmp/layer",
+                "--guest-uuid",
+                "none",
+                "--guest-pci",
+                "none",
+                "--save",
+                "/tmp/out.json",
+                "--compare",
+                "/tmp/base.json",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(eq, sp);
+
+        let snap_eq = parse_gpu_snapshot_args(&s(&[
+            "gpu-snapshot",
+            "--vram-sizes=64MiB,512MiB",
+            "--runs=4",
+            "--warden=/opt/w",
+            "--gpuio-broker=/opt/b",
+            "--json=/tmp/s.json",
+        ]))
+        .unwrap();
+        let snap_sp = parse_gpu_snapshot_args(&s(&[
+            "gpu-snapshot",
+            "--vram-sizes",
+            "64MiB,512MiB",
+            "--runs",
+            "4",
+            "--warden",
+            "/opt/w",
+            "--gpuio-broker",
+            "/opt/b",
+            "--json",
+            "/tmp/s.json",
+        ]))
+        .unwrap();
+        assert_eq!(snap_eq, snap_sp);
+        assert!(parse_gpu_snapshot_args(&s(&["gpu-snapshot", "--self-test=1"])).is_err());
     }
 
     #[test]

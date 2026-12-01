@@ -440,7 +440,7 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
         ]);
         run_checked(&mut build, "build drain-bench binaries (--release)")?;
     } else if args[0] == "gpu" || args[0] == "gpu-snapshot" {
-        let pkgs = gpu_bench_packages(&args[0], &args[1..]);
+        let pkgs = gpu_bench_packages(&args[0], &args[1..], host_has_nvidia_gpu());
         if !pkgs.is_empty() {
             let mut build = Command::new("cargo");
             build.current_dir(root).args(["build", "--release"]);
@@ -521,17 +521,20 @@ fn bench_storage(root: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+fn host_has_nvidia_gpu() -> bool {
+    Path::new("/dev/nvidiactl").exists()
+        && fs::read_to_string("/sys/module/nvidia/version").is_ok_and(|s| !s.trim().is_empty())
 }
 
-fn gpu_bench_packages(subcmd: &str, args: &[String]) -> Vec<&'static str> {
-    if args
-        .iter()
-        .any(|a| matches!(a.as_str(), "-h" | "--help" | "--self-test"))
+fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Vec<&'static str> {
+    if !has_nvidia_gpu
+        || args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-h" | "--help" | "--self-test"))
     {
         return Vec::new();
     }
+    let has_opt = |name: &str| flag_value(args, name).is_some();
     let mut pkgs = Vec::new();
     match subcmd {
         "gpu" => {
@@ -543,21 +546,21 @@ fn gpu_bench_packages(subcmd: &str, args: &[String]) -> Vec<&'static str> {
                     )
                 })
             });
-            if !has_flag(args, "--warden-bin") {
+            if !has_opt("--warden-bin") {
                 pkgs.push("rvisor-warden");
             }
-            if !has_flag(args, "--broker-bin") || wants_ckpt {
+            if !has_opt("--broker-bin") || wants_ckpt {
                 pkgs.push("rvisor-warden-gpuio");
             }
-            if !has_flag(args, "--image") && !has_flag(args, "--rootfs") {
+            if !has_opt("--image") && !has_opt("--rootfs") {
                 pkgs.push("rvisor-image");
             }
         }
         "gpu-snapshot" => {
-            if !has_flag(args, "--warden") && !has_flag(args, "--warden-bin") {
+            if !has_opt("--warden") && !has_opt("--warden-bin") {
                 pkgs.push("rvisor-warden");
             }
-            if !has_flag(args, "--gpuio-broker") && !has_flag(args, "--broker-bin") {
+            if !has_opt("--gpuio-broker") && !has_opt("--broker-bin") {
                 pkgs.push("rvisor-warden-gpuio");
             }
         }
@@ -2784,32 +2787,55 @@ mod tests {
 
     #[test]
     fn gpu_bench_packages_builds_only_needed_binaries() {
-        let pkgs = |subcmd: &str, args: &[&str]| {
+        let pkgs = |subcmd: &str, args: &[&str], has_gpu: bool| {
             gpu_bench_packages(
                 subcmd,
                 &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                has_gpu,
             )
         };
+        assert!(pkgs("gpu", &[], false).is_empty());
+        assert!(pkgs("gpu", &["--require-gpu"], false).is_empty());
+        assert!(pkgs("gpu", &["--workloads=ckpt_cycle"], false).is_empty());
+        assert!(pkgs("gpu-snapshot", &[], false).is_empty());
+
         assert_eq!(
-            pkgs("gpu", &[]),
+            pkgs("gpu", &[], true),
             vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
         );
         assert_eq!(
-            pkgs("gpu", &["--require-gpu"]),
+            pkgs("gpu", &["--require-gpu"], true),
             vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
         );
-        assert!(pkgs("gpu", &["--self-test"]).is_empty());
-        assert!(pkgs("gpu", &["--help"]).is_empty());
+        assert!(pkgs("gpu", &["--self-test"], true).is_empty());
+        assert!(pkgs("gpu", &["--help"], true).is_empty());
         assert_eq!(
-            pkgs("gpu", &["--rootfs", "/r"]),
+            pkgs("gpu", &["--rootfs", "/r"], true),
             vec!["rvisor-warden", "rvisor-warden-gpuio"]
         );
         assert_eq!(
+            pkgs("gpu", &["--rootfs=/r"], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+        );
+        assert!(
             pkgs(
                 "gpu",
-                &["--warden-bin", "/w", "--broker-bin", "/b", "--image", "abc"]
-            ),
-            Vec::<&str>::new()
+                &["--warden-bin", "/w", "--broker-bin", "/b", "--image", "abc"],
+                true,
+            )
+            .is_empty()
+        );
+        assert!(
+            pkgs(
+                "gpu",
+                &["--warden-bin=/w", "--broker-bin=/b", "--image=abc"],
+                true,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pkgs("gpu", &["--warden-bin=/w", "--broker-bin=/b"], true),
+            vec!["rvisor-image"]
         );
         assert_eq!(
             pkgs(
@@ -2822,24 +2848,46 @@ mod tests {
                     "--image",
                     "abc",
                     "--workloads",
-                    "ckpt_cycle"
-                ]
+                    "ckpt_cycle",
+                ],
+                true,
             ),
             vec!["rvisor-warden-gpuio"]
         );
         assert_eq!(
-            pkgs("gpu", &["--warden-bin=/w", "--broker-bin=/b"]),
-            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+            pkgs(
+                "gpu",
+                &[
+                    "--warden-bin=/w",
+                    "--broker-bin=/b",
+                    "--image=abc",
+                    "--workloads=ckpt_cycle",
+                ],
+                true,
+            ),
+            vec!["rvisor-warden-gpuio"]
         );
         assert_eq!(
-            pkgs("gpu-snapshot", &[]),
+            pkgs("gpu-snapshot", &[], true),
             vec!["rvisor-warden", "rvisor-warden-gpuio"]
         );
-        assert!(pkgs("gpu-snapshot", &["--self-test"]).is_empty());
-        assert!(pkgs("gpu-snapshot", &["--warden", "/w", "--gpuio-broker", "/b"]).is_empty());
-        assert_eq!(
-            pkgs("gpu-snapshot", &["--warden=/w", "--gpuio-broker=/b"]),
-            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+        assert!(pkgs("gpu-snapshot", &["--self-test"], true).is_empty());
+        assert!(
+            pkgs(
+                "gpu-snapshot",
+                &["--warden", "/w", "--gpuio-broker", "/b"],
+                true
+            )
+            .is_empty()
+        );
+        assert!(pkgs("gpu-snapshot", &["--warden=/w", "--gpuio-broker=/b"], true).is_empty());
+        assert!(
+            pkgs(
+                "gpu-snapshot",
+                &["--warden-bin=/w", "--broker-bin=/b"],
+                true
+            )
+            .is_empty()
         );
     }
 }
