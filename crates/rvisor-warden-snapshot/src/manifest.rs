@@ -30,8 +30,12 @@ use crate::error::SnapshotError;
 pub const SNAPSHOT_MANIFEST_MAGIC: [u8; 4] = *b"RVSM";
 
 /// Current wire version for [`SnapshotManifest`] payloads. Version 2 added
-/// [`CapturedTaskState::process`] to every live task record.
-pub const SNAPSHOT_MANIFEST_VERSION: u16 = 2;
+/// [`CapturedTaskState::process`] to every live task record. Version 3 marks
+/// image-root snapshots, preventing older restorers from treating image files as anonymous memory.
+pub const SNAPSHOT_MANIFEST_VERSION: u16 = 3;
+pub(crate) const LAST_VERSION_WITHOUT_IMAGE_FILES: u16 = 2;
+/// Filesystem root whose blob is a complete RVIM image index.
+pub const RVIM_FS_KIND: &str = "image_rvim";
 
 /// Minimum supported wire version for [`SnapshotManifest`] payloads. A version 1
 /// manifest without live tasks still loads; one with live tasks is refused, since
@@ -390,6 +394,20 @@ impl SnapshotManifest {
             return Err(SnapshotError::InvalidManifest(
                 "memory_spaces present without SnapshotParts::MEMORY".into(),
             ));
+        }
+
+        let has_image = self.fs_roots.iter().any(|r| r.fs_kind == RVIM_FS_KIND);
+        for vma in self.memory_spaces.iter().flat_map(|s| &s.vmas) {
+            if let Some(oid) = vma.file_object_id
+                && crate::extent_tree::is_image_file(oid)
+                && (self.format_version <= LAST_VERSION_WITHOUT_IMAGE_FILES
+                    || !has_image
+                    || crate::extent_tree::image_file_inode(oid).is_none())
+            {
+                return Err(SnapshotError::InvalidManifest(
+                    "invalid image inode reference or missing image root".into(),
+                ));
+            }
         }
 
         if self.mode == SnapshotMode::Full && self.parent_manifest.is_some() {
