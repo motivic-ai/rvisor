@@ -17,8 +17,8 @@ use super::super::vm::{Kvm, RamSlots, RunPage};
 use super::uapi::{
     KVM_ARM_PREFERRED_TARGET, KVM_ARM_VCPU_INIT, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
     KVM_CAP_ARM_INJECT_EXT_DABT, KVM_CAP_ARM_NISV_TO_USER, KVM_CAP_ARM_PSCI_0_2,
-    KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD, KVM_CAP_MAX_VCPUS,
-    KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD,
+    KVM_CAP_MAX_VCPUS, KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
     KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_TYPE_ARM_VGIC_V3,
     KVM_GET_ONE_REG, KVM_REG_ARM64_CORE_PC, KVM_REG_ARM64_CORE_X0, KVM_REG_ARM64_SYSREG_MPIDR_EL1,
     KVM_SET_ONE_REG, KVM_SET_VCPU_EVENTS, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
@@ -248,6 +248,11 @@ impl MachineArch for Arm64 {
 
         let vm = kvm.create_vm(c_long::from(vm_cfg.ipa_bits))?;
         let dirty_ring_bytes = vm.enable_dirty_ring().ok_or(PlatformError::Unsupported)?;
+        if vm.check_extension(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP) <= 0 {
+            return Err(PlatformError::Unsupported);
+        }
+        // Kernels before the upstream fix treat a ring-only memslot as untracked in stage-2 faults.
+        vm.enable_cap(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP as u32, [0; 4])?;
         vm.enable_cap(KVM_CAP_ARM_NISV_TO_USER as u32, [0; 4])?;
         ensure_kick_signal_handler()?;
 
