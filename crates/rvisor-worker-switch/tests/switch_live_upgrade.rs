@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1853,14 +1853,16 @@ impl TunnelTransport for NoSocketTransport {
     }
 }
 
-#[test]
-fn tunnel_socket_handover_preserves_address_and_queued_datagrams() {
+fn run_tunnel_socket_handover_test(
+    old_transport: Arc<dyn TunnelTransport>,
+    peer_transport: Arc<dyn TunnelTransport>,
+) {
     let key = [0x91; 32];
     let clock = Arc::new(ManualClock::new(10_000));
     let old_switch = Arc::new(
         Switch::new(
             make_switch_config(1, key),
-            make_udp_transport(),
+            old_transport,
             Arc::new(InMemoryLocationDirectory::new()),
             Arc::new(InMemoryAliasDirectory::new()),
             Arc::new(MockUpstreamResolver::new()),
@@ -1903,7 +1905,7 @@ fn tunnel_socket_handover_preserves_address_and_queued_datagrams() {
     let peer_switch = Arc::new(
         Switch::new(
             make_switch_config(2, key),
-            make_udp_transport(),
+            peer_transport,
             peer_locations,
             Arc::new(InMemoryAliasDirectory::new()),
             Arc::new(MockUpstreamResolver::new()),
@@ -2009,6 +2011,224 @@ fn tunnel_socket_handover_preserves_address_and_queued_datagrams() {
     assert!(post_frame.payload.ends_with(b"post-commit-tunnel-frame"));
 
     runner_new.stop_and_join();
+}
+
+#[test]
+fn tunnel_socket_handover_preserves_address_and_queued_datagrams() {
+    run_tunnel_socket_handover_test(make_udp_transport(), make_udp_transport());
+}
+
+#[test]
+fn tunnel_socket_handover_preserves_ipv6_address_and_queued_datagrams() {
+    let ipv6_loopback: SocketAddr = "[::1]:0".parse().unwrap();
+    let Ok(old_transport) = UdpTunnelTransport::bind(ipv6_loopback) else {
+        return;
+    };
+    let Ok(peer_transport) = UdpTunnelTransport::bind(ipv6_loopback) else {
+        return;
+    };
+    assert!(old_transport.local_addr().is_ipv6());
+    run_tunnel_socket_handover_test(Arc::new(old_transport), Arc::new(peer_transport));
+}
+
+#[test]
+fn abort_after_prepare_with_inherited_tunnel_preserves_active_switch_and_buffers() {
+    let key = [0x94; 32];
+    let clock = Arc::new(ManualClock::new(13_000));
+
+    // Bind with custom buffer sizes well below the 4 MiB default so any overwrite during
+    // Phase 1 prepare would be immediately visible in the kernel socket options.
+    let old_transport = Arc::new(
+        UdpTunnelTransport::bind_with_buffer_sizes(
+            "127.0.0.1:0".parse().unwrap(),
+            64 * 1024,
+            96 * 1024,
+        )
+        .unwrap(),
+    );
+    let active_fd = old_transport
+        .handover_socket()
+        .expect("UdpTunnelTransport must expose handover_socket");
+    let before_recv = socket2::SockRef::from(&active_fd)
+        .recv_buffer_size()
+        .unwrap();
+    let before_send = socket2::SockRef::from(&active_fd)
+        .send_buffer_size()
+        .unwrap();
+    let default_transport = UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    assert_ne!(
+        (before_recv, before_send),
+        default_transport.effective_socket_buffer_sizes(),
+        "custom buffer sizes must differ from default bind sizes"
+    );
+    assert_eq!(
+        (before_recv, before_send),
+        old_transport.effective_socket_buffer_sizes()
+    );
+
+    let old_switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            Arc::clone(&old_transport) as Arc<dyn TunnelTransport>,
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    let old_addr = old_switch.local_tunnel_addr();
+
+    let dst_job = JobId::new(1, 920);
+    let (dst_port, mut dst_warden) = SharedMemNicPort::pair().unwrap();
+    let dst_ip = old_switch
+        .register_sandbox(SandboxRegistration {
+            job_id: dst_job,
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(dst_port),
+            imported_state: None,
+        })
+        .unwrap();
+
+    // Phase 1 prepare inheriting the tunnel socket, then abort the standby.
+    let (tx, rx) = UnixStream::pair().unwrap();
+    let sw_prep = Arc::clone(&old_switch);
+    let prep_thread = thread::spawn(move || sw_prep.send_upgrade_prepare(&tx).unwrap());
+    let standby = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
+        make_switch_config(1, key),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        clock.clone(),
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    prep_thread.join().unwrap();
+
+    // Even while standby is prepared, the active switch's socket buffers must not change.
+    assert_eq!(
+        socket2::SockRef::from(&active_fd)
+            .recv_buffer_size()
+            .unwrap(),
+        before_recv
+    );
+    assert_eq!(
+        socket2::SockRef::from(&active_fd)
+            .send_buffer_size()
+            .unwrap(),
+        before_send
+    );
+
+    standby.abort();
+
+    // After abort, the active switch's kernel buffer sizes must still match what was configured.
+    assert_eq!(
+        socket2::SockRef::from(&active_fd)
+            .recv_buffer_size()
+            .unwrap(),
+        before_recv
+    );
+    assert_eq!(
+        socket2::SockRef::from(&active_fd)
+            .send_buffer_size()
+            .unwrap(),
+        before_send
+    );
+    assert_eq!(
+        old_transport.effective_socket_buffer_sizes(),
+        (before_recv, before_send)
+    );
+
+    // A frame sent to `old_addr` must still be received and delivered by the active switch.
+    let peer_locations = Arc::new(InMemoryLocationDirectory::new());
+    peer_locations.upsert(LocationEntry {
+        job_id: dst_job,
+        worker_id: 1,
+        worker_addr: old_addr,
+        region_id: 1,
+        epoch: PlacementEpoch(1),
+        network_id: 70,
+        mesh_ids: MeshSet::EMPTY,
+    });
+    let peer_switch = Arc::new(
+        Switch::new(
+            make_switch_config(2, key),
+            make_udp_transport(),
+            peer_locations,
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock,
+            None,
+        )
+        .unwrap(),
+    );
+    let (src_port, mut src_warden) = SharedMemNicPort::pair().unwrap();
+    let src_ip = peer_switch
+        .register_sandbox(SandboxRegistration {
+            job_id: JobId::new(1, 921),
+            tenant_id: 7,
+            network_id: 70,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(src_port),
+            imported_state: None,
+        })
+        .unwrap();
+
+    let mut runner_old = RunningSwitch::spawn(Arc::clone(&old_switch));
+
+    let pkt = build_ipv6_udp_packet(src_ip, dst_ip, 4200, 5200, b"after-inherited-abort");
+    src_warden.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+    let sent = wait_until(Duration::from_secs(5), || {
+        peer_switch.poll_once();
+        peer_switch.stats().tunnel_tx_datagrams == 1
+    });
+    assert!(sent, "peer switch did not transmit frame after abort");
+
+    let got = dst_warden
+        .recv_blocking(Some(Duration::from_secs(5)))
+        .expect("active switch must still deliver frames after standby abort");
+    assert!(got.payload.ends_with(b"after-inherited-abort"));
+
+    runner_old.stop_and_join();
+}
+
+#[cfg(target_os = "linux")]
+fn fd_is_nonblocking(fd: BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd;
+
+    // O_NONBLOCK is 0o4000 on Linux x86_64 and aarch64 (asm-generic/fcntl.h).
+    const O_NONBLOCK: u64 = 0o4000;
+    let path = format!("/proc/self/fdinfo/{}", fd.as_raw_fd());
+    let contents = std::fs::read_to_string(&path).expect("read /proc/self/fdinfo");
+    let raw = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .expect("flags line in /proc/self/fdinfo")
+        .trim();
+    let flags = u64::from_str_radix(raw, 8).expect("octal flags in /proc/self/fdinfo");
+    (flags & O_NONBLOCK) != 0
+}
+
+fn assert_fd_blocking(fd: BorrowedFd<'_>, msg: &str) {
+    #[cfg(target_os = "linux")]
+    assert!(!fd_is_nonblocking(fd), "{msg}");
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, msg);
 }
 
 #[test]
@@ -2139,6 +2359,7 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
     {
         let wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(0));
         let stray = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_fd_blocking(stray.as_fd(), "stray socket must start blocking");
         let (tx, rx) = UnixStream::pair().unwrap();
         rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[stray.as_fd()]).unwrap();
         let err = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
@@ -2154,6 +2375,10 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
         .err()
         .expect("flag=0 with 1 fd must be rejected");
         assert!(matches!(err, SwitchUpgradeError::InvalidWire(_)));
+        assert_fd_blocking(
+            stray.as_fd(),
+            "rejected stray socket must not have been adopted",
+        );
     }
 
     // 6. More than one descriptor sent on prepare must be rejected.
@@ -2161,8 +2386,115 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
         let wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(1));
         let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
         let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_fd_blocking(s1.as_fd(), "s1 must start blocking");
+        assert_fd_blocking(s2.as_fd(), "s2 must start blocking");
         let (tx, rx) = UnixStream::pair().unwrap();
         rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[s1.as_fd(), s2.as_fd()]).unwrap();
+        let err = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
+            make_switch_config(1, key),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("2 fds on prepare must be rejected");
+        assert!(matches!(
+            err,
+            SwitchUpgradeError::Ring(RingError::Protocol(_))
+        ));
+        assert_fd_blocking(s1.as_fd(), "rejected s1 must remain untouched");
+        assert_fd_blocking(s2.as_fd(), "rejected s2 must remain untouched");
+    }
+
+    // 7. Flag = 1 with 0 fds rejected through `recv_upgrade_prepare` (supplied transport).
+    {
+        let wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(1));
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[]).unwrap();
+        let err = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("recv_upgrade_prepare must reject flag=1 with 0 fds");
+        assert!(matches!(err, SwitchUpgradeError::InvalidWire(_)));
+    }
+
+    // 8. Flag = 0 with 1 fd rejected through `recv_upgrade_prepare` (supplied transport).
+    {
+        let wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(0));
+        let stray = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_fd_blocking(stray.as_fd(), "stray socket must start blocking");
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[stray.as_fd()]).unwrap();
+        let err = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("recv_upgrade_prepare must reject flag=0 with 1 fd");
+        assert!(matches!(err, SwitchUpgradeError::InvalidWire(_)));
+        assert_fd_blocking(stray.as_fd(), "rejected stray socket must remain untouched");
+    }
+
+    // 9. More than one descriptor rejected through `recv_upgrade_prepare` (supplied transport).
+    {
+        let wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(1));
+        let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_fd_blocking(s1.as_fd(), "s1 must start blocking");
+        assert_fd_blocking(s2.as_fd(), "s2 must start blocking");
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[s1.as_fd(), s2.as_fd()]).unwrap();
+        let err = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("recv_upgrade_prepare must reject 2 fds");
+        assert!(matches!(
+            err,
+            SwitchUpgradeError::Ring(RingError::Protocol(_))
+        ));
+        assert_fd_blocking(s1.as_fd(), "rejected s1 must remain untouched");
+        assert_fd_blocking(s2.as_fd(), "rejected s2 must remain untouched");
+    }
+
+    // 10. Wrong-HMAC prepare carrying a descriptor rejected by
+    //     `recv_upgrade_prepare_inheriting_tunnel` as AuthFailed without adopting the socket.
+    {
+        let mut wire = seal_prepare(SWITCH_UPGRADE_VERSION, &empty_prepare_body(1));
+        let last = wire.len() - 1;
+        wire[last] ^= 0xff;
+        let sent_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_fd_blocking(sent_sock.as_fd(), "sent socket must start blocking");
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[sent_sock.as_fd()]).unwrap();
         let err = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
             make_switch_config(1, key),
             Arc::new(InMemoryLocationDirectory::new()),
@@ -2174,11 +2506,15 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
             DEFAULT_SPIN_ITERS,
         )
         .err()
-        .expect("2 fds on prepare must be rejected");
-        assert!(matches!(
-            err,
-            SwitchUpgradeError::Ring(RingError::Protocol(_))
-        ));
+        .expect("wrong-HMAC prepare carrying a descriptor must fail auth");
+        assert!(
+            matches!(err, SwitchUpgradeError::AuthFailed),
+            "expected AuthFailed, got {err:?}"
+        );
+        assert_fd_blocking(
+            sent_sock.as_fd(),
+            "wrong-HMAC prepare must not adopt or mutate the attached socket",
+        );
     }
 }
 
