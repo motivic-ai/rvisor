@@ -539,11 +539,12 @@ pub struct PsiMetrics {
     pub full: Option<PsiLine>,
 }
 
-/// Point-in-time memory and PSI stall telemetry read from a cgroup v2 directory.
+/// Point-in-time memory, CPU time, and PSI stall telemetry read from a cgroup v2 directory.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CgroupTelemetrySample {
     pub current_memory_bytes: Option<u64>,
     pub interval_peak_rss_bytes: Option<u64>,
+    pub cpu_usage_usec: Option<u64>,
     pub memory_psi: Option<PsiMetrics>,
     pub cpu_psi: Option<PsiMetrics>,
 }
@@ -716,6 +717,58 @@ fn read_optional_u64_file(path: &Path) -> io::Result<Option<u64>> {
     }
 }
 
+/// Parse the `usage_usec <decimal u64>` line from Linux cgroup v2 `cpu.stat`.
+///
+/// Returns `Ok(None)` when the `usage_usec` line is absent, and `Err(InvalidData)`
+/// when a `usage_usec` line is malformed, duplicated, or overflows `u64`.
+pub fn parse_cpu_stat_usage_usec(input: &str) -> io::Result<Option<u64>> {
+    let mut usage: Option<u64> = None;
+    for raw_line in input.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.split_whitespace().next().unwrap_or("");
+        if key != "usage_usec" {
+            continue;
+        }
+        if usage.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "duplicate `usage_usec` line in cpu.stat",
+            ));
+        }
+        let val = raw_line.strip_prefix("usage_usec ").ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("malformed `usage_usec` line `{raw_line}` in cpu.stat"),
+            )
+        })?;
+        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("malformed `usage_usec` value `{val}` in cpu.stat"),
+            ));
+        }
+        let parsed = val.parse::<u64>().map_err(|err| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid `usage_usec` value `{val}` in cpu.stat: {err}"),
+            )
+        })?;
+        usage = Some(parsed);
+    }
+    Ok(usage)
+}
+
+fn read_optional_cpu_stat_usage_usec(path: &Path) -> io::Result<Option<u64>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_cpu_stat_usage_usec(&raw),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn read_optional_psi_file(path: &Path) -> io::Result<Option<PsiMetrics>> {
     match fs::read_to_string(path) {
         Ok(raw) => Ok(Some(parse_psi_pressure(&raw)?)),
@@ -724,7 +777,8 @@ fn read_optional_psi_file(path: &Path) -> io::Result<Option<PsiMetrics>> {
     }
 }
 
-/// Read `memory.current`, `memory.peak`, `memory.pressure`, and `cpu.pressure` from `cgroup_dir`.
+/// Read `memory.current`, `memory.peak`, `cpu.stat` (`usage_usec`), `memory.pressure`,
+/// and `cpu.pressure` from `cgroup_dir`.
 ///
 /// When `reset_interval_peak` is `true` and `memory.peak` was present, attempts a Linux 6.12+
 /// `"1"` write to `memory.peak` to reset the interval high-water mark, ignoring
@@ -758,12 +812,14 @@ pub fn read_cgroup_telemetry(
             Err(err) => return Err(err),
         }
     }
+    let cpu_usage_usec = read_optional_cpu_stat_usage_usec(&cgroup_dir.join("cpu.stat"))?;
     let memory_psi = read_optional_psi_file(&cgroup_dir.join("memory.pressure"))?;
     let cpu_psi = read_optional_psi_file(&cgroup_dir.join("cpu.pressure"))?;
 
     Ok(CgroupTelemetrySample {
         current_memory_bytes,
         interval_peak_rss_bytes,
+        cpu_usage_usec,
         memory_psi,
         cpu_psi,
     })
@@ -1208,5 +1264,74 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn parse_cpu_stat_usage_usec_present_missing_and_malformed() {
+        assert_eq!(
+            parse_cpu_stat_usage_usec("usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n")
+                .unwrap(),
+            Some(123_456)
+        );
+        assert_eq!(
+            parse_cpu_stat_usage_usec("user_usec 0\nusage_usec 0\nnr_periods 10\n").unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_cpu_stat_usage_usec("user_usec 100\nsystem_usec 200\n").unwrap(),
+            None
+        );
+        assert_eq!(parse_cpu_stat_usage_usec("").unwrap(), None);
+        assert_eq!(
+            parse_cpu_stat_usage_usec("usage_usec_other 42\n").unwrap(),
+            None
+        );
+
+        for bad in [
+            "usage_usec\n",
+            "usage_usec \n",
+            "usage_usec  123\n",
+            " usage_usec 123\n",
+            "usage_usec 123 \n",
+            "usage_usec -1\n",
+            "usage_usec +1\n",
+            "usage_usec abc\n",
+            "usage_usec 123 456\n",
+            "usage_usec 18446744073709551616\n",
+            "usage_usec 10\nusage_usec 20\n",
+        ] {
+            let err = parse_cpu_stat_usage_usec(bad).expect_err(&format!(
+                "expected malformed cpu.stat rejection for `{bad:?}`"
+            ));
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn read_cgroup_telemetry_cpu_stat_present_missing_and_malformed() {
+        let tmp = TempDir::new("rvisor-cg-cpu-stat");
+
+        // Missing cpu.stat file -> None, never zero.
+        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        assert_eq!(sample.cpu_usage_usec, None);
+
+        // Present cpu.stat without usage_usec line -> None.
+        fs::write(tmp.0.join("cpu.stat"), "user_usec 50\nsystem_usec 25\n").unwrap();
+        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        assert_eq!(sample.cpu_usage_usec, None);
+
+        // Present cpu.stat with usage_usec -> Some.
+        fs::write(
+            tmp.0.join("cpu.stat"),
+            "usage_usec 987654\nuser_usec 900000\nsystem_usec 87654\n",
+        )
+        .unwrap();
+        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        assert_eq!(sample.cpu_usage_usec, Some(987_654));
+
+        // Malformed cpu.stat -> InvalidData.
+        fs::write(tmp.0.join("cpu.stat"), "usage_usec not-a-number\n").unwrap();
+        let err = read_cgroup_telemetry(&tmp.0, false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }

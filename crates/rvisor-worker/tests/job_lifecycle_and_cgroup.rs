@@ -1812,6 +1812,11 @@ fn read_cgroup_telemetry_and_hook_sample_telemetry() {
     fs::write(guest_dir.join("memory.current"), "41943040\n").unwrap();
     fs::write(guest_dir.join("memory.peak"), "67108864\n").unwrap();
     fs::write(
+        guest_dir.join("cpu.stat"),
+        "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n",
+    )
+    .unwrap();
+    fs::write(
         guest_dir.join("memory.pressure"),
         "some avg10=0.50 avg60=1.25 avg300=0.00 total=12345\n\
          full avg10=0.10 avg60=0.20 avg300=0.00 total=678\n",
@@ -1826,6 +1831,7 @@ fn read_cgroup_telemetry_and_hook_sample_telemetry() {
     let expected = CgroupTelemetrySample {
         current_memory_bytes: Some(41_943_040),
         interval_peak_rss_bytes: Some(67_108_864),
+        cpu_usage_usec: Some(2_500_000),
         memory_psi: Some(PsiMetrics {
             some: PsiLine {
                 avg10_bps: 50,
@@ -1885,6 +1891,7 @@ fn read_cgroup_telemetry_and_hook_sample_telemetry() {
     let ro_sample = read_cgroup_telemetry(&ro_dir, true).expect("read with read-only peak");
     assert_eq!(ro_sample.current_memory_bytes, None);
     assert_eq!(ro_sample.interval_peak_rss_bytes, Some(8_388_608));
+    assert_eq!(ro_sample.cpu_usage_usec, None);
     assert_eq!(ro_sample.memory_psi, None);
     assert_eq!(ro_sample.cpu_psi, None);
 
