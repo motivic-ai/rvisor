@@ -2024,3 +2024,106 @@ fn cluster_append_exit_with_result_replicates_to_followers_and_rejects_stale() {
         assert_eq!(sm.live_job_roots(), vec![expected_root]);
     }
 }
+
+#[test]
+fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapshot() {
+    let cluster = ShardCluster::start_3node("snap-incarnation", 3, WalDurability::Fdatasync);
+    let leader = cluster
+        .wait_for_leader(Duration::from_secs(5), None)
+        .expect("leader");
+    let now_ms = now_unix_ms();
+    let m1 = [0xC1; 32];
+    let m2 = [0xC2; 32];
+
+    // Incarnation 1: create, place, record m1, stop.
+    let res = leader
+        .append_creates(now_ms, vec![make_request(3, 1, now_ms + 120_000, 0xAC)])
+        .expect("create");
+    assert_eq!(res.created_count, 1);
+    let job_id = JobId::new(3, 1);
+
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            100,
+        ))
+        .expect("place inc 1");
+    leader.record_manifest_owner(job_id, m1).expect("record m1");
+    leader
+        .append_exit(ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 101,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: now_ms + 10,
+        })
+        .expect("stop inc 1");
+
+    // Resume into incarnation 2: last_snapshot stays m1 with tag 1 < incarnation 2.
+    let mut resume_req = make_request(3, 2, now_ms + 120_000, 0xAD);
+    resume_req.flags = rvisor_protocol::CreateFlags::new(
+        rvisor_protocol::CreateMode::Resume,
+        rvisor_protocol::JobTier::OnDemand,
+        rvisor_protocol::PreemptionOutcome::Move,
+        false,
+    );
+    resume_req.job_id = job_id;
+    resume_req.manifest_digest = m1;
+    let res2 = leader
+        .append_creates(now_ms + 20, vec![resume_req])
+        .expect("resume");
+    assert_eq!(res2.created_count, 1);
+
+    let idx_resumed = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_resumed, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(
+            (
+                entry.incarnation,
+                entry.last_snapshot,
+                entry.last_snapshot_incarnation
+            ),
+            (2, Some(m1), 1),
+            "node {id} after resume"
+        );
+    }
+
+    // Incarnation 2: place, record m2 -> tag becomes 2; compact and verify followers + snapshot restore.
+    leader
+        .append_placement(PlacementRecord::assigned(
+            job_id,
+            101,
+            Attempt(1),
+            PlacementEpoch(2),
+            1,
+            100,
+        ))
+        .expect("place inc 2");
+    leader.record_manifest_owner(job_id, m2).expect("record m2");
+    leader.compact(now_ms + 30).expect("compact");
+
+    let idx_snap2 = leader.commit_index();
+    cluster.wait_all_applied(&[1, 2, 3], idx_snap2, Duration::from_secs(5));
+    for id in [1u64, 2, 3] {
+        let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
+        let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(
+            (
+                entry.incarnation,
+                entry.last_snapshot,
+                entry.last_snapshot_incarnation
+            ),
+            (2, Some(m2), 2),
+            "node {id} after inc 2 snapshot"
+        );
+    }
+}
