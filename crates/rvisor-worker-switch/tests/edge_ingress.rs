@@ -1012,7 +1012,7 @@ fn edge_ingress_buffered_during_move_in_and_records_peer() {
     let e1 = edge_ip(11);
 
     sw_dst
-        .prepare_move_in(job_id, PlacementEpoch(2), 55, MeshSet::EMPTY, None)
+        .prepare_move_in(job_id, PlacementEpoch(2), 55, 0, MeshSet::EMPTY, None)
         .expect("prepare_move_in");
 
     let syn = build_ipv6_tcp_packet(e1, sb_ip, 41000, 8080, 1, 0, tcp_flags::SYN, 65535, &[]);
@@ -1135,6 +1135,7 @@ fn edge_ingress_during_move_out_notifies_moved_without_forwarding() {
             job_id,
             PlacementEpoch(2),
             55,
+            0,
             MeshSet::EMPTY,
             Some(sw_src.local_tunnel_addr()),
         )

@@ -521,6 +521,14 @@ impl RaftCore {
         self.persisted_snapshot_index
     }
 
+    /// The first snapshot write still in flight that covers `index`, by persist id.
+    pub fn in_flight_snapshot_persist(&self, index: u64) -> Option<u64> {
+        self.in_flight_persists
+            .iter()
+            .find(|p| p.snapshot_index.is_some_and(|s| s >= index))
+            .map(|p| p.persist_id)
+    }
+
     #[inline]
     pub fn snapshot_term(&self) -> LeaderTerm {
         self.snapshot_term
@@ -3818,6 +3826,11 @@ mod tests {
                 _ => None,
             })
             .expect("compact must emit snapshot Persist");
+        assert_eq!(
+            node2.in_flight_snapshot_persist(compact_idx),
+            Some(compact_pid)
+        );
+        assert_eq!(node2.in_flight_snapshot_persist(compact_idx + 1), None);
         let mut ack_eff = Vec::new();
         node2.on_persisted(
             PersistAck {
@@ -3827,6 +3840,7 @@ mod tests {
             &mut ack_eff,
         );
         assert_eq!(node2.persisted_snapshot_index(), compact_idx);
+        assert_eq!(node2.in_flight_snapshot_persist(compact_idx), None);
 
         // 2. Follower on_install_snapshot(): persisted_snapshot_index waits for snapshot persist_id
         //    even if an earlier non-snapshot persist is still in flight.
@@ -3891,6 +3905,10 @@ mod tests {
             })
             .expect("InstallSnapshot must emit snapshot Persist");
         assert!(install_pid > earlier_pid);
+        assert_eq!(
+            node1.in_flight_snapshot_persist(compact_idx),
+            Some(install_pid)
+        );
         let mut n1_ack2 = Vec::new();
         node1.on_persisted(
             PersistAck {

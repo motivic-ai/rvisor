@@ -486,6 +486,7 @@ fn missing_or_non_build_spec_exits_failed_with_zero_result() {
             argv: vec!["/bin/true".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         })
         .expect("put cold boot spec");
     let missing_spec_id = BlobId::new(
@@ -656,6 +657,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
             argv: vec!["/bin/true".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         })
         .expect("put cold boot spec");
 
