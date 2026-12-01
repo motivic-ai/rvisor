@@ -4,17 +4,21 @@
 
 use core::ffi::{c_char, c_int, c_long};
 use core::sync::atomic::AtomicU8;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Mutex};
 
 use rvisor_kernel_core::PlatformError;
 
 use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
+use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
-    EACCES, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
+    EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
     KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION,
-    KVM_GET_VCPU_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KvmEnableCap,
-    MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno,
-    mmap, unmap_ram,
+    KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE,
+    KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap,
+    KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ,
+    PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno, mmap, unmap_ram,
 };
 
 const O_RDWR: c_int = 2;
@@ -24,13 +28,16 @@ unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
 }
 
+pub(super) type RamSlots = Arc<Mutex<HashMap<u32, Arc<RamMapping>>>>;
+
 /// The KVM system device (`/dev/kvm`), API version checked.
-pub(super) struct Kvm {
+pub struct Kvm {
     fd: OwnedFd,
 }
 
 impl Kvm {
-    pub(super) fn open() -> Result<Self, PlatformError> {
+    /// Opens `/dev/kvm` and verifies `KVM_GET_API_VERSION == 12`.
+    pub fn open() -> Result<Self, PlatformError> {
         // SAFETY: `c"/dev/kvm"` is a static NUL-terminated path.
         let raw_kvm = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR | O_CLOEXEC) };
         if raw_kvm < 0 {
@@ -73,7 +80,10 @@ impl Kvm {
             })?;
         // SAFETY: `KVM_CREATE_VM` succeeded and returned a fresh owned VM fd.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_vm as RawFd) };
-        Ok(Vm { fd })
+        Ok(Vm {
+            fd,
+            ram_slots: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub(super) fn as_raw_fd(&self) -> RawFd {
@@ -82,13 +92,97 @@ impl Kvm {
 }
 
 /// One KVM virtual machine.
-pub(super) struct Vm {
+pub struct Vm {
     fd: OwnedFd,
+    ram_slots: RamSlots,
 }
 
 impl Vm {
+    /// Maps `ram` into the guest at `guest_addr` as memslot `slot`.
+    pub fn set_ram(
+        &self,
+        slot: u32,
+        guest_addr: u64,
+        ram: &GuestRam,
+        read_only: bool,
+    ) -> Result<(), PlatformError> {
+        let page_size = crate::sys::host_page_size() as u64;
+        let mem_size = ram.len();
+        if mem_size == 0
+            || !mem_size.is_multiple_of(page_size)
+            || !guest_addr.is_multiple_of(page_size)
+            || guest_addr.checked_add(mem_size).is_none()
+        {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let mut slots = self
+            .ram_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mem = KvmUserspaceMemoryRegion {
+            slot,
+            flags: if read_only { KVM_MEM_READONLY } else { 0 },
+            guest_phys_addr: guest_addr,
+            memory_size: mem_size,
+            userspace_addr: ram.userspace_addr(),
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_SET_USER_MEMORY_REGION,
+            (&raw const mem) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        slots.insert(slot, ram.clone_mapping());
+        Ok(())
+    }
+
+    /// The kernel raises interrupt `line` each time `trigger` is written.
+    pub fn irqfd(&self, line: u32, trigger: BorrowedFd<'_>) -> Result<(), PlatformError> {
+        let fd = u32::try_from(trigger.as_raw_fd()).map_err(|_| PlatformError::InvalidArgument)?;
+        let req = KvmIrqfd {
+            fd,
+            gsi: line,
+            flags: 0,
+            resamplefd: 0,
+            pad: [0; 16],
+        };
+        kvm_ioctl(self.fd.as_raw_fd(), KVM_IRQFD, (&raw const req) as c_long)
+            .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    /// The kernel signals `notify` on every guest write of `len` bytes to
+    /// `mmio_addr`, without an exit.
+    pub fn ioeventfd(
+        &self,
+        mmio_addr: u64,
+        len: u32,
+        notify: BorrowedFd<'_>,
+    ) -> Result<(), PlatformError> {
+        let req = KvmIoeventfd {
+            datamatch: 0,
+            addr: mmio_addr,
+            len,
+            fd: notify.as_raw_fd(),
+            flags: 0,
+            pad: [0; 36],
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_IOEVENTFD,
+            (&raw const req) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
     pub(super) fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+
+    pub(super) fn ram_slots_handle(&self) -> RamSlots {
+        Arc::clone(&self.ram_slots)
     }
 
     /// Enable the per-vCPU dirty ring; returns the ring size in bytes, or `None` if unsupported or refused.
@@ -139,7 +233,13 @@ impl Drop for RunPage {
 
 impl RunPage {
     pub(super) fn map(vcpu_fd: RawFd, size: usize) -> Result<Self, i32> {
-        // SAFETY: `vcpu_fd` is a valid KVM vCPU fd and `size` came from `KVM_GET_VCPU_MMAP_SIZE`.
+        let page_size = crate::sys::host_page_size();
+        if size < KVM_RUN_MIN_MMAP_SIZE || !size.is_multiple_of(page_size) {
+            return Err(EINVAL);
+        }
+        // SAFETY: `size` is a validated non-zero multiple of `host_page_size`
+        // covering all `kvm_run` fields read by `RunPage` and `VcpuFd`; `mmap`
+        // returns `MAP_FAILED` if `vcpu_fd` is invalid.
         let run_ptr = unsafe {
             mmap(
                 core::ptr::null_mut(),
@@ -165,15 +265,40 @@ impl RunPage {
     }
 
     #[inline]
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
+
+    #[inline]
     pub(super) fn immediate_exit(&self) -> &AtomicU8 {
-        // SAFETY: `self` owns the mapped `struct kvm_run` for `&self`'s lifetime;
-        // byte offset 1 is `kvm_run.immediate_exit` (`u8`).
+        // SAFETY: `self` owns the mapped `struct kvm_run` for `&self`'s lifetime,
+        // and `self.size >= KVM_RUN_MIN_MMAP_SIZE > KVM_RUN_OFF_IMMEDIATE_EXIT`.
         unsafe { &*((self.base + KVM_RUN_OFF_IMMEDIATE_EXIT) as *const AtomicU8) }
     }
 
     #[inline]
     pub(super) fn exit_reason(&self) -> u32 {
-        // SAFETY: `self.base` holds a valid `struct kvm_run`; the caller serialises runs of this vCPU.
+        // SAFETY: `self.base` holds a valid `struct kvm_run` with
+        // `self.size >= KVM_RUN_MIN_MMAP_SIZE >= KVM_RUN_OFF_EXIT_REASON + 4`.
         unsafe { core::ptr::read_volatile((self.base + KVM_RUN_OFF_EXIT_REASON) as *const u32) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_page_map_rejects_invalid_sizes() {
+        let page_size = crate::sys::host_page_size();
+        for invalid in [
+            0,
+            1,
+            KVM_RUN_MIN_MMAP_SIZE - 1,
+            KVM_RUN_MIN_MMAP_SIZE,
+            page_size + 1,
+        ] {
+            assert_eq!(RunPage::map(-1, invalid).err(), Some(EINVAL));
+        }
     }
 }

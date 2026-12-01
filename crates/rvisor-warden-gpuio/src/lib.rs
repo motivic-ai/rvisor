@@ -40,6 +40,7 @@
 #[cfg(target_os = "linux")]
 pub mod arena;
 pub mod checkpoint_caller;
+pub mod checkpoint_helper;
 pub mod cli;
 #[cfg(target_os = "linux")]
 pub mod client;

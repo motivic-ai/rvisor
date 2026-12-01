@@ -20,9 +20,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ring::rand::SystemRandom;
@@ -36,6 +35,7 @@ use crate::directory::{
     IngressLookupRecord, IngressServiceLookup, IngressTarget, PLATFORM_WILDCARD_TENANT_ID,
     ReplicaEndpoint, ReplicaState, normalize_dns_label,
 };
+use crate::functions::{DEFAULT_MAX_REPLICAS, DEFAULT_TARGET_CONCURRENCY};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::router_tokens::{
@@ -55,6 +55,15 @@ pub const DEFAULT_WAKEUP_TIMEOUT_MS: u64 = 5_000;
 /// Upper bound on wakeup wait timeout (ms) enforced by [`DefaultIngressWakeupHandler`].
 pub const MAX_WAKEUP_TIMEOUT_MS: u64 = 60_000;
 
+/// Path of the directory version long-poll endpoint.
+pub const INGRESS_VERSION_PATH: &str = "/v1/internal/ingress/version";
+
+/// Upper bound on `timeout_ms` for `GET /v1/internal/ingress/version` (30 s).
+pub const MAX_VERSION_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Default cap on concurrently parked `GET /v1/internal/ingress/version` waiters.
+pub const DEFAULT_MAX_VERSION_WAITERS: usize = 64;
+
 /// Default sustained per-tenant remote TLS signing rate (requests/sec).
 pub const DEFAULT_INGRESS_SIGN_RATE_PER_SEC: u32 = 100;
 
@@ -63,6 +72,9 @@ pub const DEFAULT_INGRESS_SIGN_BURST: u32 = 20;
 
 /// Hard upper bound on concurrently tracked per-tenant buckets inside the remote sign rate limiter.
 pub const MAX_SIGN_RATE_LIMITER_BUCKETS: usize = 16_384;
+
+/// Hard upper bound on concurrently tracked services inside [`WakeDemandTracker`].
+const MAX_WAKE_DEMAND_ENTRIES: usize = 16_384;
 
 /// 64 ASCII space bytes (`0x20`) leading every TLS 1.3 `CertificateVerify` signing input
 /// (RFC 8446 §4.4.3).
@@ -87,7 +99,43 @@ const TLS13_SERVER_CERT_VERIFY_SHA256_B64_LEN: usize = 176;
 /// Exact RFC 4648 padded Base64 length for a 146-byte SHA-384 signing payload (`ceil(146 / 3) * 4`).
 const TLS13_SERVER_CERT_VERIFY_SHA384_B64_LEN: usize = 196;
 
-const WAKEUP_POLL_SLICE: Duration = Duration::from_millis(10);
+/// Bounded concurrent waiter counter for `GET /v1/internal/ingress/version`,
+/// kept below `max_connections` so parked long-pollers cannot starve normal requests.
+#[derive(Debug)]
+pub(crate) struct VersionWaiterSlots {
+    used: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl VersionWaiterSlots {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(&self) -> Option<VersionWaiterGuard> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(VersionWaiterGuard(Arc::clone(&self.used)))
+    }
+}
+
+struct VersionWaiterGuard(Arc<AtomicUsize>);
+
+impl Drop for VersionWaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ============================================================================
 // 1. Scale-From-Zero Wakeup Trait & Default Implementation
@@ -99,6 +147,347 @@ pub struct IngressWakeupRequest {
     pub service_id: String,
     pub hostname: Option<String>,
     pub timeout: Duration,
+    /// Held/queued request count reported by the edge (`1` when omitted).
+    pub queued: u64,
+    /// In-flight request count reported by the caller (`0` when omitted).
+    pub in_flight: u64,
+    /// Wait for a ready replica (`true`, default) or return `202 Accepted` at once (`false`).
+    pub wait: bool,
+}
+
+/// Active wake demand recorded for one replica-pool service.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceWakeDemand {
+    /// Bounded desired replica count (`min(ceil((queued + in_flight) / target), max_replicas)`).
+    pub desired_replicas: u32,
+    /// Replicas requested to start that are not yet ready in the directory.
+    pub starting_replicas: u32,
+    /// Largest `queued` count observed during the active demand window.
+    pub peak_queued: u64,
+    /// Largest `in_flight` count observed during the active demand window.
+    pub peak_in_flight: u64,
+    /// Monotonic instant after which the desired count expires if not refreshed.
+    pub expires_at: Instant,
+    /// Monotonic instant after which `starting_replicas` stop counting as capacity.
+    /// Set by posts that raise what the pool was asked to start (`delta_to_start > 0`)
+    /// and never extended by posts with `delta_to_start == 0`.
+    pub starting_expires_at: Option<Instant>,
+}
+
+struct WakeDemandEntry {
+    entry_id: u64,
+    starting_epoch: u64,
+    generation: u64,
+    desired_replicas: u32,
+    starting_target: u32,
+    starting_replicas: u32,
+    peak_queued: u64,
+    peak_in_flight: u64,
+    expires_at: Instant,
+    starting_expires_at: Option<Instant>,
+}
+
+impl WakeDemandEntry {
+    fn snapshot(&self, now: Instant) -> ServiceWakeDemand {
+        let starting_active = self.starting_expires_at.is_some_and(|exp| exp > now);
+        ServiceWakeDemand {
+            desired_replicas: self.desired_replicas,
+            starting_replicas: if starting_active {
+                self.starting_replicas
+            } else {
+                0
+            },
+            peak_queued: self.peak_queued,
+            peak_in_flight: self.peak_in_flight,
+            expires_at: self.expires_at,
+            starting_expires_at: if starting_active {
+                self.starting_expires_at
+            } else {
+                None
+            },
+        }
+    }
+}
+
+struct WakeDemandSnapshot {
+    starting_epoch: u64,
+    generation: u64,
+    desired_replicas: u32,
+    starting_target: u32,
+    starting_replicas: u32,
+    peak_queued: u64,
+    peak_in_flight: u64,
+    expires_at: Instant,
+    starting_expires_at: Option<Instant>,
+}
+
+pub(crate) struct WakeDemandUndo {
+    service_id: String,
+    entry_id: u64,
+    starting_epoch: u64,
+    generation: u64,
+    created_entry: bool,
+    delta_to_start: u32,
+    prev: Option<WakeDemandSnapshot>,
+}
+
+pub(crate) struct WakeDemandOutcome {
+    pub(crate) desired_replicas: u32,
+    pub(crate) delta_to_start: u32,
+    pub(crate) undo: Option<WakeDemandUndo>,
+}
+
+#[derive(Default)]
+struct WakeDemandState {
+    next_id: u64,
+    entries: HashMap<String, WakeDemandEntry>,
+}
+
+/// Idempotent per-service demand tracker shared by blocking and non-blocking wake posts.
+#[derive(Default)]
+pub(crate) struct WakeDemandTracker {
+    state: Mutex<WakeDemandState>,
+}
+
+impl WakeDemandTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, service_id: &str, now: Instant) -> Option<ServiceWakeDemand> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .get(service_id)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.snapshot(now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &self,
+        service_id: &str,
+        queued: u64,
+        in_flight: u64,
+        ready_replicas: u32,
+        target_concurrency: u32,
+        max_replicas: u32,
+        timeout: Duration,
+        now: Instant,
+    ) -> WakeDemandOutcome {
+        if timeout.is_zero() || max_replicas == 0 {
+            return WakeDemandOutcome {
+                desired_replicas: 0,
+                delta_to_start: 0,
+                undo: None,
+            };
+        }
+        let total_demand = queued.saturating_add(in_flight);
+        if total_demand == 0 {
+            return WakeDemandOutcome {
+                desired_replicas: 0,
+                delta_to_start: 0,
+                undo: None,
+            };
+        }
+        let target = u64::from(target_concurrency.max(1));
+        let needed = u32::try_from(total_demand.div_ceil(target))
+            .unwrap_or(u32::MAX)
+            .min(max_replicas);
+        let new_expires_at = now + timeout;
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .entries
+            .get(service_id)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            state.entries.remove(service_id);
+        }
+
+        if state.entries.contains_key(service_id) {
+            state.next_id = state.next_id.wrapping_add(1);
+            let next_gen = state.next_id;
+            let entry = state.entries.get_mut(service_id).expect("checked above");
+            let prev = WakeDemandSnapshot {
+                starting_epoch: entry.starting_epoch,
+                generation: entry.generation,
+                desired_replicas: entry.desired_replicas,
+                starting_target: entry.starting_target,
+                starting_replicas: entry.starting_replicas,
+                peak_queued: entry.peak_queued,
+                peak_in_flight: entry.peak_in_flight,
+                expires_at: entry.expires_at,
+                starting_expires_at: entry.starting_expires_at,
+            };
+
+            let starting_active = entry.starting_expires_at.is_some_and(|exp| exp > now);
+            let still_starting = if starting_active {
+                entry
+                    .starting_target
+                    .saturating_sub(ready_replicas)
+                    .min(entry.starting_replicas)
+            } else {
+                0
+            };
+
+            let effective_capacity = ready_replicas.saturating_add(still_starting);
+            entry.generation = next_gen;
+            entry.peak_queued = entry.peak_queued.max(queued);
+            entry.peak_in_flight = entry.peak_in_flight.max(in_flight);
+            entry.expires_at = entry.expires_at.max(new_expires_at);
+
+            if needed <= effective_capacity {
+                if still_starting == 0 {
+                    entry.starting_target = 0;
+                    entry.starting_replicas = 0;
+                    entry.starting_expires_at = None;
+                    entry.desired_replicas = needed;
+                } else {
+                    entry.starting_replicas = still_starting;
+                    entry.desired_replicas = entry.desired_replicas.max(needed);
+                }
+                return WakeDemandOutcome {
+                    desired_replicas: entry.desired_replicas,
+                    delta_to_start: 0,
+                    undo: None,
+                };
+            }
+
+            let delta_to_start = needed - effective_capacity;
+            let new_starting = still_starting.saturating_add(delta_to_start);
+            if still_starting == 0 {
+                entry.starting_epoch = next_gen;
+                entry.starting_expires_at = Some(new_expires_at);
+            } else {
+                entry.starting_expires_at = Some(
+                    entry
+                        .starting_expires_at
+                        .map_or(new_expires_at, |exp| exp.max(new_expires_at)),
+                );
+            }
+            entry.starting_target = needed;
+            entry.starting_replicas = new_starting;
+            entry.desired_replicas = needed;
+
+            let undo = WakeDemandUndo {
+                service_id: service_id.to_owned(),
+                entry_id: entry.entry_id,
+                starting_epoch: entry.starting_epoch,
+                generation: entry.generation,
+                created_entry: false,
+                delta_to_start,
+                prev: Some(prev),
+            };
+            return WakeDemandOutcome {
+                desired_replicas: needed,
+                delta_to_start,
+                undo: Some(undo),
+            };
+        }
+
+        if state.entries.len() >= MAX_WAKE_DEMAND_ENTRIES {
+            state.entries.retain(|_, entry| entry.expires_at > now);
+            while state.entries.len() >= MAX_WAKE_DEMAND_ENTRIES {
+                let oldest = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(sid, entry)| (entry.expires_at, sid.as_str()))
+                    .map(|(sid, _)| sid.clone());
+                match oldest {
+                    Some(sid) => {
+                        state.entries.remove(&sid);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let delta_to_start = needed.saturating_sub(ready_replicas);
+        let (starting_target, starting_expires_at) = if delta_to_start > 0 {
+            (needed, Some(new_expires_at))
+        } else {
+            (0, None)
+        };
+        state.entries.insert(
+            service_id.to_owned(),
+            WakeDemandEntry {
+                entry_id: id,
+                starting_epoch: id,
+                generation: id,
+                desired_replicas: needed,
+                starting_target,
+                starting_replicas: delta_to_start,
+                peak_queued: queued,
+                peak_in_flight: in_flight,
+                expires_at: new_expires_at,
+                starting_expires_at,
+            },
+        );
+        let undo = (delta_to_start > 0).then(|| WakeDemandUndo {
+            service_id: service_id.to_owned(),
+            entry_id: id,
+            starting_epoch: id,
+            generation: id,
+            created_entry: true,
+            delta_to_start,
+            prev: None,
+        });
+        WakeDemandOutcome {
+            desired_replicas: needed,
+            delta_to_start,
+            undo,
+        }
+    }
+
+    pub(crate) fn rollback(&self, undo: WakeDemandUndo) {
+        if undo.delta_to_start == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get_mut(&undo.service_id) else {
+            return;
+        };
+        if entry.entry_id != undo.entry_id {
+            return;
+        }
+        if entry.generation == undo.generation {
+            if undo.created_entry {
+                state.entries.remove(&undo.service_id);
+            } else if let Some(prev) = undo.prev {
+                entry.starting_epoch = prev.starting_epoch;
+                entry.generation = prev.generation;
+                entry.desired_replicas = prev.desired_replicas;
+                entry.starting_target = prev.starting_target;
+                entry.starting_replicas = prev.starting_replicas;
+                entry.peak_queued = prev.peak_queued;
+                entry.peak_in_flight = prev.peak_in_flight;
+                entry.expires_at = prev.expires_at;
+                entry.starting_expires_at = prev.starting_expires_at;
+            }
+            return;
+        }
+        // Another call updated this entry concurrently; undo only this call's delta
+        // if the same starting wave is still active, and bump generation so an earlier
+        // call cannot restore a snapshot that included our rolled-back delta.
+        if entry.starting_epoch == undo.starting_epoch {
+            state.next_id = state.next_id.wrapping_add(1);
+            let next_gen = state.next_id;
+            let entry = state
+                .entries
+                .get_mut(&undo.service_id)
+                .expect("checked above");
+            entry.generation = next_gen;
+            entry.starting_replicas = entry.starting_replicas.saturating_sub(undo.delta_to_start);
+            entry.starting_target = entry.starting_target.saturating_sub(undo.delta_to_start);
+            if entry.starting_replicas == 0 {
+                entry.starting_target = 0;
+                entry.starting_expires_at = None;
+            }
+        }
+    }
 }
 
 /// Successful scale-from-zero wakeup response returned on `200 OK`.
@@ -161,6 +550,20 @@ pub trait IngressWakeupHandler: Send + Sync {
         request: &IngressWakeupRequest,
         ingress: &IngressDirectory,
     ) -> Result<IngressWakeupResult, IngressWakeupError>;
+
+    /// Start scaling for `request` without waiting for replicas to become ready (`"wait": false`).
+    ///
+    /// Called only when idempotent demand accounting determines `delta > 0` additional replicas
+    /// need to be started to reach the bounded `desired` count.
+    fn scale_service(
+        &self,
+        _request: &IngressWakeupRequest,
+        _desired: u32,
+        _delta: u32,
+        ingress: &IngressDirectory,
+    ) -> Result<u64, IngressWakeupError> {
+        Ok(ingress.directory_version())
+    }
 }
 
 /// Default [`IngressWakeupHandler`] backed directly by [`IngressDirectory`].
@@ -258,8 +661,100 @@ fn default_wakeup_service(
                     });
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(WAKEUP_POLL_SLICE));
+                let _ = ingress.wait_for_version_gt(directory_version, remaining, stop);
             }
+        }
+    }
+}
+
+fn count_ready_replicas(replicas: &[ReplicaEndpoint]) -> u32 {
+    let mut count = 0u32;
+    for rep in replicas {
+        if rep.state == ReplicaState::Ready && rep.endpoint.parse::<SocketAddr>().is_ok() {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+fn apply_wake_demand(
+    request: &IngressWakeupRequest,
+    state: &ApiState,
+) -> Result<(u64, WakeDemandOutcome), IngressWakeupError> {
+    match state
+        .ingress
+        .lookup_service(&request.service_id, request.hostname.as_deref())
+    {
+        IngressServiceLookup::NotFound { directory_version } => {
+            Err(IngressWakeupError::ServiceNotFound {
+                service_id: request.service_id.clone(),
+                directory_version,
+            })
+        }
+        IngressServiceLookup::Found {
+            route,
+            directory_version,
+        } => {
+            let IngressTarget::ReplicaPool {
+                tenant_id,
+                scale_from_zero,
+                replicas,
+                ..
+            } = route.target
+            else {
+                return Err(IngressWakeupError::ServiceNotFound {
+                    service_id: request.service_id.clone(),
+                    directory_version,
+                });
+            };
+            let ready = count_ready_replicas(&replicas);
+            if ready == 0 && !scale_from_zero {
+                return Err(IngressWakeupError::Unavailable {
+                    message: format!(
+                        "service `{}` has no ready replicas and scale_from_zero is disabled",
+                        request.service_id
+                    ),
+                    directory_version,
+                    retry_after_secs: Some(1),
+                });
+            }
+            let (target_concurrency, max_replicas) = state
+                .functions
+                .get(tenant_id, &request.service_id)
+                .map_or((DEFAULT_TARGET_CONCURRENCY, DEFAULT_MAX_REPLICAS), |pool| {
+                    (pool.target_concurrency.max(1), pool.max_replicas)
+                });
+            let outcome = state.wake_demand.record(
+                &request.service_id,
+                request.queued,
+                request.in_flight,
+                ready,
+                target_concurrency,
+                max_replicas,
+                request.timeout,
+                Instant::now(),
+            );
+            let final_ver = if outcome.delta_to_start > 0
+                && let Some(ref handler) = state.ingress_wakeup_handler
+            {
+                match handler.scale_service(
+                    request,
+                    outcome.desired_replicas,
+                    outcome.delta_to_start,
+                    &state.ingress,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(undo) = outcome.undo {
+                            state.wake_demand.rollback(undo);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                directory_version
+            };
+            Ok((final_ver, outcome))
         }
     }
 }
@@ -586,7 +1081,8 @@ pub fn build_tls13_server_cert_verify_payload(transcript_hash: &[u8]) -> Result<
 // 3. HTTP Route Dispatchers & Handlers
 // ============================================================================
 
-/// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch` and `/sign`).
+/// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch`, `/sign`,
+/// `/service-auth*`, and `/version`).
 pub(crate) fn is_internal_signer_path(path: &str) -> bool {
     matches!(
         path,
@@ -594,6 +1090,7 @@ pub(crate) fn is_internal_signer_path(path: &str) -> bool {
             | "/v1/internal/ingress/sign"
             | SERVICE_AUTH_SNAPSHOT_PATH
             | SERVICE_AUTH_VERIFY_PATH
+            | INGRESS_VERSION_PATH
     )
 }
 
@@ -702,12 +1199,13 @@ impl InternalSignerAuth {
 }
 
 /// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`,
-/// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`).
+/// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`,
+/// `/v1/internal/ingress/version`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot and `sign` only) a
-/// scoped service router credential. Never permits tenant API keys (`403`) or unauthenticated
-/// callers (`401`).
+/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, and `version`
+/// only) a scoped service router credential. Never permits tenant API keys (`403`) or
+/// unauthenticated callers (`401`).
 pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let signer_auth = match authenticate_ingress_signer(req, state) {
         Ok(auth) => auth,
@@ -726,6 +1224,20 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
             .with_header("Allow", "GET, HEAD");
         }
         return handle_internal_service_auth_snapshot(req, state, signer_auth.router_scope());
+    }
+
+    if req.path == INGRESS_VERSION_PATH {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            )
+            .with_header("Allow", "GET, HEAD");
+        }
+        return handle_internal_ingress_version(req, state);
     }
 
     if (req.path == "/v1/internal/ingress/certs/fetch" || req.path == SERVICE_AUTH_VERIFY_PATH)
@@ -963,6 +1475,52 @@ fn handle_internal_ingress_wakeup(
         None => None,
     };
 
+    let wait = match obj.get("wait") {
+        None => true,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(_) => {
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                "`wait` must be a boolean",
+                dir_ver,
+            );
+        }
+    };
+
+    let queued = match get_non_null(&obj, "queued") {
+        Some(v) => match v.as_u64() {
+            Some(q) => q,
+            None => {
+                return error_with_dir_version(
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`queued` must be an unsigned integer",
+                    dir_ver,
+                );
+            }
+        },
+        None => 1,
+    };
+
+    let in_flight = match get_non_null(&obj, "in_flight") {
+        Some(v) => match v.as_u64() {
+            Some(n) => n,
+            None => {
+                return error_with_dir_version(
+                    400,
+                    "Bad Request",
+                    "invalid_request",
+                    "`in_flight` must be an unsigned integer",
+                    dir_ver,
+                );
+            }
+        },
+        None => 0,
+    };
+
     if let Some(scope) = scope {
         if service_id != scope.service_id {
             return router_scope_forbidden(Some(dir_ver));
@@ -984,11 +1542,28 @@ fn handle_internal_ingress_wakeup(
         service_id: service_id.to_owned(),
         hostname,
         timeout: Duration::from_millis(timeout_ms),
+        queued,
+        in_flight,
+        wait,
     };
+
+    if !wakeup_req.wait {
+        return match apply_wake_demand(&wakeup_req, state) {
+            Ok((final_ver, _)) => {
+                let mut out = JsonObject::new();
+                out.insert("directory_version".into(), JsonValue::from(final_ver));
+                HttpResponse::json(202, "Accepted", &JsonValue::Object(out))
+            }
+            Err(err) => map_wakeup_error(err, &state.ingress),
+        };
+    }
 
     let outcome = match state.ingress_wakeup_handler {
         Some(ref handler) => handler.wakeup_service(&wakeup_req, &state.ingress),
-        None => default_wakeup_service(&wakeup_req, &state.ingress, Some(&state.stop)),
+        None => match apply_wake_demand(&wakeup_req, state) {
+            Ok(_) => default_wakeup_service(&wakeup_req, &state.ingress, Some(&state.stop)),
+            Err(err) => Err(err),
+        },
     };
 
     match outcome {
@@ -1013,21 +1588,27 @@ fn handle_internal_ingress_wakeup(
             );
             HttpResponse::json(200, "OK", &JsonValue::Object(out))
         }
-        Err(IngressWakeupError::ServiceNotFound {
+        Err(err) => map_wakeup_error(err, &state.ingress),
+    }
+}
+
+fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> HttpResponse {
+    match err {
+        IngressWakeupError::ServiceNotFound {
             service_id,
             directory_version,
-        }) => error_with_dir_version(
+        } => error_with_dir_version(
             404,
             "Not Found",
             "service_not_found",
             &format!("service `{service_id}` not found in ingress directory"),
             directory_version,
         ),
-        Err(IngressWakeupError::Timeout {
+        IngressWakeupError::Timeout {
             service_id,
             directory_version,
             retry_after_secs,
-        }) => {
+        } => {
             let resp = error_with_dir_version(
                 504,
                 "Gateway Timeout",
@@ -1037,11 +1618,11 @@ fn handle_internal_ingress_wakeup(
             );
             resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
         }
-        Err(IngressWakeupError::Unavailable {
+        IngressWakeupError::Unavailable {
             message,
             directory_version,
             retry_after_secs,
-        }) => {
+        } => {
             let resp = error_with_dir_version(
                 503,
                 "Service Unavailable",
@@ -1051,14 +1632,84 @@ fn handle_internal_ingress_wakeup(
             );
             resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
         }
-        Err(IngressWakeupError::InvalidRequest(msg)) => error_with_dir_version(
+        IngressWakeupError::InvalidRequest(msg) => error_with_dir_version(
             400,
             "Bad Request",
             "invalid_request",
             &msg,
-            state.ingress.directory_version(),
+            ingress.directory_version(),
         ),
     }
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 2B: `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>`
+// ----------------------------------------------------------------------------
+
+fn parse_required_u64_query(req: &HttpRequest, name: &str) -> Result<u64, String> {
+    let Some(raw) = req.query_param(name) else {
+        return Err(format!("missing required `{name}` query parameter"));
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid `{name}` query parameter `{raw}`"));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid `{name}` query parameter `{raw}`"))
+}
+
+fn directory_version_response(version: u64) -> HttpResponse {
+    let mut out = JsonObject::new();
+    out.insert("directory_version".into(), JsonValue::from(version));
+    HttpResponse::json(200, "OK", &JsonValue::Object(out))
+}
+
+fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let after = match parse_required_u64_query(req, "after") {
+        Ok(v) => v,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+    let timeout_ms = match parse_required_u64_query(req, "timeout_ms") {
+        Ok(v) => v.min(MAX_VERSION_WAIT_TIMEOUT_MS),
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+
+    let cur_ver = state.ingress.directory_version();
+    if cur_ver > after || timeout_ms == 0 {
+        return directory_version_response(cur_ver);
+    }
+
+    let Some(_slot) = state.version_waiters.try_acquire() else {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "too_many_waiters",
+            "maximum concurrent ingress version waiters reached",
+            state.ingress.directory_version(),
+        )
+        .with_header("Retry-After", "1");
+    };
+
+    let (ver, stopped) = state.ingress.wait_for_version_gt(
+        after,
+        Duration::from_millis(timeout_ms),
+        Some(&state.stop),
+    );
+    if stopped && ver <= after {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "server_shutting_down",
+            "API server is shutting down",
+            ver,
+        )
+        .with_header("Retry-After", "1");
+    }
+    directory_version_response(ver)
 }
 
 // ----------------------------------------------------------------------------
@@ -1894,5 +2545,181 @@ mod tests {
             1,
             "all idle full buckets should have been pruned before inserting tenant 999"
         );
+    }
+
+    #[test]
+    fn wake_demand_tracker_counts_starting_as_capacity_and_expires() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+
+        // ceil((3 + 2) / 2) = 3, capped at max_replicas=4.
+        let r1 = tracker.record("svc", 3, 2, 0, 2, 4, Duration::from_secs(5), t0);
+        assert_eq!(r1.desired_replicas, 3);
+        assert_eq!(r1.delta_to_start, 3);
+        let d1 = tracker.get("svc", t0).unwrap();
+        assert_eq!(d1.starting_expires_at, Some(t0 + Duration::from_secs(5)));
+
+        // One replica becomes ready; 2 are still starting -> capacity is 1 + 2 = 3.
+        let t1 = t0 + Duration::from_millis(100);
+        let r2 = tracker.record("svc", 5, 0, 1, 2, 4, Duration::from_secs(5), t1);
+        assert_eq!(r2.desired_replicas, 3);
+        assert_eq!(r2.delta_to_start, 0);
+        let d2 = tracker.get("svc", t1).unwrap();
+        assert_eq!(d2.starting_replicas, 2);
+        // Zero-delta post must NOT extend starting_expires_at, though it refreshes desired expiry.
+        assert_eq!(d2.starting_expires_at, Some(t0 + Duration::from_secs(5)));
+        assert_eq!(d2.expires_at, t1 + Duration::from_secs(5));
+
+        // After timeout elapses, demand expires and a fresh post starts from ready capacity.
+        let t_exp = t0 + Duration::from_secs(6);
+        assert!(tracker.get("svc", t_exp).is_none());
+        let r3 = tracker.record("svc", 4, 0, 1, 2, 4, Duration::from_secs(5), t_exp);
+        assert_eq!(r3.desired_replicas, 2);
+        assert_eq!(r3.delta_to_start, 1);
+    }
+
+    #[test]
+    fn wake_demand_tracker_repeated_equal_posts_do_not_extend_starting_expiry() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Initial post asks to start 2 replicas (ceil(3 / 2) = 2), expiring at t0 + 5s.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t0);
+        assert_eq!(r1.desired_replicas, 2);
+        assert_eq!(r1.delta_to_start, 2);
+
+        // Repeated equal posts at t0+2s and t0+4s keep desired alive but must not extend
+        // starting_expires_at beyond t0+5s.
+        let t2 = t0 + Duration::from_secs(2);
+        let r2 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t2);
+        assert_eq!(r2.delta_to_start, 0);
+        let d2 = tracker.get("svc", t2).unwrap();
+        assert_eq!(d2.desired_replicas, 2);
+        assert_eq!(d2.starting_replicas, 2);
+        assert_eq!(d2.starting_expires_at, Some(t0 + timeout));
+        assert_eq!(d2.expires_at, t2 + timeout);
+
+        let t4 = t0 + Duration::from_secs(4);
+        let r3 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t4);
+        assert_eq!(r3.delta_to_start, 0);
+        let d3 = tracker.get("svc", t4).unwrap();
+        assert_eq!(d3.starting_expires_at, Some(t0 + timeout));
+        assert_eq!(d3.expires_at, t4 + timeout);
+
+        // At t0+5s: desired is still alive (expires at t0+9s), but starting expired ->
+        // status sees starting_replicas == 0, and an equal post yields delta_to_start == 2 again.
+        let t5 = t0 + Duration::from_secs(5);
+        let d_at_exp = tracker.get("svc", t5).unwrap();
+        assert_eq!(d_at_exp.desired_replicas, 2);
+        assert_eq!(d_at_exp.starting_replicas, 0);
+        assert_eq!(d_at_exp.starting_expires_at, None);
+
+        let r4 = tracker.record("svc", 3, 0, 0, 2, 4, timeout, t5);
+        assert_eq!(r4.desired_replicas, 2);
+        assert_eq!(r4.delta_to_start, 2);
+        let d4 = tracker.get("svc", t5).unwrap();
+        assert_eq!(d4.starting_replicas, 2);
+        assert_eq!(d4.starting_expires_at, Some(t5 + timeout));
+    }
+
+    #[test]
+    fn wake_demand_tracker_larger_demand_raises_by_diff_and_ready_reduces_delta() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Initial: ready=0, queued=3, target=2 -> needed=2, delta=2.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(r1.desired_replicas, 2);
+        assert_eq!(r1.delta_to_start, 2);
+
+        // Larger demand: ready=0, queued=7 -> needed=4, already starting=2 -> delta=2.
+        let t1 = t0 + Duration::from_secs(1);
+        let r2 = tracker.record("svc", 7, 0, 0, 2, 6, timeout, t1);
+        assert_eq!(r2.desired_replicas, 4);
+        assert_eq!(r2.delta_to_start, 2);
+        // Raising starting refreshes starting_expires_at to the raising post's timeout.
+        assert_eq!(
+            tracker.get("svc", t1).unwrap().starting_expires_at,
+            Some(t1 + timeout)
+        );
+
+        // 2 replicas become ready (2 still starting); demand rises to queued=10 (needed=5) ->
+        // effective capacity = 2 ready + 2 starting = 4 -> delta = 1.
+        let t2 = t0 + Duration::from_secs(2);
+        let r3 = tracker.record("svc", 10, 0, 2, 2, 6, timeout, t2);
+        assert_eq!(r3.desired_replicas, 5);
+        assert_eq!(r3.delta_to_start, 1);
+
+        // Fresh service with ready=3, queued=10 (needed=5) -> ready reduces delta to 2.
+        let r4 = tracker.record("svc-warm", 10, 0, 3, 2, 6, timeout, t2);
+        assert_eq!(r4.desired_replicas, 5);
+        assert_eq!(r4.delta_to_start, 2);
+    }
+
+    #[test]
+    fn wake_demand_tracker_desired_stays_alive_under_periodic_reports_and_expires_without_them() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // Pool already has 2 ready replicas; periodic in-flight load reports keep desired=2 alive.
+        for step in 0..4u64 {
+            let ts = t0 + Duration::from_secs(step * 3);
+            let r = tracker.record("svc", 0, 4, 2, 2, 4, timeout, ts);
+            assert_eq!(r.desired_replicas, 2);
+            assert_eq!(r.delta_to_start, 0);
+            let d = tracker.get("svc", ts).unwrap();
+            assert_eq!(d.desired_replicas, 2);
+            assert_eq!(d.starting_replicas, 0);
+            assert_eq!(d.starting_expires_at, None);
+            assert_eq!(d.expires_at, ts + timeout);
+        }
+
+        // Last report was at t0 + 9s (expires at t0 + 14s). Alive at +13s, expired at +14s.
+        assert_eq!(
+            tracker
+                .get("svc", t0 + Duration::from_secs(13))
+                .unwrap()
+                .desired_replicas,
+            2
+        );
+        assert!(tracker.get("svc", t0 + Duration::from_secs(14)).is_none());
+    }
+
+    #[test]
+    fn wake_demand_tracker_rollback_handles_single_and_concurrent_failures() {
+        let tracker = WakeDemandTracker::new();
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Single call creates entry and fails -> entry removed, retry sees full delta.
+        let r1 = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(r1.delta_to_start, 2);
+        tracker.rollback(r1.undo.unwrap());
+        assert!(tracker.get("svc", t0).is_none());
+
+        // 2. Concurrent A (delta=2) and B (delta=1); B succeeds, A fails ->
+        //    B's 1 starting replica remains; next post for needed=3 asks for delta=2.
+        let a = tracker.record("svc", 3, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(a.delta_to_start, 2);
+        let b = tracker.record("svc", 5, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(b.delta_to_start, 1);
+
+        tracker.rollback(a.undo.unwrap());
+        let after_a = tracker.get("svc", t0).unwrap();
+        assert_eq!(after_a.starting_replicas, 1);
+        assert!(after_a.starting_expires_at.is_some());
+
+        // If B also fails after A rolled back, starting drops to 0 (never resurrects A).
+        tracker.rollback(b.undo.unwrap());
+        let after_both = tracker.get("svc", t0).unwrap();
+        assert_eq!(after_both.starting_replicas, 0);
+        assert_eq!(after_both.starting_expires_at, None);
+
+        let retry = tracker.record("svc", 5, 0, 0, 2, 6, timeout, t0);
+        assert_eq!(retry.desired_replicas, 3);
+        assert_eq!(retry.delta_to_start, 3);
     }
 }

@@ -129,6 +129,7 @@ impl ShmCluster {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch,
+            tenant_id,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -1524,6 +1525,7 @@ fn pump_ping_pong_and_64k_gso(base_cfg: WardenNicPumpConfig) {
             worker_addr: sw.local_tunnel_addr(),
             region_id: sw.region_id(),
             epoch: ep,
+            tenant_id: 1,
             network_id: net_id,
             mesh_ids: MeshSet::EMPTY,
         });

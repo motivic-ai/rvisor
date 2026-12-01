@@ -229,8 +229,9 @@ pub(crate) fn checkpoint_image_root(
     thread: &RegisteredThread,
     base: &RvimExtentImageSource,
     store: &Arc<dyn BlobStore>,
+    scaffold: &[&[u8]],
 ) -> Result<(BlobId, ImageFileInodes), WardenError> {
-    let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), &MOUNTPOINTS, true)?;
+    let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), scaffold, true)?;
     let (export, inode_map) = rvisor_image::commit_delta_with_inode_map(
         store.as_ref(),
         base.reader(),

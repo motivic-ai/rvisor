@@ -6,10 +6,10 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 
-use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
+use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 
 /// Maximum number of private meshes a sandbox may belong to simultaneously.
-pub const MAX_MESH_MEMBERSHIPS: usize = 8;
+pub const MAX_MESH_MEMBERSHIPS: usize = 4;
 
 /// High bit distinguishing mesh IDs from home network IDs.
 pub const MESH_ID_BIT: u64 = 1 << 63;
@@ -121,6 +121,7 @@ pub struct LocationEntry {
     pub worker_addr: SocketAddr,
     pub region_id: u16,
     pub epoch: PlacementEpoch,
+    pub tenant_id: TenantId,
     pub network_id: u64,
     pub mesh_ids: MeshSet,
 }
@@ -266,9 +267,9 @@ impl LocationCache {
     /// Apply a `Moved` control update from a peer switch or edge.
     ///
     /// Only advances the cached entry if `new_epoch > existing.epoch` (preventing
-    /// routing loops from stale replies). Preserves the cached `network_id` if
-    /// already known; if absent from the cache, drops/defers so a fresh lookup
-    /// fetches the authoritative `network_id`.
+    /// routing loops from stale replies). Preserves the cached `tenant_id`, `network_id`,
+    /// and `mesh_ids` if already known; if absent from the cache, drops/defers so a fresh
+    /// lookup fetches the authoritative record.
     pub fn apply_moved(
         &mut self,
         job_id: JobId,
@@ -334,6 +335,7 @@ mod tests {
             worker_addr: addr1,
             region_id: 1,
             epoch: PlacementEpoch(2),
+            tenant_id: 7,
             network_id: 77,
             mesh_ids: MeshSet::new(&[m1]).unwrap(),
         };
@@ -346,10 +348,11 @@ mod tests {
         assert!(!cache.upsert(stale, 105));
         assert_eq!(cache.get(id, 110).unwrap().worker_id, 10);
 
-        // Moved to epoch 3 updates immediately and preserves mesh_ids
+        // Moved to epoch 3 updates immediately and preserves tenant_id and mesh_ids
         assert!(cache.apply_moved(id, 20, addr2, 1, PlacementEpoch(3), 200));
         assert_eq!(cache.get(id, 250).unwrap().worker_id, 20);
         assert_eq!(cache.get(id, 250).unwrap().epoch, PlacementEpoch(3));
+        assert_eq!(cache.get(id, 250).unwrap().tenant_id, e2.tenant_id);
         assert_eq!(cache.get(id, 250).unwrap().mesh_ids, e2.mesh_ids);
 
         // Stale moved (epoch 2) rejected
@@ -396,20 +399,21 @@ mod tests {
         // Reject duplicates.
         assert_eq!(MeshSet::new(&[a, b, a]), Err(MeshSetError::Duplicate(a)));
 
-        // Exactly MAX_MESH_MEMBERSHIPS succeeds; MAX_MESH_MEMBERSHIPS + 1 fails.
-        let eight: Vec<u64> = (0..MAX_MESH_MEMBERSHIPS as u64)
+        // Exactly MAX_MESH_MEMBERSHIPS (4) succeeds; MAX_MESH_MEMBERSHIPS + 1 (5) fails.
+        assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
+        let four: Vec<u64> = (0..MAX_MESH_MEMBERSHIPS as u64)
             .map(|i| MESH_ID_BIT | i)
             .collect();
-        let full = MeshSet::new(&eight).unwrap();
+        let full = MeshSet::new(&four).unwrap();
         assert_eq!(full.len(), MAX_MESH_MEMBERSHIPS);
-        assert_eq!(full.iter().collect::<Vec<_>>(), eight);
+        assert_eq!(full.iter().collect::<Vec<_>>(), four);
 
-        let mut nine = eight;
-        nine.push(MESH_ID_BIT | 99);
+        let mut five = four;
+        five.push(MESH_ID_BIT | 99);
         assert_eq!(
-            MeshSet::new(&nine),
+            MeshSet::new(&five),
             Err(MeshSetError::TooMany {
-                count: 9,
+                count: 5,
                 max: MAX_MESH_MEMBERSHIPS,
             })
         );
