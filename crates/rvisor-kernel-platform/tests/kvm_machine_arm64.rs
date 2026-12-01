@@ -2605,6 +2605,12 @@ fn machine_arm64_nisv_inject_external_data_abort() {
         )
         .expect("set_boot_state");
 
+        assert_eq!(
+            Arm64::inject_external_data_abort(&machine.vcpus[0]),
+            Err(PlatformError::InvalidArgument),
+            "a vCPU that never ran has no fault to answer"
+        );
+
         note("run until NISV exit".into());
         match machine.vcpus[0].run().expect("run nisv") {
             VmExit::Nisv { esr_iss, fault_ipa } => {
@@ -2623,6 +2629,11 @@ fn machine_arm64_nisv_inject_external_data_abort() {
 
         note("inject external data abort and verify guest handler sees ESR_EL1 and FAR_EL1".into());
         Arm64::inject_external_data_abort(&machine.vcpus[0]).expect("inject_external_data_abort");
+        assert_eq!(
+            Arm64::inject_external_data_abort(&machine.vcpus[0]),
+            Err(PlatformError::InvalidArgument),
+            "one injection per fault"
+        );
 
         let esr_el1 = match machine.vcpus[0].run().expect("run esr_el1 report") {
             VmExit::Mmio {
@@ -2750,6 +2761,11 @@ fn machine_arm64_save_after_nisv_and_settle_restores_to_the_same_fault() {
             Err(PlatformError::InvalidArgument)
         );
         assert_eq!(machine.vcpus[0].settle(), Ok(None));
+        assert_eq!(
+            Arm64::inject_external_data_abort(&machine.vcpus[0]),
+            Err(PlatformError::InvalidArgument),
+            "settle forfeits the injection"
+        );
         let (cfg_bytes, state) = save_machine(&machine);
         drop(machine);
 
@@ -2762,6 +2778,72 @@ fn machine_arm64_save_after_nisv_and_settle_restores_to_the_same_fault() {
                 esr_iss: esr1,
                 fault_ipa: ipa1,
             }
+        );
+
+        drop(machine2);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_arm64_injected_abort_survives_settle_save_and_restore() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(30), move |note| {
+        note("build".into());
+        let Some((host, region, ram, machine)) = try_build_with_ram(&kvm, 1) else {
+            return;
+        };
+        let vbar_off: u64 = 0x2000;
+        load_nisv_guest(&ram, vbar_off);
+        Arm64::set_boot_state(
+            &machine,
+            &Arm64BootState {
+                pc: RAM_GPA,
+                x0: RAM_GPA + vbar_off,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run until NISV exit, inject, settle, save".into());
+        assert!(matches!(
+            machine.vcpus[0].run().expect("run nisv"),
+            VmExit::Nisv { fault_ipa, .. } if fault_ipa == NISV_FAULT_GPA
+        ));
+        Arm64::inject_external_data_abort(&machine.vcpus[0]).expect("inject_external_data_abort");
+        assert_eq!(machine.vcpus[0].settle(), Ok(None));
+        let (cfg_bytes, state) = save_machine(&machine);
+        drop(machine);
+
+        note("restore: the guest takes the abort, not the fault again".into());
+        let machine2 = build_from_encoded_config(&kvm, &cfg_bytes, &ram);
+        Arm64::restore(&machine2, &state).expect("restore");
+        let esr_el1 = match machine2.vcpus[0].run().expect("run esr_el1 report") {
+            VmExit::Mmio {
+                addr: MMIO_A,
+                len: 8,
+                write: true,
+                data,
+            } => u64::from_le_bytes(data),
+            other => panic!("expected ESR_EL1 MMIO write at MMIO_A, got {other:?}"),
+        };
+        assert_eq!((esr_el1 >> 26) & 0x3f, 0x25, "esr_el1={esr_el1:#x}");
+        assert_eq!(esr_el1 & 0x3f, 0x10, "esr_el1={esr_el1:#x}");
+        let far_el1 = match machine2.vcpus[0].run().expect("run far_el1 report") {
+            VmExit::Mmio {
+                addr,
+                len: 8,
+                write: true,
+                data,
+            } if addr == MMIO_A + 8 => u64::from_le_bytes(data),
+            other => panic!("expected FAR_EL1 MMIO write at MMIO_A + 8, got {other:?}"),
+        };
+        assert_eq!(far_el1, NISV_FAULT_GPA);
+        assert_eq!(
+            machine2.vcpus[0].run().expect("run shutdown"),
+            VmExit::SystemEvent(SystemEvent::Shutdown)
         );
 
         drop(machine2);

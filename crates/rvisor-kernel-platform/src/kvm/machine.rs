@@ -519,6 +519,9 @@ enum PendingRead {
 struct VcpuState {
     pending_read: Option<PendingRead>,
     settled: bool,
+    // The last exit was `VmExit::Nisv` and nothing has entered KVM since.
+    #[cfg(target_arch = "aarch64")]
+    nisv: bool,
 }
 
 struct VcpuKickState {
@@ -546,6 +549,11 @@ impl VcpuGuard<'_> {
     #[inline]
     pub(super) fn is_settled(&self) -> bool {
         self.settled
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn take_nisv(&mut self) -> bool {
+        core::mem::take(&mut self._guard.get_mut().nisv)
     }
 }
 
@@ -589,6 +597,8 @@ impl VcpuFd {
             exclusive: exclusive::VcpuExclusive::new(VcpuState {
                 pending_read: None,
                 settled: true,
+                #[cfg(target_arch = "aarch64")]
+                nisv: false,
             }),
             has_run: AtomicBool::new(false),
         }
@@ -650,6 +660,10 @@ impl VcpuFd {
             return Err(PlatformError::InvalidArgument);
         }
         guard.get_mut().settled = false;
+        #[cfg(target_arch = "aarch64")]
+        {
+            guard.get_mut().nisv = false;
+        }
 
         if self.kick.kick_pending.swap(false, Ordering::SeqCst) {
             self.kick.run.immediate_exit().store(0, Ordering::SeqCst);
@@ -717,6 +731,10 @@ impl VcpuFd {
 
         if guard.get_mut().pending_read.is_some() {
             return Err(PlatformError::InvalidArgument);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            guard.get_mut().nisv = false;
         }
 
         if !self.has_run() || guard.get_mut().settled {
@@ -902,6 +920,7 @@ impl VcpuFd {
                         ),
                     )
                 };
+                state.nisv = true;
                 Ok(VmExit::Nisv { esr_iss, fault_ipa })
             }
             other => Ok(VmExit::Unknown(other)),
@@ -1040,6 +1059,7 @@ pub enum VmExit {
         fault_ipa: u64,
     },
     /// An exit reason this crate does not decode, carrying `kvm_run.exit_reason`.
+    /// The crate cannot answer it: stop the guest rather than `run` it again.
     Unknown(u32),
 }
 

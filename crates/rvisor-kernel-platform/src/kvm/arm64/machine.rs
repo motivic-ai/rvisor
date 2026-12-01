@@ -165,14 +165,17 @@ impl Arm64 {
     }
 
     /// Injects a synchronous external data abort at the address of the
-    /// `VmExit::Nisv` that `vcpu` has just returned. Call it only as the answer
-    /// to that exit, before `settle` or another `run`: KVM takes the address
-    /// from the exiting fault.
+    /// `VmExit::Nisv` that `vcpu` has just returned: KVM takes the address from
+    /// the exiting fault.
     ///
-    /// Fails with [`PlatformError::InvalidArgument`] while `vcpu` is inside
-    /// [`VcpuFd::run`].
+    /// Fails with [`PlatformError::InvalidArgument`] unless the last exit of
+    /// `vcpu` was `VmExit::Nisv` and neither `run`, `settle` nor an earlier
+    /// injection has followed it, and while `vcpu` is inside [`VcpuFd::run`].
     pub fn inject_external_data_abort(vcpu: &VcpuFd) -> Result<(), PlatformError> {
-        let guard = vcpu.lock()?;
+        let mut guard = vcpu.lock()?;
+        if !guard.take_nisv() {
+            return Err(PlatformError::InvalidArgument);
+        }
         // A zero `serror_pending` leaves a pending SError as it is.
         let events = KvmVcpuEvents {
             ext_dabt_pending: 1,
