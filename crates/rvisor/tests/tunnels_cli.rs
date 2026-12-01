@@ -368,7 +368,11 @@ fn dispatch(
         if existing.generation == from_gen + 1 {
             return (200, "OK", existing.to_json());
         }
-        return (409, "Conflict", err_obj("tunnel_generation_conflict", "stale gen"));
+        return (
+            409,
+            "Conflict",
+            err_obj("tunnel_generation_conflict", "stale gen"),
+        );
     }
 
     (404, "Not Found", err_obj("not_found", "unknown route"))
