@@ -73,6 +73,7 @@ VERSION_TREE: List[Tuple[str, Optional[str], str, str]] = [
 VERIFIED_ALIAS_TAGS: Dict[str, str] = {
     ver: ptag for (ver, _, status, ptag) in VERSION_TREE if status == "Supported" and ver != ptag
 }
+assert all(ptag in RELEASE_TAGS for ptag in VERIFIED_ALIAS_TAGS.values()), "an alias must reuse an extracted release tag"
 
 SPARSE_PATHS = [
     "kernel-open/common/inc/",
@@ -3267,7 +3268,7 @@ def main() -> int:
         "--tags",
         type=str,
         default=None,
-        help="Comma-separated subset of release tags to extract/verify (default: all 6 tags)",
+        help="Comma-separated subset of release tags to extract/verify (default: every release tag and verified alias)",
     )
     parser.add_argument(
         "--out-dir",
