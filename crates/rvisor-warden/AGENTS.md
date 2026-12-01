@@ -25,6 +25,7 @@ rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journa
 Accepted with direct `--image` mode and control-socket mode (`--job-dir` / `--control-socket`), rejected with `--run` / `--rootfs`:
 
 - Any stale `<file>` is removed at warden startup before the guest runs.
+- The warden mounts nothing at `/tmp` and does not create it: what the guest writes there lands in the root and is exported, and the image's own `/tmp` content is visible, as in a Docker build. Without `--export-root`, `/tmp` is a fresh `tmpfs`.
 - On a normal guest exit with status `0` from an `RVIM` image root, the warden exports the root overlay (data blobs written before the index blob; an untouched root exports the base image id) and atomically writes `<66-hex-BlobId>\n` to `<file>` (usable directly as `--image $(cat <file>)`). The parent directory of `<file>` must already exist.
 - `--export-blob-dir <dir>` (valid only with `--export-root`): reads try `<dir>` before the base store (`--blob-dir` or `--pager-socket`) with no read-through promotion, and the export writes only to `<dir>` (the exported index may reference base data blobs stored only in the base store). When absent, export writes to the store the image was loaded from.
 - Direct `--image` mode also accepts repeatable `--env KEY=VALUE` (merged over the image `env`, flag value wins on duplicate keys) and `--cwd <path>` (absolute path replacing the image's `working_dir` for both `chdir` and relative `argv[0]` resolution; launch fails before the guest runs if missing).
