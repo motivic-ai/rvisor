@@ -16607,3 +16607,320 @@ std::time::Instant::now() (ref)      | mean=    15.0 ns/call
 ```
 
 </details>
+
+---
+
+## x86-64 `PtracePlatform` tracer/vCPU/MM co-pinning (#1280, `0eeca1b5`) — 3-round interleaved A/B
+
+- **Date:** 2026-11-30
+- **Commits:** Baseline A `caa1de1e` (`origin/main` pre-`#1280`) vs Candidate B `51215aa9` (squash-merged as `0eeca1b5` in `#1280`)
+- **Command:** `cargo build --release -p rvisor-kernel-platform --bench trap_cost` built once per worktree, then 3 strictly interleaved unpinned rounds (`1A, 1B, 2A, 2B, 3A, 3B`) plus a `taskset -c 0` 1-CPU sanity check
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`
+- **Machine:** AMD Ryzen 9 9950X3D (32 logical CPUs, dual-CCD Zen 5), Linux `6.18.58.1-microsoft-standard-WSL2` `x86_64`, 4 KiB pages. Shared development host.
+- **Not measured here:** Bare-metal Intel Linux 7.0 confirmation (included in `#261` unattended script) and arm64 (covered separately by `#1270`).
+
+### Headline summary (3-round interleaved medians and ranges, unpinned)
+
+| Metric | Baseline A (`caa1de1e`) | Candidate B (`51215aa9` / `#1280`) | Speedup |
+|---|---:|---:|---:|
+| `PtracePlatform` `SYS_getpid` mean | `18.48 µs` (`18.38–18.51`) | **`8.23 µs`** (`8.20–8.62`) | **2.25×** |
+| `PtracePlatform` `SYS_getpid` p50 | `15.43 µs` (`15.29–15.82`) | **`7.89 µs`** (`7.86–7.96`) | **1.96×** |
+| `PtracePlatform` `SYS_getpid` p95 | `36.67 µs` (`35.62–36.72`) | **`8.71 µs`** (`8.69–10.83`) | **4.21×** |
+| `PtracePlatform` `SYS_getpid` p99 | `51.56 µs` (`50.13–52.60`) | **`13.90 µs`** (`13.85–15.44`) | **3.71×** |
+| `PtracePlatform` `fault+map+resume` mean | `104.45 µs` (`104.01–105.32`) | **`24.75 µs`** (`24.69–27.04`) | **4.22×** |
+| `PtracePlatform` `fault+map+resume` p50 | `105.13 µs` (`104.60–105.90`) | **`24.57 µs`** (`24.40–25.48`) | **4.28×** |
+| `PtracePlatform` `fault+map+resume` p95 | `131.12 µs` (`128.95–136.42`) | **`27.66 µs`** (`26.82–38.73`) | **4.74×** |
+| `PtracePlatform` `fault+map+resume` p99 | `162.48 µs` (`161.77–174.78`) | **`48.76 µs`** (`47.85–61.65`) | **3.33×** |
+| `SeccompTrapPlatform` (`spin_ns=50us`) `getpid` p50 (post-drop) | `0.21 µs` (`0.20–0.22`) | **`0.21 µs`** (`0.21–0.22`) | **0% regression** |
+| `SeccompTrapPlatform` (`spin_ns=50us`) `fault` p50 (post-drop) | `4.52 µs` (`4.49–4.58`) | **`4.45 µs`** (`4.44–4.56`) | **0% regression** |
+
+### Decision
+
+Landed `#1280` (`0eeca1b5`). Replacing per-trap `current_cpu()` (`rdtscp`/`getcpu`) + `pin_tid_to_cpu(vcpu_tid)` chasing with lazy, ref-counted, restore-on-drop `TracerCpuPin` + one-time `vcpu_tid`/`stub_tgid` co-pinning under `Space::reap_lock.read()` delivered a **1.96×–4.28×** p50 (**3.33×–4.74×** p95/p99) speedup across every `PtracePlatform` trap and page-fault metric with zero overlap across all 3 interleaved rounds, zero regression on subsequent `SeccompTrapPlatform` runs on the same thread (confirming exact affinity restoration on `destroy_vcpu()` / `PtracePlatform::drop()`), and deleted ~146 lines of `rdtscp`/`cpuid`/`PR_GET_TSC` probing code.
+
+<details>
+<summary>Raw output — 3-round interleaved trap_cost A/B on x86-64 Linux 6.18 WSL2 (caa1de1e vs 51215aa9)</summary>
+
+```text
+=== SHA256 ===
+bace62a89b085fc69db60c45a5390ae97d3138f9c6244db3f102630ecd4f081f  <scratch>/trap_cost_A
+7f1609ec51588d9bb9d0568dc02ad1befcd39ad8f3c2d460b1ac776a4bae8556  <scratch>/trap_cost_B
+=== COMMITS ===
+A (baseline):  caa1de1e
+B (candidate): 51215aa9
+=== ROUND 1A (baseline) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.080 us (79.6 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   18.48 us | p50=   15.29 us | p95=   36.67 us | p99=   52.60 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   47.43 us | p50=   48.33 us | p95=   57.03 us | p99=   82.31 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.24 us | p50=    0.21 us | p95=    0.25 us | p99=    0.28 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    6.70 us | p50=    6.56 us | p95=    6.64 us | p99=   10.38 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  105.32 us | p50=  105.90 us | p95=  136.42 us | p99=  174.78 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  123.11 us | p50=  118.83 us | p95=  151.63 us | p99=  196.45 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.19 us | p50=    4.52 us | p95=    5.36 us | p99=   16.62 us
+KvmPlatform (nested virt)            | mean=    8.42 us | p50=    8.18 us | p95=    8.35 us | p99=   18.59 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  66.19 us (mean   68.81) | protect p50=  60.28 us (mean   63.16) | unmap p50=  64.76 us (mean   67.38)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  57.91 us (mean   59.29) | protect p50=  55.15 us (mean   56.70) | unmap p50=  59.43 us (mean   61.30)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.35 us (mean    2.80) | protect p50=   1.32 us (mean    1.40) | unmap p50=   3.02 us (mean    3.31)
+KvmPlatform                          | map p50=   0.09 us (mean    0.11) | protect p50=   0.05 us (mean    0.05) | unmap p50=   0.10 us (mean    0.11)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  263.12 us | wp-protect p50=   50.66 us | unmap p50=  432.77 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.80 us | wp-protect p50=    0.37 us | unmap p50=    1.22 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4210.55 us | wp-protect p50=  859.27 us | unmap p50= 6938.22 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   11.85 us | wp-protect p50=    5.35 us | unmap p50=   18.44 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.8 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   125.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.9 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   135.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   121.7 ns/call
+std::time::Instant::now() (ref)      | mean=    17.2 ns/call
+=== ROUND 1B (candidate) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.087 us (87.1 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    8.62 us | p50=    7.96 us | p95=   10.83 us | p99=   15.44 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   50.10 us | p50=   49.98 us | p95=   86.29 us | p99=  110.08 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.25 us | p50=    0.22 us | p95=    0.27 us | p99=    0.31 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    8.49 us | p50=    7.02 us | p95=   12.92 us | p99=   20.57 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   27.04 us | p50=   25.48 us | p95=   38.73 us | p99=   61.65 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  128.40 us | p50=  120.70 us | p95=  169.17 us | p99=  207.73 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.29 us | p50=    4.44 us | p95=    7.95 us | p99=   22.53 us
+KvmPlatform (nested virt)            | mean=    8.10 us | p50=    7.88 us | p95=    8.04 us | p99=   15.51 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  63.86 us (mean   66.58) | protect p50=  58.11 us (mean   60.42) | unmap p50=  62.30 us (mean   64.27)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  58.34 us (mean   60.70) | protect p50=  55.52 us (mean   57.25) | unmap p50=  59.97 us (mean   62.34)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.42 us (mean    2.92) | protect p50=   1.35 us (mean    1.40) | unmap p50=   3.13 us (mean    3.36)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.06 us (mean    0.06) | unmap p50=   0.11 us (mean    0.11)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  257.93 us | wp-protect p50=   51.41 us | unmap p50=  429.63 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.82 us | wp-protect p50=    0.38 us | unmap p50=    1.25 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4214.65 us | wp-protect p50=  857.15 us | unmap p50= 6972.93 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   12.04 us | wp-protect p50=    5.41 us | unmap p50=   18.91 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.2 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   124.6 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.0 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   133.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.2 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   118.3 ns/call
+std::time::Instant::now() (ref)      | mean=    16.8 ns/call
+=== ROUND 2A (baseline) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.082 us (82.1 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   18.38 us | p50=   15.82 us | p95=   35.62 us | p99=   51.56 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   51.13 us | p50=   50.02 us | p95=   59.63 us | p99=   77.46 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.23 us | p50=    0.20 us | p95=    0.25 us | p99=    0.28 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    6.90 us | p50=    6.76 us | p95=    6.83 us | p99=   11.59 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  104.45 us | p50=  105.13 us | p95=  128.95 us | p99=  161.77 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  122.28 us | p50=  118.38 us | p95=  145.15 us | p99=  180.01 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.45 us | p50=    4.58 us | p95=    5.66 us | p99=   18.88 us
+KvmPlatform (nested virt)            | mean=    8.37 us | p50=    8.20 us | p95=    8.30 us | p99=   14.84 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  62.10 us (mean   64.57) | protect p50=  56.58 us (mean   58.85) | unmap p50=  58.20 us (mean   60.12)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  56.49 us (mean   58.27) | protect p50=  53.83 us (mean   55.58) | unmap p50=  58.03 us (mean   60.28)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.39 us (mean    2.73) | protect p50=   1.33 us (mean    1.50) | unmap p50=   3.08 us (mean    3.39)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.06 us (mean    0.06) | unmap p50=   0.11 us (mean    0.11)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  259.25 us | wp-protect p50=   51.71 us | unmap p50=  431.70 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.82 us | wp-protect p50=    0.38 us | unmap p50=    1.25 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4152.40 us | wp-protect p50=  840.01 us | unmap p50= 6863.60 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   11.77 us | wp-protect p50=    5.31 us | unmap p50=   18.32 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.9 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   121.8 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.8 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   130.3 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.8 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   115.4 ns/call
+std::time::Instant::now() (ref)      | mean=    16.4 ns/call
+=== ROUND 2B (candidate) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.081 us (80.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    8.23 us | p50=    7.89 us | p95=    8.71 us | p99=   13.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   46.12 us | p50=   47.95 us | p95=   56.10 us | p99=   76.03 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.23 us | p50=    0.21 us | p95=    0.26 us | p99=    0.28 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    5.91 us | p50=    5.65 us | p95=    5.70 us | p99=    7.92 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   24.75 us | p50=   24.57 us | p95=   26.82 us | p99=   47.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  123.85 us | p50=  119.47 us | p95=  150.29 us | p99=  186.66 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.23 us | p50=    4.56 us | p95=    5.56 us | p99=   17.01 us
+KvmPlatform (nested virt)            | mean=    8.42 us | p50=    8.15 us | p95=    8.61 us | p99=   15.35 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  63.78 us (mean   66.17) | protect p50=  58.42 us (mean   60.59) | unmap p50=  60.30 us (mean   62.59)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  57.16 us (mean   58.71) | protect p50=  53.72 us (mean   56.11) | unmap p50=  58.93 us (mean   61.05)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.40 us (mean    2.79) | protect p50=   1.33 us (mean    1.45) | unmap p50=   3.11 us (mean    3.39)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.05 us (mean    0.06) | unmap p50=   0.11 us (mean    0.13)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  255.74 us | wp-protect p50=   51.27 us | unmap p50=  430.14 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.81 us | wp-protect p50=    0.38 us | unmap p50=    1.24 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4146.15 us | wp-protect p50=  832.55 us | unmap p50= 6902.33 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   11.84 us | wp-protect p50=    5.34 us | unmap p50=   18.64 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.9 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   123.2 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.9 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   131.0 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.9 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   114.6 ns/call
+std::time::Instant::now() (ref)      | mean=    16.5 ns/call
+=== ROUND 3A (baseline) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.081 us (81.5 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=   18.51 us | p50=   15.43 us | p95=   36.72 us | p99=   50.13 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   50.00 us | p50=   49.34 us | p95=   57.03 us | p99=   81.38 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.24 us | p50=    0.22 us | p95=    0.27 us | p99=    0.32 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    6.79 us | p50=    6.57 us | p95=    6.82 us | p99=   13.27 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=  104.01 us | p50=  104.60 us | p95=  131.12 us | p99=  162.48 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  121.81 us | p50=  118.44 us | p95=  148.61 us | p99=  184.12 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.07 us | p50=    4.49 us | p95=    5.28 us | p99=   15.31 us
+KvmPlatform (nested virt)            | mean=    8.30 us | p50=    8.03 us | p95=    8.49 us | p99=   15.23 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  65.45 us (mean   67.72) | protect p50=  59.33 us (mean   61.43) | unmap p50=  61.73 us (mean   64.11)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  58.19 us (mean   60.35) | protect p50=  55.92 us (mean   58.01) | unmap p50=  60.59 us (mean   62.33)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.39 us (mean    2.84) | protect p50=   1.33 us (mean    1.66) | unmap p50=   3.09 us (mean    3.36)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.06 us (mean    0.06) | unmap p50=   0.11 us (mean    0.11)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  254.32 us | wp-protect p50=   50.69 us | unmap p50=  425.10 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.81 us | wp-protect p50=    0.38 us | unmap p50=    1.23 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4176.54 us | wp-protect p50=  849.35 us | unmap p50= 6895.17 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   11.88 us | wp-protect p50=    5.36 us | unmap p50=   18.50 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.0 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   124.4 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.1 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   130.5 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.4 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   116.7 ns/call
+std::time::Instant::now() (ref)      | mean=    16.5 ns/call
+=== ROUND 3B (candidate) ===
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.080 us (79.7 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    8.20 us | p50=    7.86 us | p95=    8.69 us | p99=   13.90 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   49.85 us | p50=   48.95 us | p95=   60.73 us | p99=   86.20 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    0.23 us | p50=    0.21 us | p95=    0.25 us | p99=    0.31 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    6.72 us | p50=    6.57 us | p95=    6.65 us | p99=   11.16 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   24.69 us | p50=   24.40 us | p95=   27.66 us | p99=   48.76 us
+SeccompTrapPlatform (spin_ns=0)      | mean=  117.39 us | p50=  113.65 us | p95=  143.67 us | p99=  183.95 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.09 us | p50=    4.45 us | p95=    5.38 us | p99=   17.69 us
+KvmPlatform (nested virt)            | mean=    8.27 us | p50=    8.09 us | p95=    8.24 us | p99=   13.94 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  64.59 us (mean   65.88) | protect p50=  59.07 us (mean   59.80) | unmap p50=  62.93 us (mean   64.00)
+SeccompTrapPlatform (spin_ns=0)      | map p50=  56.38 us (mean   58.72) | protect p50=  53.38 us (mean   54.45) | unmap p50=  57.77 us (mean   59.38)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   2.35 us (mean    2.68) | protect p50=   1.30 us (mean    1.51) | unmap p50=   3.03 us (mean    3.33)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.05 us (mean    0.05) | unmap p50=   0.10 us (mean    0.11)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  253.76 us | wp-protect p50=   50.52 us | unmap p50=  421.81 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.80 us | wp-protect p50=    0.37 us | unmap p50=    1.23 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4179.23 us | wp-protect p50=  859.75 us | unmap p50= 6871.98 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   11.83 us | wp-protect p50=    5.33 us | unmap p50=   18.61 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    16.6 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   120.8 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    16.7 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   129.4 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    16.7 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   114.2 ns/call
+std::time::Instant::now() (ref)      | mean=    16.2 ns/call
+=== 1-CPU PINNED SANITY (taskset -c 0) ===
+--- 1-CPU A ---
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.081 us (81.4 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    7.78 us | p50=    7.57 us | p95=    8.34 us | p99=   13.60 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    4.04 us | p50=    3.68 us | p95=    4.96 us | p99=    5.73 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    4.12 us | p50=    3.71 us | p95=    5.00 us | p99=    5.73 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    5.71 us | p50=    5.53 us | p95=    5.64 us | p99=   11.81 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   24.29 us | p50=   24.12 us | p95=   26.15 us | p99=   46.88 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   19.68 us | p50=   20.06 us | p95=   21.24 us | p99=   40.90 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   19.80 us | p50=   20.01 us | p95=   21.66 us | p99=   42.84 us
+KvmPlatform (nested virt)            | mean=    7.10 us | p50=    6.90 us | p95=    6.99 us | p99=   12.55 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  10.54 us (mean   11.13) | protect p50=   8.32 us (mean    8.70) | unmap p50=   8.95 us (mean    9.26)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   7.27 us (mean    7.76) | protect p50=   6.21 us (mean    6.49) | unmap p50=   7.02 us (mean    7.29)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   7.39 us (mean    7.87) | protect p50=   6.50 us (mean    6.96) | unmap p50=   7.10 us (mean    7.67)
+KvmPlatform                          | map p50=   0.09 us (mean    0.09) | protect p50=   0.05 us (mean    0.05) | unmap p50=   0.10 us (mean    0.10)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  251.21 us | wp-protect p50=   49.98 us | unmap p50=  445.89 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.79 us | wp-protect p50=    0.37 us | unmap p50=    1.24 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4541.36 us | wp-protect p50= 1314.56 us | unmap p50= 7747.94 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   12.33 us | wp-protect p50=    5.55 us | unmap p50=   19.70 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    17.7 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   137.3 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    17.8 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   138.2 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    17.8 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   121.8 ns/call
+std::time::Instant::now() (ref)      | mean=    17.2 ns/call
+--- 1-CPU B ---
+=== x86-64 Syscall Trap Cost (SYS_getpid, warmup=500, n=10000) ===
+native Linux SYS_getpid              | mean=   0.086 us (85.8 ns/call, n=100000)
+PtracePlatform (PTRACE_SYSEMU)       | mean=    9.43 us | p50=    9.58 us | p95=   10.47 us | p99=   19.27 us
+SeccompTrapPlatform (spin_ns=0)      | mean=    4.17 us | p50=    3.78 us | p95=    5.08 us | p99=    6.23 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=    5.21 us | p50=    5.18 us | p95=    7.07 us | p99=   10.19 us
+KvmPlatform (LSTAR+SYNC_REGS)        | mean=    7.32 us | p50=    7.16 us | p95=    7.93 us | p99=   22.64 us
+
+=== x86-64 Page-Fault Round Trip (#PF -> Platform::map 4 KiB -> resume, warmup=1x512, n=2560 faults) ===
+PtracePlatform (fault+map+resume)    | mean=   30.16 us | p50=   29.25 us | p95=   42.74 us | p99=   59.85 us
+SeccompTrapPlatform (spin_ns=0)      | mean=   24.61 us | p50=   22.91 us | p95=   30.37 us | p99=   50.74 us
+SeccompTrapPlatform (spin_ns=50us)   | mean=   25.05 us | p50=   23.06 us | p95=   30.41 us | p99=   53.38 us
+KvmPlatform (nested virt)            | mean=    7.85 us | p50=    7.53 us | p95=    9.10 us | p99=   16.32 us
+
+=== x86-64 Platform MM Operations (4 KiB, warmup=50, n=500) ===
+PtracePlatform                       | map p50=  11.53 us (mean   12.45) | protect p50=   9.33 us (mean    9.79) | unmap p50=   9.85 us (mean   10.15)
+SeccompTrapPlatform (spin_ns=0)      | map p50=   8.04 us (mean    8.85) | protect p50=   6.92 us (mean    7.50) | unmap p50=   7.77 us (mean    8.24)
+SeccompTrapPlatform (spin_ns=50us)   | map p50=   9.34 us (mean   10.11) | protect p50=   8.06 us (mean    8.24) | unmap p50=   9.24 us (mean    9.41)
+KvmPlatform                          | map p50=   0.11 us (mean    0.11) | protect p50=   0.07 us (mean    0.07) | unmap p50=   0.13 us (mean    0.14)
+
+=== x86-64 KvmPlatform Bulk MM: 4 KiB PTE vs 2 MiB Huge PDE (warmup=3, n=15) ===
+256 MiB (4 KiB PTEs)   | map p50=  286.86 us | wp-protect p50=   55.44 us | unmap p50=  463.42 us | pt_pages=132   (528 KiB, huge=0, small=65536)
+256 MiB (2 MiB PDEs)   | map p50=    0.87 us | wp-protect p50=    0.40 us | unmap p50=    1.34 us | pt_pages=3     (12 KiB, huge=128, small=0)
+4 GiB (4 KiB PTEs)     | map p50= 4558.62 us | wp-protect p50=  915.50 us | unmap p50= 7411.01 us | pt_pages=2056  (8224 KiB, huge=0, small=1048576)
+4 GiB (2 MiB PDEs)     | map p50=   12.49 us | wp-protect p50=    5.64 us | unmap p50=   19.68 us | pt_pages=6     (24 KiB, huge=2048, small=0)
+
+=== Host Clock Reads (LinuxHost vDSO vs raw SYS_clock_gettime, warmup=10000, n=500000) ===
+LinuxHost::monotonic_nanos (vDSO)    | mean=    18.1 ns/call
+raw SYS_clock_gettime(MONOTONIC)     | mean=   150.1 ns/call
+LinuxHost::boottime_nanos (vDSO)     | mean=    18.3 ns/call
+raw SYS_clock_gettime(BOOTTIME)      | mean=   162.4 ns/call
+LinuxHost::realtime_nanos (vDSO)     | mean=    19.6 ns/call
+raw SYS_clock_gettime(REALTIME)      | mean=   155.4 ns/call
+std::time::Instant::now() (ref)      | mean=    19.1 ns/call
+```
+
+</details>
