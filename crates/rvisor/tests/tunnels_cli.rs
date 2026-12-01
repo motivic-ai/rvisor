@@ -219,10 +219,45 @@ fn dispatch(
         let key = (jid.clone(), port);
 
         if method == "PUT" {
-            let req_auth = parse_json(std::str::from_utf8(body).unwrap_or("{}"))
-                .ok()
-                .and_then(|v| v.get("auth").and_then(JsonValue::as_str).map(str::to_owned))
-                .unwrap_or_else(|| "token".to_owned());
+            let req_auth = if body.is_empty() {
+                "token".to_owned()
+            } else {
+                let Ok(text) = std::str::from_utf8(body) else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_obj("invalid_body", "request body is not valid UTF-8"),
+                    );
+                };
+                let Ok(val) = parse_json(text) else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_obj("invalid_body", "request body is not valid JSON"),
+                    );
+                };
+                let Some(obj) = val.as_object() else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_obj("invalid_body", "request body must be a JSON object"),
+                    );
+                };
+                match obj.get("auth") {
+                    None => "token".to_owned(),
+                    Some(v) => match v.as_str() {
+                        Some("token") => "token".to_owned(),
+                        Some("public") => "public".to_owned(),
+                        _ => {
+                            return (
+                                400,
+                                "Bad Request",
+                                err_obj("invalid_auth", "auth must be `token` or `public`"),
+                            );
+                        }
+                    },
+                }
+            };
             if let Some(existing) = st.tunnels.get(&key) {
                 if existing.auth == req_auth {
                     return (200, "OK", existing.to_json());
@@ -244,8 +279,8 @@ fn dispatch(
             }
             if st.tunnels.keys().filter(|(k, _)| k == &jid).count() >= MAX_TUNNELS_PER_SANDBOX {
                 return (
-                    429,
-                    "Too Many Requests",
+                    409,
+                    "Conflict",
                     err_obj("too_many_tunnels", "max 16 tunnels per sandbox"),
                 );
             }
@@ -333,7 +368,7 @@ fn dispatch(
         if existing.generation == from_gen + 1 {
             return (200, "OK", existing.to_json());
         }
-        return (409, "Conflict", err_obj("stale_generation", "stale gen"));
+        return (409, "Conflict", err_obj("tunnel_generation_conflict", "stale gen"));
     }
 
     (404, "Not Found", err_obj("not_found", "unknown route"))

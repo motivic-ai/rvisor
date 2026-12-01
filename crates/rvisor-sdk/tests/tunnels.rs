@@ -66,6 +66,9 @@ struct FakeState {
     tunnels: BTreeMap<(String, u16), FakeTunnelRec>,
     requests: Vec<(String, String, u16)>,
     drop_after_act: Vec<(String, String, Option<bool>)>,
+    truncate_body: Vec<(String, String)>,
+    response_overrides: Vec<(String, String, u16, JsonValue)>,
+    sandbox_gone: bool,
     limit_status: u16,
     limit_code: String,
     seq: u64,
@@ -77,6 +80,9 @@ impl FakeState {
             tunnels: BTreeMap::new(),
             requests: Vec::new(),
             drop_after_act: Vec::new(),
+            truncate_body: Vec::new(),
+            response_overrides: Vec::new(),
+            sandbox_gone: false,
             limit_status,
             limit_code: limit_code.to_owned(),
             seq: 0,
@@ -98,6 +104,28 @@ impl FakeState {
             false
         }
     }
+
+    fn should_truncate(&mut self, method: &str, target: &str) -> bool {
+        if let Some(pos) = self
+            .truncate_body
+            .iter()
+            .position(|(m, sub)| m == method && target.contains(sub.as_str()))
+        {
+            self.truncate_body.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_override(&mut self, method: &str, target: &str) -> Option<(u16, JsonValue)> {
+        let pos = self
+            .response_overrides
+            .iter()
+            .position(|(m, sub, _, _)| m == method && target.contains(sub.as_str()))?;
+        let (_, _, status, payload) = self.response_overrides.remove(pos);
+        Some((status, payload))
+    }
 }
 
 struct FakeTunnelServer {
@@ -110,7 +138,7 @@ struct FakeTunnelServer {
 
 impl FakeTunnelServer {
     fn start() -> Self {
-        Self::start_with_limit(429, "too_many_tunnels")
+        Self::start_with_limit(409, "too_many_tunnels")
     }
 
     fn start_with_limit(limit_status: u16, limit_code: &str) -> Self {
@@ -234,19 +262,43 @@ fn serve_conn(stream: TcpStream, state: Arc<Mutex<FakeState>>, stop: Arc<AtomicB
         let reused = req_count > 0;
         req_count += 1;
 
-        let (status, reason, resp_json, drop_now) = {
+        let (status, reason, resp_json, drop_now, truncate_now) = {
             let mut st = state.lock().unwrap();
-            let (status, reason, payload) = dispatch_request(&mut st, &method, &target, &body);
+            let (status, reason, payload) = if let Some((s, p)) = st.pop_override(&method, &target)
+            {
+                (s, "OK", p)
+            } else {
+                dispatch_request(&mut st, &method, &target, &body)
+            };
             let drop_now = st.should_drop(&method, &target, reused);
+            let truncate_now = !drop_now && st.should_truncate(&method, &target);
             st.requests.push((
                 method.clone(),
                 target.clone(),
-                if drop_now { 0 } else { status },
+                if drop_now || truncate_now { 0 } else { status },
             ));
-            (status, reason, payload.to_json_string(), drop_now)
+            (
+                status,
+                reason,
+                payload.to_json_string(),
+                drop_now,
+                truncate_now,
+            )
         };
 
         if drop_now {
+            return;
+        }
+
+        if truncate_now {
+            let bytes = resp_json.as_bytes();
+            let half = (bytes.len() / 2).max(1);
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = writer.write_all(head.as_bytes());
+            let _ = writer.write_all(&bytes[..half]);
             return;
         }
 
@@ -294,7 +346,7 @@ fn dispatch_request(
         return (404, "Not Found", err_json("not_found", "unknown path"));
     }
     let jid = parts[0].to_owned();
-    if jid != "0:1" {
+    if jid != "0:1" || st.sandbox_gone {
         return (404, "Not Found", err_json("not_found", "sandbox not found"));
     }
 
@@ -320,10 +372,41 @@ fn dispatch_request(
             let req_auth = if body.is_empty() {
                 "token".to_owned()
             } else {
-                parse_json(std::str::from_utf8(body).unwrap_or("{}"))
-                    .ok()
-                    .and_then(|v| v.get("auth").and_then(JsonValue::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| "token".to_owned())
+                let Ok(text) = std::str::from_utf8(body) else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_json("invalid_body", "request body is not valid UTF-8"),
+                    );
+                };
+                let Ok(val) = parse_json(text) else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_json("invalid_body", "request body is not valid JSON"),
+                    );
+                };
+                let Some(obj) = val.as_object() else {
+                    return (
+                        400,
+                        "Bad Request",
+                        err_json("invalid_body", "request body must be a JSON object"),
+                    );
+                };
+                match obj.get("auth") {
+                    None => "token".to_owned(),
+                    Some(v) => match v.as_str() {
+                        Some("token") => "token".to_owned(),
+                        Some("public") => "public".to_owned(),
+                        _ => {
+                            return (
+                                400,
+                                "Bad Request",
+                                err_json("invalid_auth", "auth must be `token` or `public`"),
+                            );
+                        }
+                    },
+                }
             };
             if let Some(existing) = st.tunnels.get(&key) {
                 if existing.auth == req_auth {
@@ -434,8 +517,15 @@ fn dispatch_request(
                 err_json("tunnel_stale", "tunnel_id mismatch"),
             );
         }
+        let Some(next_gen) = from_gen.checked_add(1) else {
+            return (
+                400,
+                "Bad Request",
+                err_json("invalid_generation", "from_generation overflow"),
+            );
+        };
         if existing.generation == from_gen {
-            existing.generation = from_gen + 1;
+            existing.generation = next_gen;
             if existing.auth == "token" {
                 existing.token = Some(format!(
                     "rvt_rust_{}_g{}",
@@ -445,13 +535,13 @@ fn dispatch_request(
             }
             return (200, "OK", existing.to_json_value());
         }
-        if existing.generation == from_gen + 1 {
+        if existing.generation == next_gen {
             return (200, "OK", existing.to_json_value());
         }
         return (
             409,
             "Conflict",
-            err_json("stale_generation", "generation is stale"),
+            err_json("tunnel_generation_conflict", "generation is stale"),
         );
     }
 
@@ -681,10 +771,11 @@ fn retried_rotate_stale_generation_409_and_other_holder_refresh() {
 
 #[test]
 fn limit_error_maps_to_tunnel_limit() {
-    for (status, code) in [
-        (429, "too_many_tunnels"),
-        (409, "tunnel_limit_exceeded"),
-        (403, "quota_exceeded"),
+    for (status, code, limit) in [
+        (409, "too_many_tunnels", true),
+        (429, "too_many_tunnels", false),
+        (409, "tunnel_limit_exceeded", false),
+        (403, "quota_exceeded", false),
     ] {
         let srv = FakeTunnelServer::start_with_limit(status, code);
         let c = Client::connect(srv.url()).unwrap();
@@ -696,7 +787,7 @@ fn limit_error_maps_to_tunnel_limit() {
         let err = c
             .tunnel(id, 8000 + MAX_TUNNELS_PER_SANDBOX as u16, false)
             .unwrap_err();
-        assert!(err.is_tunnel_limit(), "expected TunnelLimit, got {err:?}");
+        assert_eq!(err.is_tunnel_limit(), limit, "{status} {code}: {err:?}");
         assert_eq!(err.status_code(), Some(status));
     }
 }
@@ -890,4 +981,219 @@ fn malformed_tunnel_conflict_without_current_is_rejected() {
         matches!(err, Error::Protocol(_)),
         "expected Protocol, got {err:?}"
     );
+}
+
+#[test]
+fn both_lost_attempts_return_transport_error_after_two_requests() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::new(ClientConfig::new(srv.url()).with_keep_alive(false)).unwrap();
+    let id = JobId::new(0, 1);
+
+    srv.push_drop("PUT", "/tunnels/8010", None);
+    srv.push_drop("PUT", "/tunnels/8010", None);
+    let err = c.tunnel(id, 8010, false).unwrap_err();
+    assert!(err.is_transport(), "expected Transport, got {err:?}");
+
+    let put_statuses: Vec<u16> = srv
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p.contains("/tunnels/8010"))
+        .map(|(_, _, st)| *st)
+        .collect();
+    assert_eq!(put_statuses, vec![0, 0]);
+}
+
+#[test]
+fn mid_body_truncation_is_retried_once() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+
+    srv.state
+        .lock()
+        .unwrap()
+        .truncate_body
+        .push(("PUT".into(), "/tunnels/8011".into()));
+    let t = c.tunnel(id, 8011, false).unwrap();
+    assert_eq!(t.port(), 8011);
+    assert_eq!(t.generation(), 1);
+
+    let put_statuses: Vec<u16> = srv
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p.contains("/tunnels/8011"))
+        .map(|(_, _, st)| *st)
+        .collect();
+    assert_eq!(put_statuses, vec![0, 200]);
+}
+
+#[test]
+fn handle_operations_after_sandbox_is_gone_404() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+
+    let mut t = c.tunnel(id, 8080, false).unwrap();
+    srv.state.lock().unwrap().sandbox_gone = true;
+
+    assert!(!t.stop().unwrap());
+
+    let refresh_err = t.refresh().unwrap_err();
+    assert!(
+        matches!(
+            refresh_err,
+            Error::TunnelGone {
+                replaced_by: None,
+                ..
+            }
+        ),
+        "expected TunnelGone, got {refresh_err:?}"
+    );
+
+    let rotate_err = t.rotate().unwrap_err();
+    assert!(
+        rotate_err.is_not_found(),
+        "expected NotFound on rotate after sandbox 404, got {rotate_err:?}"
+    );
+}
+
+#[test]
+fn cross_field_response_guards_reject_mismatches() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+    let tid_a = "a".repeat(32);
+    let tid_b = "b".repeat(32);
+
+    let make_rec = |tid: &str, port: u16, auth: &str, generation: u64| {
+        FakeTunnelRec {
+            tunnel_id: tid.to_owned(),
+            port,
+            url: format!("https://{}.tunnels.rvisor.test", &tid[..12]),
+            hostname: format!("{}.tunnels.rvisor.test", &tid[..12]),
+            auth: auth.to_owned(),
+            token: if auth == "public" {
+                None
+            } else {
+                Some("rvt_guard_value".to_owned())
+            },
+            generation,
+            created_at_unix_ms: 1700000000000,
+        }
+        .to_json_value()
+    };
+
+    // create_tunnel: mismatched port
+    srv.state.lock().unwrap().response_overrides.push((
+        "PUT".into(),
+        "/tunnels/8080".into(),
+        201,
+        make_rec(&tid_a, 9090, "token", 1),
+    ));
+    assert!(matches!(
+        c.create_tunnel(id, 8080, TunnelAuth::Token).unwrap_err(),
+        Error::Protocol(_)
+    ));
+
+    // create_tunnel: mismatched auth
+    srv.state.lock().unwrap().response_overrides.push((
+        "PUT".into(),
+        "/tunnels/8080".into(),
+        201,
+        make_rec(&tid_a, 8080, "public", 1),
+    ));
+    assert!(matches!(
+        c.create_tunnel(id, 8080, TunnelAuth::Token).unwrap_err(),
+        Error::Protocol(_)
+    ));
+
+    // get_tunnel: mismatched port
+    srv.state.lock().unwrap().response_overrides.push((
+        "GET".into(),
+        "/tunnels/8080".into(),
+        200,
+        make_rec(&tid_a, 9090, "token", 1),
+    ));
+    assert!(matches!(
+        c.get_tunnel(id, 8080).unwrap_err(),
+        Error::Protocol(_)
+    ));
+
+    // rotate_tunnel: mismatched port
+    srv.state.lock().unwrap().response_overrides.push((
+        "POST".into(),
+        "/tunnels/8080/rotate".into(),
+        200,
+        make_rec(&tid_a, 9090, "token", 2),
+    ));
+    assert!(matches!(
+        c.rotate_tunnel(id, 8080, &tid_a, 1).unwrap_err(),
+        Error::Protocol(_)
+    ));
+
+    // rotate_tunnel: mismatched tunnel_id
+    srv.state.lock().unwrap().response_overrides.push((
+        "POST".into(),
+        "/tunnels/8080/rotate".into(),
+        200,
+        make_rec(&tid_b, 8080, "token", 2),
+    ));
+    assert!(matches!(
+        c.rotate_tunnel(id, 8080, &tid_a, 1).unwrap_err(),
+        Error::Protocol(_)
+    ));
+
+    // rotate_tunnel: generation != n + 1 (both n and n + 2)
+    for bad_gen in [1u64, 3u64] {
+        srv.state.lock().unwrap().response_overrides.push((
+            "POST".into(),
+            "/tunnels/8080/rotate".into(),
+            200,
+            make_rec(&tid_a, 8080, "token", bad_gen),
+        ));
+        assert!(matches!(
+            c.rotate_tunnel(id, 8080, &tid_a, 1).unwrap_err(),
+            Error::Protocol(_)
+        ));
+    }
+}
+
+#[test]
+fn rotate_from_generation_bounds_and_u64_max_no_overflow() {
+    let srv = FakeTunnelServer::start();
+    let c = Client::connect(srv.url()).unwrap();
+    let id = JobId::new(0, 1);
+
+    let t = c.create_tunnel(id, 8080, TunnelAuth::Token).unwrap();
+    let before = srv.state.lock().unwrap().requests.len();
+
+    assert!(matches!(
+        c.rotate_tunnel(id, 8080, &t.tunnel_id, 0).unwrap_err(),
+        Error::InvalidInput(_)
+    ));
+    assert!(matches!(
+        c.rotate_tunnel(id, 8080, &t.tunnel_id, u64::MAX)
+            .unwrap_err(),
+        Error::InvalidInput(_)
+    ));
+    assert_eq!(srv.state.lock().unwrap().requests.len(), before);
+
+    // u64::MAX - 1 advances cleanly to u64::MAX without overflow.
+    srv.state
+        .lock()
+        .unwrap()
+        .tunnels
+        .get_mut(&("0:1".into(), 8080))
+        .unwrap()
+        .generation = u64::MAX - 1;
+    let rotated = c
+        .rotate_tunnel(id, 8080, &t.tunnel_id, u64::MAX - 1)
+        .unwrap();
+    assert_eq!(rotated.generation, u64::MAX);
 }

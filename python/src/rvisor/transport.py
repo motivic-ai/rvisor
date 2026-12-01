@@ -303,7 +303,6 @@ class HttpTransport:
             except (
                 http.client.RemoteDisconnected,
                 http.client.CannotSendRequest,
-                http.client.BadStatusLine,
                 ConnectionResetError,
                 BrokenPipeError,
                 ConnectionAbortedError,

@@ -24,11 +24,11 @@ A sandbox can expose up to 16 of its ports at public URLs (`/v1/sandboxes/<id>/t
 - `sb.tunnel(port, *, public=False) -> Tunnel` — get or create a tunnel on `port` (`PUT /v1/sandboxes/<id>/tunnels/<port>`). Defaults to bearer-token auth (`auth="token"`); pass `public=True` for unauthenticated exposure (`auth="public"`, `token=None`). Does not wait for the guest to listen on `port`.
 - `sb.tunnels() -> list[Tunnel]` — list active tunnels on `sb` (`GET /v1/sandboxes/<id>/tunnels`).
 - `sb.untunnel(port) -> bool` — stop whatever tunnel is currently on `port` (`DELETE /v1/sandboxes/<id>/tunnels/<port>`). Returns `False` quietly when nothing is on `port`.
-- `Tunnel` exposes `url`, `hostname`, `token`, `port`, `tunnel_id`, `auth`, `generation`, and `created_at_unix_ms`. Its secret `token` is never printed by `repr`, `str`, logs, or exceptions.
+- `Tunnel` exposes `url`, `hostname`, `token`, `port`, `tunnel_id`, `auth`, `generation`, and `created_at_unix_ms`. A handle may be shared between threads; read `.info` to observe several fields consistently. Its secret `token` is never printed by `repr`, `str`, logs, or exceptions.
   - `t.stop() -> bool` — deletes by this handle's own `tunnel_id`; returns `False` quietly when the tunnel is already gone or replaced.
   - `t.rotate()` — rotates the token from `(t.tunnel_id, t.generation)` to `generation + 1` and updates `t` in place.
   - `t.refresh()` — re-reads the port and updates `t` in place, or raises `TunnelGoneError` when the port has no tunnel or holds another `tunnel_id`.
-- Low-level equivalents live on `Client`: `create_tunnel`, `list_tunnels`, `get_tunnel`, `delete_tunnel`, `rotate_tunnel`. Exceeding the 16-tunnel per-sandbox limit raises `TunnelLimitError`.
+- Low-level equivalents live on `Client`: `create_tunnel`, `list_tunnels`, `get_tunnel`, `delete_tunnel`, `rotate_tunnel`. Exceeding a limit (16 tunnels per sandbox, or the server's total) raises `TunnelLimitError` (`409 too_many_tunnels`).
 
 ### Concurrency and Races
 

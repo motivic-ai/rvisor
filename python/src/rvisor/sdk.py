@@ -177,8 +177,6 @@ from .types import (
     WorkerInfo,
     validate_digest,
     validate_job_id,
-    validate_tunnel_id,
-    validate_tunnel_port,
 )
 
 
@@ -583,6 +581,7 @@ def _resolve_image_args(
 class Tunnel:
     """Live handle to a sandbox port tunnel (`/v1/sandboxes/<id>/tunnels/<port>`).
 
+    A handle may be shared between threads; read `.info` to observe several fields consistently.
     `repr()` and `str()` never include the secret `token`.
     """
 
@@ -671,7 +670,8 @@ class Tunnel:
             info.generation,
         )
         with self._lock:
-            self._info = updated
+            if updated.generation >= self._info.generation:
+                self._info = updated
         return self
 
     def refresh(self) -> Tunnel:
@@ -698,7 +698,8 @@ class Tunnel:
                 replaced_by=updated.tunnel_id,
             )
         with self._lock:
-            self._info = updated
+            if updated.generation >= self._info.generation:
+                self._info = updated
         return self
 
     def __repr__(self) -> str:

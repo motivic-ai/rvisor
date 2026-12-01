@@ -1661,21 +1661,12 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
                 current,
             })
         }
-        status
-            if (400..500).contains(&status)
-                && (matches!(
-                    error_code.as_deref(),
-                    Some("too_many_tunnels" | "tunnel_limit_exceeded" | "tunnel_limit")
-                ) || (error_code.as_deref() == Some("quota_exceeded")
-                    && path.contains("/tunnels/"))) =>
-        {
-            Err(Error::TunnelLimit {
-                path: path.to_owned(),
-                status,
-                error: error_code.unwrap_or_else(|| "tunnel_limit_exceeded".into()),
-                message,
-            })
-        }
+        409 if error_code.as_deref() == Some("too_many_tunnels") => Err(Error::TunnelLimit {
+            path: path.to_owned(),
+            status: 409,
+            error: "too_many_tunnels".into(),
+            message,
+        }),
         501 => Err(Error::NotImplemented {
             path: path.to_owned(),
             message,

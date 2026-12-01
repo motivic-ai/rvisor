@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import secrets
 import socket
@@ -27,6 +29,7 @@ from rvisor import (
     TunnelInfo,
     TunnelLimitError,
     TunnelList,
+    errors as rvisor_errors,
     validate_tunnel_id,
     validate_tunnel_port,
 )
@@ -86,7 +89,7 @@ class _FakeTunnelApiServer:
     """Raw-socket HTTP/1.1 fake implementing the exact #1478 tunnel route table,
     with hooks to drop sockets after acting (on fresh or reused connections)."""
 
-    def __init__(self, *, limit_error_status: int = 429, limit_error_code: str = "too_many_tunnels") -> None:
+    def __init__(self, *, limit_error_status: int = 409, limit_error_code: str = "too_many_tunnels") -> None:
         self._lock = threading.Lock()
         self.sandboxes: dict[str, dict[str, Any]] = {"0:1": {"job_id": "0:1", "state": "running"}}
         # (job_id, port) -> tunnel dict
@@ -97,10 +100,18 @@ class _FakeTunnelApiServer:
         self.limit_error_code = limit_error_code
         # Drop-after-act triggers: list of (method, path_substring, require_reused_bool_or_None)
         self.drop_after_act: list[tuple[str, str, bool | None]] = []
+        # Mid-body truncation triggers: list of (method, path_substring)
+        self.truncate_body: list[tuple[str, str]] = []
+        # Raw-bytes response triggers: list of (method, path_substring, require_reused_bool_or_None, raw_bytes)
+        self.raw_responses: list[tuple[str, str, bool | None, bytes]] = []
+        # Hold-before-send hooks: list of (method, path_substring, entered_event, release_event)
+        self.hold_responses: list[tuple[str, str, threading.Event, threading.Event]] = []
         # Optional one-shot status override for PUT (e.g., 404 or 405 for E2E skip testing)
         self.put_tunnel_override_status: int | None = None
         # Optional failure override for POST .../rotate
         self.rotate_override_status: int | None = None
+        # Optional one-shot response payload override: list of (method, path_substring, status, payload)
+        self.response_overrides: list[tuple[str, str, int, dict[str, Any]]] = []
         self._seq = 0
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -154,6 +165,36 @@ class _FakeTunnelApiServer:
                 return True
         return False
 
+    def _should_truncate(self, method: str, target: str) -> bool:
+        for idx, (m, sub) in enumerate(self.truncate_body):
+            if m == method and sub in target:
+                self.truncate_body.pop(idx)
+                return True
+        return False
+
+    def _pop_raw_response(self, method: str, target: str, reused: bool) -> bytes | None:
+        for idx, (m, sub, req_reused, raw) in enumerate(self.raw_responses):
+            if m == method and sub in target and (req_reused is None or req_reused == reused):
+                self.raw_responses.pop(idx)
+                return raw
+        return None
+
+    def _pop_hold(
+        self, method: str, target: str
+    ) -> tuple[threading.Event, threading.Event] | None:
+        for idx, (m, sub, entered, release) in enumerate(self.hold_responses):
+            if m == method and sub in target:
+                self.hold_responses.pop(idx)
+                return entered, release
+        return None
+
+    def _pop_override(self, method: str, target: str) -> tuple[int, dict[str, Any]] | None:
+        for idx, (m, sub, status, payload) in enumerate(self.response_overrides):
+            if m == method and sub in target:
+                self.response_overrides.pop(idx)
+                return status, payload
+        return None
+
     def _new_tunnel_id(self) -> str:
         self._seq += 1
         return f"{self._seq:032x}"
@@ -174,12 +215,52 @@ class _FakeTunnelApiServer:
                 req_count += 1
                 keep_alive = headers.get("connection", "").lower() != "close"
 
-                status, reason, payload = self._dispatch(method, target, body)
                 with self._lock:
+                    raw = self._pop_raw_response(method, target, reused)
+                    if raw is not None:
+                        self.requests.append((method, target, 0))
+                if raw is not None:
+                    try:
+                        conn.sendall(raw)
+                    except OSError:
+                        pass
+                    return
+
+                with self._lock:
+                    override = self._pop_override(method, target)
+                if override is not None:
+                    status, payload = override
+                    reason = "OK"
+                else:
+                    status, reason, payload = self._dispatch(method, target, body)
+
+                with self._lock:
+                    hold = self._pop_hold(method, target)
                     if self._should_drop(method, target, reused):
                         self.requests.append((method, target, 0))
                         return
-                    self.requests.append((method, target, status))
+                    truncate = self._should_truncate(method, target)
+                    self.requests.append((method, target, 0 if truncate else status))
+
+                if hold is not None:
+                    entered, release = hold
+                    entered.set()
+                    release.wait(timeout=5.0)
+
+                if truncate:
+                    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    half = max(1, len(encoded) // 2)
+                    head = (
+                        f"HTTP/1.1 {status} {reason}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(encoded)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("latin-1")
+                    try:
+                        conn.sendall(head + encoded[:half])
+                    except OSError:
+                        pass
+                    return
 
                 try:
                     _send_http_json(conn, status, reason, payload, keep_alive=keep_alive)
@@ -346,7 +427,7 @@ class _FakeTunnelApiServer:
                     409,
                     "Conflict",
                     {
-                        "error": "stale_generation",
+                        "error": "tunnel_generation_conflict",
                         "message": f"generation {from_gen} is stale (current {existing['generation']})",
                     },
                 )
@@ -566,10 +647,11 @@ class TunnelSdkTests(unittest.TestCase):
                 c2.close()
 
     def test_limit_error_mapped_to_tunnel_limit_error(self) -> None:
-        for status, code in (
-            (429, "too_many_tunnels"),
-            (409, "tunnel_limit_exceeded"),
-            (403, "quota_exceeded"),
+        for status, code, limit in (
+            (409, "too_many_tunnels", True),
+            (429, "too_many_tunnels", False),
+            (409, "tunnel_limit_exceeded", False),
+            (403, "quota_exceeded", False),
         ):
             with _FakeTunnelApiServer(limit_error_status=status, limit_error_code=code) as srv:
                 c = Client(url=srv.url)
@@ -577,8 +659,9 @@ class TunnelSdkTests(unittest.TestCase):
                     sb = Sandbox.from_id("0:1", client=c)
                     for i in range(MAX_TUNNELS_PER_SANDBOX):
                         sb.tunnel(8000 + i)
-                    with self.assertRaises(TunnelLimitError) as ctx:
+                    with self.assertRaises(ApiError) as ctx:
                         sb.tunnel(8000 + MAX_TUNNELS_PER_SANDBOX)
+                    self.assertEqual(isinstance(ctx.exception, TunnelLimitError), limit)
                     self.assertEqual(ctx.exception.status, status)
                     self.assertEqual(ctx.exception.code, code)
                 finally:
@@ -783,6 +866,237 @@ class TunnelSdkTests(unittest.TestCase):
             c.close()
             t.join(timeout=5.0)
             srv_sock.close()
+
+    def test_errors_module_defines_each_public_name_once_and_gone_wording(self) -> None:
+        src_path = inspect.getsourcefile(rvisor_errors)
+        self.assertIsNotNone(src_path)
+        assert src_path is not None
+        with open(src_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=src_path)
+        counts: dict[str, int] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.name.startswith("_"):
+                    counts[node.name] = counts.get(node.name, 0) + 1
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                        counts[target.id] = counts.get(target.id, 0) + 1
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if not node.target.id.startswith("_"):
+                    counts[node.target.id] = counts.get(node.target.id, 0) + 1
+        duplicates = {name: n for name, n in counts.items() if n > 1}
+        self.assertEqual(duplicates, {})
+
+        gone = TunnelGoneError("0:1", 8080, "a" * 32)
+        self.assertIn("is no longer live", gone.message)
+        self.assertIn("is no longer live", str(gone))
+
+    def test_slow_refresh_does_not_overwrite_concurrent_rotate(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                sb = Sandbox.from_id("0:1", client=c)
+                t = sb.tunnel(8080)
+                orig_token = t.token
+
+                entered = threading.Event()
+                release = threading.Event()
+                srv.hold_responses.append(("GET", "/tunnels/8080", entered, release))
+
+                result: list[Tunnel] = []
+                errors: list[BaseException] = []
+
+                def do_refresh() -> None:
+                    try:
+                        result.append(t.refresh())
+                    except BaseException as exc:  # pragma: no cover - surfaced below
+                        errors.append(exc)
+
+                refresh_thread = threading.Thread(target=do_refresh)
+                refresh_thread.start()
+                try:
+                    self.assertTrue(
+                        entered.wait(timeout=5.0),
+                        "expected refresh GET to be dispatched on fake server",
+                    )
+                    t.rotate()
+                    rotated_info = t.info
+                    self.assertEqual(rotated_info.generation, 2)
+                    self.assertTrue(rotated_info.token != orig_token)
+                finally:
+                    release.set()
+                    refresh_thread.join(timeout=5.0)
+
+                self.assertFalse(refresh_thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(result), 1)
+                self.assertIs(result[0], t)
+                self.assertEqual(result[0].generation, 2)
+                self.assertEqual(t.generation, 2)
+                self.assertEqual(t.info.generation, 2)
+                self.assertTrue(t.token == rotated_info.token)
+                self.assertTrue(t.info.token == rotated_info.token)
+            finally:
+                c.close()
+
+    def test_garbage_status_line_on_reused_socket_is_not_retried(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url, keep_alive=True)
+            try:
+                c.create_tunnel("0:1", 8080)
+                srv.raw_responses.append(
+                    ("GET", "/tunnels/8080", True, b"GARBAGE NOT-HTTP\r\n\r\n")
+                )
+                with self.assertRaises(TransportError):
+                    c.get_tunnel("0:1", 8080)
+                get_reqs = [
+                    r for r in srv.requests if r[0] == "GET" and "/tunnels/8080" in r[1]
+                ]
+                self.assertEqual(len(get_reqs), 1)
+            finally:
+                c.close()
+
+    def test_both_lost_attempts_raise_transport_error_after_two_requests(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url, keep_alive=False)
+            try:
+                sb = Sandbox.from_id("0:1", client=c)
+                srv.drop_after_act.append(("PUT", "/tunnels/8010", None))
+                srv.drop_after_act.append(("PUT", "/tunnels/8010", None))
+                with self.assertRaises(TransportError):
+                    sb.tunnel(8010)
+                put_reqs = [
+                    st for (m, p, st) in srv.requests if m == "PUT" and "/tunnels/8010" in p
+                ]
+                self.assertEqual(put_reqs, [0, 0])
+            finally:
+                c.close()
+
+    def test_mid_body_truncation_is_retried_once(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                sb = Sandbox.from_id("0:1", client=c)
+                srv.truncate_body.append(("PUT", "/tunnels/8011"))
+                t = sb.tunnel(8011)
+                self.assertEqual(t.port, 8011)
+                self.assertEqual(t.generation, 1)
+                put_reqs = [
+                    st for (m, p, st) in srv.requests if m == "PUT" and "/tunnels/8011" in p
+                ]
+                self.assertEqual(put_reqs, [0, 200])
+            finally:
+                c.close()
+
+    def test_handle_operations_after_sandbox_is_gone_404(self) -> None:
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                sb = Sandbox.from_id("0:1", client=c)
+                t = sb.tunnel(8080)
+                del srv.sandboxes["0:1"]
+
+                self.assertFalse(t.stop())
+
+                with self.assertRaises(TunnelGoneError) as gone_ctx:
+                    t.refresh()
+                self.assertIsNone(gone_ctx.exception.replaced_by)
+                self.assertIn("is no longer live", str(gone_ctx.exception))
+
+                with self.assertRaises(NotFoundError):
+                    t.rotate()
+            finally:
+                c.close()
+
+    def test_cross_field_response_guards_reject_mismatches(self) -> None:
+        tid_a = "a" * 32
+        tid_b = "b" * 32
+
+        def make_rec(
+            *,
+            tunnel_id: str = tid_a,
+            port: int = 8080,
+            auth: str = "token",
+            generation: int = 1,
+        ) -> dict[str, Any]:
+            return {
+                "tunnel_id": tunnel_id,
+                "port": port,
+                "url": f"https://{tunnel_id[:12]}.tunnels.rvisor.test",
+                "hostname": f"{tunnel_id[:12]}.tunnels.rvisor.test",
+                "auth": auth,
+                "token": None if auth == "public" else "rvt_guard_test_value",
+                "generation": generation,
+                "created_at_unix_ms": 1700000000000,
+            }
+
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                # create_tunnel: mismatched port
+                srv.response_overrides.append(("PUT", "/tunnels/8080", 201, make_rec(port=9090)))
+                with self.assertRaises(ValueError):
+                    c.create_tunnel("0:1", 8080, auth=TunnelAuth.TOKEN)
+
+                # create_tunnel: mismatched auth
+                srv.response_overrides.append(
+                    ("PUT", "/tunnels/8080", 201, make_rec(auth="public"))
+                )
+                with self.assertRaises(ValueError):
+                    c.create_tunnel("0:1", 8080, auth=TunnelAuth.TOKEN)
+
+                # get_tunnel: mismatched port
+                srv.response_overrides.append(("GET", "/tunnels/8080", 200, make_rec(port=9090)))
+                with self.assertRaises(ValueError):
+                    c.get_tunnel("0:1", 8080)
+
+                # rotate_tunnel: mismatched port
+                srv.response_overrides.append(
+                    ("POST", "/tunnels/8080/rotate", 200, make_rec(port=9090, generation=2))
+                )
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel("0:1", 8080, tid_a, 1)
+
+                # rotate_tunnel: mismatched tunnel_id
+                srv.response_overrides.append(
+                    ("POST", "/tunnels/8080/rotate", 200, make_rec(tunnel_id=tid_b, generation=2))
+                )
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel("0:1", 8080, tid_a, 1)
+
+                # rotate_tunnel: generation != n + 1 (both n and n + 2)
+                for bad_gen in (1, 3):
+                    srv.response_overrides.append(
+                        ("POST", "/tunnels/8080/rotate", 200, make_rec(generation=bad_gen))
+                    )
+                    with self.assertRaises(ValueError):
+                        c.rotate_tunnel("0:1", 8080, tid_a, 1)
+            finally:
+                c.close()
+
+    def test_rotate_from_generation_bounds_and_u64_max_no_overflow(self) -> None:
+        u64_max = (1 << 64) - 1
+        with _FakeTunnelApiServer() as srv:
+            c = Client(url=srv.url)
+            try:
+                t = c.create_tunnel("0:1", 8080)
+                before = len(srv.requests)
+
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, 0)
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max)
+                with self.assertRaises(ValueError):
+                    c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max + 1)
+                self.assertEqual(len(srv.requests), before)
+
+                # u64_max - 1 advances cleanly to u64_max without overflow.
+                srv.tunnels[("0:1", 8080)]["generation"] = u64_max - 1
+                rotated = c.rotate_tunnel("0:1", 8080, t.tunnel_id, u64_max - 1)
+                self.assertEqual(rotated.generation, u64_max)
+            finally:
+                c.close()
 
 
 if __name__ == "__main__":

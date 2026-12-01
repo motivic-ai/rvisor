@@ -424,10 +424,7 @@ class Client(WorkflowsMixin):
                 code=code,
                 body=raw_text,
             )
-        if 400 <= resp.status < 500 and (
-            code in ("too_many_tunnels", "tunnel_limit_exceeded", "tunnel_limit")
-            or (code == "quota_exceeded" and "/tunnels/" in path)
-        ):
+        if resp.status == 409 and code == "too_many_tunnels":
             raise TunnelLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
