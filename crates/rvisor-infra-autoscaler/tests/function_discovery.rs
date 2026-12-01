@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use rvisor_infra_autoscaler::{
     AutoscalerError, ClassSignals, FleetSignals, FunctionDiscoveryClient, FunctionDiscoveryConfig,
     FunctionDiscoveryError, FunctionSyncReport, PoolAutoscaler, PoolLoad, PoolReason,
-    PoolScalerConfig, PoolSignals, PoolSpec, function_pool_id, parse_functions_snapshot,
+    PoolScalerConfig, PoolSignals, PoolSpec, function_pool_id, function_revision_pool_id,
+    parse_functions_snapshot,
 };
 use rvisor_protocol::{JobRuntime, JobTier};
 
@@ -958,5 +959,123 @@ fn autoscaler_error_conversion_maps_invalid_pool_config_to_invalid_input_with_po
         converted,
         AutoscalerError::InvalidInput(msg)
             if msg.contains("fn:7:resize") && msg.contains("min_replicas must be <= max_replicas")
+    ));
+}
+
+#[test]
+fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_id() {
+    let rev1_no_field = fn_json("legacy-fn", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
+    let rev1_draining = r#"{
+        "name": "infer",
+        "tenant_id": 7,
+        "revision": 1,
+        "current": false,
+        "image": "registry.local/infer:v1",
+        "queue_object_id": 6001,
+        "shape_class": 2,
+        "cpu_millis": 1000,
+        "memory_mib": 512,
+        "tier": "spot",
+        "runtime": "rvisor",
+        "target_concurrency": 2,
+        "min_replicas": 0,
+        "max_replicas": 8,
+        "buffer_replicas": 0,
+        "scaleup_window_ms": 0,
+        "scaledown_window_ms": 60000,
+        "stale_after_ms": 30000,
+        "created_at_unix_ms": 1700000000000,
+        "updated_at_unix_ms": 1700000000500
+    }"#;
+    let rev2_current = r#"{
+        "name": "infer",
+        "tenant_id": 7,
+        "revision": 2,
+        "current": true,
+        "image": "registry.local/infer:v2",
+        "queue_object_id": 6002,
+        "shape_class": 2,
+        "cpu_millis": 1000,
+        "memory_mib": 512,
+        "tier": "spot",
+        "runtime": "rvisor",
+        "target_concurrency": 2,
+        "min_replicas": 1,
+        "max_replicas": 8,
+        "buffer_replicas": 1,
+        "scaleup_window_ms": 0,
+        "scaledown_window_ms": 60000,
+        "stale_after_ms": 30000,
+        "created_at_unix_ms": 1700000000000,
+        "updated_at_unix_ms": 1700000001000
+    }"#;
+
+    let body = format!(r#"{{"functions": [{rev1_no_field}, {rev2_current}, {rev1_draining}]}}"#);
+    let server = MockApiServer::start(vec![http_ok_content_length(&body)]);
+    let mut client =
+        FunctionDiscoveryClient::new(make_config(server.addr(), None)).expect("valid config");
+    let mut autoscaler = PoolAutoscaler::new();
+
+    let report = client.reconcile(&mut autoscaler).expect("reconcile");
+    assert_eq!(
+        report,
+        FunctionSyncReport {
+            discovered: 3,
+            added: 3,
+            updated: 0,
+            unchanged: 0,
+            removed: 0,
+        }
+    );
+
+    let legacy_id = function_pool_id(7, "legacy-fn");
+    let rev1_id = function_pool_id(7, "infer");
+    let rev2_id = function_revision_pool_id(7, "infer", 2);
+    assert_eq!(rev1_id, function_revision_pool_id(7, "infer", 1));
+    assert_ne!(rev1_id, rev2_id);
+
+    let bindings = client.queue_bindings();
+    assert_eq!(bindings.len(), 3);
+
+    // Item without `revision` defaults to revision 1, current=true, and keeps legacy pool id.
+    assert_eq!(bindings[&legacy_id].queue_object_id, 5001);
+    assert_eq!(bindings[&legacy_id].function.revision, 1);
+    assert!(bindings[&legacy_id].function.current);
+
+    // Two revisions of `infer` yield two distinct pools and two queue bindings.
+    assert_eq!(bindings[&rev1_id].queue_object_id, 6001);
+    assert_eq!(bindings[&rev1_id].function.revision, 1);
+    assert!(!bindings[&rev1_id].function.current);
+    assert_eq!(bindings[&rev1_id].function.min_replicas, 0);
+    assert_eq!(bindings[&rev1_id].function.buffer_replicas, 0);
+
+    assert_eq!(bindings[&rev2_id].queue_object_id, 6002);
+    assert_eq!(bindings[&rev2_id].function.revision, 2);
+    assert!(bindings[&rev2_id].function.current);
+    assert_eq!(bindings[&rev2_id].function.min_replicas, 1);
+    assert_eq!(bindings[&rev2_id].function.buffer_replicas, 1);
+
+    // Both pools scale independently in PoolAutoscaler (rev 1 drains to 0 when idle).
+    let now = Instant::now();
+    let mut fleet = FleetSignals::new(0);
+    let signals = BTreeMap::from([
+        (rev1_id.clone(), fn_signal(0, 0, now)),
+        (rev2_id.clone(), fn_signal(4, 0, now)),
+    ]);
+    let decisions = autoscaler.tick(now, &signals, &mut fleet);
+    assert_eq!(decisions[&rev1_id].desired_replicas, 0);
+    assert_eq!(decisions[&rev2_id].desired_replicas, 3); // ceil(4/2) + 1 buffer
+
+    // Duplicate same (tenant_id, name, revision) is still rejected; revision 0 is rejected.
+    let dup_same_rev = format!(r#"{{"functions": [{rev2_current}, {rev2_current}]}}"#);
+    assert!(matches!(
+        parse_functions_snapshot(dup_same_rev.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("duplicate")
+    ));
+    let rev_zero = rev2_current.replace(r#""revision": 2"#, r#""revision": 0"#);
+    let zero_body = format!(r#"{{"functions": [{rev_zero}]}}"#);
+    assert!(matches!(
+        parse_functions_snapshot(zero_body.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("revision")
     ));
 }

@@ -547,3 +547,339 @@ fn exhaustive_tier_and_runtime_round_trips() {
         );
     }
 }
+
+#[test]
+fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
+    let (api, key_a, key_b) = start_api();
+    let addr = api.local_addr();
+
+    // 1. Create -> revision 1, next_revision 2, revisions has one current entry.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(
+            r#"{
+                "name":"rev-fn",
+                "image":"registry.local/rev:v1",
+                "queue_object_id":1001,
+                "min_replicas":2,
+                "max_replicas":10,
+                "buffer_replicas":1
+            }"#,
+        ),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(body.contains(r#""revision":1"#), "body={body}");
+    assert!(body.contains(r#""next_revision":2"#), "body={body}");
+    assert!(
+        body.contains(r#""revisions":[{"created_at_unix_ms":"#),
+        "body={body}"
+    );
+    assert!(body.contains(r#""current":true"#), "body={body}");
+
+    // GET /v1/functions/rev-fn and GET /v1/functions include revision, next_revision, revisions.
+    let (st, get_body) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
+    assert_eq!(st, 200, "body={get_body}");
+    assert!(get_body.contains(r#""revision":1"#), "body={get_body}");
+    assert!(get_body.contains(r#""next_revision":2"#), "body={get_body}");
+    assert!(get_body.contains(r#""current":true"#), "body={get_body}");
+
+    let (st, list_body) = send(addr, "GET", "/v1/functions", Some(&key_a), None);
+    assert_eq!(st, 200, "body={list_body}");
+    assert!(list_body.contains(r#""revision":1"#), "body={list_body}");
+    assert!(
+        list_body.contains(r#""next_revision":2"#),
+        "body={list_body}"
+    );
+    assert!(list_body.contains(r#""revisions":[{"#), "body={list_body}");
+
+    // 2. Scaling-only patch keeps revision 1.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"min_replicas":3,"buffer_replicas":2}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""revision":1"#), "body={body}");
+    assert!(body.contains(r#""next_revision":2"#), "body={body}");
+    assert!(body.contains(r#""min_replicas":3"#), "body={body}");
+    assert!(body.contains(r#""buffer_replicas":2"#), "body={body}");
+
+    // 3. Patch with a new image but the same queue -> 400, nothing changed.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v2"}"#),
+    );
+    assert_eq!(st, 400, "body={body}");
+    assert!(body.contains("queue_object_id"), "body={body}");
+    assert!(body.contains("revision 1"), "body={body}");
+    let (st, check) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(check.contains(r#""revision":1"#), "body={check}");
+    assert!(
+        check.contains(r#""image":"registry.local/rev:v1""#),
+        "body={check}"
+    );
+
+    // 4. expected_revision: stale or scaling-only -> 409 revision_conflict, nothing changed.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002,"expected_revision":3}"#),
+    );
+    assert_eq!(st, 409, "body={body}");
+    assert!(body.contains("revision_conflict"), "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"min_replicas":4,"expected_revision":2}"#),
+    );
+    assert_eq!(st, 409, "body={body}");
+    assert!(body.contains("revision_conflict"), "body={body}");
+    let (st, check) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(check.contains(r#""min_replicas":3"#), "body={check}");
+    assert!(check.contains(r#""revision":1"#), "body={check}");
+
+    // 5. Patch with new image, new queue, matching expected_revision (2) -> revision 2; rev 1 remembered.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v2","queue_object_id":1002,"expected_revision":2}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""revision":2"#), "body={body}");
+    assert!(body.contains(r#""next_revision":3"#), "body={body}");
+    assert!(body.contains(r#""queue_object_id":1002"#), "body={body}");
+    // Both revisions appear sorted ascending in `revisions`.
+    let pos_q1 = body
+        .find(r#""queue_object_id":1001"#)
+        .expect("rev 1 remembered");
+    let pos_rev2_entry = body[pos_q1..]
+        .find(r#""queue_object_id":1002"#)
+        .expect("rev 2 entry after rev 1");
+    assert!(pos_rev2_entry > 0, "body={body}");
+
+    // Reusing queue of remembered revision 1 -> 400, nothing changed.
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v3","queue_object_id":1001}"#),
+    );
+    assert_eq!(st, 400, "body={body}");
+    assert!(body.contains("revision 1"), "body={body}");
+    let (st, check) = send(addr, "GET", "/v1/functions/rev-fn", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(check.contains(r#""revision":2"#), "body={check}");
+
+    // 6. Internal discovery lists both revisions with the right queues; remembered one has
+    //    min_replicas 0, buffer_replicas 0, current false.
+    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "body={internal}");
+    let items_inner = internal
+        .trim()
+        .strip_prefix(r#"{"functions":["#)
+        .and_then(|s| s.strip_suffix("]}"))
+        .expect("functions array wrapper");
+    let parts: Vec<&str> = items_inner.split("},{").collect();
+    assert_eq!(parts.len(), 2, "expected 2 revision items, body={internal}");
+    let current_item = parts
+        .iter()
+        .find(|p| p.contains(r#""revision":2"#))
+        .expect("rev 2 item");
+    assert!(current_item.contains(r#""current":true"#), "{current_item}");
+    assert!(
+        current_item.contains(r#""queue_object_id":1002"#),
+        "{current_item}"
+    );
+    assert!(
+        current_item.contains(r#""image":"registry.local/rev:v2""#),
+        "{current_item}"
+    );
+    assert!(
+        current_item.contains(r#""min_replicas":3"#),
+        "{current_item}"
+    );
+    assert!(
+        current_item.contains(r#""buffer_replicas":2"#),
+        "{current_item}"
+    );
+
+    let draining_item = parts
+        .iter()
+        .find(|p| p.contains(r#""revision":1"#))
+        .expect("rev 1 item");
+    assert!(
+        draining_item.contains(r#""current":false"#),
+        "{draining_item}"
+    );
+    assert!(
+        draining_item.contains(r#""queue_object_id":1001"#),
+        "{draining_item}"
+    );
+    assert!(
+        draining_item.contains(r#""image":"registry.local/rev:v1""#),
+        "{draining_item}"
+    );
+    assert!(
+        draining_item.contains(r#""min_replicas":0"#),
+        "{draining_item}"
+    );
+    assert!(
+        draining_item.contains(r#""buffer_replicas":0"#),
+        "{draining_item}"
+    );
+
+    // 7. Tenant isolation: tenant B cannot roll back or retire tenant A's function.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback",
+        Some(&key_b),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 404);
+    let (st, _) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/1",
+        Some(&key_b),
+        None,
+    );
+    assert_eq!(st, 404);
+
+    // 8. Rollback 2 -> 1: record shows revision 1 and queue 1001; rev 2 remembered;
+    //    scaling settings preserved; next_revision is 3.
+    let (st, rb_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "body={rb_body}");
+    assert!(rb_body.contains(r#""revision":1"#), "body={rb_body}");
+    assert!(rb_body.contains(r#""next_revision":3"#), "body={rb_body}");
+    assert!(
+        rb_body.contains(r#""queue_object_id":1001"#),
+        "body={rb_body}"
+    );
+    assert!(
+        rb_body.contains(r#""image":"registry.local/rev:v1""#),
+        "body={rb_body}"
+    );
+    assert!(rb_body.contains(r#""min_replicas":3"#), "body={rb_body}");
+    assert!(rb_body.contains(r#""buffer_replicas":2"#), "body={rb_body}");
+    assert!(
+        rb_body.contains(r#""queue_object_id":1002"#),
+        "rev 2 should remain remembered: {rb_body}"
+    );
+
+    // Rollback to current revision is a no-op 200; unknown revision is 404.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/rev-fn/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":99}"#),
+    );
+    assert_eq!(st, 404);
+
+    // Later new revision after rollback is 3, not 2 (and matches next_revision).
+    let (st, v3_body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:v3","queue_object_id":1003,"expected_revision":3}"#),
+    );
+    assert_eq!(st, 200, "body={v3_body}");
+    assert!(v3_body.contains(r#""revision":3"#), "body={v3_body}");
+    assert!(v3_body.contains(r#""next_revision":4"#), "body={v3_body}");
+
+    // 9. Retire: refuses current (400), removes remembered (200), 404 for unknown.
+    let (st, err_cur) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/3",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 400, "body={err_cur}");
+    let (st, del_rev) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/2",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={del_rev}");
+    assert!(del_rev.contains(r#""deleted":true"#), "body={del_rev}");
+    assert!(del_rev.contains(r#""name":"rev-fn""#), "body={del_rev}");
+    let (st, _) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/rev-fn/revisions/2",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 404);
+
+    // Unknown subpaths still return 404.
+    for bad_path in [
+        "/v1/functions/rev-fn/unknown",
+        "/v1/functions/rev-fn/revisions",
+        "/v1/functions/rev-fn/revisions/1/extra",
+        "/v1/functions/rev-fn/rollback/extra",
+    ] {
+        let (st, _) = send(addr, "GET", bad_path, Some(&key_a), None);
+        assert_eq!(st, 404, "expected 404 for {bad_path}");
+    }
+
+    // 10. Cap: 17th retained revision is refused with 400.
+    // Currently rev-fn has 2 retained revisions (1 and 3); create 14 more -> 16 total.
+    for i in 0..14u64 {
+        let q = 2000 + i;
+        let payload = format!(r#"{{"image":"registry.local/rev:c{i}","queue_object_id":{q}}}"#);
+        let (st, body) = send(
+            addr,
+            "PATCH",
+            "/v1/functions/rev-fn",
+            Some(&key_a),
+            Some(&payload),
+        );
+        assert_eq!(st, 200, "i={i}, body={body}");
+    }
+    let (st, cap_body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/rev-fn",
+        Some(&key_a),
+        Some(r#"{"image":"registry.local/rev:too-many","queue_object_id":9999}"#),
+    );
+    assert_eq!(st, 400, "expected 400 on 17th revision, body={cap_body}");
+    assert!(cap_body.contains("retire"), "body={cap_body}");
+}
