@@ -1045,7 +1045,10 @@ fn live_rescue(sock: &Path, pid: u32) {
                 eprintln!("live_rescue: unlock({pid}) failed: {err:?}");
             }
         }
-        CuCheckpointState::Running | CuCheckpointState::Failed => {}
+        CuCheckpointState::Running => {}
+        CuCheckpointState::Failed => {
+            eprintln!("live_rescue: pid {pid} is in Failed state; cannot restore or unlock");
+        }
     }
 }
 

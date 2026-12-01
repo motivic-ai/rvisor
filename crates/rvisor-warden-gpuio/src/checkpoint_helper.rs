@@ -12,13 +12,30 @@
 //! - `1` ([`EXIT_FAILED`]): operation failed, undo failed, or interrupted by signal.
 //! - `2` ([`EXIT_USAGE`]): invalid CLI arguments or malformed `--map`.
 //! - `3` ([`EXIT_LOCK_TIMEOUT`]): lock timed out (and prior work was undone).
-//! - `4` ([`EXIT_NOT_SUPPORTED`]): unsupported (managed memory present or cannot be
-//!   ruled out, `libcuda.so.1` unavailable, missing symbols, driver unsupported, or
-//!   non-Linux host).
+//! - `4` ([`EXIT_NOT_SUPPORTED`]): unsupported (managed memory cannot be ruled out,
+//!   `libcuda.so.1` unavailable, missing symbols, driver unsupported, or non-Linux
+//!   host).
+//!
+//! Managed-memory guard and operational limits:
+//! - `quiesce` checks `/proc/<pid>/maps` once before locking (refusing obvious
+//!   cases with zero locks) and again after every target is locked and before
+//!   the first `checkpoint`. Because a locked process cannot make CUDA calls,
+//!   the second check catches any managed allocation made before the lock; this
+//!   rests on `cuCheckpointProcessLock` blocking new CUDA allocations and on
+//!   existing `/dev/nvidia-uvm` mappings staying visible while locked.
+//! - A process with more than one CUDA context is refused like one with managed
+//!   memory, because the two cannot be told apart from `/proc/<pid>/maps`.
+//! - `SIGTERM` and `SIGINT` cannot interrupt a `lock` or `checkpoint` call in
+//!   progress, so `quiesce` may take up to `--timeout-ms`, or the length of the
+//!   active checkpoint, before undoing and exiting.
+//! - Discovery (omitting `--pid`) needs permission to read other processes'
+//!   `/proc/<pid>/fd` and `/proc/<pid>/maps`; unreadable entries are skipped.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::panic::{self, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +50,6 @@ use crate::cuda_checkpoint::{
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::sync::atomic::AtomicU64;
 #[cfg(unix)]
 use std::thread;
 
@@ -68,9 +83,14 @@ Exit codes:
   1  failed (driver error, unexpected state, undo failure, or signal)
   2  usage error (bad arguments or malformed --map)
   3  lock timeout (prior work undone cleanly)
-  4  not supported (managed memory or checkpoint API unavailable)
+  4  not supported (managed memory not ruled out, or checkpoint API unavailable)
 
-Output (quiesce/resume): one single-line summary on stdout (<= 256 bytes).";
+Notes:
+  Output (quiesce/resume): one single-line summary on stdout (<= 256 bytes).
+  A process with >1 CUDA context is refused like managed memory (same UVM maps).
+  Signals cannot interrupt an in-flight lock or checkpoint (wait up to timeout
+  or checkpoint duration). Discovery without --pid needs permission to read
+  other processes' /proc/<pid>/fd and maps.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -87,14 +107,16 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ServeArgs {
-    pub self_test: bool,
-    pub socket: Option<PathBuf>,
-    pub scripted: bool,
-    pub once: bool,
-    pub timeout_pid: Option<i32>,
-    pub exit_on_op: Option<CheckpointOp>,
-    pub record_file: Option<PathBuf>,
+pub enum ServeArgs {
+    SelfTest,
+    Socket {
+        socket: PathBuf,
+        scripted: bool,
+        once: bool,
+        timeout_pid: Option<i32>,
+        exit_on_op: Option<CheckpointOp>,
+        record_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,21 +137,14 @@ impl Outcome {
 pub fn format_bounded_line(msg: &str) -> String {
     let clean: String = msg
         .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\r' | '\0') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let trimmed = clean.trim();
     let max_body = MAX_STDOUT_LINE_BYTES - 1;
     if trimmed.len() <= max_body {
         return trimmed.to_owned();
     }
-    let keep = max_body.saturating_sub(3);
-    let mut end = keep;
+    let mut end = max_body.saturating_sub(3);
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
@@ -171,12 +186,19 @@ pub fn parse_uuid_map_arg(text: &str) -> Result<([u8; 16], [u8; 16]), String> {
     if new_str.contains('=') {
         return Err(format!("invalid --map `{text}`: unexpected `=`"));
     }
-    let old = parse_gpu_uuid_bytes(old_str)?;
-    let new = parse_gpu_uuid_bytes(new_str)?;
-    Ok((old, new))
+    Ok((
+        parse_gpu_uuid_bytes(old_str)?,
+        parse_gpu_uuid_bytes(new_str)?,
+    ))
 }
 
-fn parse_positive_pid(flag: &str, val: &str) -> Result<i32, String> {
+fn next_val(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_pid_val(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<i32, String> {
+    let val = next_val(iter, flag)?;
     let pid: i32 = val.parse().map_err(|_| format!("invalid {flag} `{val}`"))?;
     if pid <= 0 {
         return Err(format!("invalid {flag} `{val}`: must be > 0"));
@@ -199,54 +221,50 @@ fn parse_op(s: &str) -> Result<CheckpointOp, String> {
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
-    let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
+    let strings: Vec<String> =
+        args.into_iter()
+            .map(|raw| {
+                raw.as_ref().to_str().map(str::to_owned).ok_or_else(|| {
+                    format!("non-UTF-8 argument `{}`", raw.as_ref().to_string_lossy())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+    let mut iter = strings.into_iter();
     let Some(sub) = iter.next() else {
         return Err("missing subcommand (expected quiesce, resume, or serve)".into());
     };
     match sub.as_str() {
         "-h" | "--help" => Ok(Command::Help),
         "quiesce" => {
-            let mut timeout_ms: Option<u32> = None;
-            let mut pids: Vec<i32> = Vec::new();
+            let (mut timeout_ms, mut pids) = (None, Vec::new());
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
                     "--timeout-ms" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--timeout-ms requires a value".to_owned())?;
-                        let ms: u32 = val
-                            .parse()
-                            .map_err(|_| format!("invalid --timeout-ms `{val}`"))?;
-                        timeout_ms = Some(ms);
+                        let val = next_val(&mut iter, "--timeout-ms")?;
+                        timeout_ms = Some(
+                            val.parse()
+                                .map_err(|_| format!("invalid --timeout-ms `{val}`"))?,
+                        );
                     }
-                    "--pid" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--pid requires a value".to_owned())?;
-                        pids.push(parse_positive_pid("--pid", &val)?);
-                    }
+                    "--pid" => pids.push(parse_pid_val(&mut iter, "--pid")?),
                     other => return Err(format!("unknown quiesce argument `{other}`")),
                 }
             }
-            let timeout_ms =
-                timeout_ms.ok_or_else(|| "quiesce requires --timeout-ms <ms>".to_owned())?;
+            let timeout_ms = timeout_ms.ok_or("quiesce requires --timeout-ms <ms>")?;
             pids.sort_unstable();
             pids.dedup();
             Ok(Command::Quiesce { timeout_ms, pids })
         }
         "resume" => {
-            let mut uuid_pairs: Vec<([u8; 16], [u8; 16])> = Vec::new();
-            let mut pids: Vec<i32> = Vec::new();
+            let (mut uuid_pairs, mut pids) = (Vec::new(), Vec::new());
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
                     "--map" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--map requires <old-uuid>=<new-uuid>".to_owned())?;
+                        let val = next_val(&mut iter, "--map")?;
                         let pair = parse_uuid_map_arg(&val)?;
                         if uuid_pairs.iter().any(|(old, _)| *old == pair.0) {
                             return Err(format!("duplicate --map source UUID in `{val}`"));
@@ -259,12 +277,7 @@ where
                         }
                         uuid_pairs.push(pair);
                     }
-                    "--pid" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--pid requires a value".to_owned())?;
-                        pids.push(parse_positive_pid("--pid", &val)?);
-                    }
+                    "--pid" => pids.push(parse_pid_val(&mut iter, "--pid")?),
                     other => return Err(format!("unknown resume argument `{other}`")),
                 }
             }
@@ -273,52 +286,42 @@ where
             Ok(Command::Resume { uuid_pairs, pids })
         }
         "serve" => {
-            let mut out = ServeArgs {
-                self_test: false,
-                socket: None,
-                scripted: false,
-                once: false,
-                timeout_pid: None,
-                exit_on_op: None,
-                record_file: None,
-            };
+            let (mut self_test, mut scripted, mut once) = (false, false, false);
+            let (mut socket, mut timeout_pid, mut exit_on_op, mut record_file) =
+                (None, None, None, None);
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Command::Help),
-                    "--self-test" => out.self_test = true,
-                    "--scripted" => out.scripted = true,
-                    "--once" => out.once = true,
-                    "--socket" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--socket requires a path".to_owned())?;
-                        out.socket = Some(PathBuf::from(val));
-                    }
+                    "--self-test" => self_test = true,
+                    "--scripted" => scripted = true,
+                    "--once" => once = true,
+                    "--socket" => socket = Some(PathBuf::from(next_val(&mut iter, "--socket")?)),
                     "--timeout-pid" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--timeout-pid requires a PID".to_owned())?;
-                        out.timeout_pid = Some(parse_positive_pid("--timeout-pid", &val)?);
+                        timeout_pid = Some(parse_pid_val(&mut iter, "--timeout-pid")?)
                     }
                     "--exit-on-op" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--exit-on-op requires an op name".to_owned())?;
-                        out.exit_on_op = Some(parse_op(&val)?);
+                        exit_on_op = Some(parse_op(&next_val(&mut iter, "--exit-on-op")?)?);
                     }
                     "--record-file" => {
-                        let val = iter
-                            .next()
-                            .ok_or_else(|| "--record-file requires a path".to_owned())?;
-                        out.record_file = Some(PathBuf::from(val));
+                        record_file = Some(PathBuf::from(next_val(&mut iter, "--record-file")?));
                     }
                     other => return Err(format!("unknown serve argument `{other}`")),
                 }
             }
-            if !out.self_test && out.socket.is_none() {
-                return Err("serve requires --socket <path> or --self-test".into());
+            if self_test {
+                Ok(Command::Serve(ServeArgs::SelfTest))
+            } else if let Some(socket) = socket {
+                Ok(Command::Serve(ServeArgs::Socket {
+                    socket,
+                    scripted,
+                    once,
+                    timeout_pid,
+                    exit_on_op,
+                    record_file,
+                }))
+            } else {
+                Err("serve requires --socket <path> or --self-test".into())
             }
-            Ok(Command::Serve(out))
         }
         other => Err(format!("unknown subcommand `{other}`")),
     }
@@ -354,9 +357,7 @@ fn is_uvm_path(path: &str) -> bool {
 }
 
 pub fn check_uvm_maps(maps_text: &str) -> UvmCheck {
-    let mut mappings = 0usize;
-    let mut total_bytes = 0u64;
-
+    let (mut mappings, mut total_bytes) = (0usize, 0u64);
     for raw in maps_text.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -405,32 +406,25 @@ pub fn check_uvm_maps(maps_text: &str) -> UvmCheck {
 
 pub fn is_nvidia_device_path(path: &str) -> bool {
     let clean = path.strip_suffix(" (deleted)").unwrap_or(path);
-    if matches!(
+    matches!(
         clean,
         "/dev/nvidiactl" | "/dev/nvidia-uvm" | "/dev/nvidia-uvm-tools"
     ) || clean.starts_with("/dev/nvidia-caps/")
-    {
-        return true;
-    }
-    clean
-        .strip_prefix("/dev/nvidia")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        || clean
+            .strip_prefix("/dev/nvidia")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn maps_mentions_cuda_lib(maps_text: &str) -> bool {
-    for line in maps_text.lines() {
-        let Some((_, path)) = maps_pathname(line) else {
-            continue;
-        };
-        let clean = path.strip_suffix(" (deleted)").unwrap_or(path);
-        let Some(name) = Path::new(clean).file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with("libcuda.so") || name.starts_with("libnvidia-ml.so") {
-            return true;
-        }
-    }
-    false
+    maps_text.lines().any(|line| {
+        maps_pathname(line)
+            .and_then(|(_, path)| {
+                Path::new(path.strip_suffix(" (deleted)").unwrap_or(path))
+                    .file_name()
+                    .and_then(|n| n.to_str())
+            })
+            .is_some_and(|n| n.starts_with("libcuda.so") || n.starts_with("libnvidia-ml.so"))
+    })
 }
 
 pub fn discover_nvidia_pids(
@@ -443,34 +437,29 @@ pub fn discover_nvidia_pids(
     };
     let mut pids = Vec::new();
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<i32>() else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
             continue;
         };
         if pid <= 0 || pid == self_pid {
             continue;
         }
         let pid_dir = entry.path();
-        let mut matched = false;
-        if let Ok(fds) = fs::read_dir(pid_dir.join("fd")) {
-            for fd in fds.flatten() {
-                if let Ok(target) = fs::read_link(fd.path())
-                    && target.to_str().is_some_and(is_nvidia_device_path)
-                {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched
-            && include_libcuda_maps
-            && let Ok(maps) = fs::read_to_string(pid_dir.join("maps"))
-            && maps_mentions_cuda_lib(&maps)
-        {
-            matched = true;
-        }
+        let has_fd = fs::read_dir(pid_dir.join("fd")).is_ok_and(|fds| {
+            fds.flatten().any(|fd| {
+                fs::read_link(fd.path())
+                    .ok()
+                    .and_then(|t| t.to_str().map(is_nvidia_device_path))
+                    .unwrap_or(false)
+            })
+        });
+        let matched = has_fd
+            || (include_libcuda_maps
+                && fs::read_to_string(pid_dir.join("maps"))
+                    .is_ok_and(|m| maps_mentions_cuda_lib(&m)));
         if matched {
             pids.push(pid);
         }
@@ -505,8 +494,7 @@ fn undo_quiesce<C: CudaCheckpointCallee + ?Sized>(
     checkpointed: &[i32],
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut failed_restore: Vec<i32> = Vec::new();
-
+    let mut failed_restore = Vec::new();
     for &pid in checkpointed.iter().rev() {
         if let Err(err) = callee.restore(pid, &[]) {
             failed_restore.push(pid);
@@ -514,10 +502,9 @@ fn undo_quiesce<C: CudaCheckpointCallee + ?Sized>(
         }
     }
     for &pid in locked.iter().rev() {
-        if failed_restore.contains(&pid) {
-            continue;
-        }
-        if let Err(err) = callee.unlock(pid) {
+        if !failed_restore.contains(&pid)
+            && let Err(err) = callee.unlock(pid)
+        {
             errors.push(format!("pid {pid} unlock: {err}"));
         }
     }
@@ -546,6 +533,100 @@ fn finish_quiesce_failure<C: CudaCheckpointCallee + ?Sized>(
     }
 }
 
+fn check_interrupted<C: CudaCheckpointCallee + ?Sized>(
+    interrupted: &AtomicBool,
+    callee: &mut C,
+    locked: &[i32],
+    checkpointed: &[i32],
+) -> Option<Outcome> {
+    interrupted.load(Ordering::Acquire).then(|| {
+        finish_quiesce_failure(
+            callee,
+            locked,
+            checkpointed,
+            EXIT_FAILED,
+            "failed",
+            "interrupted by signal",
+        )
+    })
+}
+
+fn finish_op_err<C: CudaCheckpointCallee + ?Sized>(
+    callee: &mut C,
+    locked: &[i32],
+    checkpointed: &[i32],
+    pid: i32,
+    op: &str,
+    err: CudaCheckpointError,
+) -> Outcome {
+    let (code, tag, reason) = match err {
+        CudaCheckpointError::Timeout if op == "lock" => (
+            EXIT_LOCK_TIMEOUT,
+            "lock_timeout",
+            format!("pid {pid} lock timed out"),
+        ),
+        err if is_not_supported_err(&err) => (
+            EXIT_NOT_SUPPORTED,
+            "not_supported",
+            format!("pid {pid} {op}: {err}"),
+        ),
+        err => (EXIT_FAILED, "failed", format!("pid {pid} {op}: {err}")),
+    };
+    finish_quiesce_failure(callee, locked, checkpointed, code, tag, &reason)
+}
+
+fn verify_target_maps<M, E>(
+    pid: i32,
+    explicit_pids: bool,
+    read_maps: &mut M,
+    pid_exists: &E,
+) -> Result<bool, (i32, &'static str, String)>
+where
+    M: FnMut(i32) -> io::Result<String>,
+    E: Fn(i32) -> bool,
+{
+    let maps = match read_maps(pid) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !pid_exists(pid) => {
+            return if explicit_pids {
+                Err((
+                    EXIT_FAILED,
+                    "failed",
+                    format!("pid {pid} cannot read maps: {err}"),
+                ))
+            } else {
+                Ok(false)
+            };
+        }
+        Err(err) => {
+            return Err((
+                EXIT_NOT_SUPPORTED,
+                "not_supported",
+                format!("pid {pid} cannot read maps to rule out managed memory: {err}"),
+            ));
+        }
+    };
+    match check_uvm_maps(&maps) {
+        UvmCheck::Allowed { .. } => Ok(true),
+        UvmCheck::Rejected {
+            mappings,
+            total_bytes,
+        } => Err((
+            EXIT_NOT_SUPPORTED,
+            "not_supported",
+            format!(
+                "pid {pid} cannot rule out managed memory (uvm_maps={mappings}, uvm_kib={})",
+                total_bytes / 1024
+            ),
+        )),
+        UvmCheck::Malformed => Err((
+            EXIT_NOT_SUPPORTED,
+            "not_supported",
+            format!("pid {pid} malformed /dev/nvidia-uvm entry in maps"),
+        )),
+    }
+}
+
 pub fn quiesce_with<C, M, E>(
     candidate_pids: &[i32],
     explicit_pids: bool,
@@ -563,186 +644,99 @@ where
     let mut pids: Vec<i32> = candidate_pids.to_vec();
     pids.sort_unstable();
     pids.dedup();
-
     if pids.is_empty() {
         return Outcome::new(EXIT_OK, "ok: quiesce 0 processes");
     }
 
     let mut targets = Vec::new();
     for pid in pids {
-        if interrupted.load(Ordering::Acquire) {
-            return Outcome::new(EXIT_FAILED, "failed: interrupted by signal; locked 0");
+        if let Some(out) = check_interrupted(interrupted, callee, &[], &[]) {
+            return out;
         }
         match callee.get_state(pid) {
             Ok(CuCheckpointState::Running) => targets.push(pid),
             Ok(state) => {
-                return Outcome::new(
+                return finish_quiesce_failure(
+                    callee,
+                    &[],
+                    &[],
                     EXIT_FAILED,
-                    format!("failed: pid {pid} unexpected state {state}; locked 0"),
+                    "failed",
+                    &format!("pid {pid} unexpected state {state}"),
                 );
             }
             Err(err) if is_not_supported_err(&err) => {
-                return Outcome::new(
+                return finish_quiesce_failure(
+                    callee,
+                    &[],
+                    &[],
                     EXIT_NOT_SUPPORTED,
-                    format!("not_supported: {err}; locked 0"),
+                    "not_supported",
+                    &err.to_string(),
                 );
             }
             Err(err) if !explicit_pids && (is_not_cuda_process_err(&err) || !pid_exists(pid)) => {}
-            Err(err) => {
-                return Outcome::new(
-                    EXIT_FAILED,
-                    format!("failed: pid {pid} get_state: {err}; locked 0"),
-                );
-            }
+            Err(err) => return finish_op_err(callee, &[], &[], pid, "get_state", err),
         }
     }
 
-    if targets.is_empty() {
+    let mut active = Vec::with_capacity(targets.len());
+    for pid in targets {
+        if let Some(out) = check_interrupted(interrupted, callee, &[], &[]) {
+            return out;
+        }
+        match verify_target_maps(pid, explicit_pids, &mut read_maps, &pid_exists) {
+            Ok(true) => active.push(pid),
+            Ok(false) => {}
+            Err((code, tag, reason)) => {
+                return finish_quiesce_failure(callee, &[], &[], code, tag, &reason);
+            }
+        }
+    }
+    if active.is_empty() {
         return Outcome::new(EXIT_OK, "ok: quiesce 0 processes");
     }
 
-    for &pid in &targets {
-        if interrupted.load(Ordering::Acquire) {
-            return Outcome::new(EXIT_FAILED, "failed: interrupted by signal; locked 0");
-        }
-        let maps = match read_maps(pid) {
-            Ok(m) => m,
-            Err(err) => {
-                return Outcome::new(
-                    EXIT_NOT_SUPPORTED,
-                    format!(
-                        "not_supported: pid {pid} cannot read maps to rule out managed memory: {err}; locked 0"
-                    ),
-                );
-            }
-        };
-        match check_uvm_maps(&maps) {
-            UvmCheck::Allowed { .. } => {}
-            UvmCheck::Rejected {
-                mappings,
-                total_bytes,
-            } => {
-                return Outcome::new(
-                    EXIT_NOT_SUPPORTED,
-                    format!(
-                        "not_supported: pid {pid} managed memory detected (uvm_maps={mappings}, uvm_kib={}); locked 0",
-                        total_bytes / 1024
-                    ),
-                );
-            }
-            UvmCheck::Malformed => {
-                return Outcome::new(
-                    EXIT_NOT_SUPPORTED,
-                    format!(
-                        "not_supported: pid {pid} malformed /dev/nvidia-uvm entry in maps; locked 0"
-                    ),
-                );
-            }
-        }
-    }
+    let (mut locked, mut checkpointed) = (
+        Vec::with_capacity(active.len()),
+        Vec::with_capacity(active.len()),
+    );
 
-    let mut locked = Vec::with_capacity(targets.len());
-    let mut checkpointed = Vec::with_capacity(targets.len());
-
-    for &pid in &targets {
-        if interrupted.load(Ordering::Acquire) {
-            return finish_quiesce_failure(
-                callee,
-                &locked,
-                &checkpointed,
-                EXIT_FAILED,
-                "failed",
-                "interrupted by signal",
-            );
+    for &pid in &active {
+        if let Some(out) = check_interrupted(interrupted, callee, &locked, &checkpointed) {
+            return out;
         }
         match callee.lock(pid, timeout_ms) {
             Ok(()) => locked.push(pid),
-            Err(CudaCheckpointError::Timeout) => {
-                return finish_quiesce_failure(
-                    callee,
-                    &locked,
-                    &checkpointed,
-                    EXIT_LOCK_TIMEOUT,
-                    "lock_timeout",
-                    &format!("pid {pid} lock timed out"),
-                );
-            }
-            Err(err) if is_not_supported_err(&err) => {
-                return finish_quiesce_failure(
-                    callee,
-                    &locked,
-                    &checkpointed,
-                    EXIT_NOT_SUPPORTED,
-                    "not_supported",
-                    &format!("pid {pid} lock: {err}"),
-                );
-            }
-            Err(err) => {
-                return finish_quiesce_failure(
-                    callee,
-                    &locked,
-                    &checkpointed,
-                    EXIT_FAILED,
-                    "failed",
-                    &format!("pid {pid} lock: {err}"),
-                );
-            }
+            Err(err) => return finish_op_err(callee, &locked, &checkpointed, pid, "lock", err),
         }
-        if interrupted.load(Ordering::Acquire) {
-            return finish_quiesce_failure(
-                callee,
-                &locked,
-                &checkpointed,
-                EXIT_FAILED,
-                "failed",
-                "interrupted by signal",
-            );
+        if let Some(out) = check_interrupted(interrupted, callee, &locked, &checkpointed) {
+            return out;
         }
     }
 
-    for &pid in &targets {
-        if interrupted.load(Ordering::Acquire) {
-            return finish_quiesce_failure(
-                callee,
-                &locked,
-                &checkpointed,
-                EXIT_FAILED,
-                "failed",
-                "interrupted by signal",
-            );
+    for &pid in &active {
+        if let Some(out) = check_interrupted(interrupted, callee, &locked, &checkpointed) {
+            return out;
+        }
+        if let Err((code, tag, reason)) = verify_target_maps(pid, true, &mut read_maps, &pid_exists)
+        {
+            return finish_quiesce_failure(callee, &locked, &checkpointed, code, tag, &reason);
+        }
+    }
+
+    for &pid in &active {
+        if let Some(out) = check_interrupted(interrupted, callee, &locked, &checkpointed) {
+            return out;
         }
         match callee.checkpoint(pid) {
             Ok(()) => checkpointed.push(pid),
-            Err(err) if is_not_supported_err(&err) => {
-                return finish_quiesce_failure(
-                    callee,
-                    &locked,
-                    &checkpointed,
-                    EXIT_NOT_SUPPORTED,
-                    "not_supported",
-                    &format!("pid {pid} checkpoint: {err}"),
-                );
-            }
             Err(err) => {
-                return finish_quiesce_failure(
-                    callee,
-                    &locked,
-                    &checkpointed,
-                    EXIT_FAILED,
-                    "failed",
-                    &format!("pid {pid} checkpoint: {err}"),
-                );
+                return finish_op_err(callee, &locked, &checkpointed, pid, "checkpoint", err);
             }
         }
-        if interrupted.load(Ordering::Acquire) {
-            return finish_quiesce_failure(
-                callee,
-                &locked,
-                &checkpointed,
-                EXIT_FAILED,
-                "failed",
-                "interrupted by signal",
-            );
+        if let Some(out) = check_interrupted(interrupted, callee, &locked, &checkpointed) {
+            return out;
         }
     }
 
@@ -771,16 +765,29 @@ where
     let mut pids: Vec<i32> = candidate_pids.to_vec();
     pids.sort_unstable();
     pids.dedup();
-
     if pids.is_empty() {
         return Outcome::new(EXIT_OK, "ok: resume 0 processes");
     }
 
-    let mut to_restore = Vec::new();
-    let mut to_unlock = Vec::new();
-    let mut errors = Vec::new();
-    let mut any_other_error = false;
-    let mut any_not_supported = false;
+    #[derive(Default)]
+    struct ResumeErrors {
+        msgs: Vec<String>,
+        any_other: bool,
+        any_ns: bool,
+    }
+    impl ResumeErrors {
+        fn push(&mut self, pid: i32, op: &str, err: CudaCheckpointError) {
+            if is_not_supported_err(&err) {
+                self.any_ns = true;
+            } else {
+                self.any_other = true;
+            }
+            self.msgs.push(format!("pid {pid} {op}: {err}"));
+        }
+    }
+
+    let (mut to_restore, mut to_unlock) = (Vec::new(), Vec::new());
+    let mut errs = ResumeErrors::default();
 
     for pid in pids {
         match callee.get_state(pid) {
@@ -788,26 +795,22 @@ where
             Ok(CuCheckpointState::Locked) => to_unlock.push(pid),
             Ok(CuCheckpointState::Running) => {}
             Ok(CuCheckpointState::Failed) => {
-                any_other_error = true;
-                errors.push(format!("pid {pid} in failed state"));
+                errs.any_other = true;
+                errs.msgs.push(format!("pid {pid} in failed state"));
             }
             Err(err) if is_not_supported_err(&err) => {
-                any_not_supported = true;
-                errors.push(format!("pid {pid} get_state: {err}"));
+                errs.push(pid, "get_state", err);
                 break;
             }
             Err(err) if !explicit_pids && (is_not_cuda_process_err(&err) || !pid_exists(pid)) => {}
-            Err(err) => {
-                any_other_error = true;
-                errors.push(format!("pid {pid} get_state: {err}"));
-            }
+            Err(err) => errs.push(pid, "get_state", err),
         }
     }
 
-    if any_not_supported && !any_other_error && to_restore.is_empty() && to_unlock.is_empty() {
+    if errs.any_ns && !errs.any_other && to_restore.is_empty() && to_unlock.is_empty() {
         return Outcome::new(
             EXIT_NOT_SUPPORTED,
-            format!("not_supported: {}", errors.join("; ")),
+            format!("not_supported: {}", errs.msgs.join("; ")),
         );
     }
 
@@ -818,14 +821,7 @@ where
                 restored_count += 1;
                 to_unlock.push(pid);
             }
-            Err(err) if is_not_supported_err(&err) => {
-                any_not_supported = true;
-                errors.push(format!("pid {pid} restore: {err}"));
-            }
-            Err(err) => {
-                any_other_error = true;
-                errors.push(format!("pid {pid} restore: {err}"));
-            }
+            Err(err) => errs.push(pid, "restore", err),
         }
     }
 
@@ -835,31 +831,24 @@ where
     for pid in to_unlock {
         match callee.unlock(pid) {
             Ok(()) => unlocked_count += 1,
-            Err(err) if is_not_supported_err(&err) => {
-                any_not_supported = true;
-                errors.push(format!("pid {pid} unlock: {err}"));
-            }
-            Err(err) => {
-                any_other_error = true;
-                errors.push(format!("pid {pid} unlock: {err}"));
-            }
+            Err(err) => errs.push(pid, "unlock", err),
         }
     }
 
-    if !errors.is_empty() {
-        if any_not_supported && !any_other_error {
-            return Outcome::new(
+    if !errs.msgs.is_empty() {
+        return if errs.any_ns && !errs.any_other {
+            Outcome::new(
                 EXIT_NOT_SUPPORTED,
-                format!("not_supported: {}", errors.join("; ")),
-            );
-        }
-        return Outcome::new(EXIT_FAILED, format!("failed: {}", errors.join("; ")));
+                format!("not_supported: {}", errs.msgs.join("; ")),
+            )
+        } else {
+            Outcome::new(EXIT_FAILED, format!("failed: {}", errs.msgs.join("; ")))
+        };
     }
 
     if restored_count == 0 && unlocked_count == 0 {
         return Outcome::new(EXIT_OK, "ok: resume 0 processes");
     }
-
     Outcome::new(
         EXIT_OK,
         format!(
@@ -868,12 +857,12 @@ where
     )
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct SignalGuard {
     ids: Vec<signal_hook::SigId>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl SignalGuard {
     fn install(flag: &Arc<AtomicBool>) -> io::Result<Self> {
         let mut ids = Vec::with_capacity(2);
@@ -890,9 +879,13 @@ impl SignalGuard {
         }
         Ok(Self { ids })
     }
+
+    fn keep_until_exit(&mut self) {
+        self.ids.clear();
+    }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for SignalGuard {
     fn drop(&mut self) {
         for id in self.ids.drain(..) {
@@ -909,14 +902,10 @@ pub struct ScriptedCallee {
     pub timeout_pid: Option<i32>,
     pub exit_on_op: Option<CheckpointOp>,
     pub record_file: Option<PathBuf>,
+    record_remaps: bool,
     pub recorded_remaps: Vec<RecordedRemap>,
-    pub ops: Vec<(CheckpointOp, i32)>,
-    pub get_state_errors: BTreeMap<i32, CudaCheckpointError>,
-    pub lock_errors: BTreeMap<i32, CudaCheckpointError>,
-    pub checkpoint_errors: BTreeMap<i32, CudaCheckpointError>,
-    pub restore_errors: BTreeMap<i32, CudaCheckpointError>,
-    pub unlock_errors: BTreeMap<i32, CudaCheckpointError>,
-    pub interrupt_on: Option<(CheckpointOp, i32, Arc<AtomicBool>)>,
+    #[cfg(test)]
+    hooks: tests::TestHooks,
 }
 
 impl ScriptedCallee {
@@ -930,30 +919,20 @@ impl ScriptedCallee {
             timeout_pid,
             exit_on_op,
             record_file,
+            record_remaps: false,
             recorded_remaps: Vec::new(),
-            ops: Vec::new(),
-            get_state_errors: BTreeMap::new(),
-            lock_errors: BTreeMap::new(),
-            checkpoint_errors: BTreeMap::new(),
-            restore_errors: BTreeMap::new(),
-            unlock_errors: BTreeMap::new(),
-            interrupt_on: None,
+            #[cfg(test)]
+            hooks: tests::TestHooks::default(),
         }
     }
 
-    fn maybe_exit(&self, op: CheckpointOp) {
+    fn on_op(&mut self, op: CheckpointOp, pid: i32) {
+        #[cfg(test)]
+        self.hooks.on_op(op, pid);
         if self.exit_on_op == Some(op) {
             std::process::exit(2);
         }
-    }
-
-    fn maybe_interrupt(&self, op: CheckpointOp, pid: i32) {
-        if let Some((target_op, target_pid, flag)) = &self.interrupt_on
-            && *target_op == op
-            && *target_pid == pid
-        {
-            flag.store(true, Ordering::Release);
-        }
+        let _ = pid;
     }
 
     pub fn current_state(&self, pid: i32) -> CuCheckpointState {
@@ -967,10 +946,9 @@ impl ScriptedCallee {
 impl CudaCheckpointCallee for ScriptedCallee {
     fn get_state(&mut self, pid: i32) -> Result<CuCheckpointState, CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::GetState, pid));
-        self.maybe_exit(CheckpointOp::GetState);
-        self.maybe_interrupt(CheckpointOp::GetState, pid);
-        if let Some(err) = self.get_state_errors.get(&pid) {
+        self.on_op(CheckpointOp::GetState, pid);
+        #[cfg(test)]
+        if let Some(err) = self.hooks.get_state_errors.get(&pid) {
             return Err(err.clone());
         }
         Ok(self.current_state(pid))
@@ -978,21 +956,18 @@ impl CudaCheckpointCallee for ScriptedCallee {
 
     fn get_restore_tid(&mut self, pid: i32) -> Result<Option<u32>, CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::GetRestoreThreadId, pid));
-        self.maybe_exit(CheckpointOp::GetRestoreThreadId);
-        let tid = (pid as u32).saturating_add(10_000).max(1);
-        Ok(Some(tid))
+        self.on_op(CheckpointOp::GetRestoreThreadId, pid);
+        Ok(Some((pid as u32).saturating_add(10_000).max(1)))
     }
 
     fn lock(&mut self, pid: i32, _timeout_ms: u32) -> Result<(), CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::Lock, pid));
-        self.maybe_exit(CheckpointOp::Lock);
-        self.maybe_interrupt(CheckpointOp::Lock, pid);
+        self.on_op(CheckpointOp::Lock, pid);
         if self.timeout_pid == Some(pid) {
             return Err(CudaCheckpointError::Timeout);
         }
-        if let Some(err) = self.lock_errors.get(&pid) {
+        #[cfg(test)]
+        if let Some(err) = self.hooks.lock_errors.get(&pid) {
             return Err(err.clone());
         }
         if self.current_state(pid) != CuCheckpointState::Running {
@@ -1004,10 +979,9 @@ impl CudaCheckpointCallee for ScriptedCallee {
 
     fn checkpoint(&mut self, pid: i32) -> Result<(), CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::Checkpoint, pid));
-        self.maybe_exit(CheckpointOp::Checkpoint);
-        self.maybe_interrupt(CheckpointOp::Checkpoint, pid);
-        if let Some(err) = self.checkpoint_errors.get(&pid) {
+        self.on_op(CheckpointOp::Checkpoint, pid);
+        #[cfg(test)]
+        if let Some(err) = self.hooks.checkpoint_errors.get(&pid) {
             return Err(err.clone());
         }
         if self.current_state(pid) != CuCheckpointState::Locked {
@@ -1023,15 +997,17 @@ impl CudaCheckpointCallee for ScriptedCallee {
         uuid_pairs: &[([u8; 16], [u8; 16])],
     ) -> Result<(), CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::Restore, pid));
-        self.maybe_exit(CheckpointOp::Restore);
-        if let Some(err) = self.restore_errors.get(&pid) {
+        self.on_op(CheckpointOp::Restore, pid);
+        #[cfg(test)]
+        if let Some(err) = self.hooks.restore_errors.get(&pid) {
             return Err(err.clone());
         }
         if self.current_state(pid) != CuCheckpointState::Checkpointed {
             return Err(CudaCheckpointError::InvalidState);
         }
-        self.recorded_remaps.push((pid, uuid_pairs.to_vec()));
+        if self.record_remaps {
+            self.recorded_remaps.push((pid, uuid_pairs.to_vec()));
+        }
         if let Some(path) = &self.record_file
             && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
         {
@@ -1047,15 +1023,15 @@ impl CudaCheckpointCallee for ScriptedCallee {
 
     fn unlock(&mut self, pid: i32) -> Result<(), CudaCheckpointError> {
         validate_pid(pid)?;
-        self.ops.push((CheckpointOp::Unlock, pid));
-        self.maybe_exit(CheckpointOp::Unlock);
-        if let Some(err) = self.unlock_errors.get(&pid) {
+        self.on_op(CheckpointOp::Unlock, pid);
+        #[cfg(test)]
+        if let Some(err) = self.hooks.unlock_errors.get(&pid) {
             return Err(err.clone());
         }
         if self.current_state(pid) != CuCheckpointState::Locked {
             return Err(CudaCheckpointError::InvalidState);
         }
-        self.states.insert(pid, CuCheckpointState::Running);
+        self.states.remove(&pid);
         Ok(())
     }
 }
@@ -1078,7 +1054,6 @@ fn serve_socket<C: CudaCheckpointCallee>(
     let listener = UnixListener::bind(socket_path)?;
     println!("READY");
     io::stdout().flush()?;
-
     for conn in listener.incoming() {
         let mut reader = conn?;
         let mut writer = reader.try_clone()?;
@@ -1091,33 +1066,7 @@ fn serve_socket<C: CudaCheckpointCallee>(
 }
 
 #[cfg(unix)]
-static SELF_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(unix)]
-struct TempDir(PathBuf);
-
-#[cfg(unix)]
-impl TempDir {
-    fn new() -> io::Result<Self> {
-        let seq = SELF_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-gpu-ckpt-selftest-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(unix)]
-fn send_and_recv(stream: &mut UnixStream, req: &Request) -> Result<Response, String> {
+pub fn send_and_recv(stream: &mut UnixStream, req: &Request) -> Result<Response, String> {
     let bytes = req.encode().map_err(|e| e.to_string())?;
     stream.write_all(&bytes).map_err(|e| e.to_string())?;
     let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
@@ -1135,23 +1084,21 @@ fn send_and_recv(stream: &mut UnixStream, req: &Request) -> Result<Response, Str
 
 #[cfg(unix)]
 pub fn run_serve_self_test() -> Result<(), String> {
-    let dir = TempDir::new().map_err(|e| format!("temp dir: {e}"))?;
-    let sock_path = dir.0.join("callee.sock");
-    let listener = UnixListener::bind(&sock_path).map_err(|e| format!("bind: {e}"))?;
+    let (mut client, mut server_reader) =
+        UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+    let mut server_writer = server_reader
+        .try_clone()
+        .map_err(|e| format!("clone: {e}"))?;
 
     let server = thread::spawn(move || -> Result<Vec<RecordedRemap>, String> {
-        let (mut reader, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-        let mut writer = reader.try_clone().map_err(|e| format!("clone: {e}"))?;
         let mut callee = ScriptedCallee::new(None, None, None);
-        serve(&mut reader, &mut writer, &mut callee).map_err(|e| format!("serve: {e}"))?;
+        callee.record_remaps = true;
+        serve(&mut server_reader, &mut server_writer, &mut callee)
+            .map_err(|e| format!("serve: {e}"))?;
         Ok(callee.recorded_remaps)
     });
 
-    let mut client = UnixStream::connect(&sock_path).map_err(|e| format!("connect: {e}"))?;
-    let pid = 4242;
-    let old_uuid = [0x11u8; 16];
-    let new_uuid = [0x22u8; 16];
-
+    let (pid, old_uuid, new_uuid) = (4242, [0x11u8; 16], [0x22u8; 16]);
     let check = |stream: &mut UnixStream, seq: u64, kind: RequestKind, expected: ResponseBody| {
         let resp = send_and_recv(stream, &Request { seq, pid, kind })?;
         if resp.seq != seq {
@@ -1163,18 +1110,21 @@ pub fn run_serve_self_test() -> Result<(), String> {
         Ok(())
     };
 
-    check(
-        &mut client,
-        1,
-        RequestKind::GetState,
-        ResponseBody::State(CuCheckpointState::Running),
-    )?;
-    check(
-        &mut client,
-        2,
-        RequestKind::GetRestoreThreadId,
-        ResponseBody::RestoreThreadId(Some(14242)),
-    )?;
+    for (seq, kind, expected) in [
+        (
+            1,
+            RequestKind::GetState,
+            ResponseBody::State(CuCheckpointState::Running),
+        ),
+        (
+            2,
+            RequestKind::GetRestoreThreadId,
+            ResponseBody::RestoreThreadId(Some(14242)),
+        ),
+    ] {
+        check(&mut client, seq, kind, expected)?;
+    }
+
     let ooo = send_and_recv(
         &mut client,
         &Request {
@@ -1193,46 +1143,40 @@ pub fn run_serve_self_test() -> Result<(), String> {
         return Err(format!("expected illegal state error, got {:?}", ooo.body));
     }
 
-    check(
-        &mut client,
-        4,
-        RequestKind::Lock { timeout_ms: 5000 },
-        ResponseBody::Ack,
-    )?;
-    check(
-        &mut client,
-        5,
-        RequestKind::GetState,
-        ResponseBody::State(CuCheckpointState::Locked),
-    )?;
-    check(&mut client, 6, RequestKind::Checkpoint, ResponseBody::Ack)?;
-    check(
-        &mut client,
-        7,
-        RequestKind::GetState,
-        ResponseBody::State(CuCheckpointState::Checkpointed),
-    )?;
-    check(
-        &mut client,
-        8,
-        RequestKind::Restore {
-            uuid_pairs: vec![(old_uuid, new_uuid)],
-        },
-        ResponseBody::Ack,
-    )?;
-    check(
-        &mut client,
-        9,
-        RequestKind::GetState,
-        ResponseBody::State(CuCheckpointState::Locked),
-    )?;
-    check(&mut client, 10, RequestKind::Unlock, ResponseBody::Ack)?;
-    check(
-        &mut client,
-        11,
-        RequestKind::GetState,
-        ResponseBody::State(CuCheckpointState::Running),
-    )?;
+    for (seq, kind, expected) in [
+        (4, RequestKind::Lock { timeout_ms: 5000 }, ResponseBody::Ack),
+        (
+            5,
+            RequestKind::GetState,
+            ResponseBody::State(CuCheckpointState::Locked),
+        ),
+        (6, RequestKind::Checkpoint, ResponseBody::Ack),
+        (
+            7,
+            RequestKind::GetState,
+            ResponseBody::State(CuCheckpointState::Checkpointed),
+        ),
+        (
+            8,
+            RequestKind::Restore {
+                uuid_pairs: vec![(old_uuid, new_uuid)],
+            },
+            ResponseBody::Ack,
+        ),
+        (
+            9,
+            RequestKind::GetState,
+            ResponseBody::State(CuCheckpointState::Locked),
+        ),
+        (10, RequestKind::Unlock, ResponseBody::Ack),
+        (
+            11,
+            RequestKind::GetState,
+            ResponseBody::State(CuCheckpointState::Running),
+        ),
+    ] {
+        check(&mut client, seq, kind, expected)?;
+    }
 
     drop(client);
     let remaps = server
@@ -1241,14 +1185,13 @@ pub fn run_serve_self_test() -> Result<(), String> {
     if remaps != vec![(pid, vec![(old_uuid, new_uuid)])] {
         return Err(format!("unexpected recorded remaps: {remaps:?}"));
     }
-
     Ok(())
 }
 
 #[cfg(unix)]
 fn run_serve(args: ServeArgs) -> i32 {
-    if args.self_test {
-        return match run_serve_self_test() {
+    match args {
+        ServeArgs::SelfTest => match run_serve_self_test() {
             Ok(()) => {
                 println!("rvisor-gpu-checkpoint serve --self-test: PASS");
                 EXIT_OK
@@ -1257,37 +1200,39 @@ fn run_serve(args: ServeArgs) -> i32 {
                 eprintln!("rvisor-gpu-checkpoint serve --self-test failed: {err}");
                 EXIT_FAILED
             }
-        };
-    }
-
-    let Some(socket_path) = args.socket else {
-        eprintln!("serve requires --socket <path> or --self-test");
-        return EXIT_USAGE;
-    };
-
-    let result = if args.scripted {
-        let mut callee = ScriptedCallee::new(args.timeout_pid, args.exit_on_op, args.record_file);
-        serve_socket(&socket_path, args.once, &mut callee)
-    } else {
-        let mut lib = match LibcudaCheckpoint::open() {
-            Ok(lib) => lib,
-            Err(err) => {
-                eprintln!("failed to open libcuda.so.1: {err}");
-                return if is_not_supported_err(&err) {
-                    EXIT_NOT_SUPPORTED
-                } else {
-                    EXIT_FAILED
+        },
+        ServeArgs::Socket {
+            socket,
+            scripted,
+            once,
+            timeout_pid,
+            exit_on_op,
+            record_file,
+        } => {
+            let result = if scripted {
+                let mut callee = ScriptedCallee::new(timeout_pid, exit_on_op, record_file);
+                serve_socket(&socket, once, &mut callee)
+            } else {
+                let mut lib = match LibcudaCheckpoint::open() {
+                    Ok(lib) => lib,
+                    Err(err) => {
+                        eprintln!("failed to open libcuda.so.1: {err}");
+                        return if is_not_supported_err(&err) {
+                            EXIT_NOT_SUPPORTED
+                        } else {
+                            EXIT_FAILED
+                        };
+                    }
                 };
+                serve_socket(&socket, once, &mut lib)
+            };
+            match result {
+                Ok(()) => EXIT_OK,
+                Err(err) => {
+                    eprintln!("rvisor-gpu-checkpoint serve error: {err}");
+                    EXIT_FAILED
+                }
             }
-        };
-        serve_socket(&socket_path, args.once, &mut lib)
-    };
-
-    match result {
-        Ok(()) => EXIT_OK,
-        Err(err) => {
-            eprintln!("rvisor-gpu-checkpoint serve error: {err}");
-            EXIT_FAILED
         }
     }
 }
@@ -1306,66 +1251,68 @@ fn emit_outcome(outcome: &Outcome) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
-fn run_quiesce_live(timeout_ms: u32, explicit_pids: Vec<i32>) -> Outcome {
+fn open_libcuda(suffix: &str) -> Result<LibcudaCheckpoint, Outcome> {
+    LibcudaCheckpoint::open().map_err(|err| {
+        if is_not_supported_err(&err) {
+            Outcome::new(EXIT_NOT_SUPPORTED, format!("not_supported: {err}{suffix}"))
+        } else {
+            Outcome::new(EXIT_FAILED, format!("failed: open libcuda: {err}{suffix}"))
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_quiesce_live(timeout_ms: u32, explicit_pids: Vec<i32>, keep_signals: bool) -> i32 {
     let interrupted = Arc::new(AtomicBool::new(false));
-    let _guard = match SignalGuard::install(&interrupted) {
+    let mut guard = match SignalGuard::install(&interrupted) {
         Ok(g) => g,
         Err(err) => {
-            return Outcome::new(
+            return emit_outcome(&Outcome::new(
                 EXIT_FAILED,
                 format!("failed: install signal handler: {err}"),
-            );
+            ));
         }
     };
-
-    let proc_root = Path::new("/proc");
-    let has_explicit = !explicit_pids.is_empty();
-    let candidates = if has_explicit {
-        explicit_pids
-    } else {
-        discover_nvidia_pids(proc_root, std::process::id() as i32, false)
-    };
-    if candidates.is_empty() {
-        return Outcome::new(EXIT_OK, "ok: quiesce 0 processes");
+    if keep_signals {
+        guard.keep_until_exit();
     }
-
-    if interrupted.load(Ordering::Acquire) {
-        return Outcome::new(EXIT_FAILED, "failed: interrupted by signal; locked 0");
-    }
-
-    let mut lib = match LibcudaCheckpoint::open() {
-        Ok(lib) => lib,
-        Err(err) if is_not_supported_err(&err) => {
-            return Outcome::new(
-                EXIT_NOT_SUPPORTED,
-                format!("not_supported: {err}; locked 0"),
-            );
+    let outcome = (|| {
+        let proc_root = Path::new("/proc");
+        let has_explicit = !explicit_pids.is_empty();
+        let candidates = if has_explicit {
+            explicit_pids
+        } else {
+            discover_nvidia_pids(proc_root, std::process::id() as i32, false)
+        };
+        if candidates.is_empty() {
+            return Outcome::new(EXIT_OK, "ok: quiesce 0 processes");
         }
-        Err(err) => {
-            return Outcome::new(
-                EXIT_FAILED,
-                format!("failed: open libcuda: {err}; locked 0"),
-            );
+        if interrupted.load(Ordering::Acquire) {
+            return Outcome::new(EXIT_FAILED, "failed: interrupted by signal; locked 0");
         }
-    };
-
-    quiesce_with(
-        &candidates,
-        has_explicit,
-        timeout_ms,
-        &mut lib,
-        |pid| fs::read_to_string(proc_root.join(pid.to_string()).join("maps")),
-        |pid| proc_root.join(pid.to_string()).exists(),
-        &interrupted,
-    )
+        let mut lib = match open_libcuda("; locked 0") {
+            Ok(lib) => lib,
+            Err(outcome) => return outcome,
+        };
+        quiesce_with(
+            &candidates,
+            has_explicit,
+            timeout_ms,
+            &mut lib,
+            |pid| fs::read_to_string(proc_root.join(pid.to_string()).join("maps")),
+            |pid| proc_root.join(pid.to_string()).exists(),
+            &interrupted,
+        )
+    })();
+    emit_outcome(&outcome)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_quiesce_live(_timeout_ms: u32, _explicit_pids: Vec<i32>) -> Outcome {
-    Outcome::new(
+fn run_quiesce_live(_timeout_ms: u32, _explicit_pids: Vec<i32>, _keep_signals: bool) -> i32 {
+    emit_outcome(&Outcome::new(
         EXIT_NOT_SUPPORTED,
         "not_supported: rvisor-gpu-checkpoint quiesce requires Linux",
-    )
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1380,17 +1327,10 @@ fn run_resume_live(uuid_pairs: Vec<([u8; 16], [u8; 16])>, explicit_pids: Vec<i32
     if candidates.is_empty() {
         return Outcome::new(EXIT_OK, "ok: resume 0 processes");
     }
-
-    let mut lib = match LibcudaCheckpoint::open() {
+    let mut lib = match open_libcuda("") {
         Ok(lib) => lib,
-        Err(err) if is_not_supported_err(&err) => {
-            return Outcome::new(EXIT_NOT_SUPPORTED, format!("not_supported: {err}"));
-        }
-        Err(err) => {
-            return Outcome::new(EXIT_FAILED, format!("failed: open libcuda: {err}"));
-        }
+        Err(outcome) => return outcome,
     };
-
     resume_with(&candidates, has_explicit, &uuid_pairs, &mut lib, |pid| {
         proc_root.join(pid.to_string()).exists()
     })
@@ -1404,10 +1344,31 @@ fn run_resume_live(_uuid_pairs: Vec<([u8; 16], [u8; 16])>, _explicit_pids: Vec<i
     )
 }
 
-pub fn run_cli<I, S>(args: I) -> i32
+fn run_catching_panics<F, E>(f: F, on_panic: E) -> i32
+where
+    F: FnOnce() -> i32 + UnwindSafe,
+    E: FnOnce(&Outcome) -> i32,
+{
+    match panic::catch_unwind(f) {
+        Ok(code) => code,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected panic");
+            on_panic(&Outcome::new(
+                EXIT_FAILED,
+                format!("failed: internal panic: {msg}"),
+            ))
+        }
+    }
+}
+
+fn run_cli_inner<I, S>(args: I, keep_signals: bool) -> i32
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
     match parse_args(args) {
         Ok(Command::Help) => {
@@ -1415,7 +1376,7 @@ where
             EXIT_OK
         }
         Ok(Command::Quiesce { timeout_ms, pids }) => {
-            emit_outcome(&run_quiesce_live(timeout_ms, pids))
+            run_quiesce_live(timeout_ms, pids, keep_signals)
         }
         Ok(Command::Resume { uuid_pairs, pids }) => {
             emit_outcome(&run_resume_live(uuid_pairs, pids))
@@ -1425,11 +1386,68 @@ where
     }
 }
 
+pub fn run_cli<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_cli_inner(args, false)
+}
+
+pub fn run_main<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    panic::set_hook(Box::new(|_| {}));
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    run_catching_panics(|| run_cli_inner(args, true), emit_outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint_caller::MAX_UUID_PAIRS;
     use crate::cuda_checkpoint::CUDA_ERROR_UNKNOWN;
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Default)]
+    pub(super) struct TestHooks {
+        pub record_ops: bool,
+        pub ops: Vec<(CheckpointOp, i32)>,
+        pub get_state_errors: BTreeMap<i32, CudaCheckpointError>,
+        pub lock_errors: BTreeMap<i32, CudaCheckpointError>,
+        pub checkpoint_errors: BTreeMap<i32, CudaCheckpointError>,
+        pub restore_errors: BTreeMap<i32, CudaCheckpointError>,
+        pub unlock_errors: BTreeMap<i32, CudaCheckpointError>,
+        pub interrupt_on: Option<(CheckpointOp, i32, Arc<AtomicBool>)>,
+    }
+
+    impl TestHooks {
+        pub(super) fn on_op(&mut self, op: CheckpointOp, pid: i32) {
+            if self.record_ops {
+                self.ops.push((op, pid));
+            }
+            if let Some((target_op, target_pid, flag)) = &self.interrupt_on
+                && *target_op == op
+                && *target_pid == pid
+            {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl ScriptedCallee {
+        fn for_test(timeout_pid: Option<i32>) -> Self {
+            let mut s = Self::new(timeout_pid, None, None);
+            s.record_remaps = true;
+            s.hooks.record_ops = true;
+            s
+        }
+    }
 
     const PLAIN_MAPS: &str = "\
 200400000-200600000 rw-s 00000000 00:07 567                              /dev/nvidia0
@@ -1449,8 +1467,10 @@ mod tests {
 
     fn assert_bounded_single_line(line: &str) {
         assert!(!line.is_empty());
-        assert!(!line.contains('\n'), "line contained newline: {line:?}");
-        assert!(!line.contains('\r'), "line contained CR: {line:?}");
+        assert!(
+            !line.chars().any(char::is_control),
+            "line contained control character: {line:?}"
+        );
         assert!(
             line.len() < MAX_STDOUT_LINE_BYTES,
             "line + LF length {} exceeds {MAX_STDOUT_LINE_BYTES}: {line:?}",
@@ -1535,7 +1555,7 @@ mod tests {
 
     #[test]
     fn quiesce_zero_processes_and_non_cuda_discovery_exit_ok() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         let flag = AtomicBool::new(false);
         let out = quiesce_with(
             &[],
@@ -1548,9 +1568,9 @@ mod tests {
         );
         assert_eq!(out.exit_code, EXIT_OK);
         assert_bounded_single_line(&out.line);
-        assert!(callee.ops.is_empty());
+        assert!(callee.hooks.ops.is_empty());
 
-        callee.get_state_errors.insert(
+        callee.hooks.get_state_errors.insert(
             50,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_NOT_INITIALIZED,
@@ -1568,12 +1588,12 @@ mod tests {
         );
         assert_eq!(out2.exit_code, EXIT_OK);
         assert_bounded_single_line(&out2.line);
-        assert_eq!(callee.ops, vec![(CheckpointOp::GetState, 50)]);
+        assert_eq!(callee.hooks.ops, vec![(CheckpointOp::GetState, 50)]);
     }
 
     #[test]
     fn quiesce_succeeds_in_stable_order_and_resume_restores_and_unlocks() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         let flag = AtomicBool::new(false);
 
         let q = quiesce_with(
@@ -1588,7 +1608,7 @@ mod tests {
         assert_eq!(q.exit_code, EXIT_OK);
         assert_bounded_single_line(&q.line);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1605,13 +1625,13 @@ mod tests {
             assert_eq!(callee.current_state(pid), CuCheckpointState::Checkpointed);
         }
 
-        callee.ops.clear();
+        callee.hooks.ops.clear();
         let pair = ([0x11u8; 16], [0x22u8; 16]);
         let r = resume_with(&[300, 100, 200], true, &[pair], &mut callee, |_| true);
         assert_eq!(r.exit_code, EXIT_OK);
         assert_bounded_single_line(&r.line);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1633,7 +1653,7 @@ mod tests {
 
     #[test]
     fn quiesce_managed_memory_refuses_not_supported_with_zero_locks() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         let flag = AtomicBool::new(false);
         let out = quiesce_with(
             &[100, 200, 300],
@@ -1651,10 +1671,21 @@ mod tests {
             &flag,
         );
         assert_eq!(out.exit_code, EXIT_NOT_SUPPORTED);
+        assert!(
+            out.line.contains("cannot rule out managed memory"),
+            "line: {}",
+            out.line
+        );
         assert_bounded_single_line(&out.line);
-        assert!(!callee.ops.iter().any(|(op, _)| *op == CheckpointOp::Lock));
+        assert!(
+            !callee
+                .hooks
+                .ops
+                .iter()
+                .any(|(op, _)| *op == CheckpointOp::Lock)
+        );
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1662,7 +1693,7 @@ mod tests {
             ]
         );
 
-        callee.ops.clear();
+        callee.hooks.ops.clear();
         let unreadable = quiesce_with(
             &[100, 200],
             true,
@@ -1680,12 +1711,144 @@ mod tests {
         );
         assert_eq!(unreadable.exit_code, EXIT_NOT_SUPPORTED);
         assert_bounded_single_line(&unreadable.line);
-        assert!(!callee.ops.iter().any(|(op, _)| *op == CheckpointOp::Lock));
+        assert!(
+            !callee
+                .hooks
+                .ops
+                .iter()
+                .any(|(op, _)| *op == CheckpointOp::Lock)
+        );
+    }
+
+    #[test]
+    fn quiesce_post_lock_maps_check_catches_late_managed_memory_and_unlocks() {
+        let mut callee = ScriptedCallee::for_test(None);
+        let flag = AtomicBool::new(false);
+        let mut reads: BTreeMap<i32, usize> = BTreeMap::new();
+        let out = quiesce_with(
+            &[100, 200],
+            true,
+            5000,
+            &mut callee,
+            |pid| {
+                let n = reads.entry(pid).or_insert(0);
+                *n += 1;
+                if pid == 200 && *n >= 2 {
+                    Ok(MANAGED_MAPS.into())
+                } else {
+                    Ok(PLAIN_MAPS.into())
+                }
+            },
+            |_| true,
+            &flag,
+        );
+        assert_eq!(out.exit_code, EXIT_NOT_SUPPORTED);
+        assert!(
+            out.line.contains("cannot rule out managed memory"),
+            "line: {}",
+            out.line
+        );
+        assert_bounded_single_line(&out.line);
+        assert!(
+            !callee
+                .hooks
+                .ops
+                .iter()
+                .any(|(op, _)| *op == CheckpointOp::Checkpoint)
+        );
+        assert_eq!(
+            callee.hooks.ops,
+            vec![
+                (CheckpointOp::GetState, 100),
+                (CheckpointOp::GetState, 200),
+                (CheckpointOp::Lock, 100),
+                (CheckpointOp::Lock, 200),
+                (CheckpointOp::Unlock, 200),
+                (CheckpointOp::Unlock, 100),
+            ]
+        );
+        assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+        assert_eq!(callee.current_state(200), CuCheckpointState::Running);
+    }
+
+    #[test]
+    fn quiesce_vanished_process_between_state_and_maps_discovery_vs_explicit() {
+        let flag = AtomicBool::new(false);
+
+        let mut disc = ScriptedCallee::for_test(None);
+        let out_disc = quiesce_with(
+            &[100, 200],
+            false,
+            5000,
+            &mut disc,
+            |pid| {
+                if pid == 100 {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "no such process"))
+                } else {
+                    Ok(PLAIN_MAPS.into())
+                }
+            },
+            |pid| pid != 100,
+            &flag,
+        );
+        assert_eq!(out_disc.exit_code, EXIT_OK);
+        assert_bounded_single_line(&out_disc.line);
+        assert_eq!(disc.current_state(100), CuCheckpointState::Running);
+        assert_eq!(disc.current_state(200), CuCheckpointState::Checkpointed);
+        assert_eq!(
+            disc.hooks.ops,
+            vec![
+                (CheckpointOp::GetState, 100),
+                (CheckpointOp::GetState, 200),
+                (CheckpointOp::Lock, 200),
+                (CheckpointOp::Checkpoint, 200),
+            ]
+        );
+
+        let mut disc_all = ScriptedCallee::for_test(None);
+        let out_empty = quiesce_with(
+            &[100],
+            false,
+            5000,
+            &mut disc_all,
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "no such process")),
+            |_| false,
+            &flag,
+        );
+        assert_eq!(out_empty.exit_code, EXIT_OK);
+        assert_eq!(out_empty.line, "ok: quiesce 0 processes");
+        assert_eq!(disc_all.hooks.ops, vec![(CheckpointOp::GetState, 100)]);
+
+        let mut explicit = ScriptedCallee::for_test(None);
+        let out_explicit = quiesce_with(
+            &[100, 200],
+            true,
+            5000,
+            &mut explicit,
+            |pid| {
+                if pid == 200 {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "no such process"))
+                } else {
+                    Ok(PLAIN_MAPS.into())
+                }
+            },
+            |pid| pid != 200,
+            &flag,
+        );
+        assert_eq!(out_explicit.exit_code, EXIT_FAILED);
+        assert_bounded_single_line(&out_explicit.line);
+        assert!(
+            !explicit
+                .hooks
+                .ops
+                .iter()
+                .any(|(op, _)| *op == CheckpointOp::Lock)
+        );
     }
 
     #[test]
     fn quiesce_undo_when_second_of_three_fails_at_lock() {
-        let mut callee = ScriptedCallee::new(Some(200), None, None);
+        let mut callee = ScriptedCallee::for_test(Some(200));
         let flag = AtomicBool::new(false);
         let out = quiesce_with(
             &[100, 200, 300],
@@ -1699,7 +1862,7 @@ mod tests {
         assert_eq!(out.exit_code, EXIT_LOCK_TIMEOUT);
         assert_bounded_single_line(&out.line);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1713,8 +1876,8 @@ mod tests {
             assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
         }
 
-        let mut callee2 = ScriptedCallee::new(None, None, None);
-        callee2.lock_errors.insert(
+        let mut callee2 = ScriptedCallee::for_test(None);
+        callee2.hooks.lock_errors.insert(
             200,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_UNKNOWN,
@@ -1739,8 +1902,8 @@ mod tests {
 
     #[test]
     fn quiesce_undo_order_and_completeness_when_second_of_three_fails_at_checkpoint() {
-        let mut callee = ScriptedCallee::new(None, None, None);
-        callee.checkpoint_errors.insert(
+        let mut callee = ScriptedCallee::for_test(None);
+        callee.hooks.checkpoint_errors.insert(
             200,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_UNKNOWN,
@@ -1760,7 +1923,7 @@ mod tests {
         assert_eq!(out.exit_code, EXIT_FAILED);
         assert_bounded_single_line(&out.line);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1782,12 +1945,59 @@ mod tests {
     }
 
     #[test]
+    fn quiesce_undo_restores_in_reverse_order_when_third_of_three_fails_at_checkpoint() {
+        let mut callee = ScriptedCallee::for_test(None);
+        callee.hooks.checkpoint_errors.insert(
+            300,
+            CudaCheckpointError::DriverError {
+                code: CUDA_ERROR_UNKNOWN,
+                op: "cuCheckpointProcessCheckpoint",
+            },
+        );
+        let flag = AtomicBool::new(false);
+        let out = quiesce_with(
+            &[100, 200, 300],
+            true,
+            1000,
+            &mut callee,
+            |_| Ok(PLAIN_MAPS.into()),
+            |_| true,
+            &flag,
+        );
+        assert_eq!(out.exit_code, EXIT_FAILED);
+        assert_bounded_single_line(&out.line);
+        assert_eq!(
+            callee.hooks.ops,
+            vec![
+                (CheckpointOp::GetState, 100),
+                (CheckpointOp::GetState, 200),
+                (CheckpointOp::GetState, 300),
+                (CheckpointOp::Lock, 100),
+                (CheckpointOp::Lock, 200),
+                (CheckpointOp::Lock, 300),
+                (CheckpointOp::Checkpoint, 100),
+                (CheckpointOp::Checkpoint, 200),
+                (CheckpointOp::Checkpoint, 300),
+                (CheckpointOp::Restore, 200),
+                (CheckpointOp::Restore, 100),
+                (CheckpointOp::Unlock, 300),
+                (CheckpointOp::Unlock, 200),
+                (CheckpointOp::Unlock, 100),
+            ]
+        );
+        for pid in [100, 200, 300] {
+            assert_eq!(callee.current_state(pid), CuCheckpointState::Running);
+        }
+    }
+
+    #[test]
     fn quiesce_undo_failure_tries_remaining_processes_and_escalates_exit_code() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         callee
+            .hooks
             .checkpoint_errors
             .insert(200, CudaCheckpointError::NotSupported);
-        callee.unlock_errors.insert(
+        callee.hooks.unlock_errors.insert(
             300,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_UNKNOWN,
@@ -1811,11 +2021,12 @@ mod tests {
         assert_eq!(callee.current_state(200), CuCheckpointState::Running);
         assert_eq!(callee.current_state(300), CuCheckpointState::Locked);
 
-        let mut callee2 = ScriptedCallee::new(None, None, None);
+        let mut callee2 = ScriptedCallee::for_test(None);
         callee2
+            .hooks
             .checkpoint_errors
             .insert(200, CudaCheckpointError::NotSupported);
-        callee2.restore_errors.insert(
+        callee2.hooks.restore_errors.insert(
             100,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_UNKNOWN,
@@ -1841,8 +2052,8 @@ mod tests {
     #[test]
     fn quiesce_signal_interrupt_undoes_and_exits_failed() {
         let flag = Arc::new(AtomicBool::new(false));
-        let mut callee = ScriptedCallee::new(None, None, None);
-        callee.interrupt_on = Some((CheckpointOp::Checkpoint, 100, Arc::clone(&flag)));
+        let mut callee = ScriptedCallee::for_test(None);
+        callee.hooks.interrupt_on = Some((CheckpointOp::Checkpoint, 100, Arc::clone(&flag)));
 
         let out = quiesce_with(
             &[100, 200],
@@ -1859,7 +2070,7 @@ mod tests {
         assert_eq!(callee.current_state(100), CuCheckpointState::Running);
         assert_eq!(callee.current_state(200), CuCheckpointState::Running);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1877,7 +2088,7 @@ mod tests {
     fn quiesce_covers_unexpected_state_and_api_not_supported() {
         let flag = AtomicBool::new(false);
 
-        let mut locked = ScriptedCallee::new(None, None, None);
+        let mut locked = ScriptedCallee::for_test(None);
         locked.states.insert(100, CuCheckpointState::Locked);
         let out_locked = quiesce_with(
             &[100],
@@ -1890,10 +2101,16 @@ mod tests {
         );
         assert_eq!(out_locked.exit_code, EXIT_FAILED);
         assert_bounded_single_line(&out_locked.line);
-        assert!(!locked.ops.iter().any(|(op, _)| *op == CheckpointOp::Lock));
+        assert!(
+            !locked
+                .hooks
+                .ops
+                .iter()
+                .any(|(op, _)| *op == CheckpointOp::Lock)
+        );
 
-        let mut ns = ScriptedCallee::new(None, None, None);
-        ns.get_state_errors.insert(
+        let mut ns = ScriptedCallee::for_test(None);
+        ns.hooks.get_state_errors.insert(
             100,
             CudaCheckpointError::LibraryUnavailable("no libcuda".into()),
         );
@@ -1909,8 +2126,9 @@ mod tests {
         assert_eq!(out_ns.exit_code, EXIT_NOT_SUPPORTED);
         assert_bounded_single_line(&out_ns.line);
 
-        let mut ckpt_ns = ScriptedCallee::new(None, None, None);
+        let mut ckpt_ns = ScriptedCallee::for_test(None);
         ckpt_ns
+            .hooks
             .checkpoint_errors
             .insert(200, CudaCheckpointError::NotSupported);
         let out_ckpt_ns = quiesce_with(
@@ -1930,7 +2148,7 @@ mod tests {
 
     #[test]
     fn resume_restores_only_checkpointed_and_unlocks_locked_and_skips_running() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         callee.states.insert(100, CuCheckpointState::Checkpointed);
         callee.states.insert(200, CuCheckpointState::Locked);
         callee.states.insert(300, CuCheckpointState::Running);
@@ -1939,7 +2157,7 @@ mod tests {
         assert_eq!(out.exit_code, EXIT_OK);
         assert_bounded_single_line(&out.line);
         assert_eq!(
-            callee.ops,
+            callee.hooks.ops,
             vec![
                 (CheckpointOp::GetState, 100),
                 (CheckpointOp::GetState, 200),
@@ -1956,7 +2174,7 @@ mod tests {
 
     #[test]
     fn resume_covers_zero_failed_and_not_supported_exit_codes() {
-        let mut callee = ScriptedCallee::new(None, None, None);
+        let mut callee = ScriptedCallee::for_test(None);
         assert_eq!(
             resume_with(&[], false, &[], &mut callee, |_| true).exit_code,
             EXIT_OK
@@ -1964,7 +2182,7 @@ mod tests {
 
         callee.states.insert(100, CuCheckpointState::Checkpointed);
         callee.states.insert(200, CuCheckpointState::Locked);
-        callee.restore_errors.insert(
+        callee.hooks.restore_errors.insert(
             100,
             CudaCheckpointError::DriverError {
                 code: CUDA_ERROR_UNKNOWN,
@@ -1976,8 +2194,9 @@ mod tests {
         assert_bounded_single_line(&failed.line);
         assert_eq!(callee.current_state(200), CuCheckpointState::Running);
 
-        let mut ns = ScriptedCallee::new(None, None, None);
-        ns.get_state_errors
+        let mut ns = ScriptedCallee::for_test(None);
+        ns.hooks
+            .get_state_errors
             .insert(100, CudaCheckpointError::NotSupported);
         let out_ns = resume_with(&[100], true, &[], &mut ns, |_| true);
         assert_eq!(out_ns.exit_code, EXIT_NOT_SUPPORTED);
@@ -2106,11 +2325,11 @@ mod tests {
     }
 
     #[test]
-    fn stdout_line_is_single_line_within_bound() {
-        let multiline = "line1\nline2\r\nline3";
-        let formatted = format_bounded_line(multiline);
+    fn stdout_line_strips_all_control_characters_and_bounds_length() {
+        let dirty = "line1\nline2\r\n\x1b[31m\x07\x08\t\x7f\u{0085}end";
+        let formatted = format_bounded_line(dirty);
         assert_bounded_single_line(&formatted);
-        assert_eq!(formatted, "line1 line2  line3");
+        assert_eq!(formatted, "line1 line2   [31m     end");
 
         let huge = "é".repeat(500);
         let truncated = format_bounded_line(&huge);
@@ -2118,12 +2337,75 @@ mod tests {
         assert!(truncated.ends_with("..."));
     }
 
+    #[test]
+    fn panic_boundary_emits_bounded_single_line_and_exits_failed() {
+        let mut out_str = None;
+        let code1 = run_catching_panics(
+            || panic!("boom\nline2\x1b[31m"),
+            |o| {
+                out_str = Some(o.clone());
+                o.exit_code
+            },
+        );
+        assert_eq!(code1, EXIT_FAILED);
+        let o1 = out_str.unwrap();
+        assert_bounded_single_line(&o1.line);
+        assert!(o1.line.starts_with("failed: internal panic: "));
+        assert!(o1.line.contains("boom line2"));
+
+        let mut out_fmt = None;
+        let code2 = run_catching_panics(
+            || panic!("code={}", 99),
+            |o| {
+                out_fmt = Some(o.clone());
+                o.exit_code
+            },
+        );
+        assert_eq!(code2, EXIT_FAILED);
+        assert_bounded_single_line(&out_fmt.unwrap().line);
+
+        let mut out_any = None;
+        let code3 = run_catching_panics(
+            || panic::panic_any(42usize),
+            |o| {
+                out_any = Some(o.clone());
+                o.exit_code
+            },
+        );
+        assert_eq!(code3, EXIT_FAILED);
+        assert_bounded_single_line(&out_any.unwrap().line);
+    }
+
+    #[test]
+    fn scripted_callee_serve_mode_does_not_accumulate_history() {
+        let mut callee = ScriptedCallee::new(None, None, None);
+        callee.get_state(77).unwrap();
+        callee.lock(77, 1000).unwrap();
+        callee.checkpoint(77).unwrap();
+        callee.restore(77, &[([1u8; 16], [2u8; 16])]).unwrap();
+        callee.unlock(77).unwrap();
+        assert!(callee.hooks.ops.is_empty());
+        assert!(callee.recorded_remaps.is_empty());
+        assert!(callee.states.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn proc_discovery_and_serve_self_test() {
         use std::os::unix::fs::symlink;
 
-        let dir = TempDir::new().unwrap();
+        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = TestDir(
+            std::env::temp_dir().join(format!("rvisor-gpu-ckpt-proc-{}-{seq}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
         let proc = &dir.0;
 
         fs::create_dir_all(proc.join("10/fd")).unwrap();
