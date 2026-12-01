@@ -3286,6 +3286,34 @@ impl<P: Platform> MmManager<P> {
             .sum())
     }
 
+    /// Total bytes of all VMAs in `as_handle`: Linux `mm->total_vm << PAGE_SHIFT`,
+    /// what `RLIMIT_AS` limits.
+    pub fn total_vm(&self, as_handle: Handle<AddressSpace>) -> Result<u64, MmError> {
+        Ok(self.list_vmas(as_handle)?.iter().map(|v| v.len()).sum())
+    }
+
+    /// Bytes currently mapped inside `[start, end)` (used for `MAP_FIXED`
+    /// replacement accounting under `RLIMIT_AS`).
+    pub fn mapped_bytes_in_range(
+        &self,
+        as_handle: Handle<AddressSpace>,
+        start: u64,
+        end: u64,
+    ) -> Result<u64, MmError> {
+        if start >= end {
+            return Ok(0);
+        }
+        Ok(self
+            .list_vmas(as_handle)?
+            .iter()
+            .map(|v| {
+                let lo = v.start.max(start);
+                let hi = v.end.min(end);
+                hi.saturating_sub(lo)
+            })
+            .sum())
+    }
+
     /// Look up the VMA covering `addr`, if any.
     pub fn lookup_vma(
         &self,
