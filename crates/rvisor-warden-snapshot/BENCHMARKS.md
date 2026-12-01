@@ -924,3 +924,78 @@ StrideGap | max_gap  | RangeGETs |    Fetched |  S3 GETs |    LocalDirStore |   
 128 KiB   | 256 KiB  |        33 |  28.88 MiB |       33 |          4.41 ms |        247.63 ms |                —
 EXIT=0
 ```
+## Full durable checkpoint on a live Python sandbox
+
+**Interim.** The two wardens are release builds of two commits, and the local stack, the image seeding and the swap of the warden binary between runs were done by hand with an uncommitted script. The driver and its summarizer are committed; a one-command run from a clean checkout is not. Under the root benchmark rules this comparison is a claim the change may merge on, not a settled decision.
+
+Measured the source job cgroup on Linux 7.0.0-1014-aws, Ubuntu 24.04.5 LTS x86-64, 64 vCPUs on one Intel Xeon Platinum 8488C, 247 GiB RAM, ext4 local blob storage. Both wardens used Rust 1.100.0 in the release profile; the host Python was 3.12.3. RAM and the Python version were read from the host the day after the run, and other load on the host during the run was not recorded. A dedicated local control plane, worker and Python SDK client ran on the same host. The guest image was `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`, seeded in this stack as `ubuntu`. The guest allocated the specified bytes of random data and waited on stdin. Each row used a freshly created sandbox. Each round ran the base binary and then the changed binary, with 0, 32 and 96 MiB on each, for three rounds. All 18 source-termination and restore SHA-256 challenges passed.
+
+What was run, on the worker host with the SDK environment of the local stack loaded:
+
+```sh
+# once at each commit (730803d6, then 32a942a8), keeping each binary
+cargo build --release -p rvisor-warden
+# the stack, started once
+rvisor local up --mode real --worker real --shell
+for round in 1 2 3; do
+  for rev in 730803d6 32a942a8; do
+    # by hand: point the stack's rvisor-warden at that commit's release binary
+    PYTHONPATH=python/src python3 python/benchmarks/checkpoint_residency.py \
+        --image ubuntu --cgroup-root "$WORKER_CGROUP_ROOT" --repeat 1 \
+        --label "$rev-r$round" --samples "ab-$rev-samples.jsonl" >> "ab-$rev.jsonl"
+  done
+done
+PYTHONPATH=python/src python3 python/benchmarks/checkpoint_residency.py \
+    --summarize ab-730803d6.jsonl ab-32a942a8.jsonl
+```
+
+The benchmark reads the source cgroup's kernel `memory.peak` at checkpoint return (`peak_MiB`). In all 18 trials it exceeded the value observed before the call (`peak_before_MiB`). RSS high-water is `VmHWM` of the main warden at return. CPU is the source job cgroup's CPU time during the API call. Wall time includes the local SDK, control plane and worker. Post-checkpoint cgroup memory was sampled 250 ms after return. The guest controls allocation size with `os.urandom`; Python and kernel pages are additional.
+
+Median of three runs per cell, with the range in brackets:
+
+| Guest payload MiB | Warden | Ready MiB | Peak MiB | After 250 ms MiB | RSS HWM MiB | Checkpoint ms | Source CPU ms |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 0 | `730803d6` | 23.7 [23.3..23.8] | 37.7 [37.2..38.0] | 30.0 [29.8..30.1] | 39.5 [39.4..39.6] | 38.3 [35.4..39.7] | 20.7 [20.4..20.8] |
+| 0 | `32a942a8` | 23.8 [23.1..23.8] | 31.0 [30.8..31.4] | 30.0 [29.8..30.3] | 31.1 [31.0..31.2] | 31.5 [28.1..34.5] | 15.8 [15.6..18.0] |
+| 32 | `730803d6` | 55.8 [55.8..55.8] | 168.5 [168.2..168.5] | 97.3 [97.0..97.3] | 138.5 [138.4..138.7] | 100.3 [91.6..102.8] | 84.3 [83.3..84.6] |
+| 32 | `32a942a8` | 56.0 [55.4..56.3] | 106.3 [106.0..106.8] | 96.7 [96.4..97.3] | 72.6 [72.5..72.8] | 66.3 [66.1..81.6] | 49.6 [48.3..51.2] |
+| 96 | `730803d6` | 120.3 [120.0..120.5] | 432.5 [432.2..432.7] | 291.0 [290.9..335.0] | 336.2 [335.0..336.3] | 264.1 [261.2..267.0] | 209.5 [209.2..210.4] |
+| 96 | `32a942a8` | 120.5 [119.7..120.5] | 240.9 [240.9..241.7] | 230.0 [230.0..230.7] | 141.6 [141.6..141.9] | 169.5 [149.5..189.1] | 103.8 [103.3..111.1] |
+
+At 96 MiB the bounded packer saves 191.6 MiB of source cgroup peak (44%) and 194.6 MiB of main-warden RSS high-water (58%). Median checkpoint latency falls from 264.1 to 169.5 ms, and source CPU falls from 209.5 to 103.8 ms. For peak, RSS high-water, wall time and CPU the three-run ranges of the two binaries do not overlap at any payload size. The previous commit first allocated a separate Vec for each live page and then copied the bytes into a list of all contiguous runs. The bounded packer indexes the frozen pages and flushes a single contiguous chunk at the configured cap, 8 MiB by default. Per-page sorting and lineage metadata still grow with the populated page count.
+
+On all three optimized 96 MiB trials, 250 ms after the checkpoint returned, memory.stat accounted for 111.5 MiB of shared memory and 101.1 MiB of filesystem cache (`after_file_MiB - after_shmem_MiB`). The median anonymous usage was 10.0 MiB. The cgroup also charges kernel memory. Kernel accounting updates are asynchronous, so a sampled breakdown can lag memory.current. This experiment covers one quiescent source, durable full capture and a local filesystem. It does not measure dirtying during capture, delta mode, object storage, gVisor, Modal or arm64.
+
+Decided, as an interim choice: full durable checkpoints use the bounded packer with the 8 MiB default cap. To settle it, the comparison needs a committed harness that starts the stack and runs both packers from one command.
+
+Output of the `--summarize` command above over the 18 JSON lines the driver wrote. Values are rounded to 0.1; MiB uses 2²⁰ bytes.
+
+```text
+label guest_MiB verified ready_MiB peak_before_MiB peak_MiB after_MiB after_anon_MiB after_shmem_MiB after_file_MiB warden_HWM_MiB wall_ms cpu_ms
+730803d6-r1 0 True 23.7 23.7 37.7 30.0 5.8 15.5 20.6 39.4 39.7 20.4
+730803d6-r1 32 True 55.8 55.8 168.5 97.3 7.5 47.5 84.6 138.5 91.6 83.3
+730803d6-r1 96 True 120.5 120.5 432.7 335.0 117.3 111.5 212.6 335.0 267.0 209.2
+730803d6-r2 0 True 23.3 23.3 37.2 29.8 5.8 15.5 20.6 39.5 38.3 20.8
+730803d6-r2 32 True 55.8 55.8 168.2 97.0 7.5 47.5 84.6 138.4 100.3 84.6
+730803d6-r2 96 True 120.3 120.3 432.5 291.0 71.0 111.5 212.6 336.3 264.1 209.5
+730803d6-r3 0 True 23.8 23.8 38.0 30.1 5.6 15.5 20.6 39.6 35.4 20.7
+730803d6-r3 32 True 55.8 55.8 168.5 97.3 7.5 47.5 84.6 138.7 102.8 84.3
+730803d6-r3 96 True 120.0 120.0 432.2 290.9 71.0 111.5 212.6 336.2 261.2 210.4
+32a942a8-r1 0 True 23.8 23.8 31.4 30.3 5.2 15.5 20.6 31.2 34.5 15.8
+32a942a8-r1 32 True 55.4 55.4 106.0 96.4 8.1 47.5 84.6 72.6 81.6 49.6
+32a942a8-r1 96 True 120.5 120.8 241.7 230.7 12.7 111.5 212.6 141.9 169.5 103.3
+32a942a8-r2 0 True 23.8 23.8 31.0 29.8 5.2 15.5 20.6 31.1 31.5 15.6
+32a942a8-r2 32 True 56.3 56.3 106.8 97.3 6.7 47.5 84.6 72.5 66.3 48.3
+32a942a8-r2 96 True 120.5 120.5 240.9 230.0 10.0 111.5 212.6 141.6 149.5 103.8
+32a942a8-r3 0 True 23.1 23.5 30.8 30.0 6.3 15.6 19.0 31.0 28.1 18.0
+32a942a8-r3 32 True 56.0 56.0 106.3 96.7 6.8 47.5 84.6 72.8 66.1 51.2
+32a942a8-r3 96 True 119.7 120.0 240.9 230.0 10.0 111.5 212.6 141.6 189.1 111.1
+
+group guest_MiB runs ready_MiB:median[min..max] peak_before_MiB:median[min..max] peak_MiB:median[min..max] after_MiB:median[min..max] after_anon_MiB:median[min..max] after_shmem_MiB:median[min..max] after_file_MiB:median[min..max] warden_HWM_MiB:median[min..max] wall_ms:median[min..max] cpu_ms:median[min..max]
+32a942a8 0 3 23.8[23.1..23.8] 23.8[23.5..23.8] 31.0[30.8..31.4] 30.0[29.8..30.3] 5.2[5.2..6.3] 15.5[15.5..15.6] 20.6[19.0..20.6] 31.1[31.0..31.2] 31.5[28.1..34.5] 15.8[15.6..18.0]
+730803d6 0 3 23.7[23.3..23.8] 23.7[23.3..23.8] 37.7[37.2..38.0] 30.0[29.8..30.1] 5.8[5.6..5.8] 15.5[15.5..15.5] 20.6[20.6..20.6] 39.5[39.4..39.6] 38.3[35.4..39.7] 20.7[20.4..20.8]
+32a942a8 32 3 56.0[55.4..56.3] 56.0[55.4..56.3] 106.3[106.0..106.8] 96.7[96.4..97.3] 6.8[6.7..8.1] 47.5[47.5..47.5] 84.6[84.6..84.6] 72.6[72.5..72.8] 66.3[66.1..81.6] 49.6[48.3..51.2]
+730803d6 32 3 55.8[55.8..55.8] 55.8[55.8..55.8] 168.5[168.2..168.5] 97.3[97.0..97.3] 7.5[7.5..7.5] 47.5[47.5..47.5] 84.6[84.6..84.6] 138.5[138.4..138.7] 100.3[91.6..102.8] 84.3[83.3..84.6]
+32a942a8 96 3 120.5[119.7..120.5] 120.5[120.0..120.8] 240.9[240.9..241.7] 230.0[230.0..230.7] 10.0[10.0..12.7] 111.5[111.5..111.5] 212.6[212.6..212.6] 141.6[141.6..141.9] 169.5[149.5..189.1] 103.8[103.3..111.1]
+730803d6 96 3 120.3[120.0..120.5] 120.3[120.0..120.5] 432.5[432.2..432.7] 291.0[290.9..335.0] 71.0[71.0..117.3] 111.5[111.5..111.5] 212.6[212.6..212.6] 336.2[335.0..336.3] 264.1[261.2..267.0] 209.5[209.2..210.4]
+```
