@@ -18,6 +18,7 @@
 //! - `snapshot` & `fork` (`0o600`, root-only): per-open single-shot transaction files
 //!   (`EBUSY` on second write) with `(tx_gen, sandbox_epoch)` tracking and clone resolution.
 //! - `lifetime` (`0o600`, root-only): read-write sandbox TTL attribute (`<secs>` or `max`).
+//! - `ready` (`0o666`): sticky guest-driven readiness flag (`0\n` until `1` is written, then `1\n`).
 
 pub mod context;
 pub mod events;
@@ -25,6 +26,7 @@ pub mod hold;
 pub mod lifetime;
 pub mod maintenance;
 pub mod meta;
+pub mod ready;
 pub mod signal;
 pub mod snapshot;
 pub mod transaction;
@@ -52,6 +54,7 @@ pub use hold::ActiveHold;
 pub use lifetime::Lifetime;
 pub use maintenance::{ActiveMaintenance, MaintenanceKind};
 pub use meta::{SandboxMeta, format_job_id, format_job_tier};
+pub use ready::GuestReadySink;
 pub use signal::{GuestSignalSink, parse_signal_spec};
 pub use snapshot::{
     GUESTFS_SNAPSHOT_MAGIC, GUESTFS_SNAPSHOT_VERSION, GuestFsOpenFd, GuestFsSnapshotDecodeError,
@@ -127,6 +130,7 @@ pub struct GuestFs {
     meta: Arc<meta::MetaState>,
     tx: Arc<transaction::TxStateStore>,
     lifetime: Arc<lifetime::LifetimeState>,
+    ready: Arc<ready::ReadyState>,
 }
 
 impl GuestFs {
@@ -170,6 +174,7 @@ impl GuestFs {
         });
         let tx = transaction::TxStateStore::new(config.sandbox_epoch, tx_backend);
         let lifetime = lifetime::LifetimeState::new(config.lifetime);
+        let ready = ready::ReadyState::new();
 
         tree.add_file(
             thread,
@@ -222,6 +227,7 @@ impl GuestFs {
             b"/lifetime",
             lifetime::LifetimeAttr::new(Arc::clone(&lifetime)),
         )?;
+        tree.add_file(thread, b"/ready", ready::ReadyAttr::new(Arc::clone(&ready)))?;
 
         Ok(Arc::new(Self {
             tree,
@@ -232,6 +238,7 @@ impl GuestFs {
             meta,
             tx,
             lifetime,
+            ready,
         }))
     }
 
@@ -627,6 +634,7 @@ impl GuestFs {
             open_fds,
             events_open_seen: self.events.export_open_seen(),
             transactions,
+            ready: self.ready.is_ready(),
         }
     }
 
@@ -665,6 +673,7 @@ impl GuestFs {
         self.events
             .restore_state(state.events, &state.events_open_seen, open_id_map);
         self.lifetime.set(state.lifetime);
+        self.ready.restore(state.ready);
 
         let mut resolved_signals = Vec::with_capacity(state.signals.len());
         for sig in &state.signals {
@@ -721,5 +730,22 @@ impl GuestFs {
     /// Update the sandbox lifetime attribute directly from the warden.
     pub fn set_lifetime(&self, lifetime: Lifetime) {
         self.lifetime.set(lifetime);
+    }
+
+    // -----------------------------------------------------------------------
+    // Guest readiness (`/run/rvisor/ready`)
+    // -----------------------------------------------------------------------
+
+    /// Return `true` if the guest has declared readiness via `/run/rvisor/ready`.
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.is_ready()
+    }
+
+    /// Install or clear the [`GuestReadySink`] notified when `/run/rvisor/ready`
+    /// transitions from `0` to `1`. Returns `true` if readiness was already declared; a
+    /// write racing the install can do both, so the caller must tolerate a second wake.
+    pub fn set_ready_sink(&self, sink: Option<Arc<dyn GuestReadySink>>) -> bool {
+        self.ready.set_sink(sink)
     }
 }
