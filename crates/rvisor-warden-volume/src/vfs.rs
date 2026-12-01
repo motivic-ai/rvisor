@@ -1090,12 +1090,7 @@ impl FileOps for VolumeFsRegistry {
         if let Some(open) = open {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Do not record `close` errors in `last_error`:
-            // - Failed publishes leave dirty pages in `SharedVolumeMount::cache`, so a later
-            //   guest close can repair them or `sync_mount()` will retry and report them.
-            // - Failed idle lease releases have no dirty data to lose.
-            // - Any directory batch discarded on revocation is recorded stickily on the mount
-            //   and surfaced by `last_error()` / `take_last_error()`.
+            // A failed close keeps its dirty pages; `sync_mount` reports what is left at exit.
             let _ = open.close_once();
         }
     }
