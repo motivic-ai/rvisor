@@ -48,11 +48,27 @@ use crate::workflows::{
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
-const EXEC_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(15);
+// Covers API overhead around exec: locate_worker wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s,
+// `crates/rvisor-infra-api/src/routes.rs:58`) + worker connect/write (`DEFAULT_WORKER_RPC_TIMEOUT`
+// = 5 s each, `crates/rvisor-infra-api/src/lib.rs:129`) + `worker_read_timeout` margin
+// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s,
+// `crates/rvisor-infra-api/src/exec.rs:20-26`) = 35 s; plus `SNAPSHOT_RPC_TIMEOUT` (45 s,
+// `crates/rvisor-infra-api/src/routes.rs:2092`) = 80 s when `snapshot` is set.
+const EXEC_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(40);
+const EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
 
-fn exec_read_timeout(timeout_ms: Option<u64>) -> Duration {
-    Duration::from_millis(timeout_ms.unwrap_or(rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS))
-        .saturating_add(EXEC_READ_TIMEOUT_MARGIN)
+fn exec_read_timeout(
+    client_request_timeout: Duration,
+    timeout_ms: Option<u64>,
+    snapshot: bool,
+) -> Duration {
+    let mut timeout =
+        Duration::from_millis(timeout_ms.unwrap_or(rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS))
+            .saturating_add(EXEC_READ_TIMEOUT_MARGIN);
+    if snapshot {
+        timeout = timeout.saturating_add(EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN);
+    }
+    timeout.max(client_request_timeout)
 }
 
 /// Resolve the API base URL from an environment lookup function using canonical Issue #4 precedence:
@@ -780,24 +796,26 @@ impl Client {
     /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; non-idempotent, never retried).
     ///
     /// Validates `req.timeout_ms` (`1..=MAX_EXEC_TIMEOUT_MS` when set) before sending and waits
-    /// for the resolved exec timeout (caller value or `DEFAULT_EXEC_TIMEOUT_MS`) plus a 15 s
-    /// read-timeout margin for this call only. Maps `408 exec_timeout` to [`Error::ExecTimeout`],
-    /// sandbox-not-running `409`s to [`Error::SandboxNotRunning`], `413` to [`Error::ExecLimit`],
-    /// `422 exec_failed` to [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`], and
-    /// `501` to [`Error::NotImplemented`].
+    /// at least `resolved_timeout_ms + 40 s` (`+ 60 s` more when `req.snapshot` is true), never
+    /// shortening the client's configured request timeout. Maps `408 exec_timeout` to
+    /// [`Error::ExecTimeout`], sandbox-not-running `409`s to [`Error::SandboxNotRunning`],
+    /// `exec_limit` / `payload_too_large` / `413` to [`Error::ExecLimit`], `422 exec_failed` to
+    /// [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`] (exposing `retry_after_s`),
+    /// and `501` to [`Error::NotImplemented`].
     pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
         let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
-        let read_timeout = exec_read_timeout(req.timeout_ms);
-        let resp = self.http()?.request_with_read_timeout(
+        let http = self.http()?;
+        let read_timeout = exec_read_timeout(http.request_timeout(), req.timeout_ms, req.snapshot);
+        let resp = http.request_with_read_timeout(
             "POST",
             &path,
             &headers,
             Some(payload.as_bytes()),
             read_timeout,
         )?;
-        ensure_success(&path, &resp, &[200])?;
+        ensure_exec_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         ExecResponse::from_json_value(&val)
     }
@@ -1659,11 +1677,30 @@ fn is_sandbox_not_running_code(code: &str) -> bool {
             | "worker_job_not_found"
             | "stale_placement"
             | "not_running"
-            | "stale_term"
     )
 }
 
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
 pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+    ensure_success_with(path, resp, ok_statuses, false)
+}
+
+fn ensure_exec_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+    ensure_success_with(path, resp, ok_statuses, true)
+}
+
+fn ensure_success_with(
+    path: &str,
+    resp: &HttpResponse,
+    ok_statuses: &[u16],
+    is_exec: bool,
+) -> Result<()> {
     if ok_statuses.contains(&resp.status) {
         return Ok(());
     }
@@ -1692,7 +1729,15 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
                     body: raw_body,
                 });
             }
-            "exec_limit" | "payload_too_large" => {
+            "exec_limit" => {
+                return Err(Error::ExecLimit {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "payload_too_large" if is_exec => {
                 return Err(Error::ExecLimit {
                     status: resp.status,
                     code: error_code,
@@ -1711,10 +1756,14 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
                 });
             }
             "exec_busy" => {
+                let retry_after_s = resp
+                    .header("retry-after")
+                    .and_then(|v| parse_ascii_u64(v.trim()));
                 return Err(Error::ExecBusy {
                     status: resp.status,
                     code: error_code,
                     message,
+                    retry_after_s,
                     body: raw_body,
                 });
             }
@@ -1727,7 +1776,7 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
             path: path.to_owned(),
             message,
         }),
-        413 => Err(Error::ExecLimit {
+        413 if is_exec => Err(Error::ExecLimit {
             status: 413,
             code: error_code,
             message,
@@ -1773,7 +1822,7 @@ fn extract_error_fields(
         let kv = parse_kv_lines(body);
         if let Some(err) = kv.get("error") {
             let msg = kv.get("message").cloned().unwrap_or_else(|| err.clone());
-            let timeout_ms = kv.get("timeout_ms").and_then(|v| v.parse::<u64>().ok());
+            let timeout_ms = kv.get("timeout_ms").and_then(|v| parse_ascii_u64(v));
             return (Some(err.clone()), msg, timeout_ms);
         }
     }
@@ -1785,13 +1834,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exec_read_timeout_uses_default_and_adds_15s_margin() {
-        assert_eq!(exec_read_timeout(None), Duration::from_secs(75));
-        assert_eq!(exec_read_timeout(Some(1)), Duration::from_millis(15_001));
-        assert_eq!(exec_read_timeout(Some(5_000)), Duration::from_secs(20));
+    fn exec_read_timeout_respects_margins_snapshot_and_client_timeout() {
+        let short = Duration::from_secs(30);
+        // Without snapshot: resolved + 40 s (client timeout 30 s is smaller).
         assert_eq!(
-            exec_read_timeout(Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS)),
-            Duration::from_secs(3_615)
+            exec_read_timeout(short, None, false),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(1), false),
+            Duration::from_millis(40_001)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(5_000), false),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS), false),
+            Duration::from_secs(3_640)
+        );
+
+        // With snapshot: resolved + 40 s + 60 s = resolved + 100 s.
+        assert_eq!(
+            exec_read_timeout(short, None, true),
+            Duration::from_secs(160)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(1), true),
+            Duration::from_millis(100_001)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(5_000), true),
+            Duration::from_secs(105)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS), true),
+            Duration::from_secs(3_700)
+        );
+
+        // Larger caller-configured client timeout is never shortened.
+        let large = Duration::from_secs(150);
+        assert_eq!(exec_read_timeout(large, None, false), large);
+        assert_eq!(exec_read_timeout(large, Some(5_000), false), large);
+        assert_eq!(exec_read_timeout(large, Some(5_000), true), large);
+        assert_eq!(
+            exec_read_timeout(large, None, true),
+            Duration::from_secs(160)
         );
     }
 }

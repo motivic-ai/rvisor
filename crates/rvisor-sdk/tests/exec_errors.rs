@@ -141,16 +141,40 @@ fn read_request(
     Some((method, target, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn http_reply(status_line: &str, content_type: &str, body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+fn http_reply_with_headers(
+    status_line: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
         body.len()
-    )
-    .into_bytes()
+    );
+    for (k, v) in extra_headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    out.into_bytes()
+}
+
+fn http_reply(status_line: &str, content_type: &str, body: &str) -> Vec<u8> {
+    http_reply_with_headers(status_line, content_type, &[], body)
 }
 
 fn json_reply(status_line: &'static str, body: String) -> ResponseFn {
     Box::new(move |_, _, _| http_reply(status_line, "application/json", &body))
+}
+
+fn json_reply_with_headers(
+    status_line: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    body: String,
+) -> ResponseFn {
+    Box::new(move |_, _, _| {
+        http_reply_with_headers(status_line, "application/json", &headers, &body)
+    })
 }
 
 #[test]
@@ -182,7 +206,6 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
         "worker_job_not_found",
         "stale_placement",
         "not_running",
-        "stale_term",
     ];
     for code in not_running_codes {
         replies.push(json_reply(
@@ -190,16 +213,35 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
             format!(r#"{{"error":"{code}","message":"msg {code}"}}"#),
         ));
     }
-    // 409 unknown/non-state conflicts stay generic HttpStatus
-    for body in [
-        r#"{"error":"conflict","message":"generic"}"#,
-        r#"{"error":"no_console","message":"no console"}"#,
-        r#"{"error":"unknown_conflict","message":"unknown"}"#,
-        r#"{"message":"no code"}"#,
-    ] {
+    // 409 stale_term and exec_request_refused are fencing/replay conflicts, not SandboxNotRunning;
+    // unknown/non-state conflicts also stay generic HttpStatus.
+    let generic_409_bodies = [
+        (
+            r#"{"error":"stale_term","message":"stale leader or lease term"}"#,
+            Some("stale_term"),
+        ),
+        (
+            r#"{"error":"exec_request_refused","message":"duplicate exec request"}"#,
+            Some("exec_request_refused"),
+        ),
+        (
+            r#"{"error":"conflict","message":"generic"}"#,
+            Some("conflict"),
+        ),
+        (
+            r#"{"error":"no_console","message":"no console"}"#,
+            Some("no_console"),
+        ),
+        (
+            r#"{"error":"unknown_conflict","message":"unknown"}"#,
+            Some("unknown_conflict"),
+        ),
+        (r#"{"message":"no code"}"#, None),
+    ];
+    for (body, _) in generic_409_bodies {
         replies.push(json_reply("409 Conflict", body.into()));
     }
-    // 413 output/input limits (by code and by status fallback)
+    // 413 output/input limits on /exec (by code and by status fallback)
     for body in [
         r#"{"error":"exec_limit","message":"output too large"}"#,
         r#"{"error":"payload_too_large","message":"body too large"}"#,
@@ -217,11 +259,35 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
         "500 Internal Server Error",
         r#"{"error":"exec_failed","message":"internal errno"}"#.into(),
     ));
-    // 503 exec_busy -> ExecBusy; other 503s -> generic HttpStatus
-    replies.push(json_reply(
+    // 503 exec_busy with and without Retry-After -> ExecBusy; other 503s -> generic HttpStatus
+    replies.push(json_reply_with_headers(
         "503 Service Unavailable",
+        vec![("Retry-After", "1")],
         r#"{"error":"exec_busy","message":"all slots full"}"#.into(),
     ));
+    replies.push(json_reply_with_headers(
+        "503 Service Unavailable",
+        vec![("Retry-After", "0")],
+        r#"{"error":"exec_busy","message":"retry now"}"#.into(),
+    ));
+    replies.push(json_reply(
+        "503 Service Unavailable",
+        r#"{"error":"exec_busy","message":"no header"}"#.into(),
+    ));
+    for bad_retry_after in [
+        "-1",
+        "+1",
+        "1.5",
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+        "abc",
+        "²",
+    ] {
+        replies.push(json_reply_with_headers(
+            "503 Service Unavailable",
+            vec![("Retry-After", bad_retry_after)],
+            r#"{"error":"exec_busy","message":"bad retry-after"}"#.into(),
+        ));
+    }
     for body in [
         r#"{"error":"worker_unavailable","message":"retry"}"#,
         r#"{"error":"service_unavailable","message":"shutting down"}"#,
@@ -288,14 +354,18 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
         assert_eq!(err.error_code(), Some(code));
     }
 
-    // 409 unknown/other conflicts stay HttpStatus
-    for _ in 0..4 {
+    // 409 stale_term, exec_request_refused, and unknown/other conflicts stay HttpStatus
+    for (_, expected_code) in generic_409_bodies {
         let err = client.exec_sandbox(id, &req).unwrap_err();
-        assert!(!err.is_sandbox_not_running(), "err={err:?}");
+        assert!(
+            !err.is_sandbox_not_running(),
+            "code={expected_code:?} err={err:?}"
+        );
         assert!(matches!(err, Error::HttpStatus { status: 409, .. }));
+        assert_eq!(err.error_code(), expected_code);
     }
 
-    // 413 output/input limits
+    // 413 output/input limits on /exec
     for expected_code in [
         Some("exec_limit"),
         Some("payload_too_large"),
@@ -319,11 +389,32 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
     assert!(!err.is_exec_failed());
     assert!(matches!(err, Error::HttpStatus { status: 500, .. }));
 
-    // 503 exec_busy
+    // 503 exec_busy with Retry-After: 1 (and not retried)
+    let before = server.request_count();
     let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert_eq!(server.request_count(), before + 1);
     assert!(err.is_exec_busy());
     assert_eq!(err.status_code(), Some(503));
     assert_eq!(err.error_code(), Some("exec_busy"));
+    assert_eq!(err.retry_after_s(), Some(1));
+    assert!(err.to_string().contains("retry_after_s=1"));
+
+    // 503 exec_busy with Retry-After: 0
+    let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert!(err.is_exec_busy());
+    assert_eq!(err.retry_after_s(), Some(0));
+
+    // 503 exec_busy without Retry-After
+    let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert!(err.is_exec_busy());
+    assert_eq!(err.retry_after_s(), None);
+
+    // 503 exec_busy with invalid Retry-After values
+    for _ in 0..6 {
+        let err = client.exec_sandbox(id, &req).unwrap_err();
+        assert!(err.is_exec_busy(), "err={err:?}");
+        assert_eq!(err.retry_after_s(), None, "err={err:?}");
+    }
 
     // Other 503s stay HttpStatus
     for _ in 0..3 {
@@ -336,6 +427,7 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
     let err = client.exec_sandbox(id, &req).unwrap_err();
     assert!(err.is_exec_busy());
     assert_eq!(err.status_code(), Some(500));
+    assert_eq!(err.retry_after_s(), None);
 
     // 404, 501, 502
     assert!(client.exec_sandbox(id, &req).unwrap_err().is_not_found());
@@ -347,6 +439,132 @@ fn exec_error_mappings_prefer_error_code_and_preserve_api_fields() {
     );
     let err = client.exec_sandbox(id, &req).unwrap_err();
     assert!(matches!(err, Error::HttpStatus { status: 502, .. }));
+}
+
+#[test]
+fn exec_limit_and_payload_too_large_scoping_and_non_413_codes() {
+    let replies: Vec<ResponseFn> = vec![
+        // Code-matched exec_limit with a non-413 status on /exec -> ExecLimit
+        json_reply(
+            "500 Internal Server Error",
+            r#"{"error":"exec_limit","message":"limit via 500"}"#.into(),
+        ),
+        // Code-matched payload_too_large with a non-413 status on /exec -> ExecLimit
+        json_reply(
+            "400 Bad Request",
+            r#"{"error":"payload_too_large","message":"too large via 400"}"#.into(),
+        ),
+        // exec_limit is exec-specific by name and stays code-matched on any route
+        json_reply(
+            "500 Internal Server Error",
+            r#"{"error":"exec_limit","message":"limit on non-exec"}"#.into(),
+        ),
+        // 413 payload_too_large on a non-exec route stays generic HttpStatus
+        json_reply(
+            "413 Content Too Large",
+            r#"{"error":"payload_too_large","message":"request body too large"}"#.into(),
+        ),
+        // Bare 413 on a non-exec route stays generic HttpStatus
+        json_reply(
+            "413 Content Too Large",
+            r#"{"message":"bare 413 on health"}"#.into(),
+        ),
+    ];
+
+    let server = ScriptedServer::start(replies);
+    let client = Client::connect(server.url()).unwrap();
+    let id = JobId::new(0, 1);
+    let req = ExecRequest::new(["/bin/true"]);
+
+    let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert!(err.is_exec_limit(), "err={err:?}");
+    assert_eq!(err.status_code(), Some(500));
+    assert_eq!(err.error_code(), Some("exec_limit"));
+
+    let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert!(err.is_exec_limit(), "err={err:?}");
+    assert_eq!(err.status_code(), Some(400));
+    assert_eq!(err.error_code(), Some("payload_too_large"));
+
+    let err = client.health().unwrap_err();
+    assert!(err.is_exec_limit(), "err={err:?}");
+    assert_eq!(err.status_code(), Some(500));
+    assert_eq!(err.error_code(), Some("exec_limit"));
+
+    let err = client.health().unwrap_err();
+    assert!(!err.is_exec_limit(), "err={err:?}");
+    assert!(matches!(err, Error::HttpStatus { status: 413, .. }));
+    assert_eq!(err.error_code(), Some("payload_too_large"));
+
+    let err = client.health().unwrap_err();
+    assert!(!err.is_exec_limit(), "err={err:?}");
+    assert!(matches!(err, Error::HttpStatus { status: 413, .. }));
+    assert_eq!(err.error_code(), None);
+}
+
+#[test]
+fn plain_text_and_json_timeout_ms_parsing_rejects_invalid_values() {
+    let mut replies: Vec<ResponseFn> = Vec::new();
+    // Plain-text valid ASCII digits
+    replies.push(Box::new(|_, _, _| {
+        http_reply(
+            "408 Request Timeout",
+            "text/plain",
+            "error=exec_timeout\nmessage=timed out\ntimeout_ms=450\n",
+        )
+    }));
+    // Plain-text non-ASCII / signed / fractional values must yield timeout_ms=None
+    for bad in ["+450", "-5", "1.5", "²", "٢", "abc", ""] {
+        let body = format!("error=exec_timeout\nmessage=timed out\ntimeout_ms={bad}\n");
+        replies.push(Box::new(move |_, _, _| {
+            http_reply("408 Request Timeout", "text/plain", &body)
+        }));
+    }
+    // JSON error body with wrong-type timeout_ms -> timeout_ms=None
+    for bad_json in ["true", "false", "-5", "1.5", r#""450""#, "null"] {
+        replies.push(json_reply(
+            "408 Request Timeout",
+            format!(r#"{{"error":"exec_timeout","message":"timed out","timeout_ms":{bad_json}}}"#),
+        ));
+    }
+    // JSON 200 body with wrong-type timeout_ms -> timeout_ms=None
+    for bad_json in ["true", "false", "-5", "1.5", r#""450""#, "null"] {
+        replies.push(json_reply(
+            "200 OK",
+            format!(r#"{{"exit_code":0,"stdout":"","stderr":"","timeout_ms":{bad_json}}}"#),
+        ));
+    }
+
+    let server = ScriptedServer::start(replies);
+    let client = Client::connect(server.url()).unwrap();
+    let id = JobId::new(0, 1);
+    let req = ExecRequest::new(["/bin/true"]);
+
+    // Plain-text ASCII digits
+    let err = client.exec_sandbox(id, &req).unwrap_err();
+    assert!(err.is_timeout());
+    assert_eq!(err.timeout_ms(), Some(450));
+
+    // Plain-text invalid values
+    for _ in 0..7 {
+        let err = client.exec_sandbox(id, &req).unwrap_err();
+        assert!(err.is_timeout(), "err={err:?}");
+        assert_eq!(err.timeout_ms(), None, "err={err:?}");
+    }
+
+    // JSON 408 error body wrong types
+    for _ in 0..6 {
+        let err = client.exec_sandbox(id, &req).unwrap_err();
+        assert!(err.is_timeout(), "err={err:?}");
+        assert_eq!(err.timeout_ms(), None, "err={err:?}");
+    }
+
+    // JSON 200 body wrong types
+    for _ in 0..6 {
+        let resp = client.exec_sandbox(id, &req).unwrap();
+        assert_eq!(resp.exit_code, 0);
+        assert_eq!(resp.timeout_ms, None, "resp={resp:?}");
+    }
 }
 
 #[test]
@@ -444,6 +662,14 @@ fn exec_read_timeout_exceeds_client_default_and_restores_pooled_socket_timeout()
         }),
         Box::new(|_, _, _| {
             thread::sleep(Duration::from_millis(250));
+            http_reply(
+                "200 OK",
+                "application/json",
+                r#"{"exit_code":0,"stdout":"snap","stderr":"","timeout_ms":100,"snapshot_id":"aa"}"#,
+            )
+        }),
+        Box::new(|_, _, _| {
+            thread::sleep(Duration::from_millis(250));
             http_reply("200 OK", "application/json", r#"{"status":"ok"}"#)
         }),
     ];
@@ -454,7 +680,7 @@ fn exec_read_timeout_exceeds_client_default_and_restores_pooled_socket_timeout()
     .unwrap();
     let id = JobId::new(0, 1);
 
-    // Both omitted and explicit exec calls outlast the 80 ms client default read timeout.
+    // Omitted, explicit, and snapshot exec calls all outlast the 80 ms client default read timeout.
     let r1 = client
         .exec_sandbox(id, &ExecRequest::new(["/bin/true"]))
         .unwrap();
@@ -466,6 +692,17 @@ fn exec_read_timeout_exceeds_client_default_and_restores_pooled_socket_timeout()
         .unwrap();
     assert_eq!(r2.stdout, "explicit");
     assert_eq!(r2.timeout_ms, Some(100));
+
+    let r3 = client
+        .exec_sandbox(
+            id,
+            &ExecRequest::new(["/bin/true"])
+                .with_timeout_ms(100)
+                .with_snapshot(true),
+        )
+        .unwrap();
+    assert_eq!(r3.stdout, "snap");
+    assert_eq!(r3.snapshot_id.as_deref(), Some("aa"));
 
     // A subsequent non-exec call reusing the pooled connection must still honor the 80 ms timeout.
     let err = client.health().unwrap_err();

@@ -143,6 +143,7 @@ from .types import (
     IssuedServiceToken,
     JobRuntime,
     JobTier,
+    MAX_EXEC_TIMEOUT_MS,
     PreemptionOutcome,
     RevokedServiceToken,
     SandboxExit,
@@ -901,7 +902,9 @@ class Sandbox:
         """Execute a command inside this sandbox (M2+, never retried).
 
         Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
-        Pass `timeout` (seconds) or `timeout_ms` (`int` in `1..=3_600_000`; server default 60 s).
+        Pass `timeout` (seconds as a finite `int` or `float`, `0 < timeout <= 3600`; fractional
+        milliseconds are rounded to the nearest millisecond with ties to even and clamped below at
+        1 ms) or `timeout_ms` (`int` in `1..=3_600_000`; server default 60 s).
         """
         if len(cmd) == 1 and isinstance(cmd[0], (list, tuple)):
             argv: list[str] = []
@@ -923,9 +926,23 @@ class Sandbox:
 
         resolved_timeout_ms: int | None = timeout_ms
         if timeout is not None:
-            if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
-                raise ValueError(f"exec timeout must be positive and finite, got {timeout!r}")
-            resolved_timeout_ms = max(1, int(round(float(timeout) * 1000.0)))
+            max_timeout_s = MAX_EXEC_TIMEOUT_MS / 1000.0
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ValueError(
+                    f"exec timeout must be a finite int or float between 0 and {max_timeout_s:g} s, got {timeout!r}"
+                )
+            if isinstance(timeout, int):
+                if timeout <= 0 or timeout > MAX_EXEC_TIMEOUT_MS // 1000:
+                    raise ValueError(
+                        f"exec timeout must be > 0 and <= {max_timeout_s:g} s, got {timeout!r}"
+                    )
+                resolved_timeout_ms = timeout * 1000
+            else:
+                if not math.isfinite(timeout) or timeout <= 0.0 or timeout > max_timeout_s:
+                    raise ValueError(
+                        f"exec timeout must be finite, > 0, and <= {max_timeout_s:g} s, got {timeout!r}"
+                    )
+                resolved_timeout_ms = max(1, round(timeout * 1000.0))
 
         return self._client.exec_sandbox(
             self._info.job_id,

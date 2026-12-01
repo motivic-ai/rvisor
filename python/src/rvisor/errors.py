@@ -81,6 +81,18 @@ class ExecFailedError(ApiError):
 class ExecBusyError(ApiError):
     """HTTP 503 `exec_busy`: worker or warden exec slots are temporarily saturated."""
 
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = None,
+        body: str | None = None,
+        retry_after_s: int | None = None,
+    ) -> None:
+        self.retry_after_s = retry_after_s
+        super().__init__(status, message, code=code, body=body)
+
 
 class DataError(RvisorError):
     """Error returned by the rvisor data service (`RVDT` v1 binary protocol)."""

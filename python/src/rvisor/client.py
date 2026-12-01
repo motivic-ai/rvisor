@@ -98,7 +98,14 @@ from .types import (
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
-_EXEC_READ_TIMEOUT_MARGIN_S = 15.0
+# Covers API overhead around exec: locate_worker wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s,
+# `crates/rvisor-infra-api/src/routes.rs:58`) + worker connect/write (`DEFAULT_WORKER_RPC_TIMEOUT`
+# = 5 s each, `crates/rvisor-infra-api/src/lib.rs:129`) + `worker_read_timeout` margin
+# (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s,
+# `crates/rvisor-infra-api/src/exec.rs:20-26`) = 35 s; plus `SNAPSHOT_RPC_TIMEOUT` (45 s,
+# `crates/rvisor-infra-api/src/routes.rs:2092`) = 80 s when `snapshot` is set.
+_EXEC_READ_TIMEOUT_MARGIN_S = 40.0
+_EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S = 60.0
 _SANDBOX_NOT_RUNNING_CODES = frozenset(
     {
         "sandbox_exited",
@@ -107,9 +114,28 @@ _SANDBOX_NOT_RUNNING_CODES = frozenset(
         "worker_job_not_found",
         "stale_placement",
         "not_running",
-        "stale_term",
     }
 )
+
+
+def _exec_read_timeout(
+    client_timeout: float,
+    timeout_ms: int | None,
+    snapshot: bool,
+) -> float:
+    effective_ms = DEFAULT_EXEC_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    margin = _EXEC_READ_TIMEOUT_MARGIN_S + (
+        _EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN_S if snapshot else 0.0
+    )
+    return max(client_timeout, effective_ms / 1000.0 + margin)
+
+
+def _parse_ascii_uint(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    if raw and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
 
 
 ENV_API_URL_KEYS = (
@@ -308,6 +334,7 @@ class Client(WorkflowsMixin):
         extra_headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         idempotent: bool | None = None,
+        is_exec: bool = False,
     ) -> RawHttpResponse:
         if self._transport is None:
             raise ConfigurationError(
@@ -329,7 +356,7 @@ class Client(WorkflowsMixin):
             idempotent=idempotent,
         )
         if not (200 <= resp.status < 300):
-            self._raise_api_error(resp)
+            self._raise_api_error(resp, is_exec=is_exec)
         return resp
 
     @staticmethod
@@ -353,7 +380,7 @@ class Client(WorkflowsMixin):
         return None
 
     @classmethod
-    def _raise_api_error(cls, resp: RawHttpResponse) -> None:
+    def _raise_api_error(cls, resp: RawHttpResponse, *, is_exec: bool = False) -> None:
         raw_text = cls._decode_text(resp).strip()
         code: str | None = None
         message = raw_text or resp.reason
@@ -385,9 +412,7 @@ class Client(WorkflowsMixin):
             kv = parse_kv_lines(raw_text)
             code = kv.get("error")
             message = kv.get("message", raw_text)
-            raw_timeout_s = kv.get("timeout_ms")
-            if raw_timeout_s is not None and raw_timeout_s.isdigit():
-                timeout_ms = int(raw_timeout_s)
+            timeout_ms = _parse_ascii_uint(kv.get("timeout_ms"))
 
         # Match by structured `error.code` first, then fall back to HTTP status.
         if code == "exec_timeout":
@@ -400,18 +425,28 @@ class Client(WorkflowsMixin):
             )
         if code in _SANDBOX_NOT_RUNNING_CODES:
             raise SandboxNotRunningError(resp.status, message, code=code, body=raw_text)
-        if code in ("exec_limit", "payload_too_large"):
+        if code == "exec_limit" or (is_exec and code == "payload_too_large"):
             raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         # The API reuses `exec_failed` on HTTP 500 for unexpected errnos; only 422 means
         # the guest could not start the command.
         if code == "exec_failed" and resp.status == 422:
             raise ExecFailedError(resp.status, message, code=code, body=raw_text)
         if code == "exec_busy":
-            raise ExecBusyError(resp.status, message, code=code, body=raw_text)
+            raw_retry_after = resp.header("retry-after")
+            retry_after_s = _parse_ascii_uint(
+                raw_retry_after.strip() if raw_retry_after is not None else None
+            )
+            raise ExecBusyError(
+                resp.status,
+                message,
+                code=code,
+                body=raw_text,
+                retry_after_s=retry_after_s,
+            )
 
         if resp.status == 404:
             raise NotFoundError(resp.status, message, code=code, body=raw_text)
-        if resp.status == 413:
+        if is_exec and resp.status == 413:
             raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
@@ -928,11 +963,12 @@ class Client(WorkflowsMixin):
         """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+, never retried).
 
         `timeout_ms`, when set, must be an `int` in `1..=3_600_000` (defaults server-side to
-        60 s). The HTTP read timeout for this call is the resolved exec timeout plus a 15 s
-        margin. Raises `ExecTimeoutError` (`408 exec_timeout`), `SandboxNotRunningError`
-        (`409` not-running/placement codes), `ExecLimitError` (`413`), `ExecFailedError`
-        (`422 exec_failed`), `ExecBusyError` (`503 exec_busy`), or `UnsupportedOperationError`
-        (`501`).
+        60 s). The HTTP read timeout for this call is `max(client_timeout, resolved_timeout + 40 s)`
+        (`+ 60 s` more when `snapshot=True`). Raises `ExecTimeoutError` (`408 exec_timeout`),
+        `SandboxNotRunningError` (`409` not-running/placement codes), `ExecLimitError`
+        (`exec_limit`, `payload_too_large`, or `413`), `ExecFailedError` (`422 exec_failed`),
+        `ExecBusyError` (`503 exec_busy`, exposing `retry_after_s`), or
+        `UnsupportedOperationError` (`501`).
         """
         jid = validate_job_id(job_id)
         if isinstance(cmd, (str, bytes)):
@@ -950,21 +986,23 @@ class Client(WorkflowsMixin):
                 raise ValueError(
                     f"timeout_ms must be an integer between 1 and {MAX_EXEC_TIMEOUT_MS}, got {timeout_ms!r}"
                 )
+        use_snapshot = bool(snapshot)
         payload: dict[str, Any] = {
             "cmd": cmd_list,
             "env": {str(k): str(v) for k, v in (env or {}).items()},
             "workdir": workdir,
             "timeout_ms": timeout_ms,
-            "snapshot": bool(snapshot),
+            "snapshot": use_snapshot,
         }
-        effective_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS if timeout_ms is None else timeout_ms
-        req_timeout = effective_timeout_ms / 1000.0 + _EXEC_READ_TIMEOUT_MARGIN_S
+        client_timeout = self._transport.timeout if self._transport is not None else 30.0
+        req_timeout = _exec_read_timeout(client_timeout, timeout_ms, use_snapshot)
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/exec",
             json_body=payload,
             timeout=req_timeout,
             idempotent=False,
+            is_exec=True,
         )
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):

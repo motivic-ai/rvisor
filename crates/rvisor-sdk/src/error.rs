@@ -55,6 +55,7 @@ pub enum Error {
         status: u16,
         code: Option<String>,
         message: String,
+        retry_after_s: Option<u64>,
         body: String,
     },
     /// Non-success HTTP status not mapped to a more specific variant.
@@ -142,6 +143,15 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Returns the `Retry-After` delay in seconds for [`Self::ExecBusy`], if the server sent a
+    /// non-negative integer value.
+    pub fn retry_after_s(&self) -> Option<u64> {
+        match self {
+            Self::ExecBusy { retry_after_s, .. } => *retry_after_s,
+            _ => None,
+        }
+    }
 }
 
 fn write_http_error(
@@ -211,18 +221,25 @@ impl fmt::Display for Error {
                 message,
                 ..
             }
-            | Self::ExecBusy {
-                status,
-                code,
-                message,
-                ..
-            }
             | Self::HttpStatus {
                 status,
                 error: code,
                 message,
                 ..
             } => write_http_error(f, *status, code.as_deref(), message),
+            Self::ExecBusy {
+                status,
+                code,
+                message,
+                retry_after_s,
+                ..
+            } => {
+                write_http_error(f, *status, code.as_deref(), message)?;
+                if let Some(secs) = retry_after_s {
+                    write!(f, " (retry_after_s={secs})")?;
+                }
+                Ok(())
+            }
         }
     }
 }
