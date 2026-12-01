@@ -107,8 +107,10 @@ PROBE="$ROOT/target/release/examples/native_gpu_probe"
 IPC_BENCH="$ROOT/target/release/examples/ipc_bench"
 if have "$NVCC"; then
     run "nvcc cuda_uvm.cu" 180 "$NVCC" -O2 -o "$WORK/cuda_uvm" "$SRC/cuda_uvm.cu"
+    run "nvcc -ptx ckpt_kernel.cu" 60 "$NVCC" -ptx -o "$WORK/ckpt_kernel.ptx" "$SRC/ckpt_kernel.cu" &&
+        export CKPT_PTX="$WORK/ckpt_kernel.ptx"
 else
-    echo "nvcc not found: q1 skipped"
+    echo "nvcc not found: q1 skipped; q5 targets launch no kernel"
 fi
 CKPT_FLAGS=(-O2 -I"${CUDA_HOME:-/usr/local/cuda}/include" -L"${CUDA_HOME:-/usr/local/cuda}/lib64/stubs")
 if ! run "cc ckpt.c" 60 cc "${CKPT_FLAGS[@]}" -o "$WORK/ckpt" "$SRC/ckpt.c" -lcuda -ldl -lpthread; then

@@ -15,6 +15,9 @@
 //   ckpt custom [MiB] [freeze]   Custom Storage checkpoint+restore (CUDA 13.4+ headers);
 //                                with "freeze", SIGSTOP the child during each copy
 //
+// With CKPT_PTX=<file> (ckpt_kernel.cu built with nvcc -ptx) the child launches a kernel over
+// its device memory before the sequence and again after it, and verifies the result.
+//
 // -DNO_CUSTOM_STORAGE builds without the Custom Storage test (fallback if it fails to
 // compile against the installed headers).
 //
@@ -121,7 +124,19 @@ struct hold {
     size_t size;
     int *managed;
     size_t managed_n;
+    CUfunction add_one;
+    unsigned char launches;
 };
+
+// One launch of add_one over the device memory; 0 with no kernel loaded.
+static CUresult hold_launch(struct hold *h) {
+    if (!h->add_one) return CUDA_SUCCESS;
+    void *args[] = {&h->dev, &h->size};
+    CUresult r = cuLaunchKernel(h->add_one, (unsigned)((h->size + 255) / 256), 1, 1, 256, 1, 1, 0, 0, args, 0);
+    if (!r) r = cuCtxSynchronize();
+    if (!r) h->launches++;
+    return r;
+}
 
 static int hold_alloc(struct hold *h, size_t mib, int managed) {
     CUdevice d;
@@ -132,6 +147,13 @@ static int hold_alloc(struct hold *h, size_t mib, int managed) {
         (r = cuCtxSetCurrent(ctx)) || (r = cuMemAlloc(&h->dev, h->size)) ||
         (r = cuMemsetD8(h->dev, PATTERN, h->size))) {
         printf("  child alloc: %s (%d)\n", errname(r), (int)r);
+        return 0;
+    }
+    const char *ptx = getenv("CKPT_PTX");
+    CUmodule mod;
+    if (ptx && *ptx && ((r = cuModuleLoad(&mod, ptx)) || (r = cuModuleGetFunction(&h->add_one, mod, "add_one")) ||
+                        (r = hold_launch(h)))) {
+        printf("  child kernel before the sequence: %s (%d)\n", errname(r), (int)r);
         return 0;
     }
     if (managed) {
@@ -151,6 +173,12 @@ static int hold_verify(struct hold *h) {
     size_t chunk = 64 << 20;
     unsigned char *buf = malloc(chunk);
     int ok = buf != NULL;
+    CUresult k = hold_launch(h);
+    if (k) {
+        printf("  child kernel after the sequence: %s (%d)\n", errname(k), (int)k);
+        ok = 0;
+    }
+    unsigned char want = (unsigned char)(PATTERN + h->launches);
     for (size_t off = 0; ok && off < h->size; off += chunk) {
         size_t n = h->size - off < chunk ? h->size - off : chunk;
         CUresult r = cuMemcpyDtoH(buf, h->dev + off, n);
@@ -158,7 +186,7 @@ static int hold_verify(struct hold *h) {
             printf("  child verify cuMemcpyDtoH: %s (%d)\n", errname(r), (int)r);
             ok = 0;
         }
-        for (size_t i = 0; ok && i < n; i++) ok = buf[i] == PATTERN;
+        for (size_t i = 0; ok && i < n; i++) ok = buf[i] == want;
     }
     for (size_t i = 0; ok && i < h->managed_n; i++) ok = h->managed[i] == (int)i;
     free(buf);
@@ -208,8 +236,10 @@ static int spawn(struct child *c, size_t mib, int managed) {
         printf("  child pid=%d failed to allocate (%c)\n", c->pid, b ? b : '-');
         return 0;
     }
-    printf("  child pid=%d holds %zu MiB device memory%s\n", c->pid, mib,
-           managed ? " + 64 MiB managed (UVM)" : "");
+    const char *ptx = getenv("CKPT_PTX");
+    printf("  child pid=%d holds %zu MiB device memory%s%s\n", c->pid, mib,
+           managed ? " + 64 MiB managed (UVM)" : "",
+           ptx && *ptx ? "; kernel launched before, and again before verify" : "");
     return 1;
 }
 
