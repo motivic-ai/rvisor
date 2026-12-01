@@ -1432,7 +1432,10 @@ name = "rvisor-warden-data"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "rvisor-blob",
  "rvisor-infra-data",
+ "rvisor-infra-log",
+ "rvisor-infra-svid",
  "rvisor-kernel-abi",
  "rvisor-kernel-arch",
  "rvisor-kernel-core",

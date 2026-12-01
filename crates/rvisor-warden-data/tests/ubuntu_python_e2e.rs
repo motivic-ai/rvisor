@@ -22,7 +22,10 @@ use rvisor_infra_data::{
     ObjectKind,
 };
 use rvisor_kernel_platform::SeccompTrapPlatform;
-use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
+use rvisor_worker_data::{
+    SocketDataUpstreamRelay, UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig,
+    WorkerDataDaemon,
+};
 
 const WARDEN_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -579,6 +582,210 @@ fn ubuntu_python_sdk_namespace_isolation_and_worker_relay() {
     assert_eq!(
         beta_val[0].as_ref().map(|e| e.value.as_slice()),
         Some(b"beta-secret".as_slice())
+    );
+
+    relay.shutdown();
+    server.shutdown();
+}
+
+const GUEST_RELAY_HYBRID_SCRIPT: &str = r#"import os
+import sys
+
+if "/app" not in sys.path:
+    sys.path.insert(0, "/app")
+
+os.environ.pop("RVISOR_DATA_URL", None)
+
+from rvisor import (
+    ABSENT,
+    Counter,
+    DataError,
+    Dict,
+    Lock,
+    Queue,
+    Ring,
+    StatusCode,
+    resolve_data_url,
+)
+
+my_ns = sys.argv[1]
+other_ns = sys.argv[2]
+
+url = resolve_data_url()
+assert url == "file:///run/rvisor/data", f"expected file:///run/rvisor/data, got {url!r}"
+
+# 1. Local shm Ring over WorkerRelayDataFile
+ring = Ring("hybrid-ring", namespace=my_ns, codec="bytes")
+want_ring = [b"local-0", b"local-1", b"local-2"]
+for i, payload in enumerate(want_ring):
+    seq = ring.append(payload)
+    assert seq == i, f"expected ring seq {i}, got {seq}"
+entries = ring.read(from_seq=0, max_items=16, timeout=0.0)
+assert [e.value for e in entries] == want_ring, f"ring mismatch: {entries}"
+
+# 2. Local shm Queue over WorkerRelayDataFile
+queue = Queue("hybrid-queue", namespace=my_ns, codec="bytes")
+queue.put(b"task-1")
+queue.put(b"task-2")
+m1 = queue.get(timeout=0.0)
+m2 = queue.get(timeout=0.0)
+assert m1 is not None and m1.value == b"task-1"
+assert m2 is not None and m2.value == b"task-2"
+assert m1.ack() == 1
+assert m2.ack() == 1
+
+# 3. Upstream regional Dict (Put/Get/CAS) transparently via WorkerDataDaemon -> rvisor-infra-data
+d = Dict("hybrid-dict", namespace=my_ns, codec="bytes")
+d.put("greeting", b"hello-hybrid")
+assert d.get("greeting") == b"hello-hybrid"
+cas1 = d.cas("state", ABSENT, b"v1")
+assert cas1.swapped, f"expected cas1 swap, got {cas1}"
+cas2 = d.cas("state", b"v1", b"v2")
+assert cas2.swapped, f"expected cas2 swap, got {cas2}"
+assert d.get("state") == b"v2"
+
+# 4. Upstream regional Counter transparently via WorkerDataDaemon -> rvisor-infra-data
+c = Counter("hybrid-counter", namespace=my_ns)
+assert c.add(10) == 10
+assert c.add(32) == 42
+assert c.get() == 42
+
+# 5. Upstream regional Lock transparently via WorkerDataDaemon -> rvisor-infra-data
+lk = Lock("hybrid-lock", namespace=my_ns, ttl=10.0)
+h1 = lk.acquire(timeout=2.0)
+assert h1.fencing_token > 0
+h1.release()
+h2 = lk.acquire(timeout=2.0)
+assert h2.fencing_token > h1.fencing_token
+h2.release()
+
+# 6. Cross-namespace rejection on BOTH local shm Ring and upstream Dict
+for kind_name, fn in [
+    ("Ring", lambda: Ring("hybrid-ring", namespace=other_ns, codec="bytes")),
+    ("Dict", lambda: Dict("hybrid-dict", namespace=other_ns, codec="bytes")),
+]:
+    try:
+        fn()
+    except DataError as exc:
+        assert exc.status_code == int(StatusCode.UNAUTHORIZED), (
+            f"expected UNAUTHORIZED (12) for {kind_name}, got {exc.status_code}: {exc}"
+        )
+    else:
+        raise AssertionError(f"expected UNAUTHORIZED for cross-namespace {kind_name}")
+
+print(f"PYTHON_RELAY_HYBRID_OK ns={my_ns}", flush=True)
+"#;
+
+#[test]
+fn ubuntu_python_sdk_worker_relay_hybrid_all_primitives() {
+    let Some(warden) = check_prerequisites() else {
+        return;
+    };
+
+    let staged = StagedPythonRootfs::build("rvisor-py-hybrid-root").expect("stage python3 rootfs");
+    staged
+        .write_app_script("guest_relay_hybrid.py", GUEST_RELAY_HYBRID_SCRIPT)
+        .expect("write guest_relay_hybrid.py");
+
+    let tmp = TempDir::new("rvisor-py-hybrid-sock");
+    let upstream_sock = tmp.0.join("infra-data.sock");
+    let relay_sock = tmp.0.join("worker-relay.sock");
+
+    let server = DataServer::bind(
+        ListenEndpoint::Unix(upstream_sock.clone()),
+        Arc::new(DataService::in_memory()),
+    )
+    .expect("bind DataServer")
+    .spawn();
+
+    let upstream_relay = Arc::new(
+        SocketDataUpstreamRelay::new_cluster(vec![UpstreamEndpoint::Unix(upstream_sock.clone())])
+            .expect("SocketDataUpstreamRelay"),
+    );
+    let relay = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .expect("create WorkerDataDaemon")
+        .with_upstream_relay(upstream_relay as Arc<dyn UpstreamDataRelay>)
+        .start_unix(&relay_sock)
+        .expect("start WorkerDataDaemon");
+
+    let (status, stdout, stderr) = run_bounded_status(
+        Command::new(&warden)
+            .args(["--platform", "systrap", "--rootfs"])
+            .arg(staged.root())
+            .arg("--data-worker-socket")
+            .arg(&relay_sock)
+            .args([
+                "--data-namespace",
+                "tenant-hybrid",
+                "--run",
+                "/usr/bin/python3",
+                "--",
+                "-I",
+                "-B",
+                "/app/guest_relay_hybrid.py",
+                "tenant-hybrid",
+                "tenant-other",
+            ]),
+        WARDEN_TIMEOUT,
+    )
+    .expect("run rvisor-warden with Ubuntu python3 over hybrid worker relay");
+
+    assert!(
+        status.success(),
+        "rvisor-warden exited {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("PYTHON_RELAY_HYBRID_OK ns=tenant-hybrid"),
+        "missing PYTHON_RELAY_HYBRID_OK in stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // Verify local ephemeral Ring & Queue stayed on zero-hop WorkerDataDaemon shm.
+    let dstats = relay.stats();
+    assert_eq!(dstats.local_rings, 1, "expected 1 local shm ring");
+    assert_eq!(dstats.local_queues, 1, "expected 1 local shm queue");
+
+    // Verify upstream Dict and Counter state persisted on rvisor-infra-data.
+    let mut client = DataClient::connect_unix(&upstream_sock).expect("connect host DataClient");
+    let dict = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "tenant-hybrid",
+            "hybrid-dict",
+        ))
+        .expect("open hybrid-dict");
+    assert!(!dict.created, "hybrid-dict must already exist from guest");
+    let got = client
+        .dict_get(
+            dict.object_id,
+            &[b"greeting".as_slice(), b"state".as_slice()],
+            false,
+        )
+        .expect("dict_get");
+    assert_eq!(
+        got[0].as_ref().map(|e| e.value.as_slice()),
+        Some(b"hello-hybrid".as_slice())
+    );
+    assert_eq!(
+        got[1].as_ref().map(|e| e.value.as_slice()),
+        Some(b"v2".as_slice())
+    );
+
+    let counter = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "tenant-hybrid",
+            "hybrid-counter",
+        ))
+        .expect("open hybrid-counter");
+    assert!(
+        !counter.created,
+        "hybrid-counter must already exist from guest"
+    );
+    assert_eq!(
+        client
+            .counter_get(counter.object_id, false)
+            .expect("counter_get"),
+        42
     );
 
     relay.shutdown();
