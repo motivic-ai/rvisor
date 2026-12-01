@@ -246,6 +246,22 @@ impl Vm {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn contains_ram_range(&self, guest_addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = guest_addr.checked_add(len) else {
+            return false;
+        };
+        let state = self.lock_ram_slots();
+        state.slots.values().any(|entry| {
+            let Some(slot_end) = entry.guest_addr.checked_add(entry.mapping.len()) else {
+                return false;
+            };
+            guest_addr >= entry.guest_addr && end <= slot_end
+        })
+    }
+
     pub(super) fn set_slot_dirty_logging(
         &self,
         slot: u32,
