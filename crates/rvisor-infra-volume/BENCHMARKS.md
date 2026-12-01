@@ -424,3 +424,279 @@ VERIFICATION: ALL POINTS PASSED (0 lost acknowledged writes).
 
 Every point across all six scenarios verified with `0` lost acknowledged writes. Five of the six scenarios flattened at `214–292` WAL commits/s (`wal_c/s`) while service CPU (`svc_cpu`) stayed `0.03–0.16` CPU s/s and summed peer CPU stayed `<= 0.15` CPU s/s, pointing directly to the serialized per-commit `LocalWalVolumeLog` `fdatasync` rate on this host's filesystem as the active limit: `disjoint_files (small)` stopped rising at `W=2` (`246.6 ops/s`, `250.5 wal_c/s` vs `238.6 ops/s` at `W=1`), `hot_file_disjoint_extents` stopped rising at `W=4` (`233.4 ops/s` vs `249.0 ops/s` at `W=2`, `252.7 wal_c/s`), `hot_extent_subpage` stopped rising at `W=4` (`263.0 ops/s`, `267.2 wal_c/s` vs `253.4 ops/s` at `W=2`, with `4–35` `ExtentVersionConflict` retry exhaustions across 3 reps at `W >= 2`, fairness `0.15–0.29`, and `starve_ms` up to `2,744.99 ms`), `locked_counter` stopped rising at `W=2` (`81.0 ops/s`, `291.8 wal_c/s` vs `86.8 ops/s` at `W=1`, ~3 WAL commits/op), and `lease_handoff` stopped rising at `W=2` (`71.8 ops/s`, `261.5 wal_c/s` vs `71.6 ops/s` at `W=1`, ~3.5 WAL commits/op). The sixth scenario, `disjoint_files (large)` (`8 MiB` per file, published at `close`), stopped rising at `W=4` (`11.8 ops/s` / `94.40 MiB/s` vs `14.8 ops/s` / `118.40 MiB/s` at `W=2`) with `wal_c/s` at only `46.3–59.0 commits/s`, while `svc_cpu` sat flat at `0.75–0.80` CPU s/s and service writes (`svc_wrM`) reached `16.9–25.4 MiB` per 5 s window, pointing to single-service CPU/serialization overhead on large extent commits rather than `fdatasync` frequency. Caveat: this run executed on one shared virtualised cloud host where all peers and the `rvisor-infra-volume` service share host CPUs and storage over loopback TCP and extent blobs are stored in a local directory (`LocalDirStore`); isolated multi-host runs and object-store blob backends are not measured here, and wide single-rep spreads in a few `W=1`/`W=2` points reflect shared-host I/O contention. No architectural decision is recorded from this Stage 1 baseline yet.
 
+---
+
+# `rvisor-infra-volume` Shared Volume Saturation Benchmark (Issue `#1380`, Cross-Worker S3 Runs)
+
+Two back-to-back two-host (`lib-tcp-2host`) runs comparing `rvisor-infra-volume` service WAL placement (local NVMe RAID-0 vs network block storage) with all peer extent blobs stored in a real S3 bucket (`s3`). Writers are placed round-robin starting on `hostA`, readers round-robin starting on `hostB`, and the post-run verifier runs on `hostB` (a different host from the first writer).
+
+## Commands
+
+Build at the same commit on both hosts:
+
+```sh
+cargo bench -p rvisor-infra-volume --bench volume_saturation --no-run
+cargo build --release -p rvisor-infra-volume --bin rvisor-infra-volume # hostA
+```
+
+Start a fresh peer agent per run on each host under a credentials wrapper that sets `RVISOR_VOLUME_S3_ENDPOINT`, `RVISOR_VOLUME_S3_BUCKET`, `RVISOR_VOLUME_S3_PREFIX`, `RVISOR_VOLUME_S3_REGION`, `RVISOR_VOLUME_S3_ACCESS_KEY`, `RVISOR_VOLUME_S3_SECRET_KEY`, and `RVISOR_VOLUME_S3_SESSION_TOKEN` in each process's own environment:
+
+```sh
+# On hostA (fresh wrapper per run):
+<s3-wrapper> <volume_saturation-bin> peer --listen <hostA-ip>:0
+
+# On hostB (fresh wrapper per run):
+<s3-wrapper> <volume_saturation-bin> peer --listen <hostB-ip>:0
+```
+
+Driver invocation on `hostA` (same commit, fresh wrapper per run; `--max-writers 16` used for both runs so each full `--sweep-all` run stays near 40 minutes while keeping the 1.00 s warmup, 5.00 s measured window, and 3 repetitions per point):
+
+```sh
+# Run 1 (S3 blobs + local NVMe service log):
+RVISOR_VOLSAT_SERVICE_LISTEN=<hostA-ip>:0 \
+RVISOR_VOLSAT_PEERS=<peer-host-A>:<portA>,<peer-host-B>:<portB> \
+env "CARGO_BIN_EXE_rvisor-infra-volume=<rvisor-infra-volume-bin>" \
+  <s3-wrapper> <volume_saturation-bin> --sweep-all --max-writers 16 --state-dir <nvme-state-dir>
+
+# Run 2 (S3 blobs + network block storage service log):
+RVISOR_VOLSAT_SERVICE_LISTEN=<hostA-ip>:0 \
+RVISOR_VOLSAT_PEERS=<peer-host-A>:<portA>,<peer-host-B>:<portB> \
+env "CARGO_BIN_EXE_rvisor-infra-volume=<rvisor-infra-volume-bin>" \
+  <s3-wrapper> <volume_saturation-bin> --sweep-all --max-writers 16 --state-dir <netblock-state-dir>
+```
+
+## Environment
+
+- **Commit:** `eb47c518c4002b0b69775eaa5d7f4141ca350b69` (`storage/volume-saturation-bench`, identical checkout built on both hosts)
+- **Build profile:** `bench` (`--release` / optimized)
+- **Toolchain:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)` on both hosts
+- **hostA (driver, `rvisor-infra-volume` service, peer agent A):** Shared cloud VM, `x86_64`, `Intel(R) Xeon(R) 6975P-C` (96 cores / 96 online vCPUs of 192 configured), 743 GiB RAM, Linux `7.0.0-1017-aws x86_64`
+- **hostB (peer agent B, verifier):** Shared cloud VM, `x86_64`, `Intel(R) Xeon(R) 6975P-C` (96 cores / 192 vCPUs), 371 GiB RAM, Linux `7.0.0-1017-aws x86_64`
+- **Network round trip (`hostA` <-> `hostB`):** `ping -c 10` (0% loss): `min/avg/max/mdev = 0.168/0.192/0.216/0.014 ms`
+- **Object store:** A real S3 bucket in the workers' region, server-side encrypted, temporary credentials (per-run key prefix; all run keys deleted at the end of each run). The volume service receives an empty local `--blob-dir` and never reads extent blobs in these scenarios.
+- **Load average (`uptime`) before Run 1:** `hostA`: `1.45, 2.87, 3.75`; `hostB`: `8.59, 8.02, 7.05`
+- **Load average (`uptime`) before Run 2:** `hostA`: `24.44, 13.32, 8.56`; `hostB`: `2.86, 4.12, 4.71`
+
+### Verbatim Raw Output — Run 1 (`s3` Blobs, Local NVMe Service Log)
+
+```text
+========================================================================================================================
+rvisor-infra-volume Shared Volume Saturation Benchmark
+========================================================================================================================
+Mode:              remote-peers
+Path (lib-tcp-2host): SharedVolumeMount (crates/rvisor-warden-volume) in separate peer processes, each with its own job id, against one real rvisor-infra-volume process over TCP, with extent data in a blob store all peers share
+Service binary:    rvisor-infra-volume (compile-time CARGO_BIN_EXE_rvisor-infra-volume)
+Blob store:        s3 (peers read/write extent blobs via S3Store under per-run prefix; volume service uses an empty local --blob-dir and never reads extent blobs in these scenarios)
+Service log:       xfs on md raid0 of NVMe instance storage
+Durability mode:   rvisor-infra-volume default (LocalWalVolumeLog fdatasync)
+Log commit stats:  VolumeRequest::GetVolumeInfo.log_index delta (wal_c/s = WAL commits/s)
+Clock model:       remote peers (uncorrected wall clocks; offset bound min_rtt/2: hostA=19.6 us, hostB=65.6 us)
+Window / reps:     1.00 s warmup + 5.00 s measured window, 3 rep(s) per point, max-writers=16, sweep=all
+Publication pts:   disjoint_files(small)=fsync, disjoint_files(large)=close, hot_file_disjoint_extents=fsync, hot_extent_subpage=fsync, locked_counter=unlock, lease_handoff=close
+========================================================================================================================
+
+=== Scenario: disjoint_files (small) (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     31.6 [   28.2..   32.0]    0.12 | 24.61/44.93/67.46[60.08..93.89]/112.14       0 | 158..158(1.00)         75.39 |    0.10 0.01/0.01   0.15/0.11       0.68      32.0 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     61.6 [   61.0..   63.0]    0.24 | 1376.01/2105.57/2222.97[2191.23..2517.93]/2583.10       0 | 147..161(0.91)        146.56 |    0.02 0.01/0.01   0.01/0.01       1.37      62.6 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   1/1 |    128.4 [  122.6..  128.8]    0.50 | 3258.72/4573.54/4711.00[3719.04..4796.83]/4828.49       0 | 144..159(0.91)        240.52 |    0.03 0.02/0.01   0.01/0.01       3.03     130.6 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   1/1 |    255.2 [  240.4..  257.2]    1.00 | 3303.80/4075.34/4164.17[3981.49..5459.76]/5506.64       0 | 155..168(0.92)        116.88 |    0.07 0.04/0.01   0.01/0.01       6.52     259.4 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |    509.6 [  491.4..  512.6]    1.99 | 3563.88/4550.16/4661.61[4617.68..5343.64]/5357.65       0 | 152..172(0.88)        168.04 |    0.16 0.08/0.01   0.01/0.01      15.41     517.6 |      0 OK        
+  --- reader sweep at best W=16 ---
+lib-tcp-2host s3       4KiB     8/8   0/1 |    502.8 [  502.4..  509.2]    1.96 | 3171.97/3862.78/3929.10[3275.23..5515.12]/5539.58       0 | 151..172(0.88)        165.40 |    0.16 0.08/0.01   0.00/0.00      15.23     510.6 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   2/2 |    512.6 [  505.4..  531.0]    2.00 | 3293.78/4329.46/4451.31[4135.59..5408.73]/5472.83       0 | 157..179(0.88)        252.86 |    0.16 0.08/0.01   0.03/0.01      15.64     520.6 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   8/8 |    527.6 [  524.0..  536.8]    2.06 | 3549.48/5295.50/5538.58[5525.79..5617.24]/5773.37       0 | 148..174(0.85)        243.63 |    0.18 0.08/0.01   0.10/0.01      16.16     535.6 |      0 OK        
+
+=== Scenario: disjoint_files (large) (publication point: close) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       8MiB     1/0   1/1 |      5.6 [    5.6..    5.6]   44.80 | 38.40/50.97/64.54[63.34..71.36]/95.08        0 | 28..28(1.00)          274.58 |    0.50 0.17/0.17   0.33/0.28       6.02      22.6 |      0 OK        
+lib-tcp-2host s3       8MiB     1/1   1/1 |      9.6 [    9.4..   10.4]   76.80 | 65.70/95.97/146.60[139.00..169.32]/173.11       0 | 26..26(1.00)          267.66 |    0.57 0.29/0.14   0.16/0.13      12.21      38.8 |      0 OK        
+lib-tcp-2host s3       8MiB     2/2   1/1 |     13.4 [   12.8..   14.2]  107.20 | 750.43/1793.28/1947.99[1513.98..2759.34]/2763.46       0 | 17..19(0.89)          556.16 |    0.82 0.42/0.12   0.02/0.01      25.99      53.8 |      0 OK        
+lib-tcp-2host s3       8MiB     4/4   1/1 |     15.8 [   15.6..   15.8]  126.40 | 3577.99/4674.42/4803.13[4746.37..4901.23]/4901.23       0 | 8..11(0.73)           859.60 |    0.95 0.50/0.07   0.01/0.00      33.44      62.7 |      0 OK        
+lib-tcp-2host s3       8MiB     8/8   1/1 |     17.4 [   16.2..   17.6]  139.20 | n/a (0 observed)                             0 | 4..6(0.67)           1538.82 |    0.94 0.54/0.05   0.00/0.00      32.63      65.6 |      0 OK        
+  --- reader sweep at best W=16 ---
+lib-tcp-2host s3       8MiB     8/8   0/1 |     16.2 [   16.2..   17.2]  129.60 | n/a (0 observed)                             0 | 4..6(0.67)           1535.23 |    0.94 0.52/0.04   0.00/0.00      32.51      62.6 |      0 OK        
+lib-tcp-2host s3       8MiB     8/8   2/2 |     16.6 [   16.0..   17.2]  132.80 | n/a (0 observed)                             0 | 4..7(0.57)           1713.67 |    0.96 0.52/0.04   0.01/0.00      32.82      64.5 |      0 OK        
+lib-tcp-2host s3       8MiB     8/8   8/8 |     17.0 [   16.6..   17.4]  136.00 | 5210.31/5371.69/5371.69[5210.31..5733.60]/5733.60       0 | 4..6(0.67)           2405.49 |    0.97 0.53/0.04   0.03/0.00      33.05      63.1 |      0 OK        
+
+=== Scenario: hot_file_disjoint_extents (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     32.6 [   31.6..   32.8]    0.13 | 25.03/52.47/84.72[62.41..136.59]/232.94       0 | 163..163(1.00)        128.57 |    0.11 0.01/0.01   0.10/0.08       0.70      33.2 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     64.4 [   64.2..   65.4]    0.25 | 172.72/285.77/314.91[309.57..334.43]/424.34       0 | 156..166(0.94)         86.83 |    0.01 0.01/0.01   0.01/0.01       1.38      65.6 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   1/1 |    125.8 [  118.4..  127.0]    0.49 | 274.91/458.72/517.63[510.44..523.48]/561.50       0 | 146..166(0.88)        296.20 |    0.03 0.02/0.01   0.01/0.01       2.66     127.6 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   1/1 |    252.2 [  249.8..  261.2]    0.99 | 477.50/847.22/909.15[907.31..944.16]/1210.19       0 | 144..167(0.86)        189.46 |    0.05 0.04/0.01   0.01/0.01       5.35     256.2 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |    502.2 [  493.8..  520.2]    1.96 | 870.34/1561.16/1695.70[1639.87..1760.75]/1851.57       0 | 136..162(0.84)        273.25 |    0.10 0.08/0.01   0.01/0.00      10.80     510.0 |      0 OK        
+  --- reader sweep at best W=16 ---
+lib-tcp-2host s3       4KiB     8/8   0/1 |    494.8 [  490.4..  500.6]    1.93 | 858.03/1586.04/1665.16[1644.21..1712.43]/1725.72       0 | 142..169(0.84)        261.23 |    0.10 0.07/0.01   0.00/0.00      10.66     502.8 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   2/2 |    516.8 [  504.4..  520.6]    2.02 | 861.76/1582.58/1654.46[1617.59..1817.49]/1987.60       0 | 150..172(0.87)        252.61 |    0.10 0.07/0.01   0.02/0.01      11.13     525.1 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   8/8 |    506.6 [  504.8..  508.8]    1.98 | 857.65/1561.22/1653.64[1648.20..2115.78]/3328.89       0 | 145..167(0.87)        262.46 |    0.10 0.07/0.01   0.07/0.01      10.91     514.8 |      0 OK        
+
+=== Scenario: hot_extent_subpage (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       64B      1/0   1/1 |     39.0 [   38.6..   39.4]    0.00 | 27.59/46.04/54.10[51.73..56.52]/102.73       0 | 193..193(1.00)        228.51 |    0.05 0.01/0.01   0.05/0.04       0.83      39.6 |      0 OK        
+lib-tcp-2host s3       64B      1/1   1/1 |     40.8 [   40.2..   42.4]    0.00 | 29.71/46.53/60.43[60.17..60.99]/86.06        0 | 0..201(0.00)          408.63 |    0.04 0.01/0.01   0.04/0.03       0.86      41.4 |     20 plateau   
+  [errors: ExtentVersionConflict=20]
+lib-tcp-2host s3       64B      2/2   1/1 |     33.8 [   32.8..   41.0]    0.00 | 24.92/42.73/54.88[49.45..73.49]/156.89       0 | 0..146(0.00)          872.89 |    0.11 0.02/0.01   0.10/0.08       0.72      34.2 |     49 OK        
+  [errors: ExtentVersionConflict=49]
+lib-tcp-2host s3       64B      4/4   1/1 |     33.0 [   32.8..   34.0]    0.00 | 24.60/40.79/69.13[57.10..71.79]/237.20       0 | 0..66(0.00)           963.45 |    0.11 0.03/0.01   0.09/0.08       0.71      33.6 |    123 OK        
+  [errors: ExtentVersionConflict=123]
+lib-tcp-2host s3       64B      8/8   1/1 |     33.8 [   33.2..   34.2]    0.00 | 25.60/41.68/56.00[51.70..62.74]/101.70       0 | 0..86(0.00)           974.09 |    0.11 0.07/0.01   0.09/0.07       0.72      34.4 |    273 OK        
+  [errors: ExtentVersionConflict=273]
+  --- reader sweep at best W=2 ---
+lib-tcp-2host s3       64B      1/1   0/1 |     40.4 [   40.0..   41.8]    0.00 | 29.40/47.42/55.05[50.94..63.52]/72.18        0 | 0..200(0.00)          752.80 |    0.02 0.01/0.01   0.01/0.01       0.86      40.8 |     20 OK        
+  [errors: ExtentVersionConflict=20]
+lib-tcp-2host s3       64B      1/1   2/2 |     38.6 [   38.4..   40.0]    0.00 | 30.12/47.31/66.74[57.75..71.58]/142.35       0 | 23..177(0.13)         602.48 |    0.10 0.01/0.00   0.10/0.04       0.82      39.2 |     18 OK        
+  [errors: ExtentVersionConflict=18]
+lib-tcp-2host s3       64B      1/1   8/8 |     42.0 [   40.2..   43.4]    0.00 | 30.39/47.04/62.65[59.59..62.68]/259.82       0 | 0..210(0.00)          709.95 |    0.19 0.01/0.01   0.24/0.03       0.89      42.6 |     19 OK        
+  [errors: ExtentVersionConflict=19]
+
+=== Scenario: locked_counter (publication point: unlock) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       8B       1/0   1/1 |     40.2 [   39.2..   40.6]    0.00 | 28.16/47.60/62.12[60.52..64.02]/293.60       0 | 203..203(1.00)         85.40 |    0.05 0.01/0.01   0.04/0.03       2.45     121.2 |      0 OK        
+lib-tcp-2host s3       8B       1/1   1/1 |     33.6 [   32.4..   33.8]    0.00 | 26.78/46.42/73.79[55.48..75.49]/126.95       0 | 64..105(0.61)         715.03 |    0.15 0.02/0.01   0.10/0.08       9.64     482.0 |      0 plateau   
+lib-tcp-2host s3       8B       2/2   1/1 |     27.0 [   26.8..   27.0]    0.00 | 24.96/39.97/49.75[46.94..61.45]/71.89        0 | 24..42(0.57)         1098.97 |    0.26 0.06/0.02   0.11/0.09      23.39    1171.4 |      0 OK        
+lib-tcp-2host s3       8B       4/4   1/1 |     21.0 [   20.8..   21.4]    0.00 | 23.52/34.09/47.19[40.55..60.04]/93.60        0 | 7..17(0.41)          2053.59 |    0.35 0.10/0.02   0.09/0.07      47.73    2392.8 |      0 OK        
+lib-tcp-2host s3       8B       8/8   1/1 |     16.2 [   15.6..   17.2]    0.00 | 22.65/34.70/51.40[37.67..62.82]/88.24        0 | 1..9(0.11)           4407.53 |    0.34 0.10/0.01   0.02/0.01      47.70    2391.7 |      0 OK        
+  --- reader sweep at best W=1 ---
+lib-tcp-2host s3       8B       1/0   0/1 |     39.2 [   37.0..   42.0]    0.00 | 27.40/43.17/55.45[46.55..68.49]/76.69        0 | 196..196(1.00)         70.32 |    0.02 0.01/0.01   0.01/0.01       2.39     118.2 |      0 OK        
+lib-tcp-2host s3       8B       1/0   2/2 |     40.0 [   38.2..   40.2]    0.00 | 28.08/45.68/56.66[56.03..58.36]/230.36       0 | 200..200(1.00)        105.62 |    0.09 0.01/0.01   0.08/0.04       2.44     120.6 |      0 OK        
+lib-tcp-2host s3       8B       1/0   8/8 |     39.6 [   38.4..   41.6]    0.00 | 28.40/45.41/57.81[57.57..59.60]/103.69       0 | 208..208(1.00)         74.24 |    0.31 0.01/0.01   0.35/0.04       2.42     119.4 |      0 OK        
+
+=== Scenario: lease_handoff (publication point: close) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     31.4 [   30.0..   31.8]    0.12 | 23.78/39.60/54.11[48.54..57.70]/244.31       0 | 150..150(1.00)         69.33 |    0.12 0.01/0.01   0.11/0.09       1.91      94.6 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     30.6 [   29.4..   30.8]    0.12 | 24.39/38.46/52.53[50.92..52.68]/84.46        0 | 59..94(0.63)          837.55 |    0.16 0.03/0.01   0.13/0.11       2.47     122.8 |      0 plateau   
+lib-tcp-2host s3       4KiB     2/2   1/1 |     32.0 [   30.8..   32.6]    0.12 | 24.21/38.71/58.08[56.83..60.45]/94.17        0 | 28..52(0.54)          987.67 |    0.17 0.07/0.02   0.10/0.08       2.58     128.4 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   1/1 |     30.6 [   30.4..   30.8]    0.12 | 24.51/51.39/79.03[70.89..79.87]/112.78       0 | 9..23(0.39)          1987.15 |    0.23 0.13/0.02   0.12/0.09       2.47     122.8 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |     28.4 [   28.2..   30.6]    0.11 | 24.46/45.86/79.83[44.74..102.44]/179.33       0 | 3..17(0.18)          3140.01 |    0.37 0.22/0.02   0.17/0.13       2.29     114.0 |      0 OK        
+  --- reader sweep at best W=4 ---
+lib-tcp-2host s3       4KiB     2/2   0/1 |     29.6 [   29.6..   31.0]    0.12 | 24.97/41.70/63.81[55.49..73.85]/83.45        0 | 26..49(0.53)         1266.13 |    0.09 0.06/0.02   0.02/0.02       2.39     119.0 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   2/2 |     30.6 [   29.8..   31.4]    0.12 | 24.17/40.08/68.07[47.28..96.62]/194.56       0 | 26..51(0.51)         1409.41 |    0.31 0.06/0.02   0.26/0.11       2.47     123.0 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   8/8 |     32.0 [   31.2..   32.2]    0.12 | 24.46/40.23/56.20[55.03..100.13]/293.74       0 | 22..71(0.31)         1298.14 |    0.93 0.05/0.02   0.91/0.10       2.58     128.4 |      0 OK        
+
+VERIFICATION: ALL POINTS PASSED (0 lost acknowledged writes).
+S3 cleanup:        deleted 116906 object(s) under run prefix
+```
+
+### Verbatim Raw Output — Run 2 (`s3` Blobs, Network Block Storage Service Log)
+
+```text
+========================================================================================================================
+rvisor-infra-volume Shared Volume Saturation Benchmark
+========================================================================================================================
+Mode:              remote-peers
+Path (lib-tcp-2host): SharedVolumeMount (crates/rvisor-warden-volume) in separate peer processes, each with its own job id, against one real rvisor-infra-volume process over TCP, with extent data in a blob store all peers share
+Service binary:    rvisor-infra-volume (compile-time CARGO_BIN_EXE_rvisor-infra-volume)
+Blob store:        s3 (peers read/write extent blobs via S3Store under per-run prefix; volume service uses an empty local --blob-dir and never reads extent blobs in these scenarios)
+Service log:       ext4 on network block storage
+Durability mode:   rvisor-infra-volume default (LocalWalVolumeLog fdatasync)
+Log commit stats:  VolumeRequest::GetVolumeInfo.log_index delta (wal_c/s = WAL commits/s)
+Clock model:       remote peers (uncorrected wall clocks; offset bound min_rtt/2: hostA=19.3 us, hostB=63.1 us)
+Window / reps:     1.00 s warmup + 5.00 s measured window, 3 rep(s) per point, max-writers=16, sweep=all
+Publication pts:   disjoint_files(small)=fsync, disjoint_files(large)=close, hot_file_disjoint_extents=fsync, hot_extent_subpage=fsync, locked_counter=unlock, lease_handoff=close
+========================================================================================================================
+
+=== Scenario: disjoint_files (small) (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     29.0 [   29.0..   29.4]    0.11 | 24.26/40.25/58.07[53.75..63.84]/100.59       0 | 147..147(1.00)         89.98 |    0.09 0.01/0.01   0.12/0.09       0.62      29.4 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     58.0 [   58.0..   58.8]    0.23 | 1308.02/2081.49/2164.64[1981.07..2324.80]/2348.89       0 | 142..148(0.96)         86.62 |    0.01 0.01/0.00   0.01/0.01       1.29      59.0 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   1/1 |    114.8 [  105.2..  114.8]    0.45 | 2716.73/3646.62/3817.15[3556.41..3934.11]/3942.73       0 | 131..149(0.88)        122.42 |    0.02 0.02/0.01   0.01/0.01       2.65     116.6 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   1/1 |    216.8 [  209.6..  218.0]    0.85 | 3363.61/4436.67/4644.75[4281.19..4894.67]/4931.62       0 | 133..141(0.94)        181.88 |    0.05 0.03/0.01   0.01/0.01       5.43     220.4 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |    202.8 [  198.0..  273.0]    0.79 | 2240.00/4189.39/4687.37[4400.19..4966.09]/5280.48       0 | 77..88(0.88)          381.51 |    0.06 0.02/0.00   0.01/0.01       5.02     207.1 |      0 plateau   
+  --- reader sweep at best W=8 ---
+lib-tcp-2host s3       4KiB     4/4   0/1 |    201.6 [  184.6..  217.6]    0.79 | 2796.08/3619.85/3706.61[3332.08..4331.88]/4361.93       0 | 118..131(0.90)        339.45 |    0.05 0.03/0.01   0.01/0.01       5.03     204.8 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   2/2 |    214.4 [  209.8..  219.0]    0.84 | 3129.80/4652.58/4879.07[4597.33..5579.51]/5638.95       0 | 129..141(0.91)        262.37 |    0.05 0.03/0.01   0.02/0.01       5.38     217.9 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   8/8 |    216.0 [  167.6..  226.6]    0.84 | 2921.52/4478.67/4917.28[4676.01..5366.39]/5638.68       0 | 128..139(0.92)        314.86 |    0.05 0.03/0.01   0.09/0.01       5.42     219.7 |      0 OK        
+
+=== Scenario: disjoint_files (large) (publication point: close) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       8MiB     1/0   1/1 |      5.2 [    5.2..    5.4]   41.60 | 35.19/45.00/76.70[47.71..79.67]/88.00        0 | 26..26(1.00)          209.93 |    0.49 0.17/0.17   0.34/0.27       5.70      21.0 |      0 OK        
+lib-tcp-2host s3       8MiB     1/1   1/1 |      8.8 [    8.6..    8.8]   70.40 | 70.79/110.70/112.73[109.74..143.50]/182.39       1 | 22..22(1.00)          289.48 |    0.50 0.27/0.14   0.16/0.13      11.27      34.8 |      0 OK        
+lib-tcp-2host s3       8MiB     2/2   1/1 |     12.8 [   12.0..   13.0]  102.40 | 705.06/1816.04/2006.69[1870.58..2101.60]/2269.77       0 | 15..17(0.88)          554.27 |    0.70 0.40/0.10   0.02/0.01      18.93      49.8 |      0 OK        
+lib-tcp-2host s3       8MiB     4/4   1/1 |     12.4 [   12.2..   14.0]   99.20 | 3975.16/4803.49/5053.67[4803.49..5099.99]/5099.99       0 | 7..9(0.78)           1558.08 |    0.75 0.43/0.07   0.00/0.00      18.82      49.9 |      0 plateau   
+lib-tcp-2host s3       8MiB     8/8   1/1 |     11.2 [   11.0..   14.4]   89.60 | n/a (0 observed)                             0 | 3..4(0.75)           2824.11 |    0.75 0.39/0.03   0.00/0.00      16.85      45.6 |      0 OK        
+  --- reader sweep at best W=4 ---
+lib-tcp-2host s3       8MiB     2/2   0/1 |     12.4 [   12.4..   13.4]   99.20 | 696.57/1824.96/2096.20[1920.17..3036.46]/3036.46       0 | 15..16(0.94)          477.90 |    0.69 0.38/0.10   0.01/0.01      18.95      50.0 |      0 OK        
+lib-tcp-2host s3       8MiB     2/2   2/2 |     12.6 [   12.2..   12.8]  100.80 | 806.78/1746.22/2210.41[1986.06..2374.18]/2672.13       0 | 15..17(0.88)          589.19 |    0.69 0.40/0.11   0.03/0.01      18.97      50.3 |      0 OK        
+lib-tcp-2host s3       8MiB     2/2   8/8 |     12.6 [   11.4..   12.8]  100.80 | 963.41/2387.34/2689.15[2634.99..2806.50]/3068.44       1 | 15..17(0.88)          516.45 |    0.75 0.39/0.11   0.10/0.01      19.05      50.5 |      0 OK        
+
+=== Scenario: hot_file_disjoint_extents (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     30.0 [   29.4..   30.2]    0.12 | 24.75/41.60/60.89[60.32..116.19]/137.23       0 | 150..150(1.00)         78.65 |    0.09 0.01/0.01   0.09/0.07       0.63      30.4 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     56.6 [   54.8..   59.8]    0.22 | 176.50/303.41/352.21[322.56..431.92]/601.67       0 | 146..153(0.95)        113.60 |    0.01 0.01/0.00   0.01/0.01       1.21      57.6 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   1/1 |    117.2 [  112.2..  117.4]    0.46 | 265.92/496.60/567.57[505.55..571.05]/771.37       0 | 143..151(0.95)        169.33 |    0.02 0.02/0.00   0.01/0.00       2.48     119.0 |      0 OK        
+lib-tcp-2host s3       4KiB     4/4   1/1 |    212.6 [  201.0..  222.2]    0.83 | 473.41/836.68/925.54[924.80..941.73]/1060.14       0 | 133..144(0.92)        276.04 |    0.02 0.03/0.00   0.01/0.01       4.50     215.7 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |    231.8 [  229.2..  250.8]    0.91 | 933.49/1678.02/1815.94[1755.06..1843.20]/2011.95       0 | 74..82(0.90)          275.95 |    0.03 0.01/0.00   0.01/0.00       4.98     235.1 |      0 OK        
+  --- reader sweep at best W=16 ---
+lib-tcp-2host s3       4KiB     8/8   0/1 |    249.2 [  204.0..  305.4]    0.97 | 970.73/1639.50/1813.66[1668.52..1829.68]/1971.64       0 | 73..83(0.88)          184.99 |    0.03 0.02/0.00   0.00/0.00       5.37     253.3 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   2/2 |    217.6 [  215.4..  250.2]    0.85 | 948.00/1667.54/1797.07[1780.82..1851.45]/2017.51       0 | 61..72(0.85)          293.04 |    0.03 0.01/0.00   0.01/0.00       4.68     221.3 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   8/8 |    244.8 [  240.2..  246.8]    0.96 | 931.38/1656.29/1781.53[1777.89..1792.40]/2358.33       0 | 70..82(0.85)          276.90 |    0.04 0.02/0.00   0.06/0.01       5.27     248.3 |      0 OK        
+
+=== Scenario: hot_extent_subpage (publication point: fsync) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       64B      1/0   1/1 |     36.4 [   34.8..   36.8]    0.00 | 27.26/42.58/55.20[49.87..60.14]/80.68        0 | 184..184(1.00)         87.44 |    0.03 0.00/0.00   0.04/0.03       0.77      37.0 |      0 OK        
+lib-tcp-2host s3       64B      1/1   1/1 |     35.0 [   34.4..   35.6]    0.00 | 25.73/43.06/51.77[49.67..58.53]/72.73        0 | 61..111(0.55)         564.28 |    0.04 0.01/0.01   0.04/0.03       0.75      35.6 |     19 plateau   
+  [errors: ExtentVersionConflict=19]
+lib-tcp-2host s3       64B      2/2   1/1 |     32.6 [   28.6..   33.6]    0.00 | 25.90/42.58/91.69[73.95..96.00]/110.24       0 | 0..104(0.00)          986.46 |    0.06 0.02/0.01   0.06/0.05       0.70      33.0 |     50 OK        
+  [errors: ExtentVersionConflict=50]
+lib-tcp-2host s3       64B      4/4   1/1 |     31.4 [   29.4..   34.0]    0.00 | 25.72/44.68/51.68[49.23..70.95]/89.88        0 | 0..93(0.00)           986.84 |    0.10 0.04/0.01   0.08/0.06       0.67      32.0 |    124 OK        
+  [errors: ExtentVersionConflict=124]
+lib-tcp-2host s3       64B      8/8   1/1 |     28.4 [   28.2..   28.4]    0.00 | 25.14/38.08/54.78[51.14..69.58]/156.13       0 | 0..42(0.00)          1074.74 |    0.12 0.08/0.01   0.09/0.07       0.60      28.8 |    260 OK        
+  [errors: ExtentVersionConflict=260]
+  --- reader sweep at best W=1 ---
+lib-tcp-2host s3       64B      1/0   0/1 |     37.0 [   34.6..   37.2]    0.00 | 25.14/44.69/52.83[50.71..59.74]/79.23        0 | 173..173(1.00)         79.40 |    0.02 0.01/0.01   0.01/0.01       0.79      37.8 |      0 OK        
+lib-tcp-2host s3       64B      1/0   2/2 |     36.4 [   36.0..   36.4]    0.00 | 26.07/42.58/55.40[52.94..64.92]/108.54       0 | 182..182(1.00)         93.45 |    0.08 0.01/0.01   0.09/0.04       0.77      37.0 |      0 OK        
+lib-tcp-2host s3       64B      1/0   8/8 |     36.0 [   33.8..   37.6]    0.00 | 26.67/41.50/52.46[51.27..57.05]/76.76        0 | 180..180(1.00)         94.46 |    0.28 0.00/0.00   0.31/0.03       0.77      36.6 |      0 OK        
+
+=== Scenario: locked_counter (publication point: unlock) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       8B       1/0   1/1 |     28.2 [   27.8..   28.4]    0.00 | 21.25/30.35/53.75[39.11..53.84]/72.07        0 | 141..141(1.00)         80.22 |    0.12 0.01/0.01   0.11/0.09       1.71      84.6 |      0 OK        
+lib-tcp-2host s3       8B       1/1   1/1 |     17.6 [   16.2..   18.4]    0.00 | 20.02/34.05/48.29[41.87..50.99]/78.66        0 | 34..54(0.63)          437.62 |    0.11 0.02/0.01   0.08/0.06       4.42     221.2 |      0 plateau   
+lib-tcp-2host s3       8B       2/2   1/1 |     13.6 [   12.6..   14.0]    0.00 | 18.13/39.81/44.36[44.34..47.54]/58.39        0 | 11..30(0.37)         1392.52 |    0.05 0.02/0.01   0.01/0.01       5.46     273.1 |      0 OK        
+lib-tcp-2host s3       8B       4/4   1/1 |     10.0 [    9.0..   11.2]    0.00 | 15.54/40.27/50.21[48.46..67.36]/93.84       39 | 1..11(0.09)          3694.41 |    0.05 0.01/0.00   0.01/0.00       6.02     301.3 |      0 OK        
+lib-tcp-2host s3       8B       8/8   1/1 |      5.0 [    4.6..    5.2]    0.00 | -6.01/51.30/76.23[56.48..94.25]/94.25       72 | 0..7(0.00)           5353.09 |    0.06 0.01/0.00   0.00/0.00       5.99     300.5 |      0 OK        
+  --- reader sweep at best W=1 ---
+lib-tcp-2host s3       8B       1/0   0/1 |     28.4 [   27.2..   28.6]    0.00 | 20.73/32.72/40.80[40.55..56.62]/66.97        0 | 142..142(1.00)         76.45 |    0.03 0.01/0.01   0.02/0.02       1.73      85.6 |      0 OK        
+lib-tcp-2host s3       8B       1/0   2/2 |     30.0 [   28.0..   30.4]    0.00 | 21.97/32.17/43.65[42.94..48.22]/65.08        0 | 140..140(1.00)         79.43 |    0.19 0.01/0.01   0.18/0.07       1.82      90.2 |      0 OK        
+lib-tcp-2host s3       8B       1/0   8/8 |     29.0 [   28.0..   30.2]    0.00 | 26.71/36.76/52.41[51.06..54.75]/290.35       0 | 145..145(1.00)        232.60 |    0.50 0.01/0.01   0.51/0.06       1.78      88.0 |      0 OK        
+
+=== Scenario: lease_handoff (publication point: close) ===
+path          blob     size       W     R | ops/s med [min..max]          MiB/s | tto_ms p50/p95/p99[min..max]/max       neg_tto | fair min..max(rat) starve_ms | svc_cpu w_cpu(s/m)  r_cpu(s/m)   svc_wrM   wal_c/s |   errs status    
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+lib-tcp-2host s3       4KiB     1/0   1/1 |     21.6 [   20.4..   23.8]    0.08 | 21.45/34.36/48.56[43.81..61.98]/152.37       0 | 119..119(1.00)        150.68 |    0.20 0.01/0.01   0.19/0.16       1.32      65.0 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   1/1 |     25.0 [   22.6..   25.4]    0.10 | 21.23/37.74/77.65[75.96..83.83]/110.32       0 | 50..75(0.67)          400.79 |    0.18 0.03/0.01   0.15/0.13       2.02     100.4 |      0 OK        
+lib-tcp-2host s3       4KiB     2/2   1/1 |     25.0 [   24.8..   26.0]    0.10 | 21.86/36.64/66.74[52.11..77.91]/114.91       0 | 19..42(0.45)         1524.96 |    0.20 0.05/0.02   0.15/0.12       2.02     100.1 |      0 plateau   
+lib-tcp-2host s3       4KiB     4/4   1/1 |     24.4 [   23.2..   24.4]    0.10 | 22.74/40.88/65.11[44.38..72.70]/84.98        0 | 7..23(0.30)          2182.38 |    0.26 0.10/0.01   0.15/0.14       1.97      98.0 |      0 OK        
+lib-tcp-2host s3       4KiB     8/8   1/1 |     22.6 [   22.6..   23.6]    0.09 | 21.61/38.16/55.75[50.78..58.29]/78.95        1 | 3..12(0.25)          3804.00 |    0.34 0.16/0.01   0.18/0.15       1.83      90.8 |      0 OK        
+  --- reader sweep at best W=2 ---
+lib-tcp-2host s3       4KiB     1/1   0/1 |     24.8 [   24.0..   25.2]    0.10 | 22.12/34.87/57.73[54.18..85.78]/114.84       0 | 56..64(0.88)          225.59 |    0.05 0.02/0.01   0.03/0.03       2.00      99.6 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   2/2 |     24.4 [   23.0..   24.4]    0.10 | 25.72/40.84/58.91[53.05..60.71]/85.34        0 | 23..99(0.23)         1078.93 |    0.23 0.02/0.01   0.21/0.09       1.97      97.5 |      0 OK        
+lib-tcp-2host s3       4KiB     1/1   8/8 |     24.4 [   23.6..   24.4]    0.10 | 27.20/39.06/60.94[58.64..61.19]/257.26       0 | 49..73(0.67)         1217.78 |    0.79 0.02/0.01   0.78/0.09       1.97      97.7 |      0 OK        
+
+VERIFICATION: ALL POINTS PASSED (0 lost acknowledged writes).
+S3 cleanup:        deleted 68871 object(s) under run prefix
+```
+
+### Observed
+
+Every point in both runs verified with `0` lost acknowledged writes, and all per-run S3 objects were deleted on exit (`116,906` objects in Run 1, `68,871` objects in Run 2). Across the two runs:
+
+- **`disjoint_files (small)`:** In Run 1 (NVMe WAL), throughput scaled linearly across the entire sweep (`31.6 -> 61.6 -> 128.4 -> 255.2 -> 509.6 ops/s`, up to `527.6 ops/s` in the `R=16` reader sweep) without hitting a plateau; `svc_cpu` stayed `<= 0.18`, `w_cpu(sum)` `<= 0.08`, and `wal_c/s` rose proportionally to `535.6/s`. In Run 2 (network block storage WAL), throughput scaled to `W=8` (`216.8 ops/s`, `220.4 wal_c/s`) and flattened at `W=16` (`202.8 ops/s`, `plateau`, `207.1 wal_c/s`, reader sweep `201.6–216.0 ops/s` at `204.8–219.7 wal_c/s`) while `svc_cpu` remained `0.05–0.06` and `w_cpu(sum)` `<= 0.03`, with the WAL commit rate (`~205–220 wal_c/s`) as the sampled ceiling.
+- **`disjoint_files (large)` (`8 MiB` files):** In Run 1, throughput rose from `5.6 ops/s` (`44.80 MiB/s`) at `W=1` to `15.8 ops/s` (`126.40 MiB/s`) at `W=8` and `17.4 ops/s` (`139.20 MiB/s`) at `W=16` without hitting the 5% plateau rule, while `svc_cpu` reached `0.94–0.97` CPU s/s at `W=8..16` (`svc_wrM = 32.51–33.44 MiB`, `wal_c/s = 62.6–65.6/s`). In Run 2, throughput peaked at `W=4` (`12.8 ops/s`, `102.40 MiB/s`, `49.8 wal_c/s`, `svc_cpu = 0.70`), hit `plateau` at `W=8` (`12.4 ops/s`, `49.9 wal_c/s`, `svc_cpu = 0.75`), and dropped to `11.2 ops/s` at `W=16` (`45.6 wal_c/s`, `svc_cpu = 0.75`, `svc_wrM = 16.85–19.05 MiB`), staying below Run 1's peak (`12.8` vs `17.4 ops/s`) with both `svc_cpu` (`0.70–0.75`) and `wal_c/s` (`45.6–50.5/s`) lower than in Run 1.
+- **`hot_file_disjoint_extents`:** In Run 1, throughput scaled linearly through `W=16` (`32.6 -> 64.4 -> 125.8 -> 252.2 -> 502.2 ops/s`, reader sweep `494.8–516.8 ops/s`, `wal_c/s = 502.8–525.1/s`) with `svc_cpu <= 0.11` and `w_cpu(sum) <= 0.08`. In Run 2, throughput scaled through `W=8` (`212.6 ops/s`, `215.7 wal_c/s`) and flattened at `W=16` (`231.8 ops/s`, `235.1 wal_c/s`, reader sweep `217.6–249.2 ops/s` at `221.3–253.3 wal_c/s`) with `svc_cpu = 0.02–0.04` and `w_cpu(sum) <= 0.03`, flattening at the `~216–253 wal_c/s` WAL commit rate.
+- **`hot_extent_subpage`:** Both runs flattened immediately at `W=2` (`plateau`): Run 1 peaked at `W=2` (`40.8 ops/s`, `42.0 ops/s` at `R=16`) and fell to `33.0–33.8 ops/s` at `W=4..16` (`svc_cpu <= 0.19`, `wal_c/s = 33.6–42.6/s`), while Run 2 peaked at `W=1` (`36.4 ops/s`, `37.0 ops/s` at `R=1`) and declined monotonically to `28.4 ops/s` at `W=16` (`svc_cpu <= 0.28`, `wal_c/s = 28.8–37.8/s`). Neither CPU nor WAL commit capacity was saturated in either run; both runs recorded `ExtentVersionConflict` errors growing with writer count (`20, 49, 123, 273` at `W=2, 4, 8, 16` in Run 1; `19, 50, 124, 260` in Run 2) and severe writer unfairness (`fair rat = 0.00` for `W=2..16` in Run 1 and `W=4..16` in Run 2, with `starve_ms` up to `974.09 ms` in Run 1 and `1,074.74 ms` in Run 2).
+- **`locked_counter`:** Both runs peaked at `W=1`, marked `plateau` at `W=2`, and degraded monotonically through `W=16`. In Run 1, throughput fell from `40.2 ops/s` (`121.2 wal_c/s`) at `W=1` to `16.2 ops/s` at `W=16` while `wal_c/s` climbed to `2,392.8/s` (`W=8`) and `2,391.7/s` (`W=16`, `svc_wrM = 47.70–47.73 MiB`, `svc_cpu = 0.34–0.35`), with fairness falling from `1.00` to `0.11` and `starve_ms` reaching `4,407.53 ms`. In Run 2, throughput fell from `28.2 ops/s` (`84.6 wal_c/s`, `30.0 ops/s` at `R=4`) at `W=1` to `5.0 ops/s` at `W=16` as `wal_c/s` hit `301.3/s` (`W=8`) and `300.5/s` (`W=16`, `svc_cpu = 0.05–0.06`), with fairness collapsing to `0.00` (`0..7` ops) and `starve_ms` reaching `5,353.09 ms`.
+- **`lease_handoff`:** Run 1 stayed flat at `28.4–32.0 ops/s` across `W=1..16` (`plateau` at `W=2`, `94.6–128.4 wal_c/s`) and Run 2 stayed flat at `21.6–25.0 ops/s` (`plateau` at `W=4`, `65.0–100.4 wal_c/s`). In both runs, writer fairness declined with `W` (to `0.18` / `starve_ms = 3,140.01 ms` at `W=16` in Run 1, and `0.25` / `starve_ms = 3,804.00 ms` at `W=16` in Run 2); at `R=16` (`8/8` readers), `svc_cpu` and `r_cpu(sum)` climbed to `0.93 / 0.91` in Run 1 (`W=4`) and `0.79 / 0.78` in Run 2 (`W=2`).
+- **Cross-host time-to-observe and clocks:** Measured clock-offset bounds (`min_rtt/2`) were `hostA=19.6 us, hostB=65.6 us` in Run 1 and `hostA=19.3 us, hostB=63.1 us` in Run 2 (`<= 0.07 ms`). For `W=1` across all scenarios (writer on `hostA`, readers `1/1`), cross-host `tto_ms` was `21.25–38.40 ms` p50 and `48.56–84.72 ms` p99. Under multi-writer load, `hot_extent_subpage`, `locked_counter`, and `lease_handoff` kept `tto_ms` around `15.54–30.39 ms` p50 and `40.80–91.69 ms` p99 (except `locked_counter` at `W=16` in Run 2), whereas high-volume multi-writer scenarios queued reader scans: `disjoint_files (small)` reached `3,563.88 ms` p50 / `4,661.61 ms` p99 (`5,538.58 ms` at `R=16`) in Run 1 and `2,240.00–3,363.61 ms` p50 / `4,644.75–4,917.28 ms` p99 in Run 2; `hot_file_disjoint_extents` reached `870.34 ms` p50 / `1,695.70 ms` p99 in Run 1 and `933.49 ms` p50 / `1,815.94 ms` p99 in Run 2; and `disjoint_files (large)` reached `3,577.99–3,975.16 ms` p50 / `4,803.13–5,053.67 ms` p99 at `W=8` and `0` observed within the 5 s window (`n/a`) at `W=16, R<=4` in both runs (`5,210.31 ms` p50 / `5,371.69 ms` p99 at `W=16, R=16` in Run 1). Run 1 recorded `neg_tto = 0` on every row. Run 2 recorded negative uncorrected `tto_ms` on five rows: `locked_counter` at `W=8` (`neg_tto = 39`) and `W=16` (`neg_tto = 72`, p50 `-6.01 ms`, p99 `76.23 ms`), `disjoint_files (large)` at `W=2, R=2` (`neg_tto = 1`) and `W=4, R=16` (`neg_tto = 1`), and `lease_handoff` at `W=16` (`neg_tto = 1`). No architectural decision is recorded from these runs.
+
