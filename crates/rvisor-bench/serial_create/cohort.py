@@ -26,6 +26,11 @@ def args():
     )
     p.add_argument("--loop", choices=("create", "responsive"), default="create")
     p.add_argument(
+        "--probe-last-first",
+        action="store_true",
+        help="after a single uninterrupted create batch, verify its last sandbox first",
+    )
+    p.add_argument(
         "--sizes", default="1,2,4,8", help="strictly increasing retained cohort sizes"
     )
     p.add_argument("--rvisor-image", help="seeded image alias matching --modal-image")
@@ -54,6 +59,8 @@ def args():
         p.error("sizes must contain integers")
     if a.sizes != sorted(set(a.sizes)) or not a.sizes or a.sizes[0] < 1:
         p.error("sizes must contain unique increasing positive integers")
+    if a.probe_last_first and (a.loop != "create" or len(a.sizes) != 1):
+        p.error("--probe-last-first needs --loop create and one retained cohort size")
     if not (0 < a.cpu and a.memory_mib > 0 and a.settle >= 0):
         p.error("invalid resources or settle interval")
     if a.platform.startswith("rvisor"):
@@ -198,12 +205,21 @@ def run(a, emit):
                         prove(sb, marker)
                     proofs.append((time.perf_counter_ns() - end) / 1e6)
             elapsed = (time.perf_counter_ns() - started) / 1e6
+            drain = {}
             if a.loop == "create":
-                for sb, marker in held[offset:]:
+                batch = held[offset:]
+                if a.probe_last_first:
+                    batch = [batch[-1], *batch[:-1]]
+                for sb, marker in batch:
                     pre = time.perf_counter_ns()
                     with bounded(45):
                         prove(sb, marker)
-                    proofs.append((time.perf_counter_ns() - pre) / 1e6)
+                    finished = time.perf_counter_ns()
+                    proofs.append((finished - pre) / 1e6)
+                    if a.probe_last_first and len(proofs) == 1:
+                        drain["last_created_verified_ms"] = (finished - started) / 1e6
+                if a.probe_last_first:
+                    drain["all_verified_ms"] = (finished - started) / 1e6
             emit(
                 kind="chunk",
                 start_n=offset,
@@ -213,6 +229,7 @@ def run(a, emit):
                 create_ms=times,
                 proof_ms=proofs,
                 proof_count=len(proofs),
+                **drain,
             )
             mem(n, "retained")
     finally:
@@ -251,6 +268,7 @@ def main():
             kind="metadata",
             platform=a.platform,
             loop=a.loop,
+            probe_last_first=a.probe_last_first,
             sizes=a.sizes,
             cpu=a.cpu,
             memory_mib=a.memory_mib,

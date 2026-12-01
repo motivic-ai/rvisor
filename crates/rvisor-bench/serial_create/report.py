@@ -35,6 +35,23 @@ def summaries(paths):
             "create_ms": median(v for r in chunks for v in r["create_ms"]),
             "proof_ms": median(v for r in chunks for v in r["proof_ms"]),
         }
+        if m.get("probe_last_first"):
+            (batch,) = chunks
+            durations = batch["create_ms"]
+            quarter = len(durations) // 4
+            x["burst"] = {
+                "returns_ms": batch["loop_ms"],
+                "last_created_verified_ms": batch["last_created_verified_ms"],
+                "all_verified_ms": batch["all_verified_ms"],
+                "tail_ms": batch["last_created_verified_ms"] - batch["loop_ms"],
+            }
+            if quarter:
+                x["burst"]["first_quarter_ops_s"] = (
+                    1000 * quarter / sum(durations[:quarter])
+                )
+                x["burst"]["last_quarter_ops_s"] = (
+                    1000 * quarter / sum(durations[-quarter:])
+                )
         stages = [r for r in rows if r["kind"] == "memory"]
         if stages:
             occupied = [r for r in stages if r["phase"] != "after"]
@@ -67,6 +84,8 @@ def summaries(paths):
                 tuple(m["sizes"]),
                 m["cpu"],
                 m["memory_mib"],
+                m.get("probe_last_first", False),
+                m.get("image"),
             )
         ].append(x)
     return grouped
@@ -79,8 +98,9 @@ def main():
     print(
         "client  loop        endpoint        runs  ops/s p50 [min..max]  create p50 ms  proof p50 ms  cgroup slope MiB/job  PSS slope MiB/job"
     )
-    for key, records in sorted(summaries(args.files).items()):
-        client, loop, platform, _, _, _ = key
+    grouped = summaries(args.files)
+    for key, records in sorted(grouped.items()):
+        client, loop, platform, *_ = key
         rate = [r["ops_per_sec"] for r in records]
         cg = [
             r["retention"]["current"]["slope_mib"] for r in records if "retention" in r
@@ -91,6 +111,18 @@ def main():
             f"{median(r['create_ms'] for r in records):12.2f}  {median(r['proof_ms'] for r in records):12.2f}  "
             + (f"{median(cg):19.2f}  {median(pss):17.2f}" if cg else "")
         )
+    for key, records in sorted(grouped.items()):
+        if "burst" not in records[0]:
+            continue
+        client, _, platform, sizes, *_ = key
+        print(
+            f"{client} {platform} uninterrupted serial creates, N={sizes[0]}, median [min..max]"
+        )
+        for metric in records[0]["burst"]:
+            values = [r["burst"][metric] for r in records]
+            print(
+                f"  {metric}: {median(values):.2f} [{min(values):.2f}..{max(values):.2f}]"
+            )
 
 
 if __name__ == "__main__":

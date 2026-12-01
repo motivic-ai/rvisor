@@ -32,3 +32,13 @@ Each trial uses one client process and retains the earlier sandboxes while incre
 - **Responsive loop.** Require a validated guest exec before starting the next create. The throughput includes the first command, connection establishment by the SDK, and all waits. Handle-only rvisor probes poll placement status at 10 ms intervals before issuing a command.
 - **Idle memory.** After verifying each cohort, wait the configured settling interval, default 0.5 s, then sample the parent’s `memory.current` and `memory.stat` and descendant process PSS three times 100 ms apart. Use the median at each cohort size and fit a least-squares line including the zero-sandbox intercept. Cgroup charge includes file cache and kernel allocations. PSS apportions shared resident pages and omits unmapped file cache. Each raw observation includes process counts, executable-level PSS, and a post-cleanup baseline.
 - **Interpretation.** Report medians across trial-level rates and memory slopes, retaining the spread from the raw JSONL. A single serial client, an asynchronous handle response and a fully responsive sandbox answer different capacity questions. The tested retained cohort and the worker’s configured admission limits are separate from any concurrent or fleet maximum.
+
+For an uninterrupted burst, set one cohort size and probe the final sandbox immediately after the last create returns. The example retains 32 sandboxes requesting 32 CPUs and 16 GiB in total. Check current worker reservations before using that size. Replace `rvisor-ready` with `rvisor-handle` or `modal-handle` to change the SDK return condition.
+
+```bash
+python "$bench/cohort.py" --platform rvisor-ready --rvisor-image "$RVISOR_IMAGE_ALIAS" \
+  --sizes 32 --loop create --probe-last-first --out target/serial-create/burst.jsonl
+python "$bench/report.py" target/serial-create/burst.jsonl
+```
+
+The burst report gives first and last quarter return rates, time from the first request until all handles return, time until the last-created sandbox returns a verified command, and the delay between those last two events. It then checks all remaining sandboxes serially and records the total time. These command receipts put upper bounds on guest readiness.

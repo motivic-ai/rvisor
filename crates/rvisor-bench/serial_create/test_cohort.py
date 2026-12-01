@@ -30,6 +30,7 @@ class Tests(unittest.TestCase):
         a = SimpleNamespace(
             platform="rvisor-ready",
             loop="create",
+            probe_last_first=False,
             sizes=[3],
             runtime_cgroup=None,
             rvisor_image="fixture",
@@ -48,6 +49,45 @@ class Tests(unittest.TestCase):
             handle.terminate.assert_called_once_with(grace_ms=0)
             handle.wait.assert_called_once()
         self.assertEqual(events[-1], {"kind": "cleanup", "created": 3, "errors": []})
+
+    def test_last_created_is_probed_immediately_and_each_sandbox_is_checked_once(self):
+        sdk = MagicMock()
+        created, proved = [], []
+
+        def create(**kwargs):
+            marker = kwargs["argv"][-1]
+            created.append(marker)
+            handle = MagicMock()
+
+            def prove(*args, **kwargs):
+                proved.append(marker)
+                return SimpleNamespace(stdout=marker, stderr="", exit_code=7)
+
+            handle.exec.side_effect = prove
+            return handle
+
+        sdk.Sandbox.create.side_effect = create
+        a = SimpleNamespace(
+            platform="rvisor-ready",
+            loop="create",
+            sizes=[4],
+            probe_last_first=True,
+            runtime_cgroup=None,
+            rvisor_image="fixture",
+            cpu=1,
+            memory_mib=512,
+        )
+        events = []
+        with (
+            patch.dict(sys.modules, {"rvisor": sdk}),
+            patch.dict(os.environ, RVISOR_API_URL="http://localhost"),
+        ):
+            cohort.run(a, lambda **row: events.append(row))
+        self.assertEqual(proved, [created[-1], *created[:-1]])
+        batch = events[0]
+        self.assertLess(batch["loop_ms"], batch["last_created_verified_ms"])
+        self.assertLess(batch["last_created_verified_ms"], batch["all_verified_ms"])
+        self.assertEqual(events[1], {"kind": "cleanup", "created": 4, "errors": []})
 
     def test_report_uses_count_over_time_and_refuses_incomplete_proofs(self):
         rows = [
