@@ -18,6 +18,8 @@ use super::sys::{
     KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN, KVM_SYSTEM_EVENT_SUSPEND,
     errno_to_platform_error, last_errno, syscall,
 };
+#[cfg(target_arch = "aarch64")]
+use super::sys::{KVM_EXIT_ARM_NISV, KVM_RUN_OFF_ARM_NISV_ESR_ISS, KVM_RUN_OFF_ARM_NISV_FAULT_IPA};
 #[cfg(target_arch = "x86_64")]
 use super::sys::{
     KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_IO_COUNT,
@@ -517,6 +519,9 @@ enum PendingRead {
 struct VcpuState {
     pending_read: Option<PendingRead>,
     settled: bool,
+    // The last exit was `VmExit::Nisv` and neither `run`, `settle` nor an injection has followed it.
+    #[cfg(target_arch = "aarch64")]
+    nisv: bool,
 }
 
 struct VcpuKickState {
@@ -544,6 +549,11 @@ impl VcpuGuard<'_> {
     #[inline]
     pub(super) fn is_settled(&self) -> bool {
         self.settled
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn take_nisv(&mut self) -> bool {
+        core::mem::take(&mut self._guard.get_mut().nisv)
     }
 }
 
@@ -587,6 +597,8 @@ impl VcpuFd {
             exclusive: exclusive::VcpuExclusive::new(VcpuState {
                 pending_read: None,
                 settled: true,
+                #[cfg(target_arch = "aarch64")]
+                nisv: false,
             }),
             has_run: AtomicBool::new(false),
         }
@@ -648,6 +660,10 @@ impl VcpuFd {
             return Err(PlatformError::InvalidArgument);
         }
         guard.get_mut().settled = false;
+        #[cfg(target_arch = "aarch64")]
+        {
+            guard.get_mut().nisv = false;
+        }
 
         if self.kick.kick_pending.swap(false, Ordering::SeqCst) {
             self.kick.run.immediate_exit().store(0, Ordering::SeqCst);
@@ -715,6 +731,10 @@ impl VcpuFd {
 
         if guard.get_mut().pending_read.is_some() {
             return Err(PlatformError::InvalidArgument);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            guard.get_mut().nisv = false;
         }
 
         if !self.has_run() || guard.get_mut().settled {
@@ -885,7 +905,25 @@ impl VcpuFd {
                 };
                 Ok(VmExit::InternalError(suberror))
             }
-            _ => Err(PlatformError::Unsupported),
+            #[cfg(target_arch = "aarch64")]
+            KVM_EXIT_ARM_NISV => {
+                // SAFETY: `arm_nisv.esr_iss` (32..40) and `arm_nisv.fault_ipa` (40..48)
+                // lie below `KVM_RUN_MIN_MMAP_SIZE`, and caller holds `ExclusiveGuard`
+                // on this vCPU.
+                let (esr_iss, fault_ipa) = unsafe {
+                    (
+                        core::ptr::read_volatile(
+                            (base + KVM_RUN_OFF_ARM_NISV_ESR_ISS) as *const u64,
+                        ),
+                        core::ptr::read_volatile(
+                            (base + KVM_RUN_OFF_ARM_NISV_FAULT_IPA) as *const u64,
+                        ),
+                    )
+                };
+                state.nisv = true;
+                Ok(VmExit::Nisv { esr_iss, fault_ipa })
+            }
+            other => Ok(VmExit::Unknown(other)),
         }
     }
 
@@ -1009,6 +1047,20 @@ pub enum VmExit {
     FailEntry(u64),
     /// KVM internal error (`KVM_EXIT_INTERNAL_ERROR`).
     InternalError(u32),
+    /// Guest data abort outside every memory slot with no instruction syndrome
+    /// (`KVM_EXIT_ARM_NISV`, `ESR_EL2.ISV == 0`). KVM has not skipped the
+    /// faulting instruction: the caller either answers at once with
+    /// `Arm64::inject_external_data_abort` or stops the guest.
+    #[cfg(target_arch = "aarch64")]
+    Nisv {
+        /// Valid bits from `ESR_EL2` (`kvm_run.arm_nisv.esr_iss`).
+        esr_iss: u64,
+        /// Faulting intermediate physical address (`kvm_run.arm_nisv.fault_ipa`).
+        fault_ipa: u64,
+    },
+    /// An exit reason this crate does not decode, carrying `kvm_run.exit_reason`.
+    /// The crate cannot answer it: stop the guest rather than `run` it again.
+    Unknown(u32),
 }
 
 /// Kind of guest system event reported in [`VmExit::SystemEvent`].
