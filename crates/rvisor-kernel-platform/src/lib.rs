@@ -30,7 +30,7 @@ pub use host::{ExportedRegion, LinuxHost};
 pub use cpu::{
     Arm64HostInfo, X86_64HostInfo, arm64_ami_cpu_caps_mask, decode_clflush_line_bytes,
     decode_ctr_dminline_bytes, decode_ctr_iminline_bytes, decode_dczid_block_bytes,
-    x86_64_ami_cpu_caps_mask,
+    x86_64_ami_cpu_caps_mask, x86_64_microarch_level,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use cpu::{arm64_host_info, guest_pac_keys_disabled, host_cpu_features};
