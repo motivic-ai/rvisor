@@ -10,7 +10,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -874,10 +874,9 @@ fn virtqueue_refuses_malformed_descriptor_chains_without_panicking() {
     assert_eq!(irq.config_count(), 1);
     assert_eq!(stats.lock().expect("stats").notify_count, 1);
 
-    // Further non-reset writes (including QueueNotify and InterruptACK) are ignored.
+    // Further non-reset control writes (QueueNotify, non-zero Status) are ignored.
     write_desc(&mem, desc_addr, 0, data_addr, 64, 0, 0);
     mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
-    mmio_write_u32(&mut t, REG_INTERRUPT_ACK, INTERRUPT_CONFIG, &mem, &irq);
     mmio_write_u32(
         &mut t,
         REG_STATUS,
@@ -894,6 +893,15 @@ fn virtqueue_refuses_malformed_descriptor_chains_without_panicking() {
         0
     );
     assert_eq!(stats.lock().expect("stats").notify_count, 1);
+
+    // InterruptACK is honoured while halted so a level-triggered interrupt line can be cleared.
+    mmio_write_u32(&mut t, REG_INTERRUPT_ACK, INTERRUPT_CONFIG, &mem, &irq);
+    assert_eq!(mmio_read_u32(&mut t, REG_INTERRUPT_STATUS), 0);
+    assert_ne!(
+        mmio_read_u32(&mut t, REG_STATUS) & STATUS_DEVICE_NEEDS_RESET,
+        0
+    );
+    assert!(!t.is_active());
 
     // Only Status = 0 resets the device.
     mmio_write_u32(&mut t, REG_STATUS, 0, &mem, &irq);
@@ -969,17 +977,28 @@ fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
     };
     bring_up_device(&mut t, &mem, &irq, VIRTIO_F_VERSION_1, &[layout]);
 
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     // Phase 1: mutator races valid descriptor fields and request headers in a tight loop while
     // the main thread submits and drains >= 5,000 chains through MmioTransport + EchoDevice.
-    let stop_phase1 = Arc::new(AtomicBool::new(false));
+    let stop_phase1 = AtomicBool::new(false);
+    let iters_phase1 = AtomicU64::new(0);
     let mut next_driver_avail: u16 = 0;
 
     std::thread::scope(|s| {
+        let stop_guard = StopOnDrop(&stop_phase1);
         let mem_m = Arc::clone(&mem);
-        let stop_m = Arc::clone(&stop_phase1);
+        let stop_m = &stop_phase1;
+        let iters_m = &iters_phase1;
         let mutator = s.spawn(move || {
             let mut tick: u64 = 0;
-            while !stop_m.load(Ordering::Relaxed) {
+            while !stop_m.load(Ordering::Acquire) {
                 let flip = (tick & 1) == 0;
                 let pair = (tick as u16) % (Q_SIZE / 2);
                 let d_in = pair * 2;
@@ -1011,23 +1030,36 @@ fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
                     0,
                 );
 
-                // Race request headers between valid and bogus op/len values.
+                // Race request headers between valid and bogus op/len values using byte writes
+                // so the test threads race only same-size accesses on those bytes.
                 let (op, declared_len): (u32, u32) = match tick % 4 {
                     0 => (ECHO_OP_COPY, 64),
                     1 => (ECHO_OP_COPY, 128),
                     2 => (0xdead_beef, 0xffff_ffff),
                     _ => (ECHO_OP_COPY, 9999),
                 };
-                let _ = mem_m.store_u32(GuestAddress(BUF_IN_A), op, Ordering::Relaxed);
-                let _ =
-                    mem_m.store_u32(GuestAddress(BUF_IN_A + 4), declared_len, Ordering::Relaxed);
-                let _ = mem_m.store_u32(GuestAddress(BUF_IN_B), op, Ordering::Relaxed);
-                let _ =
-                    mem_m.store_u32(GuestAddress(BUF_IN_B + 4), declared_len, Ordering::Relaxed);
+                let mut hdr = [0u8; 8];
+                hdr[0..4].copy_from_slice(&op.to_le_bytes());
+                hdr[4..8].copy_from_slice(&declared_len.to_le_bytes());
+                let _ = mem_m.write(GuestAddress(BUF_IN_A), &hdr);
+                let _ = mem_m.write(GuestAddress(BUF_IN_B), &hdr);
 
                 tick = tick.wrapping_add(1);
+                iters_m.store(tick, Ordering::Release);
             }
         });
+
+        while iters_phase1.load(Ordering::Acquire) == 0 {
+            assert!(
+                !mutator.is_finished(),
+                "phase 1 mutator exited before completing an iteration"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "phase 1 mutator startup exceeded deadline"
+            );
+            std::hint::spin_loop();
+        }
 
         let target_chains = 5_000usize;
         let mut submitted = 0usize;
@@ -1075,21 +1107,24 @@ fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
             submitted += 1;
         }
 
-        stop_phase1.store(true, Ordering::Release);
+        drop(stop_guard);
         mutator.join().expect("phase 1 mutator panicked");
     });
 
     // Phase 2: hostile concurrent mutation injecting out-of-RAM addresses, overflows, zero
     // lengths, INDIRECT flags, cycles, and wild avail.idx values.
-    let stop_phase2 = Arc::new(AtomicBool::new(false));
+    let stop_phase2 = AtomicBool::new(false);
+    let iters_phase2 = AtomicU64::new(0);
     let mut resets_observed = 0usize;
 
     std::thread::scope(|s| {
+        let stop_guard = StopOnDrop(&stop_phase2);
         let mem_m = Arc::clone(&mem);
-        let stop_m = Arc::clone(&stop_phase2);
+        let stop_m = &stop_phase2;
+        let iters_m = &iters_phase2;
         let mutator = s.spawn(move || {
             let mut tick: u64 = 0;
-            while !stop_m.load(Ordering::Relaxed) {
+            while !stop_m.load(Ordering::Acquire) {
                 match tick % 7 {
                     0 => write_desc(&mem_m, DESC_ADDR, 0, u64::MAX - 4, 16, 0, 0),
                     1 => write_desc(&mem_m, DESC_ADDR, 0, 0xdead_beef_0000, 64, 0, 0),
@@ -1109,8 +1144,21 @@ fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
                     }
                 }
                 tick = tick.wrapping_add(1);
+                iters_m.store(tick, Ordering::Release);
             }
         });
+
+        while iters_phase2.load(Ordering::Acquire) == 0 {
+            assert!(
+                !mutator.is_finished(),
+                "phase 2 mutator exited before completing an iteration"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "phase 2 mutator startup exceeded deadline"
+            );
+            std::hint::spin_loop();
+        }
 
         for _ in 0..2_000 {
             assert!(Instant::now() < deadline, "phase 2 exceeded deadline");
@@ -1143,8 +1191,103 @@ fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
             mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
         }
 
-        stop_phase2.store(true, Ordering::Release);
+        drop(stop_guard);
         mutator.join().expect("phase 2 mutator panicked");
+    });
+
+    // Phase 3: flip descriptor 0's `len` field alone between two valid values and a value above
+    // the device's `max_readable` limit so a double read of `len` is caught.
+    write_desc(&mem, DESC_ADDR, 0, BUF_IN_A, 8 + 64, VIRTQ_DESC_F_NEXT, 1);
+    write_desc(&mem, DESC_ADDR, 1, BUF_OUT_A, 256, VIRTQ_DESC_F_WRITE, 0);
+    mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 0, Ordering::Release)
+        .expect("reset avail.idx");
+    mem.store_u16(GuestAddress(USED_ADDR + 2), 0, Ordering::Release)
+        .expect("reset used.idx");
+    bring_up_device(
+        &mut t,
+        &mem,
+        &irq,
+        VIRTIO_F_VERSION_1,
+        &[QueueLayout {
+            size: Q_SIZE,
+            desc: DESC_ADDR,
+            avail: AVAIL_ADDR,
+            used: USED_ADDR,
+        }],
+    );
+
+    let stop_phase3 = AtomicBool::new(false);
+    let iters_phase3 = AtomicU64::new(0);
+    let mut next_avail_phase3: u16 = 0;
+
+    std::thread::scope(|s| {
+        let stop_guard = StopOnDrop(&stop_phase3);
+        let mem_m = Arc::clone(&mem);
+        let stop_m = &stop_phase3;
+        let iters_m = &iters_phase3;
+        let mutator = s.spawn(move || {
+            const LENS: [u32; 3] = [8 + 64, 8 + 128, 1024];
+            let mut tick: u64 = 0;
+            while !stop_m.load(Ordering::Acquire) {
+                let len = LENS[(tick % 3) as usize];
+                let _ = mem_m.write(GuestAddress(DESC_ADDR + 8), &len.to_le_bytes());
+                tick = tick.wrapping_add(1);
+                iters_m.store(tick, Ordering::Release);
+            }
+        });
+
+        while iters_phase3.load(Ordering::Acquire) == 0 {
+            assert!(
+                !mutator.is_finished(),
+                "phase 3 mutator exited before completing an iteration"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "phase 3 mutator startup exceeded deadline"
+            );
+            std::hint::spin_loop();
+        }
+
+        for _ in 0..5_000 {
+            assert!(Instant::now() < deadline, "phase 3 exceeded deadline");
+            if !t.is_active() {
+                next_avail_phase3 = 0;
+                mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 0, Ordering::Release)
+                    .expect("reset avail.idx");
+                mem.store_u16(GuestAddress(USED_ADDR + 2), 0, Ordering::Release)
+                    .expect("reset used.idx");
+                bring_up_device(
+                    &mut t,
+                    &mem,
+                    &irq,
+                    VIRTIO_F_VERSION_1,
+                    &[QueueLayout {
+                        size: Q_SIZE,
+                        desc: DESC_ADDR,
+                        avail: AVAIL_ADDR,
+                        used: USED_ADDR,
+                    }],
+                );
+            }
+            let slot = u64::from(next_avail_phase3 & (Q_SIZE - 1));
+            mem.store_u16(
+                GuestAddress(AVAIL_ADDR + 4 + slot * 2),
+                0,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+            next_avail_phase3 = next_avail_phase3.wrapping_add(1);
+            mem.store_u16(
+                GuestAddress(AVAIL_ADDR + 2),
+                next_avail_phase3,
+                Ordering::Release,
+            )
+            .expect("avail.idx");
+            mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
+        }
+
+        drop(stop_guard);
+        mutator.join().expect("phase 3 mutator panicked");
     });
 
     let st = stats.lock().expect("stats");
@@ -1589,6 +1732,56 @@ fn out_of_order_and_malformed_transport_writes_fail_closed() {
     mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 1, &mem, &irq);
     mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, u32::MAX, &mem, &irq);
     assert_eq!(stats.lock().expect("stats").notify_count, 0);
+
+    // On an active device, QueueReady = 0 is ignored: the queue stays ready and serves requests.
+    mmio_write_u32(&mut t, REG_QUEUE_SEL, 0, &mem, &irq);
+    mmio_write_u32(&mut t, REG_QUEUE_READY, 0, &mem, &irq);
+    assert_eq!(mmio_read_u32(&mut t, REG_QUEUE_READY), 1);
+    assert!(t.queues()[0].is_ready());
+    assert_eq!(t.queues()[0].size(), 16);
+    assert!(t.is_active());
+
+    let req_addr = RAM_BASE + 0x1_0000;
+    let resp_addr = RAM_BASE + 0x1_0100;
+    let payload = b"still active";
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(&ECHO_OP_COPY.to_le_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    mem.write(GuestAddress(req_addr), &frame).expect("frame");
+    write_desc(
+        &mem,
+        good_desc,
+        0,
+        req_addr,
+        frame.len() as u32,
+        VIRTQ_DESC_F_NEXT,
+        1,
+    );
+    write_desc(&mem, good_desc, 1, resp_addr, 64, VIRTQ_DESC_F_WRITE, 0);
+    mem.store_u16(GuestAddress(good_avail + 4), 0, Ordering::Relaxed)
+        .expect("avail ring[0]");
+    mem.store_u16(GuestAddress(good_avail + 2), 1, Ordering::Release)
+        .expect("avail.idx = 1");
+    mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
+
+    assert_eq!(
+        mem.load_u16(GuestAddress(good_used + 2), Ordering::Acquire),
+        Ok(1)
+    );
+    let mut echoed = vec![0u8; payload.len()];
+    mem.read(GuestAddress(resp_addr), &mut echoed)
+        .expect("read response");
+    assert_eq!(echoed.as_slice(), payload);
+    assert_eq!(stats.lock().expect("stats").completed_requests, 1);
+    assert_eq!(mmio_read_u32(&mut t, REG_INTERRUPT_STATUS), INTERRUPT_VRING);
+
+    // InterruptACK is also honoured in FAILED state.
+    mmio_write_u32(&mut t, REG_STATUS, STATUS_FAILED, &mem, &irq);
+    assert_ne!(mmio_read_u32(&mut t, REG_STATUS) & STATUS_FAILED, 0);
+    mmio_write_u32(&mut t, REG_INTERRUPT_ACK, INTERRUPT_VRING, &mem, &irq);
+    assert_eq!(mmio_read_u32(&mut t, REG_INTERRUPT_STATUS), 0);
+    assert_ne!(mmio_read_u32(&mut t, REG_STATUS) & STATUS_FAILED, 0);
 }
 
 /// A guest that floods console output faster than the host reads it, or submits the largest

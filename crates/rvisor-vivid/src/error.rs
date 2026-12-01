@@ -55,7 +55,7 @@ pub enum Error {
     QueueNotReady,
     /// Virtqueue previously encountered a fatal guest error and requires a device reset.
     QueueFaulted,
-    /// Driver advanced `avail.idx` by more than the queue size since the last pop.
+    /// Driver made more than the queue size buffers outstanding in `avail.idx`.
     AvailIndexOutOfBounds {
         /// Observed `avail.idx` value.
         avail_idx: u16,
@@ -64,6 +64,8 @@ pub enum Error {
         /// Configured queue size.
         size: u16,
     },
+    /// Device attempted to push a used buffer when no popped buffer is outstanding.
+    NoOutstandingBuffers,
     /// Descriptor index is outside `0..size`.
     DescriptorIndexOutOfBounds {
         /// Out-of-bounds descriptor index.
@@ -126,8 +128,9 @@ impl fmt::Display for Error {
                 size,
             } => write!(
                 f,
-                "avail.idx {avail_idx} ahead of next_avail {next_avail} by more than queue size {size}"
+                "avail.idx {avail_idx} (next_avail {next_avail}) exceeds queue size {size} outstanding buffers"
             ),
+            Self::NoOutstandingBuffers => write!(f, "no outstanding buffers to mark used"),
             Self::DescriptorIndexOutOfBounds { index, size } => {
                 write!(f, "descriptor index {index} outside queue size {size}")
             }

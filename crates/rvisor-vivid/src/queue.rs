@@ -380,7 +380,11 @@ impl Queue {
         if pending == 0 {
             return Ok(None);
         }
-        if pending > size {
+        // Virtio 1.2 section 2.7.13: at most `size` buffers may be outstanding between
+        // `next_used` and `avail.idx`; summing `in_flight + pending` also rejects a driver
+        // moving `avail.idx` backwards into `[next_used, next_avail)`.
+        let in_flight = self.next_avail.wrapping_sub(self.next_used);
+        if u32::from(in_flight) + u32::from(pending) > u32::from(size) {
             return Err(Error::AvailIndexOutOfBounds {
                 avail_idx,
                 next_avail: self.next_avail,
@@ -531,6 +535,9 @@ impl Queue {
     }
 
     /// Publishes one completed descriptor chain to the used ring with `Release` ordering.
+    ///
+    /// Returns [`Error::NoOutstandingBuffers`] without faulting the queue when no popped buffer is
+    /// awaiting completion.
     pub fn push_used(
         &mut self,
         mem: &GuestMemory,
@@ -542,6 +549,9 @@ impl Queue {
         }
         if !self.ready {
             return Err(Error::QueueNotReady);
+        }
+        if self.next_used == self.next_avail {
+            return Err(Error::NoOutstandingBuffers);
         }
         let size = self.size;
         if head >= size {
@@ -820,5 +830,142 @@ mod tests {
             assert!(chain.readable.capacity() <= usize::from(size));
             assert!(chain.writable.capacity() <= usize::from(size));
         }
+    }
+
+    #[test]
+    fn pop_enforces_outstanding_buffer_bound_across_held_chains() {
+        let mem = make_mem();
+        let mut q = make_ready_queue(&mem, 4);
+        write_desc(&mem, 0, DATA_ADDR, 64, 0, 0);
+
+        for slot in 0u64..4 {
+            mem.store_u16(
+                GuestAddress(AVAIL_ADDR + 4 + slot * 2),
+                0,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+        }
+        // Hold 2 popped chains without calling push_used, then submit and hold 2 more (total 4).
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 2, Ordering::Release)
+            .expect("avail.idx = 2");
+        assert!(q.pop(&mem, 1024, 1024).expect("pop 1").is_some());
+        assert!(q.pop(&mem, 1024, 1024).expect("pop 2").is_some());
+        assert_eq!(q.pop(&mem, 1024, 1024), Ok(None));
+
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 4, Ordering::Release)
+            .expect("avail.idx = 4");
+        assert!(q.pop(&mem, 1024, 1024).expect("pop 3").is_some());
+        assert!(q.pop(&mem, 1024, 1024).expect("pop 4").is_some());
+        assert_eq!(q.pop(&mem, 1024, 1024), Ok(None));
+
+        // A 5th outstanding buffer exceeds queue size 4 even though pending == 1.
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 5, Ordering::Release)
+            .expect("avail.idx = 5");
+        assert_eq!(
+            q.pop(&mem, 1024, 1024),
+            Err(Error::AvailIndexOutOfBounds {
+                avail_idx: 5,
+                next_avail: 4,
+                size: 4,
+            })
+        );
+        assert!(q.is_faulted());
+
+        // Moving avail.idx backwards into [next_used, next_avail) must also be rejected.
+        let mut q2 = make_ready_queue(&mem, 4);
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 2, Ordering::Release)
+            .expect("avail.idx = 2");
+        assert!(q2.pop(&mem, 1024, 1024).expect("pop 1").is_some());
+        assert!(q2.pop(&mem, 1024, 1024).expect("pop 2").is_some());
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 1, Ordering::Release)
+            .expect("avail.idx = 1");
+        assert_eq!(
+            q2.pop(&mem, 1024, 1024),
+            Err(Error::AvailIndexOutOfBounds {
+                avail_idx: 1,
+                next_avail: 2,
+                size: 4,
+            })
+        );
+        assert!(q2.is_faulted());
+
+        // Wrapping across u16::MAX with held chains still enforces the bound.
+        let mut q3 = make_ready_queue(&mem, 4);
+        let base = u16::MAX - 1;
+        q3.next_avail = base;
+        q3.next_used = base;
+        mem.store_u16(
+            GuestAddress(AVAIL_ADDR + 2),
+            base.wrapping_add(4),
+            Ordering::Release,
+        )
+        .expect("avail.idx wrap +4");
+        for _ in 0..4 {
+            assert!(q3.pop(&mem, 1024, 1024).expect("pop wrap").is_some());
+        }
+        mem.store_u16(
+            GuestAddress(AVAIL_ADDR + 2),
+            base.wrapping_add(5),
+            Ordering::Release,
+        )
+        .expect("avail.idx wrap +5");
+        assert_eq!(
+            q3.pop(&mem, 1024, 1024),
+            Err(Error::AvailIndexOutOfBounds {
+                avail_idx: base.wrapping_add(5),
+                next_avail: base.wrapping_add(4),
+                size: 4,
+            })
+        );
+        assert!(q3.is_faulted());
+    }
+
+    #[test]
+    fn push_used_refuses_when_nothing_outstanding_without_faulting() {
+        let mem = make_mem();
+        let mut q = make_ready_queue(&mem, 4);
+        write_desc(&mem, 0, DATA_ADDR, 64, 0, 0);
+
+        assert_eq!(q.push_used(&mem, 0, 0), Err(Error::NoOutstandingBuffers));
+        assert!(!q.is_faulted());
+        assert_eq!(
+            mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
+            Ok(0)
+        );
+
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 4), 0, Ordering::Relaxed)
+            .expect("avail ring[0]");
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 1, Ordering::Release)
+            .expect("avail.idx = 1");
+        let chain = q.pop(&mem, 1024, 1024).expect("pop 1").expect("chain 1");
+        assert_eq!(q.push_used(&mem, chain.head, 12), Ok(()));
+        assert_eq!(
+            mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
+            Ok(1)
+        );
+
+        // Second push_used without a second pop fails without faulting the queue.
+        assert_eq!(
+            q.push_used(&mem, chain.head, 0),
+            Err(Error::NoOutstandingBuffers)
+        );
+        assert!(!q.is_faulted());
+        assert_eq!(
+            mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
+            Ok(1)
+        );
+
+        // Queue remains usable afterwards.
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 6), 0, Ordering::Relaxed)
+            .expect("avail ring[1]");
+        mem.store_u16(GuestAddress(AVAIL_ADDR + 2), 2, Ordering::Release)
+            .expect("avail.idx = 2");
+        let chain2 = q.pop(&mem, 1024, 1024).expect("pop 2").expect("chain 2");
+        assert_eq!(q.push_used(&mem, chain2.head, 4), Ok(()));
+        assert_eq!(
+            mem.load_u16(GuestAddress(USED_ADDR + 2), Ordering::Acquire),
+            Ok(2)
+        );
     }
 }

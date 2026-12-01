@@ -125,7 +125,8 @@ impl Interrupt for TransportInterrupt<'_> {
 /// unassigned offsets, out-of-order state transitions, and malformed queue configurations fail
 /// closed without panicking. Any queue fault during [`VirtioDevice::queue_notify`] sets
 /// [`STATUS_DEVICE_NEEDS_RESET`], signals a configuration change interrupt, and refuses all
-/// further writes until the driver resets the device by writing `0` to `Status`.
+/// further writes except `Status = 0` (reset) and `InterruptACK` until the driver resets the
+/// device.
 pub struct MmioTransport {
     device: Box<dyn VirtioDevice>,
     queues: Vec<Queue>,
@@ -310,6 +311,12 @@ impl MmioTransport {
             return;
         }
 
+        if offset == REG_INTERRUPT_ACK {
+            self.interrupt_status
+                .fetch_and(!(val & INTERRUPT_MASK), Ordering::AcqRel);
+            return;
+        }
+
         if self.is_halted() {
             return;
         }
@@ -396,7 +403,9 @@ impl MmioTransport {
             }
             REG_QUEUE_READY => match val {
                 0 => {
-                    if let Some(q) = self.selected_queue_mut() {
+                    if self.can_configure_queues()
+                        && let Some(q) = self.selected_queue_mut()
+                    {
                         q.reset();
                     }
                 }
@@ -433,10 +442,6 @@ impl MmioTransport {
                     self.activated = false;
                     proxy.signal_config_change();
                 }
-            }
-            REG_INTERRUPT_ACK => {
-                self.interrupt_status
-                    .fetch_and(!(val & INTERRUPT_MASK), Ordering::AcqRel);
             }
             REG_STATUS => {
                 self.write_status(val);

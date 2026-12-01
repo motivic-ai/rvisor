@@ -24,21 +24,27 @@ impl Drop for RamMapping {
     }
 }
 
-// SAFETY: The `MAP_SHARED` mapping is kept mapped for the lifetime of the
-// `Arc<RamMapping>` and is written concurrently by the guest. Every host access
-// uses bounds-checked atomic operations (`AtomicU8`/`AtomicU16`/`AtomicU32`/
-// `AtomicU64`) at aligned offsets, so concurrent writes yield some value rather
-// than undefined behaviour.
+// SAFETY: `base` points to a `MAP_SHARED` mapping of `len` bytes that stays
+// mapped for the lifetime of `Arc<RamMapping>`; it has no thread-local state.
+// See `GuestRam` for the concurrent-access invariant.
 unsafe impl Send for RamMapping {}
-// SAFETY: Same invariant as `Send` above: the `MAP_SHARED` mapping stays mapped
-// for the lifetime of the `Arc`, and all host accesses use bounds-checked
-// aligned atomic operations, preventing data races across host threads and the
-// guest.
+// SAFETY: `base` points to a `MAP_SHARED` mapping of `len` bytes that stays
+// mapped for the lifetime of `Arc<RamMapping>`, and every accessor checks
+// bounds and alignment without forming references into guest memory. See
+// `GuestRam` for the concurrent-access invariant.
 unsafe impl Sync for RamMapping {}
 
-/// One region of guest RAM, mapped into this process. All access is
-/// bounds-checked and performed through atomic operations without forming
-/// plain Rust references into guest memory.
+/// One region of guest RAM, mapped into this process.
+///
+/// Byte-wise [`read`](Self::read)/[`write`](Self::write) and the aligned 2-, 4-,
+/// and 8-byte accessors may be used on overlapping bytes from different threads,
+/// and the guest writes the same memory outside the language altogether. Rust's
+/// atomic model, like C++'s, does not define racing atomic accesses of different
+/// sizes; this type relies on what its two targets guarantee, that an aligned
+/// 1-, 2-, 4-, or 8-byte load or store on x86-64 and aarch64 is a single access,
+/// so a racing reader sees some mix of old and new bytes and nothing else. No
+/// reference to guest memory is ever formed. Callers that need a consistent
+/// multi-byte value use one aligned accessor of that width.
 pub struct GuestRam {
     mapping: Arc<RamMapping>,
 }
@@ -151,11 +157,10 @@ impl GuestRam {
         }
         let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
         // SAFETY: `self.mapping.base` points to a `MAP_SHARED` mapping of
-        // `self.mapping.len` bytes kept mapped for the lifetime of the `Arc`,
-        // and `off + out.len() <= self.mapping.len`. `AtomicU8` has the size
-        // and alignment of `u8`; loading each byte with `Ordering::Relaxed`
-        // makes a concurrent write by the guest or another thread yield some
-        // byte value rather than undefined behaviour.
+        // `self.mapping.len` bytes kept mapped for the lifetime of
+        // `self.mapping`, and `off + out.len() <= self.mapping.len`.
+        // `AtomicU8` has size and alignment 1, so each byte pointer is in
+        // bounds and aligned. See `GuestRam` for concurrent access.
         unsafe {
             let src = self.mapping.base.add(off);
             for (i, dst) in out.iter_mut().enumerate() {
@@ -179,11 +184,10 @@ impl GuestRam {
         }
         let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
         // SAFETY: `self.mapping.base` points to a writable `MAP_SHARED` mapping
-        // of `self.mapping.len` bytes kept mapped for the lifetime of the `Arc`,
-        // and `off + data.len() <= self.mapping.len`. `AtomicU8` has the size
-        // and alignment of `u8`; storing each byte with `Ordering::Relaxed`
-        // makes a concurrent access by the guest or another thread yield some
-        // byte value rather than undefined behaviour.
+        // of `self.mapping.len` bytes kept mapped for the lifetime of
+        // `self.mapping`, and `off + data.len() <= self.mapping.len`.
+        // `AtomicU8` has size and alignment 1, so each byte pointer is in
+        // bounds and aligned. See `GuestRam` for concurrent access.
         unsafe {
             let dst = self.mapping.base.add(off);
             for (i, &byte) in data.iter().enumerate() {
@@ -218,8 +222,7 @@ impl GuestRam {
         // mapped for the lifetime of `self.mapping`. `off` is a multiple of 2
         // and `off + 2 <= self.mapping.len`, so `base.add(off).cast::<u16>()`
         // is in bounds and 2-byte aligned, matching `AtomicU16`. `order` was
-        // validated for loads, and atomic access prevents data races with the
-        // guest or other host threads.
+        // validated for loads. See `GuestRam` for concurrent access.
         let raw =
             unsafe { AtomicU16::from_ptr(self.mapping.base.add(off).cast::<u16>()).load(order) };
         Ok(u16::from_le(raw))
@@ -233,11 +236,11 @@ impl GuestRam {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 2)?;
         // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
-        // mapping kept alive for the lifetime of `self.mapping`. `off` is a
+        // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 2 and `off + 2 <= self.mapping.len`, so
         // `base.add(off).cast::<u16>()` is in bounds and 2-byte aligned,
-        // matching `AtomicU16`. `order` was validated for stores, and atomic
-        // access prevents data races with the guest or other host threads.
+        // matching `AtomicU16`. `order` was validated for stores. See
+        // `GuestRam` for concurrent access.
         unsafe {
             AtomicU16::from_ptr(self.mapping.base.add(off).cast::<u16>())
                 .store(value.to_le(), order);
@@ -256,8 +259,7 @@ impl GuestRam {
         // mapped for the lifetime of `self.mapping`. `off` is a multiple of 4
         // and `off + 4 <= self.mapping.len`, so `base.add(off).cast::<u32>()`
         // is in bounds and 4-byte aligned, matching `AtomicU32`. `order` was
-        // validated for loads, and atomic access prevents data races with the
-        // guest or other host threads.
+        // validated for loads. See `GuestRam` for concurrent access.
         let raw =
             unsafe { AtomicU32::from_ptr(self.mapping.base.add(off).cast::<u32>()).load(order) };
         Ok(u32::from_le(raw))
@@ -271,11 +273,11 @@ impl GuestRam {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 4)?;
         // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
-        // mapping kept alive for the lifetime of `self.mapping`. `off` is a
+        // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 4 and `off + 4 <= self.mapping.len`, so
         // `base.add(off).cast::<u32>()` is in bounds and 4-byte aligned,
-        // matching `AtomicU32`. `order` was validated for stores, and atomic
-        // access prevents data races with the guest or other host threads.
+        // matching `AtomicU32`. `order` was validated for stores. See
+        // `GuestRam` for concurrent access.
         unsafe {
             AtomicU32::from_ptr(self.mapping.base.add(off).cast::<u32>())
                 .store(value.to_le(), order);
@@ -294,8 +296,7 @@ impl GuestRam {
         // mapped for the lifetime of `self.mapping`. `off` is a multiple of 8
         // and `off + 8 <= self.mapping.len`, so `base.add(off).cast::<u64>()`
         // is in bounds and 8-byte aligned, matching `AtomicU64`. `order` was
-        // validated for loads, and atomic access prevents data races with the
-        // guest or other host threads.
+        // validated for loads. See `GuestRam` for concurrent access.
         let raw =
             unsafe { AtomicU64::from_ptr(self.mapping.base.add(off).cast::<u64>()).load(order) };
         Ok(u64::from_le(raw))
@@ -309,11 +310,11 @@ impl GuestRam {
         check_store_ordering(order)?;
         let off = self.checked_aligned_offset(offset, 8)?;
         // SAFETY: `self.mapping.base` is a writable page-aligned `MAP_SHARED`
-        // mapping kept alive for the lifetime of `self.mapping`. `off` is a
+        // mapping kept mapped for the lifetime of `self.mapping`. `off` is a
         // multiple of 8 and `off + 8 <= self.mapping.len`, so
         // `base.add(off).cast::<u64>()` is in bounds and 8-byte aligned,
-        // matching `AtomicU64`. `order` was validated for stores, and atomic
-        // access prevents data races with the guest or other host threads.
+        // matching `AtomicU64`. `order` was validated for stores. See
+        // `GuestRam` for concurrent access.
         unsafe {
             AtomicU64::from_ptr(self.mapping.base.add(off).cast::<u64>())
                 .store(value.to_le(), order);
