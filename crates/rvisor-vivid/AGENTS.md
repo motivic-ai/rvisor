@@ -1,0 +1,50 @@
+# `rvisor-vivid` — Package V0
+
+Swath: platform. The x86-64 machine is the platform-x86 lead's; the arm64 machine is the platform-arm64 lead's. Design: `docs/designs/vivid-machine.md`; where this brief and that document differ on the platform interface, the document and the code in `rvisor-kernel-platform/src/kvm/` are right.
+
+## Goal
+
+Vivid is a second job runtime beside the warden. The warden is a userspace Linux kernel for one process tree. Vivid is a virtual machine monitor: the guest brings its own kernel and this crate is the machine around it. V0 is the first machine, a Linux guest on x86-64 KVM that reaches an `exec` through the guest agent and survives snapshot and restore:
+
+- **Machine loop:** one thread per vCPU on `VcpuFd::run`, exits dispatched to devices, pause and resume, power-off and reset.
+- **virtio over MMIO:** the transport, split virtqueues, and two devices, console and block. Queue notifications arrive by `ioeventfd` and interrupts leave by `irqfd`.
+- **Linux direct boot:** an uncompressed kernel image, the boot parameters and command line, and the processor table, written into guest RAM by the monitor.
+- **Save and restore:** the machine configuration, the ISA state blob from the platform crate, and this crate's own device state.
+
+Not in V0: PCI, ACPI, firmware, Windows, virtio-net (the network swath adds it on this transport), device passthrough, memory ballooning, and the `JobRuntime` byte, which is proposed only after the V0 proof is on `main`.
+
+## The boundary
+
+- This crate carries `#![forbid(unsafe_code)]` and is not on the allowlist. It never holds a KVM descriptor or a pointer into guest memory.
+- Everything that needs `unsafe` is in `rvisor-kernel-platform/src/kvm/`, behind safe public types: `Kvm`, `Vm`, `VcpuFd`, `VmExit`, `Kicker`, `GuestRam`, and the per-ISA `MachineArch` implementation. If something here seems to need `unsafe`, the platform crate is missing a safe function; add it there.
+- Everything read from the guest is hostile input: register writes, queue addresses, descriptor chains, request headers. Validate before use, bound every loop by the queue size, and return an error. A guest must not be able to make the monitor panic.
+- Guest RAM is read and written only through `GuestRam`, by copy. Copy a descriptor or a header out once and use the copy; the guest can change the original between two reads.
+
+## Needs Merged First
+
+- The KVM machine interface in `rvisor-kernel-platform` (`MachineArch::build`, exits, `irqfd`, `ioeventfd`, `GuestRam`), then `save` and `restore`.
+- For the boot tests, `cargo xtask fixtures --vivid`, which lands with the first of them.
+
+The transport, queue, console and block behaviours need neither KVM nor a guest kernel: test them against a `GuestRam` and a driver written in the test.
+
+## Acceptance Command
+
+```sh
+cargo xtask test rvisor-vivid acceptance_v0
+```
+
+The acceptance names include what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, a fatal exit. Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
+
+## Measurement
+
+The isolated comparison is Firecracker on the same host with the same kernel, root filesystem and workload, from a committed bench in this crate that takes the Firecracker binary as an argument and records its release: boot to first exec, exec latency, restore to useful work, host RAM per VM, virtio throughput. Results go in this crate's `BENCHMARKS.md` under the root rules. The end-to-end comparison through the SDK is devex's and lives in `rvisor-bench`.
+
+## Known Hazards
+
+- **Creation order differs by ISA.** x86-64 KVM refuses an interrupt controller once a vCPU exists; arm64 KVM refuses a vCPU once its controller is initialised. `MachineArch::build` owns the order. Do not create vCPUs or the controller from this crate.
+- **`restore` runs once, on a freshly built machine** whose vCPUs have never entered the guest, built from the configuration stored beside the saved state.
+- **A device thread and a vCPU thread can touch the same queue.** Pause stops device threads at a queue boundary before state is saved.
+- **KVM records only guest writes as dirty.** What a device writes into guest RAM is not in KVM's dirty log; an incremental snapshot needs both.
+- **A Linux guest without ACPI never powers off on x86-64**: it halts with interrupts off and stays in the guest. Boot with `reboot=k` so that a reboot is a reset the monitor sees. How the guest asks for power-off there is an open question in the design document.
+- **Port I/O exists only on x86-64.** Keep it out of anything a device or the transport depends on.
+- **Hosts are cloud VMs with nested virtualisation.** Numbers from them compare Vivid with Firecracker on that host and say nothing about bare metal.

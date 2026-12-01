@@ -409,6 +409,13 @@ impl SnapshotManifest {
                 ));
             }
         }
+        if has_image && self.format_version <= LAST_VERSION_WITHOUT_IMAGE_FILES {
+            return Err(SnapshotError::InvalidManifest(format!(
+                "an {RVIM_FS_KIND} root needs manifest version {} or later, got {}",
+                LAST_VERSION_WITHOUT_IMAGE_FILES + 1,
+                self.format_version
+            )));
+        }
 
         if self.mode == SnapshotMode::Full && self.parent_manifest.is_some() {
             return Err(SnapshotError::InvalidManifest(

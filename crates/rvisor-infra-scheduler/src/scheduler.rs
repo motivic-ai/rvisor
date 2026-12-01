@@ -152,7 +152,7 @@ impl fmt::Debug for LogMode {
 }
 
 /// Configuration for [`SchedulerServer::start`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchedulerConfig {
     /// TCP bind address (`host:port`, supports `127.0.0.1:0` for ephemeral port).
     pub listen: String,
@@ -179,6 +179,34 @@ pub struct SchedulerConfig {
     /// Upper bound in milliseconds on how long a job may wait while every live worker is
     /// excluded before failing cleanly with an exit record.
     pub all_excluded_timeout_ms: u64,
+    /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
+    /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
+    pub tunnel_key: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for SchedulerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchedulerConfig")
+            .field("listen", &self.listen)
+            .field("log_mode", &self.log_mode)
+            .field("lease_duration_ms", &self.lease_duration_ms)
+            .field("fence_margin_ms", &self.fence_margin_ms)
+            .field("telemetry_interval_ms", &self.telemetry_interval_ms)
+            .field("max_connections", &self.max_connections)
+            .field("batch_room_shards", &self.batch_room_shards)
+            .field("membership_addrs", &self.membership_addrs)
+            .field(
+                "exclusion_initial_backoff_ms",
+                &self.exclusion_initial_backoff_ms,
+            )
+            .field("exclusion_max_backoff_ms", &self.exclusion_max_backoff_ms)
+            .field("all_excluded_timeout_ms", &self.all_excluded_timeout_ms)
+            .field(
+                "tunnel_key",
+                &self.tunnel_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SchedulerConfig {
@@ -201,6 +229,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -221,6 +250,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -240,6 +270,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -298,6 +329,12 @@ impl SchedulerConfig {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "all_excluded_timeout_ms must be > 0",
+            ));
+        }
+        if self.tunnel_key == Some([0u8; 32]) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "tunnel_key must not be all zeros",
             ));
         }
         Ok(())
@@ -1342,6 +1379,7 @@ struct SchedulerShared {
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
     max_connections: usize,
+    tunnel_key: [u8; 32],
     log: LogHandle,
     plugin_host: PluginHost,
     state: Mutex<SchedulerState>,
@@ -1860,6 +1898,10 @@ impl SchedulerServer {
     /// log-poller, and placement threads.
     pub fn start(config: SchedulerConfig) -> io::Result<Self> {
         config.validate()?;
+        let tunnel_key = match config.tunnel_key {
+            Some(key) => key,
+            None => generate_tunnel_key()?,
+        };
 
         let (log_handle, shard_id, initial_leader_term) = match config.log_mode {
             LogMode::Embedded {
@@ -1993,6 +2035,7 @@ impl SchedulerServer {
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
             max_connections: config.max_connections,
+            tunnel_key,
             log: log_handle,
             plugin_host,
             state: Mutex::new(initial_state),
@@ -3111,12 +3154,7 @@ fn handle_worker_connection(
         return;
     };
 
-    // 3. Fail closed if OS cryptographic entropy (`/dev/urandom`) is unavailable.
-    let Ok(tunnel_key) = generate_tunnel_key() else {
-        return;
-    };
-
-    // 4. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
+    // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
     let (worker_id, lease_term, lease_expires_at) = {
         let mut state = shared.lock_state();
@@ -3152,7 +3190,7 @@ fn handle_worker_connection(
         lease_term,
         lease_duration_ms: shared.lease_duration_ms,
         fence_margin_ms: shared.fence_margin_ms,
-        tunnel_key,
+        tunnel_key: shared.tunnel_key,
         telemetry_interval_ms: shared.telemetry_interval_ms,
     });
 
@@ -4590,11 +4628,16 @@ fn bind_tcp_fast(addr: &str) -> io::Result<TcpListener> {
 }
 
 /// Read 32 bytes of cryptographic entropy from `/dev/urandom`, failing closed
-/// if the OS entropy source cannot be opened or read.
+/// if the OS entropy source cannot be opened, read, or returns all zeros.
 fn generate_tunnel_key() -> io::Result<[u8; 32]> {
     let mut key = [0u8; 32];
     let mut urandom = File::open("/dev/urandom")?;
     urandom.read_exact(&mut key)?;
+    if key == [0u8; 32] {
+        return Err(io::Error::other(
+            "OS entropy source returned an all-zero tunnel key",
+        ));
+    }
     Ok(key)
 }
 
@@ -4728,5 +4771,23 @@ mod tests {
                 .copied(),
             Some(((MAX_REFUSED_JOBS_HISTORY + extra) as u64 + 10, reason))
         );
+    }
+
+    #[test]
+    fn scheduler_config_debug_redacts_tunnel_key_and_rejects_all_zeros() {
+        let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+        cfg.tunnel_key = Some([0xab; 32]);
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("tunnel_key: Some(\"<redacted>\")"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("171"), "{rendered}");
+        assert!(!rendered.contains("ab"), "{rendered}");
+        assert!(cfg.validate().is_ok());
+
+        cfg.tunnel_key = Some([0u8; 32]);
+        let err = cfg.validate().expect_err("all-zero tunnel_key must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }

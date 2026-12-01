@@ -387,7 +387,7 @@ def serve(args, app):
     if args.heartbeat:
         from heartbeat import CoordinatorHeartbeat
         heartbeat = CoordinatorHeartbeat(args.repo)
-    workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
+    workflow_id = None
     memory_arches = {"auto": {"x86_64"}, "memory": set(ARCHES), "filesystem": set()}[args.restore]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
         active = {}
@@ -412,6 +412,8 @@ def serve(args, app):
                 time.sleep(10)
                 continue
             try:
+                # Asked here so a coordinator started while GitHub refuses calls waits like any other scan.
+                workflow_id = workflow_id or gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
                 jobs, conclusion = queued(args.repo, args.run, workflow_id, seen)
             except GitHubUnavailable as error:
                 print(error, flush=True)
@@ -431,7 +433,8 @@ def serve(args, app):
                         heartbeat.poll_succeeded(args.images)
                 except OSError as error:
                     print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
-            for job, arch, label in jobs:
+            # A job already on a runner from here is reattached before queued work takes the slots.
+            for job, arch, label in sorted(jobs, key=lambda offer: offer[0]["status"] != "in_progress"):
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
