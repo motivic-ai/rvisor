@@ -402,6 +402,7 @@ fn composite_live_root_source_merges_dedupes_and_fails_closed() {
         argv: vec!["/bin/fn".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (data_spilled, _) = store.put_data(b"data-service-spilled-blob").unwrap();

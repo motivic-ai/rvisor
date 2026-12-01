@@ -490,6 +490,7 @@ fn put_guest_spec(store: &LocalDirStore, image: BlobId, program: &str, argv: &[&
             argv,
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec

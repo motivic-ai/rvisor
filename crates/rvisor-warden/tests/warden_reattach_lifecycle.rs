@@ -327,6 +327,7 @@ mod linux_e2e {
             argv: vec!["/bin/guest".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("put ColdBootSpec");
         spec_id
