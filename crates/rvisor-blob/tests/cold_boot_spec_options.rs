@@ -4,10 +4,10 @@
 //! readers, strict validation, boundary sizes, and truncation safety.
 
 use rvisor_blob::{
-    BlobError, COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS,
+    BlobClass, BlobError, BlobId, BlobStore, COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS,
     COLD_BOOT_SPEC_VERSION_OPTIONS, ColdBootOptions, ColdBootSpec, IndexEnvelope, IndexKind,
     MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
-    VolumeMountSpec, hash_data,
+    MemoryStore, VolumeMountSpec, hash_data,
 };
 
 fn base_spec(tty: bool) -> ColdBootSpec {
@@ -651,4 +651,169 @@ fn every_strict_prefix_is_rejected_without_panicking() {
             "payload prefix len {len} should fail"
         );
     }
+}
+
+#[test]
+fn volume_mounts_body_truncation_and_oversize_path_len_are_rejected() {
+    let mounts_body = raw_mounts_body(&[
+        (0x0102_0304_0506_0708, 1, b"/mnt/a"),
+        (0x1112_1314_1516_1718, 0, b"/mnt/bb"),
+    ]);
+
+    // Every strict prefix of a valid 2-mount body wrapped with matching outer section length
+    // hits an inner read/slice bound inside `decode_volume_mounts` and returns `BufferTooShort`.
+    for k in 1..mounts_body.len() {
+        let env = raw_v3_envelope(0, &[(4, &mounts_body[..k])]);
+        assert!(
+            matches!(
+                ColdBootSpec::from_envelope_with_options(&env),
+                Err(BlobError::BufferTooShort { .. })
+            ),
+            "mounts body prefix len {k} should fail with BufferTooShort"
+        );
+    }
+
+    // Well-framed tag-4 body whose inner `path_len` runs past the section body.
+    for bad_path_len in [100u16, u16::MAX] {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        body.extend_from_slice(&1u64.to_le_bytes()); // volume_id = 1
+        body.extend_from_slice(&0u32.to_le_bytes()); // flags = 0
+        body.extend_from_slice(&bad_path_len.to_le_bytes());
+        body.extend_from_slice(b"/a");
+
+        let env = raw_v3_envelope(0, &[(4, &body)]);
+        assert!(
+            matches!(
+                ColdBootSpec::from_envelope_with_options(&env),
+                Err(BlobError::BufferTooShort { .. })
+            ),
+            "inner path_len={bad_path_len} running past tag-4 body should fail with BufferTooShort"
+        );
+    }
+}
+
+#[test]
+fn opt_in_decoder_rejects_unknown_versions() {
+    for version in [0u16, 4, u16::MAX] {
+        let mut env = raw_v3_envelope(0, &[(1, b"/app")]);
+        env.payload[0..2].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            matches!(
+                ColdBootSpec::from_envelope_with_options(&env),
+                Err(BlobError::UnsupportedVersion {
+                    kind: "cold_boot_spec",
+                    version: got,
+                }) if got == version
+            ),
+            "from_envelope_with_options must reject version {version}"
+        );
+        let encoded = env.encode().unwrap();
+        assert!(
+            matches!(
+                ColdBootSpec::decode_with_options(&encoded),
+                Err(BlobError::UnsupportedVersion {
+                    kind: "cold_boot_spec",
+                    version: got,
+                }) if got == version
+            ),
+            "decode_with_options must reject version {version}"
+        );
+    }
+}
+
+#[test]
+fn store_helpers_round_trip_and_legacy_reader_fails_closed() {
+    let store = MemoryStore::new();
+    let default_opts = ColdBootOptions::default();
+
+    for tty in [false, true] {
+        let spec = base_spec(tty);
+        let (legacy_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+        let (with_opts_id, _) = store
+            .put_cold_boot_spec_with_options(&spec, &default_opts)
+            .unwrap();
+        assert_eq!(with_opts_id, legacy_id);
+        assert_eq!(store.get_cold_boot_spec(&with_opts_id).unwrap(), spec);
+        assert_eq!(
+            store
+                .get_cold_boot_spec_with_options(&with_opts_id)
+                .unwrap(),
+            (spec.clone(), default_opts.clone())
+        );
+
+        let opts = full_options();
+        let (v3_id, _) = store.put_cold_boot_spec_with_options(&spec, &opts).unwrap();
+        assert_eq!(v3_id.tag.class(), BlobClass::Index);
+        assert_ne!(v3_id, legacy_id);
+        assert_eq!(
+            store.get_cold_boot_spec_with_options(&v3_id).unwrap(),
+            (spec, opts)
+        );
+        assert!(
+            matches!(
+                store.get_cold_boot_spec(&v3_id),
+                Err(BlobError::UnsupportedVersion {
+                    kind: "cold_boot_spec",
+                    version: 3,
+                })
+            ),
+            "get_cold_boot_spec must fail closed on v3 spec (tty={tty})"
+        );
+    }
+}
+
+#[test]
+fn to_envelope_with_options_rejects_zero_image_ref() {
+    let bad_spec = ColdBootSpec {
+        image: BlobId::ZERO,
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        tty: false,
+    };
+    let opts = ColdBootOptions {
+        cwd: Some("/workspace".into()),
+        ..Default::default()
+    };
+    assert!(!opts.is_default());
+    assert!(matches!(
+        bad_spec.to_envelope_with_options(&opts),
+        Err(BlobError::InvalidFormat(_))
+    ));
+    assert!(matches!(
+        bad_spec.to_envelope_with_options(&ColdBootOptions::default()),
+        Err(BlobError::InvalidFormat(_))
+    ));
+}
+
+#[test]
+fn sixteen_max_length_mounts_exceeding_64kib_round_trip() {
+    let mounts: Vec<VolumeMountSpec> = (0..MAX_SPEC_VOLUME_MOUNTS)
+        .map(|i| {
+            let prefix = format!("/m{i:02}/");
+            let path = format!("{prefix}{}", "x".repeat(MAX_SPEC_PATH_BYTES - prefix.len()));
+            assert_eq!(path.len(), MAX_SPEC_PATH_BYTES);
+            VolumeMountSpec {
+                volume_id: 100 + i as u64,
+                path,
+                read_only: i % 2 == 1,
+            }
+        })
+        .collect();
+    assert_eq!(mounts.len(), MAX_SPEC_VOLUME_MOUNTS);
+
+    let opts = ColdBootOptions {
+        volume_mounts: mounts,
+        ..Default::default()
+    };
+    let spec = base_spec(false);
+    let env = spec.to_envelope_with_options(&opts).unwrap();
+    // Section 4 body is 2 + 16 * (8 + 4 + 2 + 4096) = 65_762 bytes (> u16::MAX).
+    assert!(env.payload.len() > usize::from(u16::MAX));
+
+    let encoded = spec.encode_with_options(&opts).unwrap();
+    let (dec_spec, dec_opts) = ColdBootSpec::decode_with_options(&encoded).unwrap();
+    assert_eq!(dec_spec, spec);
+    assert_eq!(dec_opts, opts);
+    assert_eq!(dec_spec.encode_with_options(&dec_opts).unwrap(), encoded);
 }
