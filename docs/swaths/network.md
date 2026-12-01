@@ -49,6 +49,7 @@ Implemented identically in `rvisor_infra_edge::port_blocks::EgressBlock` and `rv
 - Bits `15..0`: `port_count: u16` (default `64`; `0` = unassigned)
 
 ### Worker & Control-Plane Contracts
+- **What the real worker does not wire yet (`#1421`, checked 2026-12-01):** under `rvisor-worker --net` a sandbox has `eth0`, same-worker peers and internet egress. The worker's switch binds its tunnel socket to loopback and gets empty location and alias directories, and `rvisor local up` starts no edge, so cross-worker sandbox traffic, edge-to-sandbox ingress and private DNS names work only in the in-process tests of `rvisor-worker-switch` and `rvisor-infra-edge`. Do not build on them through the real stack until `#1421` closes.
 - **Destinations no tenant rule can allow (`#535` / `#527`):** `SwitchConfig::deny_egress(dest)` refuses operator-specified `SocketAddr` or `IpCidr` destinations before any tenant policy or DNS-learned allowance, on both uplink and tunnel paths (matching IPv4-mapped IPv6 as IPv4). Metadata, link-local, loopback, and unspecified ranges are likewise refused unless explicitly opened via `SwitchConfig::special_egress_allow`.
 - **`rvisor-worker` networking CLI (`#486`, `#977`, `#1100`, `#1175`):**
   - `--net`: starts worker-owned `Switch`, registers sandboxes keyed by `SpawnItem::tenant_id` (`#977`), and hands each warden its `--nic-socket` over `SO_PEERCRED`-verified `AF_UNIX`/`SCM_RIGHTS`.
@@ -89,4 +90,4 @@ Full provenance, exact commands, machine specs, `[min–max]` spreads, and raw o
 
 ## Next Steps
 
-See `docs/roadmap/network.md` section 3b ("Phase 3 Roadmap (Next Phase, When Hardware or Upstream Dependencies Open)").
+See `docs/roadmap/network.md` section 3c ("Post-checkpoint workstreams") for the work in progress, then section 3b for the conformance and hardware items that wait behind it.
