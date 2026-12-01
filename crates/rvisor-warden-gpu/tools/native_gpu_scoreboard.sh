@@ -466,6 +466,7 @@ done
 
 if [ "${SCOREBOARD_SPLIT:-0}" = 1 ]; then
     section "split of the interposed time"
+    echo "SPLIT_SPIN=$SPLIT_SPIN (the interposed-spin column)"
     echo "per workload and interposed column, summed over the kinds it shares with native (median"
     echo "over runs per kind), ms: call = in the interposer's hook; ring = of it, ring submission"
     echo "to completion; driver = the native column's time for the same kinds; proxy = call - ring;"

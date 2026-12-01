@@ -107,8 +107,10 @@ PROBE="$ROOT/target/release/examples/native_gpu_probe"
 IPC_BENCH="$ROOT/target/release/examples/ipc_bench"
 if have "$NVCC"; then
     run "nvcc cuda_uvm.cu" 180 "$NVCC" -O2 -o "$WORK/cuda_uvm" "$SRC/cuda_uvm.cu"
+    run "nvcc -ptx ckpt_kernel.cu" 60 "$NVCC" -ptx -o "$WORK/ckpt_kernel.ptx" "$SRC/ckpt_kernel.cu" &&
+        export CKPT_PTX="$WORK/ckpt_kernel.ptx"
 else
-    echo "nvcc not found: q1 skipped"
+    echo "nvcc not found: q1 skipped; q5 targets launch no kernel"
 fi
 CKPT_FLAGS=(-O2 -I"${CUDA_HOME:-/usr/local/cuda}/include" -L"${CUDA_HOME:-/usr/local/cuda}/lib64/stubs")
 if ! run "cc ckpt.c" 60 cc "${CKPT_FLAGS[@]}" -o "$WORK/ckpt" "$SRC/ckpt.c" -lcuda -ldl -lpthread; then
@@ -288,6 +290,8 @@ else
     run "ckpt api 256 MiB" 120 "$WORK/ckpt" api 256
     run "ckpt api 2048 MiB" 180 "$WORK/ckpt" api 2048
     run "ckpt uvm (expect refusal)" 120 "$WORK/ckpt" uvm
+    run "ckpt uvm, lock and unlock only" 120 "$WORK/ckpt" uvm lock
+    run "ckpt maps" 120 "$WORK/ckpt" maps
     run "ckpt custom 256 MiB" 150 "$WORK/ckpt" custom 256
     run "ckpt custom 256 MiB, target frozen during copies" 150 "$WORK/ckpt" custom 256 freeze
 fi
