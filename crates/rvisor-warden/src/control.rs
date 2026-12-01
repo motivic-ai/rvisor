@@ -149,9 +149,6 @@ pub fn run_control_socket_with_fs_launcher<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    if let Some(ref path) = args.export_root {
-        crate::rootfs::remove_stale_export_file(path)?;
-    }
     // Bound before the control socket, so a worker that reached the control socket can
     // already connect here to hand over the NIC.
     let nic = args
@@ -170,6 +167,14 @@ where
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(ref path) = args.export_root {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+        }
+        crate::rootfs::remove_stale_export_file(path)?;
     }
     let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
@@ -538,7 +543,6 @@ fn start_sandbox_from_manifest(
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
-        export_root_at_exit: args.export_root.is_some(),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -570,14 +574,27 @@ where
         (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
-    let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    if options.export_root && !args.volumes.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
+                .into(),
+        ));
+    }
+    if options.export_root && args.export_root.is_none() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export; start the warden with `--job-dir` or `--export-root <file>`"
+                .into(),
+        ));
+    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
         data_worker_socket: args.data_worker_socket.clone(),
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
-        export_root_at_exit: args.export_root.is_some(),
+        export_root_at_exit: options.export_root,
+        cwd: options.cwd,
         volume_mounts: args.volumes.clone(),
         volume_pager,
         volume_placement_epoch: req.epoch,
