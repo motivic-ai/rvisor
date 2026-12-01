@@ -348,9 +348,20 @@ impl<S: StateMachine> RaftNode<S> {
     /// Spawn a Raft node with `config`, initial `state_machine`, and an optional pre-bound listener.
     pub fn spawn(
         config: RaftConfig,
-        mut state_machine: S,
+        state_machine: S,
         bound: Option<BoundRaftNode<S>>,
     ) -> Result<Self, RaftError> {
+        let (node, actor) = Self::build(config, state_machine, bound)?;
+        *node.thread.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(thread::spawn(move || actor.run()));
+        Ok(node)
+    }
+
+    fn build(
+        config: RaftConfig,
+        mut state_machine: S,
+        bound: Option<BoundRaftNode<S>>,
+    ) -> Result<(Self, RaftActor<S>), RaftError> {
         if config.node_id == 0 {
             return Err(RaftError::InvalidConfig("node_id must be >= 1".into()));
         }
@@ -486,8 +497,7 @@ impl<S: StateMachine> RaftNode<S> {
             stopped: Arc::clone(&stopped),
         };
 
-        let handle = thread::spawn(move || actor.run());
-        Ok(Self {
+        let node = Self {
             node_id: config.node_id,
             local_addr: addr,
             default_timeout: config.default_timeout,
@@ -503,8 +513,9 @@ impl<S: StateMachine> RaftNode<S> {
             lease_until_ms,
             epoch,
             stopped,
-            thread: Mutex::new(Some(handle)),
-        })
+            thread: Mutex::new(None),
+        };
+        Ok((node, actor))
     }
 
     pub fn role(&self) -> Role {
@@ -1409,7 +1420,7 @@ impl<S: StateMachine> RaftActor<S> {
         }
         let max_safe = applied.min(persisted);
         if max_safe <= self.core.snapshot_index() {
-            let _ = reply.send(Ok(()));
+            self.reply_once_snapshot_durable(max_safe, reply);
             return;
         }
 
@@ -1996,5 +2007,57 @@ fn role_to_u64(role: Role) -> u64 {
         Role::PreCandidate => 1,
         Role::Candidate => 2,
         Role::Leader => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_up_to_waits_for_a_snapshot_write_in_flight() {
+        let bound = BoundRaftNode::<NoopStateMachine>::bind_ephemeral().unwrap();
+        let cluster = ClusterConfig {
+            voters: vec![1],
+            learners: Vec::new(),
+            addrs: vec![(1, bound.addr)],
+        };
+        let config = RaftConfig::new(1, cluster, WalDurability::InMemory, None);
+        let step_ms = config.election_timeout_max_ms;
+        let (node, mut actor) = RaftNode::build(config, NoopStateMachine, Some(bound)).unwrap();
+
+        // A lone voter elects itself; in-memory durability acknowledges inside `drain_effects`.
+        let mut effects = Vec::new();
+        let mut now_ms = 0;
+        while actor.core.applied_index() == 0 {
+            now_ms += step_ms;
+            assert!(now_ms <= 20 * step_ms, "lone voter never applied an entry");
+            actor.core.tick(now_ms, &mut effects);
+            actor.drain_effects(now_ms, &mut effects);
+        }
+        let index = actor.core.applied_index();
+        assert_eq!(actor.core.persisted_index(), index);
+
+        // Compact without draining: the snapshot write stays in flight.
+        assert!(actor.core.compact(index, Vec::new(), &mut effects).unwrap());
+        let persist_id = actor.core.in_flight_snapshot_persist(index).unwrap();
+        assert_eq!(actor.core.snapshot_index(), index);
+        assert_eq!(actor.core.persisted_snapshot_index(), 0);
+
+        let (exact_tx, exact_rx) = mpsc::sync_channel(1);
+        actor.execute_or_defer_compact(index, exact_tx, &mut effects);
+        let (beyond_tx, beyond_rx) = mpsc::sync_channel(1);
+        actor.execute_or_defer_compact(u64::MAX, beyond_tx, &mut effects);
+        assert!(exact_rx.try_recv().is_err(), "answered before the write");
+        assert!(beyond_rx.try_recv().is_err(), "answered before the write");
+        assert_eq!(node.snapshot_index(), 0);
+
+        actor
+            .core
+            .on_persisted(PersistAck { persist_id }, now_ms, &mut effects);
+        actor.resolve_compact_waiters(persist_id, Ok(()));
+        assert_eq!(exact_rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(beyond_rx.try_recv().unwrap(), Ok(()));
+        assert_eq!(node.snapshot_index(), index);
     }
 }
