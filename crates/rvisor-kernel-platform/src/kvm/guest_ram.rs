@@ -30,8 +30,8 @@ impl Drop for RamMapping {
 unsafe impl Send for RamMapping {}
 // SAFETY: `base` points to a `MAP_SHARED` mapping of `len` bytes that stays
 // mapped for the lifetime of `Arc<RamMapping>`, and every accessor checks
-// bounds and alignment without forming references into guest memory. See
-// `GuestRam` for the concurrent-access invariant.
+// bounds and alignment and forms only atomic references into guest memory,
+// never `&u8` or `&mut`. See `GuestRam` for the concurrent-access invariant.
 unsafe impl Sync for RamMapping {}
 
 /// One region of guest RAM, mapped into this process.
@@ -42,9 +42,10 @@ unsafe impl Sync for RamMapping {}
 /// atomic model, like C++'s, does not define racing atomic accesses of different
 /// sizes; this type relies on what its two targets guarantee, that an aligned
 /// 1-, 2-, 4-, or 8-byte load or store on x86-64 and aarch64 is a single access,
-/// so a racing reader sees some mix of old and new bytes and nothing else. No
-/// reference to guest memory is ever formed. Callers that need a consistent
-/// multi-byte value use one aligned accessor of that width.
+/// so a racing reader sees some mix of old and new bytes and nothing else, and
+/// on the compiler lowering each atomic access to exactly that instruction. No
+/// non-atomic reference to guest memory is ever formed. Callers that need a
+/// consistent multi-byte value use one aligned accessor of that width.
 pub struct GuestRam {
     mapping: Arc<RamMapping>,
 }
