@@ -58,7 +58,8 @@ pub use directory::{
     DomainOwnership, ExposureMode, IngressDirectory, IngressLookupOutcome, IngressLookupRecord,
     IngressRouteRecord, IngressServiceLookup, IngressTarget, IngressTlsMode,
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
-    PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
+    PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaAddress, ReplicaEndpoint, ReplicaState,
+    TenantAliasDirectory,
 };
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,

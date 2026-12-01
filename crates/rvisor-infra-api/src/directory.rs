@@ -53,6 +53,7 @@ pub enum DirectoryError {
     ReservedControlPlaneDomain(String),
     DomainNotFound(String),
     DomainAlreadyClaimed(String),
+    RouteOwnedBySandbox(String),
     DomainNotVerified(String),
     DomainRevoked(String),
     InvalidVerificationToken,
@@ -78,6 +79,9 @@ impl fmt::Display for DirectoryError {
             Self::DomainNotFound(host) => write!(f, "domain `{host}` not found"),
             Self::DomainAlreadyClaimed(host) => {
                 write!(f, "domain `{host}` is already claimed by another tenant")
+            }
+            Self::RouteOwnedBySandbox(host) => {
+                write!(f, "route for `{host}` is owned by a sandbox")
             }
             Self::DomainNotVerified(host) => {
                 write!(f, "custom domain `{host}` is not verified")
@@ -477,11 +481,35 @@ impl ReplicaState {
     }
 }
 
+/// How the edge reaches a [`ReplicaEndpoint`]: either a sandbox port (address derived by the
+/// edge from `job_id`) or an explicit address string.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplicaAddress {
+    Port(u16),
+    Endpoint(String),
+}
+
+impl ReplicaAddress {
+    pub fn as_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Endpoint(ep) => Some(ep.as_str()),
+            Self::Port(_) => None,
+        }
+    }
+
+    pub const fn as_port(&self) -> Option<u16> {
+        match self {
+            Self::Port(port) => Some(*port),
+            Self::Endpoint(_) => None,
+        }
+    }
+}
+
 /// Single replica endpoint inside a [`IngressTarget::ReplicaPool`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplicaEndpoint {
     pub job_id: JobId,
-    pub endpoint: String,
+    pub address: ReplicaAddress,
     pub state: ReplicaState,
     pub reported_load_score: u32,
 }
@@ -522,6 +550,7 @@ pub struct IngressRouteRecord {
     pub exposure_mode: ExposureMode,
     pub target: IngressTarget,
     pub cert_id: Option<u64>,
+    pub owner_job_id: Option<JobId>,
     pub version: u64,
     pub updated_at_unix_ms: u64,
 }
@@ -798,6 +827,20 @@ fn index_route(
             hosts.remove(service_id);
         }
     }
+}
+
+fn remove_route_locked(
+    inner: &mut IngressDirectoryInner,
+    host: &str,
+) -> Option<IngressRouteRecord> {
+    let removed = inner.routes.remove(host)?;
+    index_route(&mut inner.service_hosts, &removed, false);
+    if removed.domain_kind == DomainKind::PlatformWildcard {
+        inner
+            .released
+            .release(removed.hostname.clone(), removed.tenant_id, Instant::now());
+    }
+    Some(removed)
 }
 
 /// Thread-safe shared-address ingress name & service directory (Issue #105).
@@ -1210,6 +1253,7 @@ impl IngressDirectory {
             service_id,
             hold_timeout_ms,
             max_held,
+            replicas,
             ..
         } = &mut target
         {
@@ -1236,6 +1280,21 @@ impl IngressDirectory {
                 return Err(DirectoryError::InvalidInput(
                     "`max_held` must be greater than zero".to_owned(),
                 ));
+            }
+            for rep in replicas.iter() {
+                match &rep.address {
+                    ReplicaAddress::Port(0) => {
+                        return Err(DirectoryError::InvalidInput(
+                            "replica `port` must be in 1..=65535".to_owned(),
+                        ));
+                    }
+                    ReplicaAddress::Endpoint(ep) if ep.trim().is_empty() => {
+                        return Err(DirectoryError::InvalidInput(
+                            "replica `endpoint` must not be empty".to_owned(),
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1299,6 +1358,12 @@ impl IngressDirectory {
             DomainKind::Custom
         };
 
+        if let Some(existing) = guard.routes.get(&host)
+            && existing.owner_job_id.is_some()
+        {
+            return Err(DirectoryError::RouteOwnedBySandbox(host));
+        }
+
         // Enforce exclusive per-tenant ownership of `ReplicaPool.service_id` across all routes
         // so one tenant can never hijack or DoS another tenant's scale-from-zero wakeup.
         // Multiple hostnames owned by the same tenant may share a `service_id`.
@@ -1313,11 +1378,15 @@ impl IngressDirectory {
                     ..
                 } = &other_route.target
                     && other_sid == service_id
-                    && (other_route.tenant_id != tenant_id || *other_pool_tid != tenant_id)
                 {
-                    return Err(DirectoryError::Forbidden(format!(
-                        "service_id `{service_id}` is already owned by another tenant"
-                    )));
+                    if other_route.tenant_id != tenant_id || *other_pool_tid != tenant_id {
+                        return Err(DirectoryError::Forbidden(format!(
+                            "service_id `{service_id}` is already owned by another tenant"
+                        )));
+                    }
+                    if other_route.owner_job_id.is_some() {
+                        return Err(DirectoryError::RouteOwnedBySandbox(other_host.clone()));
+                    }
                 }
             }
         }
@@ -1330,6 +1399,7 @@ impl IngressDirectory {
             exposure_mode,
             target,
             cert_id,
+            owner_job_id: None,
             version: ver,
             updated_at_unix_ms: now_unix_ms(),
         };
@@ -1360,17 +1430,11 @@ impl IngressDirectory {
                 "route for `{host}` belongs to another tenant"
             )));
         }
-        let removed = guard.routes.remove(&host);
-        let ver = guard.directory_version.bump(&self.version_signal);
-        if let Some(r) = &removed {
-            let inner = &mut *guard;
-            index_route(&mut inner.service_hosts, r, false);
-            if r.domain_kind == DomainKind::PlatformWildcard {
-                inner
-                    .released
-                    .release(host.clone(), r.tenant_id, Instant::now());
-            }
+        if existing.owner_job_id.is_some() {
+            return Err(DirectoryError::RouteOwnedBySandbox(host));
         }
+        let removed = remove_route_locked(&mut guard, &host);
+        let ver = guard.directory_version.bump(&self.version_signal);
         // Tombstone: a verified custom domain whose route is deleted needs fresh proof before
         // anyone (its old owner included) can route it again, so a dangling CNAME is inert.
         if removed
@@ -1582,7 +1646,10 @@ impl IngressDirectory {
             if ready_match.is_none()
                 && let IngressTarget::ReplicaPool { replicas, .. } = &route.target
                 && replicas.iter().any(|r| {
-                    r.state == ReplicaState::Ready && r.endpoint.parse::<SocketAddr>().is_ok()
+                    r.state == ReplicaState::Ready
+                        && r.address
+                            .as_endpoint()
+                            .is_some_and(|ep| ep.parse::<SocketAddr>().is_ok())
                 })
             {
                 ready_match = Some(route);
@@ -2252,7 +2319,7 @@ mod tests {
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(1, 2),
-                    endpoint: "[fd00::1:2]:8443".into(),
+                    address: ReplicaAddress::Endpoint("[fd00::1:2]:8443".into()),
                     state: ReplicaState::Ready,
                     reported_load_score: 12,
                 }],
@@ -2512,7 +2579,7 @@ mod tests {
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 1),
-                        endpoint: "not-a-valid-sockaddr".to_owned(),
+                        address: ReplicaAddress::Endpoint("not-a-valid-sockaddr".to_owned()),
                         state: ReplicaState::Ready,
                         reported_load_score: 0,
                     }],
@@ -2544,7 +2611,7 @@ mod tests {
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 99),
-                        endpoint: "127.0.0.1:9999".to_owned(),
+                        address: ReplicaAddress::Endpoint("127.0.0.1:9999".to_owned()),
                         state: ReplicaState::Ready,
                         reported_load_score: 0,
                     }],
@@ -2573,7 +2640,7 @@ mod tests {
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 2),
-                    endpoint: "127.0.0.1:8082".to_owned(),
+                    address: ReplicaAddress::Endpoint("127.0.0.1:8082".to_owned()),
                     state: ReplicaState::Ready,
                     reported_load_score: 0,
                 }],

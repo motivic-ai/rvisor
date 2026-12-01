@@ -35,8 +35,9 @@ use rvisor_infra_api::{
     ExposureMode, IngressDirectory, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
     IngressSignRequest, IngressSignScheme, IngressTarget, IngressWakeupError, IngressWakeupHandler,
     IngressWakeupRequest, IngressWakeupResult, MAX_WAKEUP_TIMEOUT_MS, MultiShardConfig,
-    PrivateKeyBytes, ReplicaEndpoint, ReplicaState, ShardEndpoint, TenantQuotaMode, TenantRecord,
-    TenantRegistry, TierQuota, build_tls13_server_cert_verify_payload, home_shard, route_create,
+    PrivateKeyBytes, ReplicaAddress, ReplicaEndpoint, ReplicaState, ShardEndpoint, TenantQuotaMode,
+    TenantRecord, TenantRegistry, TierQuota, build_tls13_server_cert_verify_payload, home_shard,
+    route_create,
 };
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_log::{LogServer, ReadyReport, ShardLog, SharedShardLog};
@@ -3745,7 +3746,7 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                         auth_mode: Default::default(),
                         replicas: vec![ReplicaEndpoint {
                             job_id: self.woken_job_id,
-                            endpoint: self.woken_endpoint.to_string(),
+                            address: ReplicaAddress::Endpoint(self.woken_endpoint.to_string()),
                             state: ReplicaState::Ready,
                             reported_load_score: 5,
                         }],
@@ -3872,7 +3873,7 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 7),
-                    endpoint: "127.0.0.1:9001".to_owned(),
+                    address: ReplicaAddress::Endpoint("127.0.0.1:9001".to_owned()),
                     state: ReplicaState::Ready,
                     reported_load_score: 10,
                 }],
@@ -4322,19 +4323,19 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 replicas: vec![
                     ReplicaEndpoint {
                         job_id: JobId::new(1, 1),
-                        endpoint: "127.0.0.1:18081".to_owned(),
+                        address: ReplicaAddress::Endpoint("127.0.0.1:18081".to_owned()),
                         state: ReplicaState::Draining,
                         reported_load_score: 0,
                     },
                     ReplicaEndpoint {
                         job_id: JobId::new(1, 2),
-                        endpoint: "127.0.0.1:18082".to_owned(),
+                        address: ReplicaAddress::Endpoint("127.0.0.1:18082".to_owned()),
                         state: ReplicaState::Ready,
                         reported_load_score: 500,
                     },
                     ReplicaEndpoint {
                         job_id: JobId::new(1, 3),
-                        endpoint: "127.0.0.1:18083".to_owned(),
+                        address: ReplicaAddress::Endpoint("127.0.0.1:18083".to_owned()),
                         state: ReplicaState::Ready,
                         reported_load_score: 50,
                     },
@@ -4519,7 +4520,7 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(2, 9),
-                        endpoint: "127.0.0.1:19090".to_owned(),
+                        address: ReplicaAddress::Endpoint("127.0.0.1:19090".to_owned()),
                         state: ReplicaState::Ready,
                         reported_load_score: 0,
                     }],
