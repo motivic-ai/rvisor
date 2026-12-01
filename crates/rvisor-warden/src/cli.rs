@@ -28,7 +28,7 @@ use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
 use crate::runtime::PlatformBackend;
 use crate::tty::TtySize;
-use crate::volume::validate_volume_mount_path;
+use crate::volume::{validate_volume_mount_path, volume_mount_paths_overlap};
 
 /// Arguments for control-socket supervision mode.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -775,8 +775,16 @@ fn push_volume_spec(volumes: &mut Vec<VolumeMountSpec>, raw: &str) -> Result<(),
     }
     let volume_id = parse_u64_flag("--volume volume-id", id_str)?;
     validate_volume_mount_path(path)?;
-    if volumes.iter().any(|existing| existing.path == path) {
-        return Err(format!("duplicate `--volume` guest path {path:?}"));
+    for existing in volumes.iter() {
+        if existing.path == path {
+            return Err(format!("duplicate `--volume` guest path {path:?}"));
+        }
+        if volume_mount_paths_overlap(&existing.path, path) {
+            return Err(format!(
+                "overlapping `--volume` guest paths {:?} and {path:?}",
+                existing.path
+            ));
+        }
     }
     volumes.push(VolumeMountSpec {
         volume_id,
@@ -2147,5 +2155,58 @@ mod tests {
         );
         assert!(parse_args(["--image", &hex, "--volume"]).is_err());
         assert!(parse_args(["--image", &hex, "--volume-epoch"]).is_err());
+    }
+
+    #[test]
+    fn rejects_overlapping_volume_paths_and_allows_sibling_prefix() {
+        let hex = format!("01{}", "ab".repeat(32));
+
+        let parent_then_child = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v",
+            "--volume=2,/mnt/v/sub",
+        ])
+        .unwrap_err();
+        assert!(
+            parent_then_child.contains("overlapping"),
+            "{parent_then_child}"
+        );
+
+        let child_then_parent = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v/sub",
+            "--volume=2,/mnt/v",
+        ])
+        .unwrap_err();
+        assert!(
+            child_then_parent.contains("overlapping"),
+            "{child_then_parent}"
+        );
+
+        let sibling_ok = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v",
+            "--volume=2,/mnt/v2",
+        ]);
+        assert!(sibling_ok.is_ok(), "{sibling_ok:?}");
+
+        let sibling_rev_ok = parse_args([
+            "--image",
+            &hex,
+            "--pager-socket=/p.sock",
+            "--job-id=1:1",
+            "--volume=1,/mnt/v2",
+            "--volume=2,/mnt/v",
+        ]);
+        assert!(sibling_rev_ok.is_ok(), "{sibling_rev_ok:?}");
     }
 }

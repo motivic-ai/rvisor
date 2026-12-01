@@ -864,6 +864,11 @@ impl RunningSandbox {
         fs_override: SandboxFsConfig,
         vdso_fast_path: bool,
     ) -> Result<(Self, LiveRestoreInfo), WardenError> {
+        if !fs_override.volume_mounts.is_empty() {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "restoring a sandbox with mounted shared volumes is not supported yet".into(),
+            )));
+        }
         let _ = ensure_host_initialized();
 
         let quiescence = QuiescenceDomain::new();

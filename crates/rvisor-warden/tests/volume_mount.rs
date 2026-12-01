@@ -12,9 +12,9 @@
 //! `PagerDaemon` with `SocketVolumeRelayBackend` -> real `rvisor-infra-volume` process.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,9 +32,9 @@ use rvisor_warden::pager_session::{
     WardenPagerBlobStore, WardenPagerBudget, WardenPagerReconnectConfig,
 };
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
-use rvisor_warden_snapshot::{CaptureOptions, SnapshotError, SnapshotParts};
+use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotError, SnapshotParts};
 use rvisor_worker_pager::{
-    PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
+    PagerBlobStore, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
 };
 
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -198,8 +198,11 @@ fn volume_server_bin() -> &'static Path {
 
 struct TestCluster {
     blob_dir: PathBuf,
+    cache_dir: PathBuf,
     pager_sock: PathBuf,
-    pager: PagerDaemon,
+    vol_addr: SocketAddr,
+    store: Arc<LocalDirStore>,
+    pager: Option<PagerDaemon>,
     volume_proc: ChildGuard,
     image_id: BlobId,
     volume_id: u64,
@@ -285,17 +288,23 @@ impl TestCluster {
         assert!(matches!(resp, VolumeResponse::VolumeCreated { .. }));
 
         // Start in-test PagerDaemon with SocketVolumeRelayBackend pointing at the real volume server.
-        let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
-            .expect("start PagerDaemon")
-            .with_volume_relay(Arc::new(
-                SocketVolumeRelayBackend::parse(&vol_addr.to_string()).expect("parse relay addr"),
-            ));
+        let pager = PagerDaemon::new(
+            PagerConfig::new(&cache_dir),
+            Arc::clone(&store) as Arc<dyn PagerBlobStore>,
+        )
+        .expect("start PagerDaemon")
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).expect("parse relay addr"),
+        ));
         pager.bind_unix(&pager_sock).expect("bind pager unix sock");
 
         Self {
             blob_dir,
+            cache_dir,
             pager_sock,
-            pager,
+            vol_addr,
+            store,
+            pager: Some(pager),
             volume_proc,
             image_id,
             volume_id,
@@ -308,7 +317,37 @@ impl TestCluster {
         if allow_volume {
             reg = reg.with_volume_allowlist(vec![self.volume_id]);
         }
-        self.pager.register_sandbox(reg).expect("register sandbox");
+        self.pager
+            .as_ref()
+            .expect("pager running")
+            .register_sandbox(reg)
+            .expect("register sandbox");
+    }
+
+    fn restart_pager(&mut self, jobs: &[(JobId, bool)]) {
+        if let Some(old) = self.pager.take() {
+            old.shutdown();
+            drop(old);
+        }
+        let pager = PagerDaemon::new(
+            PagerConfig::new(&self.cache_dir),
+            Arc::clone(&self.store) as Arc<dyn PagerBlobStore>,
+        )
+        .expect("restart PagerDaemon")
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&self.vol_addr.to_string()).expect("parse relay addr"),
+        ));
+        for &(job, allow_volume) in jobs {
+            let mut reg = SandboxRegistration::new(job, 1, PlacementEpoch(1));
+            if allow_volume {
+                reg = reg.with_volume_allowlist(vec![self.volume_id]);
+            }
+            pager.register_sandbox(reg).expect("re-register sandbox");
+        }
+        pager
+            .bind_unix(&self.pager_sock)
+            .expect("rebind pager unix sock");
+        self.pager = Some(pager);
     }
 
     fn warden_cmd(&self, job: JobId, volume_spec: &str, guest_args: &[&str]) -> Command {
@@ -560,14 +599,15 @@ fn failed_final_publish_makes_direct_warden_exit_nonzero() {
         .warden_cmd(
             job,
             &spec,
-            &["write-unclosed-wait", "/mnt/vol/unclosed.bin", "400"],
+            &["write-unclosed-wait", "/mnt/vol/unclosed.bin"],
         )
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn warden");
 
+    let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let mut guard = ChildGuard::new(child);
@@ -578,8 +618,10 @@ fn failed_final_publish_makes_direct_warden_exit_nonzero() {
     reader.read_line(&mut line).expect("read ready line");
     assert_eq!(line.trim(), "ready");
 
-    // Kill the volume service while the guest holds dirty unpublished data.
+    // Kill the volume service while the guest holds dirty unpublished data, then let the guest exit.
     cluster.volume_proc.kill_and_reap();
+    let _ = stdin.write_all(b"go\n");
+    drop(stdin);
 
     let err_t = thread::spawn(move || {
         let mut s = String::new();
@@ -685,6 +727,207 @@ fn live_snapshot_refused_while_volume_mounted() {
             );
         }
     }
+
+    let _ = sandbox.send_sigkill();
+    let comp = sandbox
+        .recv_completion_timeout(Duration::from_secs(10))
+        .expect("sandbox exited after SIGKILL");
+    assert_eq!(comp.live_frames_after_teardown, 0);
+}
+
+#[test]
+fn pager_restart_survives_mid_volume_io() {
+    let mut cluster = TestCluster::start("pager-restart", 48);
+    let job_a = JobId::new(1, 701);
+    let job_b = JobId::new(1, 702);
+    cluster.register_job(job_a, true);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let len_str = PATTERN_LEN.to_string();
+    let mut child = cluster
+        .warden_cmd(
+            job_a,
+            &spec,
+            &[
+                "pager-restart-io",
+                "/mnt/vol/restart",
+                "part1.bin",
+                &len_str,
+                "part2.bin",
+                &len_str,
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn warden");
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut guard = ChildGuard::new(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read ready line");
+    assert_eq!(line.trim(), "ready");
+
+    // Restart PagerDaemon on the same Unix socket while the guest holds an open dirty file.
+    cluster.restart_pager(&[(job_a, true), (job_b, true)]);
+    let _ = stdin.write_all(b"go\n");
+    drop(stdin);
+
+    let err_t = thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let status = loop {
+        if let Some(st) = guard.0.as_mut().unwrap().try_wait().expect("try_wait") {
+            let _ = guard.0.take();
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "warden did not exit after pager restart"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stderr_text = err_t.join().unwrap_or_default();
+    assert!(
+        status.success(),
+        "guest volume I/O must survive pager restart; status={status}, stderr={stderr_text:?}"
+    );
+
+    // Second warden verifies both pre-restart and post-restart files published cleanly.
+    let out1 = cluster.run_guest(
+        job_b,
+        &spec,
+        &["verify-pattern", "/mnt/vol/restart", "part1.bin", &len_str],
+    );
+    assert_ok("verify part1.bin after pager restart", &out1);
+    let out2 = cluster.run_guest(
+        job_b,
+        &spec,
+        &["verify-pattern", "/mnt/vol/restart", "part2.bin", &len_str],
+    );
+    assert_ok("verify part2.bin after pager restart", &out2);
+}
+
+#[test]
+fn symlink_mountpoint_into_reserved_path_refused_before_guest_runs() {
+    let cluster = TestCluster::start("symlink-mount", 49);
+    let job = JobId::new(1, 801);
+    cluster.register_job(job, true);
+
+    // Build an RVIM image containing `/mnt/safe -> /run/rvisor`.
+    let root = cluster._tmp.path().join("symlink-rootfs");
+    for d in ["bin", "tmp", "mnt"] {
+        fs::create_dir_all(root.join(d)).expect("create rootfs dir");
+    }
+    let guest_bin = root.join("bin/volume-io");
+    fs::copy(volume_io_fixture(), &guest_bin).expect("copy volume-io fixture");
+    fs::set_permissions(&guest_bin, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+    symlink("/run/rvisor", root.join("mnt/safe")).expect("create symlink /mnt/safe -> /run/rvisor");
+
+    let symlink_image_id = ingest_dir(
+        cluster.store.as_ref(),
+        &root,
+        ImageConfig {
+            env: vec!["PATH=/bin".into()],
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .expect("ingest symlink image")
+    .image_id;
+
+    for mount_path in ["/mnt/safe", "/mnt/safe/sub"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        cmd.args([
+            "--image",
+            &hex_encode(&symlink_image_id.to_bytes()),
+            "--pager-socket",
+            cluster.pager_sock.to_str().unwrap(),
+            "--job-id",
+            &format!("{}:{}", job.shard, job.sequence),
+            "--volume",
+            &format!("{},{mount_path}", cluster.volume_id),
+            "--",
+            "/bin/volume-io",
+            "ready-sleep",
+        ]);
+        let out = ChildGuard::spawn_piped(cmd).wait_output(CHILD_TIMEOUT);
+        assert!(
+            !out.status.success(),
+            "mount on {mount_path} traversing symlink must be refused"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "guest must not run when mount on {mount_path} is refused; stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symlink"),
+            "expected symlink refusal on stderr for {mount_path}, got: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_with_fs_refuses_non_empty_volume_mounts() {
+    let cluster = TestCluster::start("restore-vol-refuse", 50);
+    let job = JobId::new(1, 901);
+    let store: Arc<dyn BlobStore> = Arc::clone(&cluster.store) as Arc<dyn BlobStore>;
+    let boot = resolve_image_boot(
+        &store,
+        &cluster.image_id,
+        vec!["/bin/volume-io".into(), "ready-sleep".into()],
+        &[],
+    )
+    .expect("resolve image boot");
+
+    let mut sandbox =
+        RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, SandboxFsConfig::for_job(job))
+            .expect("launch sandbox without volumes");
+
+    let arch = if cfg!(target_arch = "x86_64") {
+        HostArch::X86_64
+    } else {
+        HostArch::Arm64
+    };
+    let snap = sandbox
+        .snapshot_live(&store, CaptureOptions::durable_full(job, arch))
+        .expect("capture live snapshot");
+
+    let fs_override = SandboxFsConfig {
+        volume_mounts: vec![VolumeMountSpec {
+            volume_id: cluster.volume_id,
+            path: "/mnt/vol".into(),
+            read_only: false,
+        }],
+        ..SandboxFsConfig::for_job(job)
+    };
+    let err = RunningSandbox::restore_on_backend_with_fs(
+        PlatformBackend::Auto,
+        &store,
+        &snap.manifest_id,
+        RestoreOptions::resume(1),
+        fs_override,
+    )
+    .err()
+    .expect("restore_on_backend_with_fs must refuse non-empty volume_mounts");
+    assert!(
+        matches!(
+            err,
+            rvisor_warden::error::WardenError::Snapshot(SnapshotError::InvalidArgument(ref msg))
+                if msg.contains("mounted shared volumes")
+        ),
+        "expected SnapshotError::InvalidArgument for mounted shared volumes, got {err:?}"
+    );
 
     let _ = sandbox.send_sigkill();
     let comp = sandbox

@@ -62,7 +62,7 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 ## Shared Volumes (`--volume`)
 
 - Direct `--image` mode and control-socket mode accept repeatable `--volume <volume-id>,<guest-path>[,ro]` when `--pager-socket <path>` is configured (plus `--job-id` and optional `--volume-epoch <n>`, default `1`, in direct `--image` mode; control mode uses the start message's job id and placement epoch).
-- Guest mount paths must be absolute, normalized, not `/`, and not under `/proc`, `/sys`, `/dev`, or `/run/rvisor`; duplicate guest paths are rejected.
+- Guest mount paths must be absolute, normalized, not `/`, and not under `/proc`, `/sys`, `/dev`, or `/run/rvisor`; duplicate or overlapping guest paths and mountpoints traversing image symlinks are rejected before the guest runs.
 - Volume RPCs and extent blobs share the sandbox's `WardenPagerBlobStore` session through a per-sandbox `VolumeFsRegistry`. A per-sandbox recall thread polls `poll_and_handle_recalls(true)` and joins before teardown runs `sync_mount` and unmounts every volume; a failed final publish is reported on stderr and makes direct-mode exit non-zero.
 - Live snapshots fail closed in `FsSnapshotGuard` (across all `SnapshotParts` combinations) while any shared volume is mounted.
 - `--export-root` and `--volume` cannot be combined: an exported root is not tested with a volume mounted over it.

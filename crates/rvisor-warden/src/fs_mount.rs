@@ -599,7 +599,6 @@ impl SandboxFs {
                 config.guest.job_id,
                 config.volume_placement_epoch,
                 pager,
-                |dir| sandbox.mkdir_p_checked(thread, dir),
             )?;
             sandbox.volumes = Some(mounted);
         }
@@ -2194,6 +2193,18 @@ pub struct FsSnapshotGuard {
 }
 
 impl FsSnapshotGuard {
+    /// Return `true` when this sandbox has mounted shared volumes (static for its lifetime).
+    pub(crate) const fn has_volumes(&self) -> bool {
+        self.has_volumes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_with_volumes() -> Self {
+        let mut guard = Self::detached();
+        guard.has_volumes = true;
+        guard
+    }
+
     /// Export the image overlay while guest tasks are stopped. The returned index
     /// directly references unchanged data in the base image.
     pub(crate) fn export_image(

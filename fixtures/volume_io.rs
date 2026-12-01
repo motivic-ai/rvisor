@@ -10,13 +10,14 @@
 //! - `append-writer <file> <writer-id> <count> <delay-ms> [lockfile] [--done <path>]`
 //! - `poll-reader <file> <done-file> <min-polls>`
 //! - `verify-records <file> <writers-csv> <count-per-writer>`
-//! - `write-unclosed-wait <file> <wait-ms>`
+//! - `write-unclosed-wait <file>`
+//! - `pager-restart-io <dir> <file1> <len1> <file2> <len2>`
 //! - `ready-sleep`
 
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process;
 use std::thread;
@@ -456,20 +457,66 @@ fn cmd_verify_records(args: &[String]) {
     }
 }
 
+fn wait_for_stdin_go() {
+    let mut line = String::new();
+    let _ = io::BufReader::new(io::stdin()).read_line(&mut line);
+}
+
 fn cmd_write_unclosed_wait(args: &[String]) {
-    if args.len() != 2 {
-        fail("usage: write-unclosed-wait <file> <wait-ms>");
+    if args.len() != 1 {
+        fail("usage: write-unclosed-wait <file>");
     }
     let file_path = Path::new(&args[0]);
-    let wait_ms: u64 = args[1].parse().unwrap_or_else(|_| fail("bad wait-ms"));
     let mut f = retry_eagain("open unclosed file", || File::create(file_path));
     f.write_all(&pattern_bytes(8192))
         .unwrap_or_else(|e| fail(&format!("write unclosed: {e}")));
     println!("ready");
     let _ = io::stdout().flush();
-    thread::sleep(Duration::from_millis(wait_ms));
+    wait_for_stdin_go();
     // Intentionally leave the file descriptor open so warden teardown publishes it.
     std::mem::forget(f);
+}
+
+fn cmd_pager_restart_io(args: &[String]) {
+    if args.len() != 5 {
+        fail("usage: pager-restart-io <dir> <file1> <len1> <file2> <len2>");
+    }
+    let dir = Path::new(&args[0]);
+    let file1_path = dir.join(&args[1]);
+    let len1: usize = args[2].parse().unwrap_or_else(|_| fail("bad len1"));
+    let file2_path = dir.join(&args[3]);
+    let len2: usize = args[4].parse().unwrap_or_else(|_| fail("bad len2"));
+
+    retry_eagain("create_dir_all", || fs::create_dir_all(dir));
+    let data1 = pattern_bytes(len1);
+    {
+        let mut f1 = retry_eagain("create file1", || File::create(&file1_path));
+        f1.write_all(&data1)
+            .unwrap_or_else(|e| fail(&format!("write file1: {e}")));
+    }
+
+    let data2 = pattern_bytes(len2);
+    let split = len2 / 2;
+    let mut f2 = retry_eagain("create file2", || File::create(&file2_path));
+    f2.write_all(&data2[..split])
+        .unwrap_or_else(|e| fail(&format!("write file2 part 1: {e}")));
+
+    println!("ready");
+    let _ = io::stdout().flush();
+    wait_for_stdin_go();
+
+    f2.write_all(&data2[split..])
+        .unwrap_or_else(|e| fail(&format!("write file2 part 2: {e}")));
+    drop(f2);
+
+    let got1 = retry_eagain("read file1 after restart", || fs::read(&file1_path));
+    if got1 != data1 {
+        fail(&format!(
+            "file1 mismatch after restart: {} vs {} bytes",
+            got1.len(),
+            data1.len()
+        ));
+    }
 }
 
 fn cmd_ready_sleep() {
@@ -497,6 +544,7 @@ fn main() {
         "poll-reader" => cmd_poll_reader(&args[1..]),
         "verify-records" => cmd_verify_records(&args[1..]),
         "write-unclosed-wait" => cmd_write_unclosed_wait(&args[1..]),
+        "pager-restart-io" => cmd_pager_restart_io(&args[1..]),
         "ready-sleep" => cmd_ready_sleep(),
         other => fail(&format!("unknown subcommand {other:?}")),
     }
