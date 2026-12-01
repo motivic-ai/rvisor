@@ -63,6 +63,20 @@ pub const OBJECT_NS_ADDRESS_SPACE: u64 = 0u64 << 60;
 pub const OBJECT_NS_FILE_CONTENT: u64 = 1u64 << 60;
 pub const OBJECT_NS_GPU_MEMORY: u64 = 2u64 << 60;
 pub const OBJECT_NS_SHARED_ANON: u64 = 3u64 << 60;
+/// Image-root inode restored directly from the manifest's content-addressed filesystem.
+pub const OBJECT_NS_IMAGE_FILE: u64 = 4u64 << 60;
+pub(crate) fn is_image_file(oid: u64) -> bool {
+    oid & OBJECT_NS_MASK == OBJECT_NS_IMAGE_FILE
+}
+pub(crate) fn image_file_inode(oid: u64) -> Option<u32> {
+    if is_image_file(oid) {
+        u32::try_from(oid & OBJECT_ID_MASK)
+            .ok()
+            .filter(|&ino| ino != 0)
+    } else {
+        None
+    }
+}
 const OBJECT_NS_MASK: u64 = 0xFu64 << 60;
 const OBJECT_ID_MASK: u64 = (1u64 << 60) - 1;
 

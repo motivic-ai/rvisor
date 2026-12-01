@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, DEFAULT_FETCH_UNIT};
-use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_STACK};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
@@ -34,7 +34,7 @@ use crate::error::SnapshotError;
 use crate::extent_tree::{
     ExtentBacking, ExtentTreeReader, is_shared_anon_object_id, shared_anon_raw_id,
 };
-use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex};
+use crate::manifest::{SnapshotManifest, SnapshotParts, TableImageIndex, VmaSnapshotDesc};
 use crate::profile::{BlobProfile, BlobProfileRecorder};
 use crate::schema::SchemaRegistry;
 
@@ -739,6 +739,103 @@ pub struct RestoreResult {
     pub clone_waiter_deferred_wakes: usize,
 }
 
+/// Clean pages fault from the mounted image. Restore only private CoW pages
+/// present in the address-space tree, including all-zero overrides.
+#[allow(clippy::too_many_arguments)]
+fn restore_image_mapping<P: Platform>(
+    mm: &MmManager<P>,
+    thread: &RegisteredThread,
+    space: Handle<AddressSpace>,
+    vma: &VmaSnapshotDesc,
+    fc: Handle<FileContent>,
+    oid: u64,
+    tree: &ExtentTreeReader,
+    store: &dyn BlobStore,
+    lineage: &mut SnapshotLineage,
+) -> Result<(), SnapshotError> {
+    let flags = MappingFlags(vma.flags);
+    let prot = Prot(vma.prot);
+    let mut pages = Vec::new();
+    if !flags.is_shared() {
+        let count = u32::try_from(vma.len.div_ceil(PAGE_SIZE_U64))
+            .map_err(|_| SnapshotError::InvalidManifest("image mapping too large".into()))?;
+        pages = tree.lookup_range(oid, vma.start / PAGE_SIZE_U64, count)?;
+    }
+    let install = if pages.is_empty() {
+        prot
+    } else {
+        Prot::READ.union(Prot::WRITE)
+    };
+    mm.mmap_file_ext(
+        thread,
+        space,
+        vma.start,
+        vma.len,
+        install,
+        MAP_FIXED
+            | if flags.contains(MappingFlags::STACK) {
+                MAP_STACK
+            } else {
+                0
+            }
+            | if flags.is_shared() {
+                MAP_SHARED
+            } else {
+                MAP_PRIVATE
+            },
+        fc,
+        vma.file_offset,
+        MappingFlags(flags.0 & MappingFlags::NO_MAYWRITE.0),
+    )?;
+    for run in pages {
+        let start = run.page_start * PAGE_SIZE_U64;
+        // The packer bounds data blobs. Explicit zero runs can be much larger,
+        // so install them a page at a time.
+        match run.backing {
+            ExtentBacking::Zero { .. } => {
+                for n in 0..run.page_count {
+                    mm.copy_out(space, start + u64::from(n) * PAGE_SIZE_U64, &[0; PAGE_SIZE])?;
+                }
+            }
+            ExtentBacking::Blob {
+                blob_id,
+                blob_offset,
+                len,
+            } => {
+                let bytes = store.get_range(&blob_id, u64::from(blob_offset), len as usize)?;
+                if bytes.len() != run.page_count as usize * PAGE_SIZE {
+                    return Err(SnapshotError::InvalidExtentTree(
+                        "short private image page run".into(),
+                    ));
+                }
+                mm.copy_out(space, start, &bytes)?;
+            }
+            ExtentBacking::Peer { .. } => {
+                return Err(SnapshotError::InvalidManifest(
+                    "private image page references a peer".into(),
+                ));
+            }
+        }
+        // A later incremental checkpoint must remove a restored CoW page if
+        // the guest unmaps it or drops it with madvise before that checkpoint.
+        let records = lineage.clean_pages.entry(oid).or_default();
+        for p in 0..run.page_count {
+            records.insert(
+                run.page_start + u64::from(p),
+                crate::capture::CleanPageRecord {
+                    extent_id: None,
+                    extent_page: 0,
+                    backing: run.backing.subslice_pages(p, 1)?,
+                },
+            );
+        }
+    }
+    if install != prot {
+        mm.mprotect(thread, space, vma.start, vma.len, prot)?;
+    }
+    Ok(())
+}
+
 impl SnapshotEngine {
     /// Restore a sandbox lazily from `manifest_id` in `store` (supporting both
     /// S5a `Resume` and S5b `Clone`, single/multi-hop schema upgrades, and
@@ -753,6 +850,26 @@ impl SnapshotEngine {
     ) -> Result<RestoreResult, SnapshotError> {
         // 1. Load & validate ONLY this snapshot's manifest (NEVER read parent_manifest!).
         let manifest = SnapshotManifest::load(store.as_ref(), manifest_id)?;
+        Self::restore_with_image_files(store, manifest_id, manifest, options, input, |_, _| {
+            Err(SnapshotError::InvalidManifest(
+                "image mapping requires a mounted image root".into(),
+            ))
+        })
+    }
+
+    /// Restore from a verified manifest, resolving image mappings through the same
+    /// file cache used by the guest's descriptors and pathname lookups.
+    pub fn restore_with_image_files<P: Platform>(
+        store: &Arc<dyn BlobStore>,
+        manifest_id: &BlobId,
+        manifest: SnapshotManifest,
+        options: RestoreOptions,
+        input: &mut RestoreInput<'_, P>,
+        mut with_image_file: impl FnMut(
+            u32,
+            &mut dyn FnMut(Handle<FileContent>) -> Result<(), SnapshotError>,
+        ) -> Result<(), SnapshotError>,
+    ) -> Result<RestoreResult, SnapshotError> {
         SchemaRegistry::check_build_compat(manifest.min_build, options.current_build)?;
 
         if let Some(mm) = input.mm {
@@ -962,6 +1079,25 @@ impl SnapshotEngine {
                             continue;
                         }
                         let prot = Prot(vma.prot);
+                        if let Some(inode) = vma
+                            .file_object_id
+                            .and_then(crate::extent_tree::image_file_inode)
+                        {
+                            with_image_file(inode, &mut |fc| {
+                                restore_image_mapping(
+                                    mm,
+                                    thread,
+                                    as_handle,
+                                    vma,
+                                    fc,
+                                    space_desc.object_id,
+                                    &tree,
+                                    store.as_ref(),
+                                    &mut lineage,
+                                )
+                            })?;
+                            continue;
+                        }
                         if let Some(fid) = vma.file_object_id
                             && is_shared_anon_object_id(fid)
                         {
@@ -988,7 +1124,9 @@ impl SnapshotEngine {
                                     vma.len,
                                 ))
                             })?;
-                            if end > fc_size {
+                            // Linux maps the final partial file page through its page
+                            // boundary. Keep the actual byte size on the FileContent.
+                            if end.div_ceil(PAGE_SIZE_U64) > fc_size.div_ceil(PAGE_SIZE_U64) {
                                 return Err(SnapshotError::InvalidManifest(format!(
                                     "shared_anon VMA [{:#x}..{:#x}) range [{:#x}..{:#x}) exceeds FileContent size {fc_size:#x} for object_id {fid:#x}",
                                     vma.start,

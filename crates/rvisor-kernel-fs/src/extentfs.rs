@@ -2959,6 +2959,39 @@ impl ExtentFs {
         fh.read_at(offset, dst)
     }
 
+    /// File contents owned by this root, including mapped orphans without a linked image inode.
+    pub fn snapshot_file_inodes(&self) -> Vec<(Handle<FileContent>, Option<u64>)> {
+        let ov = self.backing.overlay.lock().unwrap();
+        ov.live_files
+            .iter()
+            .map(|(&ino, e)| (e.fh.fc, Some(ino)))
+            .chain(ov.orphaned_fcs.iter().map(|&fc| (fc, None)))
+            .collect()
+    }
+
+    /// Hold a base inode's page cache through mapping installation, including the
+    /// first restore lookup before a guest pathname or descriptor references it.
+    pub fn with_image_file<T>(
+        &self,
+        thread: &RegisteredThread,
+        ino: u64,
+        map: impl FnOnce(Handle<FileContent>) -> T,
+    ) -> Result<T, Errno> {
+        let info = self
+            .backing
+            .image
+            .inode_info(ino)?
+            .filter(|i| i.nlink != 0 && is_reg(i.mode))
+            .ok_or(Errno::ENOENT)?;
+        let (_, fc, _) = self
+            .backing
+            .get_or_create_base_file(thread, ino, info.size)?;
+        let result = map(fc);
+        self.backing
+            .on_lookup_complete(thread, ino, FileKind::EXTENT_FILE);
+        Ok(result)
+    }
+
     /// Return the `Handle<FileContent>` currently attached to image/overlay inode `ino`, if any.
     pub fn file_content_for_ino(&self, ino: u64) -> Option<Handle<FileContent>> {
         self.backing
