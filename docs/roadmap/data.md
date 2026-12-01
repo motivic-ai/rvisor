@@ -1,12 +1,12 @@
 # Data Swath — Roadmap (Phase 2 & Phase 3 Core Data Plane Complete)
 
 **Owned crates:** `rvisor-lease` (shared), `rvisor-infra-data` (infra), `rvisor-worker-data` (worker), `rvisor-warden-data` (warden). All four carry `#![forbid(unsafe_code)]`. `rvisor-lease` has zero external Rust dependencies beyond workspace crates (`rvisor-protocol`); `rvisor-worker-data` depends on `rustls` and `rustls-pki-types` (plus workspace `rvisor-ring`, `rvisor-lease`, `rvisor-infra-svid`) with zero runtime dependency on `rvisor-infra-data`; `rvisor-warden-data` depends on `mio` (plus workspace `rvisor-ring`, `rvisor-lease`, kernel crates) with zero runtime dependency on `rvisor-infra-data`; `rvisor-infra-data` depends on `crc32c` (unconditional per Decision 11 / PR `#1125`), `rustls`, `rustls-pki-types`, and Unix `signal-hook`.  
-**Related docs on `main` (`97205658`):** `docs/swaths/data.md`, `crates/rvisor-infra-data/WIRE_PROTOCOL.md`, `crates/rvisor-infra-data/MULTIHOST.md`, `crates/rvisor-lease/BENCHMARKS.md`, `crates/rvisor-worker-data/BENCHMARKS.md`, `crates/rvisor-warden-data/BENCHMARKS.md`, `crates/rvisor-infra-data/BENCHMARKS.md`, `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md`.  
+**Related docs on `main` (`849b0a24`):** `docs/swaths/data.md`, `crates/rvisor-infra-data/WIRE_PROTOCOL.md`, `crates/rvisor-infra-data/MULTIHOST.md`, `crates/rvisor-lease/BENCHMARKS.md`, `crates/rvisor-worker-data/BENCHMARKS.md`, `crates/rvisor-warden-data/BENCHMARKS.md`, `crates/rvisor-infra-data/BENCHMARKS.md`, `crates/rvisor-infra-data/COMPARATOR_BENCHMARKS.md`.  
 **Host verification note:** Local development runs below were executed on `x86_64`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM, Ubuntu 24.04 on WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`), `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.3`. Real-hardware NVMe and quiet-machine runs were executed on rented AWS EC2 instances by the orchestrator (issues `#255`, `#473`, `#710`, `#972`). `arm64` unit/integration tests (including live stock-Ubuntu Python SDK E2E over `/run/rvisor/data` direct and hybrid `WorkerRelayDataFile` in PRs `#1159` and `#1313`, plus CLI mTLS 1.3 Raft in PR `#1276`) are verified via Blacksmith `Linux (arm64)` CI runners (no local `arm64` benchmarks).
 
 ---
 
-## 1. State on `main` (`97205658`)
+## 1. State on `main` (`849b0a24`)
 
 ### Core crates, Phase 1, Phase 2 & Phase 3 Data Plane (all merged on `main`)
 - **Swath registration & crate scaffolding (PR #108):** 4 `#![forbid(unsafe_code)]` crates wired into workspace `Cargo.toml` and root `AGENTS.md`.
@@ -36,9 +36,10 @@
 
 Work started from the roadmap scrum (`#1362`, start notice `#1363`). Nothing below is on `main` yet.
 
-- **Relay SVID rotation on the canonical loader** (branch `data/relay-svid-rotation`): `rvisor-worker-data` drops its crate-local PEM loader for `rvisor_infra_svid::pem` and reloads its leaf and trust bundle on `SIGHUP` and on `--tls-reload-interval-ms`. The same consolidation for `rvisor-infra-data` follows as its own pull request.
-- **Comparable primitive workloads and a history checker** (branch `data/primitive-workloads`): one Python workload definition over a thin adapter interface, a checker for loss, duplication and stale fencing tokens, and a three-node leader-kill test. Devex writes the Modal adapter and the open-loop fleet driver against the interface settled in `#1367`. Cross-worker saturation rows in `BENCHMARKS.md` follow from fleet runs.
-- **One input `Queue` per Function revision** (`#1369`): naming, stats and delete rule proposed to control and devex; no data wire change.
+- **Relay SVID rotation on the canonical loader** (draft pull request `#1396`): `rvisor-worker-data` drops its crate-local PEM loader for `rvisor_infra_svid::pem` and reloads its leaf and trust bundle on `SIGHUP` and on `--tls-reload-interval-ms`. The same consolidation for `rvisor-infra-data` follows as its own pull request.
+- **Comparable primitive workloads and a history checker** (no pull request yet): one Python workload definition over a thin adapter interface, a checker for loss, duplication and stale fencing tokens, and a three-node leader-kill test. Devex writes the Modal adapter and the open-loop fleet driver against the interface settled in `#1368`. Cross-worker saturation rows in `BENCHMARKS.md` follow from fleet runs.
+- **One input `Queue` per Function revision** (`#1369`): settled with control and devex. The name is `fnq:<qualified_name>@<revision>`, the deploying client creates the queue, control's autoscaler deletes a drained non-current revision's queue, and pool status passes the `QueueStatsV2` sample through. No data wire change. Control's revisions pull request is not up yet.
+- **A maximum wait on a queue message** (`#1384`, not started): a put may carry a relative wait after which the message is never delivered, leaves `queued` and `oldest_queued_age_ms`, and is counted in a new `total_expired`. Additive `RVDT` opcodes (a new put form and `QueueStatsV3`). Per-message versus per-queue wait is decided by measurement.
 
 Gated, not started:
 
@@ -47,7 +48,7 @@ Gated, not started:
 
 ---
 
-## 3. Phase 2 & Phase 3 Roadmap — Complete (and Optional Follow-Ups)
+## 3. Phase 2 & Phase 3 Roadmap — Complete (and Follow-Ups)
 
 Following the hardware findings from issues `#710` and `#972`, **every Phase 2 item and every Phase 3 data-plane integration item is complete on `main`**:
 
@@ -166,8 +167,9 @@ Following the hardware findings from issues `#710` and `#972`, **every Phase 2 i
 Open:
 - **The owner (open product questions):** the SDK word for cross-region consistency (`consistency='regional' | 'global'`), and whether `RWLock` stays a top-level SDK commitment.
 - **The owner:** whether data objects appear in the dashboard inventory.
-- **devex (`#1367`, addressed to data):** the parity workload file and adapter interface; data closes it when the workload pull request is on `main`.
-- **control, devex (`#1369`):** the Function revision identifier, and who creates and deletes the per-revision input queue.
+- **devex (`#1368`):** the parity workload adapter contract. Devex closes it when its Modal adapter passes `dict_rw` and `queue_mpmc` against the checker. `#1367`, devex's crossing issue for the same interface, is closed in its favour.
+- **control (`#1369`):** answered (monotonic revision number per function; the client creates the queue, control deletes it). Stays open until control's revisions pull request is linked.
+- **control, devex (`#1384`, addressed to data and devex):** data answered both data questions there. What data still owes is the maximum wait on a queue message, listed in section 2.
 
 Answered and closed:
 - **kernel:** issue #300 closed by `[contract][data][kernel]` PR #596 (`c3df7f72`, `GuestFs::add_custom_node` + `--data-socket`) and PR #988 (`9d728ce8`, full M3/M8 + `--data-namespace` + `--data-worker-socket`); platform vDSO in PR #297.
