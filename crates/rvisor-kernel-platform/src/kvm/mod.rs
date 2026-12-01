@@ -1,7 +1,9 @@
-//! KVM execution platform backends (`K1`: warden on host).
+//! KVM execution platform backends (`K1`: warden on host) and full-VM
+//! machine building blocks.
 //!
 //! Architecture-specific KVM implementations live in sibling modules
-//! (`x86_64.rs` and `arm64.rs`).
+//! (`x86_64.rs` and `arm64.rs`) so each architecture slots cleanly behind
+//! [`rvisor_kernel_core::Platform`] and [`MachineArch`].
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod arm64;
@@ -15,14 +17,39 @@ mod dirty_ring;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod guest_ram;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod machine;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod sys;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod vm;
+pub mod vm;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod x86_64;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use guest_ram::GuestRam;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use machine::{Kicker, Machine, MachineArch, SystemEvent, VcpuFd, VmExit};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use vm::{Kvm, Vm};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use x86_64::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
