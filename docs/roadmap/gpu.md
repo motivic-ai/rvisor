@@ -37,7 +37,7 @@ Owns: `crates/rvisor-warden-gpu` (`#![forbid(unsafe_code)]`) and `crates/rvisor-
 
 ## In flight
 
-As of 2026-12-01 13:15Z. Phase 2 software is on `main` with its control-swath halves (control PRs #1251 and #1278 closed issues #1149 and #1178), and so are Step 14 of Phase 3 (PRs #1322, #1337) and driver `615.71.09` in the ABI version tree (PR #1397). Open gpu work, each with its independent review on the pull request:
+As of 2026-12-01 13:05Z. Phase 2 software is on `main` with its control-swath halves (control PRs #1251 and #1278 closed issues #1149 and #1178), and so are Step 14 of Phase 3 (PRs #1322, #1337) and driver `615.71.09` in the ABI version tree (PR #1397). Open gpu work, each with its independent review on the pull request:
 
 | item | where |
 |---|---|
