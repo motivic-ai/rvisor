@@ -1179,6 +1179,7 @@ impl Drop for LiveMockProxyV2Backend {
 /// `POST /v1/internal/ingress/sign` wire contract, fetching private keys live from the
 /// running `rvisor-infra-api` process via `HttpCertFetchClient` and signing with `ring`.
 const MAX_SIDECAR_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_SIDECAR_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
 struct LiveCryptoSignSidecar {
     addr: SocketAddr,
@@ -1356,13 +1357,19 @@ fn handle_crypto_sign_conn(
         }
     }
 
+    if content_len > MAX_SIDECAR_HTTP_BODY_BYTES {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
     let mut body = raw[header_end + 4..].to_vec();
     while body.len() < content_len {
         if stop.load(Ordering::Acquire) {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
-        match stream.read(&mut chunk) {
+        let to_read = (content_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
             Ok(0) => return,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
