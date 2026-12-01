@@ -1069,8 +1069,9 @@ impl GpuMigrationSource {
     /// Refuses with [`GpuMigrationError::Fenced`] if a lease fence fired, and
     /// refuses with [`GpuMigrationError::InvalidTransition`] if already committed
     /// (preventing split-brain execution). If resuming a frozen source fails, the
-    /// world stays stopped and the proxy gate stays closed; the caller must
-    /// terminate or fence the sandbox.
+    /// world stays stopped and the proxy gate stays closed; the caller retries, or
+    /// fences the proxy gate, which wakes any guest call waiting on it, and then
+    /// terminates the sandbox.
     pub fn abort_and_resume_source<'s, B: BrokerTransport>(
         &mut self,
         proxy: &NvidiaProxy<B>,

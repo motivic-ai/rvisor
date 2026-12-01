@@ -27,8 +27,9 @@
 //!    extents, and serializes [`GpuSnapshotImage`].
 //! 7. **Resume Source & Clone/Restore**: validates exact card model, PCI IDs, and
 //!    driver version; computes UUID [`DeviceRemapping`]; inherits headroom &
-//!    parked tasks; restores -> unlocks -> drops headroom -> unparks -> opens
-//!    gate -> resumes!
+//!    parked tasks; restores -> unlocks -> drops headroom -> unparks ->
+//!    resumes -> opens gate. On failure the world stays stopped and the gate
+//!    stays closed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -983,7 +984,8 @@ impl GpuSnapshotOrchestrator {
     /// CUDA processes (freeing checkpoint host RAM), drops headroom to 0,
     /// unparks faulted threads, resumes all tasks, and opens the proxy gate.
     /// On failure, the world stays stopped and the proxy gate stays closed;
-    /// the caller must terminate or fence the sandbox.
+    /// the caller fences the proxy gate, which wakes any guest call waiting on it,
+    /// and then terminates the sandbox.
     pub fn resume_source<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
@@ -1003,7 +1005,8 @@ impl GpuSnapshotOrchestrator {
     /// headroom & parked tasks BEFORE restoring, restores CUDA state, unlocks,
     /// drops headroom, unparks faulted threads, resumes all tasks, and opens
     /// the gate. On failure after arming the gate, the world stays stopped and
-    /// the proxy gate stays closed; the caller must terminate or fence the sandbox.
+    /// the proxy gate stays closed; the caller fences the proxy gate, which wakes any guest call waiting on it,
+    /// and then terminates the sandbox.
     pub fn restore_from_snapshot<'s, B: BrokerTransport>(
         &self,
         image: &GpuSnapshotImage,
@@ -1083,7 +1086,8 @@ impl GpuSnapshotOrchestrator {
 
     /// Restore and unlock every checkpointed CUDA process, then resume tasks and
     /// open the proxy gate. On any error, the world stays stopped and the proxy
-    /// gate stays closed; the caller must terminate or fence the sandbox.
+    /// gate stays closed; the caller fences the proxy gate, which wakes any guest call waiting on it,
+    /// and then terminates the sandbox.
     #[allow(clippy::too_many_arguments)]
     fn finish_restore<'s, B: BrokerTransport>(
         &self,

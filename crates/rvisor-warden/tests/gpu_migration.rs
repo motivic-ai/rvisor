@@ -997,7 +997,8 @@ fn chained_move_bundle_rejects_documented_consistency_violations() {
             "overlapping peer ranges",
         ),
     ];
-    for &(mutate, needle) in validate_cases {
+    for (i, &(mutate, needle)) in validate_cases.iter().enumerate() {
+        let case = format!("validate case {i} (`{needle}`)");
         let mut manifest = f.chained_manifest.clone();
         mutate(&mut manifest);
         let err = validate_gpu_migration_bundle_consistency(
@@ -1007,18 +1008,19 @@ fn chained_move_bundle_rejects_documented_consistency_violations() {
             f.placement_epoch,
             &f.gpu_payload,
         )
-        .unwrap_err();
+        .expect_err(&case);
         assert!(
             matches!(
                 err,
                 GpuMigrationBridgeError::Snapshot(SnapshotError::InvalidManifest(ref msg))
                     if msg.contains(needle)
             ),
-            "expected InvalidManifest containing `{needle}`, got {err:?}"
+            "{case}: got {err:?}"
         );
     }
 
-    let assert_restore_rejected = |manifest: &TransientMigrationManifest,
+    let assert_restore_rejected = |case: &str,
+                                   manifest: &TransientMigrationManifest,
                                    payload_bytes: &[u8],
                                    needle: &str| {
         let manifest_bytes = manifest.encode().unwrap();
@@ -1026,14 +1028,14 @@ fn chained_move_bundle_rejects_documented_consistency_violations() {
         let (res, target, _, dst_driver) =
             f.target
                 .restore(f.job_id, &manifest_bytes, payload_bytes, &tracker, None);
-        let err = res.unwrap_err();
+        let err = res.expect_err(case);
         assert!(
             matches!(err, GpuMigrationBridgeError::ManifestMismatch(ref msg) if msg.contains(needle)),
-            "expected ManifestMismatch containing `{needle}`, got {err:?}"
+            "{case}: expected ManifestMismatch containing `{needle}`, got {err:?}"
         );
-        assert_eq!(target.phase(), GpuTargetPhase::Idle);
-        assert_eq!(tracker.pending_residue_bytes(), 0);
-        assert_eq!(dst_driver.process_state(100), None);
+        assert_eq!(target.phase(), GpuTargetPhase::Idle, "{case}");
+        assert_eq!(tracker.pending_residue_bytes(), 0, "{case}");
+        assert_eq!(dst_driver.process_state(100), None, "{case}");
     };
 
     let manifest_cases: &[ManifestCase<'_>] = &[
@@ -1075,10 +1077,15 @@ fn chained_move_bundle_rejects_documented_consistency_violations() {
             "missing from manifest peer_ranges",
         ),
     ];
-    for &(mutate, needle) in manifest_cases {
+    for (i, &(mutate, needle)) in manifest_cases.iter().enumerate() {
         let mut manifest = f.chained_manifest.clone();
         mutate(&mut manifest);
-        assert_restore_rejected(&manifest, &f.gpu_payload_bytes, needle);
+        assert_restore_rejected(
+            &format!("manifest case {i}"),
+            &manifest,
+            &f.gpu_payload_bytes,
+            needle,
+        );
     }
 
     let payload_cases: &[PayloadCase<'_>] = &[
@@ -1088,10 +1095,15 @@ fn chained_move_bundle_rejects_documented_consistency_violations() {
             "GPU payload placement_epoch",
         ),
     ];
-    for &(mutate, needle) in payload_cases {
+    for (i, &(mutate, needle)) in payload_cases.iter().enumerate() {
         let mut payload = f.gpu_payload.clone();
         mutate(&mut payload);
         let payload_bytes = payload.encode().unwrap();
-        assert_restore_rejected(&f.chained_manifest, &payload_bytes, needle);
+        assert_restore_rejected(
+            &format!("payload case {i}"),
+            &f.chained_manifest,
+            &payload_bytes,
+            needle,
+        );
     }
 }
