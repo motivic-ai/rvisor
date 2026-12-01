@@ -29,7 +29,7 @@ use crate::recall::{
     SharedMmapRecallPolicy,
 };
 use crate::session::{
-    DEFAULT_MAX_RECONNECT_RETRIES, ReconnectOutcome, ReplayedAcquireOutcome, SessionInfo,
+    DEFAULT_MAX_RECONNECT_RETRIES, ReconnectOutcome, ReplayedAcquireTarget, SessionInfo,
     VolumeSession,
 };
 use crate::snapshot::{
@@ -212,24 +212,12 @@ impl PendingRelease {
             Self::Dir { dir_inode, .. } => LeaseTarget::Dir(dir_inode),
         }
     }
-
-    const fn epoch(self) -> u64 {
-        match self {
-            Self::File { epoch, .. } | Self::Dir { epoch, .. } => epoch,
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ReleaseOutcome {
     Released,
     StaleEpoch,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct PossibleOrphan {
-    seq: u64,
-    floor_epoch: Option<u64>,
 }
 
 #[derive(Default)]
@@ -240,7 +228,7 @@ struct LeaseRecallState {
     pending_releases: BTreeSet<PendingRelease>,
     deferred_recalls: Vec<RecallNotice>,
     recall_failures: HashMap<PendingRelease, u32>,
-    possible_orphans: HashMap<LeaseTarget, PossibleOrphan>,
+    possible_orphans: HashMap<LeaseTarget, u64>,
     next_orphan_seq: u64,
 }
 
@@ -463,29 +451,29 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         new_epoch: PlacementEpoch,
     ) -> Result<ReconnectOutcome, VolumeClientError> {
         let observed_seq = self.orphan_seq();
-        let (outcome, replayed_acquires) =
-            self.session.reconnect_with_acquire_outcomes(new_epoch)?;
+        let (outcome, granted_acquires) =
+            self.session
+                .reconnect_with_acquire_outcomes(new_epoch, |target| match target {
+                    ReplayedAcquireTarget::File(inode) => {
+                        self.record_possible_orphan(LeaseTarget::File(inode));
+                    }
+                    ReplayedAcquireTarget::Dir(dir_inode) => {
+                        self.record_possible_orphan(LeaseTarget::Dir(dir_inode));
+                    }
+                })?;
         // `OpenSession` validates only the leases re-presented by the client and never revokes or
         // reports omitted leases (or newer epochs), so `possible_orphans` must stay intact here.
         self.apply_revoked_leases(&outcome.revoked_leases);
-        for acq in replayed_acquires {
-            match acq {
-                ReplayedAcquireOutcome::GrantedFile(inode) => {
+        for target in granted_acquires {
+            match target {
+                ReplayedAcquireTarget::File(inode) => {
                     self.clear_possible_orphan_on_acquire(LeaseTarget::File(inode), observed_seq);
                 }
-                ReplayedAcquireOutcome::GrantedDir(dir_inode) => {
+                ReplayedAcquireTarget::Dir(dir_inode) => {
                     self.clear_possible_orphan_on_acquire(
                         LeaseTarget::Dir(dir_inode),
                         observed_seq,
                     );
-                }
-                ReplayedAcquireOutcome::PossibleOrphanFile(inode) => {
-                    let floor = self.file_lease(inode).map(|(_, ep)| ep);
-                    self.record_possible_orphan(LeaseTarget::File(inode), floor);
-                }
-                ReplayedAcquireOutcome::PossibleOrphanDir(dir_inode) => {
-                    let floor = self.dir_lease(dir_inode);
-                    self.record_possible_orphan(LeaseTarget::Dir(dir_inode), floor);
                 }
             }
         }
@@ -628,10 +616,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         self.flush_pending_releases_for_target(target)?;
 
         let observed_seq = self.orphan_seq();
-        let res = match self.rpc(VolumeRequest::AcquireDirLease {
-            dir_inode,
-            reserved_ino_count: self.config.dir_lease.reserved_ino_count,
-        }) {
+        let (raw_res, dropped_after_disconnect) =
+            self.rpc_reporting_disconnect(VolumeRequest::AcquireDirLease {
+                dir_inode,
+                reserved_ino_count: self.config.dir_lease.reserved_ino_count,
+            });
+        let res = match raw_res {
             Ok(VolumeResponse::DirLeaseGranted {
                 epoch,
                 ino_start,
@@ -656,8 +646,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 Ok(epoch)
             }
             Err(err) => {
-                if err.acquire_may_have_been_applied() {
-                    self.record_possible_orphan(target, None);
+                if dropped_after_disconnect || err.acquire_may_have_been_applied() {
+                    self.record_possible_orphan(target);
                 }
                 Err(err)
             }
@@ -2790,6 +2780,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         res
     }
 
+    fn rpc_reporting_disconnect(
+        &self,
+        req: VolumeRequest,
+    ) -> (Result<VolumeResponse, VolumeClientError>, bool) {
+        let outcome = self.session.call_reporting_disconnect(req);
+        self.reconcile_session_revocations();
+        outcome
+    }
+
     fn reconcile_session_revocations(&self) {
         let revoked = self.session.drain_revoked_leases();
         if !revoked.is_empty() {
@@ -2859,9 +2858,10 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         mode: LeaseMode,
     ) -> Result<(LeaseMode, LeaseEpoch, u64, Vec<Extent>), VolumeClientError> {
         let target = LeaseTarget::File(inode);
-        let floor_before = self.file_lease(inode).map(|(_, ep)| ep);
         let observed_seq = self.orphan_seq();
-        let res = match self.rpc(VolumeRequest::AcquireLease { inode, mode }) {
+        let (raw_res, dropped_after_disconnect) =
+            self.rpc_reporting_disconnect(VolumeRequest::AcquireLease { inode, mode });
+        let res = match raw_res {
             Ok(VolumeResponse::LeaseGranted {
                 epoch,
                 size,
@@ -2890,9 +2890,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 Ok((granted_mode, epoch, size, extents))
             }
             Err(err) => {
-                if err.acquire_may_have_been_applied() {
-                    let floor = floor_before.max(self.file_lease(inode).map(|(_, ep)| ep));
-                    self.record_possible_orphan(target, floor);
+                if dropped_after_disconnect || err.acquire_may_have_been_applied() {
+                    self.record_possible_orphan(target);
                 }
                 Err(err)
             }
@@ -3519,22 +3518,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         rs.next_orphan_seq
     }
 
-    fn record_possible_orphan(&self, target: LeaseTarget, floor_epoch: Option<u64>) {
+    fn record_possible_orphan(&self, target: LeaseTarget) {
         let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
         rs.next_orphan_seq = rs.next_orphan_seq.saturating_add(1);
         let seq = rs.next_orphan_seq;
-        let merged_floor = rs
-            .possible_orphans
-            .get(&target)
-            .and_then(|e| e.floor_epoch)
-            .max(floor_epoch);
-        rs.possible_orphans.insert(
-            target,
-            PossibleOrphan {
-                seq,
-                floor_epoch: merged_floor,
-            },
-        );
+        rs.possible_orphans.insert(target, seq);
     }
 
     fn clear_possible_orphan_on_acquire(&self, target: LeaseTarget, observed_seq: u64) {
@@ -3542,7 +3530,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         if rs
             .possible_orphans
             .get(&target)
-            .is_some_and(|e| e.seq <= observed_seq)
+            .is_some_and(|&seq| seq <= observed_seq)
         {
             rs.possible_orphans.remove(&target);
         }
@@ -3562,14 +3550,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         {
             let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
             rs.pending_releases.remove(&item);
-            let target = item.target();
-            let can_clear = rs.possible_orphans.get(&target).is_some_and(|e| {
-                e.seq <= observed_seq
-                    && (outcome == ReleaseOutcome::Released
-                        || e.floor_epoch.is_none_or(|floor| item.epoch() > floor))
-            });
-            if can_clear {
-                rs.possible_orphans.remove(&target);
+            if outcome == ReleaseOutcome::Released {
+                let target = item.target();
+                if rs
+                    .possible_orphans
+                    .get(&target)
+                    .is_some_and(|&seq| seq <= observed_seq)
+                {
+                    rs.possible_orphans.remove(&target);
+                }
             }
         }
         match item {

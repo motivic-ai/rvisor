@@ -163,12 +163,23 @@ impl VolumeClientError {
         )
     }
 
-    /// Returns `true` if an `AcquireLease` or `AcquireDirLease` RPC ending in this error
-    /// leaves the outcome unknown (the service may have granted the lease and `VolumeSession`
-    /// will not replay the request with the same sequence number).
+    /// Returns `true` if a first-attempt `AcquireLease` or `AcquireDirLease` RPC ending in this
+    /// error leaves the outcome unknown (the service may have granted the lease and
+    /// `VolumeSession` will not replay the request with the same sequence number).
+    ///
+    /// `Disconnected` and `StaleSession` return `false` here because `VolumeSession` either
+    /// retries them (and reports the prior disconnect so any non-grant final outcome records a
+    /// possible orphan) or leaves the request in `pending_unacked` so
+    /// `has_held_or_pending_lease()` keeps polling until `reconnect()` replays it.
     pub(crate) const fn acquire_may_have_been_applied(&self) -> bool {
         match self {
-            Self::Timeout | Self::UnexpectedResponse(_) | Self::Wire(_) | Self::Ring(_) => true,
+            Self::Timeout
+            | Self::UnexpectedResponse(_)
+            | Self::Wire(_)
+            | Self::Ring(_)
+            | Self::BlobIo(_)
+            | Self::NotLeader(_)
+            | Self::InvalidArgument(_) => true,
             Self::Remote {
                 code:
                     wire_code::NO_SUCH_VOLUME
@@ -199,13 +210,10 @@ impl VolumeClientError {
             | Self::LockContended { .. }
             | Self::QuotaExceeded(_)
             | Self::PermissionDenied(_)
-            | Self::InvalidArgument(_)
             | Self::Unsupported(_)
             | Self::InvalidHandle(_)
-            | Self::BlobIo(_)
             | Self::ExternalPinMismatch(_)
-            | Self::InconsistentState(_)
-            | Self::NotLeader(_) => false,
+            | Self::InconsistentState(_) => false,
         }
     }
 
