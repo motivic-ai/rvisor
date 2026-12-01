@@ -8,11 +8,13 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import urlencode
@@ -27,7 +29,29 @@ class GitHubUnavailable(RuntimeError):
     """A transport, rate-limit or server failure that can be retried."""
 
 
+pause = threading.Lock()
+resume_at = 0.0
+
+
+def quota_wait():
+    # A refused call is free but must not be repeated until the window reopens.
+    wait = 60.0
+    try:
+        result = subprocess.run([os.environ.get("RVISOR_GH", "gh"), "api", "rate_limit"],
+                                text=True, capture_output=True, timeout=30)
+        core = json.loads(result.stdout)["resources"]["core"]
+        if core["remaining"] == 0:
+            wait = float(core["reset"]) - time.time()
+    except (OSError, subprocess.TimeoutExpired, ArithmeticError, ValueError, KeyError, TypeError):
+        pass
+    return min(max(wait, 5.0), 3700.0) if math.isfinite(wait) else 60.0
+
+
 def gh(path, payload=None, method=None, *, missing_ok=False):
+    global resume_at
+    left = resume_at - time.monotonic()
+    if left > 0:
+        raise GitHubUnavailable(f"GitHub API {path}: rate limited for another {left:.0f} s")
     command = [os.environ.get("RVISOR_GH", "gh"), "api", path]
     if method:
         command.extend(["--method", method])
@@ -43,7 +67,13 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
             return None
         error = result.stderr.strip()
         status = re.search(r"HTTP (\d{3})", error)
-        if not status or int(status[1]) in (408, 429) or int(status[1]) >= 500 or "rate limit" in error.lower():
+        if "rate limit" in error.lower() or (status and int(status[1]) == 429):
+            with pause:
+                if time.monotonic() >= resume_at:
+                    wait = quota_wait()
+                    resume_at = time.monotonic() + wait
+            raise GitHubUnavailable(f"GitHub API {path}: {error}")
+        if not status or int(status[1]) == 408 or int(status[1]) >= 500:
             raise GitHubUnavailable(f"GitHub API {path}: {error}")
         raise RuntimeError(f"GitHub API {path}: {error}")
     return json.loads(result.stdout) if result.stdout.strip() else None
@@ -147,11 +177,15 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
         print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
         started = time.monotonic()
         assigned = False
+        recheck = 0
         while True:
             try:
                 exit_code = sb.poll()
                 vm_exited = exit_code is not None
-                current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
+                # The shard handoff below needs a short loop; GitHub's view of an assigned job does not.
+                if not assigned or vm_exited or time.monotonic() >= recheck:
+                    current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
+                    recheck = time.monotonic() + 20
             except transient as error:
                 print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
@@ -261,7 +295,17 @@ def authorized(repo, run, default_modal):
     return False
 
 
-def queued(repo, run_id, workflow_id):
+def settled(result):
+    # Once both Linux jobs have left the gate, one queued for this coordinator stays queued
+    # until a runner from here takes it or the run ends. A running job names its runner.
+    return (result["total_count"] == len(result["jobs"])
+            and all(j["status"] != "in_progress" or j.get("runner_name") for j in result["jobs"])
+            and all(sum(j["name"] == f"Linux ({arch})" and j["status"] in ("queued", "in_progress", "completed")
+                        for j in result["jobs"]) == 1 for arch in ARCHES))
+
+
+def queued(repo, run_id, workflow_id, seen=None):
+    seen = {} if seen is None else seen
     if run_id:
         runs = [gh(f"repos/{repo}/actions/runs/{run_id}")]
         if runs[0]["workflow_id"] != workflow_id:
@@ -286,14 +330,21 @@ def queued(repo, run_id, workflow_id):
     if runs and any(run["status"] != "completed" for run in runs):
         setting = gh(f"repos/{repo}/actions/variables/RVISOR_CI_PROVIDER", missing_ok=True)
         default_modal = bool(setting and setting["value"] == "modal")
+    for stem in seen.keys() - {f"rvisor-modal-{run['id']}-{run['run_attempt']}" for run in runs}:
+        del seen[stem]
     for run in runs:
         if run["status"] == "completed":
             continue
-        result = gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+        stem = f"rvisor-modal-{run['id']}-{run['run_attempt']}"
+        result = seen.get(stem)
+        if result is None:
+            result = gh(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+            if settled(result):
+                seen[stem] = result
         if result["total_count"] > len(result["jobs"]):
             continue  # The known CI matrix fits on one page; never authorize an ambiguous selector.
         for arch in ARCHES:
-            label = f"rvisor-modal-{run['id']}-{run['run_attempt']}-{arch}"
+            label = f"{stem}-{arch}"
             matches = [j for j in result["jobs"] if label in j["labels"]]
             if len(matches) != 1:
                 continue
@@ -341,6 +392,7 @@ def serve(args, app):
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
         active = {}
         failures = {}
+        seen = {}
         while True:
             for job_id, future in list(active.items()):
                 if future.done():
@@ -353,11 +405,14 @@ def serve(args, app):
                         if args.run and count >= 3:
                             raise
                     del active[job_id]
+                    for stem, result in list(seen.items()):
+                        if any(j["id"] == job_id for j in result["jobs"]):
+                            del seen[stem]
             if len(active) >= args.max_runners and not heartbeat:
                 time.sleep(10)
                 continue
             try:
-                jobs, conclusion = queued(args.repo, args.run, workflow_id)
+                jobs, conclusion = queued(args.repo, args.run, workflow_id, seen)
             except GitHubUnavailable as error:
                 print(error, flush=True)
                 time.sleep(15)
