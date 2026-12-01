@@ -26,7 +26,7 @@ GROUPS = {
     "worker": ["Real-worker local stack"],
     "other": ["Run GPU E2E", "Run Python SDK unit", "Run Gate G1", "Verify ARCH gate fixture"],
 }
-ENV = ["PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "CARGO_BUILD_JOBS=8", "RVISOR_TEST_THREADS=4",
+ENV = ["CI=true", "PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "CARGO_BUILD_JOBS=8", "RVISOR_TEST_THREADS=4",
        "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0", "CARGO_TERM_COLOR=never"]
 
 
@@ -115,7 +115,9 @@ def lane(app, arch, template, name, width):
         get = commands(template["revision"], arch)
         if name == "serial" or name.startswith("workspace-"):
             tests = workspace(sb, 1 if name == "serial" else int(name.split("-")[1]), width)
-        groups = GROUPS.values() if name == "serial" else [GROUPS[name]] if name in GROUPS else []
+        # Keep the serial control in ci.yml order. The parallel lanes run the same gates.
+        groups = ([GROUPS["other"][:2], GROUPS["control"], GROUPS["worker"], GROUPS["other"][2:]]
+                  if name == "serial" else [GROUPS[name]] if name in GROUPS else [])
         for group in groups:
             for gate in group:
                 then = time.monotonic()
