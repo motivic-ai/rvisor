@@ -8,11 +8,13 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import urlencode
@@ -27,27 +29,29 @@ class GitHubUnavailable(RuntimeError):
     """A transport, rate-limit or server failure that can be retried."""
 
 
-refused_until = 0.0
+pause = threading.Lock()
+resume_at = 0.0
 
 
-def quota_reset():
+def quota_wait():
     # A refused call is free but must not be repeated until the window reopens.
+    wait = 60.0
     try:
         result = subprocess.run([os.environ.get("RVISOR_GH", "gh"), "api", "rate_limit"],
                                 text=True, capture_output=True, timeout=30)
         core = json.loads(result.stdout)["resources"]["core"]
         if core["remaining"] == 0:
-            return float(core["reset"])
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            wait = float(core["reset"]) - time.time()
+    except (OSError, subprocess.TimeoutExpired, ArithmeticError, ValueError, KeyError, TypeError):
         pass
-    return time.time() + 60
+    return min(max(wait, 5.0), 3700.0) if math.isfinite(wait) else 60.0
 
 
 def gh(path, payload=None, method=None, *, missing_ok=False):
-    global refused_until
-    if time.time() < refused_until:
-        until = time.strftime("%H:%M:%S", time.gmtime(refused_until))
-        raise GitHubUnavailable(f"GitHub API {path}: rate limited until {until} UTC")
+    global resume_at
+    left = resume_at - time.monotonic()
+    if left > 0:
+        raise GitHubUnavailable(f"GitHub API {path}: rate limited for another {left:.0f} s")
     command = [os.environ.get("RVISOR_GH", "gh"), "api", path]
     if method:
         command.extend(["--method", method])
@@ -63,8 +67,10 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
             return None
         error = result.stderr.strip()
         status = re.search(r"HTTP (\d{3})", error)
-        if "rate limit" in error.lower():
-            refused_until = quota_reset()
+        if "rate limit" in error.lower() or (status and int(status[1]) == 429):
+            with pause:
+                if time.monotonic() >= resume_at:
+                    resume_at = time.monotonic() + quota_wait()
             raise GitHubUnavailable(f"GitHub API {path}: {error}")
         if not status or int(status[1]) in (408, 429) or int(status[1]) >= 500:
             raise GitHubUnavailable(f"GitHub API {path}: {error}")
@@ -178,7 +184,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 # The shard handoff below needs a short loop; GitHub's view of an assigned job does not.
                 if not assigned or vm_exited or time.monotonic() >= recheck:
                     current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-                    recheck = time.monotonic() + 20 if assigned else 0
+                    recheck = time.monotonic() + 20
             except transient as error:
                 print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
@@ -289,10 +295,12 @@ def authorized(repo, run, default_modal):
 
 
 def settled(result):
-    # Once both Linux jobs have left the gate, only a runner from here or the end of the run moves them.
-    return result["total_count"] == len(result["jobs"]) and all(
-        sum(j["name"] == f"Linux ({arch})" and j["status"] in ("queued", "in_progress", "completed")
-            for j in result["jobs"]) == 1 for arch in ARCHES)
+    # Once both Linux jobs have left the gate, one queued for this coordinator stays queued
+    # until a runner from here takes it or the run ends. A running job names its runner.
+    return (result["total_count"] == len(result["jobs"])
+            and all(j["status"] != "in_progress" or j.get("runner_name") for j in result["jobs"])
+            and all(sum(j["name"] == f"Linux ({arch})" and j["status"] in ("queued", "in_progress", "completed")
+                        for j in result["jobs"]) == 1 for arch in ARCHES))
 
 
 def queued(repo, run_id, workflow_id, seen=None):
