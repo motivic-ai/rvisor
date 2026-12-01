@@ -672,6 +672,8 @@ export function App({ store: externalStore, autoPoll = true }: AppProps) {
 
             <DetailPane
               selectedId={urlState.id}
+              active={urlState.view === 'sandboxes' && Boolean(urlState.id)}
+              sandboxAttempt={urlState.id ? (store.get(urlState.id)?.attempt ?? null) : null}
               t0={urlState.t0}
               t1={urlState.t1}
               detail={detail}

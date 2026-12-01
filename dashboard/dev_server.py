@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import sys
@@ -68,6 +69,9 @@ EXIT_REASONS = ("exited", "signaled", "moved", "killed", "failed")
 RUNTIMES = ("rvisor", "bare")
 TIERS = ("on-demand", "spot", "batch")
 PREEMPTION_OUTCOMES = ("move", "stop", "terminate")
+MAX_METRIC_POINTS = 720
+METRIC_INTERVAL_CHOICES_MS = (10_000, 30_000, 60_000, 120_000, 300_000, 600_000)
+DEFAULT_METRICS_WINDOW_MS = 3_600_000
 
 
 def _json_bytes(obj: object) -> bytes:
@@ -570,6 +574,189 @@ class SyntheticDataset:
                 return 404, _error_json("not_found", f"sandbox {id_str} not found")
             return 200, _json_bytes(self._items[idx].to_detail_dict())
 
+    def render_sandbox_metrics_json(
+        self,
+        id_str: str,
+        *,
+        t0_param: str | None = None,
+        t1_param: str | None = None,
+        attempt_param: str | None = None,
+    ) -> tuple[int, bytes]:
+        if _parse_job_id(id_str) is None:
+            return (
+                400,
+                _error_json(
+                    "invalid_job_id",
+                    f"invalid job_id `{id_str}`: expected `<shard>:<sequence>`",
+                ),
+            )
+
+        t0_ms: int | None = None
+        t1_ms: int | None = None
+        attempt_override: int | None = None
+
+        if t0_param is not None:
+            try:
+                t0_ms = int(t0_param.strip())
+            except ValueError:
+                return 400, _error_json("invalid_request", "invalid t0 query parameter")
+        if t1_param is not None:
+            try:
+                t1_ms = int(t1_param.strip())
+            except ValueError:
+                return 400, _error_json("invalid_request", "invalid t1 query parameter")
+        if attempt_param is not None:
+            try:
+                attempt_override = int(attempt_param.strip())
+            except ValueError:
+                return 400, _error_json("invalid_request", "invalid attempt query parameter")
+            if attempt_override < 0:
+                return 400, _error_json("invalid_request", "attempt must be >= 0")
+
+        if t0_ms is None and t1_ms is None:
+            t1_ms = self._base_unix_ms + DEFAULT_METRICS_WINDOW_MS
+            t0_ms = self._base_unix_ms
+        elif t0_ms is None:
+            assert t1_ms is not None
+            t0_ms = t1_ms - DEFAULT_METRICS_WINDOW_MS
+        elif t1_ms is None:
+            t1_ms = t0_ms + DEFAULT_METRICS_WINDOW_MS
+
+        if t1_ms < t0_ms or t0_ms < 0:
+            return 400, _error_json("invalid_request", "invalid time range")
+
+        with self._lock:
+            self.advance()
+            idx = self._index_by_id.get(id_str.strip())
+            if idx is None:
+                return 404, _error_json("not_found", f"sandbox {id_str} not found")
+            sb = self._items[idx]
+            shard = sb.shard
+            seq = sb.seq
+            runtime = sb.runtime
+            raw_state = sb.raw_state
+            attempt_val = attempt_override if attempt_override is not None else sb.attempt
+            cpu_millis = sb.cpu_millis
+            memory_mib = sb.memory_mib
+
+        span_ms = t1_ms - t0_ms
+        interval_ms = METRIC_INTERVAL_CHOICES_MS[-1]
+        for cand in METRIC_INTERVAL_CHOICES_MS:
+            if span_ms // cand + 1 <= MAX_METRIC_POINTS:
+                interval_ms = cand
+                break
+        else:
+            interval_ms = max(600_000, ((span_ms // (MAX_METRIC_POINTS - 1)) // 1000 + 1) * 1000)
+
+        requested = {"cpu_millis": cpu_millis, "memory_mib": memory_mib}
+
+        # Deterministic scenario assignment so small synthetic clusters cover every state.
+        slot = (seq - 1) * self.shard_count + shard
+        mod = slot % 16
+        no_samples: str | None = None
+        has_gap_and_reset = False
+
+        if mod == 1:
+            has_gap_and_reset = True
+        elif mod == 2:
+            no_samples = "never_sampled"
+        elif mod == 3:
+            no_samples = "expired"
+        elif mod == 4:
+            no_samples = "runtime_has_no_cgroup"
+        elif mod == 5:
+            no_samples = "worker_gone"
+        elif runtime == "bare":
+            no_samples = "runtime_has_no_cgroup"
+        elif raw_state == "pending":
+            no_samples = "never_sampled"
+
+        if no_samples is not None:
+            return 200, _json_bytes(
+                {
+                    "attempt": attempt_val,
+                    "interval_ms": interval_ms,
+                    "points": [],
+                    "requested": requested,
+                    "no_samples": no_samples,
+                }
+            )
+
+        first_t = ((t0_ms + interval_ms - 1) // interval_ms) * interval_ms
+        if first_t > t1_ms:
+            timestamps = [t1_ms]
+        else:
+            n_pts = min(MAX_METRIC_POINTS, (t1_ms - first_t) // interval_ms + 1)
+            timestamps = [first_t + i * interval_ms for i in range(n_pts)]
+
+        digest = hashlib.sha256(
+            f"{self.seed}:metrics:{shard}:{seq}:{attempt_val}".encode("ascii")
+        ).digest()
+        phase = (digest[0] / 255.0) * math.tau
+        cpu_base_frac = 0.20 + (digest[1] / 255.0) * 0.55
+        cpu_amp_frac = 0.10 + (digest[2] / 255.0) * 0.30
+        mem_base_frac = 0.30 + (digest[3] / 255.0) * 0.45
+        mem_amp_frac = 0.05 + (digest[4] / 255.0) * 0.15
+
+        req_cores = max(0.1, cpu_millis / 1000.0)
+        req_bytes = max(64 * 1024 * 1024, memory_mib * 1024 * 1024)
+
+        gap_start = -1
+        gap_end = -1
+        reset_idx = -1
+        if has_gap_and_reset and len(timestamps) >= 12:
+            gap_start = len(timestamps) // 3
+            gap_len = min(4, max(2, len(timestamps) // 12))
+            gap_end = gap_start + gap_len
+            reset_idx = max(gap_end + 2, (len(timestamps) * 2) // 3)
+            if reset_idx >= len(timestamps) - 1:
+                reset_idx = len(timestamps) - 2
+
+        cpu_usec_total = int(digest[5]) * 100_000
+        running_peak = 0
+        prev_t: int | None = None
+        points: list[dict[str, int]] = []
+        n_total = max(1, len(timestamps))
+
+        for i, ts in enumerate(timestamps):
+            if gap_start <= i < gap_end:
+                continue
+
+            wave = 0.65 * math.sin(phase + i * 0.21) + 0.35 * math.cos(phase * 1.7 + i * 0.07)
+            cpu_cores = max(0.02, req_cores * (cpu_base_frac + cpu_amp_frac * wave))
+            prev_cpu = cpu_usec_total
+            if prev_t is not None:
+                dt_ms = ts - prev_t
+                cpu_usec_total += int(round(cpu_cores * dt_ms * 1000.0))
+
+            if i == reset_idx and prev_cpu > 0:
+                cpu_usec_total = prev_cpu // 10
+
+            mem_wave = math.sin(phase * 0.9 + i * 0.13)
+            mem_frac = min(1.08, max(0.1, mem_base_frac + mem_amp_frac * mem_wave + 0.04 * (i / n_total)))
+            mem_bytes = max(1024 * 1024, int(round(req_bytes * mem_frac)))
+            running_peak = max(running_peak, mem_bytes, int(round(mem_bytes * 1.08)))
+
+            points.append(
+                {
+                    "t_unix_ms": ts,
+                    "cpu_usec_total": cpu_usec_total,
+                    "memory_bytes": mem_bytes,
+                    "memory_peak_bytes": running_peak,
+                }
+            )
+            prev_t = ts
+
+        return 200, _json_bytes(
+            {
+                "attempt": attempt_val,
+                "interval_ms": interval_ms,
+                "points": points,
+                "requested": requested,
+                "no_samples": None,
+            }
+        )
+
     def render_workers_json(self) -> bytes:
         with self._lock:
             self.advance()
@@ -906,8 +1093,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "application/json", body, head_only=head_only)
             return
         if path.startswith("/v1/frontend/sandboxes/"):
-            id_str = path[len("/v1/frontend/sandboxes/") :]
-            if not id_str or "/" in id_str:
+            rest = path[len("/v1/frontend/sandboxes/") :]
+            if rest.endswith("/metrics"):
+                id_str = rest[: -len("/metrics")]
+                if not id_str or "/" in id_str:
+                    self._send_bytes(
+                        404,
+                        "application/json",
+                        _error_json("not_found", "unknown route"),
+                        head_only=head_only,
+                    )
+                    return
+                params = urllib.parse.parse_qs(query, keep_blank_values=False)
+                status, body = ds.render_sandbox_metrics_json(
+                    id_str,
+                    t0_param=params.get("t0", [None])[0],
+                    t1_param=params.get("t1", [None])[0],
+                    attempt_param=params.get("attempt", [None])[0],
+                )
+                self._send_bytes(status, "application/json", body, head_only=head_only)
+                return
+            if not rest or "/" in rest:
                 self._send_bytes(
                     404,
                     "application/json",
@@ -915,7 +1121,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     head_only=head_only,
                 )
                 return
-            status, body = ds.render_sandbox_detail_json(id_str)
+            status, body = ds.render_sandbox_detail_json(rest)
             self._send_bytes(status, "application/json", body, head_only=head_only)
             return
         if path == "/v1/frontend/workers":

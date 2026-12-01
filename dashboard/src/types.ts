@@ -121,3 +121,29 @@ export interface QuotasResponse {
   surface?: string;
   quotas: TenantQuota[];
 }
+
+export type MetricsNoSamplesReason =
+  | 'never_sampled'
+  | 'expired'
+  | 'runtime_has_no_cgroup'
+  | 'worker_gone';
+
+export interface SandboxMetricPoint {
+  t_unix_ms: number;
+  cpu_usec_total: number;
+  memory_bytes: number;
+  memory_peak_bytes: number;
+}
+
+export interface SandboxMetricRequested {
+  cpu_millis: number;
+  memory_mib: number;
+}
+
+export interface SandboxMetricsResponse {
+  attempt: number;
+  interval_ms: number;
+  points: SandboxMetricPoint[];
+  requested: SandboxMetricRequested;
+  no_samples: MetricsNoSamplesReason | null;
+}

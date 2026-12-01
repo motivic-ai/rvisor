@@ -1,9 +1,11 @@
 import { act, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
 import { SandboxGrid } from './components/SandboxGrid';
 import { sandboxRowElementId } from './components/SandboxRow';
 import { dashInstrumentation, resetRowRenderCount } from './metrics';
+import { MIB_BYTES } from './sandboxMetrics';
 import { SandboxStore } from './store';
 import type { RawSandbox } from './types';
 
@@ -213,5 +215,77 @@ describe('SandboxRow memoization and virtualization', () => {
     expect(document.getElementById(sandboxRowElementId('0:500'))?.dataset.jobId).toBe('0:500');
 
     store.dispose();
+  });
+
+  it('does not re-render SandboxGrid rows when detail-pane metrics arrive and refresh', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    window.history.replaceState(null, '', '/?id=0:1');
+
+    const store = new SandboxStore();
+    const rows = makeRows(500);
+    store.applySnapshot(rows, {
+      total: rows.length,
+      pending: 0,
+      placed: 0,
+      running: rows.length,
+      exited: 0,
+      shard_count: 1,
+    });
+
+    let metricsPollCount = 0;
+    const base = 1_764_580_800_000;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/metrics')) {
+        metricsPollCount += 1;
+        const step = metricsPollCount * 10_000;
+        const body = JSON.stringify({
+          attempt: 1,
+          interval_ms: 5000,
+          points: [
+            { t_unix_ms: base, cpu_usec_total: 0, memory_bytes: 128 * MIB_BYTES, memory_peak_bytes: 160 * MIB_BYTES },
+            {
+              t_unix_ms: base + step,
+              cpu_usec_total: step * 500,
+              memory_bytes: (128 + metricsPollCount * 16) * MIB_BYTES,
+              memory_peak_bytes: (160 + metricsPollCount * 16) * MIB_BYTES,
+            },
+          ],
+          requested: { cpu_millis: 1000, memory_mib: 512 },
+          no_samples: null,
+        });
+        return { ok: true, status: 200, text: async () => body } as unknown as Response;
+      }
+      const detailBody = JSON.stringify({ job_id: '0:1', state: 'running', attempt: 1 });
+      return { ok: true, status: 200, text: async () => detailBody } as unknown as Response;
+    }) as typeof fetch;
+
+    try {
+      await act(async () => {
+        root.render(<App store={store} autoPoll={false} />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(metricsPollCount).toBe(1);
+      expect(container.querySelectorAll('#detail-pane svg')).toHaveLength(2);
+
+      // Subsequent metrics poll updates the charts without re-rendering any SandboxRow.
+      const rendersBeforeMetricsRefresh = dashInstrumentation.renders;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+        await Promise.resolve();
+      });
+
+      expect(metricsPollCount).toBe(2);
+      expect(dashInstrumentation.renders - rendersBeforeMetricsRefresh).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = origFetch;
+      window.history.replaceState(null, '', '/');
+      store.dispose();
+    }
   });
 });

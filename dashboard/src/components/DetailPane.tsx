@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from 'react';
 import type { SandboxDetail } from '../types';
 import { defaultTimeRange, isValidRfc3339Utc } from '../urlState';
+import { SandboxMetricsCharts } from './SandboxMetricsCharts';
 
 const DETAIL_FIELD_ORDER: readonly string[] = [
   'job_id',
@@ -30,6 +31,8 @@ const TIME_PRESETS: readonly { minutes: number; label: string }[] = [
 
 export interface DetailPaneProps {
   selectedId: string | null;
+  active?: boolean;
+  sandboxAttempt?: number | null;
   t0: string | null;
   t1: string | null;
   detail: SandboxDetail | null;
@@ -109,6 +112,8 @@ function DetailBody({ data }: { data: SandboxDetail }) {
 
 export function DetailPane({
   selectedId,
+  active,
+  sandboxAttempt = null,
   t0,
   t1,
   detail,
@@ -119,6 +124,16 @@ export function DetailPane({
   const [draftT0, setDraftT0] = useState(t0 || '');
   const [draftT1, setDraftT1] = useState(t1 || '');
   const [copyLabel, setCopyLabel] = useState('Copy link');
+
+  const isMetricsActive = (active ?? Boolean(selectedId)) && selectedId !== null;
+  const detailAttempt =
+    detail &&
+    typeof detail.attempt === 'number' &&
+    Number.isInteger(detail.attempt) &&
+    detail.attempt >= 0
+      ? detail.attempt
+      : null;
+  const effectiveAttempt = detailAttempt ?? sandboxAttempt;
 
   useEffect(() => {
     setDraftT0(t0 || '');
@@ -214,7 +229,7 @@ export function DetailPane({
       <div className="detail-timerange">
         <div className="detail-section-head">
           <span className="detail-section-title">Time range (UTC)</span>
-          <span className="detail-section-note">URL placeholder · not yet queried</span>
+          <span className="detail-section-note">Queries metrics window</span>
         </div>
         <div className="timerange-grid">
           <label className="timerange-field" htmlFor="range-t0">
@@ -271,6 +286,12 @@ export function DetailPane({
       </div>
 
       <div id="detail-body" className="detail-body">
+        <SandboxMetricsCharts
+          jobId={isMetricsActive ? selectedId : null}
+          t0={t0}
+          t1={t1}
+          attempt={effectiveAttempt}
+        />
         {detailMessage ? (
           <div className="detail-notice">{detailMessage}</div>
         ) : detail ? (

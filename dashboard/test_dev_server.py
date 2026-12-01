@@ -208,6 +208,78 @@ class SyntheticDatasetTests(unittest.TestCase):
         self.assertNotEqual(ids_0, ids_1)
         self.assertEqual(len(ids_1), 100)
 
+    def test_synthetic_metrics_route_is_deterministic_and_covers_all_scenarios(self) -> None:
+        clock = FakeClock(1000.0)
+        ds = dev_server.SyntheticDataset(64, churn_rate=0.0, seed=7, shard_count=4, clock=clock)
+        list_payload = json.loads(ds.render_sandboxes_json().decode("utf-8"))
+        ids = [s["job_id"] for s in list_payload["sandboxes"]]
+
+        t0 = "1764580800000"
+        t1 = "1764584400000"
+        expected_reasons = {
+            "never_sampled",
+            "expired",
+            "runtime_has_no_cgroup",
+            "worker_gone",
+        }
+        seen_reasons: set[str] = set()
+        saw_normal = False
+        saw_gap_and_reset = False
+
+        for job_id in ids:
+            status_a, raw_a = ds.render_sandbox_metrics_json(job_id, t0_param=t0, t1_param=t1)
+            status_b, raw_b = ds.render_sandbox_metrics_json(job_id, t0_param=t0, t1_param=t1)
+            self.assertEqual(status_a, 200)
+            self.assertEqual(status_b, 200)
+            self.assertEqual(raw_a, raw_b)
+
+            payload = json.loads(raw_a.decode("utf-8"))
+            self.assertEqual(
+                set(payload.keys()),
+                {"attempt", "interval_ms", "points", "requested", "no_samples"},
+            )
+            self.assertIsInstance(payload["attempt"], int)
+            self.assertGreater(payload["interval_ms"], 0)
+            self.assertEqual(set(payload["requested"].keys()), {"cpu_millis", "memory_mib"})
+            self.assertLessEqual(len(payload["points"]), 720)
+
+            reason = payload["no_samples"]
+            if reason is not None:
+                self.assertIn(reason, expected_reasons)
+                self.assertEqual(payload["points"], [])
+                seen_reasons.add(reason)
+            else:
+                pts = payload["points"]
+                self.assertGreater(len(pts), 0)
+                has_gap = False
+                has_reset = False
+                for i in range(1, len(pts)):
+                    dt = pts[i]["t_unix_ms"] - pts[i - 1]["t_unix_ms"]
+                    self.assertGreater(dt, 0)
+                    if dt > 2 * payload["interval_ms"]:
+                        has_gap = True
+                    if pts[i]["cpu_usec_total"] < pts[i - 1]["cpu_usec_total"]:
+                        has_reset = True
+                if has_gap and has_reset:
+                    saw_gap_and_reset = True
+                elif not has_gap and not has_reset:
+                    saw_normal = True
+
+        self.assertEqual(seen_reasons, expected_reasons)
+        self.assertTrue(saw_normal, "expected at least one smooth normal metrics series")
+        self.assertTrue(saw_gap_and_reset, "expected at least one series with a gap and counter reset")
+
+        # Attempt override and validation errors.
+        status, raw = ds.render_sandbox_metrics_json(ids[0], t0_param=t0, t1_param=t1, attempt_param="4")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["attempt"], 4)
+
+        self.assertEqual(ds.render_sandbox_metrics_json("bad-id")[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json("0:9999999")[0], 404)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param="abc")[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], t0_param=t1, t1_param=t0)[0], 400)
+        self.assertEqual(ds.render_sandbox_metrics_json(ids[0], attempt_param="-1")[0], 400)
+
 
 class ProxyAndHttpServerTests(unittest.TestCase):
     def test_proxy_forwards_get_with_bearer_refuses_post_and_hides_key(self) -> None:
@@ -293,6 +365,23 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                         ("GET", "/v1/frontend/sandboxes", f"Bearer {secret_key}"),
                     )
 
+                    # Metrics route with query string is forwarded with Bearer auth
+                    status, headers, data = _request(
+                        proxy_port,
+                        "GET",
+                        "/v1/frontend/sandboxes/0%3A1/metrics?t0=1000&t1=2000&attempt=1",
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertIn("application/json", headers.get("content-type", ""))
+                    self.assertEqual(
+                        received[-1],
+                        (
+                            "GET",
+                            "/v1/frontend/sandboxes/0:1/metrics?t0=1000&t1=2000&attempt=1",
+                            f"Bearer {secret_key}",
+                        ),
+                    )
+
                     # 403 from upstream passed through without leaking key
                     status, _, data = _request(proxy_port, "GET", "/v1/frontend/workers")
                     self.assertEqual(status, 403)
@@ -351,6 +440,20 @@ class ProxyAndHttpServerTests(unittest.TestCase):
                 status, _, detail_data = _request(port, "GET", f"/v1/frontend/sandboxes/{first_id}")
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(detail_data.decode("utf-8"))["job_id"], first_id)
+
+                encoded_first_id = first_id.replace(":", "%3A")
+                status, headers, metrics_data = _request(
+                    port,
+                    "GET",
+                    f"/v1/frontend/sandboxes/{encoded_first_id}/metrics?t0=1764580800000&t1=1764584400000&attempt=1",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("content-type"), "application/json")
+                metrics_payload = json.loads(metrics_data.decode("utf-8"))
+                self.assertEqual(metrics_payload["attempt"], 1)
+                self.assertIn("points", metrics_payload)
+                self.assertIn("requested", metrics_payload)
+                self.assertIn("no_samples", metrics_payload)
 
                 status, _, _ = _request(port, "HEAD", "/v1/frontend/workers")
                 self.assertEqual(status, 200)

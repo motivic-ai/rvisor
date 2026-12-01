@@ -27,10 +27,15 @@ The browser page issues same-origin relative `GET` requests only:
 
 - `GET /v1/frontend/sandboxes` — sandbox inventory and summary counts
 - `GET /v1/frontend/sandboxes/<shard>:<sequence>` — full detail for one sandbox
+- `GET /v1/frontend/sandboxes/<shard>:<sequence>/metrics` — measured CPU counter and memory time-series for one sandbox (`t0`, `t1`, and optional `attempt` query parameters)
 - `GET /v1/frontend/workers` — cluster worker list (returns `403` for tenant keys, rendered as "Not permitted")
 - `GET /v1/frontend/quotas` — tenant tier quota configuration and active usage
 
 The page never holds, accepts, or transmits an API key. A same-origin proxy in front of it injects `Authorization: Bearer ...` and enforces read-only (`GET`/`HEAD`) access.
+
+## Detail Pane Metrics Charts
+
+Opening a sandbox in the detail pane queries `/v1/frontend/sandboxes/<shard>:<sequence>/metrics` for the active `t0`/`t1` window and renders two responsive plain-SVG charts: CPU usage in cores (derived from consecutive `cpu_usec_total` counter deltas, breaking segments on gaps longer than `2 * interval_ms` or counter resets) with the requested CPU line, and memory usage (`memory_bytes` plus a lighter `memory_peak_bytes` series, scaled to MiB or GiB by range) with the requested memory line. Metrics poll at `max(5s, interval_ms)` only while the detail pane is open and the document is visible, cancel on close or selection change, keep sandbox grid rendering isolated, and render a single plain-sentence notice for `no_samples` reasons or `404`/`501`/failed responses.
 
 ## Building
 
@@ -109,7 +114,7 @@ All view state lives in the URL query string (nothing is stored in `localStorage
 | `states` | all enabled | Comma-separated subset of `running,pending,placed,stopped,exited`, or `none` |
 | `sort` | `id:asc` | `id:asc`, `id:desc`, `state:asc`, `state:desc` |
 | `id` | none | Selected sandbox `job_id` (`<shard>:<sequence>`) shown in the detail pane |
-| `t0`, `t1` | none | Absolute RFC 3339 UTC timestamps (e.g. `2026-12-01T10:00:00Z`) carried and displayed in the detail pane as a time-range placeholder |
+| `t0`, `t1` | none | Absolute RFC 3339 UTC timestamps (e.g. `2026-12-01T10:00:00Z`) bounding the metrics query window in the detail pane |
 
 Example:
 
@@ -137,7 +142,6 @@ This is a read-only inventory prototype. The following capabilities are intentio
 - Project and environment scoping
 - Server-side cursor pagination against the control API
 - Live or historical sandbox logs
-- Time-series metrics (the `t0`/`t1` time range is carried in the URL and displayed as a placeholder only)
 - Interactive console or exec terminal
 - Configuration history and diffs
 - User sign-in, session management, or RBAC administration

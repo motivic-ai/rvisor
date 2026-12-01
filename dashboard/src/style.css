@@ -28,6 +28,15 @@
   --st-draining: #f7d794;
   --st-err: #f3a6b8;
 
+  /* Chart tokens — derived from theme variables */
+  --chart-cpu: var(--st-running);
+  --chart-mem: var(--st-placed);
+  --chart-mem-peak: var(--fg-muted);
+  --chart-req: var(--st-pending);
+  --chart-grid: var(--border);
+  --chart-axis: var(--border-strong);
+  --chart-label: var(--fg-dim);
+
   --row-h: 28px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
@@ -658,6 +667,137 @@ button:hover {
   border: 1px solid var(--border);
   color: var(--fg-muted);
   background: var(--bg);
+}
+
+/* Detail Metrics Charts */
+.metrics-section {
+  margin-bottom: 10px;
+}
+
+.metrics-placeholder {
+  height: 316px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.metrics-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.metric-card {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 6px 8px 4px;
+}
+
+.metric-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.metric-title {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--fg-muted);
+}
+
+.metric-value {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.metric-sub {
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+
+.metric-empty-note {
+  padding: 8px 0;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.metric-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.metric-grid-line {
+  stroke: var(--chart-grid);
+  stroke-width: 1;
+}
+
+.metric-axis-line {
+  stroke: var(--chart-axis);
+  stroke-width: 1;
+}
+
+.metric-tick-label {
+  fill: var(--chart-label);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-req-line {
+  stroke: var(--chart-req);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  stroke-opacity: 0.85;
+}
+
+.metric-req-label {
+  fill: var(--chart-req);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-line-cpu {
+  stroke: var(--chart-cpu);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.metric-dot-cpu {
+  fill: var(--chart-cpu);
+}
+
+.metric-line-mem {
+  stroke: var(--chart-mem);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.metric-dot-mem {
+  fill: var(--chart-mem);
+}
+
+.metric-line-mem-peak {
+  stroke: var(--chart-mem-peak);
+  stroke-width: 1.2;
+  stroke-opacity: 0.55;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.metric-dot-mem-peak {
+  fill: var(--chart-mem-peak);
+  fill-opacity: 0.55;
 }
 
 /* Workers & Quotas Panels */
