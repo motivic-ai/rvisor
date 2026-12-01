@@ -50,9 +50,7 @@ pub use ptrace::PtracePlatform;
 pub use kvm::{GuestRam, Kicker, Kvm, Machine, MachineArch, SystemEvent, VcpuFd, Vm, VmExit};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use kvm::x86_64::{
-    X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig, install_kick_handler,
-};
+pub use kvm::x86_64::{X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use kvm::{KvmDirtyMode, KvmPageTableStats, KvmPlatform};
 #[cfg(all(

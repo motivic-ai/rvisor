@@ -21,8 +21,8 @@ use super::sys::{
 };
 #[cfg(target_arch = "x86_64")]
 use super::sys::{
-    KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_RUN_OFF_IO_COUNT, KVM_RUN_OFF_IO_DATA_OFFSET,
-    KVM_RUN_OFF_IO_DIRECTION, KVM_RUN_OFF_IO_PORT, KVM_RUN_OFF_IO_SIZE,
+    KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_IO_COUNT,
+    KVM_RUN_OFF_IO_DATA_OFFSET, KVM_RUN_OFF_IO_DIRECTION, KVM_RUN_OFF_IO_PORT, KVM_RUN_OFF_IO_SIZE,
 };
 use super::vm::{Kvm, RamSlots, RunPage, Vm};
 
@@ -163,7 +163,11 @@ enum PendingRead {
 struct VcpuKickState {
     run_tid: AtomicI32,
     kick_pending: AtomicBool,
+    // `run` must precede `_ram_slots`: struct fields drop in declaration order,
+    // and the `kvm_run` VMA pins the kernel's VM (and its memslots/irqchip), so
+    // `RunPage` must unmap before the host RAM mappings in `_ram_slots` drop.
     run: RunPage,
+    _ram_slots: RamSlots,
 }
 
 pub(super) struct VcpuGuard<'a> {
@@ -185,7 +189,6 @@ pub struct VcpuFd {
     kick: Arc<VcpuKickState>,
     exclusive: exclusive::VcpuExclusive<Option<PendingRead>>,
     has_run: AtomicBool,
-    _ram_slots: RamSlots,
 }
 
 const _: () = {
@@ -203,10 +206,10 @@ impl VcpuFd {
                 run_tid: AtomicI32::new(0),
                 kick_pending: AtomicBool::new(false),
                 run,
+                _ram_slots: ram_slots,
             }),
             exclusive: exclusive::VcpuExclusive::new(None),
             has_run: AtomicBool::new(false),
-            _ram_slots: ram_slots,
         }
     }
 
@@ -243,6 +246,10 @@ impl VcpuFd {
     /// Enters the guest until the next exit. Fails immediately with
     /// [`PlatformError::InvalidArgument`] if another call already holds this
     /// vCPU or if a read from the previous exit has not been completed.
+    ///
+    /// [`MachineArch::build`] installs the process-wide `SIGUSR1` kick handler;
+    /// threads calling `run` must leave `SIGUSR1` unblocked in their thread
+    /// signal mask so [`Kicker::kick`] can interrupt `KVM_RUN`.
     pub fn run(&self) -> Result<VmExit, PlatformError> {
         let mut guard = self
             .exclusive
@@ -361,7 +368,10 @@ impl VcpuFd {
                         core::ptr::read_volatile((base + KVM_RUN_OFF_IO_DATA_OFFSET) as *const u64),
                     )
                 };
-                if count != 1 || !(1..=4).contains(&size) {
+                if !matches!(size, 1 | 2 | 4) {
+                    return Err(PlatformError::Backend(EIO));
+                }
+                if count != 1 {
                     return Err(PlatformError::Unsupported);
                 }
                 let write = match direction {
@@ -371,17 +381,14 @@ impl VcpuFd {
                 };
                 let data_off =
                     usize::try_from(data_offset).map_err(|_| PlatformError::Backend(EIO))?;
-                let data_end = data_off
-                    .checked_add(size as usize)
-                    .ok_or(PlatformError::Backend(EIO))?;
-                if data_end > self.kick.run.size() {
-                    return Err(PlatformError::Backend(EIO));
-                }
+                validate_pio_range(size, data_off, self.kick.run.size())?;
                 let mut data = [0u8; 4];
                 if write {
                     for (i, slot) in data.iter_mut().take(size as usize).enumerate() {
-                        // SAFETY: `data_off + i < data_end <= self.kick.run.size()`,
-                        // and holding `guard` guarantees exclusive access to `kvm_run`.
+                        // SAFETY: `validate_pio_range` checked `KVM_RUN_MIN_MMAP_SIZE <= data_off`
+                        // and `data_off + size <= self.kick.run.size()`, staying disjoint from
+                        // decoded header fields and `immediate_exit`; holding `guard` guarantees
+                        // exclusive access to `kvm_run`.
                         *slot =
                             unsafe { core::ptr::read_volatile((base + data_off + i) as *const u8) };
                     }
@@ -466,20 +473,15 @@ impl VcpuFd {
             }
             #[cfg(target_arch = "x86_64")]
             PendingRead::Pio { data_offset, size } => {
-                if data.len() != size as usize || data.len() > 4 {
+                if data.len() != size as usize {
                     return Err(PlatformError::InvalidArgument);
                 }
-                let data_end = data_offset
-                    .checked_add(data.len())
-                    .ok_or(PlatformError::Backend(EIO))?;
-                if data_end > self.kick.run.size() {
-                    return Err(PlatformError::Backend(EIO));
-                }
+                validate_pio_range(size, data_offset, self.kick.run.size())?;
                 for (i, &byte) in data.iter().enumerate() {
-                    // SAFETY: `data_offset + i < data_end <= self.kick.run.size()`,
-                    // and holding `guard` guarantees exclusive access to the `kvm_run`
-                    // page (apart from the atomic `immediate_exit` byte), so KVM is
-                    // not concurrently running this vCPU.
+                    // SAFETY: `validate_pio_range` checked `KVM_RUN_MIN_MMAP_SIZE <= data_offset`
+                    // and `data_offset + data.len() <= self.kick.run.size()`, staying disjoint
+                    // from decoded header fields and `immediate_exit`; holding `guard` guarantees
+                    // exclusive access to `kvm_run`.
                     unsafe {
                         core::ptr::write_volatile((base + data_offset + i) as *mut u8, byte);
                     }
@@ -507,6 +509,9 @@ pub struct Kicker {
 impl Kicker {
     /// Signals the target vCPU to exit [`VcpuFd::run`] with
     /// [`VmExit::Interrupted`].
+    ///
+    /// [`MachineArch::build`] installs the process-wide `SIGUSR1` kick handler;
+    /// the thread calling [`VcpuFd::run`] must leave `SIGUSR1` unblocked.
     pub fn kick(&self) {
         self.state.kick_pending.store(true, Ordering::SeqCst);
         self.state.run.immediate_exit().store(1, Ordering::SeqCst);
@@ -574,4 +579,60 @@ pub enum SystemEvent {
     /// Guest entered suspend (`KVM_EXIT_SYSTEM_EVENT` with
     /// `KVM_SYSTEM_EVENT_SUSPEND`).
     Suspend,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn validate_pio_range(size: u8, data_offset: usize, run_size: usize) -> Result<(), PlatformError> {
+    if !matches!(size, 1 | 2 | 4) {
+        return Err(PlatformError::Backend(EIO));
+    }
+    let data_end = data_offset
+        .checked_add(size as usize)
+        .ok_or(PlatformError::Backend(EIO))?;
+    if data_offset < KVM_RUN_MIN_MMAP_SIZE || data_end > run_size {
+        return Err(PlatformError::Backend(EIO));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_pio_range_checks_width_and_bounds() {
+        let run_size = 4096;
+        for width in [1u8, 2, 4] {
+            assert_eq!(
+                validate_pio_range(width, KVM_RUN_MIN_MMAP_SIZE, run_size),
+                Ok(())
+            );
+            assert_eq!(
+                validate_pio_range(width, run_size - width as usize, run_size),
+                Ok(())
+            );
+        }
+        for bad_width in [0u8, 3, 5, 8, u8::MAX] {
+            assert_eq!(
+                validate_pio_range(bad_width, KVM_RUN_MIN_MMAP_SIZE, run_size),
+                Err(PlatformError::Backend(EIO))
+            );
+        }
+        assert_eq!(
+            validate_pio_range(1, 0, run_size),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(
+            validate_pio_range(1, KVM_RUN_MIN_MMAP_SIZE - 1, run_size),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(
+            validate_pio_range(2, run_size - 1, run_size),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(
+            validate_pio_range(4, usize::MAX, run_size),
+            Err(PlatformError::Backend(EIO))
+        );
+    }
 }

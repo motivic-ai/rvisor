@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rvisor_kernel_core::{PlatformError, RegionId};
 
-use crate::host::{BackingRegistry, RegionKind};
+use crate::host::BackingRegistry;
 
 use super::sys::{
     MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, errno_to_platform_error, last_errno, mmap,
@@ -55,37 +55,39 @@ impl GuestRam {
     /// registered in `registry`.
     pub fn map(registry: &BackingRegistry, region: RegionId) -> Result<Self, PlatformError> {
         let page_size = crate::sys::host_page_size();
-        let entry = registry.get(region).ok_or(PlatformError::InvalidArgument)?;
-        if entry.kind != RegionKind::SharedMemfd
-            || entry.len == 0
-            || !entry.len.is_multiple_of(page_size)
-            || !entry.fd_offset.is_multiple_of(page_size as u64)
+        let (dup_fd, len, fd_offset) = registry
+            .dup_shared_memfd(region)
+            .ok_or(PlatformError::InvalidArgument)?;
+        if len == 0 || !len.is_multiple_of(page_size) || !fd_offset.is_multiple_of(page_size as u64)
         {
             return Err(PlatformError::InvalidArgument);
         }
 
-        let (dup_fd, fd_offset) = registry
-            .dup_backing_fd(region)
+        let file_off = i64::try_from(fd_offset).map_err(|_| PlatformError::InvalidArgument)?;
+        let end = fd_offset
+            .checked_add(len as u64)
             .ok_or(PlatformError::InvalidArgument)?;
-        if fd_offset != entry.fd_offset {
+        i64::try_from(end).map_err(|_| PlatformError::InvalidArgument)?;
+
+        let file = std::fs::File::from(dup_fd);
+        let meta = file.metadata().map_err(|e| {
+            e.raw_os_error()
+                .map_or(PlatformError::InvalidArgument, errno_to_platform_error)
+        })?;
+        if meta.len() < end {
             return Err(PlatformError::InvalidArgument);
         }
-        let file_off = i64::try_from(fd_offset).map_err(|_| PlatformError::InvalidArgument)?;
-        fd_offset
-            .checked_add(entry.len as u64)
-            .and_then(|end| i64::try_from(end).ok())
-            .ok_or(PlatformError::InvalidArgument)?;
 
-        // SAFETY: `dup_fd` is a valid owned backing descriptor, `entry.len` is
-        // non-zero and page-aligned, and `file_off` is non-negative and
-        // page-aligned.
+        // SAFETY: `file` owns a valid duplicated `SharedMemfd` descriptor of at
+        // least `fd_offset + len` bytes, `len` is non-zero and page-aligned,
+        // and `file_off` is non-negative and page-aligned.
         let ptr = unsafe {
             mmap(
                 core::ptr::null_mut(),
-                entry.len,
+                len,
                 PROT_READ | PROT_WRITE,
                 MAP_SHARED,
-                dup_fd.as_raw_fd(),
+                file.as_raw_fd(),
                 file_off,
             )
         };
@@ -96,7 +98,7 @@ impl GuestRam {
         Ok(Self {
             mapping: Arc::new(RamMapping {
                 base: ptr.cast::<u8>(),
-                len: entry.len,
+                len,
             }),
         })
     }
@@ -177,5 +179,10 @@ impl GuestRam {
     #[inline]
     pub(super) fn clone_mapping(&self) -> Arc<RamMapping> {
         Arc::clone(&self.mapping)
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(super) fn downgrade_mapping(&self) -> std::sync::Weak<RamMapping> {
+        Arc::downgrade(&self.mapping)
     }
 }

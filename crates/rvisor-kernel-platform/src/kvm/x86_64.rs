@@ -45,9 +45,7 @@ mod cpuid;
 pub mod machine;
 mod uapi;
 
-pub use machine::{
-    X86_64, X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig, install_kick_handler,
-};
+pub use machine::{X86_64, X86_64BootState, X86_64IrqChip, X86_64VcpuConfig, X86_64VmConfig};
 
 use core::arch::naked_asm;
 use core::ffi::{c_int, c_long};

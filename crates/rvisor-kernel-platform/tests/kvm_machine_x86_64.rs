@@ -7,20 +7,23 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use core::ffi::c_int;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_arch::x86_64::PAGE_SIZE;
-use rvisor_kernel_core::{Host, PlatformError};
-use rvisor_kernel_platform::kvm::x86_64::machine::{
-    X86_64, X86_64BootState, X86_64VcpuConfig, X86_64VmConfig, install_kick_handler,
+use rvisor_kernel_core::{Host, PlatformError, RegionId};
+use rvisor_kernel_platform::kvm::x86_64::{
+    X86_64, X86_64BootState, X86_64VcpuConfig, X86_64VmConfig,
 };
 use rvisor_kernel_platform::{
-    BackingRegistry, GuestRam, Kvm, LinuxHost, Machine, MachineArch, SystemEvent, VmExit,
+    BackingEntry, BackingRegistry, GuestRam, Kvm, LinuxHost, Machine, MachineArch, RegionKind,
+    SystemEvent, VmExit,
 };
 
 const PAGE: usize = PAGE_SIZE as usize;
@@ -471,9 +474,6 @@ fn machine_x86_64_kick_interrupts_a_spinning_guest() {
         return;
     };
     run_bounded(Duration::from_secs(10), move |note| {
-        note("install kick handler".into());
-        install_kick_handler().expect("install_kick_handler");
-
         note("build".into());
         let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
         let code: &[u8] = &[
@@ -507,18 +507,20 @@ fn machine_x86_64_kick_interrupts_a_spinning_guest() {
         assert_eq!(exit2, VmExit::Interrupted);
 
         note("kick 3 while spinning again".into());
-        let start = Instant::now();
-        let exit3 = std::thread::scope(|s| {
+        let kick_delay = Duration::from_millis(20);
+        let (exit3, elapsed) = std::thread::scope(|s| {
+            let start = Instant::now();
             s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(kick_delay);
                 kicker.kick();
             });
-            machine.vcpus[0].run().expect("run 3")
+            let exit = machine.vcpus[0].run().expect("run 3");
+            let elapsed = start.elapsed();
+            (exit, elapsed)
         });
-        let elapsed = start.elapsed();
         assert_eq!(exit3, VmExit::Interrupted);
         assert!(
-            elapsed >= Duration::from_millis(10),
+            elapsed >= kick_delay / 2,
             "expected run 3 to enter guest and wait for kick 3, returned after {elapsed:?}"
         );
 
@@ -534,9 +536,6 @@ fn machine_x86_64_second_concurrent_run_is_refused() {
         return;
     };
     run_bounded(Duration::from_secs(10), move |note| {
-        note("install kick handler".into());
-        install_kick_handler().expect("install_kick_handler");
-
         note("build".into());
         let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
         assert!(!machine.vcpus[0].is_running());
@@ -716,4 +715,408 @@ fn guest_ram_rejects_out_of_range_access() {
 
     drop(ram);
     host.release_region(region.id).expect("release_region");
+}
+
+static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
+        fs::create_dir_all(&path).expect("create unique temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn machine_x86_64_builds_two_vcpus_and_boots_only_the_first() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(2 * PAGE).expect("alloc_backing");
+        let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+        let machine = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig, X86_64VcpuConfig])
+            .expect("X86_64::build");
+        assert_eq!(machine.vcpus.len(), 2);
+        assert_eq!(machine.vcpus[0].index(), 0);
+        assert_eq!(machine.vcpus[1].index(), 1);
+        assert_eq!(
+            machine.config,
+            (X86_64VmConfig, vec![X86_64VcpuConfig, X86_64VcpuConfig])
+        );
+        machine.vm.set_ram(0, 0, &ram, false).expect("vm.set_ram");
+
+        let code: &[u8] = &[
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0xb0, 0x42, // mov al, 0x42
+            0xee, // out dx, al
+        ];
+        ram.write(0x1000, code).expect("ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+            },
+        )
+        .expect("set_boot_state");
+        assert!(!machine.vcpus[0].has_run());
+        assert!(!machine.vcpus[1].has_run());
+
+        note("run vcpu 0".into());
+        let exit = machine.vcpus[0].run().expect("run vcpu 0");
+        assert_eq!(
+            exit,
+            VmExit::Pio {
+                port: 0x3f8,
+                size: 1,
+                write: true,
+                data: [0x42, 0, 0, 0],
+            }
+        );
+        assert!(machine.vcpus[0].has_run());
+        assert!(!machine.vcpus[1].has_run());
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_read_only_ram_turns_guest_writes_into_mmio_exits() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let rw_region = host.alloc_backing(2 * PAGE).expect("alloc rw backing");
+        let ro_region = host.alloc_backing(PAGE).expect("alloc ro backing");
+        let rw_ram = GuestRam::map(&registry, rw_region.id).expect("map rw");
+        let ro_ram = GuestRam::map(&registry, ro_region.id).expect("map ro");
+
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        machine
+            .vm
+            .set_ram(0, 0, &rw_ram, false)
+            .expect("set_ram slot 0");
+        machine
+            .vm
+            .set_ram(1, 0x4000, &ro_ram, true)
+            .expect("set_ram slot 1 read-only");
+
+        ro_ram.write(0, &[0x5c]).expect("ro_ram.write");
+        let code: &[u8] = &[
+            0xa0, 0x00, 0x40, // mov al, byte ptr [0x4000]
+            0xe6, 0x80, // out 0x80, al
+            0xc6, 0x06, 0x00, 0x40, 0x99, // mov byte ptr [0x4000], 0x99
+        ];
+        rw_ram.write(0x1000, code).expect("rw_ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run read".into());
+        let exit1 = machine.vcpus[0].run().expect("run 1");
+        assert_eq!(
+            exit1,
+            VmExit::Pio {
+                port: 0x80,
+                size: 1,
+                write: true,
+                data: [0x5c, 0, 0, 0],
+            }
+        );
+
+        note("run write to read-only slot".into());
+        let exit2 = machine.vcpus[0].run().expect("run 2");
+        assert_eq!(
+            exit2,
+            VmExit::Mmio {
+                addr: 0x4000,
+                len: 1,
+                write: true,
+                data: [0x99, 0, 0, 0, 0, 0, 0, 0],
+            }
+        );
+
+        let mut byte = [0u8; 1];
+        ro_ram.read(0, &mut byte).expect("ro_ram.read");
+        assert_eq!(byte, [0x5c]);
+
+        drop(machine);
+        drop(ro_ram);
+        drop(rw_ram);
+        host.release_region(ro_region.id).expect("release ro");
+        host.release_region(rw_region.id).expect("release rw");
+    });
+}
+
+#[test]
+fn vm_set_ram_rejects_unaligned_and_overlapping_ranges() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region0 = host.alloc_backing(2 * PAGE).expect("alloc region0");
+        let region1 = host.alloc_backing(PAGE).expect("alloc region1");
+        let ram0 = GuestRam::map(&registry, region0.id).expect("map ram0");
+        let ram1 = GuestRam::map(&registry, region1.id).expect("map ram1");
+
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+
+        assert_eq!(
+            machine.vm.set_ram(0, 1, &ram0, false),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            machine.vm.set_ram(0, (PAGE as u64) + 0x100, &ram0, false),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        machine
+            .vm
+            .set_ram(0, 0, &ram0, false)
+            .expect("set_ram slot 0");
+
+        let err = machine
+            .vm
+            .set_ram(1, PAGE as u64, &ram1, false)
+            .expect_err("overlapping memslot must fail");
+        assert!(
+            matches!(err, PlatformError::Backend(_)),
+            "expected KVM backend error for overlapping memslot, got {err:?}"
+        );
+
+        let code: &[u8] = &[
+            0xb0, 0x77, // mov al, 0x77
+            0xe6, 0x80, // out 0x80, al
+        ];
+        ram0.write(0x1000, code).expect("ram0.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run slot 0 after rejected overlap".into());
+        let exit = machine.vcpus[0].run().expect("run");
+        assert_eq!(
+            exit,
+            VmExit::Pio {
+                port: 0x80,
+                size: 1,
+                write: true,
+                data: [0x77, 0, 0, 0],
+            }
+        );
+
+        drop(machine);
+        drop(ram1);
+        drop(ram0);
+        host.release_region(region1.id).expect("release region1");
+        host.release_region(region0.id).expect("release region0");
+    });
+}
+
+#[test]
+fn guest_ram_map_rejects_unknown_and_private_regions() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+
+    assert_eq!(
+        GuestRam::map(&registry, RegionId(u64::MAX)).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    let priv_anon = host.alloc_region(PAGE).expect("alloc_region");
+    assert_eq!(
+        GuestRam::map(&registry, priv_anon.id).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    host.release_region(priv_anon.id)
+        .expect("release priv_anon");
+
+    let tmp = TempDir::new("guest-ram-private-file");
+    let path = tmp.path().join("backing.bin");
+    fs::write(&path, vec![0x33u8; PAGE]).expect("write temp file");
+    let src = host
+        .register_readonly_path(&path)
+        .expect("register_readonly_path");
+    let priv_file = host
+        .map_readonly_private(src, 0, PAGE)
+        .expect("map_readonly_private");
+    assert_eq!(
+        GuestRam::map(&registry, priv_file.id).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    host.release_region(priv_file.id)
+        .expect("release priv_file");
+    host.unregister_source(src).expect("unregister_source");
+
+    let short = host.alloc_backing(PAGE).expect("alloc_backing");
+    let short_entry = registry.get(short.id).expect("short entry");
+    let too_long_id = RegionId(BackingRegistry::next_id());
+    registry.register(
+        too_long_id,
+        BackingEntry {
+            fd: short_entry.fd,
+            fd_offset: 0,
+            base: 0,
+            len: 2 * PAGE,
+            kind: RegionKind::SharedMemfd,
+        },
+    );
+    assert_eq!(
+        GuestRam::map(&registry, too_long_id).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    registry.unregister(too_long_id);
+
+    let past_eof_id = RegionId(BackingRegistry::next_id());
+    registry.register(
+        past_eof_id,
+        BackingEntry {
+            fd: short_entry.fd,
+            fd_offset: PAGE as u64,
+            base: 0,
+            len: PAGE,
+            kind: RegionKind::SharedMemfd,
+        },
+    );
+    assert_eq!(
+        GuestRam::map(&registry, past_eof_id).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+    registry.unregister(past_eof_id);
+    host.release_region(short.id).expect("release short");
+}
+
+#[test]
+fn guest_ram_stays_usable_after_the_host_releases_the_region() {
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let region = host.alloc_backing(2 * PAGE).expect("alloc_backing");
+    let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+
+    let payload = b"rvisor-guest-ram-survives-release";
+    ram.write(0x200, payload).expect("write before release");
+    host.release_region(region.id).expect("release_region");
+    assert_eq!(
+        GuestRam::map(&registry, region.id).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    let mut readback = vec![0u8; payload.len()];
+    ram.read(0x200, &mut readback).expect("read after release");
+    assert_eq!(&readback, payload);
+
+    let updated = [0xca, 0xfe, 0xba, 0xbe];
+    ram.write(0x400, &updated).expect("write after release");
+    let mut updated_read = [0u8; 4];
+    ram.read(0x400, &mut updated_read)
+        .expect("read updated after release");
+    assert_eq!(updated_read, updated);
+}
+
+#[test]
+fn machine_x86_64_wide_port_and_mmio_writes() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
+        let code: &[u8] = &[
+            0xba, 0xf8, 0x03, // mov dx, 0x3f8
+            0xb8, 0x34, 0x12, // mov ax, 0x1234
+            0xef, // out dx, ax
+            0x66, 0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+            0x66, 0xef, // out dx, eax
+            0xc7, 0x06, 0x00, 0x80, 0xef, 0xbe, // mov word ptr [0x8000], 0xbeef
+        ];
+        ram.write(0x1000, code).expect("ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run pio width 2".into());
+        let exit1 = machine.vcpus[0].run().expect("run 1");
+        assert_eq!(
+            exit1,
+            VmExit::Pio {
+                port: 0x3f8,
+                size: 2,
+                write: true,
+                data: [0x34, 0x12, 0, 0],
+            }
+        );
+
+        note("run pio width 4".into());
+        let exit2 = machine.vcpus[0].run().expect("run 2");
+        assert_eq!(
+            exit2,
+            VmExit::Pio {
+                port: 0x3f8,
+                size: 4,
+                write: true,
+                data: [0x78, 0x56, 0x34, 0x12],
+            }
+        );
+
+        note("run mmio width 2".into());
+        let exit3 = machine.vcpus[0].run().expect("run 3");
+        assert_eq!(
+            exit3,
+            VmExit::Mmio {
+                addr: 0x8000,
+                len: 2,
+                write: true,
+                data: [0xef, 0xbe, 0, 0, 0, 0, 0, 0],
+            }
+        );
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
 }

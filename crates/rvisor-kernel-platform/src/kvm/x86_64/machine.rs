@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use rvisor_kernel_core::PlatformError;
 
 use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
-use super::super::sys::{errno_to_platform_error, kvm_ioctl};
+use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
 use super::cpuid::{query_supported_cpuid, set_vcpu_cpuid};
 use super::uapi::{
@@ -99,7 +99,11 @@ impl MachineArch for X86_64 {
         if vcpus.is_empty() || vcpus.len() > 255 {
             return Err(PlatformError::InvalidArgument);
         }
+        if kvm.check_extension(KVM_CAP_IMMEDIATE_EXIT) <= 0 {
+            return Err(PlatformError::Unsupported);
+        }
         let vm = kvm.create_vm(0)?;
+        super::ensure_kick_signal_handler()?;
 
         kvm_ioctl(vm.as_raw_fd(), KVM_SET_TSS_ADDR, TSS_ADDR as c_long)
             .map_err(errno_to_platform_error)?;
@@ -177,16 +181,6 @@ impl MachineArch for X86_64 {
     }
 }
 
-/// Installs the process-wide no-op `SIGUSR1` handler (without `SA_RESTART`)
-/// needed for [`Kicker::kick`](crate::kvm::machine::Kicker::kick) to interrupt
-/// [`VcpuFd::run`].
-///
-/// Threads that call [`VcpuFd::run`] must have this handler installed and keep
-/// `SIGUSR1` unblocked in their thread signal mask.
-pub fn install_kick_handler() -> Result<(), PlatformError> {
-    super::ensure_kick_signal_handler()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -253,6 +247,45 @@ mod tests {
         drop(vcpu);
         drop(vm);
         drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn kicker_keeps_ram_mapping_alive_until_dropped() {
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping KVM test: /dev/kvm not available on this host");
+                return;
+            }
+            Err(e) => panic!("unexpected Kvm::open() error: {e:?}"),
+        };
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(8192).expect("alloc_backing");
+        let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+        let weak = ram.downgrade_mapping();
+
+        let machine =
+            X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+        machine.vm.set_ram(0, 0, &ram, false).expect("set_ram");
+        let kicker = machine.vcpus[0].kicker();
+
+        drop(machine);
+        drop(ram);
+        assert!(
+            weak.upgrade().is_some(),
+            "RAM mapping must stay alive while Kicker holds the run page"
+        );
+        assert_eq!(weak.strong_count(), 1);
+
+        drop(kicker);
+        assert!(
+            weak.upgrade().is_none(),
+            "RAM mapping must be released once Kicker is dropped"
+        );
+        assert_eq!(weak.strong_count(), 0);
+
         host.release_region(region.id).expect("release_region");
     }
 }
