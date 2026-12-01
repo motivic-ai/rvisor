@@ -9,6 +9,9 @@
 //! - Outbound `VolumeServiceRootSource` GC root walks ([`build_volume_client_tls`], authorizing
 //!   `SvidRoleKind::Log` servers in the configured trust domain, region, and optional volume
 //!   shard cluster).
+//! - Outbound `DataServiceLiveRootSource` spilled-root walks ([`build_data_client_tls`],
+//!   authorizing `SvidRoleKind::Log` servers in the configured trust domain, region, and exact
+//!   data shard — default `"data"`).
 
 use std::fs;
 use std::path::Path;
@@ -28,6 +31,13 @@ use crate::error::RegistryError;
 
 /// Default SNI server name used when dialing `rvisor-infra-volume` over TLS 1.3 mTLS.
 pub const DEFAULT_VOLUME_TLS_SERVER_NAME: &str = "rvisor-volume.internal";
+
+/// Default SPIFFE `SvidRole::Log` shard segment expected when dialing `rvisor-infra-data`
+/// over TLS 1.3 mTLS (`spiffe://<trust_domain>/region/<region>/log/data/<node>`).
+pub const DEFAULT_DATA_SVID_SHARD: &str = rvisor_infra_data::DEFAULT_DATA_SVID_SHARD;
+
+/// Default SNI server name used when dialing `rvisor-infra-data` over TLS 1.3 mTLS.
+pub const DEFAULT_DATA_TLS_SERVER_NAME: &str = rvisor_infra_data::DEFAULT_TLS_SERVER_NAME;
 
 /// Default inbound client SVID roles authorized to call `rvisor-infra-registry` over mTLS 1.3.
 pub const DEFAULT_REGISTRY_CLIENT_ROLES: &[SvidRoleKind] = &[
@@ -292,13 +302,14 @@ pub fn build_registry_server_tls(
 /// Wrapper around [`SvidServerCertVerifier`] enforcing an exact `SvidRole::Log { region, shard }`
 /// match during the TLS 1.3 handshake.
 #[derive(Debug)]
-struct VolumeClusterServerVerifier {
+struct LogShardServerVerifier {
     inner: SvidServerCertVerifier,
     expected_region: String,
-    expected_cluster: String,
+    expected_shard: String,
+    service_label: &'static str,
 }
 
-impl ServerCertVerifier for VolumeClusterServerVerifier {
+impl ServerCertVerifier for LogShardServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -315,24 +326,29 @@ impl ServerCertVerifier for VolumeClusterServerVerifier {
             now,
         )?;
         let peer = extract_peer_svid(Some(std::slice::from_ref(end_entity))).map_err(|e| {
-            rustls::Error::General(format!("failed extracting volume server SVID: {e}"))
+            rustls::Error::General(format!(
+                "failed extracting {} server SVID: {e}",
+                self.service_label
+            ))
         })?;
         match peer.role() {
             Ok(SvidRole::Log { region, shard, .. })
-                if region == self.expected_region && shard == self.expected_cluster =>
+                if region == self.expected_region && shard == self.expected_shard =>
             {
                 Ok(verified)
             }
             Ok(SvidRole::Log { region, shard, .. }) => Err(rustls::Error::General(format!(
-                "volume server SVID ({region}/{shard}) does not match expected ({}/{})",
-                self.expected_region, self.expected_cluster
+                "{} server SVID ({region}/{shard}) does not match expected ({}/{})",
+                self.service_label, self.expected_region, self.expected_shard
             ))),
             Ok(other) => Err(rustls::Error::General(format!(
-                "volume server SVID role {:?} is not Log",
+                "{} server SVID role {:?} is not Log",
+                self.service_label,
                 other.kind()
             ))),
             Err(e) => Err(rustls::Error::General(format!(
-                "invalid volume server SVID role: {e}"
+                "invalid {} server SVID role: {e}",
+                self.service_label
             ))),
         }
     }
@@ -358,6 +374,36 @@ impl ServerCertVerifier for VolumeClusterServerVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+fn build_log_shard_client_tls(
+    resolver: Arc<RotatingSvidStore>,
+    trust_bundle: TrustBundleStore,
+    trust_domain: String,
+    region: String,
+    expected_shard: String,
+    service_label: &'static str,
+) -> Result<Arc<ClientConfig>, RegistryError> {
+    let policy = PeerPolicy::roles_in_region(trust_domain, region.clone(), [SvidRoleKind::Log]);
+    let verifier = Arc::new(LogShardServerVerifier {
+        inner: SvidServerCertVerifier::new(trust_bundle, policy),
+        expected_region: region,
+        expected_shard,
+        service_label,
+    });
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| {
+            RegistryError::InvalidInput(format!(
+                "failed to build {service_label} client mTLS config: {e}"
+            ))
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(resolver);
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
 }
 
 /// Build a TLS 1.3 mTLS [`ClientConfig`] for [`crate::VolumeServiceRootSource`] targeting an
@@ -390,32 +436,66 @@ pub fn build_volume_client_tls(
         ));
     }
 
-    let policy = PeerPolicy::roles_in_region(trust_domain, region.clone(), [SvidRoleKind::Log]);
     match expected_cluster {
-        None => build_mtls_client_config(resolver, trust_bundle, policy).map_err(|e| {
-            RegistryError::InvalidInput(format!("failed to build volume client mTLS config: {e}"))
-        }),
-        Some(cluster) => {
-            let verifier = Arc::new(VolumeClusterServerVerifier {
-                inner: SvidServerCertVerifier::new(trust_bundle, policy),
-                expected_region: region,
-                expected_cluster: cluster,
-            });
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let mut cfg = ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| {
-                    RegistryError::InvalidInput(format!(
-                        "failed to build volume client mTLS config: {e}"
-                    ))
-                })?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_client_cert_resolver(resolver);
-            cfg.resumption = rustls::client::Resumption::disabled();
-            Ok(Arc::new(cfg))
+        None => {
+            let policy = PeerPolicy::roles_in_region(trust_domain, region, [SvidRoleKind::Log]);
+            build_mtls_client_config(resolver, trust_bundle, policy).map_err(|e| {
+                RegistryError::InvalidInput(format!(
+                    "failed to build volume client mTLS config: {e}"
+                ))
+            })
         }
+        Some(cluster) => build_log_shard_client_tls(
+            resolver,
+            trust_bundle,
+            trust_domain,
+            region,
+            cluster,
+            "volume",
+        ),
     }
+}
+
+/// Build a TLS 1.3 mTLS [`ClientConfig`] for [`crate::DataServiceLiveRootSource`] targeting
+/// `rvisor-infra-data` members in `(trust_domain, region, expected_shard)`.
+///
+/// Enforces that the remote server presents a valid X.509-SVID with role
+/// `SvidRole::Log { region, shard, .. }` matching `trust_domain`, `region`, and `expected_shard`
+/// (typically [`DEFAULT_DATA_SVID_SHARD`], `"data"`), preventing non-data log shards from
+/// impersonating `rvisor-infra-data`.
+pub fn build_data_client_tls(
+    resolver: Arc<RotatingSvidStore>,
+    trust_bundle: TrustBundleStore,
+    trust_domain: impl Into<String>,
+    region: impl Into<String>,
+    expected_shard: impl Into<String>,
+) -> Result<Arc<ClientConfig>, RegistryError> {
+    let trust_domain = trust_domain.into();
+    let region = region.into();
+    let expected_shard = expected_shard.into();
+    if trust_domain.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS trust_domain must be non-empty".into(),
+        ));
+    }
+    if region.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS region must be non-empty".into(),
+        ));
+    }
+    if expected_shard.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS data shard must be non-empty".into(),
+        ));
+    }
+    build_log_shard_client_tls(
+        resolver,
+        trust_bundle,
+        trust_domain,
+        region,
+        expected_shard,
+        "data",
+    )
 }
 
 /// Parse an owned TLS SNI [`ServerName`] from a non-empty hostname or IP literal.
