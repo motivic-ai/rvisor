@@ -3087,19 +3087,458 @@ fn queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
     unimplemented!()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod x86_64_machine_tests {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use rvisor_kernel_core::PlatformError;
+    use rvisor_kernel_platform::{Kvm, SystemEvent};
+    use rvisor_vivid::block::{Block, FileBlockBackend};
+    use rvisor_vivid::console::Console;
+    use rvisor_vivid::x86_64::{FatalExit, MachineConfig, MachineExit, X86_64Machine};
+    use rvisor_vivid::{EM_X86_64, Error};
+
+    use super::TempDir;
+
+    const BOOT_DEADLINE: Duration = Duration::from_secs(30);
+    const RESET_DEADLINE: Duration = Duration::from_secs(30);
+    const FAULT_DEADLINE: Duration = Duration::from_secs(10);
+    const GUEST_RAM_BYTES: u64 = 256 * 1024 * 1024;
+    const MIN_RAM_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub(super) fn kvm_available() -> bool {
+        match Kvm::open() {
+            Ok(_) => true,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping Vivid KVM test: /dev/kvm is not available on this host");
+                false
+            }
+            Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+        }
+    }
+
+    pub(super) fn locate_fixture() -> Option<(PathBuf, PathBuf)> {
+        if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
+            let base = PathBuf::from(dir);
+            let vmlinux = base.join("vmlinux");
+            let rootfs = base.join("rootfs.ext4");
+            assert!(
+                vmlinux.is_file(),
+                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                vmlinux.display()
+            );
+            assert!(
+                rootfs.is_file(),
+                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                rootfs.display()
+            );
+            return Some((vmlinux, rootfs));
+        }
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid");
+        let vmlinux = base.join("vmlinux");
+        let rootfs = base.join("rootfs.ext4");
+        if vmlinux.is_file() && rootfs.is_file() {
+            Some((vmlinux, rootfs))
+        } else {
+            eprintln!(
+                "skipping Vivid boot test: RVISOR_VIVID_FIXTURE is unset and {} does not exist",
+                base.display()
+            );
+            None
+        }
+    }
+
+    fn copy_rootfs(fixture_rootfs: &Path, tag: &str) -> (TempDir, File) {
+        let dir = TempDir::new(tag);
+        let dst = dir.path().join("rootfs.ext4");
+        fs::copy(fixture_rootfs, &dst).expect("copy rootfs.ext4 into temp dir");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)
+            .expect("open private rootfs copy");
+        (dir, file)
+    }
+
+    struct ElfPhdrSpec {
+        p_offset: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+    }
+
+    fn build_elf64(entry: u64, phdrs: &[ElfPhdrSpec], payload: &[(usize, &[u8])]) -> Vec<u8> {
+        const EHDR_SIZE: usize = 64;
+        const PHDR_SIZE: usize = 56;
+        let mut len = EHDR_SIZE + phdrs.len() * PHDR_SIZE;
+        for &(off, bytes) in payload {
+            len = len.max(off + bytes.len());
+        }
+        let mut img = vec![0u8; len];
+        img[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[24..32].copy_from_slice(&entry.to_le_bytes());
+        img[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        img[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        img[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        img[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+        for (i, p) in phdrs.iter().enumerate() {
+            let base = EHDR_SIZE + i * PHDR_SIZE;
+            img[base..base + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            img[base + 8..base + 16].copy_from_slice(&p.p_offset.to_le_bytes());
+            img[base + 16..base + 24].copy_from_slice(&p.p_paddr.to_le_bytes());
+            img[base + 24..base + 32].copy_from_slice(&p.p_paddr.to_le_bytes());
+            img[base + 32..base + 40].copy_from_slice(&p.p_filesz.to_le_bytes());
+            img[base + 40..base + 48].copy_from_slice(&p.p_memsz.to_le_bytes());
+        }
+        for &(off, bytes) in payload {
+            img[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        img
+    }
+
+    pub(super) fn run_linux_boots_to_user_space() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        // Boot 1: 256 MiB, 1 vCPU, wait for VIVID-FIXTURE-READY on the virtio console.
+        {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot");
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(backend, false, 256).expect("Block::new");
+            let console = Console::new(64 * 1024, 4096).expect("Console::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::from("init=/sbin/vivid-init"),
+                    console,
+                    root_disk: Some(block),
+                    output_capacity: 0,
+                },
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start");
+
+            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            let elapsed = t0.elapsed();
+            if !saw_ready {
+                let hvc =
+                    String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+                let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+                let exit = machine.stop();
+                panic!(
+                    "guest did not print VIVID-FIXTURE-READY on virtio console within \
+                     {BOOT_DEADLINE:?} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                );
+            }
+            eprintln!("vivid 1-vCPU boot to VIVID-FIXTURE-READY: {elapsed:?}");
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+        }
+
+        // Boot 2: prove the root filesystem is the virtio block device via vivid.exit=reboot.
+        {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot-reboot");
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(backend, false, 256).expect("Block::new");
+            let console = Console::new(64 * 1024, 4096).expect("Console::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
+                    console,
+                    root_disk: Some(block),
+                    output_capacity: 0,
+                },
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start (reboot)");
+
+            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
+            if !saw_ready || exit != Some(MachineExit::Reset) {
+                let hvc =
+                    String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+                let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+                let _ = machine.stop();
+                panic!(
+                    "expected VIVID-FIXTURE-READY and MachineExit::Reset \
+                     (saw_ready={saw_ready}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                );
+            }
+            eprintln!("vivid 1-vCPU boot+reboot completed in {:?}", t0.elapsed());
+        }
+    }
+
+    pub(super) fn run_every_configured_vcpu_comes_online() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "smp4");
+        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+        let block = Block::new(backend, false, 256).expect("Block::new");
+        let console = Console::new(64 * 1024, 4096).expect("Console::new");
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+        let t0 = Instant::now();
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 4,
+                extra_cmdline: String::from(
+                    "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
+                ),
+                console,
+                root_disk: Some(block),
+                output_capacity: 0,
+            },
+            &mut kernel,
+        )
+        .expect("X86_64Machine::start (4 vCPUs)");
+
+        // Linux's virtio_console registers hvc0 after SMP bring-up and drops the printk replay
+        // because init_port_console calls hvc_alloc before adding the port to pdrvdata.consoles;
+        // capture early boot on the 8250 (ttyS0) while keeping hvc0 as /dev/console.
+        let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
+        let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+        let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
+        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let _ = machine.stop();
+            panic!(
+                "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
+                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+        eprintln!(
+            "vivid 4-vCPU boot+SMP+reboot completed in {:?}",
+            t0.elapsed()
+        );
+    }
+
+    pub(super) fn run_fatal_exit_and_malformed_images() {
+        if !kvm_available() {
+            return;
+        }
+
+        // 1. Hand-written image that immediately triple-faults (`ud2` with unpopulated IDT).
+        {
+            let code: [u8; 3] = [0x0f, 0x0b, 0xf4]; // ud2; hlt
+            let elf = build_elf64(
+                0x10_0000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x10_0000,
+                    p_filesz: code.len() as u64,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &code)],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .expect("start triple-fault guest");
+
+            let exit = machine.wait_exit(Instant::now() + FAULT_DEADLINE);
+            assert_eq!(
+                exit,
+                Some(MachineExit::Error {
+                    vcpu: 0,
+                    exit: FatalExit::SystemEvent(SystemEvent::Crash),
+                }),
+                "triple-faulting guest must end with a crash error on vCPU 0"
+            );
+        }
+
+        // 2. Segment outside guest RAM.
+        {
+            let elf = build_elf64(
+                MIN_RAM_BYTES,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: MIN_RAM_BYTES,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("segment outside RAM must fail before any vCPU runs");
+            assert_eq!(
+                err,
+                Error::OutOfRange {
+                    addr: MIN_RAM_BYTES,
+                    len: 0x1000,
+                }
+            );
+        }
+
+        // 3. Overlapping segments.
+        {
+            let elf = build_elf64(
+                0x10_0000,
+                &[
+                    ElfPhdrSpec {
+                        p_offset: 0x200,
+                        p_paddr: 0x10_0000,
+                        p_filesz: 4,
+                        p_memsz: 0x2000,
+                    },
+                    ElfPhdrSpec {
+                        p_offset: 0x200,
+                        p_paddr: 0x10_1000,
+                        p_filesz: 4,
+                        p_memsz: 0x2000,
+                    },
+                ],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("overlapping segments must fail before any vCPU runs");
+            assert_eq!(err, Error::ElfOverlappingSegments);
+        }
+
+        // 4. Segment below 1 MiB (overlapping boot data).
+        {
+            let elf = build_elf64(
+                0x7000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x7000,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("segment below 1 MiB must fail before any vCPU runs");
+            assert_eq!(
+                err,
+                Error::ElfSegmentBelowLowest {
+                    paddr: 0x7000,
+                    lowest: 0x10_0000,
+                }
+            );
+        }
+
+        // 5. Segment whose p_paddr + p_memsz overflows u64.
+        {
+            let elf = build_elf64(
+                u64::MAX - 0x100,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: u64::MAX - 0x100,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("overflowing segment address must fail before any vCPU runs");
+            assert_eq!(err, Error::ElfArithmeticOverflow);
+        }
+    }
+}
+
 /// The pinned guest kernel boots from an uncompressed image to user space on the virtio console,
 /// with the root filesystem on the virtio block device.
 #[test]
-#[ignore = "acceptance: V0 Linux direct boot"]
 fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_boots_to_user_space();
 }
 
 /// With more than one vCPU configured, the guest reports every processor online.
 #[test]
-#[ignore = "acceptance: V0 multiprocessor guest"]
 fn every_configured_vcpu_comes_online_in_the_guest() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid SMP test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_every_configured_vcpu_comes_online();
 }
 
 /// A command sent over the agent channel runs in the guest; its output and exit status come back.
@@ -3121,9 +3560,11 @@ fn guest_reset_and_power_off_are_reported_distinctly() {
 /// error. So does a kernel image whose segments fall outside guest RAM, overlap each other or the
 /// boot data, or overflow an address: it is refused before any vCPU runs. Neither panics or hangs.
 #[test]
-#[ignore = "acceptance: V0 fatal guest exit and malformed image"]
 fn fatal_guest_exit_and_malformed_kernel_image_end_with_an_error() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid fatal-exit test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_fatal_exit_and_malformed_images();
 }
 
 /// After pause returns, the guest makes no progress and no device writes guest RAM: a counter the
