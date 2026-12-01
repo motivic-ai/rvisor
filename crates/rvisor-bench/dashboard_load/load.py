@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import http.client
 import json
@@ -23,19 +23,21 @@ import time
 from typing import Any, Callable, Mapping
 import urllib.parse
 
+_SEED_MAX_RETRIES = 5
+_SEED_RETRY_BASE_S = 0.2
 
-def _import_rvisor() -> tuple[Any, Any, Any, Any]:
+
+def _import_rvisor() -> tuple[Any, Any, Any, Any, Any, Any]:
     try:
-        from rvisor.client import Client, resolve_api_key, resolve_api_url
-        from rvisor.errors import ApiError
-        return Client, resolve_api_url, resolve_api_key, ApiError
+        from rvisor.client import Client, generate_request_id, resolve_api_key, resolve_api_url
+        from rvisor.errors import ApiError, TransportError
     except ModuleNotFoundError:
         sdk_src = Path(__file__).resolve().parents[3] / "python" / "src"
         if sdk_src.is_dir() and str(sdk_src) not in sys.path:
             sys.path.insert(0, str(sdk_src))
-        from rvisor.client import Client, resolve_api_key, resolve_api_url
-        from rvisor.errors import ApiError
-        return Client, resolve_api_url, resolve_api_key, ApiError
+        from rvisor.client import Client, generate_request_id, resolve_api_key, resolve_api_url
+        from rvisor.errors import ApiError, TransportError
+    return Client, generate_request_id, resolve_api_url, resolve_api_key, ApiError, TransportError
 
 
 class _CountingReader:
@@ -85,28 +87,25 @@ class _CountingHTTPResponse(http.client.HTTPResponse):
         return self._counter.bytes_read
 
 
-class _CountingHTTPConnection(http.client.HTTPConnection):
+class _NoDelayMixin:
     response_class = _CountingHTTPResponse
 
     def connect(self) -> None:
-        super().connect()
-        if self.sock is not None:
+        super().connect()  # type: ignore[misc]
+        sock = getattr(self, "sock", None)
+        if sock is not None:
             try:
-                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
 
 
-class _CountingHTTPSConnection(http.client.HTTPSConnection):
-    response_class = _CountingHTTPResponse
+class _CountingHTTPConnection(_NoDelayMixin, http.client.HTTPConnection):
+    pass
 
-    def connect(self) -> None:
-        super().connect()
-        if self.sock is not None:
-            try:
-                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
+
+class _CountingHTTPSConnection(_NoDelayMixin, http.client.HTTPSConnection):
+    pass
 
 
 class _ViewerClient:
@@ -155,37 +154,20 @@ class _ViewerClient:
 
     def get(self, path: str) -> tuple[int, bytes, int, float, float, str | None]:
         full_path = f"{self._base_path}{path}"
-        last_err: str | None = None
-        for attempt in range(2):
-            conn = self._ensure_conn()
-            reused = conn.sock is not None
-            send_s = time.monotonic()
-            try:
-                conn.request("GET", full_path, headers=self._headers)
-                resp = conn.getresponse()
-                body = resp.read()
-                done_s = time.monotonic()
-                wire_bytes = getattr(resp, "wire_bytes", len(body))
-                if resp.will_close:
-                    self.close()
-                return resp.status, body, wire_bytes, send_s, done_s, None
-            except (
-                http.client.RemoteDisconnected,
-                http.client.CannotSendRequest,
-                http.client.ResponseNotReady,
-                ConnectionResetError,
-                BrokenPipeError,
-                ConnectionAbortedError,
-            ) as exc:
+        conn = self._ensure_conn()
+        send_s = time.monotonic()
+        try:
+            conn.request("GET", full_path, headers=self._headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            done_s = time.monotonic()
+            wire_bytes = getattr(resp, "wire_bytes", len(body))
+            if resp.will_close:
                 self.close()
-                last_err = f"{type(exc).__name__}: {exc}"
-                if reused and attempt == 0:
-                    continue
-                return 0, b"", 0, send_s, time.monotonic(), last_err
-            except Exception as exc:
-                self.close()
-                return 0, b"", 0, send_s, time.monotonic(), f"{type(exc).__name__}: {exc}"
-        return 0, b"", 0, time.monotonic(), time.monotonic(), last_err
+            return resp.status, body, wire_bytes, send_s, done_s, None
+        except Exception as exc:
+            self.close()
+            return 0, b"", 0, send_s, time.monotonic(), f"{type(exc).__name__}: {exc}"
 
 
 class _JsonlWriter:
@@ -197,10 +179,6 @@ class _JsonlWriter:
         line = json.dumps(record, separators=(",", ":")) + "\n"
         with self._lock:
             self._fh.write(line)
-
-    def flush(self) -> None:
-        with self._lock:
-            self._fh.flush()
 
     def close(self) -> None:
         with self._lock:
@@ -240,36 +218,29 @@ class LifecycleTracker:
                 return None
             return self._live_ids[rng.randrange(len(self._live_ids))]
 
-    def claim_live_for_terminate(self, rng: random.Random) -> tuple[str | None, float]:
-        with self._lock:
-            if not self._live_ids:
-                return None, time.monotonic()
-            idx = rng.randrange(len(self._live_ids))
-            job_id = self._live_ids[idx]
+    def _remove_live_locked(self, job_id: str) -> float:
+        idx = self._live_pos.pop(job_id, None)
+        if idx is not None:
             last = self._live_ids.pop()
             if idx < len(self._live_ids):
                 self._live_ids[idx] = last
                 self._live_pos[last] = idx
-            del self._live_pos[job_id]
-            term_start_s = time.monotonic()
-            win = self._active_windows.get(job_id)
-            if win is not None and win[1] is None:
-                win[1] = term_start_s
-            return job_id, term_start_s
+        term_start_s = time.monotonic()
+        win = self._active_windows.get(job_id)
+        if win is not None and win[1] is None:
+            win[1] = term_start_s
+        return term_start_s
+
+    def claim_live_for_terminate(self, rng: random.Random) -> tuple[str | None, float]:
+        with self._lock:
+            if not self._live_ids:
+                return None, time.monotonic()
+            job_id = self._live_ids[rng.randrange(len(self._live_ids))]
+            return job_id, self._remove_live_locked(job_id)
 
     def mark_term_started(self, job_id: str) -> float:
         with self._lock:
-            idx = self._live_pos.pop(job_id, None)
-            if idx is not None:
-                last = self._live_ids.pop()
-                if idx < len(self._live_ids):
-                    self._live_ids[idx] = last
-                    self._live_pos[last] = idx
-            term_start_s = time.monotonic()
-            win = self._active_windows.get(job_id)
-            if win is not None and win[1] is None:
-                win[1] = term_start_s
-            return term_start_s
+            return self._remove_live_locked(job_id)
 
     def record_terminated_ok(self, job_id: str) -> None:
         with self._lock:
@@ -277,17 +248,13 @@ class LifecycleTracker:
 
     def required_live_ids(self, req_send_s: float, resp_done_s: float) -> list[str]:
         with self._lock:
-            required: list[str] = []
-            for jid, win in self._active_windows.items():
-                create_done = win[0]
-                term_start = win[1]
-                if (
-                    create_done is not None
-                    and create_done < req_send_s
-                    and (term_start is None or term_start > resp_done_s)
-                ):
-                    required.append(jid)
-            return required
+            return [
+                jid
+                for jid, (create_done, term_start) in self._active_windows.items()
+                if create_done is not None
+                and create_done < req_send_s
+                and (term_start is None or term_start > resp_done_s)
+            ]
 
     def unterminated_ids(self) -> list[str]:
         with self._lock:
@@ -301,8 +268,7 @@ class LifecycleTracker:
 def is_exited_entry(entry: Mapping[str, Any]) -> bool:
     if entry.get("exit") is not None:
         return True
-    state = str(entry.get("state", "")).lower()
-    return state in ("exited", "stopped", "terminated", "failed")
+    return str(entry.get("state", "")).lower() in ("exited", "stopped", "terminated", "failed")
 
 
 def check_list_consistency(
@@ -326,15 +292,8 @@ def check_list_consistency(
         else:
             non_exited_ids.add(jid)
 
-    violations: list[tuple[str, str, int]] = []
-    for jid, cnt in total_counts.items():
-        if cnt > 1:
-            violations.append((jid, "duplicate", cnt))
-
-    for jid in required_live:
-        if jid not in non_exited_ids:
-            violations.append((jid, "missing", 0))
-
+    violations = [(jid, "duplicate", cnt) for jid, cnt in total_counts.items() if cnt > 1]
+    violations.extend((jid, "missing", 0) for jid in required_live if jid not in non_exited_ids)
     return violations, exited_count
 
 
@@ -363,30 +322,19 @@ def compute_churn_schedule(
     b_start = t_mid
     b_end = min(t_end, t_mid + burst_seconds) if eff_burst > 1.0 else t_mid
 
-    d1 = b_start - t_start
-    d2 = b_end - b_start
-    d3 = t_end - b_end
-    e1 = event_rate * d1
-    e2 = event_rate * eff_burst * d2
-    e3 = event_rate * d3
-    total_e = e1 + e2 + e3
+    e1 = event_rate * (b_start - t_start)
+    e2 = event_rate * eff_burst * (b_end - b_start)
+    total_e = e1 + e2 + event_rate * (t_end - b_end)
 
     events: list[tuple[float, bool]] = []
     k = 0
-    while True:
-        x = k + 0.5
-        if x >= total_e:
-            break
+    while (x := k + 0.5) < total_e:
         if x < e1:
-            t_ev = t_start + x / event_rate
-            in_burst = False
+            events.append((t_start + x / event_rate, False))
         elif x < e1 + e2:
-            t_ev = b_start + (x - e1) / (event_rate * eff_burst)
-            in_burst = True
+            events.append((b_start + (x - e1) / (event_rate * eff_burst), True))
         else:
-            t_ev = b_end + (x - e1 - e2) / event_rate
-            in_burst = False
-        events.append((t_ev, in_burst))
+            events.append((b_end + (x - e1 - e2) / event_rate, False))
         k += 1
     return events, (total_e / duration)
 
@@ -403,8 +351,7 @@ def _terminate_with_retry(
             client.terminate_sandbox(job_id)
             return
         except api_error_cls as exc:
-            status = getattr(exc, "status", None)
-            if status in (409, 502, 503) and idx + 1 < attempts:
+            if getattr(exc, "status", None) in (409, 502, 503) and idx + 1 < attempts:
                 time.sleep(delay)
                 delay *= 2.0
                 continue
@@ -415,6 +362,40 @@ def _terminate_with_retry(
                 delay *= 2.0
                 continue
             raise
+
+
+def _make_request_record(
+    viewer: int,
+    poll: int,
+    route: str,
+    path: str,
+    intended_t: float,
+    res: tuple[int, bytes, int, float, float, str | None],
+    *,
+    primary: bool = False,
+) -> dict[str, Any]:
+    status, _body, wire_bytes, send_s, done_s, error = res
+    err = error if error is not None else (None if 200 <= status < 300 else f"http_{status}")
+    rec: dict[str, Any] = {
+        "type": "request",
+        "viewer": viewer,
+        "poll": poll,
+        "route": route,
+        "path": path,
+        "actual_send_s": send_s,
+        "done_s": done_s,
+        "actual_latency_s": done_s - send_s,
+        "status": status,
+        "bytes": wire_bytes,
+        "error": err,
+    }
+    if primary:
+        rec["intended_send_s"] = intended_t
+        rec["lateness_s"] = max(0.0, send_s - intended_t)
+        rec["intended_latency_s"] = done_s - intended_t
+    else:
+        rec["poll_offset_s"] = send_s - intended_t
+    return rec
 
 
 def _platform_no_hostname() -> str:
@@ -446,21 +427,21 @@ def run_load(
     api_url: str | None = None,
     api_key: str | None = None,
     on_phase: Callable[[str], None] | None = None,
-    install_sigint_handler: bool = False,
+    install_signal_handlers: bool = False,
 ) -> dict[str, Any]:
-    Client, resolve_api_url, resolve_api_key, ApiError = _import_rvisor()
+    Client, generate_request_id, resolve_api_url, resolve_api_key, ApiError, TransportError = (
+        _import_rvisor()
+    )
     resolved_url = resolve_api_url(api_url)
-    parsed = urllib.parse.urlsplit(resolved_url)
-    if parsed.scheme.lower() not in ("http", "https"):
+    if urllib.parse.urlsplit(resolved_url).scheme.lower() not in ("http", "https"):
         raise ValueError(f"dashboard load requires an http(s) API URL, got {resolved_url!r}")
     resolved_key = resolve_api_key(api_key)
 
-    pool_size = max(16, config.seed_concurrency, config.churn_concurrency)
     client = Client(
         url=resolved_url,
         api_key=resolved_key,
         timeout=config.timeout,
-        pool_size=pool_size,
+        pool_size=max(16, config.seed_concurrency, config.churn_concurrency),
         keep_alive=True,
     )
     writer = _JsonlWriter(config.out)
@@ -468,49 +449,45 @@ def run_load(
     stop_event = threading.Event()
     master_rng = random.Random(config.seed)
 
-    meta = {
-        "type": "meta",
-        "args": {
-            "resources": config.resources,
-            "viewers": config.viewers,
-            "duration": config.duration,
-            "interval": config.interval,
-            "detail_per_poll": config.detail_per_poll,
-            "check_viewers": config.check_viewers,
-            "event_rate": config.event_rate,
-            "burst_factor": config.burst_factor,
-            "burst_seconds": config.burst_seconds,
-            "history": config.history,
-            "seed": config.seed,
-            "seed_concurrency": config.seed_concurrency,
-            "churn_concurrency": config.churn_concurrency,
-            "timeout": config.timeout,
-        },
-        "seed": config.seed,
-        "python_version": platform.python_version(),
-        "platform": _platform_no_hostname(),
-        "utc_start": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "monotonic_start_s": time.monotonic(),
-    }
-    writer.write(meta)
+    writer.write(
+        {
+            "type": "meta",
+            "args": {k: v for k, v in asdict(config).items() if k != "out"},
+            "python_version": platform.python_version(),
+            "platform": _platform_no_hostname(),
+            "utc_start": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "monotonic_start_s": time.monotonic(),
+        }
+    )
 
-    prev_sigint = None
-    if install_sigint_handler and threading.current_thread() is threading.main_thread():
-        def _handle_sigint(_signum: int, _frame: Any) -> None:
+    prev_signals: dict[int, Any] = {}
+    if install_signal_handlers and threading.current_thread() is threading.main_thread():
+        def _handle_stop(_signum: int, _frame: Any) -> None:
             stop_event.set()
 
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _handle_sigint)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev_signals[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_stop)
 
     history_created = 0
     history_terminated = 0
     seeded_count = 0
+    seed_stats_lock = threading.Lock()
+    seed_retries = 0
+    seed_failures = 0
+
     measure_start_s = 0.0
     measure_end_s = 0.0
+    cpu_start_s = 0.0
+    cpu_end_s = 0.0
+    t_end = 0.0
+
     first_list_exited: int | None = None
     first_list_lock = threading.Lock()
     workers_skip_lock = threading.Lock()
     workers_skipped = False
+    auth_err_lock = threading.Lock()
+    auth_errors = 0
 
     churn_intended_events = 0
     churn_intended_rate = 0.0
@@ -519,26 +496,52 @@ def run_load(
     churn_succeeded = 0
     churn_failed = 0
 
-    viewer_threads: list[threading.Thread] = []
-    churn_threads: list[threading.Thread] = []
+    started_threads: list[threading.Thread] = []
+    started_churn_workers = 0
     churn_queue: queue.Queue[tuple[int, str, float, bool] | None] = queue.Queue()
     run_error: str | None = None
 
+    def _create_seed_sandbox() -> str | None:
+        nonlocal seed_retries, seed_failures
+        req_id = generate_request_id()
+        delay = _SEED_RETRY_BASE_S
+        for attempt in range(_SEED_MAX_RETRIES + 1):
+            if stop_event.is_set():
+                return None
+            try:
+                return client.create_sandbox(request_id=req_id).job_id
+            except Exception as exc:
+                retryable = (
+                    (isinstance(exc, ApiError) and exc.status == 503)
+                    or isinstance(exc, (TransportError, OSError, http.client.HTTPException))
+                )
+                if not retryable or attempt >= _SEED_MAX_RETRIES:
+                    with seed_stats_lock:
+                        seed_failures += 1
+                    raise
+                if stop_event.is_set():
+                    return None
+                with seed_stats_lock:
+                    seed_retries += 1
+                if stop_event.wait(delay):
+                    return None
+                delay *= 2.0
+        return None
+
     def _create_history_one() -> bool:
-        if stop_event.is_set():
+        jid = _create_seed_sandbox()
+        if jid is None:
             return False
-        info = client.create_sandbox()
-        jid = info.job_id
         tracker.record_history_created(jid)
         _terminate_with_retry(client, ApiError, jid)
         tracker.record_terminated_ok(jid)
         return True
 
     def _seed_one() -> bool:
-        if stop_event.is_set():
+        jid = _create_seed_sandbox()
+        if jid is None:
             return False
-        info = client.create_sandbox()
-        tracker.record_created_live(info.job_id)
+        tracker.record_created_live(jid)
         return True
 
     def _record_first_exited(exited_count: int) -> None:
@@ -547,51 +550,97 @@ def run_load(
             if first_list_exited is None:
                 first_list_exited = exited_count
 
-    def _viewer_loop(viewer_idx: int, viewer_seed: int, t_start: float, t_end: float) -> None:
+    def _note_status(status: int) -> None:
+        nonlocal auth_errors
+        if status == 401:
+            with auth_err_lock:
+                auth_errors += 1
+
+    def _viewer_loop(viewer_idx: int, viewer_seed: int, t_start: float, window_end: float) -> None:
         nonlocal workers_skipped
         rng = random.Random(viewer_seed)
         vclient = _ViewerClient(resolved_url, resolved_key, config.timeout)
         phase = (viewer_idx / max(1, config.viewers)) * config.interval
+        want_check = config.check_viewers is None or viewer_idx < config.check_viewers
         poll_idx = 0
         try:
             while not stop_event.is_set():
                 intended_t = t_start + phase + poll_idx * config.interval
-                if intended_t >= t_end or time.monotonic() >= t_end:
+                if intended_t >= window_end:
                     break
                 if not _wait_until(intended_t, stop_event):
                     break
-                if time.monotonic() >= t_end:
+                if time.monotonic() >= window_end:
                     break
 
-                # 1. GET /v1/frontend/sandboxes
-                status, body, wire_b, send_s, done_s, err = vclient.get("/v1/frontend/sandboxes")
-                rec: dict[str, Any] = {
-                    "type": "request",
-                    "viewer": viewer_idx,
-                    "poll": poll_idx,
-                    "route": "sandboxes_list",
-                    "path": "/v1/frontend/sandboxes",
-                    "intended_send_s": intended_t,
-                    "actual_send_s": send_s,
-                    "done_s": done_s,
-                    "lateness_s": max(0.0, send_s - intended_t),
-                    "actual_latency_s": done_s - send_s,
-                    "intended_latency_s": done_s - intended_t,
-                    "status": status,
-                    "bytes": wire_b,
-                    "error": err,
-                }
-                checked = config.check_viewers is None or viewer_idx < config.check_viewers
-                rec["checked"] = checked
-                if status == 200 and err is None and checked:
+                # Send every HTTP request in the poll before parsing the list body.
+                l_res = vclient.get("/v1/frontend/sandboxes")
+                _note_status(l_res[0])
+
+                if not stop_event.is_set():
+                    with workers_skip_lock:
+                        skip_workers = workers_skipped
+                    if not skip_workers:
+                        w_res = vclient.get("/v1/frontend/workers")
+                        _note_status(w_res[0])
+                        writer.write(
+                            _make_request_record(
+                                viewer_idx, poll_idx, "workers_list", "/v1/frontend/workers", intended_t, w_res
+                            )
+                        )
+                        if w_res[0] == 403:
+                            should_log_skip = False
+                            with workers_skip_lock:
+                                if not workers_skipped:
+                                    workers_skipped = True
+                                    should_log_skip = True
+                            if should_log_skip:
+                                writer.write(
+                                    {
+                                        "type": "route_skip",
+                                        "route": "workers_list",
+                                        "status": 403,
+                                        "reason": "http_403_forbidden",
+                                        "time_s": w_res[4],
+                                    }
+                                )
+
+                for _ in range(config.detail_per_poll):
+                    if stop_event.is_set():
+                        break
+                    jid = tracker.pick_live_id(rng)
+                    if jid is None:
+                        break
+                    dpath = f"/v1/frontend/sandboxes/{jid}"
+                    d_res = vclient.get(dpath)
+                    _note_status(d_res[0])
+                    writer.write(
+                        _make_request_record(
+                            viewer_idx, poll_idx, "sandbox_detail", dpath, intended_t, d_res
+                        )
+                    )
+
+                l_status, l_body, _l_bytes, l_send, l_done, l_err = l_res
+                list_rec = _make_request_record(
+                    viewer_idx,
+                    poll_idx,
+                    "sandboxes_list",
+                    "/v1/frontend/sandboxes",
+                    intended_t,
+                    l_res,
+                    primary=True,
+                )
+                list_rec["checked"] = False
+                if want_check and l_status == 200 and l_err is None:
                     try:
-                        payload = json.loads(body.decode("utf-8"))
+                        payload = json.loads(l_body.decode("utf-8"))
                         items = payload.get("sandboxes")
                         if isinstance(items, list):
-                            required = tracker.required_live_ids(send_s, done_s)
+                            required = tracker.required_live_ids(l_send, l_done)
                             violations, exited_count = check_list_consistency(items, required)
-                            rec["sandbox_count"] = len(items)
-                            rec["exited_count"] = exited_count
+                            list_rec["checked"] = True
+                            list_rec["sandbox_count"] = len(items)
+                            list_rec["exited_count"] = exited_count
                             _record_first_exited(exited_count)
                             for jid, kind, cnt in violations:
                                 writer.write(
@@ -603,102 +652,20 @@ def run_load(
                                         "viewer": viewer_idx,
                                         "poll": poll_idx,
                                         "intended_send_s": intended_t,
-                                        "actual_send_s": send_s,
-                                        "done_s": done_s,
+                                        "actual_send_s": l_send,
+                                        "done_s": l_done,
                                     }
                                 )
                         else:
-                            rec["error"] = "missing sandboxes list"
+                            list_rec["error"] = "missing sandboxes list"
                     except Exception as exc:
-                        rec["error"] = f"decode_error: {exc}"
-                elif err is None and not (200 <= status < 300):
-                    rec["error"] = f"http_{status}"
-                writer.write(rec)
-
-                if stop_event.is_set():
-                    break
-
-                # 2. GET /v1/frontend/workers (skip after HTTP 403)
-                with workers_skip_lock:
-                    skip_workers = workers_skipped
-                if not skip_workers:
-                    status, _body, wire_b, send_s, done_s, err = vclient.get(
-                        "/v1/frontend/workers"
-                    )
-                    w_err = err
-                    if w_err is None and not (200 <= status < 300):
-                        w_err = f"http_{status}"
-                    writer.write(
-                        {
-                            "type": "request",
-                            "viewer": viewer_idx,
-                            "poll": poll_idx,
-                            "route": "workers_list",
-                            "path": "/v1/frontend/workers",
-                            "intended_send_s": intended_t,
-                            "actual_send_s": send_s,
-                            "done_s": done_s,
-                            "lateness_s": max(0.0, send_s - intended_t),
-                            "actual_latency_s": done_s - send_s,
-                            "intended_latency_s": done_s - intended_t,
-                            "status": status,
-                            "bytes": wire_b,
-                            "error": w_err,
-                        }
-                    )
-                    if status == 403:
-                        should_log_skip = False
-                        with workers_skip_lock:
-                            if not workers_skipped:
-                                workers_skipped = True
-                                should_log_skip = True
-                        if should_log_skip:
-                            writer.write(
-                                {
-                                    "type": "route_skip",
-                                    "route": "workers_list",
-                                    "status": 403,
-                                    "reason": "http_403_forbidden",
-                                    "time_s": done_s,
-                                }
-                            )
-
-                # 3. D single-sandbox detail reads
-                for _ in range(config.detail_per_poll):
-                    if stop_event.is_set():
-                        break
-                    jid = tracker.pick_live_id(rng)
-                    if jid is None:
-                        break
-                    dpath = f"/v1/frontend/sandboxes/{jid}"
-                    status, _body, wire_b, send_s, done_s, err = vclient.get(dpath)
-                    d_err = err
-                    if d_err is None and not (200 <= status < 300):
-                        d_err = f"http_{status}"
-                    writer.write(
-                        {
-                            "type": "request",
-                            "viewer": viewer_idx,
-                            "poll": poll_idx,
-                            "route": "sandbox_detail",
-                            "path": dpath,
-                            "intended_send_s": intended_t,
-                            "actual_send_s": send_s,
-                            "done_s": done_s,
-                            "lateness_s": max(0.0, send_s - intended_t),
-                            "actual_latency_s": done_s - send_s,
-                            "intended_latency_s": done_s - intended_t,
-                            "status": status,
-                            "bytes": wire_b,
-                            "error": d_err,
-                        }
-                    )
-
+                        list_rec["error"] = f"decode_error: {exc}"
+                writer.write(list_rec)
                 poll_idx += 1
         finally:
             vclient.close()
 
-    def _churn_worker(worker_seed: int, t_end: float) -> None:
+    def _churn_worker(worker_seed: int, window_end: float) -> None:
         nonlocal churn_attempted, churn_succeeded, churn_failed
         rng = random.Random(worker_seed)
         while True:
@@ -706,7 +673,7 @@ def run_load(
             if item is None:
                 return
             seq, op, intended_t, in_burst = item
-            if stop_event.is_set() or time.monotonic() >= t_end:
+            if stop_event.is_set() or time.monotonic() >= window_end:
                 continue
             actual_send_s = time.monotonic()
             job_id: str | None = None
@@ -714,35 +681,26 @@ def run_load(
             err_msg: str | None = None
             actual_op = op
             try:
+                picked = None
                 if op == "terminate":
-                    picked, term_start_s = tracker.claim_live_for_terminate(rng)
-                    if picked is not None:
-                        job_id = picked
-                        actual_send_s = term_start_s
-                        client.terminate_sandbox(job_id)
-                        tracker.record_terminated_ok(job_id)
-                        ok = True
-                    else:
-                        actual_op = "create"
-                        actual_send_s = time.monotonic()
-                        info = client.create_sandbox()
-                        job_id = info.job_id
-                        tracker.record_created_live(job_id)
-                        ok = True
+                    picked, actual_send_s = tracker.claim_live_for_terminate(rng)
+                if picked is not None:
+                    job_id = picked
+                    client.terminate_sandbox(job_id)
+                    tracker.record_terminated_ok(job_id)
                 else:
-                    info = client.create_sandbox()
-                    job_id = info.job_id
+                    actual_op = "create"
+                    actual_send_s = time.monotonic()
+                    job_id = client.create_sandbox().job_id
                     tracker.record_created_live(job_id)
-                    ok = True
+                ok = True
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
             done_s = time.monotonic()
             with churn_stats_lock:
                 churn_attempted += 1
-                if ok:
-                    churn_succeeded += 1
-                else:
-                    churn_failed += 1
+                churn_succeeded += int(ok)
+                churn_failed += int(not ok)
             writer.write(
                 {
                     "type": "churn",
@@ -762,55 +720,49 @@ def run_load(
             )
 
     def _churn_scheduler(
-        schedule: list[tuple[float, bool]], t_end: float, n_workers: int
+        schedule: list[tuple[float, bool]], window_end: float, n_workers: int
     ) -> None:
         try:
             for seq, (intended_t, in_burst) in enumerate(schedule):
-                if stop_event.is_set() or time.monotonic() >= t_end:
+                if stop_event.is_set() or time.monotonic() >= window_end:
                     break
-                if not _wait_until(intended_t, stop_event):
+                if not _wait_until(intended_t, stop_event) or time.monotonic() >= window_end:
                     break
-                if time.monotonic() >= t_end:
-                    break
-                op = "create" if (seq % 2 == 0) else "terminate"
-                churn_queue.put((seq, op, intended_t, in_burst))
+                churn_queue.put((seq, "create" if (seq % 2 == 0) else "terminate", intended_t, in_burst))
         finally:
             for _ in range(n_workers):
                 churn_queue.put(None)
 
+    def _run_pool(count: int, fn: Callable[[], bool]) -> int:
+        if count <= 0 or stop_event.is_set():
+            return 0
+        done = 0
+        with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
+            futs = [pool.submit(fn) for _ in range(count)]
+            try:
+                for fut in as_completed(futs):
+                    if fut.result():
+                        done += 1
+            except BaseException:
+                stop_event.set()
+                raise
+        return done
+
     try:
         # Phase 1: history (create + terminate H sandboxes before measuring)
-        if config.history > 0 and not stop_event.is_set():
-            with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
-                futs = [pool.submit(_create_history_one) for _ in range(config.history)]
-                try:
-                    for fut in as_completed(futs):
-                        if fut.result():
-                            history_created += 1
-                            history_terminated += 1
-                except BaseException:
-                    stop_event.set()
-                    raise
+        history_created = history_terminated = _run_pool(config.history, _create_history_one)
         if on_phase is not None:
             on_phase("after_history")
 
         # Phase 2: seed N live sandboxes
-        if config.resources > 0 and not stop_event.is_set():
-            with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
-                futs = [pool.submit(_seed_one) for _ in range(config.resources)]
-                try:
-                    for fut in as_completed(futs):
-                        if fut.result():
-                            seeded_count += 1
-                except BaseException:
-                    stop_event.set()
-                    raise
+        seeded_count = _run_pool(config.resources, _seed_one)
         if on_phase is not None:
             on_phase("after_seed")
 
         # Phase 3: measurement
         if not stop_event.is_set():
             measure_start_s = time.monotonic()
+            cpu_start_s = time.process_time()
             t_end = measure_start_s + config.duration
 
             if on_phase is not None:
@@ -827,127 +779,133 @@ def run_load(
 
             if churn_intended_events > 0:
                 n_cw = max(1, config.churn_concurrency)
-                for _ in range(n_cw):
-                    wseed = master_rng.getrandbits(64)
+                for i in range(n_cw):
                     t = threading.Thread(
-                        target=_churn_worker, args=(wseed, t_end), daemon=True
+                        target=_churn_worker,
+                        args=(master_rng.getrandbits(64), t_end),
+                        name=f"dashboard-churn-{i}",
+                        daemon=True,
                     )
-                    churn_threads.append(t)
                     t.start()
+                    started_threads.append(t)
+                    started_churn_workers += 1
                 sched_t = threading.Thread(
-                    target=_churn_scheduler, args=(schedule, t_end, n_cw), daemon=True
-                )
-                churn_threads.append(sched_t)
-                sched_t.start()
-
-            for v_idx in range(config.viewers):
-                vseed = master_rng.getrandbits(64)
-                t = threading.Thread(
-                    target=_viewer_loop,
-                    args=(v_idx, vseed, measure_start_s, t_end),
+                    target=_churn_scheduler,
+                    args=(schedule, t_end, n_cw),
+                    name="dashboard-churn-sched",
                     daemon=True,
                 )
-                viewer_threads.append(t)
+                sched_t.start()
+                started_threads.append(sched_t)
+
+            for v_idx in range(config.viewers):
+                t = threading.Thread(
+                    target=_viewer_loop,
+                    args=(v_idx, master_rng.getrandbits(64), measure_start_s, t_end),
+                    name=f"dashboard-viewer-{v_idx}",
+                    daemon=True,
+                )
                 t.start()
+                started_threads.append(t)
 
             _wait_until(t_end, stop_event)
-            stop_event.set()
-            for t in viewer_threads:
-                t.join()
-            for t in churn_threads:
-                t.join()
-            measure_end_s = time.monotonic()
+            measure_end_s = min(time.monotonic(), t_end)
+            cpu_end_s = time.process_time()
     except BaseException as exc:
         run_error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
-        stop_event.set()
-        for t in viewer_threads:
-            t.join()
-        for t in churn_threads:
-            t.join()
+        try:
+            stop_event.set()
+            if measure_start_s > 0.0 and measure_end_s == 0.0:
+                measure_end_s = min(time.monotonic(), t_end)
+                cpu_end_s = time.process_time()
+            for _ in range(started_churn_workers):
+                churn_queue.put(None)
+            for t in started_threads:
+                t.join()
+        except BaseException as exc:
+            if run_error is None:
+                run_error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            remaining = tracker.unterminated_ids()
+            cleanup_errors = 0
+            if remaining:
+                def _cleanup_one(jid: str) -> bool:
+                    tracker.mark_term_started(jid)
+                    try:
+                        _terminate_with_retry(client, ApiError, jid, attempts=3)
+                        tracker.record_terminated_ok(jid)
+                        return True
+                    except Exception:
+                        return False
 
-        # Guaranteed cleanup of every sandbox created by this run.
-        remaining = tracker.unterminated_ids()
-        cleanup_errors = 0
-        if remaining:
-            def _cleanup_one(jid: str) -> bool:
-                tracker.mark_term_started(jid)
-                try:
-                    _terminate_with_retry(client, ApiError, jid, attempts=3)
-                    tracker.record_terminated_ok(jid)
-                    return True
-                except Exception:
-                    return False
+                with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
+                    for ok in pool.map(_cleanup_one, remaining):
+                        if not ok:
+                            cleanup_errors += 1
 
-            with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
-                for ok in pool.map(_cleanup_one, remaining):
-                    if not ok:
-                        cleanup_errors += 1
-
-        created_total, terminated_total = tracker.counts()
-        still_remaining = len(tracker.unterminated_ids())
-        dur_actual = (
-            max(0.0, measure_end_s - measure_start_s) if measure_start_s > 0.0 else 0.0
-        )
-        achieved_rate = (churn_succeeded / dur_actual) if dur_actual > 0.0 else 0.0
-        complete = {
-            "type": "complete",
-            "measure_start_s": measure_start_s,
-            "measure_end_s": measure_end_s,
-            "duration_actual_s": dur_actual,
-            "seeded_count": seeded_count,
-            "history_created": history_created,
-            "history_terminated": history_terminated,
-            "first_list_exited_entries": first_list_exited,
-            "churn_intended_events": churn_intended_events,
-            "churn_intended_rate_per_s": churn_intended_rate,
-            "churn_attempted_events": churn_attempted,
-            "churn_succeeded_events": churn_succeeded,
-            "churn_failed_events": churn_failed,
-            "churn_achieved_rate_per_s": achieved_rate,
-            "cleanup_created_total": created_total,
-            "cleanup_terminated_total": terminated_total,
-            "cleanup_remaining": still_remaining,
-            "cleanup_all_terminated": still_remaining == 0,
-            "cleanup_errors": cleanup_errors,
-            "error": run_error,
-        }
-        writer.write(complete)
-        writer.close()
-        client.close()
-        if prev_sigint is not None:
-            signal.signal(signal.SIGINT, prev_sigint)
+            created_total, terminated_total = tracker.counts()
+            still_remaining = len(tracker.unterminated_ids())
+            window_s = (
+                max(0.0, measure_end_s - measure_start_s) if measure_start_s > 0.0 else 0.0
+            )
+            harness_cpu_s = (
+                max(0.0, cpu_end_s - cpu_start_s) if measure_start_s > 0.0 else 0.0
+            )
+            complete = {
+                "type": "complete",
+                "measure_start_s": measure_start_s,
+                "measure_end_s": measure_end_s,
+                "window_s": window_s,
+                "harness_cpu_s": harness_cpu_s,
+                "seeded_count": seeded_count,
+                "seed_retries": seed_retries,
+                "seed_failures": seed_failures,
+                "history_created": history_created,
+                "history_terminated": history_terminated,
+                "first_list_exited_entries": first_list_exited,
+                "auth_errors": auth_errors,
+                "churn_intended_events": churn_intended_events,
+                "churn_intended_rate_per_s": churn_intended_rate,
+                "churn_attempted_events": churn_attempted,
+                "churn_succeeded_events": churn_succeeded,
+                "churn_failed_events": churn_failed,
+                "churn_achieved_rate_per_s": (churn_succeeded / window_s) if window_s > 0.0 else 0.0,
+                "cleanup_created_total": created_total,
+                "cleanup_terminated_total": terminated_total,
+                "cleanup_remaining": still_remaining,
+                "cleanup_all_terminated": still_remaining == 0,
+                "cleanup_errors": cleanup_errors,
+                "error": run_error,
+            }
+            writer.write(complete)
+            writer.close()
+            client.close()
+            for sig, prev in prev_signals.items():
+                signal.signal(sig, prev)
 
     return complete
 
 
-def _non_neg_int(val: str) -> int:
-    n = int(val)
-    if n < 0:
-        raise argparse.ArgumentTypeError(f"must be >= 0, got {val}")
-    return n
+def _int_arg(min_val: int) -> Callable[[str], int]:
+    def _parse(val: str) -> int:
+        n = int(val)
+        if n < min_val:
+            raise argparse.ArgumentTypeError(f"must be >= {min_val}, got {val}")
+        return n
+    return _parse
 
 
-def _pos_int(val: str) -> int:
-    n = int(val)
-    if n <= 0:
-        raise argparse.ArgumentTypeError(f"must be > 0, got {val}")
-    return n
-
-
-def _non_neg_float(val: str) -> float:
-    x = float(val)
-    if not math.isfinite(x) or x < 0.0:
-        raise argparse.ArgumentTypeError(f"must be finite and >= 0, got {val}")
-    return x
-
-
-def _pos_float(val: str) -> float:
-    x = float(val)
-    if not math.isfinite(x) or x <= 0.0:
-        raise argparse.ArgumentTypeError(f"must be finite and > 0, got {val}")
-    return x
+def _float_arg(min_val: float, *, strict: bool = False) -> Callable[[str], float]:
+    def _parse(val: str) -> float:
+        x = float(val)
+        if not math.isfinite(x) or (x <= min_val if strict else x < min_val):
+            op = ">" if strict else ">="
+            raise argparse.ArgumentTypeError(f"must be finite and {op} {min_val}, got {val}")
+        return x
+    return _parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -958,77 +916,25 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     p.add_argument("--out", required=True, help="Output JSONL file path.")
-    p.add_argument(
-        "--resources", type=_non_neg_int, default=10, help="Live sandboxes to seed (default: 10)."
-    )
-    p.add_argument(
-        "--viewers", type=_non_neg_int, default=1, help="Concurrent open-loop viewers (default: 1)."
-    )
-    p.add_argument(
-        "--duration", type=_pos_float, default=10.0, help="Measurement duration in seconds (default: 10.0)."
-    )
-    p.add_argument(
-        "--interval",
-        type=_pos_float,
-        default=2.0,
-        help="Per-viewer polling interval in seconds (default: 2.0).",
-    )
-    p.add_argument(
-        "--detail-per-poll",
-        type=_non_neg_int,
-        default=1,
-        help="Single-sandbox detail reads per poll (default: 1).",
-    )
+    p.add_argument("--resources", type=_int_arg(0), default=10, help="Live sandboxes to seed (default: 10).")
+    p.add_argument("--viewers", type=_int_arg(0), default=1, help="Concurrent open-loop viewers (default: 1).")
+    p.add_argument("--duration", type=_float_arg(0.0, strict=True), default=10.0, help="Measurement duration in seconds (default: 10.0).")
+    p.add_argument("--interval", type=_float_arg(0.0, strict=True), default=2.0, help="Per-viewer polling interval in seconds (default: 2.0).")
+    p.add_argument("--detail-per-poll", type=_int_arg(0), default=1, help="Single-sandbox detail reads per poll (default: 1).")
     p.add_argument(
         "--check-viewers",
-        type=_non_neg_int,
+        type=_int_arg(0),
         default=None,
-        help="Parse and check list bodies on only the first C viewers; the rest "
-        "time and count bytes without parsing (default: all viewers).",
+        help="Parse and check list bodies on only the first C viewers; the rest time and count bytes without parsing (default: all viewers).",
     )
-    p.add_argument(
-        "--event-rate",
-        type=_non_neg_float,
-        default=0.0,
-        help="Open-loop churn events/s alternating create/terminate (default: 0.0).",
-    )
-    p.add_argument(
-        "--burst-factor",
-        type=_pos_float,
-        default=1.0,
-        help="Rate multiplier during midpoint burst window (default: 1.0).",
-    )
-    p.add_argument(
-        "--burst-seconds",
-        type=_non_neg_float,
-        default=0.0,
-        help="Midpoint burst window length in seconds (default: 0.0).",
-    )
-    p.add_argument(
-        "--history",
-        type=_non_neg_int,
-        default=0,
-        help="Extra sandboxes created and terminated before measurement (default: 0).",
-    )
+    p.add_argument("--event-rate", type=_float_arg(0.0), default=0.0, help="Open-loop churn events/s alternating create/terminate (default: 0.0).")
+    p.add_argument("--burst-factor", type=_float_arg(0.0, strict=True), default=1.0, help="Rate multiplier during midpoint burst window (default: 1.0).")
+    p.add_argument("--burst-seconds", type=_float_arg(0.0), default=0.0, help="Midpoint burst window length in seconds (default: 0.0).")
+    p.add_argument("--history", type=_int_arg(0), default=0, help="Extra sandboxes created and terminated before measurement (default: 0).")
     p.add_argument("--seed", type=int, default=1, help="RNG seed (default: 1).")
-    p.add_argument(
-        "--seed-concurrency",
-        type=_pos_int,
-        default=16,
-        help="Bounded concurrency for history, seeding, and cleanup (default: 16).",
-    )
-    p.add_argument(
-        "--churn-concurrency",
-        type=_pos_int,
-        default=16,
-        help="Bounded worker threads for open-loop churn (default: 16).",
-    )
-    p.add_argument(
-        "--timeout",
-        type=_pos_float,
-        default=30.0,
-        help="Per-request HTTP timeout in seconds (default: 30.0).",
-    )
+    p.add_argument("--seed-concurrency", type=_int_arg(1), default=16, help="Bounded concurrency for history, seeding, and cleanup (default: 16).")
+    p.add_argument("--churn-concurrency", type=_int_arg(1), default=16, help="Bounded worker threads for open-loop churn (default: 16).")
+    p.add_argument("--timeout", type=_float_arg(0.0, strict=True), default=30.0, help="Per-request HTTP timeout in seconds (default: 30.0).")
     return p
 
 
@@ -1036,25 +942,18 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.burst_factor < 1.0:
         raise SystemExit("--burst-factor must be >= 1.0")
-    cfg = LoadConfig(
-        out=args.out,
-        resources=args.resources,
-        viewers=args.viewers,
-        duration=args.duration,
-        interval=args.interval,
-        detail_per_poll=args.detail_per_poll,
-        check_viewers=args.check_viewers,
-        event_rate=args.event_rate,
-        burst_factor=args.burst_factor,
-        burst_seconds=args.burst_seconds,
-        history=args.history,
-        seed=args.seed,
-        seed_concurrency=args.seed_concurrency,
-        churn_concurrency=args.churn_concurrency,
-        timeout=args.timeout,
-    )
-    complete = run_load(cfg, install_sigint_handler=True)
-    return 0 if complete.get("cleanup_all_terminated") else 1
+    try:
+        complete = run_load(LoadConfig(**vars(args)), install_signal_handlers=True)
+    except Exception as exc:
+        print(f"dashboard_load error: {exc}", file=sys.stderr)
+        return 1
+    if (
+        not complete.get("cleanup_all_terminated")
+        or complete.get("error") is not None
+        or complete.get("auth_errors", 0) > 0
+    ):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
