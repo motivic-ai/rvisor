@@ -113,7 +113,7 @@ The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one curre
 | Lane | What control owes | Where |
 |---|---|---|
 | Image build admission | `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); a per-job result record and GC root in the shard log; scheduler admission and placement by architecture; worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1407`); `POST /v1/image-builds`, context upload and named cache with project and environment checks | `#1366` |
-| Function pools | One queue per revision with rollback (`#1408`); admission of `JobKind::Function` replicas; cold admission (`POST /v1/functions/<name>/admissions`), pool status, `max_concurrency`; the autoscaler posts decisions and retires drained revisions | `#1384`, `#1369` |
+| Function pools | One queue per revision with rollback (`#1408`, merged); admission of `JobKind::Function` replicas; cold admission (`POST /v1/functions/<name>/admissions`), pool status, `max_concurrency`; the autoscaler posts decisions and retires drained revisions | `#1384`, `#1369` |
 | Access | Organization, project, environment; "tenant" retired; grants per user, environment, resource and action; `environment_id` in the create record's reserved bytes; the rename series | `#1379` |
 | Dashboard reads | Cursor and watermark paging of the job list (`#1442`), then the range read pushed into the shard log, then project-scoped routes | `#1364`, `#1379` |
 | Network | Bounded read of the spec's `net_policy` section in the worker before NIC attach; `"wait": false` on the ingress wake; a long-poll on `directory_version`; per-service hold settings on `ReplicaPool` | `#1374`, `#1375`, `#1378` |
