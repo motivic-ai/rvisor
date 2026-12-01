@@ -35,7 +35,7 @@ use rvisor_infra_edge::tunnel::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
     DedicatedIngressIp, EgressBlock, EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MockUpstreamResolver,
+    InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock, MeshSet, MockUpstreamResolver,
     MovedPayload as SwitchMovedPayload, NicFrame, NicFrameFlags, NonceGenerator, RateLimits,
     SandboxRegistration, Switch, SwitchConfig, TransportMeta, TunnelCrypto,
     TunnelFlags as SwitchTunnelFlags, TunnelHeader as SwitchTunnelHeader,
@@ -350,6 +350,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         sandbox_id,
         PlacementEpoch(2),
         network_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");

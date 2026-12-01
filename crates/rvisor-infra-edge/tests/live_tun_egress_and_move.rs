@@ -1261,6 +1261,7 @@ mod linux_e2e {
                     job_a,
                     PlacementEpoch(2),
                     network_id,
+                    MeshSet::EMPTY,
                     Some(sw_a.local_tunnel_addr()),
                 )
                 .expect("prepare_move_in on Worker B");

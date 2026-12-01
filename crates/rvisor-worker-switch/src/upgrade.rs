@@ -635,6 +635,11 @@ fn read_location_entries(
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
         let network_id = r.read_u64()?;
+        if (network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "location entry network_id has MESH_ID_BIT set",
+            ));
+        }
         let mesh_ids = read_mesh_set(r)?;
         let remaining_ttl_ms = r.read_u64()?;
         out.push((
@@ -1381,5 +1386,16 @@ mod tests {
         let decoded = read_location_entries(&mut r).unwrap();
         r.finish().unwrap();
         assert_eq!(decoded, vec![(entry, 9_500)]);
+
+        // LocationEntry with MESH_ID_BIT set on its home network_id must be rejected.
+        let mut bad_entry = entry;
+        bad_entry.network_id = MESH_ID_BIT | 55;
+        let mut bad_buf = Vec::new();
+        write_location_entries(&mut bad_buf, &[(bad_entry, 9_500)]).unwrap();
+        let mut r_bad = WireReader::new(&bad_buf);
+        assert!(matches!(
+            read_location_entries(&mut r_bad),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
     }
 }

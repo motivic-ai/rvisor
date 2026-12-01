@@ -1183,26 +1183,9 @@ impl Switch {
     }
 
     /// Target-side cutover preparation: starts buffering inbound frames for
-    /// `(job_id, expected_epoch)` before the target warden attaches.
+    /// `(job_id, expected_epoch)` before the target warden attaches, preserving
+    /// the sandbox's `mesh_ids` so inbound mesh frames are validated and buffered.
     pub fn prepare_move_in(
-        &self,
-        job_id: JobId,
-        expected_epoch: PlacementEpoch,
-        network_id: u64,
-        authorized_source: Option<SocketAddr>,
-    ) -> Result<(), SwitchError> {
-        self.prepare_move_in_with_meshes(
-            job_id,
-            expected_epoch,
-            network_id,
-            MeshSet::EMPTY,
-            authorized_source,
-        )
-    }
-
-    /// Target-side cutover preparation with mesh memberships so inbound mesh
-    /// frames are accepted and buffered before the target warden attaches.
-    pub fn prepare_move_in_with_meshes(
         &self,
         job_id: JobId,
         expected_epoch: PlacementEpoch,
@@ -1775,7 +1758,7 @@ impl Switch {
         let decision = {
             let mut st = self.state.lock().unwrap();
             let check_peer =
-                |peer_net: u64, peer_meshes: MeshSet, st: &SwitchState| -> PeerAccess {
+                |peer_net: u64, peer_meshes: &MeshSet, st: &SwitchState| -> PeerAccess {
                     if src_network == peer_net {
                         return PeerAccess::Direct;
                     }
@@ -1785,24 +1768,20 @@ impl Switch {
                     if src.policy_engine.policy.allows_cross_network(peer_net) {
                         return PeerAccess::Direct;
                     }
-                    match src.mesh_ids.first_shared(&peer_meshes) {
+                    match src.mesh_ids.first_shared(peer_meshes) {
                         Some(mesh_id) => PeerAccess::Mesh(mesh_id),
                         None => PeerAccess::Denied,
                     }
                 };
 
             // Fast path: destination is a local sandbox on this worker!
-            if st.sandboxes.contains_key(&dst_id) {
-                let (dst_net, dst_meshes, dst_deadline, dst_nic) = {
-                    let dst = &st.sandboxes[&dst_id];
-                    (
-                        dst.network_id,
-                        dst.mesh_ids,
-                        dst.lease_deadline_ms,
-                        Arc::clone(&dst.nic),
-                    )
+            if let Some(dst) = st.sandboxes.get(&dst_id) {
+                let dst_deadline = dst.lease_deadline_ms;
+                let access = if src_network == dst.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(dst.network_id, &dst.mesh_ids, &st)
                 };
-                let access = check_peer(dst_net, dst_meshes, &st);
                 if matches!(access, PeerAccess::Denied) {
                     st.stats.cross_tenant_drops += 1;
                     RouteDecision::DropSilent
@@ -1815,6 +1794,7 @@ impl Switch {
                         st.stats.rate_limited_drops += 1;
                         RouteDecision::DropSilent
                     } else {
+                        let dst_nic = Arc::clone(&dst.nic);
                         st.stats.local_forwarded_frames += 1;
                         if matches!(access, PeerAccess::Mesh(_)) {
                             st.stats.mesh_forwarded_frames += 1;
@@ -1825,14 +1805,17 @@ impl Switch {
             } else if let Some(moving) = st.moving_out.get(&dst_id)
                 && now < moving.grace_until_ms
             {
-                let (m_net, m_meshes, addr, reg, ep) = (
-                    moving.network_id,
-                    moving.mesh_ids,
+                let (addr, reg, ep) = (
                     moving.target_addr,
                     moving.target_region_id,
                     moving.new_epoch,
                 );
-                match check_peer(m_net, m_meshes, &st) {
+                let access = if src_network == moving.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(moving.network_id, &moving.mesh_ids, &st)
+                };
+                match access {
                     PeerAccess::Denied => {
                         st.stats.cross_tenant_drops += 1;
                         RouteDecision::DropSilent
@@ -1857,24 +1840,30 @@ impl Switch {
                         }
                     }
                 }
-            } else if let Some(cached) = st.location_cache.get(dst_id, now) {
-                match check_peer(cached.network_id, cached.mesh_ids, &st) {
+            } else if let Some(cached) = st.location_cache.get_ref(dst_id, now) {
+                let (addr, reg, ep) = (cached.worker_addr, cached.region_id, cached.epoch);
+                let access = if src_network == cached.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(cached.network_id, &cached.mesh_ids, &st)
+                };
+                match access {
                     PeerAccess::Denied => {
                         st.stats.cross_tenant_drops += 1;
                         RouteDecision::DropSilent
                     }
                     PeerAccess::Direct => RouteDecision::TunnelTo {
-                        worker_addr: cached.worker_addr,
-                        region_id: cached.region_id,
-                        epoch: cached.epoch,
+                        worker_addr: addr,
+                        region_id: reg,
+                        epoch: ep,
                         tunnel_network_id: src_network,
                     },
                     PeerAccess::Mesh(mesh_id) => {
                         st.stats.mesh_forwarded_frames += 1;
                         RouteDecision::TunnelTo {
-                            worker_addr: cached.worker_addr,
-                            region_id: cached.region_id,
-                            epoch: cached.epoch,
+                            worker_addr: addr,
+                            region_id: reg,
+                            epoch: ep,
                             tunnel_network_id: mesh_id,
                         }
                     }
@@ -1887,7 +1876,12 @@ impl Switch {
                 };
                 let mut st = self.state.lock().unwrap();
                 st.location_cache.upsert(loc, now);
-                match check_peer(loc.network_id, loc.mesh_ids, &st) {
+                let access = if src_network == loc.network_id {
+                    PeerAccess::Direct
+                } else {
+                    check_peer(loc.network_id, &loc.mesh_ids, &st)
+                };
+                match access {
                     PeerAccess::Denied => {
                         st.stats.cross_tenant_drops += 1;
                         RouteDecision::DropSilent

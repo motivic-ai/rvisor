@@ -546,6 +546,7 @@ fn shm_nic_two_switch_live_migration_exact_consumer_idx_zero_drops_zero_dups() {
         moving_id,
         PlacementEpoch(2),
         net_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare move in");

@@ -2297,6 +2297,7 @@ fn m6_demo_3_live_migration_cutover_tcp_and_tls13_with_key_update() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");

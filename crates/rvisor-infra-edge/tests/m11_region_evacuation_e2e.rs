@@ -938,6 +938,7 @@ fn m11_cross_region_evacuation_continues_open_tcp_and_drains_origin_ip_pool() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
     .expect("prepare_move_in on sw2");

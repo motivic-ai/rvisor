@@ -1859,6 +1859,7 @@ fn l4_live_migration_cutover_zero_double_delivery_and_worker_eviction() {
             moving_id,
             PlacementEpoch(2),
             55,
+            MeshSet::EMPTY,
             Some(sw_src.local_tunnel_addr()),
         )
         .unwrap();

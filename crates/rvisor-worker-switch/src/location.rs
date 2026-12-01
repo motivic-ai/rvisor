@@ -202,11 +202,16 @@ impl LocationCache {
 
     /// Look up a fresh (non-expired) cached location entry.
     pub fn get(&self, job_id: JobId, now_ms: u64) -> Option<LocationEntry> {
+        self.get_ref(job_id, now_ms).copied()
+    }
+
+    /// Look up a reference to a fresh (non-expired) cached location entry.
+    pub fn get_ref(&self, job_id: JobId, now_ms: u64) -> Option<&LocationEntry> {
         let cached = self.entries.get(&job_id)?;
         if now_ms >= cached.expires_at_ms {
             return None;
         }
-        Some(cached.entry)
+        Some(&cached.entry)
     }
 
     /// Insert or update an entry if its `PlacementEpoch` is `>=` the cached epoch.
