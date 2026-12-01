@@ -790,5 +790,8 @@ mod tests {
         child_cap
             .prop_empty("p")
             .expect("property after rejected child");
+        child_cap.end_node().expect("end root");
+        let blob = child_cap.finish(0).expect("finish after rejected child");
+        assert_eq!(blob.len(), 86);
     }
 }

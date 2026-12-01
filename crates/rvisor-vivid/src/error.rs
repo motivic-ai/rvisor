@@ -299,8 +299,8 @@ pub enum Error {
         /// Repeated guest physical base address.
         addr: u64,
     },
-    /// A virtio-mmio device SPI number was out of range (`>= 988`) or conflicted with the UART
-    /// SPI.
+    /// A virtio-mmio device SPI number was out of range (`>= 96`, the vGICv3's SPI count) or
+    /// conflicted with the UART SPI.
     InvalidVirtioDeviceSpi {
         /// Supplied SPI number.
         spi: u32,

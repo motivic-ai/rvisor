@@ -908,7 +908,7 @@ mod tests {
         );
         check_untouched();
 
-        // Virtio SPI >= 988 or colliding with UART when serial is true, or duplicate SPI.
+        // Virtio SPI >= VGIC_SPI_COUNT or colliding with UART when serial is true, or duplicate SPI.
         assert_eq!(
             write_boot_data(
                 &mem,
