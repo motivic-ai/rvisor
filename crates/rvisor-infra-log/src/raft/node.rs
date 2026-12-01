@@ -1383,7 +1383,7 @@ impl<S: StateMachine> RaftActor<S> {
         let applied = self.core.applied_index();
         let persisted = self.core.persisted_index();
         if up_to_index <= self.core.snapshot_index() {
-            let _ = reply.send(Ok(()));
+            self.reply_once_snapshot_durable(up_to_index, reply);
             return;
         }
         if self.in_flight_compaction.is_some() {
@@ -1548,8 +1548,7 @@ impl<S: StateMachine> RaftActor<S> {
         // `compact_up_to()` returns.
         if done.snap_index <= self.core.snapshot_index() {
             drop(prewritten);
-            self.publish_status();
-            let _ = in_flight.reply.send(Ok(()));
+            self.reply_once_snapshot_durable(done.snap_index, in_flight.reply);
             return;
         }
 
@@ -1588,6 +1587,22 @@ impl<S: StateMachine> RaftActor<S> {
                 let _ = in_flight.reply.send(Err(err));
             }
         }
+    }
+
+    fn reply_once_snapshot_durable(
+        &mut self,
+        index: u64,
+        reply: mpsc::SyncSender<Result<(), RaftError>>,
+    ) {
+        if self.core.persisted_snapshot_index() < index
+            && let Some(persist_id) = self.core.in_flight_snapshot_persist(index)
+        {
+            self.compact_waiters
+                .push(CompactWaiter { persist_id, reply });
+            return;
+        }
+        self.publish_status();
+        let _ = reply.send(Ok(()));
     }
 
     fn try_run_deferred_compacts(&mut self, effects: &mut Vec<RaftEffect>) {
