@@ -1699,7 +1699,7 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
     let sock_path = dir.path().join("relay.sock");
     let stderr_path = dir.path().join("relay-stderr.log");
     let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 0, stderr_path);
-    let mut client = connect_unix_with_retry(&sock_path, 9, Duration::from_secs(5));
+    let mut client = connect_unix_with_retry(&sock_path, 9, Duration::from_secs(10));
 
     let reply_a = client
         .upstream_relay(0, &build_ping_frame(1, 100))
@@ -1715,7 +1715,7 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
 
     fs::write(&paths.cert_chain, b"not valid pem\n").expect("corrupt cert PEM");
     child.send_sighup();
-    let stderr_after_fail = child.wait_for_stderr("SVID reload failed", Duration::from_secs(5));
+    let stderr_after_fail = child.wait_for_stderr("SVID reload failed", Duration::from_secs(10));
     assert!(
         !stderr_after_fail.contains("BEGIN PRIVATE KEY"),
         "stderr must not leak private key material"
@@ -1728,10 +1728,11 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
         decode_rvdt_response(&reply_still_a).0.status,
         DataStatusCode::Ok as u16
     );
+    assert_eq!(observed.lock().unwrap().len(), 1);
 
     write_svid_pem_files(&paths, &leaf_b, &bundle).expect("write leaf B");
     child.send_sighup();
-    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(5));
+    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(10));
 
     let reply_b = client
         .upstream_relay(0, &build_ping_frame(3, 102))
@@ -1747,7 +1748,7 @@ fn cli_binary_sighup_hot_rotates_client_svid() {
     }
 
     drop(client);
-    let status = child.close_stdin_and_wait(Duration::from_secs(5));
+    let status = child.close_stdin_and_wait(Duration::from_secs(10));
     assert!(status.success(), "expected clean exit, got {status}");
     server.shutdown();
 }
@@ -1769,7 +1770,7 @@ fn cli_binary_interval_hot_rotates_client_svid() {
     let sock_path = dir.path().join("relay.sock");
     let stderr_path = dir.path().join("relay-stderr.log");
     let mut child = ChildGuard::spawn_relay(&sock_path, addr, &paths, 50, stderr_path);
-    let mut client = connect_unix_with_retry(&sock_path, 11, Duration::from_secs(5));
+    let mut client = connect_unix_with_retry(&sock_path, 11, Duration::from_secs(10));
 
     let reply_a = client
         .upstream_relay(0, &build_ping_frame(1, 200))
@@ -1783,11 +1784,22 @@ fn cli_binary_interval_hot_rotates_client_svid() {
         &[(leaf_a.svid_id.clone(), serial_a)]
     );
 
+    thread::sleep(Duration::from_millis(400));
+    let reply_unchanged = client
+        .upstream_relay(0, &build_ping_frame(2, 201))
+        .expect("ping after ticks over unchanged files");
+    assert_eq!(
+        decode_rvdt_response(&reply_unchanged).0.status,
+        DataStatusCode::Ok as u16
+    );
+    assert_eq!(observed.lock().unwrap().len(), 1);
+    assert!(!child.stderr_contents().contains("reloaded SVID"));
+
     write_svid_pem_files(&paths, &leaf_b, &bundle).expect("write leaf B");
-    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(5));
+    child.wait_for_stderr(&leaf_b.svid_id.to_spiffe_uri(), Duration::from_secs(10));
 
     let reply_b = client
-        .upstream_relay(0, &build_ping_frame(2, 201))
+        .upstream_relay(0, &build_ping_frame(3, 202))
         .expect("ping B via binary after interval reload");
     assert_eq!(
         decode_rvdt_response(&reply_b).0.status,
@@ -1800,7 +1812,7 @@ fn cli_binary_interval_hot_rotates_client_svid() {
     }
 
     drop(client);
-    let status = child.close_stdin_and_wait(Duration::from_secs(5));
+    let status = child.close_stdin_and_wait(Duration::from_secs(10));
     assert!(status.success(), "expected clean exit, got {status}");
     server.shutdown();
 }

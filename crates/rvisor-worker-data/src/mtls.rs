@@ -51,7 +51,12 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, WorkerDataEr
 
 pub(crate) fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> WorkerDataError {
     match err {
-        PemSvidError::ChainVerificationFailed(_) | PemSvidError::TrustDomainMismatch { .. } => {
+        PemSvidError::ChainVerificationFailed(_) => WorkerDataError::InvalidConfig(format!(
+            "{} against trust bundle {} ({err})",
+            paths.cert_chain.display(),
+            paths.trust_bundle.display()
+        )),
+        PemSvidError::TrustDomainMismatch { .. } => {
             WorkerDataError::InvalidConfig(format!("{} ({err})", paths.cert_chain.display()))
         }
         other => WorkerDataError::InvalidConfig(other.to_string()),
@@ -82,18 +87,19 @@ pub(crate) fn spawn_tls_reloader(
 
     #[cfg(unix)]
     let _sighup = {
-        let paths = reloader.paths().clone();
         let r = Arc::clone(&relay);
         let fp_slot = Arc::clone(&last_fp);
-        spawn_sighup_reloader_with_hook(reloader.clone(), move |res| match res {
-            Ok(id) => {
-                r.evict_idle_connections();
-                if let Ok(fp) = fingerprint_pem_files(&paths) {
-                    *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+        spawn_sighup_reloader_with_hook(reloader.clone(), move |res| {
+            // The SIGHUP reload ran outside `last_fp`'s lock, so it may have raced a periodic
+            // one: forget the fingerprint and let the next tick re-read the files.
+            *fp_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            match res {
+                Ok(id) => {
+                    r.evict_idle_connections();
+                    eprintln!("rvisor-worker-data: reloaded SVID {id}");
                 }
-                eprintln!("rvisor-worker-data: reloaded SVID {id}");
+                Err(e) => eprintln!("rvisor-worker-data: SVID reload failed: {e}"),
             }
-            Err(e) => eprintln!("rvisor-worker-data: SVID reload failed: {e}"),
         })
         .map_err(|e| WorkerDataError::InvalidConfig(e.to_string()))?
     };
@@ -102,15 +108,16 @@ pub(crate) fn spawn_tls_reloader(
         .then(|| {
             let mut last_err = None;
             SvidRotationWorker::spawn(Duration::from_millis(reload_interval_ms), move || {
+                let mut last_fp = last_fp.lock().unwrap_or_else(|e| e.into_inner());
                 let fp = fingerprint_pem_files(reloader.paths()).ok();
-                if fp.is_some() && *last_fp.lock().unwrap_or_else(|e| e.into_inner()) == fp {
+                if fp.is_some() && *last_fp == fp {
                     last_err = None;
                     return;
                 }
                 match reloader.reload_now() {
                     Ok(id) => {
                         relay.evict_idle_connections();
-                        *last_fp.lock().unwrap_or_else(|e| e.into_inner()) = fp;
+                        *last_fp = fp;
                         last_err = None;
                         eprintln!("rvisor-worker-data: reloaded SVID {id}");
                     }
