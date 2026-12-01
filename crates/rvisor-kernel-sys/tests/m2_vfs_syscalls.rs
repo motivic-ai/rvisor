@@ -3717,7 +3717,7 @@ fn procfs_task_comm_libcuda_syscalls() {
 
 #[test]
 fn rlimit_fsize_enforced_for_regular_and_extent_files_and_exempt_for_non_regular() {
-    use rvisor_kernel_abi::signal::SIGXFSZ;
+    use rvisor_kernel_abi::signal::{SI_USER, SIGXFSZ};
     use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_FSIZE};
 
     let set_fsize = |env: &mut Env, limit: u64| {
@@ -3730,12 +3730,15 @@ fn rlimit_fsize_enforced_for_regular_and_extent_files_and_exempt_for_non_regular
     };
     let take_sigxfsz = |env: &mut Env| -> bool {
         let owner = env.owner.as_ref().expect("init owner");
-        let sig = env
-            .tasks
-            .dequeue_deliverable_signal(owner, &env.thread)
-            .map(|d| d.signo);
-        if let Some(s) = sig {
-            assert_eq!(s, SIGXFSZ, "unexpected pending signal {s:?}");
+        let sig = env.tasks.dequeue_deliverable_signal(owner, &env.thread);
+        if let Some(d) = sig {
+            assert_eq!(d.signo, SIGXFSZ, "unexpected pending signal {:?}", d.signo);
+            assert_eq!(d.info.signo, SIGXFSZ);
+            assert_eq!(d.info.code, SI_USER);
+            let si_pid = i32::from_le_bytes(d.info.fields[0..4].try_into().unwrap());
+            let si_uid = u32::from_le_bytes(d.info.fields[4..8].try_into().unwrap());
+            assert_eq!(si_pid, 1, "SIGXFSZ si_pid must match caller tgid");
+            assert_eq!(si_uid, 0, "SIGXFSZ si_uid must match caller uid");
             true
         } else {
             false
@@ -3831,6 +3834,138 @@ fn rlimit_fsize_enforced_for_regular_and_extent_files_and_exempt_for_non_regular
         assert_eq!(env.ok("write", &[fd, big, 200]), 200);
         assert!(!take_sigxfsz(env));
         env.ok("close", &[fd]);
+    });
+}
+
+#[test]
+fn rlimit_as_enforced_for_mmap_map_fixed_and_brk() {
+    use rvisor_kernel_abi::mm::{
+        MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE,
+    };
+    use rvisor_kernel_task::{RLIM_INFINITY, RLIMIT_AS};
+
+    let set_as = |env: &mut Env, limit: u64| {
+        let rlim = env.alloc(16);
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&limit.to_le_bytes());
+        raw[8..16].copy_from_slice(&RLIM_INFINITY.to_le_bytes());
+        env.write(rlim, &raw);
+        env.ok("prlimit64", &[0, RLIMIT_AS as u64, rlim, 0]);
+    };
+
+    each_arch(|env| {
+        let page = env.mm.layout().page_size;
+        let base_vm = env.mm.total_vm(env.as_handle).unwrap();
+        // Allow exactly 4 pages of headroom beyond current total_vm.
+        set_as(env, base_vm + 4 * page);
+
+        // 1. PROT_NONE anonymous mapping exceeding RLIMIT_AS fails with ENOMEM
+        //    (RLIMIT_AS covers PROT_NONE too, unlike RLIMIT_DATA).
+        assert_eq!(
+            env.err(
+                "mmap",
+                &[
+                    0,
+                    8 * page,
+                    PROT_NONE as u64,
+                    (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            ),
+            Errno::ENOMEM
+        );
+
+        // 2. Mapping within the 4-page headroom succeeds.
+        let va = env.ok(
+            "mmap",
+            &[
+                0,
+                4 * page,
+                (PROT_READ | PROT_WRITE) as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
+
+        // 3. Another 1-page mapping now exceeds RLIMIT_AS -> ENOMEM.
+        assert_eq!(
+            env.err(
+                "mmap",
+                &[
+                    0,
+                    page,
+                    PROT_READ as u64,
+                    (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            ),
+            Errno::ENOMEM
+        );
+
+        // 4. MAP_FIXED replacing the exact existing 4-page range has net delta 0 -> succeeds!
+        let replaced = env.ok(
+            "mmap",
+            &[
+                va,
+                4 * page,
+                PROT_READ as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
+        assert_eq!(replaced, va);
+
+        // 5. Unaligned MAP_FIXED still returns EINVAL even when RLIMIT_AS is tight.
+        assert_eq!(
+            env.err(
+                "mmap",
+                &[
+                    va + 1,
+                    8 * page,
+                    PROT_READ as u64,
+                    (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) as u64,
+                    u64::MAX,
+                    0,
+                ],
+            ),
+            Errno::EINVAL
+        );
+
+        // 6. brk growth past RLIMIT_AS leaves the program break unchanged.
+        let cur_brk = env.ok("brk", &[0]);
+        assert_eq!(env.ok("brk", &[cur_brk + 2 * page]), cur_brk);
+
+        // 7. Unmapping frees headroom; raising RLIMIT_AS to RLIM_INFINITY lifts limit.
+        env.ok("munmap", &[va, 4 * page]);
+        let va2 = env.ok(
+            "mmap",
+            &[
+                0,
+                2 * page,
+                PROT_READ as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
+        env.ok("munmap", &[va2, 2 * page]);
+        set_as(env, RLIM_INFINITY);
+        let big = env.ok(
+            "mmap",
+            &[
+                0,
+                16 * page,
+                PROT_NONE as u64,
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+                u64::MAX,
+                0,
+            ],
+        );
+        env.ok("munmap", &[big, 16 * page]);
     });
 }
 
