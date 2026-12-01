@@ -732,6 +732,8 @@ struct DecodedRevState {
     desired_replicas: u32,
     next_replica_slot: u64,
     replicas: Vec<JobId>,
+    #[allow(dead_code)]
+    pending_slots: Vec<u64>,
 }
 
 /// Minimal independent reader for the documented version-1 `RVFN` binary layout to verify
@@ -814,12 +816,18 @@ fn decode_revisions_from_raw(raw: &[u8]) -> BTreeMap<u64, DecodedRevState> {
             let _flags = read_u8(&mut pos);
             replicas.push(JobId { shard, sequence });
         }
+        let pending_count = read_u32(&mut pos) as usize;
+        let mut pending_slots = Vec::with_capacity(pending_count);
+        for _ in 0..pending_count {
+            pending_slots.push(read_u64(&mut pos));
+        }
         out.insert(
             rev_num,
             DecodedRevState {
                 desired_replicas,
                 next_replica_slot,
                 replicas,
+                pending_slots,
             },
         );
     }

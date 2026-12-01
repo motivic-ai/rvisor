@@ -606,14 +606,12 @@ impl ApiServer {
             }
         };
 
+        let start_function_poll = !config.data_addrs.is_empty();
         let functions = if config.data_addrs.is_empty() {
             Arc::new(FunctionPoolStore::default())
         } else {
             let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
-            Arc::new(FunctionPoolStore::with_backing(
-                backing,
-                Some(FUNCTION_STORE_POLL_INTERVAL),
-            ))
+            Arc::new(FunctionPoolStore::with_backing(backing, None))
         };
 
         let state = Arc::new(ApiState {
@@ -653,6 +651,12 @@ impl ApiServer {
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
         });
+
+        if start_function_poll {
+            state
+                .functions
+                .start_poll_loop(Some(Arc::downgrade(&state)), FUNCTION_STORE_POLL_INTERVAL);
+        }
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
             let tls = match config.rpc_tls_pem {

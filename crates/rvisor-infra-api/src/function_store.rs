@@ -15,6 +15,14 @@
 //! stored in this encoding; it is refreshed every few seconds by the autoscaler and is not
 //! needed after an API restart.
 //!
+//! ## Pending-Slot Recovery Bound
+//!
+//! Replica start intents (`pending_slots`) rely on `rvisor-infra-log`'s `RequestId` dedup
+//! table to recover a job id created before a crash or lost compare-and-set. The log retains
+//! each create request id until the create's deadline (`DEFAULT_DEADLINE_OFFSET_MS`). While
+//! any API process runs, the background poll (`FUNCTION_STORE_POLL_INTERVAL`) resolves
+//! pending slots and undelivered stops well within that window.
+//!
 //! ```text
 //! Offset / Field                  Type / Format
 //! ------------------------------------------------------------------------
@@ -39,7 +47,7 @@
 //! target_concurrency              u32 LE  (>= 1)
 //! max_concurrency                 u32 LE  (>= target_concurrency)
 //! min_replicas                    u32 LE  (<= max_replicas)
-//! max_replicas                    u32 LE
+//! max_replicas                    u32 LE  (<= MAX_ENCODED_REPLICAS_PER_REVISION)
 //! buffer_replicas                 u32 LE
 //! scaleup_window_ms               u64 LE  (<= MAX_SCALE_WINDOW_MS)
 //! scaledown_window_ms             u64 LE  (<= MAX_SCALE_WINDOW_MS)
@@ -62,7 +70,11 @@
 //!   for each tracked replica:
 //!     job_id.shard                u16 LE
 //!     job_id.sequence             u64 LE
-//!     flags                       u8      (bit 0 = stopping; bits 1..=7 must be 0)
+//!     flags                       u8      (bit 0 = stopping; bit 1 = terminate_delivered,
+//!                                          only valid when bit 0 is set; bits 2..=7 = 0)
+//!   pending_slot_count            u32 LE  (<= MAX_ENCODED_REPLICAS_PER_REVISION)
+//!   for each pending slot (strictly ascending, each < next_replica_slot):
+//!     slot                        u64 LE
 //! ```
 
 use std::collections::BTreeMap;
@@ -116,7 +128,10 @@ pub(crate) const MAX_ENCODED_REPLICAS_PER_REVISION: usize = 4096;
 pub(crate) const MAX_ENCODED_ENTRY_BYTES: usize = 1024 * 1024;
 
 const REPLICA_FLAG_STOPPING: u8 = 0x01;
+const REPLICA_FLAG_TERMINATE_DELIVERED: u8 = 0x02;
+const REPLICA_FLAGS_KNOWN: u8 = REPLICA_FLAG_STOPPING | REPLICA_FLAG_TERMINATE_DELIVERED;
 const ENCODED_REPLICA_BYTES: usize = 2 + 8 + 1;
+const ENCODED_PENDING_SLOT_BYTES: usize = 8;
 
 /// Format the backing key (`<tenant_id>/<name>`) for one function pool entry.
 pub(crate) fn function_store_key(tenant_id: TenantId, name: &str) -> String {
@@ -276,6 +291,13 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
                 rev.replicas.len()
             )));
         }
+        if rev.pending_slots.len() > MAX_ENCODED_REPLICAS_PER_REVISION {
+            return Err(EntryCodecError(format!(
+                "revision {} pending slot count {} exceeds max {MAX_ENCODED_REPLICAS_PER_REVISION}",
+                rev.meta.revision,
+                rev.pending_slots.len()
+            )));
+        }
         out.extend_from_slice(&rev.meta.revision.to_le_bytes());
         write_opt_str(&mut out, &rev.meta.image, "revision.image")?;
         write_opt_str(&mut out, &rev.meta.spec_digest, "revision.spec_digest")?;
@@ -285,13 +307,41 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         out.extend_from_slice(&rev.next_replica_slot.to_le_bytes());
         out.extend_from_slice(&(rev.replicas.len() as u32).to_le_bytes());
         for rep in &rev.replicas {
+            if rep.terminate_delivered && !rep.stopping {
+                return Err(EntryCodecError(
+                    "tracked replica has `terminate_delivered` without `stopping`".to_owned(),
+                ));
+            }
             out.extend_from_slice(&rep.job_id.shard.to_le_bytes());
             out.extend_from_slice(&rep.job_id.sequence.to_le_bytes());
-            out.push(if rep.stopping {
-                REPLICA_FLAG_STOPPING
-            } else {
-                0
-            });
+            let mut flags = 0u8;
+            if rep.stopping {
+                flags |= REPLICA_FLAG_STOPPING;
+            }
+            if rep.terminate_delivered {
+                flags |= REPLICA_FLAG_TERMINATE_DELIVERED;
+            }
+            out.push(flags);
+        }
+        out.extend_from_slice(&(rev.pending_slots.len() as u32).to_le_bytes());
+        let mut prev_slot: Option<u64> = None;
+        for &slot in &rev.pending_slots {
+            if slot >= rev.next_replica_slot {
+                return Err(EntryCodecError(format!(
+                    "revision {} pending slot {slot} >= next_replica_slot {}",
+                    rev.meta.revision, rev.next_replica_slot
+                )));
+            }
+            if let Some(prev) = prev_slot
+                && slot <= prev
+            {
+                return Err(EntryCodecError(format!(
+                    "revision {} pending slots must be strictly ascending: {slot} after {prev}",
+                    rev.meta.revision
+                )));
+            }
+            prev_slot = Some(slot);
+            out.extend_from_slice(&slot.to_le_bytes());
         }
     }
 
@@ -545,15 +595,57 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
             let shard = r.read_u16()?;
             let sequence = r.read_u64()?;
             let flags = r.read_u8()?;
-            if flags & !REPLICA_FLAG_STOPPING != 0 {
+            if flags & !REPLICA_FLAGS_KNOWN != 0 {
                 return Err(EntryCodecError(format!(
                     "unknown tracked replica flag bits 0x{flags:02x}"
                 )));
             }
+            let stopping = (flags & REPLICA_FLAG_STOPPING) != 0;
+            let terminate_delivered = (flags & REPLICA_FLAG_TERMINATE_DELIVERED) != 0;
+            if terminate_delivered && !stopping {
+                return Err(EntryCodecError(
+                    "tracked replica has `terminate_delivered` flag without `stopping`".to_owned(),
+                ));
+            }
             replicas.push(TrackedReplica {
                 job_id: JobId { shard, sequence },
-                stopping: (flags & REPLICA_FLAG_STOPPING) != 0,
+                stopping,
+                terminate_delivered,
             });
+        }
+        let pending_count = r.read_u32()? as usize;
+        if pending_count > MAX_ENCODED_REPLICAS_PER_REVISION {
+            return Err(EntryCodecError(format!(
+                "revision {rev_num} pending slot count {pending_count} exceeds max {MAX_ENCODED_REPLICAS_PER_REVISION}"
+            )));
+        }
+        let needed_pending_bytes = pending_count
+            .checked_mul(ENCODED_PENDING_SLOT_BYTES)
+            .ok_or_else(|| EntryCodecError("pending slot byte count overflow".to_owned()))?;
+        if needed_pending_bytes > r.remaining() {
+            return Err(EntryCodecError(format!(
+                "truncated pending slot list for revision {rev_num}: need {needed_pending_bytes} bytes, have {}",
+                r.remaining()
+            )));
+        }
+        let mut pending_slots = Vec::with_capacity(pending_count);
+        let mut prev_slot: Option<u64> = None;
+        for _ in 0..pending_count {
+            let slot = r.read_u64()?;
+            if slot >= next_replica_slot {
+                return Err(EntryCodecError(format!(
+                    "revision {rev_num} pending slot {slot} >= next_replica_slot {next_replica_slot}"
+                )));
+            }
+            if let Some(prev) = prev_slot
+                && slot <= prev
+            {
+                return Err(EntryCodecError(format!(
+                    "revision {rev_num} pending slots must be strictly ascending: {slot} after {prev}"
+                )));
+            }
+            prev_slot = Some(slot);
+            pending_slots.push(slot);
         }
         revisions.insert(
             rev_num,
@@ -566,6 +658,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                     created_at_unix_ms: rev_created_at,
                 },
                 replicas,
+                pending_slots,
                 desired_replicas,
                 next_replica_slot,
             },
@@ -1271,6 +1364,7 @@ mod tests {
                         sequence: 10,
                     },
                     stopping: true,
+                    terminate_delivered: true,
                 },
                 TrackedReplica {
                     job_id: JobId {
@@ -1278,8 +1372,10 @@ mod tests {
                         sequence: 99,
                     },
                     stopping: false,
+                    terminate_delivered: false,
                 },
             ],
+            pending_slots: vec![3, 4],
             desired_replicas: 0,
             next_replica_slot: 5,
         };
@@ -1296,10 +1392,12 @@ mod tests {
                     shard: 0,
                     sequence: 1,
                 },
-                stopping: false,
+                stopping: true,
+                terminate_delivered: false,
             }],
+            pending_slots: vec![0],
             desired_replicas: 3,
-            next_replica_slot: 1,
+            next_replica_slot: 2,
         };
         FunctionPoolEntry {
             generation: 7,
@@ -1370,15 +1468,53 @@ mod tests {
             assert!(decode_entry(&v).is_err(), "version {bad_ver} must fail");
         }
 
-        // Unknown replica flag bit (last byte of encoded sample_entry is rev2 replica 0 flags).
-        let mut bad_flag = bytes.clone();
-        *bad_flag.last_mut().unwrap() = 0x02;
-        assert!(decode_entry(&bad_flag).is_err());
+        // Unknown replica flag bit and invalid flag combination (terminate_delivered without stopping).
+        // Trailing bytes of sample_entry: rev2 replica (11 B) + pending_slot_count (4 B) + 1 slot (8 B).
+        let rev2_flags_pos = bytes.len() - (4 + ENCODED_PENDING_SLOT_BYTES) - 1;
+        for bad_flags in [0x02u8, 0x04u8, 0xffu8] {
+            let mut bad_flag = bytes.clone();
+            bad_flag[rev2_flags_pos] = bad_flags;
+            assert!(
+                decode_entry(&bad_flag).is_err(),
+                "flags 0x{bad_flags:02x} must fail"
+            );
+        }
 
         // Oversized string length.
         let mut too_long = sample_entry();
         too_long.current.image = Some("a".repeat(MAX_ENCODED_STRING_LEN + 1));
         assert!(encode_entry(&too_long).is_err());
+
+        // Unsorted, duplicate, or out-of-range pending slots rejected on encode and decode.
+        let mut unsorted_pending = sample_entry();
+        unsorted_pending
+            .revisions
+            .get_mut(&1)
+            .unwrap()
+            .pending_slots = vec![4, 3];
+        assert!(encode_entry(&unsorted_pending).is_err());
+
+        let mut dup_pending = sample_entry();
+        dup_pending.revisions.get_mut(&1).unwrap().pending_slots = vec![3, 3];
+        assert!(encode_entry(&dup_pending).is_err());
+
+        let mut oob_pending = sample_entry();
+        oob_pending.revisions.get_mut(&1).unwrap().pending_slots = vec![5];
+        assert!(encode_entry(&oob_pending).is_err());
+
+        // Forge pending_slot >= next_replica_slot directly in wire bytes.
+        let mut bad_pending_slot = bytes.clone();
+        let last_slot_pos = bad_pending_slot.len() - ENCODED_PENDING_SLOT_BYTES;
+        bad_pending_slot[last_slot_pos..].copy_from_slice(&2u64.to_le_bytes());
+        assert!(decode_entry(&bad_pending_slot).is_err());
+
+        // Forge pending_slot_count exceeding MAX_ENCODED_REPLICAS_PER_REVISION.
+        let mut bad_pending_count = bytes.clone();
+        let pending_count_pos = bad_pending_count.len() - ENCODED_PENDING_SLOT_BYTES - 4;
+        let over_pending = (MAX_ENCODED_REPLICAS_PER_REVISION as u32) + 1;
+        bad_pending_count[pending_count_pos..pending_count_pos + 4]
+            .copy_from_slice(&over_pending.to_le_bytes());
+        assert!(decode_entry(&bad_pending_count).is_err());
 
         // Oversized revision count.
         let mut raw_too_many_revs = Vec::new();
@@ -1402,7 +1538,8 @@ mod tests {
 
         // Forged replica_count exceeding MAX_ENCODED_REPLICAS_PER_REVISION.
         let mut bad_rep_count = encoded.clone();
-        let rep_count_pos = bad_rep_count.len() - ENCODED_REPLICA_BYTES - 4;
+        let rep_count_pos =
+            bad_rep_count.len() - (4 + ENCODED_PENDING_SLOT_BYTES) - ENCODED_REPLICA_BYTES - 4;
         let over_reps = (MAX_ENCODED_REPLICAS_PER_REVISION as u32) + 1;
         bad_rep_count[rep_count_pos..rep_count_pos + 4].copy_from_slice(&over_reps.to_le_bytes());
         assert!(decode_entry(&bad_rep_count).is_err());
