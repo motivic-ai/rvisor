@@ -62,7 +62,7 @@ def publish_offer(sb, candidate):
 def claim(sb):
     # Either side publishes its choice with an atomic symlink. A lost reply can
     # repeat the operation and observe the same decision without launching twice.
-    return sb.exec("sh", "-c", 'test -f /tmp/rvisor-ci-request-shards || exit 1; '
+    return sb.exec("sh", "-c", 'test ! -f "$1/result" && test -f /tmp/rvisor-ci-request-shards || exit 1; '
                    'ln -s restored "$1/gate/owner" 2>/dev/null || :; '
                    'test "$(readlink "$1/gate/owner")" = restored', "sh", STATE).wait() == 0
 

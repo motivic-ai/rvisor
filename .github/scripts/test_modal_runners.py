@@ -44,6 +44,25 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
         sb.terminate.assert_called_once()
 
+    def test_reattachment_retries_the_interrupted_native_result(self):
+        sb = Mock()
+        sb.poll.return_value = None
+        sb.exec.return_value.wait.return_value = 0
+        live = Mock()
+        live.deliver.side_effect = [modal.exception.TimeoutError("lost native result"), None]
+        running = {"status":"in_progress","runner_id":22}
+        api = Mock(side_effect=[running, running, {"status":"completed"}, None])
+        job = {**self.jobs[0], **running}
+        with patch.dict(sys.modules, {"live_shards":live,"shard_bench":Mock()}), \
+             patch.object(runners,"gh",api), patch.object(runners.modal.Sandbox,"from_name",return_value=sb), \
+             patch("time.sleep"):
+            runners.provision("org/repo", Mock(), {"arm64":{"filesystem":"im-fs"}}, job, "arm64",
+                              job["labels"][0], shards=True)
+        self.assertEqual(live.deliver.call_count,2)
+        self.assertEqual(live.deliver.call_args.args[1],"native")
+        live.offer.assert_not_called()
+        live.execute.assert_not_called()
+
     def test_refresh_uses_only_complete_valid_manifests_for_new_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "images.json"

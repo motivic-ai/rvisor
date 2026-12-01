@@ -73,6 +73,9 @@ class LiveShards(unittest.TestCase):
                 self.assertTrue(live.claim(sb))
                 owner=root/"gate/owner"
                 self.assertEqual(owner.readlink(),Path("restored"))
+                (root/"result").write_text("passed\n")
+                self.assertFalse(live.claim(sb))
+                (root/"result").unlink()
                 owner.unlink()
                 owner.symlink_to("native")
                 self.assertFalse(live.claim(sb))

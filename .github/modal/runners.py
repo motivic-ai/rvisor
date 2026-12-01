@@ -129,7 +129,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
     vm_exited = False
     transient = (GitHubUnavailable, modal.exception.ConnectionError, modal.exception.TimeoutError,
                  modal.exception.ServiceError, modal.exception.InternalError)
-    candidate = workflow = worker = future = owned = None
+    candidate = workflow = worker = future = owned = response = None
     try:
         if runner_id is None:
             config = register(repo, name, label)
@@ -171,11 +171,15 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                                 "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
                                 "sh", live_shards.STATE).wait() == 0)
                             if interrupted:
-                                live_shards.deliver(sb, "native", "Shard supervisor restarted during this job", send)
+                                response = ("native", "Shard supervisor restarted during this job")
                             elif proposal := live_shards.offer(repo, job, gh):
                                 candidate, workflow = proposal
                                 if not live_shards.publish_offer(sb, candidate):
                                     candidate = None
+                        except transient as error:
+                            print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
+                            time.sleep(2)
+                            continue
                         except Exception as error:
                             candidate = None
                             print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
@@ -191,21 +195,24 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 if candidate and future is None and live_shards.claim(sb):
                     print(f"Job {job['id']}: sharding public {candidate} on {arch}", flush=True)
                     future = worker.submit(live_shards.execute, repo, app, images, arch, candidate, workflow, owned)
-                if future is not None and future.done():
+                if response is None and future is not None and future.done():
                     try:
                         status, message = "passed", future.result()
                     except modal.exception.NotFoundError as error:
                         status, message = "native", f"Snapshot unavailable: {error}"
                     except Exception as error:
                         status, message = "failed", str(error)
-                    print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
+                    response = status, message
+                if response is not None:
+                    status, message = response
                     live_shards.deliver(sb, status, message, send)
-                    candidate = future = None
+                    print(f"Job {job['id']}: shards {status}: {message[-3000:]}", flush=True)
+                    candidate = future = response = None
             except transient as error:
                 # Both the claim and result write are idempotent when a remote
                 # command completed but the reply was lost. Keep the JIT VM alive.
                 print(f"Job {job['id']}: retrying shard handoff: {error}", flush=True)
-            time.sleep(3 if candidate else 20 if assigned else 2)
+            time.sleep(3 if candidate or response else 20 if assigned else 2)
     finally:
         if worker is not None:
             owned.cancel()
