@@ -68,6 +68,11 @@ jobs:
           if [[ "$expected" == arm64 ]]; then expected=aarch64; fi
           uname -sm
           test "$(uname -m)" = "$expected"
+          if [[ -f "$HOME/rvisor-ci-base" && -d .git ]]; then
+            # Restoring a filesystem can change stat data without changing the source.
+            # Refresh it before checkout's hard reset so Cargo keeps valid mtimes.
+            git -c core.fsmonitor=false -c core.hooksPath=/dev/null update-index -q --really-refresh
+          fi
           echo 'CARGO_BUILD_JOBS=8' >> "$GITHUB_ENV"
           echo 'RVISOR_TEST_THREADS=4' >> "$GITHUB_ENV"
 

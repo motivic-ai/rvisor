@@ -262,6 +262,7 @@ def serve(args, app):
                 and re.fullmatch("[0-9a-f]{40}", template.get("base", ""))):
             raise ValueError("invalid runner snapshot manifest")
     workflow_id = gh(f"repos/{args.repo}/actions/workflows/ci.yml")["id"]
+    memory_arches = {"auto": {"x86_64"}, "memory": set(ARCHES), "filesystem": set()}[args.restore]
     with ThreadPoolExecutor(max_workers=args.max_runners) as pool:
         active = {}
         failures = {}
@@ -297,7 +298,7 @@ def serve(args, app):
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
                 if job["id"] not in active and len(active) < args.max_runners:
-                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, args.memory)
+                    active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches)
             time.sleep(10)
 
 
@@ -305,7 +306,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["prepare", "serve"])
     p.add_argument("--images", required=True, type=Path)
-    p.add_argument("--memory", action="store_true", help="resume warm templates from memory when available")
+    restore = p.add_mutually_exclusive_group()
+    restore.add_argument("--restore", choices=("auto", "memory", "filesystem"), default="auto",
+                         help="auto uses memory for warm x86 and filesystem for Arm")
+    restore.add_argument("--memory", dest="restore", action="store_const", const="memory",
+                         help="use memory on both architectures (alias for --restore memory)")
     p.add_argument("--app", default="rvisor-ci-runners")
     p.add_argument("--repo", default="motivic-ai/rvisor")
     p.add_argument("--run", type=int, help="serve only this CI run and exit when it finishes")
