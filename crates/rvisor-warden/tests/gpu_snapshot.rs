@@ -1818,6 +1818,7 @@ mod linux_x86_64_control_socket_tests {
                 argv: vec!["/gpu_probe".into(), "nvidia-hold".into()],
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 

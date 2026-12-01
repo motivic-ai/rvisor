@@ -191,6 +191,7 @@ impl Stack {
             argv: vec!["spinloop".into()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).expect("store spec");
 

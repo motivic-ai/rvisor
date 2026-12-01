@@ -543,6 +543,7 @@ fn non_rvbs_and_invalid_spec_blobs_fail_closed() {
         argv: vec!["/bin/true".into()],
         env: Vec::new(),
         tty: false,
+        options: Default::default(),
     };
     let (cold_boot_id, _) = shared
         .put_index(&cold_boot.to_envelope().expect("encode cold boot spec"))

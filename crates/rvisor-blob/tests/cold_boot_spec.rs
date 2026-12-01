@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! `ColdBootOptions` (payload version 3): canonical encoding, round trips, fail-closed v1/v2
-//! readers, strict validation, boundary sizes, and truncation safety.
+//! `ColdBootSpec`: the one payload layout, round trips, refused versions, strict validation,
+//! boundary sizes, and truncation safety.
 
 use rvisor_blob::{
-    BlobClass, BlobError, BlobId, BlobStore, COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS,
-    COLD_BOOT_SPEC_VERSION_OPTIONS, ColdBootOptions, ColdBootSpec, IndexEnvelope, IndexKind,
-    MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
-    MemoryStore, VolumeMountSpec, hash_data,
+    BlobClass, BlobError, BlobId, BlobStore, COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec,
+    ENVELOPE_MAGIC, ENVELOPE_VERSION, IndexEnvelope, IndexKind, MAX_SPEC_NET_POLICY_BYTES,
+    MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS, MemoryStore, VolumeMountSpec,
+    hash_data, hash_index,
 };
 
 fn base_spec(tty: bool) -> ColdBootSpec {
@@ -16,6 +16,14 @@ fn base_spec(tty: bool) -> ColdBootSpec {
         argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
         env: vec!["PATH=/usr/bin".into(), "TERM=xterm".into()],
         tty,
+        options: ColdBootOptions::default(),
+    }
+}
+
+fn with(spec: &ColdBootSpec, options: &ColdBootOptions) -> ColdBootSpec {
+    ColdBootSpec {
+        options: options.clone(),
+        ..spec.clone()
     }
 }
 
@@ -48,10 +56,10 @@ fn string_list(out: &mut Vec<u8>, items: &[&str]) {
     }
 }
 
-/// Build a raw version-3 `IndexEnvelope` from explicit `flags` and `(tag, body)` sections.
-fn raw_v3_envelope(flags: u32, sections: &[(u16, &[u8])]) -> IndexEnvelope {
+/// Build a raw `IndexEnvelope` from explicit `flags` and `(tag, body)` sections.
+fn raw_envelope(flags: u32, sections: &[(u16, &[u8])]) -> IndexEnvelope {
     let mut payload = Vec::new();
-    payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION_OPTIONS.to_le_bytes());
+    payload.extend_from_slice(&COLD_BOOT_SPEC_VERSION.to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes());
     string_list(&mut payload, &["/bin/sh"]);
     string_list(&mut payload, &[]);
@@ -78,38 +86,32 @@ fn raw_mounts_body(mounts: &[(u64, u32, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-fn default_options_match_legacy_encoding_and_decode_from_v1_and_v2() {
-    let default_opts = ColdBootOptions::default();
-    assert!(default_opts.is_default());
-
-    for tty in [false, true] {
+fn plain_and_tty_specs_have_the_documented_bytes() {
+    for (tty, flags) in [(false, 0u32), (true, 1)] {
         let spec = base_spec(tty);
-        let legacy_env = spec.to_envelope().unwrap();
-        let with_opts_env = spec.to_envelope_with_options(&default_opts).unwrap();
-        assert_eq!(with_opts_env, legacy_env);
+        assert!(spec.options.is_default());
+        assert!(spec.options.set_names().is_empty());
 
-        let expected_ver = if tty {
-            COLD_BOOT_SPEC_VERSION_FLAGS
-        } else {
-            COLD_BOOT_SPEC_VERSION
-        };
-        assert_eq!(
-            u16::from_le_bytes([with_opts_env.payload[0], with_opts_env.payload[1]]),
-            expected_ver
-        );
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&ENVELOPE_MAGIC);
+        expected.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        expected.extend_from_slice(&(IndexKind::Spec as u16).to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&hash_data(b"image").to_bytes());
+        expected.extend_from_slice(&3u16.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        string_list(&mut expected, &["/bin/sh", "-c", "id"]);
+        string_list(&mut expected, &["PATH=/usr/bin", "TERM=xterm"]);
+        expected.extend_from_slice(&flags.to_le_bytes());
+        expected.extend_from_slice(&0u16.to_le_bytes());
 
-        let legacy_bytes = spec.encode().unwrap();
-        let with_opts_bytes = spec.encode_with_options(&default_opts).unwrap();
-        assert_eq!(with_opts_bytes, legacy_bytes);
+        assert_eq!(spec.encode().unwrap(), expected);
+        assert_eq!(ColdBootSpec::decode(&expected).unwrap(), spec);
 
-        assert_eq!(
-            ColdBootSpec::from_envelope_with_options(&legacy_env).unwrap(),
-            (spec.clone(), default_opts.clone())
-        );
-        assert_eq!(
-            ColdBootSpec::decode_with_options(&legacy_bytes).unwrap(),
-            (spec, default_opts.clone())
-        );
+        let (kind, refs) = IndexEnvelope::parse_refs(&expected).unwrap();
+        assert_eq!(kind, IndexKind::Spec);
+        assert_eq!(refs, vec![spec.image]);
     }
 }
 
@@ -167,49 +169,25 @@ fn round_trip_each_option_alone_and_all_together() {
 
     for (name, opts) in &cases {
         assert!(!opts.is_default(), "case {name}");
+        if *name != "all" {
+            assert_eq!(opts.set_names(), vec![*name]);
+        }
         for tty in [false, true] {
-            let spec = base_spec(tty);
-            let env = spec.to_envelope_with_options(opts).unwrap();
-            assert_eq!(
-                u16::from_le_bytes([env.payload[0], env.payload[1]]),
-                COLD_BOOT_SPEC_VERSION_OPTIONS,
-                "case {name} tty={tty}"
-            );
-
-            let encoded = spec.encode_with_options(opts).unwrap();
+            let spec = with(&base_spec(tty), opts);
+            let encoded = spec.encode().unwrap();
             let (kind, refs) = IndexEnvelope::parse_refs(&encoded).unwrap();
             assert_eq!(kind, IndexKind::Spec);
             assert_eq!(refs, vec![spec.image]);
 
-            let (dec_spec, dec_opts) = ColdBootSpec::decode_with_options(&encoded).unwrap();
-            assert_eq!(dec_spec, spec, "case {name} tty={tty}");
-            assert_eq!(dec_opts, *opts, "case {name} tty={tty}");
-
-            let reencoded = dec_spec.encode_with_options(&dec_opts).unwrap();
-            assert_eq!(reencoded, encoded, "case {name} tty={tty}");
-
-            assert!(
-                matches!(
-                    ColdBootSpec::from_envelope(&env),
-                    Err(BlobError::UnsupportedVersion {
-                        kind: "cold_boot_spec",
-                        version: 3
-                    })
-                ),
-                "from_envelope must fail closed for {name} tty={tty}"
-            );
-            assert!(
-                matches!(
-                    ColdBootSpec::decode(&encoded),
-                    Err(BlobError::UnsupportedVersion {
-                        kind: "cold_boot_spec",
-                        version: 3
-                    })
-                ),
-                "decode must fail closed for {name} tty={tty}"
-            );
+            let decoded = ColdBootSpec::decode(&encoded).unwrap();
+            assert_eq!(decoded, spec, "case {name} tty={tty}");
+            assert_eq!(decoded.encode().unwrap(), encoded, "case {name} tty={tty}");
         }
     }
+    assert_eq!(
+        full_options().set_names(),
+        vec!["cwd", "user", "export_root", "net_policy", "volume_mounts"]
+    );
 }
 
 #[test]
@@ -363,7 +341,7 @@ fn encode_rejects_invalid_options() {
     for (name, opts) in &bad_cases {
         assert!(
             matches!(
-                spec.to_envelope_with_options(opts),
+                with(&spec, opts).to_envelope(),
                 Err(BlobError::InvalidFormat(_))
             ),
             "encode should reject {name}"
@@ -375,10 +353,10 @@ fn encode_rejects_invalid_options() {
 fn decode_rejects_malformed_wire_payloads() {
     // Unknown section tags (0 and 5).
     for tag in [0u16, 5, 99] {
-        let env = raw_v3_envelope(0, &[(tag, b"/ok")]);
+        let env = raw_envelope(0, &[(tag, b"/ok")]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::InvalidFormat(_))
             ),
             "unknown tag {tag}"
@@ -386,25 +364,25 @@ fn decode_rejects_malformed_wire_payloads() {
     }
 
     // Duplicate tag.
-    let dup = raw_v3_envelope(0, &[(1, b"/a"), (1, b"/b")]);
+    let dup = raw_envelope(0, &[(1, b"/a"), (1, b"/b")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&dup),
+        ColdBootSpec::from_envelope(&dup),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Descending tags.
-    let desc = raw_v3_envelope(0, &[(2, b"root"), (1, b"/a")]);
+    let desc = raw_envelope(0, &[(2, b"root"), (1, b"/a")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&desc),
+        ColdBootSpec::from_envelope(&desc),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Zero-length section body for each tag.
     for tag in 1u16..=4 {
-        let env = raw_v3_envelope(0, &[(tag, b"")]);
+        let env = raw_envelope(0, &[(tag, b"")]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::InvalidFormat(_))
             ),
             "zero-length tag {tag}"
@@ -412,18 +390,18 @@ fn decode_rejects_malformed_wire_payloads() {
     }
 
     // volume_mounts section present with count = 0.
-    let empty_mounts = raw_v3_envelope(0, &[(4, &0u16.to_le_bytes())]);
+    let empty_mounts = raw_envelope(0, &[(4, &0u16.to_le_bytes())]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&empty_mounts),
+        ColdBootSpec::from_envelope(&empty_mounts),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Unknown spec flag bits.
     for bad_flags in [1u32 << 2, 0x8000_0000, (1 << 2) | (1 << 1)] {
-        let env = raw_v3_envelope(bad_flags, &[(1, b"/app")]);
+        let env = raw_envelope(bad_flags, &[(1, b"/app")]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::InvalidFormat(_))
             ),
             "bad spec flags {bad_flags:#x}"
@@ -433,84 +411,80 @@ fn decode_rejects_malformed_wire_payloads() {
     // Unknown mount flag bits.
     for bad_mflags in [1u32 << 1, 0x8000_0001] {
         let body = raw_mounts_body(&[(1, bad_mflags, b"/mnt")]);
-        let env = raw_v3_envelope(0, &[(4, &body)]);
+        let env = raw_envelope(0, &[(4, &body)]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::InvalidFormat(_))
             ),
             "bad mount flags {bad_mflags:#x}"
         );
     }
 
-    // Version 3 with export_root clear and zero sections (both tty=false and tty=true).
-    for flags in [0u32, 1] {
-        let env = raw_v3_envelope(flags, &[]);
-        assert!(
-            matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
-                Err(BlobError::InvalidFormat(_))
-            ),
-            "non-canonical v3 with flags={flags:#x}"
-        );
+    // Payload ending before `flags`, and before `section_count`.
+    let no_sections = raw_envelope(0, &[]);
+    for cut in [6, 2] {
+        let mut short = no_sections.clone();
+        short.payload.truncate(short.payload.len() - cut);
+        assert!(matches!(
+            ColdBootSpec::from_envelope(&short),
+            Err(BlobError::BufferTooShort { .. })
+        ));
     }
 
     // Trailing bytes after last section and after export_root-only payload.
-    for mut env in [
-        raw_v3_envelope(0, &[(1, b"/app")]),
-        raw_v3_envelope(1 << 1, &[]),
-    ] {
+    for mut env in [raw_envelope(0, &[(1, b"/app")]), raw_envelope(1 << 1, &[])] {
         env.payload.push(0);
         assert!(matches!(
-            ColdBootSpec::from_envelope_with_options(&env),
+            ColdBootSpec::from_envelope(&env),
             Err(BlobError::InvalidFormat(_))
         ));
     }
 
     // Section length running past the payload (including u32::MAX).
     for bad_len in [10u32, u32::MAX] {
-        let mut env = raw_v3_envelope(0, &[(1, b"/a")]);
+        let mut env = raw_envelope(0, &[(1, b"/a")]);
         let len_at = env.payload.len() - 6;
         env.payload[len_at..len_at + 4].copy_from_slice(&bad_len.to_le_bytes());
         assert!(
-            ColdBootSpec::from_envelope_with_options(&env).is_err(),
+            ColdBootSpec::from_envelope(&env).is_err(),
             "section len past end ({bad_len})"
         );
     }
 
     // Relative cwd on wire.
-    let rel_cwd = raw_v3_envelope(0, &[(1, b"relative")]);
+    let rel_cwd = raw_envelope(0, &[(1, b"relative")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&rel_cwd),
+        ColdBootSpec::from_envelope(&rel_cwd),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // NUL in cwd and user on wire.
-    let nul_cwd = raw_v3_envelope(0, &[(1, b"/a\0b")]);
+    let nul_cwd = raw_envelope(0, &[(1, b"/a\0b")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&nul_cwd),
+        ColdBootSpec::from_envelope(&nul_cwd),
         Err(BlobError::InvalidFormat(_))
     ));
-    let nul_user = raw_v3_envelope(0, &[(2, b"root\0")]);
+    let nul_user = raw_envelope(0, &[(2, b"root\0")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&nul_user),
+        ColdBootSpec::from_envelope(&nul_user),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Oversize cwd, user, and net_policy on wire.
     let big_cwd = format!("/{}", "a".repeat(MAX_SPEC_PATH_BYTES));
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(1, big_cwd.as_bytes())])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(1, big_cwd.as_bytes())])),
         Err(BlobError::InvalidFormat(_))
     ));
     let big_user = vec![b'u'; MAX_SPEC_USER_BYTES + 1];
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(2, &big_user)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(2, &big_user)])),
         Err(BlobError::InvalidFormat(_))
     ));
     let big_policy = vec![0x55; MAX_SPEC_NET_POLICY_BYTES + 1];
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(3, &big_policy)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(3, &big_policy)])),
         Err(BlobError::InvalidFormat(_))
     ));
 
@@ -525,14 +499,14 @@ fn decode_rejects_malformed_wire_payloads() {
         .collect();
     let too_many = raw_mounts_body(&mount_specs);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(4, &too_many)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(4, &too_many)])),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Duplicate mount path on wire.
     let dup_mounts = raw_mounts_body(&[(1, 0, b"/mnt"), (2, 1, b"/mnt")]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(4, &dup_mounts)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(4, &dup_mounts)])),
         Err(BlobError::InvalidFormat(_))
     ));
 
@@ -546,7 +520,7 @@ fn decode_rejects_malformed_wire_payloads() {
         let body = raw_mounts_body(&[(1, 0, bad_path)]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(4, &body)])),
+                ColdBootSpec::from_envelope(&raw_envelope(0, &[(4, &body)])),
                 Err(BlobError::InvalidFormat(_))
             ),
             "bad mount path len={}",
@@ -558,32 +532,32 @@ fn decode_rejects_malformed_wire_payloads() {
     let mut mount_trailing = raw_mounts_body(&[(1, 0, b"/mnt")]);
     mount_trailing.push(0x99);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(4, &mount_trailing)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(4, &mount_trailing)])),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Invalid UTF-8 in cwd, user, and volume mount path.
     let bad_utf8 = [b'/', 0xff, 0xfe];
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(1, &bad_utf8)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(1, &bad_utf8)])),
         Err(BlobError::InvalidFormat(_))
     ));
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(2, &bad_utf8)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(2, &bad_utf8)])),
         Err(BlobError::InvalidFormat(_))
     ));
     let bad_utf8_mount = raw_mounts_body(&[(1, 0, &bad_utf8)]);
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&raw_v3_envelope(0, &[(4, &bad_utf8_mount)])),
+        ColdBootSpec::from_envelope(&raw_envelope(0, &[(4, &bad_utf8_mount)])),
         Err(BlobError::InvalidFormat(_))
     ));
 
     // Huge section_count does not allocate or panic.
-    let mut huge_sections = raw_v3_envelope(1 << 1, &[]);
+    let mut huge_sections = raw_envelope(1 << 1, &[]);
     let at = huge_sections.payload.len() - 2;
     huge_sections.payload[at..].copy_from_slice(&u16::MAX.to_le_bytes());
     assert!(matches!(
-        ColdBootSpec::from_envelope_with_options(&huge_sections),
+        ColdBootSpec::from_envelope(&huge_sections),
         Err(BlobError::BufferTooShort { .. })
     ));
 }
@@ -621,35 +595,33 @@ fn exact_bounds_are_accepted() {
         net_policy: Some(exact_policy),
         volume_mounts: exact_mounts,
     };
-    let spec = base_spec(true);
-    let encoded = spec.encode_with_options(&opts).unwrap();
-    let (dec_spec, dec_opts) = ColdBootSpec::decode_with_options(&encoded).unwrap();
-    assert_eq!(dec_spec, spec);
-    assert_eq!(dec_opts, opts);
-    assert_eq!(dec_spec.encode_with_options(&dec_opts).unwrap(), encoded);
+    let spec = with(&base_spec(true), &opts);
+    let encoded = spec.encode().unwrap();
+    let decoded = ColdBootSpec::decode(&encoded).unwrap();
+    assert_eq!(decoded, spec);
+    assert_eq!(decoded.encode().unwrap(), encoded);
 }
 
 #[test]
 fn every_strict_prefix_is_rejected_without_panicking() {
-    let spec = base_spec(true);
-    let opts = full_options();
-    let encoded = spec.encode_with_options(&opts).unwrap();
+    for spec in [base_spec(false), with(&base_spec(true), &full_options())] {
+        let encoded = spec.encode().unwrap();
+        for len in 0..encoded.len() {
+            assert!(
+                ColdBootSpec::decode(&encoded[..len]).is_err(),
+                "envelope prefix len {len} should fail"
+            );
+        }
 
-    for len in 0..encoded.len() {
-        assert!(
-            ColdBootSpec::decode_with_options(&encoded[..len]).is_err(),
-            "envelope prefix len {len} should fail"
-        );
-    }
-
-    let env = spec.to_envelope_with_options(&opts).unwrap();
-    for len in 0..env.payload.len() {
-        let mut trunc = env.clone();
-        trunc.payload.truncate(len);
-        assert!(
-            ColdBootSpec::from_envelope_with_options(&trunc).is_err(),
-            "payload prefix len {len} should fail"
-        );
+        let env = spec.to_envelope().unwrap();
+        for len in 0..env.payload.len() {
+            let mut trunc = env.clone();
+            trunc.payload.truncate(len);
+            assert!(
+                ColdBootSpec::from_envelope(&trunc).is_err(),
+                "payload prefix len {len} should fail"
+            );
+        }
     }
 }
 
@@ -663,10 +635,10 @@ fn volume_mounts_body_truncation_and_oversize_path_len_are_rejected() {
     // Every strict prefix of a valid 2-mount body wrapped with matching outer section length
     // hits an inner read/slice bound inside `decode_volume_mounts` and returns `BufferTooShort`.
     for k in 1..mounts_body.len() {
-        let env = raw_v3_envelope(0, &[(4, &mounts_body[..k])]);
+        let env = raw_envelope(0, &[(4, &mounts_body[..k])]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::BufferTooShort { .. })
             ),
             "mounts body prefix len {k} should fail with BufferTooShort"
@@ -682,10 +654,10 @@ fn volume_mounts_body_truncation_and_oversize_path_len_are_rejected() {
         body.extend_from_slice(&bad_path_len.to_le_bytes());
         body.extend_from_slice(b"/a");
 
-        let env = raw_v3_envelope(0, &[(4, &body)]);
+        let env = raw_envelope(0, &[(4, &body)]);
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::BufferTooShort { .. })
             ),
             "inner path_len={bad_path_len} running past tag-4 body should fail with BufferTooShort"
@@ -694,94 +666,62 @@ fn volume_mounts_body_truncation_and_oversize_path_len_are_rejected() {
 }
 
 #[test]
-fn opt_in_decoder_rejects_unknown_versions() {
-    for version in [0u16, 4, u16::MAX] {
-        let mut env = raw_v3_envelope(0, &[(1, b"/app")]);
+fn every_other_version_is_refused() {
+    for version in [0u16, 1, 2, 4, u16::MAX] {
+        let mut env = raw_envelope(0, &[(1, b"/app")]);
         env.payload[0..2].copy_from_slice(&version.to_le_bytes());
         assert!(
             matches!(
-                ColdBootSpec::from_envelope_with_options(&env),
+                ColdBootSpec::from_envelope(&env),
                 Err(BlobError::UnsupportedVersion {
                     kind: "cold_boot_spec",
                     version: got,
                 }) if got == version
             ),
-            "from_envelope_with_options must reject version {version}"
+            "from_envelope must refuse version {version}"
         );
         let encoded = env.encode().unwrap();
         assert!(
             matches!(
-                ColdBootSpec::decode_with_options(&encoded),
+                ColdBootSpec::decode(&encoded),
                 Err(BlobError::UnsupportedVersion {
                     kind: "cold_boot_spec",
                     version: got,
                 }) if got == version
             ),
-            "decode_with_options must reject version {version}"
+            "decode must refuse version {version}"
         );
     }
 }
 
 #[test]
-fn store_helpers_round_trip_and_legacy_reader_fails_closed() {
+fn store_helpers_round_trip() {
     let store = MemoryStore::new();
-    let default_opts = ColdBootOptions::default();
-
     for tty in [false, true] {
-        let spec = base_spec(tty);
-        let (legacy_id, _) = store.put_cold_boot_spec(&spec).unwrap();
-        let (with_opts_id, _) = store
-            .put_cold_boot_spec_with_options(&spec, &default_opts)
-            .unwrap();
-        assert_eq!(with_opts_id, legacy_id);
-        assert_eq!(store.get_cold_boot_spec(&with_opts_id).unwrap(), spec);
-        assert_eq!(
-            store
-                .get_cold_boot_spec_with_options(&with_opts_id)
-                .unwrap(),
-            (spec.clone(), default_opts.clone())
-        );
+        let plain = base_spec(tty);
+        let (plain_id, _) = store.put_cold_boot_spec(&plain).unwrap();
+        assert_eq!(plain_id.tag.class(), BlobClass::Index);
+        assert_eq!(plain_id, hash_index(&plain.encode().unwrap()));
+        assert_eq!(store.get_cold_boot_spec(&plain_id).unwrap(), plain);
 
-        let opts = full_options();
-        let (v3_id, _) = store.put_cold_boot_spec_with_options(&spec, &opts).unwrap();
-        assert_eq!(v3_id.tag.class(), BlobClass::Index);
-        assert_ne!(v3_id, legacy_id);
-        assert_eq!(
-            store.get_cold_boot_spec_with_options(&v3_id).unwrap(),
-            (spec, opts)
-        );
-        assert!(
-            matches!(
-                store.get_cold_boot_spec(&v3_id),
-                Err(BlobError::UnsupportedVersion {
-                    kind: "cold_boot_spec",
-                    version: 3,
-                })
-            ),
-            "get_cold_boot_spec must fail closed on v3 spec (tty={tty})"
-        );
+        let full = with(&plain, &full_options());
+        let (full_id, _) = store.put_cold_boot_spec(&full).unwrap();
+        assert_ne!(full_id, plain_id);
+        assert_eq!(store.get_cold_boot_spec(&full_id).unwrap(), full);
     }
 }
 
 #[test]
-fn to_envelope_with_options_rejects_zero_image_ref() {
+fn zero_image_ref_is_rejected() {
     let bad_spec = ColdBootSpec {
         image: BlobId::ZERO,
         argv: vec!["/bin/sh".into()],
         env: vec![],
         tty: false,
+        options: ColdBootOptions::default(),
     };
-    let opts = ColdBootOptions {
-        cwd: Some("/workspace".into()),
-        ..Default::default()
-    };
-    assert!(!opts.is_default());
     assert!(matches!(
-        bad_spec.to_envelope_with_options(&opts),
-        Err(BlobError::InvalidFormat(_))
-    ));
-    assert!(matches!(
-        bad_spec.to_envelope_with_options(&ColdBootOptions::default()),
+        bad_spec.to_envelope(),
         Err(BlobError::InvalidFormat(_))
     ));
 }
@@ -806,14 +746,13 @@ fn sixteen_max_length_mounts_exceeding_64kib_round_trip() {
         volume_mounts: mounts,
         ..Default::default()
     };
-    let spec = base_spec(false);
-    let env = spec.to_envelope_with_options(&opts).unwrap();
+    let spec = with(&base_spec(false), &opts);
+    let env = spec.to_envelope().unwrap();
     // Section 4 body is 2 + 16 * (8 + 4 + 2 + 4096) = 65_762 bytes (> u16::MAX).
     assert!(env.payload.len() > usize::from(u16::MAX));
 
-    let encoded = spec.encode_with_options(&opts).unwrap();
-    let (dec_spec, dec_opts) = ColdBootSpec::decode_with_options(&encoded).unwrap();
-    assert_eq!(dec_spec, spec);
-    assert_eq!(dec_opts, opts);
-    assert_eq!(dec_spec.encode_with_options(&dec_opts).unwrap(), encoded);
+    let encoded = spec.encode().unwrap();
+    let decoded = ColdBootSpec::decode(&encoded).unwrap();
+    assert_eq!(decoded, spec);
+    assert_eq!(decoded.encode().unwrap(), encoded);
 }

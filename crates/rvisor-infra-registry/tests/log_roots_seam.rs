@@ -132,6 +132,7 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
         argv: vec!["/bin/app".into()],
         env: vec!["PATH=/bin".into()],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, _) = store.put_data(b"unreferenced-orphan-blob").unwrap();
@@ -260,6 +261,7 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, orphan_meta) = store.put_data(b"orphan-to-reclaim").unwrap();
@@ -407,6 +409,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-1".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -424,6 +427,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-2".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -690,6 +694,7 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (dummy_spec_id, dummy_spec_meta) = store.put_cold_boot_spec(&dummy_spec).unwrap();
 

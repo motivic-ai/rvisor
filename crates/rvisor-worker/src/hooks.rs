@@ -1866,12 +1866,13 @@ mod tests {
         let rvbs_bytes = rvbs_env.encode().expect("encode rvbs envelope");
         assert!(is_image_build_spec_envelope(&rvbs_bytes));
 
-        // 2. Real encoded ColdBootSpec envelope ([0x01, 0x00, ...]) -> false.
+        // 2. Real encoded ColdBootSpec envelope ([0x03, 0x00, ...]) -> false.
         let cold_spec = ColdBootSpec {
             image: image_id,
             argv: vec!["/bin/sh".into()],
             env: vec!["PATH=/bin".into()],
             tty: false,
+            options: Default::default(),
         };
         let cold_bytes = cold_spec.encode().expect("encode cold boot spec");
         assert!(!is_image_build_spec_envelope(&cold_bytes));
