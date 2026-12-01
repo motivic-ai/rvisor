@@ -9,6 +9,10 @@ pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 
 // Multicast group bitmasks (`include/uapi/linux/rtnetlink.h`).
 pub const RTMGRP_LINK: u32 = 1;
+pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+pub const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+pub const RTMGRP_IPV6_ROUTE: u32 = 0x400;
 
 // Standard netlink control message types.
 pub const NLMSG_NOOP: u16 = 1;
@@ -30,6 +34,12 @@ pub const NLM_F_MATCH: u16 = 0x0200;
 pub const NLM_F_ATOMIC: u16 = 0x0400;
 pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 
+// Netlink NEW/SET modifier flags (same bit positions as GET flags in Linux `netlink.h`).
+pub const NLM_F_REPLACE: u16 = 0x0100;
+pub const NLM_F_EXCL: u16 = 0x0200;
+pub const NLM_F_CREATE: u16 = 0x0400;
+pub const NLM_F_APPEND: u16 = 0x0800;
+
 // Route netlink message types (`include/uapi/linux/rtnetlink.h`).
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
@@ -46,10 +56,28 @@ pub const RTM_DELRULE: u16 = 33;
 pub const RTM_GETRULE: u16 = 34;
 
 // Route message flags (`include/uapi/linux/rtnetlink.h`).
+pub const RTNH_F_ONLINK: u32 = 4;
 pub const RTM_F_CLONED: u32 = 0x200;
+
+// Route types (`include/uapi/linux/rtnetlink.h`).
+pub const RTN_UNSPEC: u8 = 0;
+pub const RTN_UNICAST: u8 = 1;
+pub const RTN_LOCAL: u8 = 2;
+pub const RTN_BROADCAST: u8 = 3;
+pub const RTN_ANYCAST: u8 = 4;
+pub const RTN_MULTICAST: u8 = 5;
+pub const RTN_BLACKHOLE: u8 = 6;
+pub const RTN_UNREACHABLE: u8 = 7;
+pub const RTN_PROHIBIT: u8 = 8;
+pub const RTN_THROW: u8 = 9;
+pub const RTN_NAT: u8 = 10;
+pub const RTN_XRESOLVE: u8 = 11;
+pub const RTN_MAX: u8 = 11;
 
 // FIB rule actions and attributes (`include/uapi/linux/fib_rules.h`).
 pub const FR_ACT_TO_TBL: u8 = 1;
+pub const FRA_DST: u16 = 1;
+pub const FRA_SRC: u16 = 2;
 pub const FRA_PRIORITY: u16 = 6;
 pub const FRA_TABLE: u16 = 15;
 
