@@ -26,7 +26,8 @@ use rvisor_protocol::{
 
 use crate::function_store::{
     FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
-    MAX_FUNCTION_CAS_RETRIES, MemoryFunctionBacking, function_store_key, parse_function_store_key,
+    MAX_FUNCTION_CAS_RETRIES, MemoryFunctionBacking, decode_entry, encode_entry,
+    function_store_key, parse_function_store_key,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
@@ -366,6 +367,21 @@ impl fmt::Debug for FunctionPoolStore {
     }
 }
 
+struct LoadedEntry {
+    entry: FunctionPoolEntry,
+    raw: Vec<u8>,
+}
+
+enum CasEntryError {
+    Unavailable(String),
+    CasMismatch { current: Option<Box<LoadedEntry>> },
+}
+
+fn decode_loaded_entry(raw: Vec<u8>) -> Result<LoadedEntry, String> {
+    let entry = decode_entry(&raw).map_err(|err| format!("corrupt function entry: {err}"))?;
+    Ok(LoadedEntry { entry, raw })
+}
+
 fn sync_cache_from_backing(
     backing: &dyn FunctionStoreBacking,
     cache: &RwLock<FunctionCache>,
@@ -374,9 +390,19 @@ fn sync_cache_from_backing(
     match backing.load_all() {
         Ok(items) => {
             let mut loaded = BTreeMap::new();
-            for (raw_key, entry) in items {
-                if let Some((tid, name)) = parse_function_store_key(&raw_key) {
-                    loaded.insert((tid, name), entry);
+            for (raw_key, raw_bytes) in items {
+                let Some((tid, name)) = parse_function_store_key(&raw_key) else {
+                    continue;
+                };
+                match decode_entry(&raw_bytes) {
+                    Ok(entry) => {
+                        loaded.insert((tid, name), entry);
+                    }
+                    Err(_) => {
+                        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+                        guard.degraded = true;
+                        return false;
+                    }
                 }
             }
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
@@ -716,12 +742,17 @@ impl FunctionPoolStore {
         &self,
         tenant_id: TenantId,
         name: &str,
-    ) -> Result<Option<FunctionPoolEntry>, FunctionPoolError> {
+    ) -> Result<Option<LoadedEntry>, FunctionPoolError> {
         let raw_key = function_store_key(tenant_id, name);
         match self.backing.get(&raw_key) {
-            Ok(opt) => {
-                self.cache_apply_opt(tenant_id, name, opt.as_ref());
-                Ok(opt)
+            Ok(Some(raw)) => {
+                let loaded = decode_loaded_entry(raw).map_err(FunctionPoolError::Unavailable)?;
+                self.cache_apply_opt(tenant_id, name, Some(&loaded.entry));
+                Ok(Some(loaded))
+            }
+            Ok(None) => {
+                self.cache_apply_opt(tenant_id, name, None);
+                Ok(None)
             }
             Err(FunctionBackingError::Unavailable(msg)) => {
                 self.mark_degraded();
@@ -737,22 +768,42 @@ impl FunctionPoolStore {
         &self,
         tenant_id: TenantId,
         name: &str,
-        expected: Option<&FunctionPoolEntry>,
+        expected_raw: Option<&[u8]>,
         new_value: Option<&FunctionPoolEntry>,
-    ) -> Result<(), FunctionBackingError> {
+    ) -> Result<Option<Vec<u8>>, CasEntryError> {
         let raw_key = function_store_key(tenant_id, name);
-        match self.backing.cas(&raw_key, expected, new_value) {
+        let encoded = match new_value {
+            Some(entry) => Some(
+                encode_entry(entry)
+                    .map_err(|err| CasEntryError::Unavailable(format!("encode failed: {err}")))?,
+            ),
+            None => None,
+        };
+        match self.backing.cas(&raw_key, expected_raw, encoded.as_deref()) {
             Ok(()) => {
                 self.cache_apply_opt(tenant_id, name, new_value);
-                Ok(())
+                Ok(encoded)
             }
             Err(FunctionBackingError::CasMismatch { current }) => {
-                self.cache_apply_opt(tenant_id, name, current.as_deref());
-                Err(FunctionBackingError::CasMismatch { current })
+                let decoded = match current {
+                    Some(raw) => Some(decode_loaded_entry(raw).map_err(|msg| {
+                        self.mark_degraded();
+                        CasEntryError::Unavailable(msg)
+                    })?),
+                    None => None,
+                };
+                self.cache_apply_opt(
+                    tenant_id,
+                    name,
+                    decoded.as_ref().map(|loaded| &loaded.entry),
+                );
+                Err(CasEntryError::CasMismatch {
+                    current: decoded.map(Box::new),
+                })
             }
             Err(FunctionBackingError::Unavailable(msg)) => {
                 self.mark_degraded();
-                Err(FunctionBackingError::Unavailable(msg))
+                Err(CasEntryError::Unavailable(msg))
             }
         }
     }
@@ -826,12 +877,12 @@ impl FunctionPoolStore {
 
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
             match self.cas_entry(tenant_id, &name, None, Some(&entry)) {
-                Ok(()) => return Ok(entry),
-                Err(FunctionBackingError::CasMismatch { current: Some(_) }) => {
+                Ok(_) => return Ok(entry),
+                Err(CasEntryError::CasMismatch { current: Some(_) }) => {
                     return Err(FunctionPoolError::AlreadyExists { tenant_id, name });
                 }
-                Err(FunctionBackingError::CasMismatch { current: None }) => continue,
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::CasMismatch { current: None }) => continue,
+                Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
                 }
             }
@@ -932,16 +983,20 @@ impl FunctionPoolStore {
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
         let mut current = self.load_entry_fresh(tenant_id, name)?;
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(existing) = current else {
+            let Some(LoadedEntry {
+                entry: existing,
+                raw: expected_raw,
+            }) = current
+            else {
                 return Err(FunctionPoolError::NotFound);
             };
             let candidate = apply_update_to_entry(&existing, &patch)?;
-            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
-                Ok(()) => return Ok(candidate),
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
+                Ok(_) => return Ok(candidate),
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     current = next.map(|b| *b);
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
                 }
             }
@@ -979,19 +1034,23 @@ impl FunctionPoolStore {
         }
         let mut current = self.load_entry_fresh(tenant_id, name)?;
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(existing) = current else {
+            let Some(LoadedEntry {
+                entry: existing,
+                raw: expected_raw,
+            }) = current
+            else {
                 return Err(FunctionPoolError::NotFound);
             };
             if existing.current.revision == revision {
                 return Ok(existing);
             }
             let candidate = apply_rollback_to_entry(&existing, revision)?;
-            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
-                Ok(()) => return Ok(candidate),
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
+                Ok(_) => return Ok(candidate),
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     current = next.map(|b| *b);
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
                 }
             }
@@ -1015,19 +1074,23 @@ impl FunctionPoolStore {
         }
         let mut current = self.load_entry_fresh(tenant_id, name)?;
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(existing) = current else {
+            let Some(LoadedEntry {
+                entry: existing,
+                raw: expected_raw,
+            }) = current
+            else {
                 return Err(FunctionPoolError::NotFound);
             };
             let candidate = apply_retire_to_entry(&existing, revision)?;
-            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
-                Ok(()) => {
+            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
+                Ok(_) => {
                     self.remove_last_sample(tenant_id, name, revision);
                     return Ok(());
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     current = next.map(|b| *b);
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
                 }
             }
@@ -1045,18 +1108,21 @@ impl FunctionPoolStore {
     fn delete_entry(&self, tenant_id: TenantId, name: &str) -> Result<bool, FunctionPoolError> {
         let mut current = self.load_entry_fresh(tenant_id, name)?;
         for _ in 0..MAX_FUNCTION_CAS_RETRIES {
-            let Some(existing) = current else {
+            let Some(LoadedEntry {
+                raw: expected_raw, ..
+            }) = current
+            else {
                 return Ok(false);
             };
-            match self.cas_entry(tenant_id, name, Some(&existing), None) {
-                Ok(()) => {
+            match self.cas_entry(tenant_id, name, Some(&expected_raw), None) {
+                Ok(_) => {
                     self.remove_all_last_samples(tenant_id, name);
                     return Ok(true);
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     current = next.map(|b| *b);
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return Err(FunctionPoolError::Unavailable(msg));
                 }
             }
@@ -1104,7 +1170,11 @@ impl FunctionPoolStore {
             return;
         };
         for _ in 0..4 {
-            let Some(existing) = current else {
+            let Some(LoadedEntry {
+                entry: existing,
+                raw: expected_raw,
+            }) = current
+            else {
                 return;
             };
             let mut candidate = existing.clone();
@@ -1116,12 +1186,12 @@ impl FunctionPoolStore {
             if rev.replicas.len() == before {
                 return;
             }
-            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
-                Ok(()) => return,
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+            match self.cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate)) {
+                Ok(_) => return,
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     current = next.map(|b| *b);
                 }
-                Err(FunctionBackingError::Unavailable(_)) => return,
+                Err(CasEntryError::Unavailable(_)) => return,
             }
         }
     }
@@ -1545,7 +1615,11 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
     let mut cas_conflicts: usize = 0;
 
     loop {
-        let Some(entry) = current.clone() else {
+        let Some(LoadedEntry {
+            entry,
+            raw: expected_raw,
+        }) = current
+        else {
             cleanup_orphaned_pending_slot(state, pending_created.take());
             return not_found("function pool not found");
         };
@@ -1605,11 +1679,13 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         rev_mut.desired_replicas = clamped_desired;
                     }
                 }
-                match state
-                    .functions
-                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
-                {
-                    Ok(()) => {
+                match state.functions.cas_entry(
+                    tenant_id,
+                    name,
+                    Some(&expected_raw),
+                    Some(&candidate),
+                ) {
+                    Ok(Some(new_raw)) => {
                         pending_created = None;
                         if active_after == clamped_desired {
                             state
@@ -1617,10 +1693,14 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                                 .set_last_sample(tenant_id, name, revision, sample);
                             return scale_ok_response(revision, clamped_desired, &live);
                         }
-                        current = Some(candidate);
+                        current = Some(LoadedEntry {
+                            entry: candidate,
+                            raw: new_raw,
+                        });
                         continue;
                     }
-                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    Ok(None) => unreachable!(),
+                    Err(CasEntryError::CasMismatch { current: next }) => {
                         cas_conflicts += 1;
                         if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                             return store_conflict_response(
@@ -1630,7 +1710,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         current = next.map(|b| *b);
                         continue;
                     }
-                    Err(FunctionBackingError::Unavailable(msg)) => {
+                    Err(CasEntryError::Unavailable(msg)) => {
                         return store_unavailable_response(&msg);
                     }
                 }
@@ -1654,15 +1734,15 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             }
             match state
                 .functions
-                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
             {
-                Ok(()) => {
+                Ok(_) => {
                     state
                         .functions
                         .set_last_sample(tenant_id, name, revision, sample);
                     return scale_ok_response(revision, clamped_desired, &live);
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     cas_conflicts += 1;
                     if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                         return store_conflict_response(
@@ -1672,7 +1752,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     current = next.map(|b| *b);
                     continue;
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return store_unavailable_response(&msg);
                 }
             }
@@ -1685,15 +1765,21 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                 if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
                     rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
                 }
-                match state
-                    .functions
-                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
-                {
-                    Ok(()) => {
-                        current = Some(candidate);
+                match state.functions.cas_entry(
+                    tenant_id,
+                    name,
+                    Some(&expected_raw),
+                    Some(&candidate),
+                ) {
+                    Ok(Some(new_raw)) => {
+                        current = Some(LoadedEntry {
+                            entry: candidate,
+                            raw: new_raw,
+                        });
                         continue;
                     }
-                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    Ok(None) => unreachable!(),
+                    Err(CasEntryError::CasMismatch { current: next }) => {
                         cas_conflicts += 1;
                         if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                             return store_conflict_response(
@@ -1703,7 +1789,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                         current = next.map(|b| *b);
                         continue;
                     }
-                    Err(FunctionBackingError::Unavailable(msg)) => {
+                    Err(CasEntryError::Unavailable(msg)) => {
                         return store_unavailable_response(&msg);
                     }
                 }
@@ -1764,9 +1850,9 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             }
             match state
                 .functions
-                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
             {
-                Ok(()) => {
+                Ok(Some(new_raw)) => {
                     pending_created = None;
                     if active_after == clamped_desired {
                         state
@@ -1774,10 +1860,14 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                             .set_last_sample(tenant_id, name, revision, sample);
                         return scale_ok_response(revision, clamped_desired, &live);
                     }
-                    current = Some(candidate);
+                    current = Some(LoadedEntry {
+                        entry: candidate,
+                        raw: new_raw,
+                    });
                     continue;
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Ok(None) => unreachable!(),
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     cas_conflicts += 1;
                     if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                         return store_conflict_response(
@@ -1787,7 +1877,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     current = next.map(|b| *b);
                     continue;
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return store_unavailable_response(&msg);
                 }
             }
@@ -1795,6 +1885,10 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             // active_count > clamped_desired: stop one non-stopping replica from the back.
             let Some(idx) = live.iter().rposition(|(r, _)| !r.stopping) else {
                 // Defensive: all tracked replicas are already stopping.
+                current = Some(LoadedEntry {
+                    entry,
+                    raw: expected_raw,
+                });
                 continue;
             };
             let job_id = live[idx].0.job_id;
@@ -1839,19 +1933,23 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
             }
             match state
                 .functions
-                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
             {
-                Ok(()) => {
+                Ok(Some(new_raw)) => {
                     if active_after == clamped_desired {
                         state
                             .functions
                             .set_last_sample(tenant_id, name, revision, sample);
                         return scale_ok_response(revision, clamped_desired, &live);
                     }
-                    current = Some(candidate);
+                    current = Some(LoadedEntry {
+                        entry: candidate,
+                        raw: new_raw,
+                    });
                     continue;
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Ok(None) => unreachable!(),
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     cas_conflicts += 1;
                     if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                         return store_conflict_response(
@@ -1861,7 +1959,7 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
                     current = next.map(|b| *b);
                     continue;
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return store_unavailable_response(&msg);
                 }
             }
@@ -2495,7 +2593,11 @@ fn handle_rollback_function(
     let mut cas_conflicts: usize = 0;
 
     loop {
-        let Some(entry) = current.clone() else {
+        let Some(LoadedEntry {
+            entry,
+            raw: expected_raw,
+        }) = current
+        else {
             cleanup_orphaned_pending_slot(state, pending_created.take());
             return not_found("function pool not found");
         };
@@ -2544,19 +2646,25 @@ fn handle_rollback_function(
                         Err(err) => return map_store_error(err),
                     };
                 }
-                match state
-                    .functions
-                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
-                {
-                    Ok(()) => {
+                match state.functions.cas_entry(
+                    tenant_id,
+                    name,
+                    Some(&expected_raw),
+                    Some(&candidate),
+                ) {
+                    Ok(Some(new_raw)) => {
                         pending_created = None;
                         if will_finish {
                             return HttpResponse::json(200, "OK", &entry_to_json(&candidate));
                         }
-                        current = Some(candidate);
+                        current = Some(LoadedEntry {
+                            entry: candidate,
+                            raw: new_raw,
+                        });
                         continue;
                     }
-                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    Ok(None) => unreachable!(),
+                    Err(CasEntryError::CasMismatch { current: next }) => {
                         cas_conflicts += 1;
                         if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                             return store_conflict_response(
@@ -2566,7 +2674,7 @@ fn handle_rollback_function(
                         current = next.map(|b| *b);
                         continue;
                     }
-                    Err(FunctionBackingError::Unavailable(msg)) => {
+                    Err(CasEntryError::Unavailable(msg)) => {
                         return store_unavailable_response(&msg);
                     }
                 }
@@ -2643,19 +2751,25 @@ fn handle_rollback_function(
                         Err(err) => return map_store_error(err),
                     };
                 }
-                match state
-                    .functions
-                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
-                {
-                    Ok(()) => {
+                match state.functions.cas_entry(
+                    tenant_id,
+                    name,
+                    Some(&expected_raw),
+                    Some(&candidate),
+                ) {
+                    Ok(Some(new_raw)) => {
                         pending_created = None;
                         if will_finish {
                             return HttpResponse::json(200, "OK", &entry_to_json(&candidate));
                         }
-                        current = Some(candidate);
+                        current = Some(LoadedEntry {
+                            entry: candidate,
+                            raw: new_raw,
+                        });
                         continue;
                     }
-                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    Ok(None) => unreachable!(),
+                    Err(CasEntryError::CasMismatch { current: next }) => {
                         cas_conflicts += 1;
                         if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                             return store_conflict_response(
@@ -2665,7 +2779,7 @@ fn handle_rollback_function(
                         current = next.map(|b| *b);
                         continue;
                     }
-                    Err(FunctionBackingError::Unavailable(msg)) => {
+                    Err(CasEntryError::Unavailable(msg)) => {
                         return store_unavailable_response(&msg);
                     }
                 }
@@ -2687,10 +2801,10 @@ fn handle_rollback_function(
         };
         match state
             .functions
-            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
         {
-            Ok(()) => return HttpResponse::json(200, "OK", &entry_to_json(&candidate)),
-            Err(FunctionBackingError::CasMismatch { current: next }) => {
+            Ok(_) => return HttpResponse::json(200, "OK", &entry_to_json(&candidate)),
+            Err(CasEntryError::CasMismatch { current: next }) => {
                 cas_conflicts += 1;
                 if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                     return store_conflict_response(
@@ -2699,7 +2813,7 @@ fn handle_rollback_function(
                 }
                 current = next.map(|b| *b);
             }
-            Err(FunctionBackingError::Unavailable(msg)) => {
+            Err(CasEntryError::Unavailable(msg)) => {
                 return store_unavailable_response(&msg);
             }
         }
@@ -2738,7 +2852,11 @@ fn handle_retire_revision(
     let mut cas_conflicts: usize = 0;
 
     loop {
-        let Some(entry) = current.clone() else {
+        let Some(LoadedEntry {
+            entry,
+            raw: expected_raw,
+        }) = current
+        else {
             return not_found("function pool not found");
         };
         if entry.current.revision == revision {
@@ -2792,9 +2910,9 @@ fn handle_retire_revision(
             };
             match state
                 .functions
-                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
             {
-                Ok(()) => {
+                Ok(_) => {
                     state
                         .functions
                         .remove_last_sample(tenant_id, name, revision);
@@ -2804,7 +2922,7 @@ fn handle_retire_revision(
                     obj.insert("revision".into(), JsonValue::from(revision));
                     return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     cas_conflicts += 1;
                     if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                         return store_conflict_response(
@@ -2814,7 +2932,7 @@ fn handle_retire_revision(
                     current = next.map(|b| *b);
                     continue;
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return store_unavailable_response(&msg);
                 }
             }
@@ -2826,16 +2944,24 @@ fn handle_retire_revision(
             apply_handled_replicas(&mut rev_mut.replicas, &handled_by_us);
         }
         if candidate == entry {
+            current = Some(LoadedEntry {
+                entry,
+                raw: expected_raw,
+            });
             continue;
         }
         match state
             .functions
-            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
         {
-            Ok(()) => {
-                current = Some(candidate);
+            Ok(Some(new_raw)) => {
+                current = Some(LoadedEntry {
+                    entry: candidate,
+                    raw: new_raw,
+                });
             }
-            Err(FunctionBackingError::CasMismatch { current: next }) => {
+            Ok(None) => unreachable!(),
+            Err(CasEntryError::CasMismatch { current: next }) => {
                 cas_conflicts += 1;
                 if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                     return store_conflict_response(
@@ -2844,7 +2970,7 @@ fn handle_retire_revision(
                 }
                 current = next.map(|b| *b);
             }
-            Err(FunctionBackingError::Unavailable(msg)) => {
+            Err(CasEntryError::Unavailable(msg)) => {
                 return store_unavailable_response(&msg);
             }
         }
@@ -2888,7 +3014,11 @@ fn handle_delete_function(
     let mut cas_conflicts: usize = 0;
 
     loop {
-        let Some(entry) = current.clone() else {
+        let Some(LoadedEntry {
+            entry,
+            raw: expected_raw,
+        }) = current
+        else {
             return not_found("function pool not found");
         };
 
@@ -2936,16 +3066,16 @@ fn handle_delete_function(
         if all_handled {
             match state
                 .functions
-                .cas_entry(tenant_id, name, Some(&entry), None)
+                .cas_entry(tenant_id, name, Some(&expected_raw), None)
             {
-                Ok(()) => {
+                Ok(_) => {
                     state.functions.remove_all_last_samples(tenant_id, name);
                     let mut obj = JsonObject::new();
                     obj.insert("deleted".into(), JsonValue::from(true));
                     obj.insert("name".into(), JsonValue::from(name));
                     return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
                 }
-                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                Err(CasEntryError::CasMismatch { current: next }) => {
                     cas_conflicts += 1;
                     if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                         return store_conflict_response(
@@ -2955,7 +3085,7 @@ fn handle_delete_function(
                     current = next.map(|b| *b);
                     continue;
                 }
-                Err(FunctionBackingError::Unavailable(msg)) => {
+                Err(CasEntryError::Unavailable(msg)) => {
                     return store_unavailable_response(&msg);
                 }
             }
@@ -2967,16 +3097,24 @@ fn handle_delete_function(
             apply_handled_replicas(&mut rev_mut.replicas, &handled_by_us);
         }
         if candidate == entry {
+            current = Some(LoadedEntry {
+                entry,
+                raw: expected_raw,
+            });
             continue;
         }
         match state
             .functions
-            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            .cas_entry(tenant_id, name, Some(&expected_raw), Some(&candidate))
         {
-            Ok(()) => {
-                current = Some(candidate);
+            Ok(Some(new_raw)) => {
+                current = Some(LoadedEntry {
+                    entry: candidate,
+                    raw: new_raw,
+                });
             }
-            Err(FunctionBackingError::CasMismatch { current: next }) => {
+            Ok(None) => unreachable!(),
+            Err(CasEntryError::CasMismatch { current: next }) => {
                 cas_conflicts += 1;
                 if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
                     return store_conflict_response(
@@ -2985,7 +3123,7 @@ fn handle_delete_function(
                 }
                 current = next.map(|b| *b);
             }
-            Err(FunctionBackingError::Unavailable(msg)) => {
+            Err(CasEntryError::Unavailable(msg)) => {
                 return store_unavailable_response(&msg);
             }
         }
