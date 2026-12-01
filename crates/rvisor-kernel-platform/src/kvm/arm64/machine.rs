@@ -17,8 +17,8 @@ use super::super::vm::{Kvm, RamSlots, RunPage};
 use super::uapi::{
     KVM_ARM_PREFERRED_TARGET, KVM_ARM_VCPU_INIT, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
     KVM_CAP_ARM_INJECT_EXT_DABT, KVM_CAP_ARM_NISV_TO_USER, KVM_CAP_ARM_PSCI_0_2,
-    KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD,
-    KVM_CAP_MAX_VCPUS, KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD, KVM_CAP_MAX_VCPUS,
+    KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
     KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_TYPE_ARM_VGIC_V3,
     KVM_GET_ONE_REG, KVM_REG_ARM64_CORE_PC, KVM_REG_ARM64_CORE_X0, KVM_REG_ARM64_SYSREG_MPIDR_EL1,
     KVM_SET_ONE_REG, KVM_SET_VCPU_EVENTS, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
@@ -248,11 +248,8 @@ impl MachineArch for Arm64 {
 
         let vm = kvm.create_vm(c_long::from(vm_cfg.ipa_bits))?;
         let dirty_ring_bytes = vm.enable_dirty_ring().ok_or(PlatformError::Unsupported)?;
-        if vm.check_extension(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP) <= 0 {
-            return Err(PlatformError::Unsupported);
-        }
         // Kernels before the upstream fix treat a ring-only memslot as untracked in stage-2 faults.
-        vm.enable_cap(KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP as u32, [0; 4])?;
+        vm.enable_dirty_ring_with_bitmap()?;
         vm.enable_cap(KVM_CAP_ARM_NISV_TO_USER as u32, [0; 4])?;
         ensure_kick_signal_handler()?;
 
@@ -414,6 +411,8 @@ mod tests {
     use crate::host::{BackingRegistry, LinuxHost};
 
     use super::super::super::guest_ram::GuestRam;
+    use super::super::super::machine::{DirtyPage, dirty_page_bytes};
+    use super::super::uapi::KVM_GET_DEVICE_ATTR;
     use super::*;
 
     const TEST_RAM_GPA: u64 = 0x4000_0000;
@@ -423,6 +422,32 @@ mod tests {
         gic_dist_addr: 0x0800_0000,
         gic_redist_addr: 0x080a_0000,
     };
+
+    // ITS UAPI and GITS_BASER constants (kept test-only: product code has no ITS).
+    const KVM_DEV_TYPE_ARM_VGIC_ITS: u32 = 8;
+    const KVM_VGIC_ITS_ADDR_TYPE: u64 = 4;
+    const KVM_DEV_ARM_VGIC_GRP_ITS_REGS: u32 = 8;
+    const KVM_DEV_ARM_ITS_SAVE_TABLES: u64 = 1;
+    const TEST_ITS_ADDR: u64 = 0x0810_0000;
+    const GITS_BASER_COLL_OFFSET: u64 = 0x0108;
+    const GITS_BASER_VALID: u64 = 1u64 << 63;
+    const GITS_BASER_TYPE_SHIFT: u32 = 56;
+    const GITS_BASER_TYPE_MASK: u64 = 0x7 << GITS_BASER_TYPE_SHIFT;
+    const GITS_BASER_TYPE_COLLECTION: u64 = 4;
+    const GITS_BASER_PHYS_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+    fn get_device_attr_u64(fd: RawFd, group: u32, attr: u64) -> Result<u64, PlatformError> {
+        let mut value = 0u64;
+        let dev_attr = KvmDeviceAttr {
+            flags: 0,
+            group,
+            attr,
+            addr: (&raw mut value) as usize as u64,
+        };
+        kvm_ioctl(fd, KVM_GET_DEVICE_ATTR, (&raw const dev_attr) as c_long)
+            .map_err(errno_to_platform_error)?;
+        Ok(value)
+    }
 
     fn try_kvm_machine() -> Option<(Kvm, Machine<Arm64>)> {
         let kvm = match Kvm::open() {
@@ -520,6 +545,190 @@ mod tests {
         );
         assert_eq!(weak.strong_count(), 0);
 
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn backup_bitmap_collects_its_save_tables_write() {
+        let Some((_kvm, machine)) = try_kvm_machine() else {
+            return;
+        };
+
+        let mut create_its = KvmCreateDevice {
+            dev_type: KVM_DEV_TYPE_ARM_VGIC_ITS,
+            fd: 0,
+            flags: 0,
+        };
+        let its_fd = match kvm_ioctl(
+            machine.vm.as_raw_fd(),
+            KVM_CREATE_DEVICE,
+            (&raw mut create_its) as c_long,
+        ) {
+            Ok(_) => {
+                let raw = RawFd::try_from(create_its.fd).expect("valid ITS device fd");
+                // SAFETY: `KVM_CREATE_DEVICE` succeeded and returned a fresh owned device fd.
+                unsafe { OwnedFd::from_raw_fd(raw) }
+            }
+            Err(ENODEV) => {
+                eprintln!(
+                    "skipping arm64 ITS backup-bitmap test: KVM_DEV_TYPE_ARM_VGIC_ITS not available"
+                );
+                return;
+            }
+            Err(err) => {
+                panic!("KVM_CREATE_DEVICE(KVM_DEV_TYPE_ARM_VGIC_ITS) failed with errno {err}");
+            }
+        };
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let table_offset: u64 = 64 * 1024;
+        let ram_len: usize = 2 * 64 * 1024;
+        let region = host.alloc_backing(ram_len).expect("alloc_backing");
+        let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
+
+        let sentinel = [0xa5u8; 16];
+        ram.write(table_offset, &sentinel)
+            .expect("seed sentinel bytes");
+        machine
+            .vm
+            .set_ram(0, TEST_RAM_GPA, &ram, false)
+            .expect("set_ram");
+
+        let its_addr = TEST_ITS_ADDR;
+        set_device_attr(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_ADDR,
+            KVM_VGIC_ITS_ADDR_TYPE,
+            (&raw const its_addr) as usize as u64,
+        )
+        .expect("set ITS base address");
+        set_device_attr(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_CTRL,
+            KVM_DEV_ARM_VGIC_CTRL_INIT,
+            0,
+        )
+        .expect("init ITS");
+
+        let baser_before = get_device_attr_u64(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_ITS_REGS,
+            GITS_BASER_COLL_OFFSET,
+        )
+        .expect("read GITS_BASER1");
+        assert_eq!(
+            (baser_before & GITS_BASER_TYPE_MASK) >> GITS_BASER_TYPE_SHIFT,
+            GITS_BASER_TYPE_COLLECTION,
+            "GITS_BASER1 must be the collection table register"
+        );
+        assert_eq!(baser_before & GITS_BASER_VALID, 0);
+
+        let table_gpa = TEST_RAM_GPA + table_offset;
+        // 64 KiB-aligned GPA below 2^48 sits directly in bits [47:16] with Size = 0 (1 x 64 KiB page).
+        let baser_new =
+            (baser_before & !GITS_BASER_PHYS_MASK & !0xff) | GITS_BASER_VALID | table_gpa;
+        set_device_attr(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_ITS_REGS,
+            GITS_BASER_COLL_OFFSET,
+            (&raw const baser_new) as usize as u64,
+        )
+        .expect("write GITS_BASER1");
+        let baser_after = get_device_attr_u64(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_ITS_REGS,
+            GITS_BASER_COLL_OFFSET,
+        )
+        .expect("read back GITS_BASER1");
+        assert_ne!(baser_after & GITS_BASER_VALID, 0);
+        assert_eq!(baser_after & GITS_BASER_PHYS_MASK, table_gpa);
+
+        machine
+            .start_dirty_tracking()
+            .expect("start_dirty_tracking");
+
+        let mut dirty = Vec::new();
+        machine.take_dirty(&mut dirty).expect("initial take_dirty");
+        assert!(
+            dirty.is_empty(),
+            "expected clean state before ITS save, got {dirty:?}"
+        );
+
+        set_device_attr(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_CTRL,
+            KVM_DEV_ARM_ITS_SAVE_TABLES,
+            0,
+        )
+        .expect("KVM_DEV_ARM_ITS_SAVE_TABLES");
+
+        let mut after_bytes = [0u8; 16];
+        ram.read(table_offset, &mut after_bytes)
+            .expect("read collection table entry");
+        assert_eq!(
+            &after_bytes[..8],
+            &[0u8; 8],
+            "ITS save must overwrite the first 8-byte CTE with the terminating zero entry"
+        );
+        assert_eq!(
+            &after_bytes[8..],
+            &sentinel[8..],
+            "bytes past the 8-byte terminating CTE must remain untouched"
+        );
+
+        let expected_page = table_offset / dirty_page_bytes();
+        machine
+            .take_dirty(&mut dirty)
+            .expect("take_dirty after ITS save");
+        assert_eq!(
+            dirty,
+            vec![DirtyPage {
+                slot: 0,
+                page: expected_page,
+            }],
+            "backup bitmap must report exactly the page written by KVM_DEV_ARM_ITS_SAVE_TABLES"
+        );
+        eprintln!(
+            "backup_bitmap_collects_its_save_tables_write: table_gpa={table_gpa:#x}, reported={dirty:?}, page_bytes={}",
+            dirty_page_bytes()
+        );
+
+        dirty.clear();
+        machine
+            .take_dirty(&mut dirty)
+            .expect("second take_dirty after ITS save");
+        assert!(
+            dirty.is_empty(),
+            "second take_dirty must be empty after KVM_GET_DIRTY_LOG cleared the bitmap, got {dirty:?}"
+        );
+
+        // Verify a stop/start cycle drops any uncollected bitmap bits rather than carrying them over.
+        set_device_attr(
+            its_fd.as_raw_fd(),
+            KVM_DEV_ARM_VGIC_GRP_CTRL,
+            KVM_DEV_ARM_ITS_SAVE_TABLES,
+            0,
+        )
+        .expect("second KVM_DEV_ARM_ITS_SAVE_TABLES");
+        machine.stop_dirty_tracking().expect("stop_dirty_tracking");
+        machine
+            .start_dirty_tracking()
+            .expect("restart start_dirty_tracking");
+        machine
+            .take_dirty(&mut dirty)
+            .expect("take_dirty after restart");
+        assert!(
+            dirty.is_empty(),
+            "restart must not report bitmap bits dirtied before stop_dirty_tracking, got {dirty:?}"
+        );
+        machine
+            .stop_dirty_tracking()
+            .expect("final stop_dirty_tracking");
+
+        drop(its_fd);
+        drop(machine);
+        drop(ram);
         host.release_region(region.id).expect("release_region");
     }
 }

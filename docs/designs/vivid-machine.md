@@ -103,6 +103,7 @@ No reference to guest memory is ever handed out.
 
 - KVM wants the dirty ring enabled before the first vCPU exists, so `build` enables it; it cannot be switched on later on the `Machine`. The ring size is not visible to the guest, so it is not part of the configuration `restore` compares: `build` takes it beside the configuration, in a shape settled in that pull request.
 - KVM records only what the guest writes. What a device writes through `GuestRam` (a block read, console input) is recorded by `GuestRam` itself, and the machine's dirty set is the union of the two. The host's tracking of a shared backing region reports which pages exist, not which were written since a point, so it cannot stand in.
+- On arm64, `build` also enables `KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP`, and `take_dirty` drains each tracked writable slot's backup bitmap via `KVM_GET_DIRTY_LOG` after resetting the dirty rings. Kernel writes to guest RAM outside vCPU context (such as vGIC/ITS table saves) land only in that backup bitmap, so the last `take_dirty` must run after `flush_to_guest_ram` (`kvm-api.rst` §8.29).
 
 A full snapshot needs neither.
 
