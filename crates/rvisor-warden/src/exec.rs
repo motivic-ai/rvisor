@@ -70,7 +70,11 @@ impl GuestExecutor {
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         // Acquire the teardown gate before registering a thread. Sleeping in a
         // host lock must never strand an online thread across a quiescent barrier.
-        let active = self.teardown.read().unwrap_or_else(|e| e.into_inner());
+        let active = match self.teardown.try_read() {
+            Ok(active) => active,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(Errno::EBUSY),
+        };
         if !*active {
             return Err(Errno::ESRCH);
         }

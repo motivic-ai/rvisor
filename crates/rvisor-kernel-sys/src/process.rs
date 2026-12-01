@@ -379,6 +379,11 @@ impl Kernel {
         }
     }
 
+    /// A cancelled command can still have children handling their pending SIGKILL.
+    pub fn has_supervised_commands(&self) -> bool {
+        self.has_supervised.load(Ordering::Acquire)
+    }
+
     /// Observe the final exit of a supervisor-launched thread group. Its parent
     /// can call wait4 concurrently, so capture the status at its point of publication.
     pub fn watch_supervised_exit(
