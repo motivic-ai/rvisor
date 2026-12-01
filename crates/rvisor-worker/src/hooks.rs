@@ -136,6 +136,7 @@ fn extract_validated_spec_id(item: &SpawnItem) -> Result<Option<BlobId>, Refusal
     let spec_id = match item.source {
         SpawnSource::ColdBoot { spec } | SpawnSource::Bare { spec } => spec,
         SpawnSource::Manifest { spec, .. } => spec,
+        SpawnSource::ImageBuild { .. } => return Ok(None),
     };
     if spec_id.is_zero() {
         return Ok(None);

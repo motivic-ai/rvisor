@@ -199,6 +199,7 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
             WorkerMessage::ExitReport(ExitReport {
                 lease_term: LeaseTerm(5),
                 record: exit_record(),
+                result: BlobId::ZERO,
             }),
         ),
         (
