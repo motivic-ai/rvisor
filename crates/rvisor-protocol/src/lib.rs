@@ -79,8 +79,10 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// the console requests and replies (tags 19 to 22, [`ConsoleAttachRequest`]), and
 /// [`WardenControlMessage::ConsoleResize`] (tag 114, sent over a worker-to-warden control session
 /// only once both ends negotiated version >= 3 via `Hello`/`HelloAck`), and changes no other
-/// layout. `tenant_id` and the console messages joined version 3 before any release; a build
-/// from between #327 and them does not interoperate at version 3 with a build that has them.
+/// layout. Version 3 also adds [`SpawnSource::ImageBuild`] (source tag 3 of a spawn item) and
+/// the optional trailing 33-byte `ExitReport::result` blob (omitted when zero). `tenant_id` and
+/// the console messages joined version 3 before any release; a build from between #327 and them
+/// does not interoperate at version 3 with a build that has them.
 ///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it
@@ -102,6 +104,12 @@ pub const DEFAULT_FRAME_VERSION: u16 = PROTOCOL_VERSION - 1;
 
 /// First version whose `SpawnBatch` may carry [`SpawnSource::Bare`].
 pub const SPAWN_BARE_PROTOCOL_VERSION: u16 = 3;
+
+/// First version whose `SpawnBatch` may carry [`SpawnSource::ImageBuild`].
+pub const SPAWN_IMAGE_BUILD_PROTOCOL_VERSION: u16 = 3;
+
+/// First version whose `ExitReport` may carry a result blob.
+pub const EXIT_RESULT_PROTOCOL_VERSION: u16 = 3;
 
 /// First version whose `SpawnItem` carries `tenant_id` (a `u64` after `deadline_unix_ms`).
 pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
