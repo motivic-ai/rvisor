@@ -26,6 +26,7 @@ pub mod gpu_broker;
 pub mod hooks;
 pub mod image_build;
 pub mod imds;
+pub mod job_series;
 pub mod journal;
 pub mod live_upgrade;
 pub mod mtls;
@@ -77,6 +78,10 @@ pub use image_build::{
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,
     ImdsPollOutcome, RebalanceNotice, ReclaimNotice,
+};
+pub use job_series::{
+    AttemptSeries, JobSeriesStore, SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_MAX_POINTS,
+    SERIES_POINT_INTERVAL, SeriesClock, SeriesColumns, SeriesRead,
 };
 #[cfg(unix)]
 pub use live_upgrade::{

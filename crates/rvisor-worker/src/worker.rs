@@ -31,7 +31,9 @@ use rvisor_protocol::{
 };
 
 use crate::bare;
-use crate::cgroup::{CgroupPolicy, CgroupV2Hook, detect_delegated_cgroup_root};
+use crate::cgroup::{
+    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, detect_delegated_cgroup_root,
+};
 use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
@@ -46,6 +48,7 @@ use crate::hooks::{
     SnapshotCommittedHook, SpecValidatorHook, TlsSignerHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
+use crate::job_series::{JobSeriesStore, SeriesRead};
 use crate::journal::{
     ActiveSandboxRecord, CompletedOutcome, CompletedRequestRecord, ExitOutboxRecord, JournalData,
     JournalStore, TombstoneRecord, now_unix_ms,
@@ -800,6 +803,8 @@ pub struct WorkerShared {
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
     snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
+    cgroup_hook: Option<Arc<CgroupV2Hook>>,
+    job_series: JobSeriesStore,
     job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
     gpu_broker: Option<Arc<GpuBrokerManager>>,
     hooks: WorkerHooks,
@@ -856,7 +861,52 @@ impl WorkerShared {
         for hook in &self.job_lifecycle_hooks {
             hook.after_spawn(ctx)?;
         }
+        if ctx.runtime == JobRuntime::Bare {
+            self.job_series
+                .register_bare(ctx.job_id, ctx.attempt, ctx.epoch);
+        } else {
+            self.job_series
+                .register_live(ctx.job_id, ctx.attempt, ctx.epoch);
+        }
         Ok(())
+    }
+
+    /// Read the bounded CPU and memory series for `(job_id, attempt)` within
+    /// `[t0_unix_ms, t1_unix_ms]`.
+    pub fn read_job_series(
+        &self,
+        job_id: JobId,
+        attempt: Attempt,
+        t0_unix_ms: u64,
+        t1_unix_ms: u64,
+    ) -> SeriesRead {
+        self.job_series
+            .read(job_id, attempt, t0_unix_ms, t1_unix_ms)
+    }
+
+    /// Access the worker's per-attempt CPU and memory series store.
+    pub fn job_series(&self) -> &JobSeriesStore {
+        &self.job_series
+    }
+
+    fn finish_job_series(
+        &self,
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        runtime: JobRuntime,
+    ) {
+        if runtime == JobRuntime::Bare {
+            self.job_series.finish_bare(job_id, attempt, epoch);
+            return;
+        }
+        let final_sample = self
+            .cgroup_hook
+            .as_ref()
+            .and_then(|hook| hook.sample_telemetry(job_id, attempt.0, epoch, false))
+            .and_then(Result::ok);
+        self.job_series
+            .finish_attempt(job_id, attempt, epoch, final_sample.as_ref());
     }
 
     pub(crate) fn run_on_exit_committed_hooks(
@@ -1059,6 +1109,8 @@ impl WorkerShared {
             snapshot_backend,
             spec_validator: None,
             snapshot_committed_hook: None,
+            cgroup_hook: None,
+            job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
@@ -1466,8 +1518,24 @@ impl WorkerShared {
         }
     }
 
-    fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
+    fn build_telemetry_snapshot_and_targets(
+        &self,
+        now: Instant,
+        sample_targets: &mut Vec<(JobId, Attempt, PlacementEpoch)>,
+    ) -> rvisor_protocol::TelemetryBatch {
+        sample_targets.clear();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cgroup_hook.is_some() {
+            for entry in state.sandboxes.values() {
+                if entry.record.runtime != JobRuntime::Bare {
+                    sample_targets.push((
+                        entry.record.job_id,
+                        entry.record.attempt,
+                        entry.record.epoch,
+                    ));
+                }
+            }
+        }
         build_telemetry_batch(&TelemetrySnapshotInput {
             worker_id: state.worker_id,
             lease_term: state.lease_term,
@@ -1487,6 +1555,31 @@ impl WorkerShared {
             watermarks: &state.watermarks,
             now,
         })
+    }
+
+    fn sample_job_series_round(
+        &self,
+        targets: &[(JobId, Attempt, PlacementEpoch)],
+        samples_buf: &mut Vec<(JobId, Attempt, CgroupTelemetrySample)>,
+    ) {
+        let Some(ref cgroup_hook) = self.cgroup_hook else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        samples_buf.clear();
+        for &(job_id, attempt, epoch) in targets {
+            match cgroup_hook.sample_telemetry(job_id, attempt.0, epoch, true) {
+                Some(Ok(sample)) => samples_buf.push((job_id, attempt, sample)),
+                Some(Err(_)) => {
+                    samples_buf.push((job_id, attempt, CgroupTelemetrySample::default()));
+                }
+                None => {}
+            }
+        }
+        let now_ms = self.job_series.now_unix_ms();
+        self.job_series.record_samples_batch(samples_buf, now_ms);
     }
 
     /// Atomically transition a starting sandbox to `RequestOutcome::Running`
@@ -1541,12 +1634,14 @@ impl WorkerShared {
                 message: message.clone(),
             },
         });
-        let console = {
+        let (console, runtime) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut console = None;
+            let mut runtime = JobRuntime::Rvisor;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
                 state.release(entry.record.limits);
                 console = entry.console;
+                runtime = entry.record.runtime;
                 entry.record.deadline_unix_ms
             } else {
                 deadline_unix_ms
@@ -1591,7 +1686,7 @@ impl WorkerShared {
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
-            console
+            (console, runtime)
         };
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
         // Before the failure report reaches the control plane, mirroring `record_sandbox_exit`.
@@ -1603,6 +1698,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
+        self.finish_job_series(job_id, attempt, epoch, runtime);
         self.run_on_exit_committed_hooks(job_id, attempt.0, epoch);
     }
 
@@ -1644,11 +1740,11 @@ impl WorkerShared {
         // Before the exit reaches the outbox, so no exit report precedes the unregistration.
         self.detach_net(record.job_id);
         let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
-        let persisted = {
+        let (persisted, runtime) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
-            let (tenant_id, is_image_build) =
+            let (tenant_id, is_image_build, runtime) =
                 if let Some(entry) = state.sandboxes.remove(&record.job_id) {
                     state.release(entry.record.limits);
                     if entry.record.deadline_unix_ms > now_ms {
@@ -1665,9 +1761,13 @@ impl WorkerShared {
                             .request_index
                             .remove(&(entry.record.request_id, entry.record.attempt));
                     }
-                    (entry.tenant_id, entry.record.is_image_build)
+                    (
+                        entry.tenant_id,
+                        entry.record.is_image_build,
+                        entry.record.runtime,
+                    )
                 } else {
-                    (0, false)
+                    (0, false, JobRuntime::Rvisor)
                 };
             let result = resolve_exit_result(is_image_build, &mut record, exit_journal_path);
             state.exposure.unregister_job(record.job_id);
@@ -1681,7 +1781,7 @@ impl WorkerShared {
                 ExitOutboxRecord { record, result },
             );
             state.outbox_revision = state.outbox_revision.wrapping_add(1);
-            self.persist_locked(&state)
+            (self.persist_locked(&state), runtime)
         };
         self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
 
@@ -1695,6 +1795,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(record.job_id, gpu_reason);
+        self.finish_job_series(record.job_id, record.attempt, record.epoch, runtime);
         self.run_on_exit_committed_hooks(record.job_id, record.attempt.0, record.epoch);
 
         match persisted {
@@ -1796,14 +1897,18 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         .map(PeerKey::read)
         .transpose()?;
     let mut job_lifecycle_hooks = std::mem::take(&mut config.job_lifecycle_hooks);
+    let mut cgroup_hook: Option<Arc<CgroupV2Hook>> = None;
     if let Some(ref cgroup_root) = config.cgroup_root {
-        let cgroup_hook = CgroupV2Hook::open(cgroup_root, CgroupPolicy::default())?;
+        let hook = Arc::new(CgroupV2Hook::open(cgroup_root, CgroupPolicy::default())?);
         // Install cgroup v2 first so `after_spawn` applies limits before downstream
         // hooks run, and `on_exit_committed` tears down the cgroup last (LIFO).
-        job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+        job_lifecycle_hooks.insert(0, Arc::clone(&hook) as Arc<dyn JobLifecycleHook>);
+        cgroup_hook = Some(hook);
     } else if let Some(detected_root) = detect_delegated_cgroup_root() {
-        if let Ok(cgroup_hook) = CgroupV2Hook::open(&detected_root, CgroupPolicy::default()) {
-            job_lifecycle_hooks.insert(0, Arc::new(cgroup_hook));
+        if let Ok(hook) = CgroupV2Hook::open(&detected_root, CgroupPolicy::default()) {
+            let hook = Arc::new(hook);
+            job_lifecycle_hooks.insert(0, Arc::clone(&hook) as Arc<dyn JobLifecycleHook>);
+            cgroup_hook = Some(hook);
         } else {
             eprintln!(
                 "rvisor-worker: cgroup v2 limits disabled (detected subtree `{}` is unusable)",
@@ -2348,6 +2453,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
         snapshot_committed_hook,
+        job_series: JobSeriesStore::new(cgroup_hook.is_some()),
+        cgroup_hook,
         job_lifecycle_hooks,
         gpu_broker,
         hooks,
@@ -4313,6 +4420,8 @@ fn execute_snapshot_fenced(
 fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
     let interval = (shared.telemetry_interval_ms > 0)
         .then(|| Duration::from_millis(u64::from(shared.telemetry_interval_ms)));
+    let mut sample_targets: Vec<(JobId, Attempt, PlacementEpoch)> = Vec::new();
+    let mut samples_buf: Vec<(JobId, Attempt, CgroupTelemetrySample)> = Vec::new();
 
     loop {
         let should_send = {
@@ -4359,7 +4468,9 @@ fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
             continue;
         }
 
-        let batch = shared.build_telemetry_snapshot(Instant::now());
+        let batch =
+            shared.build_telemetry_snapshot_and_targets(Instant::now(), &mut sample_targets);
+        shared.sample_job_series_round(&sample_targets, &mut samples_buf);
         let corr = shared.next_correlation_id();
         if cp_writer
             .send(&WorkerMessage::TelemetryBatch(batch), corr)
@@ -5094,6 +5205,8 @@ mod tests {
             snapshot_backend: backend,
             spec_validator: None,
             snapshot_committed_hook,
+            cgroup_hook: None,
+            job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
@@ -6370,5 +6483,280 @@ mod tests {
         let resolved = resolve_exit_result(true, &mut rec, &exit_journal);
         assert_eq!(resolved, BlobId::ZERO);
         assert_eq!(rec.reason, ExitReason::Killed);
+    }
+
+    #[test]
+    fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
+        use crate::job_series::{
+            SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SeriesColumns, SeriesRead,
+        };
+
+        let tmp = TestTempDir::new("rvisor-unit-telemetry-series");
+        let cg_root = tmp.0.join("cg-root");
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::write(cg_root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.procs"), "").unwrap();
+
+        let cg_hook = Arc::new(
+            CgroupV2Hook::open(
+                &cg_root,
+                CgroupPolicy {
+                    kill_drain_timeout: Duration::from_millis(5),
+                    ..CgroupPolicy::default()
+                },
+            )
+            .expect("open fake cgroup root"),
+        );
+
+        let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let clock_ref = Arc::clone(&clock_ms);
+        let series_store = JobSeriesStore::with_config(
+            true,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+
+        let job_id = JobId::new(3, 77);
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(2);
+        let bare_job_id = JobId::new(3, 78);
+
+        let mut shared_inner = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        // Drive ticks deterministically via `request_immediate_telemetry` (no sleeps).
+        shared_inner.telemetry_interval_ms = 0;
+        shared_inner.cgroup_hook = Some(Arc::clone(&cg_hook));
+        shared_inner.job_series = series_store;
+        shared_inner.job_lifecycle_hooks = vec![Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>];
+        let shared = Arc::new(shared_inner);
+
+        let (sock_path, exit_journal_path) = shared.sandbox_paths(job_id, attempt, epoch);
+        let (bare_sock, bare_exit) = shared.sandbox_paths(bare_job_id, attempt, epoch);
+        let control = Arc::new(SandboxControl::new());
+        let bare_control = Arc::new(SandboxControl::new());
+
+        shared.register_live_sandbox(
+            ActiveSandboxRecord {
+                job_id,
+                request_id: [0x11; 16],
+                attempt,
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 1000,
+                    memory_mib: 128,
+                },
+                deadline_unix_ms: u64::MAX,
+                control_socket_path: sock_path.clone(),
+                exit_journal_path: exit_journal_path.clone(),
+                runtime: JobRuntime::Rvisor,
+                is_image_build: false,
+            },
+            Arc::clone(&control),
+            PreemptionOutcome::Move,
+            0,
+            false,
+            true,
+        );
+        shared.register_live_sandbox(
+            ActiveSandboxRecord {
+                job_id: bare_job_id,
+                request_id: [0x22; 16],
+                attempt,
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 500,
+                    memory_mib: 64,
+                },
+                deadline_unix_ms: u64::MAX,
+                control_socket_path: bare_sock,
+                exit_journal_path: bare_exit,
+                runtime: JobRuntime::Bare,
+                is_image_build: false,
+            },
+            bare_control,
+            PreemptionOutcome::Terminate,
+            0,
+            false,
+            false,
+        );
+
+        shared
+            .run_after_spawn_hooks(&JobSpawnContext {
+                job_id,
+                tenant_id: 1,
+                attempt,
+                epoch,
+                pid: 4242,
+                uid: 1000,
+                cpu_millis: 1000,
+                memory_mib: 128,
+                runtime: JobRuntime::Rvisor,
+                is_prestarted_pool: false,
+            })
+            .expect("after_spawn rvisor");
+        shared
+            .run_after_spawn_hooks(&JobSpawnContext {
+                job_id: bare_job_id,
+                tenant_id: 1,
+                attempt,
+                epoch,
+                pid: 4243,
+                uid: 1000,
+                cpu_millis: 500,
+                memory_mib: 64,
+                runtime: JobRuntime::Bare,
+                is_prestarted_pool: false,
+            })
+            .expect("after_spawn bare");
+
+        let job_cg_dir = cg_hook
+            .guest_cgroup_path(job_id, attempt.0, epoch)
+            .expect("tracked job cgroup dir");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut cp_server, _) = listener.accept().unwrap();
+        cp_server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cp_writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+
+        let loop_shared = Arc::clone(&shared);
+        let loop_writer = Arc::clone(&cp_writer);
+        let tel_thread = thread::spawn(move || run_telemetry_loop(loop_shared, loop_writer));
+
+        let mut tick = |delta_ms: u64, cpu_usec: u64, mem_bytes: u64, peak_bytes: Option<u64>| {
+            clock_ms.fetch_add(delta_ms, Ordering::AcqRel);
+            fs::write(
+                job_cg_dir.join("cpu.stat"),
+                format!("usage_usec {cpu_usec}\nuser_usec {cpu_usec}\nsystem_usec 0\n"),
+            )
+            .unwrap();
+            fs::write(job_cg_dir.join("memory.current"), format!("{mem_bytes}\n")).unwrap();
+            if let Some(peak) = peak_bytes {
+                fs::write(job_cg_dir.join("memory.peak"), format!("{peak}\n")).unwrap();
+            } else {
+                let _ = fs::remove_file(job_cg_dir.join("memory.peak"));
+            }
+            shared.request_immediate_telemetry();
+            let (_, msg) = read_worker_frame(&mut cp_server)
+                .expect("read telemetry frame")
+                .expect("expected TelemetryBatch");
+            assert!(matches!(msg, WorkerMessage::TelemetryBatch(_)));
+        };
+
+        // 10 ticks of 1 s -> emits first 10 s point; peak spikes at sec=4 via memory.peak.
+        for sec in 1..=10u64 {
+            let peak = if sec == 4 {
+                Some(96 * 1024 * 1024)
+            } else {
+                Some(48 * 1024 * 1024)
+            };
+            tick(1_000, sec * 250_000, 32 * 1024 * 1024, peak);
+        }
+
+        // Next 10 ticks without memory.peak -> peak falls back to max memory.current (80 MiB at sec=15).
+        for sec in 11..=20u64 {
+            let mem = if sec == 15 {
+                80 * 1024 * 1024
+            } else {
+                40 * 1024 * 1024
+            };
+            tick(1_000, sec * 250_000, mem, None);
+        }
+
+        let t0 = 1_700_000_000_000u64;
+        assert_eq!(
+            shared.read_job_series(job_id, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 20_000],
+                    cpu_usec_total: vec![2_500_000, 5_000_000],
+                    memory_bytes: vec![32 * 1024 * 1024, 40 * 1024 * 1024],
+                    memory_peak_bytes: vec![96 * 1024 * 1024, 80 * 1024 * 1024],
+                },
+            }
+        );
+        assert_eq!(
+            shared.read_job_series(bare_job_id, attempt, 0, u64::MAX),
+            SeriesRead::RuntimeHasNoCgroup
+        );
+
+        // Shut down the telemetry loop cleanly before exiting the job.
+        {
+            let mut wake = shared
+                .telemetry_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wake.shutdown = true;
+        }
+        shared.telemetry_cv.notify_all();
+        tel_thread.join().unwrap();
+
+        // Advance clock by 4 s, write final cgroup readings, and exit the job.
+        clock_ms.fetch_add(4_000, Ordering::AcqRel);
+        fs::write(
+            job_cg_dir.join("cpu.stat"),
+            "usage_usec 5800000\nuser_usec 5800000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            job_cg_dir.join("memory.current"),
+            format!("{}\n", 44 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            job_cg_dir.join("memory.peak"),
+            format!("{}\n", 64 * 1024 * 1024u64),
+        )
+        .unwrap();
+
+        shared.record_sandbox_exit(
+            &control,
+            ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch,
+                attempt,
+                exit_code: 0,
+                exited_at_unix_ms: t0 + 24_000,
+            },
+            &sock_path,
+            &exit_journal_path,
+        );
+
+        // Cgroup teardown ran after the final sample was taken.
+        assert_eq!(
+            fs::read_to_string(job_cg_dir.join("cgroup.kill")).unwrap(),
+            "1\n"
+        );
+        // Series remains readable after exit and includes the final point.
+        assert_eq!(
+            shared.read_job_series(job_id, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 20_000, t0 + 24_000],
+                    cpu_usec_total: vec![2_500_000, 5_000_000, 5_800_000],
+                    memory_bytes: vec![32 * 1024 * 1024, 40 * 1024 * 1024, 44 * 1024 * 1024],
+                    memory_peak_bytes: vec![96 * 1024 * 1024, 80 * 1024 * 1024, 64 * 1024 * 1024],
+                },
+            }
+        );
     }
 }
