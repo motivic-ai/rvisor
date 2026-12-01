@@ -15,6 +15,7 @@ pub mod gc;
 pub mod snapshot;
 pub mod types;
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -182,6 +183,8 @@ pub struct UnixTable {
     pub(crate) abstract_ns: Mutex<BTreeMap<Vec<u8>, EndpointId>>,
     pub(crate) path_ns: Mutex<BTreeMap<Vec<u8>, PathBinding>>,
     pub(crate) path_hook: Option<Arc<dyn UnixPathHook>>,
+    /// Next 20-bit candidate for Linux `unix_autobind` (`\0xxxxx`, 5 lowercase hex digits).
+    pub(crate) autobind_next: AtomicU32,
 }
 
 impl Default for UnixTable {
@@ -201,6 +204,7 @@ impl UnixTable {
             abstract_ns: Mutex::new(BTreeMap::new()),
             path_ns: Mutex::new(BTreeMap::new()),
             path_hook: None,
+            autobind_next: AtomicU32::new(1),
         }
     }
 
@@ -496,20 +500,21 @@ impl UnixTable {
         let mut worklist = vec![initial];
 
         while let Some(item) = worklist.pop() {
-            match item.local_addr {
+            let closed_addr = item.local_addr;
+            match &closed_addr {
                 UnixAddr::Abstract(name) => {
                     let mut ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
-                    if ns.get(&name) == Some(&item.id) {
-                        ns.remove(&name);
+                    if ns.get(name) == Some(&item.id) {
+                        ns.remove(name);
                     }
                 }
                 UnixAddr::Pathname(path) => {
                     if let Some(hook) = &self.path_hook {
-                        hook.unbind_path(&path, item.id);
+                        hook.unbind_path(path, item.id);
                     } else {
                         let mut ns = self.path_ns.lock().expect("path_ns poisoned");
-                        if ns.get(&path).map(|(id, _)| *id) == Some(item.id) {
-                            ns.remove(&path);
+                        if ns.get(path).map(|(id, _)| *id) == Some(item.id) {
+                            ns.remove(path);
                         }
                     }
                 }
@@ -524,11 +529,19 @@ impl UnixTable {
                     && let Some(peer_ep) = &mut p_guard.endpoint
                     && peer_ep.connected_peer() == Some(item.id)
                 {
+                    if !closed_addr.is_unbound() {
+                        for msg in &mut peer_ep.recv_queue {
+                            if msg.sender_addr.is_unbound() {
+                                msg.sender_addr = closed_addr.clone();
+                            }
+                        }
+                    }
                     peer_ep.peer_closed = true;
                     peer_ep.peer_shut_wr = true;
                     let mut wake = Readiness::IN | Readiness::HUP | Readiness::RDHUP;
                     if item.had_unread_data {
                         peer_ep.peer_reset = true;
+                        peer_ep.options.last_error = net_errno::ECONNRESET.0;
                         wake |= Readiness::ERR;
                     }
                     deferred.push_wake(peer_id.wait_token(), wake);
@@ -536,7 +549,10 @@ impl UnixTable {
             }
 
             for child_id in item.accept_queue {
-                if let Some(next) = self.dec_inflight_and_maybe_extract(child_id) {
+                if let Some(mut next) = self.dec_inflight_and_maybe_extract(child_id) {
+                    // Linux `unix_release_sock`: closing a listener with unaccepted
+                    // connections resets each pending client with `ECONNRESET`.
+                    next.had_unread_data = true;
                     worklist.push(next);
                 }
             }
@@ -586,7 +602,31 @@ impl UnixTable {
         let arc = self.slot_arc(id.index)?;
 
         match addr {
-            UnixAddr::Unbound => Err(Errno::EINVAL),
+            UnixAddr::Unbound => {
+                // Linux `unix_autobind`: `bind(fd, &sa_family_only, sizeof(sa_family_t))`
+                // assigns a free 5-lowercase-hex-digit abstract namespace name (`\0xxxxx`).
+                // Strict lock order: abstract_ns -> Slot(id).
+                let mut ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
+                let mut guard = arc.lock().expect("slot lock poisoned");
+                let ep = guard.live_mut(id)?;
+                if !ep.local_addr.is_unbound() {
+                    return Ok(());
+                }
+                const AUTOBIND_SPACE: u32 = 0x10_0000; // 5 hex digits (0x00000..=0xfffff)
+                let start = self.autobind_next.fetch_add(1, Ordering::Relaxed) & 0x000f_ffff;
+                for offset in 0..AUTOBIND_SPACE {
+                    let candidate = start.wrapping_add(offset) & 0x000f_ffff;
+                    let name = format!("{candidate:05x}").into_bytes();
+                    if let std::collections::btree_map::Entry::Vacant(slot) = ns.entry(name) {
+                        self.autobind_next
+                            .store(candidate.wrapping_add(1) & 0x000f_ffff, Ordering::Relaxed);
+                        ep.local_addr = UnixAddr::Abstract(slot.key().clone());
+                        slot.insert(id);
+                        return Ok(());
+                    }
+                }
+                Err(Errno::ENOSPC)
+            }
             UnixAddr::Abstract(name) => {
                 if name.is_empty() || name.len() > types::UNIX_PATH_MAX - 1 {
                     return Err(Errno::EINVAL);
@@ -814,6 +854,15 @@ impl UnixTable {
         let server_id = self.resolve_addr(target_addr)?;
         let server_arc = self.slot_arc(server_id.index)?;
 
+        let is_abstract = matches!(target_addr, UnixAddr::Abstract(_));
+        let wrong_type_err = if is_abstract {
+            // Linux `unix_find_socket_byname` matches abstract sockets by (name, sk_type),
+            // so a type mismatch appears as not-found (`ECONNREFUSED`).
+            net_errno::ECONNREFUSED
+        } else {
+            net_errno::EPROTOTYPE
+        };
+
         if client_type == UnixSockType::Dgram {
             // Lock (client, server) in strictly ascending index order; self-connect locks ONCE!
             let mut pair =
@@ -822,7 +871,7 @@ impl UnixTable {
                 (same_slot, None) => {
                     let ep = same_slot.live_mut(client_id)?;
                     if ep.sock_type != UnixSockType::Dgram {
-                        return Err(net_errno::EPROTOTYPE);
+                        return Err(wrong_type_err);
                     }
                     ep.state = UnixConnState::Connected { peer: client_id };
                     ep.peer_creds = Some(ep.creator_creds);
@@ -832,7 +881,7 @@ impl UnixTable {
                         .live_ref(server_id)
                         .map_err(|_| net_errno::ECONNREFUSED)?;
                     if server_ep.sock_type != UnixSockType::Dgram {
-                        return Err(net_errno::EPROTOTYPE);
+                        return Err(wrong_type_err);
                     }
                     let server_creds = server_ep.creator_creds;
                     let client_ep = client_slot.live_mut(client_id)?;
@@ -890,7 +939,7 @@ impl UnixTable {
                     .live_ref(server_id)
                     .map_err(|_| net_errno::ECONNREFUSED)?;
                 if server_ep.sock_type != client_ep.sock_type {
-                    return Err(net_errno::EPROTOTYPE);
+                    return Err(wrong_type_err);
                 }
                 match &server_ep.state {
                     UnixConnState::Listening {
@@ -980,6 +1029,9 @@ impl UnixTable {
         let accepted_id = {
             let mut guard = listener_arc.lock().expect("slot lock poisoned");
             let ep = guard.live_mut(listener_id)?;
+            if !ep.sock_type.is_connection_oriented() {
+                return Err(net_errno::EOPNOTSUPP);
+            }
             match &mut ep.state {
                 UnixConnState::Listening { accept_queue, .. } => {
                     accept_queue.pop_front().ok_or(Errno::EAGAIN)?
@@ -1082,17 +1134,12 @@ impl UnixTable {
                     (ep.sock_type, Some(peer), ep.local_addr.clone())
                 }
                 UnixSockType::SeqPacket => {
-                    // Linux `unix_seqpacket_sendmsg` ignores any destination address on
-                    // a connected `SOCK_SEQPACKET` socket.
+                    // Linux `unix_seqpacket_sendmsg` requires `TCP_ESTABLISHED` (`ENOTCONN`
+                    // regardless of whether `dest_addr` was provided) and ignores any
+                    // destination address once connected.
                     let peer = match ep.state {
                         UnixConnState::Connected { peer } => peer,
-                        _ => {
-                            return if dest_addr.is_some() {
-                                Err(net_errno::EOPNOTSUPP)
-                            } else {
-                                Err(net_errno::ENOTCONN)
-                            };
-                        }
+                        _ => return Err(net_errno::ENOTCONN),
                     };
                     (ep.sock_type, Some(peer), ep.local_addr.clone())
                 }
@@ -1121,31 +1168,43 @@ impl UnixTable {
             }
         })?;
 
+        // Linux `unix_stream_sendmsg`: a 0-length send on `SOCK_STREAM` never allocates
+        // an skb, so any attached `SCM_RIGHTS` FDs are discarded after validating peer state.
+        let discard_zero_stream = sender_type == UnixSockType::Stream && data.is_empty();
+        let wrong_type_err = if matches!(dest_addr, Some(UnixAddr::Abstract(_))) {
+            net_errno::ECONNREFUSED
+        } else {
+            net_errno::EPROTOTYPE
+        };
+
         // Phase 2: Pre-increment `inflight_refs` for any Unix sockets inside `SCM_RIGHTS`
         // (one slot at a time so we never nest arbitrary rights locks with sender/target).
         let mut incremented_rights: Vec<EndpointId> = Vec::new();
-        for fd in &control.rights {
-            if let Some(r_ep) = fd.unix_endpoint {
-                let res = (|| -> Result<(), Errno> {
-                    let r_arc = self.slot_arc(r_ep.index)?;
-                    let mut r_guard = r_arc.lock().expect("right slot lock poisoned");
-                    let ep = r_guard.live_mut(r_ep)?;
-                    ep.refs.inflight_refs = ep
-                        .refs
-                        .inflight_refs
-                        .checked_add(1)
-                        .ok_or(net_errno::ETOOMANYREFS)?;
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    self.rollback_inflight_increments(&incremented_rights, deferred);
-                    return Err(e);
+        if !discard_zero_stream {
+            for fd in &control.rights {
+                if let Some(r_ep) = fd.unix_endpoint {
+                    let res = (|| -> Result<(), Errno> {
+                        let r_arc = self.slot_arc(r_ep.index)?;
+                        let mut r_guard = r_arc.lock().expect("right slot lock poisoned");
+                        let ep = r_guard.live_mut(r_ep)?;
+                        ep.refs.inflight_refs = ep
+                            .refs
+                            .inflight_refs
+                            .checked_add(1)
+                            .ok_or(net_errno::ETOOMANYREFS)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        self.rollback_inflight_increments(&incremented_rights, deferred);
+                        return Err(e);
+                    }
+                    incremented_rights.push(r_ep);
                 }
-                incremented_rights.push(r_ep);
             }
         }
 
         // Phase 3: Lock (sender, target) in strictly ascending index order (self-send locks ONCE).
+        let mut discarded_rights: Vec<crate::abi::FdHandle> = Vec::new();
         let send_result: Result<usize, Errno> = {
             let mut pair =
                 Self::lock_pair(sender_id.index, &sender_arc, target_id.index, &target_arc);
@@ -1155,7 +1214,10 @@ impl UnixTable {
                     if ep.shut_wr || ep.shut_rd {
                         Err(Errno::EPIPE)
                     } else if ep.sock_type != sender_type {
-                        Err(net_errno::EPROTOTYPE)
+                        Err(wrong_type_err)
+                    } else if discard_zero_stream {
+                        discarded_rights = control.rights;
+                        Ok(0)
                     } else {
                         let sender_passcred = ep.options.passcred;
                         let sender_sndbuf = ep.options.sndbuf as usize;
@@ -1222,9 +1284,12 @@ impl UnixTable {
                                 Err(e) => Err(e),
                                 Ok(t_ep) => {
                                     if t_ep.sock_type != sender_type {
-                                        Err(net_errno::EPROTOTYPE)
+                                        Err(wrong_type_err)
                                     } else if t_ep.shut_rd {
                                         Err(Errno::EPIPE)
+                                    } else if discard_zero_stream {
+                                        discarded_rights = control.rights;
+                                        Ok(0)
                                     } else {
                                         enqueue_into_target(
                                             t_ep,
@@ -1248,7 +1313,15 @@ impl UnixTable {
 
         match send_result {
             Ok(n) => {
-                deferred.push_wake(target_id.wait_token(), Readiness::IN);
+                if discard_zero_stream {
+                    for fd in discarded_rights {
+                        if fd.unix_endpoint.is_none() {
+                            deferred.push_release_fd(fd);
+                        }
+                    }
+                } else {
+                    deferred.push_wake(target_id.wait_token(), Readiness::IN);
+                }
                 Ok(n)
             }
             Err(e) => {
@@ -1297,8 +1370,9 @@ impl UnixTable {
         let mut peeked_unix: Vec<EndpointId> = Vec::new();
         let mut dropped_unix: Vec<EndpointId> = Vec::new();
         let mut wake_peer: Option<EndpointId> = None;
+        let mut lookup_peer_addr: Option<EndpointId> = None;
 
-        let output: RecvOutput = {
+        let mut output: RecvOutput = {
             let mut guard = arc.lock().expect("slot lock poisoned");
             let ep = guard.live_mut(ep_id)?;
 
@@ -1314,6 +1388,9 @@ impl UnixTable {
                     if ep.peer_reset {
                         if !peek {
                             ep.peer_reset = false;
+                            if ep.options.last_error == net_errno::ECONNRESET.0 {
+                                ep.options.last_error = 0;
+                            }
                         }
                         return Err(net_errno::ECONNRESET);
                     }
@@ -1417,17 +1494,21 @@ impl UnixTable {
                         {
                             break;
                         }
+                        let mut had_rights = false;
                         if !saw_first {
                             saw_first = true;
                             first_creds = msg.creds;
                             src_addr = msg.sender_addr.clone();
-                            if msg.rights.len() > limit.max_rights {
-                                out_flags |= MsgFlags::CTRUNC;
-                            }
-                            for &fd in msg.rights.iter().take(limit.max_rights) {
-                                rights.push(fd);
-                                if let Some(u) = fd.unix_endpoint {
-                                    peeked_unix.push(u);
+                            if !msg.rights.is_empty() {
+                                had_rights = true;
+                                if msg.rights.len() > limit.max_rights {
+                                    out_flags |= MsgFlags::CTRUNC;
+                                }
+                                for &fd in msg.rights.iter().take(limit.max_rights) {
+                                    rights.push(fd);
+                                    if let Some(u) = fd.unix_endpoint {
+                                        peeked_unix.push(u);
+                                    }
                                 }
                             }
                         }
@@ -1436,7 +1517,7 @@ impl UnixTable {
                         out[total_copied..total_copied + take]
                             .copy_from_slice(&msg.unread_slice()[..take]);
                         total_copied += take;
-                        if avail == 0 || total_copied == out.len() {
+                        if had_rights || avail == 0 || total_copied == out.len() {
                             break;
                         }
                     }
@@ -1448,12 +1529,13 @@ impl UnixTable {
                         {
                             break;
                         }
-                        let mut had_rights_only = false;
+                        let mut had_rights = false;
                         if !saw_first {
                             saw_first = true;
                             first_creds = front.creds;
                             src_addr = front.sender_addr.clone();
                             if !front.rights.is_empty() {
+                                had_rights = true;
                                 if front.rights.len() > limit.max_rights {
                                     out_flags |= MsgFlags::CTRUNC;
                                 }
@@ -1469,7 +1551,6 @@ impl UnixTable {
                                         deferred.push_release_fd(fd);
                                     }
                                 }
-                                had_rights_only = front.unread_len() == 0;
                             }
                         }
 
@@ -1486,7 +1567,7 @@ impl UnixTable {
                             let popped = ep.recv_queue.pop_front().expect("front existed");
                             ep.recycle_buf(popped.data);
                         }
-                        if had_rights_only || total_copied == out.len() {
+                        if had_rights || total_copied == out.len() {
                             break;
                         }
                     }
@@ -1494,6 +1575,10 @@ impl UnixTable {
                     if total_copied > 0 || !rights.is_empty() {
                         wake_peer = ep.connected_peer();
                     }
+                }
+
+                if src_addr.is_unbound() && (total_copied > 0 || !rights.is_empty()) {
+                    lookup_peer_addr = ep.connected_peer();
                 }
 
                 let creds = if passcred {
@@ -1511,6 +1596,17 @@ impl UnixTable {
                 }
             }
         };
+
+        if let Some(peer_id) = lookup_peer_addr
+            && let Ok(p_arc) = self.slot_arc(peer_id.index)
+        {
+            let p_guard = p_arc.lock().expect("peer slot lock poisoned");
+            if let Ok(peer_ep) = p_guard.live_ref(peer_id)
+                && !peer_ep.local_addr.is_unbound()
+            {
+                output.src_addr = peer_ep.local_addr.clone();
+            }
+        }
 
         // Apply refcount transfers outside `ep`'s slot lock (still under `gc_lock.read()`).
         for u in transferred_unix {
@@ -1653,7 +1749,12 @@ impl UnixTable {
         let arc = self.slot_arc(id.index)?;
         let mut guard = arc.lock().expect("slot lock poisoned");
         let ep = guard.live_mut(id)?;
-        sockopt::getsockopt(ep, level, optname, out)
+        let had_reset_err = ep.options.last_error == net_errno::ECONNRESET.0;
+        let res = sockopt::getsockopt(ep, level, optname, out);
+        if had_reset_err && ep.options.last_error == 0 {
+            ep.peer_reset = false;
+        }
+        res
     }
 
     /// Dispatch `setsockopt(level, optname)` via the generated `src/sockopt/` table.
@@ -1934,6 +2035,9 @@ fn enqueue_into_target(
             && back.creds == attach_creds
             && back.data.len() + to_write <= STREAM_COALESCE_MAX
         {
+            if back.sender_addr.is_unbound() && !sender_addr.is_unbound() {
+                back.sender_addr = sender_addr;
+            }
             back.data.extend_from_slice(&data[..to_write]);
             target.recv_bytes += to_write;
             return Ok(to_write);
