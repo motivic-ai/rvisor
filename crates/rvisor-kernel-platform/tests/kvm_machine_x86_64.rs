@@ -21,7 +21,7 @@ use rvisor_kernel_abi::signal::SIGUSR1;
 use rvisor_kernel_arch::x86_64::PAGE_SIZE;
 use rvisor_kernel_core::{Host, PlatformError, RegionId};
 use rvisor_kernel_platform::kvm::x86_64::{
-    X86_64, X86_64BootState, X86_64VcpuConfig, X86_64VmConfig,
+    X86_64, X86_64BootState, X86_64LongMode, X86_64VcpuConfig, X86_64VmConfig,
 };
 use rvisor_kernel_platform::{
     BackingEntry, BackingRegistry, DirtyPage, GuestRam, Kvm, LinuxHost, Machine, MachineArch,
@@ -166,6 +166,7 @@ fn machine_x86_64_port_write_exits_with_port_and_data() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -211,6 +212,7 @@ fn machine_x86_64_port_input_is_completed_by_the_monitor() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -283,6 +285,7 @@ fn machine_x86_64_mmio_write_and_read_round_trip() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -371,6 +374,7 @@ fn machine_x86_64_ioeventfd_signals_without_an_exit() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -451,6 +455,7 @@ fn machine_x86_64_irqfd_wakes_a_halted_guest() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -519,6 +524,7 @@ fn machine_x86_64_kick_interrupts_a_spinning_guest() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -583,6 +589,7 @@ fn machine_x86_64_second_concurrent_run_is_refused() {
         let boot = X86_64BootState {
             rip: 0x1000,
             rsi: 0,
+            long_mode: None,
         };
         X86_64::set_boot_state(&machine, &boot).expect("set_boot_state");
 
@@ -658,6 +665,7 @@ fn machine_x86_64_guest_ram_outlives_the_callers_handle() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -810,6 +818,7 @@ fn machine_x86_64_builds_two_vcpus_and_boots_only_the_first() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -873,6 +882,7 @@ fn machine_x86_64_read_only_ram_turns_guest_writes_into_mmio_exits() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -963,6 +973,7 @@ fn vm_set_ram_rejects_unaligned_and_overlapping_ranges() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1109,6 +1120,7 @@ fn machine_x86_64_wide_port_and_mmio_writes() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1219,6 +1231,7 @@ fn machine_x86_64_save_after_a_port_write_exit_resumes_after_the_instruction() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1287,6 +1300,7 @@ fn machine_x86_64_save_after_an_mmio_write_exit_resumes_after_the_instruction() 
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1356,6 +1370,7 @@ fn machine_x86_64_settle_refuses_an_unanswered_read() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1465,6 +1480,7 @@ fn machine_x86_64_save_refuses_an_unsettled_vcpu() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1539,6 +1555,7 @@ fn machine_x86_64_settle_keeps_a_pending_kick() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1601,6 +1618,7 @@ fn machine_x86_64_save_restore_continues_a_counting_guest() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1778,6 +1796,7 @@ fn machine_x86_64_save_restore_keeps_vector_registers() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -1906,6 +1925,7 @@ fn machine_x86_64_save_restore_keeps_a_pending_timer_interrupt_source() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2017,6 +2037,7 @@ fn machine_x86_64_save_restore_keeps_an_armed_tsc_deadline_timer() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2086,6 +2107,7 @@ fn machine_x86_64_restore_refuses_a_machine_that_has_run() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2149,6 +2171,7 @@ fn machine_x86_64_save_refuses_a_running_vcpu() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2369,6 +2392,7 @@ fn machine_x86_64_restore_does_not_advance_the_clock_by_time_spent_saved() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2519,6 +2543,7 @@ fn machine_x86_64_save_restore_keeps_every_saved_msr() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2734,6 +2759,7 @@ fn machine_x86_64_save_restore_two_running_vcpus() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -2936,6 +2962,7 @@ fn machine_x86_64_settle_returns_the_exit_that_finishing_an_instruction_produces
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3005,6 +3032,7 @@ fn machine_x86_64_settle_after_a_kicked_halt_is_at_a_boundary() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3177,6 +3205,7 @@ fn machine_x86_64_save_restore_keeps_avx_registers() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3293,6 +3322,7 @@ fn machine_x86_64_dirty_reports_pages_the_guest_wrote() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3410,6 +3440,7 @@ fn machine_x86_64_dirty_is_the_union_of_guest_and_device_writes() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3478,6 +3509,7 @@ fn machine_x86_64_dirty_ignores_writes_before_tracking_started() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3572,6 +3604,7 @@ fn machine_x86_64_dirty_ring_full_exit_is_resumable() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3664,6 +3697,7 @@ fn machine_x86_64_take_dirty_while_a_vcpu_runs() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3800,6 +3834,7 @@ fn machine_x86_64_dirty_covers_ram_added_after_tracking_started() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3883,6 +3918,7 @@ fn machine_x86_64_dirty_read_only_slot_reports_no_guest_writes() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -3948,6 +3984,7 @@ fn machine_x86_64_dirty_tracking_state_errors() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4074,6 +4111,7 @@ fn machine_x86_64_dirty_same_ram_in_two_slots_is_reported_under_both() {
             &X86_64BootState {
                 rip: 0x0500,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4167,6 +4205,7 @@ fn machine_x86_64_restored_machine_starts_untracked_and_can_be_tracked() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4325,6 +4364,7 @@ fn machine_x86_64_take_dirty_survives_a_signal_during_the_ring_reset() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4511,6 +4551,7 @@ fn machine_x86_64_dirty_copy_converges_under_concurrent_guest_and_device_writes(
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4823,6 +4864,7 @@ fn machine_x86_64_two_vcpus_dirty_concurrently_and_both_fill_their_rings() {
             &X86_64BootState {
                 rip: 0x1000,
                 rsi: 0,
+                long_mode: None,
             },
         )
         .expect("set_boot_state");
@@ -4971,6 +5013,772 @@ fn vm_set_ram_rejects_slot_above_u16_max() {
             .vm
             .set_ram(0, 0, &ram, false)
             .expect("valid slot 0 must still succeed");
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+const LONG_MODE_GDT_GPA: u64 = 0x0500;
+const LONG_MODE_PML4_GPA: u64 = 0x2000;
+const LONG_MODE_PDPT_GPA: u64 = 0x3000;
+const LONG_MODE_PD_GPA: u64 = 0x4000;
+const LONG_MODE_STACK_TOP: u64 = 0x6000;
+
+fn write_long_mode_tables(ram: &GuestRam) -> X86_64LongMode {
+    const PTE_P: u64 = 1 << 0;
+    const PTE_RW: u64 = 1 << 1;
+    const PTE_PS: u64 = 1 << 7;
+
+    let mut pml4 = [0u8; PAGE];
+    pml4[0..8].copy_from_slice(&(LONG_MODE_PDPT_GPA | PTE_P | PTE_RW).to_le_bytes());
+    ram.write(LONG_MODE_PML4_GPA, &pml4).expect("write pml4");
+
+    let mut pdpt = [0u8; PAGE];
+    pdpt[0..8].copy_from_slice(&(LONG_MODE_PD_GPA | PTE_P | PTE_RW).to_le_bytes());
+    ram.write(LONG_MODE_PDPT_GPA, &pdpt).expect("write pdpt");
+
+    let mut pd = [0u8; PAGE];
+    for i in 0..512u64 {
+        let entry = (i << 21) | PTE_P | PTE_RW | PTE_PS;
+        let off = (i as usize) * 8;
+        pd[off..off + 8].copy_from_slice(&entry.to_le_bytes());
+    }
+    ram.write(LONG_MODE_PD_GPA, &pd).expect("write pd");
+
+    let gdt_entries: [u64; 4] = [0, 0, 0x00af_9b00_0000_ffff, 0x00cf_9300_0000_ffff];
+    let mut gdt = [0u8; 32];
+    for (i, entry) in gdt_entries.iter().enumerate() {
+        gdt[i * 8..(i + 1) * 8].copy_from_slice(&entry.to_le_bytes());
+    }
+    ram.write(LONG_MODE_GDT_GPA, &gdt).expect("write gdt");
+
+    X86_64LongMode {
+        cr3: LONG_MODE_PML4_GPA,
+        gdt_base: LONG_MODE_GDT_GPA,
+        gdt_limit: (gdt.len() - 1) as u16,
+        rsp: LONG_MODE_STACK_TOP,
+    }
+}
+
+#[test]
+fn machine_x86_64_long_mode_entry_runs_64_bit_code_with_rsi() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let long_mode = write_long_mode_tables(&ram);
+
+        let expected_imm: u64 = 0xfeed_face_cafe_babe;
+        let expected_rsi: u64 = 0x1122_3344_5566_7788;
+        let expected_stack_val: u64 = 0xdead_beef_1337_c0de;
+
+        let code: &[u8] = &[
+            0xbf, 0x00, 0x08, 0x00, 0x00, // mov edi, 0x0800
+            0x48, 0xb8, 0xbe, 0xba, 0xfe, 0xca, 0xce, 0xfa, 0xed,
+            0xfe, // mov rax, 0xfeedfacecafebabe
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0x48, 0x89, 0x77, 0x08, // mov [rdi + 0x08], rsi
+            0x8c, 0x4f, 0x10, // mov word ptr [rdi + 0x10], cs
+            0x8c, 0x5f, 0x12, // mov word ptr [rdi + 0x12], ds
+            0x8c, 0x57, 0x14, // mov word ptr [rdi + 0x14], ss
+            0x8c, 0x47, 0x16, // mov word ptr [rdi + 0x16], es
+            0xb8, 0x18, 0x00, 0x00, 0x00, // mov eax, 0x18
+            0x8e, 0xc0, // mov es, ax
+            0x9c, // pushfq
+            0x58, // pop rax
+            0x48, 0x89, 0x47, 0x28, // mov [rdi + 0x28], rax
+            0x48, 0xbb, 0xde, 0xc0, 0x37, 0x13, 0xef, 0xbe, 0xad,
+            0xde, // mov rbx, 0xdeadbeef1337c0de
+            0x53, // push rbx
+            0x48, 0x31, 0xdb, // xor rbx, rbx
+            0x59, // pop rcx
+            0x48, 0x89, 0x4f, 0x18, // mov [rdi + 0x18], rcx
+            0x48, 0x89, 0x67, 0x20, // mov [rdi + 0x20], rsp
+            0xb0, 0x5a, // mov al, 0x5a
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        ram.write(0x1000, code).expect("ram.write code");
+
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: expected_rsi,
+                long_mode: Some(long_mode),
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run".into());
+        assert_eq!(
+            machine.vcpus[0].run().expect("run"),
+            VmExit::Pio {
+                port: 0x80,
+                size: 1,
+                write: true,
+                data: [0x5a, 0, 0, 0],
+            }
+        );
+
+        let mut buf8 = [0u8; 8];
+        let mut buf2 = [0u8; 2];
+
+        ram.read(0x0800, &mut buf8).expect("read imm");
+        assert_eq!(u64::from_le_bytes(buf8), expected_imm);
+
+        ram.read(0x0808, &mut buf8).expect("read rsi");
+        assert_eq!(u64::from_le_bytes(buf8), expected_rsi);
+
+        ram.read(0x0810, &mut buf2).expect("read cs");
+        assert_eq!(u16::from_le_bytes(buf2), 0x10);
+
+        ram.read(0x0812, &mut buf2).expect("read ds");
+        assert_eq!(u16::from_le_bytes(buf2), 0x18);
+
+        ram.read(0x0814, &mut buf2).expect("read ss");
+        assert_eq!(u16::from_le_bytes(buf2), 0x18);
+
+        ram.read(0x0816, &mut buf2).expect("read es");
+        assert_eq!(u16::from_le_bytes(buf2), 0x18);
+
+        ram.read(0x0818, &mut buf8).expect("read popped");
+        assert_eq!(u64::from_le_bytes(buf8), expected_stack_val);
+
+        ram.read(0x0820, &mut buf8).expect("read rsp");
+        assert_eq!(u64::from_le_bytes(buf8), LONG_MODE_STACK_TOP);
+
+        ram.read(0x0828, &mut buf8).expect("read rflags");
+        let rflags = u64::from_le_bytes(buf8);
+        assert_eq!(rflags & (1 << 9), 0, "RFLAGS.IF must be clear: {rflags:#x}");
+
+        ram.read(LONG_MODE_STACK_TOP - 8, &mut buf8)
+            .expect("read stack slot");
+        assert_eq!(u64::from_le_bytes(buf8), expected_stack_val);
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_guest_survives_save_and_restore() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let long_mode = write_long_mode_tables(&ram);
+
+        let ram_base: u64 = 0x0000_0001_0000_0000;
+        let reg_base: u64 = 0x0000_0002_0000_0000;
+        ram.write(0x0800, &ram_base.to_le_bytes())
+            .expect("write initial ram counter");
+        ram.write(0x0808, &0u64.to_le_bytes())
+            .expect("zero reg counter mirror");
+
+        let code: &[u8] = &[
+            0xbf, 0x00, 0x08, 0x00, 0x00, // mov edi, 0x0800
+            0x49, 0x89, 0xf0, // mov r8, rsi
+            0x48, 0xff, 0x07, // inc qword ptr [rdi]
+            0x49, 0xff, 0xc0, // inc r8
+            0x4c, 0x89, 0x47, 0x08, // mov [rdi + 0x08], r8
+            0x44, 0x89, 0xc0, // mov eax, r8d
+            0xe6, 0x80, // out 0x80, al
+            0xeb, 0xef, // jmp 0x1008
+        ];
+        ram.write(0x1000, code).expect("ram.write code");
+
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: reg_base,
+                long_mode: Some(long_mode),
+            },
+        )
+        .expect("set_boot_state");
+
+        let mut buf8 = [0u8; 8];
+        note("run initial exits".into());
+        for round in 1u64..=3 {
+            assert_eq!(
+                machine.vcpus[0].run().expect("run initial"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [round as u8, 0, 0, 0],
+                }
+            );
+            ram.read(0x0800, &mut buf8).expect("read ram counter");
+            assert_eq!(u64::from_le_bytes(buf8), ram_base + round);
+            ram.read(0x0808, &mut buf8).expect("read reg counter");
+            assert_eq!(u64::from_le_bytes(buf8), reg_base + round);
+        }
+
+        note("settle and save".into());
+        assert_eq!(machine.vcpus[0].settle(), Ok(None));
+        X86_64::flush_to_guest_ram(&machine).expect("flush_to_guest_ram");
+
+        let mut cfg_bytes = Vec::new();
+        X86_64::encode_config(&machine.config.0, &machine.config.1, &mut cfg_bytes);
+        let mut state = Vec::new();
+        X86_64::save(&machine, &mut state).expect("save");
+        let ram_bytes = copy_ram_bytes(&ram);
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+
+        note("restore and continue".into());
+        let (host2, region2, ram2, machine2) =
+            build_from_encoded_config(&kvm, &cfg_bytes, &ram_bytes);
+        X86_64::restore(&machine2, &state).expect("restore");
+
+        for round in 4u64..=6 {
+            assert_eq!(
+                machine2.vcpus[0].run().expect("run restored"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [round as u8, 0, 0, 0],
+                }
+            );
+            ram2.read(0x0800, &mut buf8)
+                .expect("read restored ram counter");
+            assert_eq!(u64::from_le_bytes(buf8), ram_base + round);
+            ram2.read(0x0808, &mut buf8)
+                .expect("read restored reg counter");
+            assert_eq!(u64::from_le_bytes(buf8), reg_base + round);
+        }
+
+        drop(machine2);
+        drop(ram2);
+        host2.release_region(region2.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_entry_with_bad_tables_is_a_crash_not_a_hang() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let mut long_mode = write_long_mode_tables(&ram);
+        long_mode.cr3 = 0x7000;
+        ram.write(0x7000, &[0u8; PAGE]).expect("zero pml4 page");
+        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: Some(long_mode),
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run".into());
+        assert_eq!(
+            machine.vcpus[0].run().expect("run"),
+            VmExit::SystemEvent(SystemEvent::Crash)
+        );
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_set_boot_state_long_mode_follows_the_same_rules() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let long_mode = write_long_mode_tables(&ram);
+        let code: &[u8] = &[
+            0xbf, 0x00, 0x08, 0x00, 0x00, // mov edi, 0x0800
+            0xc6, 0x07, 0x01, // mov byte ptr [rdi], 0x01
+            0xeb, 0xfe, // jmp $
+        ];
+        ram.write(0x1000, code).expect("ram.write code");
+
+        let boot = X86_64BootState {
+            rip: 0x1000,
+            rsi: 0,
+            long_mode: Some(long_mode),
+        };
+        X86_64::set_boot_state(&machine, &boot).expect("set_boot_state");
+
+        let kicker = machine.vcpus[0].kicker();
+        std::thread::scope(|s| {
+            note("spawn spinning vcpu".into());
+            let runner = s.spawn(|| machine.vcpus[0].run());
+
+            note("wait for vcpu running".into());
+            let mut entered = [0u8; 1];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                ram.read(0x0800, &mut entered).expect("ram.read entered");
+                if entered[0] == 1 && machine.vcpus[0].is_running() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(entered[0], 1, "guest did not enter spinning loop");
+            assert!(machine.vcpus[0].is_running());
+
+            note("check set_boot_state refused while running".into());
+            assert_eq!(
+                X86_64::set_boot_state(&machine, &boot),
+                Err(PlatformError::InvalidArgument)
+            );
+
+            note("kick vcpu".into());
+            kicker.kick();
+            assert_eq!(
+                runner.join().expect("vcpu thread panicked"),
+                Ok(VmExit::Interrupted)
+            );
+        });
+
+        assert!(!machine.vcpus[0].is_running());
+        assert!(machine.vcpus[0].has_run());
+        assert_eq!(
+            X86_64::set_boot_state(&machine, &boot),
+            Err(PlatformError::InvalidArgument)
+        );
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_refuses_cr3_outside_ram_or_unaligned() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let code: &[u8] = &[
+            0xb0, 0x5a, // mov al, 0x5a
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let expected_exit = VmExit::Pio {
+            port: 0x80,
+            size: 1,
+            write: true,
+            data: [0x5a, 0, 0, 0],
+        };
+
+        note("unaligned cr3 inside RAM".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code).expect("ram.write code");
+
+            for bad_cr3 in [LONG_MODE_PML4_GPA + 1, LONG_MODE_PML4_GPA + 0xfff] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after unaligned refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("aligned cr3 past end of RAM".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code).expect("ram.write code");
+
+            for bad_cr3 in [(8 * PAGE) as u64, u64::MAX - (PAGE as u64 - 1)] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after past-end refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("aligned cr3 in hole between two RAM slots".into());
+        {
+            let registry = Arc::new(BackingRegistry::new());
+            let host = LinuxHost::with_registry(Arc::clone(&registry));
+            let region0 = host.alloc_backing(8 * PAGE).expect("alloc slot 0");
+            let region1 = host.alloc_backing(PAGE).expect("alloc slot 1");
+            let ram0 = GuestRam::map(&registry, region0.id).expect("map slot 0");
+            let ram1 = GuestRam::map(&registry, region1.id).expect("map slot 1");
+
+            let machine =
+                X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+            machine
+                .vm
+                .set_ram(0, 0, &ram0, false)
+                .expect("set_ram slot 0");
+            machine
+                .vm
+                .set_ram(1, 0xa000, &ram1, false)
+                .expect("set_ram slot 1");
+
+            let long_mode = write_long_mode_tables(&ram0);
+            ram0.write(0x1000, code).expect("ram0.write code");
+
+            for bad_cr3 in [0x8000u64, 0x9000u64] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after hole refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram1);
+            drop(ram0);
+            host.release_region(region1.id).expect("release region1");
+            host.release_region(region0.id).expect("release region0");
+        }
+    });
+}
+
+#[test]
+fn machine_x86_64_set_boot_state_is_single_shot() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let expected_rsi: u64 = 0x1122_3344_5566_7788;
+        let code64: &[u8] = &[
+            0xbf, 0x00, 0x08, 0x00, 0x00, // mov edi, 0x0800
+            0x48, 0x89, 0x37, // mov [rdi], rsi
+            0xb0, 0x64, // mov al, 0x64
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let code16: &[u8] = &[
+            0xbc, 0x00, 0x09, // mov sp, 0x0900
+            0x06, // push es
+            0x07, // pop es
+            0xb0, 0x16, // mov al, 0x16
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let alt_code: &[u8] = &[
+            0xb0, 0x99, // mov al, 0x99
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+
+        note("Some then None".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1800, code16).expect("write code16");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: expected_rsi,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("first set_boot_state (Some)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1800,
+                        rsi: 0,
+                        long_mode: None,
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x64, 0, 0, 0],
+                }
+            );
+            let mut buf8 = [0u8; 8];
+            ram.read(0x0800, &mut buf8).expect("read rsi");
+            assert_eq!(u64::from_le_bytes(buf8), expected_rsi);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("None then Some".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1800, code16).expect("write code16");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1800,
+                    rsi: 0,
+                    long_mode: None,
+                },
+            )
+            .expect("first set_boot_state (None)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1000,
+                        rsi: expected_rsi,
+                        long_mode: Some(long_mode),
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x16, 0, 0, 0],
+                }
+            );
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("None then None".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            ram.write(0x1800, code16).expect("write code16");
+            ram.write(0x1900, alt_code).expect("write alt_code");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1800,
+                    rsi: 0,
+                    long_mode: None,
+                },
+            )
+            .expect("first set_boot_state (None)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1900,
+                        rsi: 0,
+                        long_mode: None,
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x16, 0, 0, 0],
+                }
+            );
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("Some then Some".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1900, alt_code).expect("write alt_code");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: expected_rsi,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("first set_boot_state (Some)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1900,
+                        rsi: 0x9999,
+                        long_mode: Some(long_mode),
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x64, 0, 0, 0],
+                }
+            );
+            let mut buf8 = [0u8; 8];
+            ram.read(0x0800, &mut buf8).expect("read rsi");
+            assert_eq!(u64::from_le_bytes(buf8), expected_rsi);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let long_mode = write_long_mode_tables(&ram);
+        let unmapped_pdpt_entry: u64 = 0x4000_0000 | 0x3;
+        ram.write(LONG_MODE_PML4_GPA, &unmapped_pdpt_entry.to_le_bytes())
+            .expect("write unmapped pml4[0]");
+        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: Some(long_mode),
+            },
+        )
+        .expect("set_boot_state");
+
+        let kicker = machine.vcpus[0].kicker();
+        let kick_delay = Duration::from_millis(20);
+        let exit = std::thread::scope(|s| {
+            note("spawn faulting vcpu".into());
+            let runner = s.spawn(|| machine.vcpus[0].run());
+            let _kick_guard = KickOnDrop(kicker.clone());
+
+            let start_deadline = Instant::now() + Duration::from_secs(5);
+            while !machine.vcpus[0].is_running()
+                && !runner.is_finished()
+                && Instant::now() < start_deadline
+            {
+                std::thread::yield_now();
+            }
+            assert!(
+                machine.vcpus[0].is_running(),
+                "faulting vcpu exited before kick"
+            );
+
+            std::thread::sleep(kick_delay);
+            assert!(
+                machine.vcpus[0].is_running(),
+                "faulting vcpu exited before kick"
+            );
+
+            note("kick faulting vcpu".into());
+            kicker.kick();
+            runner.join().expect("vcpu thread panicked").expect("run")
+        });
+        assert_eq!(exit, VmExit::Interrupted);
 
         drop(machine);
         drop(ram);
