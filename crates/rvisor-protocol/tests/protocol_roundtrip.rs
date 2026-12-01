@@ -3,17 +3,16 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
-    DrainResponse, EXIT_RESULT_PROTOCOL_VERSION, ExitReason, ExitRecord, ExitReport, FrameHeader,
-    HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime,
-    JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN,
-    MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch,
-    PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason,
-    SPAWN_BARE_PROTOCOL_VERSION, SPAWN_IMAGE_BUILD_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION,
-    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
-    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
-    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
+    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
+    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
+    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
+    WorkerMessage, deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
     negotiate_protocol_version,
 };
 
@@ -601,35 +600,50 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
         lease_term: LeaseTerm(1),
         items: vec![item],
     });
-    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    let frame = batch
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
+        .unwrap();
     // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
     let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
     assert_eq!(frame[tag_at], 3);
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
 
-    // The tag exists from version 3: no older frame is built with it or read with it.
-    assert_eq!(SPAWN_IMAGE_BUILD_PROTOCOL_VERSION, 3);
-    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
-    for version in [1, 2] {
+    // Unknown source tag is rejected.
+    let mut unknown = frame.clone();
+    unknown[tag_at] = 4;
+    assert_eq!(
+        WorkerMessage::decode_frame(&unknown),
+        Err(WireError::InvalidDiscriminant {
+            field: "spawn_item.source",
+            value: 4,
+        })
+    );
+
+    // A SpawnBatch cut inside the 33-byte ImageBuild spec fails cleanly with BufferTooShort.
+    let payload = &frame[FrameHeader::WIRE_LEN..];
+    let spec_start = tag_at - FrameHeader::WIRE_LEN + 1;
+    let cut = spec_start + 16;
+    assert_eq!(
+        WorkerMessage::decode_payload(PROTOCOL_VERSION, 3, &payload[..cut]),
+        Err(WireError::BufferTooShort {
+            expected: spec_start + BlobId::WIRE_LEN,
+            actual: cut,
+        })
+    );
+
+    // Unsupported header versions are rejected.
+    for bad_version in [0u16, PROTOCOL_VERSION + 1] {
+        let mut bad_frame = frame.clone();
+        bad_frame[4..6].copy_from_slice(&bad_version.to_le_bytes());
         assert_eq!(
-            batch.encode_frame_with_version(version, 1),
-            Err(WireError::UnsupportedVersion(version))
-        );
-        let mut older = frame.clone();
-        older[4..6].copy_from_slice(&version.to_le_bytes());
-        assert_eq!(
-            WorkerMessage::decode_frame(&older),
-            Err(WireError::InvalidDiscriminant {
-                field: "spawn_item.source",
-                value: 3
-            })
+            WorkerMessage::decode_frame(&bad_frame),
+            Err(WireError::UnsupportedVersion(bad_version))
         );
     }
 }
 
 #[test]
-fn exit_report_result_wire_layout_and_version_gating() {
-    assert_eq!(EXIT_RESULT_PROTOCOL_VERSION, 3);
+fn exit_report_result_wire_layout() {
     let lease_term = LeaseTerm(5);
     let record = ExitRecord {
         record_version: RECORD_VERSION,
@@ -641,89 +655,68 @@ fn exit_report_result_wire_layout_and_version_gating() {
         exit_code: 0,
         exited_at_unix_ms: 1_900_000_010_000,
     };
-    let mut base_payload = Vec::with_capacity(8 + ExitRecord::WIRE_LEN);
-    base_payload.extend_from_slice(&lease_term.0.to_le_bytes());
-    base_payload.extend_from_slice(&record.encode().unwrap());
+    let expected_payload_len = 8 + ExitRecord::WIRE_LEN + BlobId::WIRE_LEN;
 
-    // Zero result encodes identically to the pre-change layout at versions 2 and 3.
-    let zero_msg = WorkerMessage::ExitReport(ExitReport {
-        lease_term,
-        record,
-        result: BlobId::ZERO,
-    });
-    for version in [2u16, 3u16] {
-        let frame = zero_msg.encode_frame_with_version(version, 42).unwrap();
-        let mut golden = FrameHeader {
-            version,
-            msg_type: 12,
-            payload_len: base_payload.len() as u32,
-            correlation_id: 42,
-        }
-        .encode()
-        .to_vec();
-        golden.extend_from_slice(&base_payload);
-        assert_eq!(frame, golden);
-        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
-        assert_eq!(hdr.version, version);
-        assert_eq!(decoded, zero_msg);
-    }
-
-    // Non-zero result round-trips at version 3 and fails below EXIT_RESULT_PROTOCOL_VERSION.
-    let result = BlobId::new(
+    // Both zero and non-zero results are always on the wire after the 64-byte ExitRecord.
+    let non_zero = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         [0x77; 32],
     );
-    let result_msg = WorkerMessage::ExitReport(ExitReport {
+    for (corr, result) in [(42u64, BlobId::ZERO), (43u64, non_zero)] {
+        let msg = WorkerMessage::ExitReport(ExitReport {
+            lease_term,
+            record,
+            result,
+        });
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, corr)
+            .unwrap();
+        assert_eq!(frame.len(), FrameHeader::WIRE_LEN + expected_payload_len);
+        assert_eq!(&frame[frame.len() - BlobId::WIRE_LEN..], &result.to_bytes());
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
+        assert_eq!(hdr.payload_len as usize, expected_payload_len);
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(decoded, msg);
+    }
+
+    let sample = WorkerMessage::ExitReport(ExitReport {
         lease_term,
         record,
-        result,
+        result: non_zero,
     });
-    let v3_frame = result_msg.encode_frame_with_version(3, 43).unwrap();
-    assert_eq!(
-        v3_frame.len(),
-        FrameHeader::WIRE_LEN + base_payload.len() + BlobId::WIRE_LEN
-    );
-    assert_eq!(
-        &v3_frame[v3_frame.len() - BlobId::WIRE_LEN..],
-        &result.to_bytes()
-    );
-    assert_eq!(
-        WorkerMessage::decode_frame(&v3_frame).unwrap().1,
-        result_msg
-    );
+    let frame = sample
+        .encode_frame_with_version(PROTOCOL_VERSION, 44)
+        .unwrap();
+    let payload = &frame[FrameHeader::WIRE_LEN..];
+    assert_eq!(payload.len(), expected_payload_len);
 
-    assert_eq!(
-        result_msg.encode_frame(43),
-        Err(WireError::UnsupportedVersion(2))
-    );
-    for version in [1u16, 2u16] {
-        assert_eq!(
-            result_msg.encode_frame_with_version(version, 43),
-            Err(WireError::UnsupportedVersion(version))
-        );
-        let mut older = v3_frame.clone();
-        older[4..6].copy_from_slice(&version.to_le_bytes());
-        assert_eq!(
-            WorkerMessage::decode_frame(&older),
-            Err(WireError::TrailingBytes(BlobId::WIRE_LEN))
+    // Every truncation of the payload fails with BufferTooShort and never panics.
+    for len in 0..payload.len() {
+        assert!(
+            matches!(
+                WorkerMessage::decode_payload(PROTOCOL_VERSION, 12, &payload[..len]),
+                Err(WireError::BufferTooShort { .. })
+            ),
+            "truncated ExitReport payload of {len} bytes must fail with BufferTooShort"
         );
     }
 
-    // 33 trailing zero bytes are rejected (a zero result must be omitted).
-    let mut zero_trailing = base_payload.clone();
-    zero_trailing.extend_from_slice(&[0u8; BlobId::WIRE_LEN]);
+    // One extra trailing byte fails with TrailingBytes(1).
+    let mut with_trailing = payload.to_vec();
+    with_trailing.push(0xAA);
     assert_eq!(
-        WorkerMessage::decode_payload(3, 12, &zero_trailing),
-        Err(WireError::InvalidField("exit_report.result"))
+        WorkerMessage::decode_payload(PROTOCOL_VERSION, 12, &with_trailing),
+        Err(WireError::TrailingBytes(1))
     );
 
-    // Any 1..=32 trailing bytes (or more than 33) are rejected as TrailingBytes.
-    for extra in (1..BlobId::WIRE_LEN).chain(std::iter::once(BlobId::WIRE_LEN + 1)) {
-        let mut bad = base_payload.clone();
-        bad.resize(base_payload.len() + extra, 0xAA);
+    // Unsupported header versions are rejected.
+    for bad_version in [0u16, PROTOCOL_VERSION + 1] {
+        let mut bad_frame = frame.clone();
+        bad_frame[4..6].copy_from_slice(&bad_version.to_le_bytes());
         assert_eq!(
-            WorkerMessage::decode_payload(3, 12, &bad),
-            Err(WireError::TrailingBytes(extra))
+            WorkerMessage::decode_frame(&bad_frame),
+            Err(WireError::UnsupportedVersion(bad_version))
         );
     }
 }
