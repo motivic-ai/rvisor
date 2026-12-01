@@ -83,29 +83,37 @@ def prepare(args, app):
     Path(out.name).replace(args.images)
 
 
+def register(repo, name, label):
+    # We now own the unique VM name. Recover an offline registration left by a
+    # previous supervisor that died before delivery or just after VM teardown.
+    previous = gh(f"repos/{repo}/actions/runners?name={name}")["runners"]
+    for runner in previous:
+        if (runner["name"] == name and runner["status"] == "offline" and not runner["busy"]
+                and label in [item["name"] for item in runner["labels"]]):
+            gh(f"repos/{repo}/actions/runners/{runner['id']}", method="DELETE", missing_ok=True)
+    return gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
+        "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
+    })
+
+
 def provision(repo, app, images, job, arch, label):
-    # The single-use JIT bootstrap is the only registration material sent to the VM.
-    # Neither the local GitHub token nor the Modal profile is in its environment.
+    # Only the single-use registration is sent to the guest.
     name = f"rvisor-modal-{job['id']}"
-    try:
-        sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
-    except modal.exception.AlreadyExistsError:
-        # A previous supervisor may have delivered the JIT config just before restarting.
-        return
     runner_id = None
+    if job["status"] == "in_progress":
+        # Recover if the supervisor disconnected between registration and worker release.
+        sb = modal.Sandbox.from_name(app.name, name)
+        runner_id = job["runner_id"]
+    else:
+        try:
+            sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", (HERE / "start.sh").read_text(), name=name)
+        except modal.exception.AlreadyExistsError:
+            return  # Once assigned, the next poll can reattach to the existing VM.
     try:
-        # We now own the unique VM name. Recover an offline registration left by a
-        # previous supervisor that died before delivery or just after VM teardown.
-        previous = gh(f"repos/{repo}/actions/runners?name={name}")["runners"]
-        for runner in previous:
-            if (runner["name"] == name and runner["status"] == "offline" and not runner["busy"]
-                    and label in [item["name"] for item in runner["labels"]]):
-                gh(f"repos/{repo}/actions/runners/{runner['id']}", method="DELETE", missing_ok=True)
-        config = gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
-            "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
-        })
-        runner_id = config["runner"]["id"]
-        send(sb.stdin, config["encoded_jit_config"] + "\n")
+        if runner_id is None:
+            config = register(repo, name, label)
+            runner_id = config["runner"]["id"]
+            send(sb.stdin, config["encoded_jit_config"] + "\n")
         print(f"Job {job['id']}: {arch} VM {sb.object_id}, GitHub runner {runner_id}", flush=True)
         started = time.monotonic()
         assigned = False
@@ -194,7 +202,8 @@ def queued(repo, run_id, workflow_id):
             if len(matches) != 1:
                 continue
             job = matches[0]
-            if (job["status"] == "queued" and job["name"] == f"Linux ({arch})"
+            ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
+            if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
                     and job["labels"] == [label] and authorized(repo, run, default_modal)):
                 jobs.append((job, arch, label))
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None

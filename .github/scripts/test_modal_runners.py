@@ -50,6 +50,27 @@ class ModalPilot(unittest.TestCase):
         self.run["head_branch"] = "main"
         self.assertEqual(self.select(), [81])
 
+    def test_restart_picks_up_only_our_in_progress_runner(self):
+        self.pr["labels"] = [{"name": "ci:modal"}]
+        self.jobs[0].update(status="in_progress", runner_id=22, runner_name="other")
+        self.assertEqual(self.select(), [])
+        self.jobs[0]["runner_name"] = "rvisor-modal-81"
+        self.assertEqual(self.select(), [81])
+        sandbox = Mock()
+        sandbox.poll.return_value = None
+        sandbox.exec.return_value.wait.return_value = 0
+        api = Mock(side_effect=[
+            {"status": "in_progress", "runner_id": 22}, {"status": "completed"}, None,
+        ])
+        app = Mock()
+        app.name = "test"
+        with patch.object(runners, "gh", api), patch.object(runners.modal.Sandbox, "from_name", return_value=sandbox) as lookup, \
+             patch.object(runners, "vm") as create, patch("time.sleep"):
+            runners.provision("org/repo", app, {}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        lookup.assert_called_once_with("test", "rvisor-modal-81")
+        create.assert_not_called()
+        sandbox.exec.assert_called_once_with("touch", "/run/rvisor-ci/assigned")
+
     def test_a_transient_observation_error_does_not_kill_a_build(self):
         sandbox = Mock()
         sandbox.poll.return_value = None

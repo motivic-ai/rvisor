@@ -20,4 +20,4 @@ GATE
 chmod 0755 bin/Runner.Worker
 IFS= read -r -t 120 jit
 exec sudo -Hu runner env PATH="/home/runner/.cargo/bin:$PATH" \
-    bash -c 'umask 022; exec ./run.sh --jitconfig "$1"' bash "$jit"
+    bash -c 'umask 022; exec ./bin/Runner.Listener run --jitconfig "$1"' bash "$jit"
