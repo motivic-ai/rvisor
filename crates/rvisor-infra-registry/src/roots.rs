@@ -18,14 +18,15 @@ use rvisor_protocol::JobId;
 
 use crate::error::RegistryError;
 
-/// Source of live job root blobs (manifests and cold-boot specs) read from
-/// log shards' placement tables at mark time (`A:F18.1`).
+/// Source of live job root blobs (manifests, cold-boot specs, and recorded job
+/// results) read from log shards' placement tables at mark time (`A:F18.1`).
 ///
 /// Nothing is written per job to the registry; the collector pulls live roots
 /// directly from shard placement tables during mark. Any error returned here
 /// causes GC to abort fail-closed and delete zero blobs.
 pub trait LiveRootSource: Send + Sync {
-    /// Return every manifest and spec [`BlobId`] referenced by currently live jobs.
+    /// Return every manifest, spec, and result [`BlobId`] referenced by live or
+    /// result-retaining jobs.
     fn live_job_roots(&self) -> Result<Vec<BlobId>, RegistryError>;
 }
 
@@ -91,7 +92,7 @@ impl InMemoryLiveRootSource {
         Self::default()
     }
 
-    /// Record or replace the live root blobs (manifest / spec) for `job_id`.
+    /// Record or replace the live root blobs (manifest / spec / result) for `job_id`.
     pub fn set_job_roots(&self, job_id: JobId, roots: Vec<BlobId>) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.jobs.insert(job_id, roots);
@@ -250,6 +251,11 @@ fn collect_live_job_root_blobs(entries: &[LiveJobRoot], out: &mut Vec<BlobId>) {
             out.push(id);
         }
         if let Some(id) = entry.spec_blob
+            && id.digest != [0u8; 32]
+        {
+            out.push(id);
+        }
+        if let Some(id) = entry.result_blob
             && id.digest != [0u8; 32]
         {
             out.push(id);
