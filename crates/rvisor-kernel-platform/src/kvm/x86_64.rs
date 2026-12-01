@@ -2461,10 +2461,12 @@ impl KvmPlatform {
 
     /// Drain and discard all live vCPUs' dirty rings and clear `pending_dirty`
     /// (called after `set_dirty_tracking(false)` turns off `KVM_MEM_LOG_DIRTY_PAGES`).
-    fn discard_all_dirty_rings(&self) -> bool {
+    fn discard_all_dirty_rings(&self) {
         if self.dirty_mode != KvmDirtyMode::DirtyRing {
-            return true;
+            return;
         }
+        // Taken, not read: a failure recorded after this point must survive this call.
+        let unknown = self.dirty_ring_unknown.swap(false, Ordering::AcqRel);
         let mut harvested = 0usize;
         {
             let vt = self
@@ -2477,23 +2479,14 @@ impl KvmPlatform {
                 }
             }
         }
-        let reset_ok = if harvested > 0 || self.dirty_ring_unknown.load(Ordering::Acquire) {
-            match reset_dirty_rings(self.vm.as_raw_fd()) {
-                Ok(_) => true,
-                Err(_) => {
-                    self.dirty_ring_unknown.store(true, Ordering::Release);
-                    false
-                }
-            }
-        } else {
-            true
-        };
+        if (harvested > 0 || unknown) && reset_dirty_rings(self.vm.as_raw_fd()).is_err() {
+            self.dirty_ring_unknown.store(true, Ordering::Release);
+        }
         let mut pending = self
             .pending_dirty
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending.clear();
-        reset_ok
     }
 
     /// Return the current TLB generation counter for a live [`SpaceId`].
@@ -4409,9 +4402,7 @@ impl Platform for KvmPlatform {
         // vCPU rings and clear the pending dirty buffer so stale entries never
         // leak into a subsequent `set_dirty_tracking(true)`.
         if !enabled && self.dirty_mode == KvmDirtyMode::DirtyRing {
-            if self.discard_all_dirty_rings() {
-                self.dirty_ring_unknown.store(false, Ordering::Release);
-            }
+            self.discard_all_dirty_rings();
             let mut ms = self
                 .memslots
                 .write()
@@ -4652,7 +4643,15 @@ impl KvmPlatform {
             }
         }
 
-        let ranges = all_dirty.unwrap_or_else(|| coalesce_dirty_pages(dirty_pages));
+        let ranges = match all_dirty {
+            Some(mut all) => {
+                // A slot mapped after `all` was taken is only in the harvested entries.
+                dirty_pages.retain(|(region, _)| !all.iter().any(|r| r.region == *region));
+                all.extend(coalesce_dirty_pages(dirty_pages));
+                all
+            }
+            None => coalesce_dirty_pages(dirty_pages),
+        };
         Some(DirtyFrames { ranges })
     }
 }
@@ -4735,6 +4734,26 @@ mod tests {
                 .ranges
                 .is_empty()
         );
+
+        // An entry for a region the every-page report does not cover is kept;
+        // one for a covered region is not reported twice.
+        let stray = RegionId(reg_b.id.0 + 1000);
+        kvm.dirty_ring_unknown.store(true, Ordering::Release);
+        kvm.pending_dirty
+            .lock()
+            .unwrap()
+            .extend([(stray, 7), (reg_a.id, 1)]);
+        let ranges = kvm
+            .take_dirty()
+            .expect("take_dirty with a stray pending entry")
+            .ranges;
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.contains(&DirtyRange {
+            region: stray,
+            page_offset: 7,
+            page_count: 1,
+        }));
+        assert_eq!(ranges.iter().filter(|r| r.region == reg_a.id).count(), 1);
 
         kvm.dirty_ring_unknown.store(true, Ordering::Release);
         kvm.set_dirty_tracking(false)
