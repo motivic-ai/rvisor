@@ -844,14 +844,56 @@ fn reserved_m2_m3_routes_return_501() {
     let path = "/v1/sandboxes/0:1/exec";
     let json = [("Content-Type", "application/json")];
     assert_eq!(http_send(addr, "GET", path, &[], "").status, 405);
+    let over_timeout = format!(
+        r#"{{"cmd":["/bin/true"],"timeout_ms":{}}}"#,
+        rvisor_protocol::MAX_EXEC_TIMEOUT_MS + 1
+    );
     for body in [
         "{}",
         r#"{"cmd":[]}"#,
         r#"{"cmd":["/bin/true"],"timeout_ms":0}"#,
+        over_timeout.as_str(),
+        r#"{"cmd":["/bin/true"],"timeout_ms":"100"}"#,
+        r#"{"cmd":["/bin/true"],"timeout_ms":1.5}"#,
+        r#"{"cmd":["/bin/true"],"timeout_ms":-5}"#,
         r#"{"cmd":["/bin/true"],"env":{"BAD=KEY":"x"}}"#,
     ] {
-        assert_eq!(http_send(addr, "POST", path, &json, body).status, 400);
+        let resp = http_send(addr, "POST", path, &json, body);
+        assert_eq!(resp.status, 400, "body={body} resp={}", resp.body);
+        if body.contains("timeout_ms") {
+            assert!(resp.body.contains("timeout_ms"), "{}", resp.body);
+            assert!(
+                resp.body
+                    .contains(&rvisor_protocol::MAX_EXEC_TIMEOUT_MS.to_string()),
+                "{}",
+                resp.body
+            );
+        }
     }
+    // `cmd` errors name `cmd` (not `argv`) and allow up to 4096 entries (above parse_argv's 256).
+    let bad_cmd = http_send(addr, "POST", path, &json, r#"{"cmd":"not-an-array"}"#);
+    assert_eq!(bad_cmd.status, 400);
+    assert!(bad_cmd.body.contains("`cmd`"), "{}", bad_cmd.body);
+    assert!(!bad_cmd.body.contains("`argv`"), "{}", bad_cmd.body);
+
+    let many_args = format!(
+        r#"{{"cmd":[{}]}}"#,
+        (0..300).map(|_| "\"a\"").collect::<Vec<_>>().join(",")
+    );
+    // Passes validation (reaches 404 sandbox not found instead of 400 >256 entries).
+    assert_eq!(http_send(addr, "POST", path, &json, &many_args).status, 404);
+
+    let too_many_args = format!(
+        r#"{{"cmd":[{}]}}"#,
+        (0..=rvisor_protocol::MAX_EXEC_ENTRIES)
+            .map(|_| "\"a\"")
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let over = http_send(addr, "POST", path, &json, &too_many_args);
+    assert_eq!(over.status, 400, "{}", over.body);
+    assert!(over.body.contains("`cmd`"), "{}", over.body);
+
     assert_eq!(
         http_send(addr, "POST", path, &json, r#"{"cmd":["/bin/true"]}"#).status,
         404

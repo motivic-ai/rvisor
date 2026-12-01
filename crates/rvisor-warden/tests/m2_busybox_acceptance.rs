@@ -184,7 +184,7 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
         argv: vec!["sh".into(), "-c".into(), cmd.into()],
         env: vec![("KEY".into(), "space $ and ;".into())],
         workdir: Some("/bin".into()),
-        timeout_ms: Some(timeout_ms),
+        timeout_ms,
     };
     let snapshotter = sandbox.live_snapshotter();
     let (ready, checking) = std::sync::mpsc::channel();
@@ -266,6 +266,94 @@ fn live_exec_preserves_guest_state_and_collects_separate_streams() {
             stderr: vec![]
         }
     );
+    sandbox.send_sigkill().unwrap();
+    let end = sandbox
+        .recv_completion_timeout(Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(end.live_frames_after_teardown, 0);
+}
+
+#[test]
+fn timed_out_exec_kills_guest_and_unblocks_immediate_snapshot() {
+    use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+    use rvisor_protocol::{WardenExec, WardenExecResult};
+    use rvisor_warden::image::resolve_image_boot;
+
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &["sh", "sleep", "ps"]);
+    let store: Arc<dyn rvisor_blob::BlobStore> = Arc::new(rvisor_blob::MemoryStore::new());
+    let ingested = ingest_dir(
+        store.as_ref(),
+        &root.0,
+        ImageConfig {
+            working_dir: "/".into(),
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    let boot = resolve_image_boot(
+        &store,
+        &ingested.image_id,
+        vec!["/bin/sleep".into(), "120".into()],
+        &["PATH=/bin".into()],
+    )
+    .unwrap();
+    let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
+    let started = std::time::Instant::now();
+    let timed_out = sandbox.exec(WardenExec {
+        argv: vec!["/bin/sleep".into(), "30".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: 300,
+    });
+    assert!(
+        matches!(timed_out, WardenExecResult::Failed { code: -110, .. }),
+        "expected timeout failure, got {timed_out:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout took {:?}",
+        started.elapsed()
+    );
+
+    // Snapshot immediately after the timed-out exec returns: both teardown_gate and
+    // supervised command tracking must already be released.
+    let arch = if cfg!(target_arch = "aarch64") {
+        rvisor_protocol::HostArch::Arm64
+    } else {
+        rvisor_protocol::HostArch::X86_64
+    };
+    let opts = rvisor_warden_snapshot::CaptureOptions::durable_full(
+        rvisor_protocol::JobId::new(0, 1),
+        arch,
+    );
+    sandbox
+        .live_snapshotter()
+        .snapshot_live(&store, opts)
+        .expect("snapshot immediately after timed-out exec must succeed");
+
+    let check = sandbox.exec(WardenExec {
+        argv: vec!["sh".into(), "-c".into(), "ps".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: 5000,
+    });
+    match check {
+        WardenExecResult::Exited {
+            exit_code: 0,
+            stdout,
+            ..
+        } => {
+            let text = String::from_utf8_lossy(&stdout);
+            assert!(
+                !text.contains("sleep 30"),
+                "timed-out guest process still listed in ps:\n{text}"
+            );
+        }
+        other => panic!("follow-up exec failed: {other:?}"),
+    }
+
     sandbox.send_sigkill().unwrap();
     let end = sandbox
         .recv_completion_timeout(Duration::from_secs(10))

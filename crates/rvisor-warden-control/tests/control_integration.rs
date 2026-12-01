@@ -110,11 +110,48 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
     assert_eq!(recv_msg(&mut observer), (1, WardenControlMessage::Ready));
 
     let mut client = connect_client(&sock);
+    write_frame(
+        &mut client,
+        70,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: EXEC_PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut client),
+        (
+            70,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: EXEC_PROTOCOL_VERSION,
+            }
+        )
+    );
+    write_frame(
+        &mut observer,
+        69,
+        &WardenControlMessage::Hello {
+            min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        recv_msg(&mut observer),
+        (
+            69,
+            WardenControlMessage::HelloAck {
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+            }
+        )
+    );
+
     let request = WardenExec {
         argv: vec!["/bin/true".into()],
         env: vec![],
         workdir: None,
-        timeout_ms: None,
+        timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
     };
     client
         .write_all(

@@ -25,7 +25,8 @@ pub use constraints::{
 };
 
 pub use exec::{
-    MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
+    DEFAULT_EXEC_TIMEOUT_MS, EXEC_REQUEST_WINDOW_MS, MAX_EXEC_ENTRIES, MAX_EXEC_OUTPUT_BYTES,
+    MAX_EXEC_TIMEOUT_MS, WardenExec, WardenExecResult, WorkerExecRequest, WorkerExecResponse,
 };
 pub use ids::{
     Attempt, BlobClass, BlobId, BlobTag, CRON_FIRING_ID_DOMAIN, Digest, HashAlgorithm,
@@ -114,8 +115,15 @@ pub const SPAWN_TENANT_PROTOCOL_VERSION: u16 = 3;
 /// [`WardenControlMessage::ConsoleResize`], and the rest).
 pub const CONSOLE_PROTOCOL_VERSION: u16 = 3;
 
-/// Feature-specific messages on dedicated exec connections. Older peers close the connection.
-pub const EXEC_PROTOCOL_VERSION: u16 = 3;
+/// Frame and negotiation version for guest exec messages (`WorkerMessage::Exec*` and
+/// `WardenControlMessage::Exec*`).
+///
+/// Above [`PROTOCOL_VERSION`] on purpose so other sessions keep negotiating version 3 unchanged.
+/// Rollout: API and workers roll together. On an exec control session the worker offers up to 4;
+/// an already-running warden started before this change answers `HelloAck(3)`, which the worker
+/// refuses with `-95` (HTTP `501`) before sending `Msg::Exec` until that sandbox is replaced.
+/// This constant goes away when the session version itself becomes 4 (issue #1456).
+pub const EXEC_PROTOCOL_VERSION: u16 = 4;
 
 /// Oldest wire protocol version accepted by this build (supports `N` and `N - 1`).
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 1;

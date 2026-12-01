@@ -1,6 +1,6 @@
 //! Launch a separate process in a running sandbox's VFS, task tables, MM and network.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,15 @@ use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 pub(crate) const EXEC_ENV_KIND: &str = "exec_env_v1";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const READ_BATCH: usize = 16 * 1024;
+const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
+
+struct ActiveExec<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveExec<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct GuestExecutor {
@@ -23,6 +32,7 @@ pub(crate) struct GuestExecutor {
     teardown: Arc<RwLock<bool>>,
     env: Arc<BTreeMap<String, String>>,
     exited: Arc<AtomicBool>,
+    active_execs: Arc<AtomicUsize>,
 }
 
 impl GuestExecutor {
@@ -47,6 +57,7 @@ impl GuestExecutor {
             teardown,
             env: Arc::new(env),
             exited,
+            active_execs: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -65,9 +76,7 @@ impl GuestExecutor {
 
     fn execute(&self, req: WardenExec) -> Result<WardenExecResult, Errno> {
         req.validate().map_err(|_| Errno::EINVAL)?;
-        let deadline = req
-            .timeout_ms
-            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
         // Acquire the teardown gate before registering a thread. Sleeping in a
         // host lock must never strand an online thread across a quiescent barrier.
         let active = match self.teardown.try_read() {
@@ -78,6 +87,8 @@ impl GuestExecutor {
         if !*active {
             return Err(Errno::ESRCH);
         }
+        self.active_execs.fetch_add(1, Ordering::AcqRel);
+        let _active_exec = ActiveExec(&self.active_execs);
         let k = self.kernel.upgrade().ok_or(Errno::ESRCH)?;
         let mut thread = self.domain.register();
         let vfs = k.vfs().ok_or(Errno::ENOSYS)?;
@@ -198,12 +209,41 @@ impl GuestExecutor {
         if ctx_owned {
             vfs.unpin_fs_context(&thread, ctx);
         }
+        let mut readers_closed = false;
         let result = running.and_then(|(group, done)| {
-            let result = collect(vfs, done, &readers, deadline, &self.exited, &mut thread);
+            let result = collect(vfs, &done, &readers, deadline, &self.exited, &mut thread);
+            vfs.close_all_fds(&thread, &readers);
+            readers_closed = true;
             k.finish_supervised(group, result.is_err(), &thread);
+            if result.is_err() && !self.exited.load(Ordering::Acquire) {
+                let reap_deadline = Instant::now() + KILL_REAP_WAIT;
+                thread.while_offline(|| {
+                    while !self.exited.load(Ordering::Acquire) {
+                        let rem = reap_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match done.recv_timeout(rem.min(Duration::from_millis(5))) {
+                            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                    // When no other exec is active, wait for killed descendants to clear
+                    // `has_supervised` so an immediate follow-up snapshot succeeds.
+                    while self.active_execs.load(Ordering::Acquire) == 1
+                        && k.has_supervised_commands()
+                        && !self.exited.load(Ordering::Acquire)
+                        && Instant::now() < reap_deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
             result
         });
-        vfs.close_all_fds(&thread, &readers);
+        if !readers_closed {
+            vfs.close_all_fds(&thread, &readers);
+        }
         result
     }
 }
@@ -267,9 +307,9 @@ fn drain(
 
 fn collect(
     vfs: &Vfs,
-    done: mpsc::Receiver<TaskExit>,
+    done: &mpsc::Receiver<TaskExit>,
     readers: &FdTable,
-    deadline: Option<Instant>,
+    deadline: Instant,
     exited: &AtomicBool,
     thread: &mut RegisteredThread,
 ) -> Result<WardenExecResult, Errno> {
@@ -280,7 +320,7 @@ fn collect(
         if exited.load(Ordering::Acquire) {
             return Err(Errno::ESRCH);
         }
-        if deadline.is_some_and(|t| Instant::now() >= t) {
+        if Instant::now() >= deadline {
             return Err(Errno(110));
         }
         let out = drain(vfs, thread, readers, 0, &mut stdout)?;

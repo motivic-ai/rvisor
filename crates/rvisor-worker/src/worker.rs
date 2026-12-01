@@ -5,6 +5,7 @@
 //! termination routing, drain handling, and exit outbox delivery.
 
 mod exec;
+pub use exec::{EXEC_REPLAY_CACHE_CAPACITY, ExecReplayCache, ExecReplayError};
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -819,6 +820,7 @@ pub struct WorkerShared {
     shutdown: AtomicBool,
     in_flight_snapshots: AtomicUsize,
     in_flight_execs: AtomicUsize,
+    exec_replay: Mutex<exec::ExecReplayCache>,
     next_corr_id: AtomicU64,
     next_snapshot_id: AtomicU64,
 }
@@ -1053,6 +1055,7 @@ impl WorkerShared {
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
             in_flight_execs: AtomicUsize::new(0),
+            exec_replay: Mutex::new(exec::ExecReplayCache::new()),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         }))
@@ -2318,6 +2321,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         shutdown: AtomicBool::new(false),
         in_flight_snapshots: AtomicUsize::new(0),
         in_flight_execs: AtomicUsize::new(0),
+        exec_replay: Mutex::new(exec::ExecReplayCache::new()),
         next_corr_id: AtomicU64::new(1_000_000),
         next_snapshot_id: AtomicU64::new(1),
     });
@@ -5068,6 +5072,7 @@ mod tests {
             shutdown: AtomicBool::new(false),
             in_flight_snapshots: AtomicUsize::new(0),
             in_flight_execs: AtomicUsize::new(0),
+            exec_replay: Mutex::new(exec::ExecReplayCache::new()),
             next_corr_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
         })
@@ -6263,5 +6268,70 @@ mod tests {
                     .contains(&(JobId::new(1, i as u64 + 1), PlacementEpoch(1)))
             );
         }
+    }
+
+    #[test]
+    fn exec_replay_full_returns_busy_without_evicting_and_admits_after_expiry() {
+        use rvisor_protocol::{
+            EXEC_REQUEST_WINDOW_MS, WardenExec, WardenExecResult, WorkerExecRequest,
+        };
+        let tmp = TestTempDir::new("rvisor-unit-exec-replay");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        );
+        *shared.exec_replay.lock().unwrap() =
+            ExecReplayCache::with_capacity_and_window(2, EXEC_REQUEST_WINDOW_MS);
+
+        let make_req = |id: u8, issued: u64| WorkerExecRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            request_id: [id; 16],
+            issued_unix_ms: issued,
+            exec: WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: None,
+                timeout_ms: 1000,
+            },
+            auth: [0; 32],
+        };
+        let t0 = 1_700_000_000_000u64;
+        // Admitted into the replay cache (then rejected as sandbox not found, -3, since no sandbox).
+        assert!(matches!(
+            exec::run_at(&shared, make_req(1, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert!(matches!(
+            exec::run_at(&shared, make_req(2, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        // Cache is full of live entries -> refuses with -16 (busy) without evicting id 1 or 2.
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, t0), true, t0),
+            WardenExecResult::Failed { code: -16, .. }
+        ));
+        // Live entries 1 and 2 are still present (duplicate -> -3, not -16).
+        assert!(matches!(
+            exec::run_at(&shared, make_req(1, t0), true, t0),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        // At exact expiry boundary (t0 + window), entries are still live -> still busy (-16).
+        let at_edge = t0 + EXEC_REQUEST_WINDOW_MS;
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, at_edge), true, at_edge),
+            WardenExecResult::Failed { code: -16, .. }
+        ));
+        // One millisecond past expiry, entries 1 and 2 age out and id 3 is admitted (reaches lookup -> -3).
+        let after = at_edge + 1;
+        assert!(matches!(
+            exec::run_at(&shared, make_req(3, after), true, after),
+            WardenExecResult::Failed { code: -3, .. }
+        ));
+        assert_eq!(shared.exec_replay.lock().unwrap().len(), 1);
     }
 }

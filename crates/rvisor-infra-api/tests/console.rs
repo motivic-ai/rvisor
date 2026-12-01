@@ -33,6 +33,8 @@ enum Mode {
     Status(ConsoleStatus),
     CloseWithoutReply,
     SendThenEnd,
+    ExecFail(i32),
+    HangExec,
 }
 
 #[derive(Default)]
@@ -53,7 +55,7 @@ struct MockWorker {
 fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
     let mut hdr = [0u8; FrameHeader::WIRE_LEN];
     stream.read_exact(&mut hdr).ok()?;
-    let h = FrameHeader::decode(&hdr).ok()?;
+    let h = FrameHeader::decode_worker(&hdr).ok()?;
     let mut full = hdr.to_vec();
     full.resize(FrameHeader::WIRE_LEN + h.payload_len as usize, 0);
     stream.read_exact(&mut full[FrameHeader::WIRE_LEN..]).ok()?;
@@ -92,18 +94,33 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
     };
     let reply = match msg {
         WorkerMessage::ExecRequest(req) => {
-            assert_eq!(req.exec.argv, ["/bin/echo", "two words"]);
-            assert_eq!(req.exec.env, [("FLAG".into(), "x=y".into())]);
-            assert_eq!(req.exec.workdir.as_deref(), Some("/tmp"));
-            assert_eq!(req.exec.timeout_ms, Some(100));
-            WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
-                job_id: req.job_id,
-                result: rvisor_protocol::WardenExecResult::Exited {
-                    exit_code: 7,
-                    stdout: b"stdout\n".to_vec(),
-                    stderr: b"stderr\n".to_vec(),
-                },
-            })
+            assert_ne!(req.request_id, [0; 16]);
+            assert!(req.issued_unix_ms > 0);
+            if mode == Mode::HangExec {
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            }
+            if let Mode::ExecFail(code) = mode {
+                WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: rvisor_protocol::WardenExecResult::Failed {
+                        code,
+                        message: format!("mock fail {code}"),
+                    },
+                })
+            } else {
+                WorkerMessage::ExecResponse(rvisor_protocol::WorkerExecResponse {
+                    job_id: req.job_id,
+                    result: rvisor_protocol::WardenExecResult::Exited {
+                        exit_code: 7,
+                        stdout: format!("{}:{}", req.exec.argv.join(" "), req.exec.timeout_ms)
+                            .into_bytes(),
+                        stderr: b"stderr\n".to_vec(),
+                    },
+                })
+            }
         }
         WorkerMessage::ConsoleAttachRequest(req) => {
             seen.lock().unwrap().attaches.push(req);
@@ -135,8 +152,12 @@ fn serve_peer(mut stream: TcpStream, mode: Mode, seen: &Mutex<Seen>, stop: &Atom
         _ => return,
     };
     let is_attach = matches!(reply, WorkerMessage::ConsoleAttachResponse(_));
+    let version = match reply {
+        WorkerMessage::ExecResponse(_) => rvisor_protocol::EXEC_PROTOCOL_VERSION,
+        _ => 3,
+    };
     if stream
-        .write_all(&reply.encode_frame_with_version(3, corr).unwrap())
+        .write_all(&reply.encode_frame_with_version(version, corr).unwrap())
         .is_err()
         || !is_attach
         || status != ConsoleStatus::Ok
@@ -907,7 +928,90 @@ fn exec_returns_the_status_and_separate_output_from_the_placed_worker() {
     let result = read_body(&mut stream, &headers);
     ready.join().unwrap();
     assert_eq!(status, 200, "{result}");
-    assert!(result.contains(r#""stdout":"stdout\n""#));
+    assert!(
+        result.contains(r#""stdout":"/bin/echo two words:100""#),
+        "{result}"
+    );
     assert!(result.contains(r#""stderr":"stderr\n""#));
     assert!(result.contains(r#""exit_code":7"#));
+    assert!(result.contains(r#""timeout_ms":100"#), "{result}");
+}
+
+#[test]
+fn exec_defaults_timeout_maps_worker_errors_and_unblocks_on_shutdown() {
+    use rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS;
+
+    let stack = Stack::start(Mode::Echo, None);
+    let id = stack.create_placed(None);
+    stack.log.report_ready(ReadyReport {
+        job_id: id,
+        attempt: Attempt(1),
+        epoch: EPOCH,
+        ready: true,
+        control_endpoint: "local".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+
+    let post_exec = |addr: SocketAddr, body: &str| {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let (status, headers) = read_head(&mut stream);
+        let text = read_body(&mut stream, &headers);
+        (status, text)
+    };
+
+    // Omitted and null timeout_ms both resolve to DEFAULT_EXEC_TIMEOUT_MS and return it.
+    for body in [
+        r#"{"cmd":["/bin/true"]}"#,
+        r#"{"cmd":["/bin/true"],"timeout_ms":null}"#,
+    ] {
+        let (status, text) = post_exec(stack.addr(), body);
+        assert_eq!(status, 200, "{text}");
+        assert!(
+            text.contains(&format!(r#""timeout_ms":{DEFAULT_EXEC_TIMEOUT_MS}"#)),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("/bin/true:{DEFAULT_EXEC_TIMEOUT_MS}")),
+            "{text}"
+        );
+    }
+
+    // Worker -3 -> 409 worker_job_not_found; -95 -> 501 not_implemented; -110 -> 408 with timeout_ms.
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-3);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 409, "{text}");
+    assert!(text.contains(r#""error":"worker_job_not_found""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-95);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"]}"#);
+    assert_eq!(status, 501, "{text}");
+    assert!(text.contains(r#""error":"not_implemented""#), "{text}");
+
+    *stack.worker.mode.lock().unwrap() = Mode::ExecFail(-110);
+    let (status, text) = post_exec(stack.addr(), r#"{"cmd":["/bin/true"],"timeout_ms":450}"#);
+    assert_eq!(status, 408, "{text}");
+    assert!(text.contains(r#""error":"exec_timeout""#), "{text}");
+    assert!(text.contains(r#""timeout_ms":450"#), "{text}");
+
+    // Server shutdown must not wait for a long exec timeout.
+    *stack.worker.mode.lock().unwrap() = Mode::HangExec;
+    let addr = stack.addr();
+    let req_thread =
+        thread::spawn(move || post_exec(addr, r#"{"cmd":["/bin/sleep","60"],"timeout_ms":60000}"#));
+    thread::sleep(Duration::from_millis(100));
+    let drop_start = Instant::now();
+    drop(stack);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(3),
+        "shutdown stalled on in-flight exec for {:?}",
+        drop_start.elapsed()
+    );
+    let _ = req_thread.join();
 }

@@ -104,7 +104,7 @@ pub fn read_worker_frame<R: Read>(
     let Some(hdr_buf) = read_exact_or_eof(reader, FrameHeader::WIRE_LEN)? else {
         return Ok(None);
     };
-    let hdr = FrameHeader::decode(&hdr_buf)
+    let hdr = FrameHeader::decode_worker(&hdr_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     let payload_len = hdr.payload_len as usize;
     if payload_len > MAX_FRAME_PAYLOAD {
@@ -224,7 +224,7 @@ impl WardenFrameReader {
         if self.buf.len() < FrameHeader::WIRE_LEN {
             return Ok(None);
         }
-        let hdr = FrameHeader::decode(&self.buf[..FrameHeader::WIRE_LEN])
+        let hdr = FrameHeader::decode_warden(&self.buf[..FrameHeader::WIRE_LEN])
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         let payload_len = hdr.payload_len as usize;
         if payload_len > MAX_FRAME_PAYLOAD {

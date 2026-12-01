@@ -8,15 +8,21 @@ use crate::ids::{
 use crate::peer_auth::{PEER_AUTH_LEN, PeerAuth};
 use crate::records::ExitRecord;
 use crate::{
-    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, FRAME_MAGIC, JOIN_GPU_CLASSES_VERSION,
-    MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION, WireError,
-    is_supported_version,
+    CONSOLE_PROTOCOL_VERSION, DEFAULT_FRAME_VERSION, EXEC_PROTOCOL_VERSION, FRAME_MAGIC,
+    JOIN_GPU_CLASSES_VERSION, MAX_FRAME_PAYLOAD_LEN, SPAWN_BARE_PROTOCOL_VERSION,
+    SPAWN_TENANT_PROTOCOL_VERSION, WireError, is_supported_version,
 };
 
-/// A session version, or a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`].
+/// A session version, a `JoinRequest` at [`JOIN_GPU_CLASSES_VERSION`], or an exec frame at
+/// [`EXEC_PROTOCOL_VERSION`].
 fn is_supported_frame(version: u16, msg_type: u16) -> bool {
     is_supported_version(version)
         || (version == JOIN_GPU_CLASSES_VERSION && msg_type == WorkerMessage::MSG_JOIN_REQ)
+        || (version == EXEC_PROTOCOL_VERSION
+            && matches!(
+                msg_type,
+                WorkerMessage::MSG_EXEC_REQ | WorkerMessage::MSG_EXEC_RESP
+            ))
 }
 
 /// Fixed 20-byte frame header preceding every binary protocol message.
@@ -46,10 +52,16 @@ impl FrameHeader {
         Self::decode_with(bytes, |version, _| is_supported_version(version))
     }
 
-    /// Header on the worker channel: a session version, or a `JoinRequest` at
-    /// [`JOIN_GPU_CLASSES_VERSION`].
+    /// Header on the worker channel: a session version, a `JoinRequest` at
+    /// [`JOIN_GPU_CLASSES_VERSION`], or an exec frame at [`EXEC_PROTOCOL_VERSION`].
     pub fn decode_worker(bytes: &[u8]) -> Result<Self, WireError> {
         Self::decode_with(bytes, is_supported_frame)
+    }
+
+    /// Header on the warden channel: a session version, or an exec frame at
+    /// [`EXEC_PROTOCOL_VERSION`].
+    pub fn decode_warden(bytes: &[u8]) -> Result<Self, WireError> {
+        Self::decode_with(bytes, crate::warden::is_supported_warden_frame)
     }
 
     fn decode_with(bytes: &[u8], supported: fn(u16, u16) -> bool) -> Result<Self, WireError> {
@@ -729,7 +741,9 @@ impl WorkerMessage {
     ) -> Result<Vec<u8>, WireError> {
         let join_with_classes =
             version == JOIN_GPU_CLASSES_VERSION && matches!(self, Self::JoinRequest(_));
-        if !is_supported_version(version) && !join_with_classes {
+        let exec_frame = version == EXEC_PROTOCOL_VERSION
+            && matches!(self, Self::ExecRequest(_) | Self::ExecResponse(_));
+        if !is_supported_version(version) && !join_with_classes && !exec_frame {
             return Err(WireError::UnsupportedVersion(version));
         }
         let mut payload = Vec::new();
@@ -989,19 +1003,21 @@ impl WorkerMessage {
                 return Err(WireError::UnsupportedVersion(version));
             }
             Self::ExecRequest(m) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < EXEC_PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 put_u64(&mut payload, m.leader_term.0);
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
                 put_u64(&mut payload, m.epoch.0);
+                payload.extend_from_slice(&m.request_id);
+                put_u64(&mut payload, m.issued_unix_ms);
                 m.exec.encode(&mut payload)?;
                 payload.extend_from_slice(&m.auth);
                 Self::MSG_EXEC_REQ
             }
             Self::ExecResponse(m) => {
-                if version < crate::EXEC_PROTOCOL_VERSION {
+                if version < EXEC_PROTOCOL_VERSION {
                     return Err(WireError::UnsupportedVersion(version));
                 }
                 payload.extend_from_slice(&m.job_id.to_le_bytes());
@@ -1541,17 +1557,19 @@ impl WorkerMessage {
                     message,
                 })
             }
-            Self::MSG_EXEC_REQ if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_REQ if version >= EXEC_PROTOCOL_VERSION => {
                 Self::ExecRequest(crate::WorkerExecRequest {
                     leader_term: LeaderTerm(cur.get_u64()?),
                     lease_term: LeaseTerm(cur.get_u64()?),
                     job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                     epoch: PlacementEpoch(cur.get_u64()?),
+                    request_id: cur.get_array::<16>()?,
+                    issued_unix_ms: cur.get_u64()?,
                     exec: crate::WardenExec::decode(&mut cur)?,
                     auth: cur.get_array::<PEER_AUTH_LEN>()?,
                 })
             }
-            Self::MSG_EXEC_RESP if version >= crate::EXEC_PROTOCOL_VERSION => {
+            Self::MSG_EXEC_RESP if version >= EXEC_PROTOCOL_VERSION => {
                 Self::ExecResponse(crate::WorkerExecResponse {
                     job_id: JobId::from_le_bytes(cur.get_array::<10>()?),
                     result: crate::WardenExecResult::decode(&mut cur)?,

@@ -193,7 +193,13 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let gate = match self.teardown_gate.try_write() {
                 Ok(gate) => gate,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(if self.exited.load(Ordering::Acquire) {
+                        WardenError::SandboxExited
+                    } else {
+                        busy()
+                    });
+                }
             };
             if self
                 .kernel
