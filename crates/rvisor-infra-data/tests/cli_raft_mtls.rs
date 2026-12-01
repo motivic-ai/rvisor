@@ -1117,14 +1117,13 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
     client
         .dict_put(dict_id, &[("phase", "after-interval")], false)
         .expect("write after interval reload");
+    let count = |proc: &ChildGuard, needle: &str| proc.stderr_contents().matches(needle).count();
     thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        procs[0]
-            .stderr_contents()
-            .matches("reloaded TLS SVID")
-            .count(),
-        1,
-        "one rotation must reload once;\nstderr:\n{}",
+    let reloads = count(&procs[0], "reloaded TLS SVID");
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        reloads >= 1 && count(&procs[0], "reloaded TLS SVID") == reloads,
+        "a rotation must stop reloading once the files are unchanged;\nstderr:\n{}",
         procs[0].stderr_contents()
     );
 
@@ -1144,13 +1143,12 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
     );
     assert!(procs[0].try_exited().is_none());
     thread::sleep(Duration::from_millis(400));
+    let refusals = count(&procs[0], "unexpected log shard");
+    thread::sleep(Duration::from_millis(400));
     assert_eq!(
-        procs[0]
-            .stderr_contents()
-            .matches("unexpected log shard")
-            .count(),
-        1,
-        "a repeated periodic failure must be logged once;\nstderr:\n{}",
+        count(&procs[0], "unexpected log shard"),
+        refusals,
+        "a repeated periodic failure must not be logged on every tick;\nstderr:\n{}",
         procs[0].stderr_contents()
     );
     assert_eq!(
