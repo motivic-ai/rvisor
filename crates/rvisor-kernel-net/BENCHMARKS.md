@@ -3728,11 +3728,12 @@ Retransmits across all 80 runs: 0/0 (0 fast recoveries, 0 RTOs, 0 PAWS drops)
 
 ---
 
-# Phase 2 Step 8 Final (Waves 4–5 + `#1103` + `#1090` + `#1175`): gVisor `net-sockets` Conformance on Committed `main`
+# gVisor `net-sockets` Conformance on Committed `main` (Phase 2 Final + Phase 3 Wave 6)
 
 ## Environment & Command
 
-- **Commit:** `104ba17e1b656483c5af1aab5193672cf4836428` (`origin/main`, covering `#1103` `SO_RCVTIMEO`/`SO_SNDTIMEO`/`MSG_ERRQUEUE`/`TIOCOUTQ`/blocking `sendmsg`, `#1090` `sendmmsg`/`recvmmsg`, `#1166` Wave 4, `#1201` Wave 5, and `#1175` `IP_RECVERR`/`IPV6_RECVERR`)
+- **Latest commit:** `425e701141bcd50699581894baa7206202e0b64f` (`origin/main`, covering Phase 3 Wave 6a `#1285` `NETLINK_ROUTE` addr/route/rule CRUD + ordering + multicast and Wave 6b `#1287` TCP non-blocking connect/shutdown/listen/`TCP_MAXSEG` + UDP `MSG_ERRQUEUE`/`IPV6_RECVERR`)
+- **Phase 2 final checkpoint (`104ba17e`):** `origin/main` covering `#1103`, `#1090`, `#1166`, `#1201`, and `#1175`
 - **Intermediate checkpoint (`808ed8ef`):** `origin/main` after `#1103` + `#1090` + Wave 4 (`#1166`), before Wave 5 (`#1201`) and `#1175`
 - **Toolchain & build:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` (`rvisor-warden v1`, `rvisor-conformance`)
 - **Host:** Linux `x86_64`, kernel `6.18.58.1-microsoft-standard-WSL2`, AMD Ryzen 9 9950X3D (16 cores / 32 threads), 78 GiB RAM
@@ -3762,47 +3763,48 @@ cargo xtask conform run \
 | Wave 2 | `#1099` (`8d8a8e39`) | 1,963 / 4,323 | 45.4% | 53.3% | +290 |
 | Wave 3 | `#1136` (`ad41d643`) | 2,012 / 4,323 | 46.5% | 54.6% | +49 |
 | `#1103` + `#1090` + Wave 4 | `#1166` (`808ed8ef`) | 3,513 / 4,323 | 81.3% | 96.0% | +1,501 |
-| **Wave 5 + `#1175` (Phase 2 Final)** | **`#1201` + `#1175` (`104ba17e`)** | **3,635 / 4,323** | **84.1%** | **97.8%** | **+122** |
+| Wave 5 + `#1175` (Phase 2 Final) | `#1201` + `#1175` (`104ba17e`) | 3,635 / 4,323 | 84.1% | 97.8% | +122 |
+| **Phase 3 Wave 6 (`#1285` + `#1287`)** | **`#1285` (`fa54294b`) + `#1287` (`425e7011`)** | **3,688 / 4,323** | **85.3%** | **98.3%** | **+53** |
 
-## 3-Column Summary on Committed `main` (`104ba17e`)
+## 3-Column Summary on Committed `main` (`425e7011`)
 
-| Metric | `native` (host) | `runsc` (`systrap`, `release-20261123.2`) | `rvisor` (`808ed8ef`, pre-Wave 5) | **`rvisor` (`104ba17e`, Phase 2 Final)** |
+| Metric | `native` (host) | `runsc` (`systrap`, `release-20261123.2`) | `rvisor` (`104ba17e`, Phase 2 Final) | **`rvisor` (`425e7011`, Phase 3 Wave 6)** |
 |---|---:|---:|---:|---:|
 | Binaries passed | 14 / 17 (82.4%) | 8 / 17 (47.1%) | 6 / 17 (35.3%) | **6 / 17 (35.3%)** |
-| Binaries failed / crashed / timed out | 0 / 0 / 3 | 4 / 0 / 5 | 7 / 0 / 4 | **8 / 0 / 3** |
-| Subtests passed | 3,628 / 4,323 (83.9%) | 2,794 / 4,323 (64.6%) | 3,513 / 4,323 (81.3%) | **3,635 / 4,323 (84.1%)** |
-| Subtests failed / skipped / crashed | 0 / 258 / 3 | 81 / 81 / 5 | 96 / 154 / 4 | **168 / 165 / 3** |
-| Subtests not run | 434 | 1,362 | 556 | **352** |
-| Pass rate on native-passing subtests | 3,628 / 3,628 (100.0%) | 2,755 / 3,628 (75.9%) | 3,483 / 3,628 (96.0%) | **3,548 / 3,628 (97.8%)** |
-| Wall time | 37.24s | 39.26s | 37.16s | **37.16s** |
+| Binaries failed / crashed / timed out | 0 / 0 / 3 | 4 / 0 / 5 | 8 / 0 / 3 | **8 / 0 / 3** |
+| Subtests passed | 3,628 / 4,323 (83.9%) | 2,805 / 4,323 (64.9%) | 3,635 / 4,323 (84.1%) | **3,688 / 4,323 (85.3%)** |
+| Subtests failed / skipped / crashed | 0 / 258 / 3 | 81 / 81 / 5 | 168 / 165 / 3 | **115 / 165 / 3** |
+| Subtests not run | 434 | 1,351 | 352 | **352** |
+| Pass rate on native-passing subtests | 3,628 / 3,628 (100.0%) | 2,766 / 3,628 (76.2%) | 3,548 / 3,628 (97.8%) | **3,565 / 3,628 (98.3%)** |
+| Wall time | 37.26s | 39.28s | 37.16s | **37.15s** |
 
-On committed `main` (`104ba17e`), `rvisor` passes **3,635 / 4,323 (84.1%)** subtests — exceeding even native Linux on this host (`3,628 / 4,323`, `83.9%`), passing **97.8% (3,548 / 3,628)** of every subtest that passes natively, finishing **+841 subtests ahead of `runsc` (`2,794 / 4,323`, `64.6%`)**, and completing in **37.16s** wall time (faster than both native `37.24s` and `runsc` `39.26s`).
+On committed `main` (`425e7011`), `rvisor` passes **3,688 / 4,323 (85.3%)** subtests — **`+60` above native Linux total (`3,628 / 4,323`, `83.9%`)**, passing **98.3% (`3,565 / 3,628`)** of every subtest that passes natively, finishing **`+883` subtests ahead of `runsc` (`2,805 / 4,323`, `64.9%`)**, and completing in **37.15s** wall time (faster than both native `37.26s` and `runsc` `39.28s`).
 
 ## Per-Binary Comparison (`--preset net-sockets`, 17 Binaries)
 
-| Binary | Tier | `native` | `runsc` (`systrap`) | `rvisor` (`808ed8ef`) | **`rvisor` (`104ba17e`)** | Delta (`808ed8ef` -> `104ba17e`) |
+| Binary | Tier | `native` | `runsc` (`systrap`) | `rvisor` (`104ba17e`) | **`rvisor` (`425e7011`)** | Delta (`104ba17e` -> `425e7011`) |
 |---|---|---|---|---|---|---:|
 | `socket_blocking_local_test` | `threaded` | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | `passed` (18/18) | 0 |
 | `socket_capability_test` | `single-thread` | `passed` (1/2, 1 skip) | `passed` (2/2) | `failed` (0/2, 2 fail) | `failed` (0/2, 2 fail) | 0 |
 | `socket_domain_test` | `single-thread` | `passed` (612/636, 24 skip) | `failed` (588/636, 24 fail) | `failed` (588/636, 24 fail) | `failed` (588/636, 24 fail) | 0 |
 | `socket_ip_tcp_loopback_test` | `single-thread` | `passed` (306/318, 12 skip) | `failed` (294/318, 12 fail) | `failed` (294/318, 12 fail) | `failed` (294/318, 12 fail) | 0 |
-| `socket_ip_udp_loopback_test` | `single-thread` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail) | `failed` (518/552, 18 fail) | `failed` (522/552, 14 fail) | **+4** |
+| `socket_ip_udp_loopback_test` | `single-thread` | `passed` (536/552, 16 skip) | `failed` (524/552, 12 fail) | `failed` (522/552, 14 fail) | `failed` (524/552, 12 fail) | **+2** |
 | `socket_ipv4_udp_unbound_loopback_test` | `single-thread` | `timed_out` (48/92, 1 fail) | `timed_out` (48/92, 1 fail) | `timed_out` (48/92, 1 fail) | `timed_out` (48/92, 1 fail) | 0 |
 | `socket_ipv6_udp_unbound_loopback_test` | `single-thread` | `passed` (4/4) | `passed` (4/4) | `passed` (4/4) | `passed` (4/4) | 0 |
-| `socket_netlink_route_test` | `single-thread` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 3 fail) | `timed_out` (21/120, 24 fail) | `failed` (44/120, 67 fail) | **+23** |
+| `socket_netlink_route_test` | `single-thread` | `passed` (44/120, 76 skip) | `timed_out` (68/120, 3 fail) | `failed` (44/120, 67 fail) | `failed` (57/120, 54 fail) | **+13** |
 | `socket_netlink_uevent_test` | `single-thread` | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | `passed` (3/3) | 0 |
 | `socket_non_stream_blocking_local_test` | `threaded` | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | `passed` (25/25) | 0 |
 | `socket_test` | `single-thread` | `passed` (10/10) | `passed` (10/10) | `failed` (9/10, 1 fail) | `failed` (9/10, 1 fail) | 0 |
-| `socket_unix_dgram_local_test` | `threaded` | `timed_out` (362/672, 1 fail) | `timed_out` (291/672, 25 fail) | `timed_out` (362/672, 1 fail) | `timed_out` (362/672, 1 fail) | 0 |
-| `socket_unix_pair_test` | `threaded` | `passed` (824/949, 125 skip) | `timed_out` (162/949, 1 fail) | `failed` (849/949, 2 fail) | `failed` (849/949, 2 fail) | 0 |
+| `socket_unix_dgram_local_test` | `threaded` | `timed_out` (362/672, 1 fail) | `timed_out` (299/672, 25 fail) | `timed_out` (362/672, 1 fail) | `timed_out` (362/672, 1 fail) | 0 |
+| `socket_unix_pair_test` | `threaded` | `passed` (824/949, 125 skip) | `timed_out` (165/949, 1 fail) | `failed` (849/949, 2 fail) | `failed` (849/949, 2 fail) | 0 |
 | `socket_unix_seqpacket_local_test` | `threaded` | `passed` (348/348) | `passed` (348/348) | `passed` (348/348) | `passed` (348/348) | 0 |
 | `socket_unix_stream_test` | `threaded` | `passed` (216/216) | `passed` (216/216) | `passed` (216/216) | `passed` (216/216) | 0 |
-| `tcp_socket_test` | `threaded` | `timed_out` (107/194, 1 fail) | `timed_out` (36/194, 1 fail) | `timed_out` (54/194, 7 fail) | `timed_out` (149/194, 39 fail) | **+95** |
-| `udp_socket_test` | `threaded` | `passed` (164/164) | `failed` (157/164, 7 fail) | `failed` (156/164, 8 fail) | `failed` (156/164, 8 fail) | 0 |
+| `tcp_socket_test` | `threaded` | `timed_out` (107/194, 1 fail) | `timed_out` (36/194, 1 fail) | `timed_out` (149/194, 39 fail) | `timed_out` (183/194, 5 fail) | **+34** |
+| `udp_socket_test` | `threaded` | `passed` (164/164) | `failed` (157/164, 7 fail) | `failed` (156/164, 8 fail) | `failed` (160/164, 4 fail) | **+4** |
 
 ## Remaining Residual Parity Gaps (Phase 3 Kernel-Assisted Backlog)
 
-The remaining 80 natively-passing subtests that `rvisor` does not yet pass (`3,548 / 3,628`, `97.8%`) are dominated by a small set of cross-crate kernel/VFS items:
+The remaining **63** natively-passing subtests that `rvisor` does not yet pass (`3,565 / 3,628`, `98.3%`) are dominated by a small set of cross-crate kernel/VFS items:
 
 - **`SO_RCVBUFFORCE` capability plumbing (48 subtests across `socket_domain_test`, `socket_ip_tcp_loopback_test`, `socket_ip_udp_loopback_test`):** `runsc` fails all 48 identically; requires propagating `CAP_NET_ADMIN` into `NetSubsystem::setsockopt`.
 - **`ClosedReadBlockingSocket` / `ClosedWriteBlockingSocket` (4 subtests in `tcp_socket_test`):** `rvisor-kernel-sys` `retry_fd_blocking` re-looks up `fd: u32` in `FdTable` on wakeup instead of holding the pinned open file description across concurrent `close`.
@@ -3812,7 +3814,47 @@ The remaining 80 natively-passing subtests that `rvisor` does not yet pass (`3,5
 - **`UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/{0,6}` (2 subtests):** requires `clone(CLONE_NEWPID)`.
 - **`socket_capability_test` (2 subtests):** requires `CAP_NET_RAW` / `CAP_NET_ADMIN` enforcement on raw/packet socket creation.
 
-## Raw Output (`104ba17e`)
+## Raw Output (`425e7011`, Phase 3 Wave 6)
+
+<details>
+<summary>Raw output of <code>cargo xtask conform run --preset net-sockets --compare-runners all</code> at <code>425e7011</code></summary>
+
+```text
+[run 14/17] socket_ipv4_udp_unbound_loopback_test -> timed_out (pass=48 fail=0 skip=4 crash=1 not_run=39 25028ms)
+[run 15/17] socket_unix_dgram_local_test -> timed_out (pass=362 fail=0 skip=0 crash=1 not_run=309 25025ms)
+[run 17/17] tcp_socket_test -> timed_out (pass=107 fail=0 skip=0 crash=1 not_run=86 25028ms)
+[run 6/17] socket_ip_udp_loopback_test -> failed (pass=524 fail=12 skip=16 crash=0 not_run=0 12248ms)
+[run 8/17] socket_domain_test -> failed (pass=588 fail=24 skip=24 crash=0 not_run=0 14254ms)
+[run 9/17] socket_ip_tcp_loopback_test -> failed (pass=294 fail=12 skip=12 crash=0 not_run=0 18344ms)
+[run 10/17] udp_socket_test -> failed (pass=157 fail=7 skip=0 crash=0 not_run=0 2910ms)
+[run 11/17] socket_netlink_route_test -> timed_out (pass=68 fail=2 skip=1 crash=1 not_run=48 25021ms)
+[run 12/17] socket_ipv4_udp_unbound_loopback_test -> timed_out (pass=48 fail=0 skip=4 crash=1 not_run=39 25027ms)
+[run 13/17] socket_unix_dgram_local_test -> timed_out (pass=299 fail=24 skip=0 crash=1 not_run=348 25024ms)
+[run 15/17] socket_unix_pair_test -> timed_out (pass=165 fail=0 skip=24 crash=1 not_run=759 25020ms)
+[run 17/17] tcp_socket_test -> timed_out (pass=36 fail=0 skip=0 crash=1 not_run=157 25020ms)
+[run 2/17] socket_capability_test -> failed (pass=0 fail=2 skip=0 crash=0 not_run=0 56ms)
+[run 4/17] socket_test -> failed (pass=9 fail=1 skip=0 crash=0 not_run=0 54ms)
+[run 6/17] socket_netlink_route_test -> failed (pass=57 fail=54 skip=9 crash=0 not_run=0 9775ms)
+[run 7/17] socket_ip_tcp_loopback_test -> failed (pass=294 fail=12 skip=12 crash=0 not_run=0 12116ms)
+[run 8/17] socket_ip_udp_loopback_test -> failed (pass=524 fail=12 skip=16 crash=0 not_run=0 12116ms)
+[run 9/17] socket_domain_test -> failed (pass=588 fail=24 skip=24 crash=0 not_run=0 12126ms)
+[run 11/17] udp_socket_test -> failed (pass=160 fail=4 skip=0 crash=0 not_run=0 2860ms)
+[run 13/17] socket_unix_pair_test -> failed (pass=849 fail=2 skip=98 crash=0 not_run=0 20960ms)
+[run 14/17] socket_ipv4_udp_unbound_loopback_test -> timed_out (pass=48 fail=0 skip=4 crash=1 not_run=39 25026ms)
+[run 15/17] socket_unix_dgram_local_test -> timed_out (pass=362 fail=0 skip=0 crash=1 not_run=309 25024ms)
+[run 17/17] tcp_socket_test -> timed_out (pass=183 fail=4 skip=2 crash=1 not_run=4 25030ms)
+
+Conformance 3-Column Pass Rate (native | runsc | rvisor) [binary_version=v1]:
+  native  binaries=14/17 (82.4%) | subtests=3628/4323 (83.9%), not_run=434 | wall=37.26s [platform=host]
+  runsc   binaries=8/17 (47.1%) | subtests=2805/4323 (64.9%), not_run=1351 | wall=39.28s [platform=systrap, runsc version release-20261123.2]
+  rvisor  binaries=6/17 (35.3%) | subtests=3688/4323 (85.3%), not_run=352 | wall=37.15s [platform=systrap, warden-mode=direct, rvisor-warden v1]
+  runsc   passes 2766/3628 (76.2%) of the subtests that pass natively
+  rvisor  passes 3565/3628 (98.3%) of the subtests that pass natively
+```
+
+</details>
+
+## Prior Raw Output (`104ba17e`, Phase 2 Final)
 
 <details>
 <summary>Raw output of <code>cargo xtask conform run --preset net-sockets --compare-runners all</code> at <code>104ba17e</code></summary>
