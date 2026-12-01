@@ -2,6 +2,10 @@
 
 This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `workloads`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
+## Python SDK sandbox lifecycle
+
+The [SDK lifecycle benchmark](sdk_lifecycle/README.md) runs create, a guest readiness challenge, exec, a memory snapshot, termination, and restore through both SDKs against existing local stacks. It records each operation's wall time and client CPU, with optional Linux cgroup CPU, memory and process PSS in a separate pass. A fresh challenge and a persisted file verify restored memory and filesystem state.
+
 ## Environment & Metadata
 
 - **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
