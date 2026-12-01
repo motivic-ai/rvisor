@@ -871,6 +871,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit: Some(exit),
             exit_count: 1,
             last_snapshot: Some([0x77; 32]),
+            last_snapshot_incarnation: 1,
             incarnation: 2,
             result: Some(BlobId::new(
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -890,6 +891,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit: None,
             exit_count: 0,
             last_snapshot: None,
+            last_snapshot_incarnation: 0,
             incarnation: 0,
             result: None,
         },
@@ -2482,7 +2484,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
     assert_eq!(owners(&ShardLog::from_snapshot(&snap).unwrap()), expected);
 
     // A log with no owners/snapshots writes the snapshot format older binaries read.
-    // Recording a manifest owner adds 32 bytes for `last_snapshot` on the job plus
+    // Recording a manifest owner adds 40 bytes (32B digest + 8B incarnation) on the job plus
     // 8 + 40 bytes for the trailing `manifest_owners` section.
     let mut plain = ShardLog::in_memory(shard, term);
     plain
@@ -2494,7 +2496,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
         .unwrap();
     assert_eq!(
         plain.encode_snapshot().unwrap().len(),
-        plain_snap.len() + 32 + 8 + 40
+        plain_snap.len() + 32 + 8 + 8 + 40
     );
 
     // Over the RPC surface the tenant still comes from the job, not from the caller.
@@ -2740,7 +2742,7 @@ fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
 
 #[test]
 fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
-    // QueryJobReply always encodes last_snapshot, incarnation, and result with strict length.
+    // QueryJobReply always encodes last_snapshot (+ incarnation when present), incarnation, and result with strict length.
     let reply_none = ControlMessage::QueryJobReply {
         found: true,
         job_id: JobId::new(1, 5),
@@ -2754,6 +2756,7 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        last_snapshot_incarnation: 0,
         incarnation: 0,
         result: None,
     };
@@ -2761,11 +2764,17 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
     let (_, decoded_none) = ControlMessage::decode_frame(&bytes_none).unwrap();
     assert_eq!(decoded_none, reply_none);
 
-    // Truncating the trailing result byte (or earlier) is rejected with BufferTooShort.
-    let truncated_payload = &bytes_none[ControlFrameHeader::WIRE_LEN..bytes_none.len() - 1];
+    // Truncating or extending the payload is rejected.
+    let payload_none = &bytes_none[ControlFrameHeader::WIRE_LEN..];
     assert!(matches!(
-        ControlMessage::decode_payload(16, truncated_payload),
+        ControlMessage::decode_payload(16, &payload_none[..payload_none.len() - 1]),
         Err(WireError::BufferTooShort { .. })
+    ));
+    let mut overlong_none = payload_none.to_vec();
+    overlong_none.push(0);
+    assert!(matches!(
+        ControlMessage::decode_payload(16, &overlong_none),
+        Err(WireError::TrailingBytes(1))
     ));
 
     let reply_some = ControlMessage::QueryJobReply {
@@ -2781,14 +2790,55 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit: None,
         exit_count: 1,
         last_snapshot: Some([0xEE; 32]),
-        incarnation: 0,
+        last_snapshot_incarnation: 2,
+        incarnation: 3,
         result: None,
     };
     let bytes_some = reply_some.encode_frame(2).unwrap();
-    // Adding Some(digest) replaces the 1-byte None tag with 1 + 32 bytes (+32 bytes).
-    assert_eq!(bytes_some.len(), bytes_none.len() + 32);
+    // Adding Some(digest) replaces the 1-byte None tag with 1 + 32 + 8 bytes (+40 bytes).
+    assert_eq!(bytes_some.len(), bytes_none.len() + 40);
     let (_, decoded_some) = ControlMessage::decode_frame(&bytes_some).unwrap();
     assert_eq!(decoded_some, reply_some);
+
+    // Truncating inside or after the last_snapshot_incarnation tag, or adding a trailing byte, is refused.
+    let payload_some = &bytes_some[ControlFrameHeader::WIRE_LEN..];
+    for cut in [1usize, 8, 9] {
+        assert!(matches!(
+            ControlMessage::decode_payload(16, &payload_some[..payload_some.len() - cut]),
+            Err(WireError::BufferTooShort { .. })
+        ));
+    }
+    let mut overlong_some = payload_some.to_vec();
+    overlong_some.push(0);
+    assert!(matches!(
+        ControlMessage::decode_payload(16, &overlong_some),
+        Err(WireError::TrailingBytes(1))
+    ));
+
+    // Encoding last_snapshot: None with a non-zero last_snapshot_incarnation is refused.
+    let invalid_none = ControlMessage::QueryJobReply {
+        found: true,
+        job_id: JobId::new(1, 5),
+        state: JobState::Pending,
+        create_request: Some(make_create([0x91; 16], 10_000)),
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 0,
+        last_snapshot: None,
+        last_snapshot_incarnation: 1,
+        incarnation: 0,
+        result: None,
+    };
+    assert!(matches!(
+        invalid_none.encode_frame(1),
+        Err(WireError::InvalidField(
+            "query_job_reply.last_snapshot_incarnation"
+        ))
+    ));
 
     let reply_with_result = ControlMessage::QueryJobReply {
         found: true,
@@ -2803,6 +2853,7 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit: None,
         exit_count: 0,
         last_snapshot: None,
+        last_snapshot_incarnation: 0,
         incarnation: 0,
         result: Some(BlobId::new(
             BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -3630,4 +3681,189 @@ fn append_exit_with_result_rpc_round_trip_encoding_bounds_and_query_job_over_tcp
 
     drop(client);
     server.shutdown();
+}
+
+#[test]
+fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malformed() {
+    let tmp = TempDir::new("rvisor-log-last-snap-incarnation");
+    let shard = 3u16;
+    let term = LeaderTerm(1);
+    let m1 = [0xA1; 32];
+    let m2 = [0xA2; 32];
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let job_id = log
+        .append_create(term, make_create([0x11; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+    let snap_state = |l: &ShardLog| {
+        let e = l.job(job_id).unwrap();
+        (e.incarnation, e.last_snapshot, e.last_snapshot_incarnation)
+    };
+    assert_eq!(snap_state(&log), (1, None, 0));
+
+    // Incarnation 1: place, snapshot m1, stop.
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1),
+    )
+    .unwrap();
+    assert!(log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert_eq!(snap_state(&log), (1, Some(m1), 1));
+
+    log.append_exit(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 2_000,
+        },
+    )
+    .unwrap();
+
+    // Resume into incarnation 2: digest stays m1, tag stays 1 (< incarnation 2).
+    let mut resume1 = make_create([0x12; 16], 50_000);
+    resume1.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Move,
+        false,
+    );
+    resume1.job_id = job_id;
+    resume1.manifest_digest = m1;
+    log.append_create(term, resume1, 2_500).unwrap();
+    assert_eq!(snap_state(&log), (2, Some(m1), 1));
+
+    // WAL replay right after resume preserves (incarnation=2, last_snapshot=m1, tag=1).
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(snap_state(&log), (2, Some(m1), 1));
+
+    // Shard snapshot/restore right after resume preserves tag < incarnation.
+    let snap_after_resume = log.encode_snapshot().unwrap();
+    let restored_after_resume = ShardLog::from_snapshot(&snap_after_resume).unwrap();
+    assert_eq!(snap_state(&restored_after_resume), (2, Some(m1), 1));
+
+    // Incarnation 2: place, snapshot m2 -> tag updates to 2.
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(2), 1, 1),
+    )
+    .unwrap();
+    assert!(log.record_manifest_owner(term, job_id, m2).unwrap());
+    assert_eq!(snap_state(&log), (2, Some(m2), 2));
+
+    // WAL replay of "create, snapshot, stop, resume, snapshot" matches live path.
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(snap_state(&log), (2, Some(m2), 2));
+
+    // Stop, resume to incarnation 3, and record the SAME digest m2 -> tag advances to 3.
+    log.append_exit(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(2),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 3_000,
+        },
+    )
+    .unwrap();
+    let mut resume2 = make_create([0x13; 16], 50_000);
+    resume2.flags = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::OnDemand,
+        PreemptionOutcome::Move,
+        false,
+    );
+    resume2.job_id = job_id;
+    resume2.manifest_digest = m2;
+    log.append_create(term, resume2, 3_500).unwrap();
+    assert!(log.record_manifest_owner(term, job_id, m2).unwrap());
+    assert_eq!(snap_state(&log), (3, Some(m2), 3));
+
+    // Reopen via WAL, then compact and reopen via snapshot.
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(snap_state(&log), (3, Some(m2), 3));
+    log.compact(4_000).unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(snap_state(&log), (3, Some(m2), 3));
+
+    // remove_manifest_owner clears both last_snapshot and last_snapshot_incarnation.
+    assert!(log.remove_manifest_owner(term, 99, m2).unwrap());
+    assert_eq!(snap_state(&log), (3, None, 0));
+
+    // Hand-built shard snapshot bytes with flag 0x08: strict layout and bounds.
+    let build_job_snap = |incarnation: u64, snap_tail: &[u8]| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+        p.extend_from_slice(&1u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&0u64.to_le_bytes()); // dedup entries
+        p.extend_from_slice(&1u64.to_le_bytes()); // jobs
+        p.extend_from_slice(&job_id.to_le_bytes());
+        p.push(JobState::Pending as u8);
+        p.push(0x08); // last_snapshot flag only
+        p.extend_from_slice(&1u64.to_le_bytes()); // next_epoch
+        p.extend_from_slice(&0u64.to_le_bytes()); // exit_count
+        p.extend_from_slice(&0u64.to_le_bytes()); // total_exits
+        p.extend_from_slice(&incarnation.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+        p.extend_from_slice(&1u64.to_le_bytes()); // updated_log_index
+        p.extend_from_slice(&make_create([0x14; 16], 10_000).encode().unwrap());
+        p.extend_from_slice(snap_tail);
+        build_snapshot(&p)
+    };
+
+    // Valid: 32-byte digest + 8-byte incarnation <= job.incarnation.
+    let mut valid_tail = m1.to_vec();
+    valid_tail.extend_from_slice(&1u64.to_le_bytes());
+    let ok = ShardLog::from_snapshot(&build_job_snap(2, &valid_tail)).unwrap();
+    assert_eq!(snap_state(&ok), (2, Some(m1), 1));
+
+    // Truncated (digest only, missing 8B tag; or 7B of tag) is refused.
+    assert!(matches!(
+        ShardLog::from_snapshot(&build_job_snap(2, &m1)),
+        Err(LogError::Corruption(_))
+    ));
+    assert!(matches!(
+        ShardLog::from_snapshot(&build_job_snap(2, &valid_tail[..39])),
+        Err(LogError::Corruption(_))
+    ));
+    // Over-long (+1 trailing byte) is refused.
+    let mut overlong_tail = valid_tail.clone();
+    overlong_tail.push(0);
+    assert!(matches!(
+        ShardLog::from_snapshot(&build_job_snap(2, &overlong_tail)),
+        Err(LogError::Corruption(_))
+    ));
+    // Tag == 0 or tag > incarnation is refused.
+    let mut zero_tag = m1.to_vec();
+    zero_tag.extend_from_slice(&0u64.to_le_bytes());
+    assert!(matches!(
+        ShardLog::from_snapshot(&build_job_snap(2, &zero_tag)),
+        Err(LogError::Corruption(_))
+    ));
+    let mut future_tag = m1.to_vec();
+    future_tag.extend_from_slice(&3u64.to_le_bytes());
+    assert!(matches!(
+        ShardLog::from_snapshot(&build_job_snap(2, &future_tag)),
+        Err(LogError::Corruption(_))
+    ));
 }
