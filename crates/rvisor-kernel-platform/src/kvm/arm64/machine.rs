@@ -16,12 +16,13 @@ use super::super::sys::{
 use super::super::vm::{Kvm, RamSlots, RunPage};
 use super::uapi::{
     KVM_ARM_PREFERRED_TARGET, KVM_ARM_VCPU_INIT, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
-    KVM_CAP_ARM_PSCI_0_2, KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD,
-    KVM_CAP_MAX_VCPUS, KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_CAP_ARM_INJECT_EXT_DABT, KVM_CAP_ARM_NISV_TO_USER, KVM_CAP_ARM_PSCI_0_2,
+    KVM_CAP_ARM_VM_IPA_SIZE, KVM_CAP_IOEVENTFD, KVM_CAP_IRQFD, KVM_CAP_MAX_VCPUS,
+    KVM_CREATE_DEVICE, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
     KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_TYPE_ARM_VGIC_V3,
     KVM_GET_ONE_REG, KVM_REG_ARM64_CORE_PC, KVM_REG_ARM64_CORE_X0, KVM_REG_ARM64_SYSREG_MPIDR_EL1,
-    KVM_SET_ONE_REG, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST, KvmCreateDevice,
-    KvmOneReg, KvmVcpuInit, MPIDR_AFFINITY_MASK,
+    KVM_SET_ONE_REG, KVM_SET_VCPU_EVENTS, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
+    KvmCreateDevice, KvmOneReg, KvmVcpuEvents, KvmVcpuInit, MPIDR_AFFINITY_MASK,
 };
 
 pub(super) const SPI_COUNT: u32 = 96;
@@ -162,6 +163,29 @@ impl Arm64 {
         let raw = get_one_reg(&guard, KVM_REG_ARM64_SYSREG_MPIDR_EL1)?;
         Ok(raw & MPIDR_AFFINITY_MASK)
     }
+
+    /// Injects a synchronous external data abort at the address of the
+    /// `VmExit::Nisv` that `vcpu` has just returned. Call it only as the answer
+    /// to that exit, before `settle` or another `run`: KVM takes the address
+    /// from the exiting fault.
+    ///
+    /// Fails with [`PlatformError::InvalidArgument`] while `vcpu` is inside
+    /// [`VcpuFd::run`].
+    pub fn inject_external_data_abort(vcpu: &VcpuFd) -> Result<(), PlatformError> {
+        let guard = vcpu.lock()?;
+        // A zero `serror_pending` leaves a pending SError as it is.
+        let events = KvmVcpuEvents {
+            ext_dabt_pending: 1,
+            ..KvmVcpuEvents::default()
+        };
+        kvm_ioctl(
+            guard.as_raw_fd(),
+            KVM_SET_VCPU_EVENTS,
+            (&raw const events) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
 }
 
 impl MachineArch for Arm64 {
@@ -182,6 +206,8 @@ impl MachineArch for Arm64 {
             || kvm.check_extension(KVM_CAP_ARM_PSCI_0_2) <= 0
             || kvm.check_extension(KVM_CAP_IRQFD) <= 0
             || kvm.check_extension(KVM_CAP_IOEVENTFD) <= 0
+            || kvm.check_extension(KVM_CAP_ARM_NISV_TO_USER) <= 0
+            || kvm.check_extension(KVM_CAP_ARM_INJECT_EXT_DABT) <= 0
             || kvm.check_extension(KVM_CAP_ARM_VM_IPA_SIZE) < c_long::from(vm_cfg.ipa_bits)
         {
             return Err(PlatformError::Unsupported);
@@ -219,6 +245,7 @@ impl MachineArch for Arm64 {
 
         let vm = kvm.create_vm(c_long::from(vm_cfg.ipa_bits))?;
         let dirty_ring_bytes = vm.enable_dirty_ring().ok_or(PlatformError::Unsupported)?;
+        vm.enable_cap(KVM_CAP_ARM_NISV_TO_USER as u32, [0; 4])?;
         ensure_kick_signal_handler()?;
 
         let mmap_size = kvm.vcpu_mmap_size()?;

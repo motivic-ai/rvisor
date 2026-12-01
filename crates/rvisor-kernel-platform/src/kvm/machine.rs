@@ -18,6 +18,8 @@ use super::sys::{
     KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN, KVM_SYSTEM_EVENT_SUSPEND,
     errno_to_platform_error, last_errno, syscall,
 };
+#[cfg(target_arch = "aarch64")]
+use super::sys::{KVM_EXIT_ARM_NISV, KVM_RUN_OFF_ARM_NISV_ESR_ISS, KVM_RUN_OFF_ARM_NISV_FAULT_IPA};
 #[cfg(target_arch = "x86_64")]
 use super::sys::{
     KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_IO_COUNT,
@@ -885,7 +887,24 @@ impl VcpuFd {
                 };
                 Ok(VmExit::InternalError(suberror))
             }
-            _ => Err(PlatformError::Unsupported),
+            #[cfg(target_arch = "aarch64")]
+            KVM_EXIT_ARM_NISV => {
+                // SAFETY: `arm_nisv.esr_iss` (32..40) and `arm_nisv.fault_ipa` (40..48)
+                // lie below `KVM_RUN_MIN_MMAP_SIZE`, and caller holds `ExclusiveGuard`
+                // on this vCPU.
+                let (esr_iss, fault_ipa) = unsafe {
+                    (
+                        core::ptr::read_volatile(
+                            (base + KVM_RUN_OFF_ARM_NISV_ESR_ISS) as *const u64,
+                        ),
+                        core::ptr::read_volatile(
+                            (base + KVM_RUN_OFF_ARM_NISV_FAULT_IPA) as *const u64,
+                        ),
+                    )
+                };
+                Ok(VmExit::Nisv { esr_iss, fault_ipa })
+            }
+            other => Ok(VmExit::Unknown(other)),
         }
     }
 
@@ -1009,6 +1028,19 @@ pub enum VmExit {
     FailEntry(u64),
     /// KVM internal error (`KVM_EXIT_INTERNAL_ERROR`).
     InternalError(u32),
+    /// Guest data abort outside every memory slot with no instruction syndrome
+    /// (`KVM_EXIT_ARM_NISV`, `ESR_EL2.ISV == 0`). KVM has not skipped the
+    /// faulting instruction: the caller either answers at once with
+    /// `Arm64::inject_external_data_abort` or stops the guest.
+    #[cfg(target_arch = "aarch64")]
+    Nisv {
+        /// Valid bits from `ESR_EL2` (`kvm_run.arm_nisv.esr_iss`).
+        esr_iss: u64,
+        /// Faulting intermediate physical address (`kvm_run.arm_nisv.fault_ipa`).
+        fault_ipa: u64,
+    },
+    /// An exit reason this crate does not decode, carrying `kvm_run.exit_reason`.
+    Unknown(u32),
 }
 
 /// Kind of guest system event reported in [`VmExit::SystemEvent`].

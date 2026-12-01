@@ -280,6 +280,24 @@ impl Vm {
         reset_dirty_rings(self.fd.as_raw_fd()).map_err(errno_to_platform_error)
     }
 
+    /// Enables VM capability `cap` via `KVM_ENABLE_CAP`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(super) fn enable_cap(&self, cap: u32, args: [u64; 4]) -> Result<(), PlatformError> {
+        let req = KvmEnableCap {
+            cap,
+            flags: 0,
+            args,
+            pad: [0; 64],
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_ENABLE_CAP,
+            (&raw const req) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
     /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
     /// over `KVM_CAP_DIRTY_LOG_RING`, returning the ring size in bytes or `None`
     /// if neither capability is supported or accepted.
