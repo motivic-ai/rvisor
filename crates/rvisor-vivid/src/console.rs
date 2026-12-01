@@ -237,6 +237,8 @@ impl Console {
         Ok((device, handle))
     }
 
+    /// Pops at most `queue.size()` chains; without `VIRTIO_RING_F_EVENT_IDX` or
+    /// `VIRTQ_USED_F_NO_NOTIFY`, later chains notify and `size` pops cover earlier ones.
     fn process_rx(
         &mut self,
         queue: &mut Queue,
@@ -247,7 +249,11 @@ impl Console {
             return Ok(());
         }
         let mut pushed = false;
-        while !lock_rings(&self.rings).input.is_empty() {
+        let max_pops = usize::from(queue.size());
+        for _ in 0..max_pops {
+            if lock_rings(&self.rings).input.is_empty() {
+                break;
+            }
             // Limit readable bytes to 0 so any readable descriptor on receiveq is rejected.
             let Some(chain) = queue.pop(mem, 0, MAX_CHAIN_BYTES)? else {
                 break;
@@ -256,7 +262,7 @@ impl Console {
                 return Err(Error::Device("console receive chain has readable buffers"));
             }
             let mut written_total: u32 = 0;
-            for buf in &chain.writable {
+            'chain: for buf in &chain.writable {
                 let mut buf_offset: u32 = 0;
                 while buf_offset < buf.len {
                     let remaining = buf.len - buf_offset;
@@ -271,7 +277,7 @@ impl Console {
                         rings.input.peek(dst)
                     };
                     if take == 0 {
-                        break;
+                        break 'chain;
                     }
                     let dst_addr = buf.addr.checked_add(u64::from(buf_offset)).ok_or(
                         Error::AddressOverflow {
@@ -294,9 +300,6 @@ impl Console {
                         .checked_add(take_u32)
                         .ok_or(Error::Device("console receive length overflow"))?;
                 }
-                if lock_rings(&self.rings).input.is_empty() {
-                    break;
-                }
             }
             queue.push_used(mem, chain.head, written_total)?;
             pushed = true;
@@ -307,6 +310,8 @@ impl Console {
         Ok(())
     }
 
+    /// Finishes any pending chain then pops at most `queue.size()` chains; without
+    /// `VIRTIO_RING_F_EVENT_IDX` or `VIRTQ_USED_F_NO_NOTIFY`, later chains notify and prior ones fit.
     fn process_tx(
         &mut self,
         queue: &mut Queue,
@@ -317,8 +322,13 @@ impl Console {
             return Ok(());
         }
         let mut pushed = false;
+        let max_pops = usize::from(queue.size());
+        let mut popped = 0;
         loop {
             if self.pending_tx.is_none() {
+                if popped >= max_pops {
+                    break;
+                }
                 // Stop popping new chains once the output ring is full.
                 if lock_rings(&self.rings).output.is_full() {
                     break;
@@ -327,6 +337,7 @@ impl Console {
                 let Some(chain) = queue.pop(mem, MAX_CHAIN_BYTES, 0)? else {
                     break;
                 };
+                popped += 1;
                 if !chain.writable.is_empty() {
                     return Err(Error::Device("console transmit chain has writable buffers"));
                 }
@@ -474,7 +485,10 @@ impl VirtioDevice for Console {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::Host;
     use rvisor_kernel_platform::{BackingRegistry, GuestRam, LinuxHost};
@@ -487,7 +501,7 @@ mod tests {
         REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DEVICE_NEEDS_RESET, STATUS_DRIVER, STATUS_DRIVER_OK,
         STATUS_FEATURES_OK,
     };
-    use crate::queue::VIRTQ_DESC_F_WRITE;
+    use crate::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
     fn assert_clone_send<T: Clone + Send>() {}
 
@@ -664,5 +678,725 @@ mod tests {
         assert!(!t.is_active());
         // Queued input bytes were not lost on the RX device error.
         assert_eq!(handle.input_len(), 3);
+    }
+
+    #[test]
+    fn console_receive_has_no_gap_when_input_arrives_mid_chain() {
+        struct NoopIrq;
+        impl Interrupt for NoopIrq {
+            fn signal_used_queue(&self) {}
+            fn signal_config_change(&self) {}
+        }
+
+        struct WriterGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        const RAM_BASE: u64 = 0x1000_0000;
+        const Q_SIZE: u16 = 16;
+        const DESC_BASE: u64 = RAM_BASE + 0x1000;
+        const AVAIL_BASE: u64 = RAM_BASE + 0x2000;
+        const USED_BASE: u64 = RAM_BASE + 0x3000;
+        const TX_DESC: u64 = RAM_BASE + 0x4000;
+        const TX_AVAIL: u64 = RAM_BASE + 0x5000;
+        const TX_USED: u64 = RAM_BASE + 0x6000;
+        const BUF_BASE: u64 = RAM_BASE + 0x8000;
+        const DESCS_PER_CHAIN: usize = 8;
+        const DESC_LEN: usize = 8;
+        const CHAIN_BYTES: usize = DESCS_PER_CHAIN * DESC_LEN;
+        const TOTAL_BYTES: usize = 32_768;
+        const SENTINEL: u8 = 0xff;
+
+        let seq_byte = |i: usize| -> u8 { (i % 251) as u8 };
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(64 * 1024).expect("alloc");
+        let ram = GuestRam::map(&registry, region.id).expect("map");
+        host.release_region(region.id).expect("release");
+        let mem = GuestMemory::new([(GuestAddress(RAM_BASE), Arc::new(ram))]).expect("mem");
+        let irq = NoopIrq;
+
+        let (console, handle) = Console::new(64, 1).expect("console");
+        let mut t = MmioTransport::new(Box::new(console)).expect("transport");
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq);
+        };
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32(&mut t, REG_DRIVER_FEATURES, 1);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        for (q_idx, desc, avail, used) in [
+            (0u32, DESC_BASE, AVAIL_BASE, USED_BASE),
+            (1u32, TX_DESC, TX_AVAIL, TX_USED),
+        ] {
+            write_u32(&mut t, REG_QUEUE_SEL, q_idx);
+            write_u32(&mut t, REG_QUEUE_NUM, u32::from(Q_SIZE));
+            write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32);
+            write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_READY, 1);
+        }
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+
+        // Build one RX chain of DESCS_PER_CHAIN small descriptors at non-contiguous addresses.
+        for i in 0..DESCS_PER_CHAIN {
+            let addr = BUF_BASE + (i as u64) * 64;
+            let mut flags = VIRTQ_DESC_F_WRITE;
+            let next = if i + 1 < DESCS_PER_CHAIN {
+                flags |= VIRTQ_DESC_F_NEXT;
+                (i + 1) as u16
+            } else {
+                0
+            };
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&(DESC_LEN as u32).to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..16].copy_from_slice(&next.to_le_bytes());
+            mem.write(GuestAddress(DESC_BASE + (i as u64) * 16), &raw)
+                .expect("desc");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let stop_writer = Arc::clone(&stop);
+        let start_writer = Arc::clone(&start);
+        let writer_handle = handle.clone();
+        let writer = thread::spawn(move || {
+            start_writer.wait();
+            for i in 0..TOTAL_BYTES {
+                let b = [seq_byte(i)];
+                while !stop_writer.load(Ordering::Acquire) {
+                    if writer_handle.write_input(&b) == 1 {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                if stop_writer.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        let _guard = WriterGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(writer),
+        };
+
+        start.wait();
+        let mut next_avail: u16 = 0;
+        let mut last_used: u16 = 0;
+        let mut received: usize = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        while received < TOTAL_BYTES {
+            assert!(
+                Instant::now() < deadline,
+                "timed out after receiving {received}/{TOTAL_BYTES} bytes"
+            );
+            for i in 0..DESCS_PER_CHAIN {
+                let addr = BUF_BASE + (i as u64) * 64;
+                mem.write(GuestAddress(addr), &[SENTINEL; DESC_LEN])
+                    .expect("sentinel");
+            }
+            let slot = u64::from(next_avail & (Q_SIZE - 1));
+            mem.store_u16(
+                GuestAddress(AVAIL_BASE + 4 + slot * 2),
+                0,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+            next_avail = next_avail.wrapping_add(1);
+            mem.store_u16(GuestAddress(AVAIL_BASE + 2), next_avail, Ordering::Release)
+                .expect("avail idx");
+
+            loop {
+                t.host_event(&mem, &irq);
+                let used_idx = mem
+                    .load_u16(GuestAddress(USED_BASE + 2), Ordering::Acquire)
+                    .expect("used idx");
+                if used_idx != last_used {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for RX completion at {received}/{TOTAL_BYTES}"
+                );
+                thread::yield_now();
+            }
+
+            let used_slot = u64::from(last_used & (Q_SIZE - 1));
+            let elem = USED_BASE + 4 + used_slot * 8;
+            let head = mem
+                .load_u32(GuestAddress(elem), Ordering::Relaxed)
+                .expect("used id") as u16;
+            let used_len = mem
+                .load_u32(GuestAddress(elem + 4), Ordering::Relaxed)
+                .expect("used len") as usize;
+            last_used = last_used.wrapping_add(1);
+
+            assert_eq!(head, 0);
+            assert!(used_len > 0 && used_len <= CHAIN_BYTES);
+
+            // Read exactly `used_len` bytes linearly from the start of the chain.
+            let mut rem = used_len;
+            for i in 0..DESCS_PER_CHAIN {
+                if rem == 0 {
+                    break;
+                }
+                let take = rem.min(DESC_LEN);
+                let mut buf = [0u8; DESC_LEN];
+                mem.read(GuestAddress(BUF_BASE + (i as u64) * 64), &mut buf[..take])
+                    .expect("read rx");
+                for &b in &buf[..take] {
+                    let expected = seq_byte(received);
+                    assert_eq!(
+                        b, expected,
+                        "RX byte mismatch at stream index {received} (chain used_len={used_len}, desc={i})"
+                    );
+                    received += 1;
+                }
+                rem -= take;
+            }
+        }
+        assert_eq!(received, TOTAL_BYTES);
+    }
+
+    #[test]
+    fn console_process_tx_is_bounded_by_queue_size() {
+        struct CountIrq(AtomicUsize);
+        impl Interrupt for CountIrq {
+            fn signal_used_queue(&self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn signal_config_change(&self) {}
+        }
+
+        struct GuestGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for GuestGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        const RAM_BASE: u64 = 0x1000_0000;
+        const Q_SIZE: u16 = 16;
+        const RX_DESC: u64 = RAM_BASE + 0x1000;
+        const RX_AVAIL: u64 = RAM_BASE + 0x2000;
+        const RX_USED: u64 = RAM_BASE + 0x3000;
+        const TX_DESC: u64 = RAM_BASE + 0x4000;
+        const TX_AVAIL: u64 = RAM_BASE + 0x5000;
+        const TX_USED: u64 = RAM_BASE + 0x6000;
+        const BUF_BASE: u64 = RAM_BASE + 0x8000;
+        const MAX_PUBLISH: u16 = 1024;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(64 * 1024).expect("alloc");
+        let ram = GuestRam::map(&registry, region.id).expect("map");
+        host.release_region(region.id).expect("release");
+        let mem =
+            Arc::new(GuestMemory::new([(GuestAddress(RAM_BASE), Arc::new(ram))]).expect("mem"));
+        let irq = CountIrq(AtomicUsize::new(0));
+
+        let (console, handle) = Console::new(4096, 64).expect("console");
+        let mut t = MmioTransport::new(Box::new(console)).expect("transport");
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq);
+        };
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32(&mut t, REG_DRIVER_FEATURES, 1);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        for (q_idx, desc, avail, used) in [
+            (0u32, RX_DESC, RX_AVAIL, RX_USED),
+            (1u32, TX_DESC, TX_AVAIL, TX_USED),
+        ] {
+            write_u32(&mut t, REG_QUEUE_SEL, q_idx);
+            write_u32(&mut t, REG_QUEUE_NUM, u32::from(Q_SIZE));
+            write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32);
+            write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_READY, 1);
+        }
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+
+        for i in 0..Q_SIZE {
+            let addr = BUF_BASE + u64::from(i);
+            mem.write(GuestAddress(addr), &[(i as u8) + 1])
+                .expect("tx byte");
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+            mem.write(GuestAddress(TX_DESC + u64::from(i) * 16), &raw)
+                .expect("desc");
+            mem.store_u16(
+                GuestAddress(TX_AVAIL + 4 + u64::from(i) * 2),
+                i,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+        }
+        mem.store_u16(GuestAddress(TX_AVAIL + 2), Q_SIZE, Ordering::Release)
+            .expect("avail idx");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let mem_guest = Arc::clone(&mem);
+        let stop_guest = Arc::clone(&stop);
+        let start_guest = Arc::clone(&start);
+        let guest = thread::spawn(move || {
+            let mut next_avail = Q_SIZE;
+            start_guest.wait();
+            while !stop_guest.load(Ordering::Acquire) && next_avail < MAX_PUBLISH {
+                let used_idx = mem_guest
+                    .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+                    .expect("used idx");
+                if next_avail.wrapping_sub(used_idx) < Q_SIZE {
+                    let slot = next_avail & (Q_SIZE - 1);
+                    mem_guest
+                        .store_u16(
+                            GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
+                            slot,
+                            Ordering::Relaxed,
+                        )
+                        .expect("avail ring");
+                    next_avail = next_avail.wrapping_add(1);
+                    mem_guest
+                        .store_u16(GuestAddress(TX_AVAIL + 2), next_avail, Ordering::Release)
+                        .expect("avail idx");
+                } else {
+                    thread::yield_now();
+                }
+            }
+        });
+        let guard = GuestGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(guest),
+        };
+
+        start.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        write_u32(&mut t, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
+        let used1 = mem
+            .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+            .expect("used1");
+        assert_eq!(used1, Q_SIZE, "first call must pop at most Q_SIZE chains");
+        assert_eq!(irq.0.load(Ordering::Acquire), 1);
+
+        while mem
+            .load_u16(GuestAddress(TX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail")
+            == used1
+        {
+            assert!(
+                Instant::now() < deadline,
+                "guest did not publish more chains"
+            );
+            thread::yield_now();
+        }
+
+        write_u32(&mut t, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
+        let used2 = mem
+            .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+            .expect("used2");
+        assert!(
+            used2.wrapping_sub(used1) <= Q_SIZE,
+            "second call popped {} > {Q_SIZE} chains",
+            used2.wrapping_sub(used1)
+        );
+        assert_eq!(irq.0.load(Ordering::Acquire), 2);
+
+        while mem
+            .load_u16(GuestAddress(TX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail")
+            == used2
+        {
+            assert!(Instant::now() < deadline, "guest did not refill ring");
+            thread::yield_now();
+        }
+
+        drop(guard);
+
+        let avail_final = mem
+            .load_u16(GuestAddress(TX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail final");
+        assert_ne!(avail_final, used2);
+        assert!(avail_final.wrapping_sub(used2) <= Q_SIZE);
+
+        write_u32(&mut t, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
+        let used_final = mem
+            .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+            .expect("used final");
+        assert_eq!(
+            used_final, avail_final,
+            "next call must process remaining chains"
+        );
+        assert_eq!(irq.0.load(Ordering::Acquire), 3);
+
+        let mut out = vec![0u8; usize::from(avail_final)];
+        assert_eq!(handle.read_output(&mut out), out.len());
+        for (i, &b) in out.iter().enumerate() {
+            assert_eq!(b, ((i as u16 & (Q_SIZE - 1)) as u8) + 1);
+        }
+
+        // Finishing an already-pending TX chain does not count against the queue-size pop bound.
+        const SMALL_Q: u16 = 4;
+        mem.write(GuestAddress(RX_AVAIL), &[0u8; 64]).expect("clr");
+        mem.write(GuestAddress(RX_USED), &[0u8; 128]).expect("clr");
+        mem.write(GuestAddress(TX_AVAIL), &[0u8; 64]).expect("clr");
+        mem.write(GuestAddress(TX_USED), &[0u8; 128]).expect("clr");
+        let (console2, handle2) = Console::new(8, 8).expect("console2");
+        let mut t2 = MmioTransport::new(Box::new(console2)).expect("t2");
+        let irq2 = CountIrq(AtomicUsize::new(0));
+        let write_u32_2 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq2);
+        };
+        write_u32_2(&mut t2, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32_2(&mut t2, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        write_u32_2(&mut t2, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32_2(&mut t2, REG_DRIVER_FEATURES, 1);
+        write_u32_2(
+            &mut t2,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        for (q_idx, desc, avail, used) in [
+            (0u32, RX_DESC, RX_AVAIL, RX_USED),
+            (1u32, TX_DESC, TX_AVAIL, TX_USED),
+        ] {
+            write_u32_2(&mut t2, REG_QUEUE_SEL, q_idx);
+            write_u32_2(&mut t2, REG_QUEUE_NUM, u32::from(SMALL_Q));
+            write_u32_2(&mut t2, REG_QUEUE_DESC_LOW, desc as u32);
+            write_u32_2(&mut t2, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+            write_u32_2(&mut t2, REG_QUEUE_DRIVER_LOW, avail as u32);
+            write_u32_2(&mut t2, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+            write_u32_2(&mut t2, REG_QUEUE_DEVICE_LOW, used as u32);
+            write_u32_2(&mut t2, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+            write_u32_2(&mut t2, REG_QUEUE_READY, 1);
+        }
+        write_u32_2(
+            &mut t2,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+
+        let stall_addr = BUF_BASE + 0x100;
+        mem.write(GuestAddress(stall_addr), b"0123456789ab")
+            .expect("stall buf");
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&stall_addr.to_le_bytes());
+        d0[8..12].copy_from_slice(&12u32.to_le_bytes());
+        mem.write(GuestAddress(TX_DESC), &d0).expect("d0");
+        for i in 1..SMALL_Q {
+            let addr = BUF_BASE + 0x200 + u64::from(i);
+            mem.write(GuestAddress(addr), &[b'A' + (i as u8) - 1])
+                .expect("small buf");
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+            mem.write(GuestAddress(TX_DESC + u64::from(i) * 16), &raw)
+                .expect("d");
+        }
+        for slot in 0..SMALL_Q {
+            mem.store_u16(
+                GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
+                slot,
+                Ordering::Relaxed,
+            )
+            .expect("ring");
+        }
+        mem.store_u16(GuestAddress(TX_AVAIL + 2), SMALL_Q, Ordering::Release)
+            .expect("avail");
+        write_u32_2(&mut t2, REG_QUEUE_NOTIFY, TX_QUEUE as u32);
+        assert_eq!(handle2.output_len(), 8);
+        assert_eq!(
+            mem.load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+                .expect("used"),
+            0
+        );
+
+        // Drain the 8 bytes so finishing chain 0 (4 bytes) + 4 one-byte pops all fit in output.
+        let mut first8 = [0u8; 8];
+        assert_eq!(handle2.read_output(&mut first8), 8);
+        assert_eq!(&first8, b"01234567");
+
+        // Publish a 5th chain as soon as chain 0 completes so host_event can observe 1 pending + 4 pops.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let mem_g2 = Arc::clone(&mem);
+        let stop_g2 = Arc::clone(&stop2);
+        let g2 = thread::spawn(move || {
+            let mut next = SMALL_Q;
+            while !stop_g2.load(Ordering::Acquire) && next < SMALL_Q + 2 {
+                let u = mem_g2
+                    .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+                    .expect("u");
+                if next.wrapping_sub(u) < SMALL_Q {
+                    let slot = next & (SMALL_Q - 1);
+                    mem_g2
+                        .store_u16(
+                            GuestAddress(TX_AVAIL + 4 + u64::from(slot) * 2),
+                            1,
+                            Ordering::Relaxed,
+                        )
+                        .expect("ring");
+                    next = next.wrapping_add(1);
+                    mem_g2
+                        .store_u16(GuestAddress(TX_AVAIL + 2), next, Ordering::Release)
+                        .expect("idx");
+                } else {
+                    thread::yield_now();
+                }
+            }
+        });
+        let guard2 = GuestGuard {
+            stop: Arc::clone(&stop2),
+            handle: Some(g2),
+        };
+        t2.host_event(&mem, &irq2);
+        let used_after_resume = mem
+            .load_u16(GuestAddress(TX_USED + 2), Ordering::Acquire)
+            .expect("used resume");
+        assert!(
+            (SMALL_Q..=SMALL_Q + 1).contains(&used_after_resume),
+            "expected pending chain + at most SMALL_Q pops, got {used_after_resume}"
+        );
+        drop(guard2);
+    }
+
+    #[test]
+    fn console_process_rx_is_bounded_by_queue_size() {
+        struct CountIrq(AtomicUsize);
+        impl Interrupt for CountIrq {
+            fn signal_used_queue(&self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+            fn signal_config_change(&self) {}
+        }
+
+        struct GuestGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for GuestGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        const RAM_BASE: u64 = 0x1000_0000;
+        const Q_SIZE: u16 = 16;
+        const RX_DESC: u64 = RAM_BASE + 0x1000;
+        const RX_AVAIL: u64 = RAM_BASE + 0x2000;
+        const RX_USED: u64 = RAM_BASE + 0x3000;
+        const TX_DESC: u64 = RAM_BASE + 0x4000;
+        const TX_AVAIL: u64 = RAM_BASE + 0x5000;
+        const TX_USED: u64 = RAM_BASE + 0x6000;
+        const BUF_BASE: u64 = RAM_BASE + 0x8000;
+        const MAX_PUBLISH: u16 = 1024;
+        const IN_CAP: usize = 4096;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let region = host.alloc_backing(64 * 1024).expect("alloc");
+        let ram = GuestRam::map(&registry, region.id).expect("map");
+        host.release_region(region.id).expect("release");
+        let mem =
+            Arc::new(GuestMemory::new([(GuestAddress(RAM_BASE), Arc::new(ram))]).expect("mem"));
+        let irq = CountIrq(AtomicUsize::new(0));
+
+        let (console, handle) = Console::new(64, IN_CAP).expect("console");
+        let input_data: Vec<u8> = (0..IN_CAP).map(|i| (i % 251) as u8).collect();
+        assert_eq!(handle.write_input(&input_data), IN_CAP);
+
+        let mut t = MmioTransport::new(Box::new(console)).expect("transport");
+        let write_u32 = |t: &mut MmioTransport, off: u64, v: u32| {
+            t.write(off, &v.to_le_bytes(), &mem, &irq);
+        };
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE);
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1);
+        write_u32(&mut t, REG_DRIVER_FEATURES, 1);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        for (q_idx, desc, avail, used) in [
+            (0u32, RX_DESC, RX_AVAIL, RX_USED),
+            (1u32, TX_DESC, TX_AVAIL, TX_USED),
+        ] {
+            write_u32(&mut t, REG_QUEUE_SEL, q_idx);
+            write_u32(&mut t, REG_QUEUE_NUM, u32::from(Q_SIZE));
+            write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32);
+            write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32);
+            write_u32(&mut t, REG_QUEUE_DRIVER_HIGH, (avail >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32);
+            write_u32(&mut t, REG_QUEUE_DEVICE_HIGH, (used >> 32) as u32);
+            write_u32(&mut t, REG_QUEUE_READY, 1);
+        }
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+
+        for i in 0..Q_SIZE {
+            let addr = BUF_BASE + u64::from(i);
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+            raw[12..14].copy_from_slice(&VIRTQ_DESC_F_WRITE.to_le_bytes());
+            mem.write(GuestAddress(RX_DESC + u64::from(i) * 16), &raw)
+                .expect("desc");
+            mem.store_u16(
+                GuestAddress(RX_AVAIL + 4 + u64::from(i) * 2),
+                i,
+                Ordering::Relaxed,
+            )
+            .expect("avail ring");
+        }
+        mem.store_u16(GuestAddress(RX_AVAIL + 2), Q_SIZE, Ordering::Release)
+            .expect("avail idx");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let mem_guest = Arc::clone(&mem);
+        let stop_guest = Arc::clone(&stop);
+        let start_guest = Arc::clone(&start);
+        let guest = thread::spawn(move || {
+            let mut next_avail = Q_SIZE;
+            start_guest.wait();
+            while !stop_guest.load(Ordering::Acquire) && next_avail < MAX_PUBLISH {
+                let used_idx = mem_guest
+                    .load_u16(GuestAddress(RX_USED + 2), Ordering::Acquire)
+                    .expect("used idx");
+                if next_avail.wrapping_sub(used_idx) < Q_SIZE {
+                    let slot = next_avail & (Q_SIZE - 1);
+                    mem_guest
+                        .store_u16(
+                            GuestAddress(RX_AVAIL + 4 + u64::from(slot) * 2),
+                            slot,
+                            Ordering::Relaxed,
+                        )
+                        .expect("avail ring");
+                    next_avail = next_avail.wrapping_add(1);
+                    mem_guest
+                        .store_u16(GuestAddress(RX_AVAIL + 2), next_avail, Ordering::Release)
+                        .expect("avail idx");
+                } else {
+                    thread::yield_now();
+                }
+            }
+        });
+        let guard = GuestGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(guest),
+        };
+
+        start.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        t.host_event(&mem, &irq);
+        let used1 = mem
+            .load_u16(GuestAddress(RX_USED + 2), Ordering::Acquire)
+            .expect("used1");
+        assert_eq!(used1, Q_SIZE, "first call must pop at most Q_SIZE chains");
+        assert_eq!(irq.0.load(Ordering::Acquire), 1);
+
+        while mem
+            .load_u16(GuestAddress(RX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail")
+            == used1
+        {
+            assert!(
+                Instant::now() < deadline,
+                "guest did not publish more RX chains"
+            );
+            thread::yield_now();
+        }
+
+        write_u32(&mut t, REG_QUEUE_NOTIFY, RX_QUEUE as u32);
+        let used2 = mem
+            .load_u16(GuestAddress(RX_USED + 2), Ordering::Acquire)
+            .expect("used2");
+        assert!(
+            used2.wrapping_sub(used1) <= Q_SIZE,
+            "second call popped {} > {Q_SIZE} chains",
+            used2.wrapping_sub(used1)
+        );
+        assert_eq!(irq.0.load(Ordering::Acquire), 2);
+
+        while mem
+            .load_u16(GuestAddress(RX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail")
+            == used2
+        {
+            assert!(Instant::now() < deadline, "guest did not refill RX ring");
+            thread::yield_now();
+        }
+
+        drop(guard);
+
+        let avail_final = mem
+            .load_u16(GuestAddress(RX_AVAIL + 2), Ordering::Acquire)
+            .expect("avail final");
+        assert_ne!(avail_final, used2);
+        assert!(avail_final.wrapping_sub(used2) <= Q_SIZE);
+
+        write_u32(&mut t, REG_QUEUE_NOTIFY, RX_QUEUE as u32);
+        let used_final = mem
+            .load_u16(GuestAddress(RX_USED + 2), Ordering::Acquire)
+            .expect("used final");
+        assert_eq!(
+            used_final, avail_final,
+            "next call must process remaining RX chains"
+        );
+        assert_eq!(irq.0.load(Ordering::Acquire), 3);
+        assert_eq!(handle.input_len(), IN_CAP - usize::from(avail_final));
     }
 }

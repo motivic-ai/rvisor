@@ -2002,8 +2002,9 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
     }
     assert_eq!(received_tx, expected_tx);
 
-    // Part 2: Largest chains allowed by the console (MAX_CHAIN_BYTES = 1 MiB).
-    let (console_big, handle_big) = Console::new(4096, 4096).expect("Console::new");
+    // Part 2: Largest chains allowed by the console (MAX_CHAIN_BYTES = 1 MiB) and SCRATCH_SIZE.
+    let (console_big, handle_big) =
+        Console::new(console::SCRATCH_SIZE, console::SCRATCH_SIZE * 2).expect("Console::new");
     let mut ct_big = MmioTransport::new(Box::new(console_big)).expect("MmioTransport::new");
     rx_q.reset(&mem);
     tx_q.reset(&mem);
@@ -2051,13 +2052,13 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
         ],
     );
     mmio_write_u32(&mut ct_big, REG_QUEUE_NOTIFY, TX_QUEUE as u32, &mem, &irq);
-    assert_eq!(handle_big.output_len(), 4096);
+    assert_eq!(handle_big.output_len(), console::SCRATCH_SIZE);
     assert_eq!(tx_q.used_idx(&mem), 0);
 
     let mut drained_total: u64 = 0;
     let mut first_bytes = Vec::new();
     let mut last_bytes = Vec::new();
-    let mut read_buf = [0u8; 4096];
+    let mut read_buf = vec![0u8; console::SCRATCH_SIZE];
     while tx_q.used_idx(&mem) < 1 || handle_big.output_len() > 0 {
         let n = handle_big.read_output(&mut read_buf);
         if n > 0 {
@@ -2077,13 +2078,30 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
             }
             drained_total += n as u64;
         }
-        assert!(handle_big.output_len() <= 4096);
+        assert!(handle_big.output_len() <= console::SCRATCH_SIZE);
         ct_big.host_event(&mem, &irq);
     }
     assert_eq!(drained_total, console::MAX_CHAIN_BYTES);
     assert_eq!(first_bytes.as_slice(), b"START1M");
     assert_eq!(last_bytes.as_slice(), b"END1M");
     assert_eq!(tx_q.pop_used(&mem), Some((0, 0)));
+
+    // RX transfer larger than console::SCRATCH_SIZE delivers all bytes across scratch chunks.
+    let rx_over_scratch_len = console::SCRATCH_SIZE + 137;
+    let rx_over_scratch: Vec<u8> = (0..rx_over_scratch_len)
+        .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+        .collect();
+    assert_eq!(
+        handle_big.write_input(&rx_over_scratch),
+        rx_over_scratch_len
+    );
+    rx_q.submit_chain(&mem, 0, &[(big_addr, rx_over_scratch_len as u32, true)]);
+    mmio_write_u32(&mut ct_big, REG_QUEUE_NOTIFY, RX_QUEUE as u32, &mem, &irq);
+    assert_eq!(rx_q.pop_used(&mem), Some((0, rx_over_scratch_len as u32)));
+    let mut rx_got = vec![0u8; rx_over_scratch_len];
+    mem.read(GuestAddress(big_addr), &mut rx_got)
+        .expect("read rx over scratch");
+    assert_eq!(rx_got, rx_over_scratch);
 
     // One byte over console::MAX_CHAIN_BYTES on TX is refused with DEVICE_NEEDS_RESET.
     tx_q.submit_chain(
@@ -2191,9 +2209,12 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
     let data_addr = RAM_BASE + 0x10_0000;
     let max_data = block::MAX_DATA_BYTES as u32;
 
-    // Exact 8 MiB write (total readable = MAX_READABLE_BYTES) succeeds.
+    // Exact 8 MiB write (total readable = MAX_READABLE_BYTES) succeeds, including across SCRATCH_SIZE.
+    let scratch_boundary = block::SCRATCH_SIZE as u64;
     mem.write(GuestAddress(data_addr), b"BLK8M_HEAD")
         .expect("head");
+    mem.write(GuestAddress(data_addr + scratch_boundary - 4), b"SCRATCH!")
+        .expect("scratch boundary");
     mem.write(
         GuestAddress(data_addr + block::MAX_DATA_BYTES - 10),
         b"BLK8M_TAIL",
@@ -2219,6 +2240,8 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
 
     // Exact 8 MiB read (total writable = MAX_WRITABLE_BYTES) succeeds and returns written markers.
     mem.write(GuestAddress(data_addr), &[0u8; 10]).expect("clr");
+    mem.write(GuestAddress(data_addr + scratch_boundary - 4), &[0u8; 8])
+        .expect("clr scratch");
     mem.write(
         GuestAddress(data_addr + block::MAX_DATA_BYTES - 10),
         &[0u8; 10],
@@ -2246,6 +2269,13 @@ fn guest_cannot_grow_monitor_memory_without_bound() {
     let mut check = [0u8; 10];
     mem.read(GuestAddress(data_addr), &mut check).expect("head");
     assert_eq!(&check, b"BLK8M_HEAD");
+    let mut check_scratch = [0u8; 8];
+    mem.read(
+        GuestAddress(data_addr + scratch_boundary - 4),
+        &mut check_scratch,
+    )
+    .expect("scratch");
+    assert_eq!(&check_scratch, b"SCRATCH!");
     mem.read(
         GuestAddress(data_addr + block::MAX_DATA_BYTES - 10),
         &mut check,
@@ -2317,7 +2347,7 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
     let mut ta = MmioTransport::new(Box::new(dev_a)).expect("transport A");
     let mut tb = MmioTransport::new(Box::new(dev_b)).expect("transport B");
 
-    // Verify device ID, feature bits (only VIRTIO_F_VERSION_1), and zero config space.
+    // Verify device ID, feature bits (only VIRTIO_F_VERSION_1), max queue sizes, and zero config.
     for t in [&mut ta, &mut tb] {
         assert_eq!(mmio_read_u32(t, REG_DEVICE_ID), VIRTIO_ID_CONSOLE);
         mmio_write_u32(t, REG_DEVICE_FEATURES_SEL, 0, &mem, &irq_a);
@@ -2327,6 +2357,13 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
             mmio_read_u32(t, REG_DEVICE_FEATURES),
             (VIRTIO_F_VERSION_1 >> 32) as u32
         );
+        for q_idx in [RX_QUEUE as u32, TX_QUEUE as u32] {
+            mmio_write_u32(t, REG_QUEUE_SEL, q_idx, &mem, &irq_a);
+            assert_eq!(
+                mmio_read_u32(t, REG_QUEUE_NUM_MAX),
+                u32::from(console::QUEUE_MAX_SIZE)
+            );
+        }
         t.write(REG_CONFIG, &[0xaa; 16], &mem, &irq_a);
         let mut cfg = [0xeeu8; 16];
         t.read(REG_CONFIG, &mut cfg);
@@ -2334,6 +2371,7 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
     }
 
     // Distinct queue regions for device A and device B inside the same GuestMemory.
+    // Device B configures its queues at the full console::QUEUE_MAX_SIZE.
     let mut rx_a = DriverQueue::new(QueueLayout {
         size: 16,
         desc: RAM_BASE + 0x1000,
@@ -2347,13 +2385,13 @@ fn console_carries_bytes_both_ways_on_two_independent_devices() {
         used: RAM_BASE + 0x6000,
     });
     let mut rx_b = DriverQueue::new(QueueLayout {
-        size: 16,
+        size: console::QUEUE_MAX_SIZE,
         desc: RAM_BASE + 0x7000,
         avail: RAM_BASE + 0x8000,
         used: RAM_BASE + 0x9000,
     });
     let mut tx_b = DriverQueue::new(QueueLayout {
-        size: 16,
+        size: console::QUEUE_MAX_SIZE,
         desc: RAM_BASE + 0xa000,
         avail: RAM_BASE + 0xb000,
         used: RAM_BASE + 0xc000,
@@ -2729,7 +2767,8 @@ fn block_device_reads_writes_and_flushes_a_backing_file() {
 fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
     let tmp = TempDir::new("blk-bounds");
     let disk_path = tmp.path().join("disk.bin");
-    const SECTORS: u64 = 8;
+    const SCRATCH_SECTORS: u64 = (block::SCRATCH_SIZE as u64) / 512;
+    const SECTORS: u64 = SCRATCH_SECTORS + 8;
     const DISK_LEN: usize = (SECTORS * 512) as usize;
     let initial: Vec<u8> = (0..DISK_LEN).map(|i| ((i * 31) ^ 0x5c) as u8).collect();
     fs::write(&disk_path, &initial).expect("seed disk");
@@ -2740,8 +2779,15 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
     let hdr_addr = RAM_BASE + 0x1_0000;
     let data_addr = RAM_BASE + 0x1_1000;
     let status_addr = RAM_BASE + 0x1_3000;
+    let large_data_addr = RAM_BASE + 0x2_0000;
+    let large_write_len = (block::SCRATCH_SIZE + 512) as u32;
     mem.write(GuestAddress(data_addr), &[0x77u8; 2048])
         .expect("seed guest data");
+    mem.write(
+        GuestAddress(large_data_addr),
+        &vec![0x77u8; large_write_len as usize],
+    )
+    .expect("seed large guest data");
 
     // Helper: verify disk file is untouched and a valid read of sector 0 still succeeds.
     let verify_intact_and_alive =
@@ -2884,9 +2930,33 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
             assert_eq!(st[0], expected_status, "{label}: status");
             verify_intact_and_alive(&mut t, &mut q, &mem, &irq);
         }
+
+        // Write larger than block::SCRATCH_SIZE whose first full chunk lies inside the disk
+        // while its tail straddles the end: whole-range validation must stop every byte.
+        mem.write(
+            GuestAddress(hdr_addr),
+            &encode_blk_hdr(VIRTIO_BLK_T_OUT, SECTORS - SCRATCH_SECTORS),
+        )
+        .expect("large straddling hdr");
+        mem.write(GuestAddress(status_addr), &[0xff]).expect("st");
+        q.submit_chain(
+            &mem,
+            0,
+            &[
+                (hdr_addr, 16, false),
+                (large_data_addr, large_write_len, false),
+                (status_addr, 1, true),
+            ],
+        );
+        mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
+        assert_eq!(q.pop_used(&mem), Some((0, 1)));
+        let mut st = [0u8; 1];
+        mem.read(GuestAddress(status_addr), &mut st).expect("st");
+        assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
+        verify_intact_and_alive(&mut t, &mut q, &mem, &irq);
     }
 
-    // Part 2: Read-only disk refuses write and flush, and recovers from missing status byte via reset.
+    // Part 2: Read-only disk refuses writes, omits FLUSH, completes RO flush as OK, and recovers via reset.
     {
         let file = OpenOptions::new()
             .read(true)
@@ -2897,10 +2967,9 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
         let mut t = MmioTransport::new(Box::new(blk)).expect("MmioTransport::new");
 
         mmio_write_u32(&mut t, REG_DEVICE_FEATURES_SEL, 0, &mem, &irq);
-        assert_ne!(
-            mmio_read_u32(&mut t, REG_DEVICE_FEATURES) & (VIRTIO_BLK_F_RO as u32),
-            0
-        );
+        let ro_offered = mmio_read_u32(&mut t, REG_DEVICE_FEATURES);
+        assert_ne!(ro_offered & (VIRTIO_BLK_F_RO as u32), 0);
+        assert_eq!(ro_offered & (VIRTIO_BLK_F_FLUSH as u32), 0);
 
         let mut q = DriverQueue::new(QueueLayout {
             size: 16,
@@ -2908,8 +2977,7 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
             avail: RAM_BASE + 0x2000,
             used: RAM_BASE + 0x3000,
         });
-        let ro_features =
-            VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_RO;
+        let ro_features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO;
         q.reset(&mem);
         bring_up_device(
             &mut t,
@@ -2944,7 +3012,7 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
         assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
         verify_intact_and_alive(&mut t, &mut q, &mem, &irq);
 
-        // Flush on read-only disk -> VIRTIO_BLK_S_IOERR.
+        // Flush on read-only disk -> VIRTIO_BLK_S_OK without touching the backend.
         mem.write(
             GuestAddress(hdr_addr),
             &encode_blk_hdr(VIRTIO_BLK_T_FLUSH, 0),
@@ -2955,7 +3023,7 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
         mmio_write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
         assert_eq!(q.pop_used(&mem), Some((0, 1)));
         mem.read(GuestAddress(status_addr), &mut st).expect("st");
-        assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
+        assert_eq!(st[0], VIRTIO_BLK_S_OK);
         verify_intact_and_alive(&mut t, &mut q, &mem, &irq);
 
         // Flush with data on read-only disk -> VIRTIO_BLK_S_IOERR.
