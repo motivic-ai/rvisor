@@ -322,14 +322,18 @@ pub(crate) fn interact(
     raw: bool,
     signals: Signals,
     ephemeral: Option<Ephemeral>,
+    attached: Option<rvisor_sdk::ConsoleSession>,
 ) -> Result<i32, Error> {
     let ephemeral = ephemeral.map(Arc::new);
     let _terminate = ephemeral.clone().map(TerminateOnDrop);
     let exited = ephemeral.clone();
-    let attached = retry_unavailable(
-        || client.attach_console(id, options),
-        || signals.exit_signal().is_some(),
-    );
+    let attached = match attached {
+        Some(session) => Ok(session),
+        None => retry_unavailable(
+            || client.attach_console(id, options),
+            || signals.exit_signal().is_some(),
+        ),
+    };
     if let Some(signal) = signals.exit_signal() {
         return Ok(128 + signal);
     }
