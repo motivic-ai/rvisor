@@ -216,8 +216,13 @@ pub enum Error {
         /// Kernel end physical address.
         kernel_end: u64,
     },
-    /// Internal bounds or size check failed while encoding a boot table.
-    BootDataEncoding(&'static str),
+    /// Loaded kernel ended above the boot page tables' identity-mapped range.
+    KernelAboveIdentityMap {
+        /// Kernel exclusive end physical address.
+        end: u64,
+        /// Exclusive upper limit of the boot identity map in bytes.
+        limit: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -359,7 +364,10 @@ impl fmt::Display for Error {
                 f,
                 "kernel range {kernel_start:#x}..{kernel_end:#x} lies outside configured RAM"
             ),
-            Self::BootDataEncoding(msg) => write!(f, "boot data encoding error: {msg}"),
+            Self::KernelAboveIdentityMap { end, limit } => write!(
+                f,
+                "kernel end {end:#x} exceeds boot identity-map limit {limit:#x}"
+            ),
         }
     }
 }

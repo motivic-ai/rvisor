@@ -87,9 +87,12 @@ fn map_read_err(err: io::Error) -> Error {
 
 /// Validates and loads a little-endian `ET_EXEC` ELF64 kernel image into `mem`.
 ///
-/// Every `PT_LOAD` segment is loaded at its physical address (`p_paddr`), with any
-/// `p_memsz - p_filesz` tail zero-filled. Non-`PT_LOAD` program headers are ignored. All header
-/// and segment checks complete before any byte is written to `mem`.
+/// Loads every non-empty `PT_LOAD` segment by physical address (`p_paddr`) and takes `e_entry` as
+/// a physical address, which is how an x86-64 `vmlinux` is linked. An image whose program headers
+/// carry virtual addresses (such as an arm64 `vmlinux`) is refused as out of range
+/// ([`Error::OutOfRange`]). Any `p_memsz - p_filesz` tail is zero-filled; empty (`p_memsz == 0`)
+/// `PT_LOAD` segments are validated and skipped, and non-`PT_LOAD` program headers are ignored.
+/// All header and segment checks complete before any byte is written to `mem`.
 pub fn load_elf_kernel<R: Read + Seek>(
     mem: &GuestMemory,
     image: &mut R,
@@ -213,6 +216,9 @@ pub fn load_elf_kernel<R: Read + Seek>(
             });
         }
         mem.check_range(GuestAddress(p_paddr), p_memsz)?;
+        if p_memsz == 0 {
+            continue;
+        }
 
         segments.push(LoadSegment {
             offset: p_offset,
@@ -228,12 +234,9 @@ pub fn load_elf_kernel<R: Read + Seek>(
     }
 
     for (i, a) in segments.iter().enumerate() {
-        if a.memsz == 0 {
-            continue;
-        }
         if let Some(rest) = segments.get(i.saturating_add(1)..) {
             for b in rest {
-                if b.memsz > 0 && a.paddr < b.mem_end && b.paddr < a.mem_end {
+                if a.paddr < b.mem_end && b.paddr < a.mem_end {
                     return Err(Error::ElfOverlappingSegments);
                 }
             }
@@ -802,12 +805,145 @@ mod tests {
         assert_eq!(after, sentinel);
     }
 
-    fn locate_fixture_vmlinux() -> Option<PathBuf> {
-        if let Some(val) = std::env::var_os("RVISOR_VIVID_VMLINUX") {
-            let p = PathBuf::from(val);
-            if p.is_file() {
-                return Some(p);
+    #[test]
+    fn skips_empty_pt_load_segments() {
+        let mem = make_mem(4 * 1024 * 1024);
+
+        // One real segment flanked by empty PT_LOAD segments below and above it.
+        let img = build_elf(
+            0x20_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_paddr: 0x10_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0x200,
+                    p_paddr: 0x20_0000,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_paddr: 0x35_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            &[(0x200, b"kern")],
+        );
+        let loaded = load_elf_kernel(&mem, &mut Cursor::new(img), LOWEST, EM_X86_64)
+            .expect("load_elf_kernel with empty segments");
+        assert_eq!(
+            loaded,
+            LoadedKernel {
+                entry: GuestAddress(0x20_0000),
+                start: GuestAddress(0x20_0000),
+                end: GuestAddress(0x20_1000),
             }
+        );
+
+        // Image with only empty PT_LOAD segments has no load segments.
+        let empty_only = build_elf(
+            0x20_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_paddr: 0x10_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_paddr: 0x20_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            load_elf_kernel(&mem, &mut Cursor::new(empty_only), LOWEST, EM_X86_64),
+            Err(Error::ElfNoLoadSegments)
+        );
+
+        // Empty PT_LOAD segment with non-zero p_filesz is refused.
+        let bad_filesz = build_elf(
+            0x20_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0,
+                    p_paddr: 0x10_0000,
+                    p_filesz: 1,
+                    p_memsz: 0,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0x200,
+                    p_paddr: 0x20_0000,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                },
+            ],
+            &[(0x200, b"kern")],
+        );
+        assert_eq!(
+            load_elf_kernel(&mem, &mut Cursor::new(bad_filesz), LOWEST, EM_X86_64),
+            Err(Error::ElfFileSizeExceedsMemSize {
+                filesz: 1,
+                memsz: 0,
+            })
+        );
+
+        // Empty PT_LOAD segment with p_offset past EOF is refused.
+        let bad_offset = build_elf(
+            0x20_0000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0x1_0000,
+                    p_paddr: 0x10_0000,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_offset: 0x200,
+                    p_paddr: 0x20_0000,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                },
+            ],
+            &[(0x200, b"kern")],
+        );
+        let bad_offset_len = bad_offset.len() as u64;
+        assert_eq!(
+            load_elf_kernel(&mem, &mut Cursor::new(bad_offset), LOWEST, EM_X86_64),
+            Err(Error::ElfSegmentOutOfFileBounds {
+                offset: 0x1_0000,
+                size: 0,
+                file_len: bad_offset_len,
+            })
+        );
+    }
+
+    fn locate_fixture_vmlinux() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
+            let p = PathBuf::from(dir).join("vmlinux");
+            assert!(
+                p.is_file(),
+                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                p.display()
+            );
+            return Some(p);
         }
         let built = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/fixtures/x86_64-vivid/vmlinux");
@@ -818,8 +954,8 @@ mod tests {
     fn loads_fixture_vmlinux_if_present() {
         let Some(path) = locate_fixture_vmlinux() else {
             eprintln!(
-                "skipping fixture vmlinux test: neither RVISOR_VIVID_VMLINUX nor \
-                 target/fixtures/x86_64-vivid/vmlinux exists"
+                "skipping fixture vmlinux test: RVISOR_VIVID_FIXTURE is unset and \
+                 target/fixtures/x86_64-vivid/vmlinux does not exist"
             );
             return;
         };
