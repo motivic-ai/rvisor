@@ -1378,6 +1378,7 @@ mod tests {
             router_tokens: crate::router_tokens::RouterTokenStore::new(),
             functions: Arc::new(crate::functions::FunctionPoolStore::default()),
             workflows: crate::workflows::WorkflowStore::new(),
+            image_builds: crate::image_builds::ImageBuildStore::new(),
             ingress_wakeup_handler: None,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(1),

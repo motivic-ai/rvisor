@@ -23,6 +23,7 @@ mod cursor;
 pub mod directory;
 pub mod functions;
 mod http;
+pub mod image_builds;
 pub mod internal_ingress;
 mod json;
 pub mod membership_bridge;
@@ -65,6 +66,12 @@ pub use functions::{
     MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
     validate_function_name,
 };
+pub use image_builds::{
+    DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_DEADLINE_OFFSET_MS, DEFAULT_BUILD_MEMORY_MIB,
+    DEFAULT_BUILD_TIER, DEFAULT_CONTEXT_GRACE, ImageBuildStore, ImageBuildStoreError,
+    MAX_BUILD_NAME_LEN, MAX_BUILD_NAMES_PER_TENANT, MAX_BUILT_IMAGES_PER_TENANT,
+    MAX_CONTEXTS_PER_TENANT, MAX_TRACKED_NAMED_JOBS_PER_TENANT,
+};
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
     DEFAULT_WAKEUP_TIMEOUT_MS, DefaultIngressWakeupHandler, INGRESS_VERSION_PATH,
@@ -99,7 +106,7 @@ pub use service_auth::{
 };
 pub use spec::{
     MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
-    parse_blob_id_hex, parse_image_alias,
+    format_blob_id_hex, parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -167,6 +174,8 @@ pub struct ApiConfig {
     pub cron_triggers: CronTriggerStore,
     /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
     pub workflows: WorkflowStore,
+    /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
+    pub image_builds: ImageBuildStore,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -253,6 +262,7 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field("image_builds", &self.image_builds)
             .field(
                 "spec_store",
                 &self.spec_store.as_ref().map(SpecStore::image_alias_count),
@@ -294,6 +304,7 @@ impl ApiConfig {
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
+            image_builds: ImageBuildStore::new(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -415,6 +426,18 @@ impl ApiConfig {
     /// Accept creates that name `image`, `argv`, `env` and `tty`, writing their specs to `specs`.
     pub fn with_spec_store(mut self, specs: SpecStore) -> Self {
         self.spec_store = Some(specs);
+        self
+    }
+
+    /// Supply a pre-populated [`ImageBuildStore`].
+    pub fn with_image_builds(mut self, image_builds: ImageBuildStore) -> Self {
+        self.image_builds = image_builds;
+        self
+    }
+
+    /// Override the unreferenced context expiry grace on [`Self::image_builds`].
+    pub fn with_image_build_context_grace(mut self, grace: Duration) -> Self {
+        self.image_builds = self.image_builds.with_context_grace(grace);
         self
     }
 
@@ -596,6 +619,7 @@ impl ApiServer {
             router_tokens: config.router_tokens,
             functions: Arc::new(FunctionPoolStore::default()),
             workflows: config.workflows,
+            image_builds: config.image_builds,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
@@ -754,6 +778,11 @@ impl ApiServer {
     /// Access the server's live [`TenantRegistry`].
     pub fn tenants(&self) -> &TenantRegistry {
         &self.state.tenants
+    }
+
+    /// Access the server's live [`ImageBuildStore`].
+    pub fn image_builds(&self) -> &ImageBuildStore {
+        &self.state.image_builds
     }
 
     /// Access the server's live [`TenantAliasDirectory`].

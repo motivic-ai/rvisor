@@ -96,6 +96,7 @@ pub(crate) struct ApiState {
     pub(crate) router_tokens: RouterTokenStore,
     pub(crate) functions: std::sync::Arc<FunctionPoolStore>,
     pub(crate) workflows: crate::workflows::WorkflowStore,
+    pub(crate) image_builds: crate::image_builds::ImageBuildStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) wake_demand: WakeDemandTracker,
     pub(crate) version_waiters: VersionWaiterSlots,
@@ -239,6 +240,10 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
 
     if req.path == "/v1/workflows" || req.path.starts_with("/v1/workflows/") {
         return crate::workflows::dispatch_workflows(req, auth, state);
+    }
+
+    if req.path == "/v1/image-builds" || req.path.starts_with("/v1/image-builds/") {
+        return crate::image_builds::dispatch_image_builds(req, auth, state);
     }
 
     if req.path == "/v1/sandboxes" {
@@ -422,7 +427,7 @@ pub(crate) fn extract_bearer_token(req: &HttpRequest) -> Option<&str> {
     Some(token)
 }
 
-fn authenticate_request(
+pub(crate) fn authenticate_request(
     req: &HttpRequest,
     state: &ApiState,
     wants_json: bool,
@@ -715,7 +720,7 @@ fn validate_bare_create(parsed: &mut ParsedCreate) -> Result<(), String> {
 
 /// `batch_start_deadline_unix_ms` for a create accepted at `now_ms`: `now_ms + within_ms` for
 /// `JobTier::Batch`, `0` for every other tier.
-fn batch_start_deadline(
+pub(crate) fn batch_start_deadline(
     tier: JobTier,
     within_ms: Option<Result<u64, String>>,
     now_ms: u64,
@@ -744,7 +749,7 @@ fn batch_start_deadline(
 /// `deadline_unix_ms` gives them `DEFAULT_DEADLINE_OFFSET_MS` of start-up budget after that
 /// start deadline rather than after `now_ms`. An explicit `deadline_unix_ms` earlier than
 /// `batch_start_deadline_unix_ms` is rejected.
-fn create_deadline(
+pub(crate) fn create_deadline(
     tier: JobTier,
     explicit_deadline_unix_ms: Option<u64>,
     batch_start_deadline_unix_ms: u64,
@@ -1064,7 +1069,7 @@ impl RoutedCreateError {
     }
 }
 
-fn ensure_batch_tier_enabled(
+pub(crate) fn ensure_batch_tier_enabled(
     state: &ApiState,
     tier: JobTier,
     wants_json: bool,
@@ -1447,7 +1452,11 @@ fn handle_create_sandbox(
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
                 let spec = specs
-                    .compose(std::mem::take(&mut parsed.inline), raw_id_allowed)
+                    .compose(std::mem::take(&mut parsed.inline), raw_id_allowed, |id| {
+                        state
+                            .image_builds
+                            .tenant_owns_built_image(effective_tenant_id, id)
+                    })
                     .map_err(|err| compose_error_response(err, wants_json))?;
                 parsed.spec_digest = spec.id.digest;
                 job_req.spec_digest = spec.id.digest;
@@ -1596,11 +1605,11 @@ fn handle_create_sandbox(
 }
 
 /// Both a recorded create and its retry name a spec, and not the same one.
-fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
+pub(crate) fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
     recorded != [0u8; 32] && requested != [0u8; 32] && recorded != requested
 }
 
-fn request_id_conflict(wants_json: bool) -> HttpResponse {
+pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
     HttpResponse::error(
         wants_json,
         409,
@@ -2296,7 +2305,7 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
     out
 }
 
-fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {
+pub(crate) fn quota_denial_response(denial: &QuotaDenial, wants_json: bool) -> HttpResponse {
     match denial {
         QuotaDenial::TenantDisabled { tenant_id } => HttpResponse::error(
             wants_json,
@@ -3741,7 +3750,7 @@ pub(crate) fn parse_job_id(input: &str) -> Result<JobId, String> {
     Ok(JobId::new(shard, sequence))
 }
 
-fn parse_request_id(input: &str) -> Result<RequestId, String> {
+pub(crate) fn parse_request_id(input: &str) -> Result<RequestId, String> {
     decode_hex::<16>(input, "request_id")
 }
 
@@ -3855,7 +3864,7 @@ fn parse_create_mode(s: &str) -> Result<(CreateMode, bool), String> {
     }
 }
 
-fn parse_job_tier(s: &str) -> Result<JobTier, String> {
+pub(crate) fn parse_job_tier(s: &str) -> Result<JobTier, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "on-demand" => Ok(JobTier::OnDemand),
         "spot" => Ok(JobTier::Spot),
@@ -3900,7 +3909,7 @@ const fn preemption_outcome_str(outcome: PreemptionOutcome) -> &'static str {
     }
 }
 
-const fn exit_reason_str(reason: ExitReason) -> &'static str {
+pub(crate) const fn exit_reason_str(reason: ExitReason) -> &'static str {
     match reason {
         ExitReason::Exited => "exited",
         ExitReason::Signaled => "signaled",
