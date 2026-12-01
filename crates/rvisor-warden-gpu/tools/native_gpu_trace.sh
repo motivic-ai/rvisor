@@ -32,7 +32,6 @@ RUNSC_ID=""
 CKPT_TARGET_PID=""
 CKPT_TARGET_PGID=""
 CKPT_TARGET_WAIT_PID=""
-CKPT_TARGET_RC=""
 CKPT_TARGET_APP_PID=""
 CKPT_TARGET_TRACED=0
 CKPT_HOLD_FD=""
@@ -99,8 +98,9 @@ recover_ckpt_target() {
         return 0
     fi
     local state
-    state=$(timeout 10 env "${NVENV[@]}" cuda-checkpoint --get-state --pid "$app_pid" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    case "$state" in
+    state=$(timeout 10 env "${NVENV[@]}" cuda-checkpoint --get-state --pid "$app_pid" 2>/dev/null) || return 0
+    [ -n "${state//[[:space:]]/}" ] || return 0
+    case "${state,,}" in
         *checkpoint*)
             timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
             timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
@@ -111,8 +111,7 @@ recover_ckpt_target() {
         *running*)
             ;;
         *)
-            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action restore --pid "$app_pid" >/dev/null 2>&1 || true
-            timeout 30 env "${NVENV[@]}" cuda-checkpoint --action unlock --pid "$app_pid" >/dev/null 2>&1 || true
+            echo "recover_ckpt_target: unknown state '${state//$'\n'/ }' for pid $app_pid; skipping"
             ;;
     esac
 }
@@ -151,16 +150,10 @@ stop_ckpt_target() {
         fi
         clear_ckpt_target
     fi
-    local tpid=$CKPT_TARGET_WAIT_PID trc=$CKPT_TARGET_RC
+    local tpid=$CKPT_TARGET_WAIT_PID
     CKPT_TARGET_WAIT_PID=""
-    CKPT_TARGET_RC=""
-    if [ -n "$tpid" ]; then
-        wait "$tpid" 2>/dev/null
-    elif [ -n "$trc" ]; then
-        return "$trc"
-    else
-        return 0
-    fi
+    [ -n "$tpid" ] || return 0
+    wait "$tpid" 2>/dev/null
 }
 
 # Also on Ctrl-C or a kill: the sandbox, runsc's netns mount and its root-owned files.
@@ -250,41 +243,13 @@ run() {
     fi
     RUN_CHILD_PID=$cmd_pid
     if [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
-        local done_pid="" wrc=0 cmd_done=0
-        while [ "$cmd_done" = 0 ]; do
-            if [ -n "$CKPT_TARGET_WAIT_PID" ] && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-                done_pid=""
-                wait -n -p done_pid "$cmd_pid" "$CKPT_TARGET_WAIT_PID"
-                wrc=$?
-                if [ "$done_pid" = "$cmd_pid" ]; then
-                    rc=$wrc
-                    cmd_done=1
-                elif [ "$done_pid" = "$CKPT_TARGET_WAIT_PID" ]; then
-                    CKPT_TARGET_RC=$wrc
-                    CKPT_TARGET_WAIT_PID=""
-                    CKPT_TARGET_PID=""
-                    ckpt_target_alive || true
-                elif ! kill -0 "$cmd_pid" 2>/dev/null; then
-                    wait "$cmd_pid"
-                    rc=$?
-                    cmd_done=1
-                fi
-            elif [ -n "$CKPT_TARGET_PGID" ]; then
-                ckpt_target_alive || continue
-                if ! kill -0 "$cmd_pid" 2>/dev/null; then
-                    wait "$cmd_pid"
-                    rc=$?
-                    cmd_done=1
-                else
-                    sleep 0.2 &
-                    wait $!
-                fi
-            else
-                wait "$cmd_pid"
-                rc=$?
-                cmd_done=1
-            fi
+        while kill -0 "$cmd_pid" 2>/dev/null; do
+            ckpt_target_alive || break
+            sleep 0.2 &
+            wait $!
         done
+        wait "$cmd_pid"
+        rc=$?
         ckpt_target_alive || true
     else
         wait "$cmd_pid"
@@ -475,7 +440,6 @@ record_checkpoint() {
     printf -- '--- record ckpt-target\n'
     [ -n "$strace_skip" ] && echo "ckpt-target: strace $strace_skip"
     t0=$(date +%s%N)
-    CKPT_TARGET_RC=""
     if have setsid; then
         setsid "${tcmd[@]}" <"$fifo" >"$out" 2>&1 &
         CKPT_TARGET_PID=$!
@@ -589,10 +553,6 @@ selftest_ckpt_fallback() {
         done
         cat > "$st/bin/strace" <<'STUB'
 #!/bin/sh
-if [ "${1:-}" = "--help" ]; then
-    echo "usage: strace [-f] [-o file] PROG"
-    exit 0
-fi
 out=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -614,7 +574,10 @@ STUB
 echo "$*" >> "$ST_DIR/cuda-checkpoint.log"
 [ -n "${NVTRACE_OUT:-}" ] && printf 'I 0 0 0 /dev/nvidiactl 0xc020462a 0 0\n' >> "$NVTRACE_OUT"
 case "$*" in
-    *--get-state*) echo "locked" ;;
+    *--get-state*)
+        [ "${ST_CKPT_STATE_RC:-0}" = 0 ] || exit "$ST_CKPT_STATE_RC"
+        printf '%s\n' "${ST_CKPT_STATE-locked}"
+        ;;
 esac
 exit 0
 STUB
@@ -622,7 +585,7 @@ STUB
 #!/bin/sh
 if [ "${ST_CKPT_MODE:-ok}" = "hang" ]; then
     echo "$$" > "$ST_DIR/hang.pid"
-    exec sleep 30
+    exec sleep 10
 fi
 [ -n "${NVTRACE_OUT:-}" ] && printf 'I 0 0 0 /dev/nvidiactl 0xc020462a 0 0\n' >> "$NVTRACE_OUT"
 echo "READY pid=$$"
@@ -640,13 +603,6 @@ STUB
         NVENV=()
         LABELS=()
         SUMMARY=()
-        CKPT_TARGET_PID=""
-        CKPT_TARGET_PGID=""
-        CKPT_TARGET_WAIT_PID=""
-        CKPT_TARGET_RC=""
-        CKPT_TARGET_APP_PID=""
-        CKPT_TARGET_TRACED=0
-        CKPT_HOLD_FD=""
         PATH="$st/bin"
         STRACE_ARGS=(-f -y -qq -e trace=ioctl)
         STRACE_KILL_ON_EXIT=0
@@ -683,6 +639,11 @@ STUB
             echo "self-test ckpt: hanging target pid $hpid survived stop_ckpt_target"
             return 1
         fi
+        if ! grep -q -E '^--- record ckpt-target: exit=(137|143) \(no READY\)' "$st/case2.out"; then
+            cat "$st/case2.out"
+            echo "self-test ckpt: hanging target was not killed by signal"
+            return 1
+        fi
 
         rm -f "$st/cuda-checkpoint.log" "$st/child.pid"
         sh -c 'sleep 30 & echo $! > "$1"; wait' _ "$st/child.pid" &
@@ -702,26 +663,32 @@ STUB
         CKPT_TARGET_PGID=""
         CKPT_TARGET_TRACED=1
         recover_ckpt_target "$other_pid"
-        if [ -s "$st/cuda-checkpoint.log" ]; then
-            echo "self-test ckpt: recover_ckpt_target acted on non-child pid"
-            return 1
-        fi
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: recover_ckpt_target acted on non-child pid"; return 1; }
         recover_ckpt_target "$child_pid"
-        if ! grep -q -- "--pid $child_pid" "$st/cuda-checkpoint.log" 2>/dev/null; then
+        grep -q -- "--pid $child_pid" "$st/cuda-checkpoint.log" 2>/dev/null || {
             echo "self-test ckpt: recover_ckpt_target did not act on tracer child pid"
             return 1
-        fi
+        }
         rm -f "$st/cuda-checkpoint.log"
         CKPT_TARGET_PID=$other_pid
         CKPT_TARGET_TRACED=0
         recover_ckpt_target "$tracer_pid"
-        if [ -s "$st/cuda-checkpoint.log" ]; then
-            echo "self-test ckpt: untraced recover_ckpt_target acted on mismatched pid"
-            return 1
-        fi
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: untraced recover_ckpt_target acted on mismatched pid"; return 1; }
         recover_ckpt_target "$other_pid"
-        if ! grep -q -- "--pid $other_pid" "$st/cuda-checkpoint.log" 2>/dev/null; then
+        grep -q -- "--pid $other_pid" "$st/cuda-checkpoint.log" 2>/dev/null || {
             echo "self-test ckpt: untraced recover_ckpt_target did not act on target pid"
+            return 1
+        }
+        rm -f "$st/cuda-checkpoint.log"
+        CKPT_TARGET_PID=$child_pid
+        recover_ckpt_target "$child_pid"
+        [ ! -s "$st/cuda-checkpoint.log" ] || { echo "self-test ckpt: recover_ckpt_target acted on non-child target pid"; return 1; }
+        CKPT_TARGET_PID=$other_pid
+        ST_CKPT_STATE_RC=1 recover_ckpt_target "$other_pid"
+        ST_CKPT_STATE="" recover_ckpt_target "$other_pid"
+        ST_CKPT_STATE="bogus" recover_ckpt_target "$other_pid" > "$st/unk.out"
+        if grep -q -- '--action' "$st/cuda-checkpoint.log" 2>/dev/null || ! grep -q 'bogus' "$st/unk.out"; then
+            echo "self-test ckpt: recover_ckpt_target acted on failed/empty/unknown state"
             return 1
         fi
         kill -KILL "$child_pid" "$tracer_pid" "$other_pid" 2>/dev/null || true
@@ -729,29 +696,42 @@ STUB
         clear_ckpt_target
 
         PATH="$orig_path"
-        if have setsid; then
-            setsid sh -c 'sleep 0.1; exit 7' &
-            CKPT_TARGET_PID=$!
-            CKPT_TARGET_PGID=$CKPT_TARGET_PID
-        else
-            sh -c 'sleep 0.1; exit 7' &
-            CKPT_TARGET_PID=$!
-            CKPT_TARGET_PGID=""
-        fi
-        CKPT_TARGET_WAIT_PID=$CKPT_TARGET_PID
-        CKPT_TARGET_RC=""
-        run "selftest early-exit" 10 sleep 0.6 > /dev/null
-        if [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
-            echo "self-test ckpt: target pid/pgid not cleared after early group exit"
-            return 1
-        fi
-        local trc=0
-        stop_ckpt_target 0
-        trc=$?
-        if [ "$trc" -ne 7 ]; then
-            echo "self-test ckpt: stop_ckpt_target returned $trc instead of 7"
-            return 1
-        fi
+        eval "orig_$(declare -f clear_ckpt_target)"
+        clear_ckpt_target() {
+            orig_clear_ckpt_target
+            [ -z "$CKPT_TARGET_PID" ] && [ -z "$CKPT_TARGET_PGID" ] && : > "$st/cleared"
+        }
+        local mode rrc trc
+        for mode in setsid plain; do
+            [ "$mode" = setsid ] && ! have setsid && continue
+            rm -f "$st/cleared"
+            if [ "$mode" = setsid ]; then
+                setsid sh -c 'sleep 0.2; exit 7' &
+                CKPT_TARGET_PID=$!
+                CKPT_TARGET_PGID=$CKPT_TARGET_PID
+            else
+                sh -c 'sleep 0.2; exit 7' &
+                CKPT_TARGET_PID=$!
+                CKPT_TARGET_PGID=""
+            fi
+            CKPT_TARGET_WAIT_PID=$CKPT_TARGET_PID
+            run "selftest early-exit ($mode)" 10 sh -c '
+                for _ in $(seq 20); do [ -e "$1" ] && exit 42; sleep 0.1; done
+                exit 1
+            ' _ "$st/cleared" > /dev/null
+            rrc=$?
+            if [ "$rrc" -ne 42 ] || [ -n "$CKPT_TARGET_PID" ] || [ -n "$CKPT_TARGET_PGID" ]; then
+                stop_ckpt_target 0 || true
+                echo "self-test ckpt: $mode target not cleared during run (rc=$rrc)"
+                return 1
+            fi
+            stop_ckpt_target 0
+            trc=$?
+            if [ "$trc" -ne 7 ]; then
+                echo "self-test ckpt: $mode stop_ckpt_target returned $trc instead of 7"
+                return 1
+            fi
+        done
         echo "self-test ckpt-target fallback: PASS"
     )
 }
