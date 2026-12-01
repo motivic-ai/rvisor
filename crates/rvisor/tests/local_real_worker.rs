@@ -537,7 +537,7 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
             );
         }
 
-        // Prove the bridged Unix socket speaks live RVDT v1 to the spawned `rvisor-infra-data`.
+        // Prove the bridged Unix socket speaks live RVDT v2 to the spawned `rvisor-infra-data`.
         let mut stream = UnixStream::connect(&sock_path).expect("connect bridged data Unix socket");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -546,11 +546,11 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .expect("set write timeout");
 
-        // RVDT v1 PING frame: <4sHHHHQI header + 8-byte u64 nonce payload.
+        // RVDT v2 PING frame: <4sHHHHQI header + 8-byte u64 nonce payload.
         let nonce: u64 = 0xCAFE_BABE_1234_5678;
         let mut ping = [0u8; 32];
         ping[0..4].copy_from_slice(b"RVDT");
-        ping[4..6].copy_from_slice(&1u16.to_le_bytes());
+        ping[4..6].copy_from_slice(&2u16.to_le_bytes());
         ping[6..8].copy_from_slice(&0u16.to_le_bytes());
         ping[8..10].copy_from_slice(&0x0002u16.to_le_bytes());
         ping[10..12].copy_from_slice(&0u16.to_le_bytes());
@@ -568,7 +568,7 @@ fn local_up_real_worker_wires_data_socket_to_worker_and_warden() {
         let status = u16::from_le_bytes([hdr[10], hdr[11]]);
         let stream_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         assert_ne!(
             flags & 0x0001,
             0,

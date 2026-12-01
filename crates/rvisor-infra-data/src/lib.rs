@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Data primitives service (`rvisor-infra-data`): `Ring`, `Queue`, `Dict`, `Counter`,
-//! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v1 wire protocol.
+//! `Lock`, `RLock`, `RWLock`, and `Future`, speaking the binary `RVDT` v2 wire protocol.
 
 pub mod catalog;
 pub mod client;
