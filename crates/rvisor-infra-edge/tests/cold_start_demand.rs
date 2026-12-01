@@ -939,3 +939,357 @@ fn cancelled_h2_stream_during_hold_counts_held_abandoned() {
             .await;
     });
 }
+
+#[test]
+fn per_service_hold_timeout_fires_before_edge_default() {
+    run_async(async {
+        let replica = SimpleReplica::spawn(7).await.expect("spawn replica");
+        let pool = Arc::new(ServicePool::new(
+            "svc-pool-timeout".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(Some(Duration::from_millis(200)), None);
+
+        let wakeup = Arc::new(RecordingDemandWakeup::new(
+            WakeBehavior::NeverReady,
+            Arc::clone(&pool),
+            replica.job_id,
+            replica.addr,
+        ));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(30),
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+        *wakeup.coord.lock().unwrap() = Some(Arc::clone(&coord));
+
+        let mut router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-pool-timeout".into(),
+                tenant_id: 1,
+                worker_threads: 2,
+                auth: ServiceAuthConfig::Public,
+                scale_from_zero: Some((
+                    Arc::clone(&coord),
+                    Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+                )),
+                ..ServiceRouterConfig::default()
+            },
+            pool,
+        )
+        .expect("start router");
+        let addr = router.local_addr();
+
+        let t0 = Instant::now();
+        let (status, _) = send_h1_get(addr, "/pool-timeout").await;
+        let elapsed = t0.elapsed();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected 503 well before 30s edge default, elapsed={elapsed:?}"
+        );
+
+        wait_until(
+            || wakeup.exited() == wakeup.entered() && !wakeup.snapshot_demands().is_empty(),
+            "wake hook call recorded and finished",
+        )
+        .await;
+        let demands = wakeup.snapshot_demands();
+        assert_eq!(demands.len(), 1);
+        assert_eq!(demands[0].wait, Duration::from_millis(200));
+
+        let sig = wait_router_idle(&router, &coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 1);
+        assert_eq!(sig.held_timed_out, 1);
+
+        let _ = router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
+}
+
+#[test]
+fn per_service_max_held_refuses_second_request_below_edge_default() {
+    run_async(async {
+        let replica = SimpleReplica::spawn(8).await.expect("spawn replica");
+        let pool = Arc::new(ServicePool::new(
+            "svc-pool-cap".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(None, Some(1));
+
+        let gate = Arc::new(WakeGate::new());
+        let _release_on_drop = ReleaseGateOnDrop(Arc::clone(&gate));
+        let wakeup = Arc::new(RecordingDemandWakeup::new(
+            WakeBehavior::GatedReady(Arc::clone(&gate)),
+            Arc::clone(&pool),
+            replica.job_id,
+            replica.addr,
+        ));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(10),
+                max_held_connections_per_service: 8,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+        *wakeup.coord.lock().unwrap() = Some(Arc::clone(&coord));
+
+        let mut router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-pool-cap".into(),
+                tenant_id: 1,
+                worker_threads: 2,
+                auth: ServiceAuthConfig::Public,
+                scale_from_zero: Some((
+                    Arc::clone(&coord),
+                    Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+                )),
+                ..ServiceRouterConfig::default()
+            },
+            pool,
+        )
+        .expect("start router");
+        let addr = router.local_addr();
+
+        let first = tokio::spawn(async move { send_h1_get(addr, "/cap-1").await });
+        wait_until(
+            || coord.hold_stats().global_held_conns == 1 && wakeup.entered() == 1,
+            "first request to enter hold",
+        )
+        .await;
+
+        let (second_status, _) = send_h1_get(addr, "/cap-2").await;
+        assert_eq!(second_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(coord.hold_stats().global_held_conns, 1);
+
+        gate.release();
+        let (first_status, first_body) = first.await.unwrap();
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(first_body.as_ref(), b"ok");
+
+        wait_until(
+            || wakeup.exited() == wakeup.entered(),
+            "wake hook call to exit",
+        )
+        .await;
+
+        let sig = wait_router_idle(&router, &coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 2);
+        assert_eq!(sig.held_served, 1);
+        assert_eq!(sig.held_rejected, 1);
+        assert_eq!(sig.held_timed_out, 0);
+
+        let _ = router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
+}
+
+#[test]
+fn per_service_hold_timeout_clamped_to_max_cold_start_timeout() {
+    run_async(async {
+        let replica = SimpleReplica::spawn(9).await.expect("spawn replica");
+        let pool = Arc::new(ServicePool::new(
+            "svc-pool-clamp".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(Some(Duration::from_secs(600)), None);
+
+        let gate = Arc::new(WakeGate::new());
+        let _release_on_drop = ReleaseGateOnDrop(Arc::clone(&gate));
+        let wakeup = Arc::new(RecordingDemandWakeup::new(
+            WakeBehavior::GatedReady(Arc::clone(&gate)),
+            Arc::clone(&pool),
+            replica.job_id,
+            replica.addr,
+        ));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(5),
+                max_cold_start_timeout: Duration::from_secs(30),
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+        *wakeup.coord.lock().unwrap() = Some(Arc::clone(&coord));
+
+        let mut router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-pool-clamp".into(),
+                tenant_id: 1,
+                worker_threads: 2,
+                auth: ServiceAuthConfig::Public,
+                scale_from_zero: Some((
+                    Arc::clone(&coord),
+                    Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+                )),
+                ..ServiceRouterConfig::default()
+            },
+            pool,
+        )
+        .expect("start router");
+        let addr = router.local_addr();
+
+        let req = tokio::spawn(async move { send_h1_get(addr, "/clamp").await });
+        wait_until(
+            || coord.hold_stats().global_held_conns == 1 && wakeup.snapshot_demands().len() == 1,
+            "clamped request to enter hold and record demand",
+        )
+        .await;
+        assert_eq!(wakeup.snapshot_demands()[0].wait, Duration::from_secs(30));
+
+        gate.release();
+        let (status, body) = req.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), b"ok");
+
+        wait_until(
+            || wakeup.exited() == wakeup.entered(),
+            "clamped wake hook call to exit",
+        )
+        .await;
+        let sig = wait_router_idle(&router, &coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 1);
+        assert_eq!(sig.held_served, 1);
+
+        let _ = router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
+}
+
+#[test]
+fn clearing_hold_settings_restores_edge_defaults() {
+    run_async(async {
+        let replica = SimpleReplica::spawn(10).await.expect("spawn replica");
+        let pool = Arc::new(ServicePool::new(
+            "svc-pool-clear".into(),
+            1,
+            1,
+            BalancingPolicy::LeastInFlight,
+            true,
+        ));
+        pool.set_hold_settings(Some(Duration::from_secs(6)), Some(1));
+
+        let gate = Arc::new(WakeGate::new());
+        let _release_on_drop = ReleaseGateOnDrop(Arc::clone(&gate));
+        let wakeup = Arc::new(RecordingDemandWakeup::new(
+            WakeBehavior::GatedReady(Arc::clone(&gate)),
+            Arc::clone(&pool),
+            replica.job_id,
+            replica.addr,
+        ));
+        let coord = Arc::new(ScaleFromZeroCoordinator::new(
+            ScaleFromZeroConfig {
+                cold_start_timeout: Duration::from_secs(10),
+                max_held_connections_per_service: 4,
+                ..ScaleFromZeroConfig::default()
+            },
+            Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+        ));
+        *wakeup.coord.lock().unwrap() = Some(Arc::clone(&coord));
+
+        let mut router = ServiceRouter::start(
+            ServiceRouterConfig {
+                service_id: "svc-pool-clear".into(),
+                tenant_id: 1,
+                worker_threads: 2,
+                auth: ServiceAuthConfig::Public,
+                scale_from_zero: Some((
+                    Arc::clone(&coord),
+                    Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+                )),
+                ..ServiceRouterConfig::default()
+            },
+            Arc::clone(&pool),
+        )
+        .expect("start router");
+        let addr = router.local_addr();
+
+        // Phase 1: per-service settings active (wait=6s, max_held=1).
+        let p1 = tokio::spawn(async move { send_h1_get(addr, "/clear-p1").await });
+        wait_until(
+            || coord.hold_stats().global_held_conns == 1 && wakeup.snapshot_demands().len() == 1,
+            "phase 1 request to enter hold",
+        )
+        .await;
+        assert_eq!(wakeup.snapshot_demands()[0].wait, Duration::from_secs(6));
+
+        let (rejected_status, _) = send_h1_get(addr, "/clear-p1-rej").await;
+        assert_eq!(rejected_status, StatusCode::SERVICE_UNAVAILABLE);
+
+        gate.release();
+        let (p1_status, _) = p1.await.unwrap();
+        assert_eq!(p1_status, StatusCode::OK);
+        wait_until(
+            || wakeup.entered() == 1 && wakeup.exited() == 1,
+            "phase 1 wake hook call to finish",
+        )
+        .await;
+        let _ = wait_router_idle(&router, &coord).await;
+
+        // Return pool to zero ready replicas and clear per-service hold settings.
+        let _ = router
+            .begin_replica_drain_async(replica.job_id, Duration::from_secs(1))
+            .await;
+        assert_eq!(pool.eligible_replica_count(), 0);
+        pool.set_hold_settings(None, None);
+        assert_eq!(pool.hold_timeout(), None);
+        assert_eq!(pool.max_held(), None);
+
+        gate.reset();
+        wakeup.arm_next_episode();
+
+        // Phase 2: edge defaults apply again (wait=10s, max_held=4 -> 2 concurrent holds succeed).
+        let p2_a = tokio::spawn(async move { send_h1_get(addr, "/clear-p2-a").await });
+        let p2_b = tokio::spawn(async move { send_h1_get(addr, "/clear-p2-b").await });
+        wait_until(
+            || coord.hold_stats().global_held_conns == 2 && wakeup.snapshot_demands().len() == 3,
+            "both phase 2 requests held with edge defaults",
+        )
+        .await;
+
+        let demands = wakeup.snapshot_demands();
+        assert_eq!(demands[1].wait, Duration::from_secs(10));
+        assert_eq!(demands[2].wait, Duration::from_secs(10));
+
+        gate.release();
+        let (status_a, body_a) = p2_a.await.unwrap();
+        let (status_b, body_b) = p2_b.await.unwrap();
+        assert_eq!(status_a, StatusCode::OK);
+        assert_eq!(body_a.as_ref(), b"ok");
+        assert_eq!(status_b, StatusCode::OK);
+        assert_eq!(body_b.as_ref(), b"ok");
+
+        wait_until(
+            || wakeup.exited() == wakeup.entered(),
+            "phase 2 wake hook calls to finish",
+        )
+        .await;
+        let sig = wait_router_idle(&router, &coord).await;
+        assert_hold_invariant(&sig);
+        assert_eq!(sig.held_total, 4);
+        assert_eq!(sig.held_served, 3);
+        assert_eq!(sig.held_rejected, 1);
+
+        let _ = router
+            .drain_and_shutdown_async(Duration::from_secs(1))
+            .await;
+    });
+}

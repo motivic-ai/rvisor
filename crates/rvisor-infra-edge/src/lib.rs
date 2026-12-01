@@ -776,8 +776,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let inner_wakeup =
-            ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir), cold_start_timeout);
+        let inner_wakeup = ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir));
         let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(PoolReconcilingWakeup {
             inner: inner_wakeup,
             directory: dir,

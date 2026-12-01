@@ -240,6 +240,8 @@ pub struct ApiReplicaPoolTarget {
     pub balancing_policy: BalancingPolicy,
     pub scale_from_zero: bool,
     pub drain_timeout_ms: u64,
+    pub hold_timeout_ms: Option<u64>,
+    pub max_held: Option<u32>,
     pub replicas: Vec<ApiReplicaEntry>,
 }
 
@@ -680,6 +682,10 @@ impl ApiIngressDirectory {
                         pool
                     }
                 };
+                pool.set_hold_settings(
+                    target.hold_timeout_ms.map(Duration::from_millis),
+                    target.max_held.map(|n| n as usize),
+                );
 
                 reconcile_replica_pool(&pool, target, now_ms);
 
@@ -980,22 +986,16 @@ pub struct ApiReplicaWakeup {
     config: ApiClientConfig,
     client: HttpApiClient,
     directory: Arc<ApiIngressDirectory>,
-    timeout: Duration,
     coordinator: Mutex<Option<Arc<ScaleFromZeroCoordinator>>>,
 }
 
 impl ApiReplicaWakeup {
-    pub fn new(
-        config: ApiClientConfig,
-        directory: Arc<ApiIngressDirectory>,
-        timeout: Duration,
-    ) -> Self {
+    pub fn new(config: ApiClientConfig, directory: Arc<ApiIngressDirectory>) -> Self {
         let client = HttpApiClient::new(config.clone());
         Self {
             config,
             client,
             directory,
-            timeout,
             coordinator: Mutex::new(None),
         }
     }
@@ -1014,8 +1014,7 @@ impl ApiReplicaWakeup {
         if service_id.trim().is_empty() {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
-        let effective_timeout = self.timeout.min(demand.wait);
-        let timeout_ms = effective_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        let timeout_ms = demand.wait.as_millis().min(u128::from(u64::MAX)) as u64;
         let mut obj = BTreeMap::new();
         obj.insert(
             "service_id".to_owned(),
@@ -1033,7 +1032,7 @@ impl ApiReplicaWakeup {
         let io_timeout = self
             .config
             .io_timeout
-            .max(effective_timeout.saturating_add(Duration::from_secs(1)));
+            .max(demand.wait.saturating_add(Duration::from_secs(1)));
 
         let resp = self.client.request(
             "POST",
@@ -2152,6 +2151,25 @@ fn parse_ingress_lookup(
             let scale_from_zero = optional_bool(target_obj, "scale_from_zero")?.unwrap_or(false);
             let drain_timeout_ms =
                 optional_u64(target_obj, "drain_timeout_ms")?.unwrap_or(default_drain_timeout_ms);
+            let hold_timeout_ms = match optional_u64(target_obj, "hold_timeout_ms")? {
+                Some(0) => {
+                    return Err(ApiClientError::InvalidResponse(
+                        "field `hold_timeout_ms` must be positive".into(),
+                    ));
+                }
+                other => other,
+            };
+            let max_held = match optional_u64(target_obj, "max_held")? {
+                Some(0) => {
+                    return Err(ApiClientError::InvalidResponse(
+                        "field `max_held` must be positive".into(),
+                    ));
+                }
+                Some(v) => Some(u32::try_from(v).map_err(|_| {
+                    ApiClientError::InvalidResponse(format!("max_held out of u32 range: {v}"))
+                })?),
+                None => None,
+            };
 
             let replicas_arr = target_obj
                 .get("replicas")
@@ -2204,6 +2222,8 @@ fn parse_ingress_lookup(
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
+                hold_timeout_ms,
+                max_held,
                 replicas,
             })
         }
@@ -3596,6 +3616,73 @@ mod tests {
         let later = now + Duration::from_secs(61);
         dir.store_negative_cache("fresh.example", IngressResolveError::NotFound, None, later);
         assert_eq!(dir.cache_len(), 1);
+    }
+
+    #[test]
+    fn parses_replica_pool_hold_settings_and_rejects_invalid_values() {
+        let make = |extra: &str| {
+            format!(
+                r#"{{
+                    "routable": true,
+                    "hostname": "hold.apps.rvisor.local",
+                    "directory_version": 9,
+                    "tenant_id": 10,
+                    "domain_kind": "platform_wildcard",
+                    "exposure_mode": "shared_proxy",
+                    "cert_id": 1,
+                    "cert_tenant_id": 0,
+                    "ownership_state": "platform_wildcard",
+                    "target": {{
+                        "kind": "replica_pool",
+                        "service_id": "svc-hold",
+                        "tenant_id": 10,
+                        "network_id": 10,
+                        "balancing_policy": "least_in_flight",
+                        "scale_from_zero": true,
+                        "drain_timeout_ms": 5000,
+                        {extra}
+                        "replicas": []
+                    }}
+                }}"#
+            )
+        };
+
+        let parse_pool = |extra: &str| -> Result<ApiReplicaPoolTarget, ApiClientError> {
+            let parsed = parse_ingress_lookup(make(extra).as_bytes(), 30_000, 30_000)?;
+            match parsed.target {
+                ApiIngressTarget::ReplicaPool(pool) => Ok(pool),
+                other => panic!("expected replica_pool, got {other:?}"),
+            }
+        };
+
+        // Present.
+        let present = parse_pool(r#""hold_timeout_ms": 15000, "max_held": 64,"#).unwrap();
+        assert_eq!(present.hold_timeout_ms, Some(15_000));
+        assert_eq!(present.max_held, Some(64));
+
+        // Absent.
+        let absent = parse_pool("").unwrap();
+        assert_eq!(absent.hold_timeout_ms, None);
+        assert_eq!(absent.max_held, None);
+
+        // Explicit JSON null.
+        let nulls = parse_pool(r#""hold_timeout_ms": null, "max_held": null,"#).unwrap();
+        assert_eq!(nulls.hold_timeout_ms, None);
+        assert_eq!(nulls.max_held, None);
+
+        // Zero and out-of-range values are rejected.
+        for bad in [
+            r#""hold_timeout_ms": 0,"#,
+            r#""max_held": 0,"#,
+            r#""max_held": 4294967296,"#,
+            r#""hold_timeout_ms": -1,"#,
+            r#""max_held": "64","#,
+        ] {
+            assert!(
+                matches!(parse_pool(bad), Err(ApiClientError::InvalidResponse(_))),
+                "expected InvalidResponse for `{bad}`"
+            );
+        }
     }
 
     #[test]
