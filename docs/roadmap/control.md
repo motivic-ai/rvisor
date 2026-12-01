@@ -1,7 +1,7 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-infra-svid`, `rvisor-infra-ami`, `rvisor-worker`.
-**Refreshed at:** `origin/main` `9781c6f9` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
+**Refreshed at:** `origin/main` `ebf37b02` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
 
 ---
 
@@ -9,7 +9,9 @@
 
 Every pre-Phase-2 control PR (`#409`, `#657`, `#665`, `#683`, `#705`, `#729`), every Phase 2 control PR (`#687`, `#794`, `#400`, `#419`, `#402` control halves, `#522`, `#976`, `#1041` live-AWS fixes, `#1092`), AND every Phase 3A cross-swath integration PR (`#1129`, `#469` control items 1–2, `#1149`, `#1178`, `#1180`, `#1193`, `#1245`) has landed on `main`.
 
-### Completed & Merged on `main` (`83f82355`)
+### Completed & Merged on `main` up to `83f82355`
+
+What merged after that commit is listed under Phase 3B and in the table of work after the scrum, below.
 
 - **Protocol (`rvisor-protocol`, `[contract][control]`):**
   - `#848` (`b3065fb0`, Closes `#695`): `WardenControlMessage::ConsoleResize` forwarding through `rvisor-worker` to `rvisor-warden`.
@@ -90,7 +92,7 @@ Phase 3B wires the library machinery into the runnable binaries. Done on `main`:
 
 - **3B.1** `rvisor-infra-svid::pem` (`#1314`): `load_svid_from_pem_files`, `PemSvidReloader`, an atomic writer, Unix `spawn_sighup_reloader[_with_hook]`.
 - **3B.2** `rvisor-infra-autoscaler` daemon CLI (`#1318`): `--driver static|aws-fleet|gcp|azure|burst`, `--shadow`, status and spot-notice listeners, `--max-ticks`.
-- **3B.3, TLS half** (`#1327`, `#1328`): `rvisor-infra-membership` and `rvisor-infra-log` binaries take `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` (the log also `--tls-shard`), fail closed on a partial set, and rotate on `SIGHUP`.
+- **3B.3, TLS half** (`#1327`, `#1328`): `rvisor-infra-membership` and `rvisor-infra-log` binaries take `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` (the log also accepts an optional `--tls-shard`), fail closed on a partial set of the five, and rotate on `SIGHUP`.
 
 Still to do, one pull request each:
 
