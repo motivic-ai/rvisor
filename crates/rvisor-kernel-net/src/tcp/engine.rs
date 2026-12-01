@@ -666,7 +666,8 @@ impl TcpEngine {
         }
 
         let port = if addr.port == 0 {
-            ctrl.alloc_ephemeral_port(&addr.ip)?
+            ctrl.alloc_ephemeral_port(&addr.ip)
+                .map_err(|_| net_errno::EADDRINUSE)?
         } else {
             // Check port conflicts.
             let key = (addr.ip.version, addr.ip.bytes, addr.port);
@@ -773,7 +774,13 @@ impl TcpEngine {
             if !s.listening {
                 return Err(Errno::EINVAL);
             }
-            s.accept_queue.pop_front().ok_or(Errno::EAGAIN)?
+            if let Some(c) = s.accept_queue.pop_front() {
+                c
+            } else if s.shutdown_rd {
+                return Err(Errno::EINVAL);
+            } else {
+                return Err(Errno::EAGAIN);
+            }
         };
         // Lock ONLY the child's shard after dropping `control` lock!
         let mut shard = self.lock_shard(child.shard as usize);
@@ -885,7 +892,7 @@ impl TcpEngine {
                     // Pure IPv6 destination: reject if bound to IPv4-mapped address!
                     let lip = match bound_ip {
                         Some(bip) if bip.to_v4_mapped().is_some() => {
-                            return Err(net_errno::ENETUNREACH);
+                            return Err(net_errno::EAFNOSUPPORT);
                         }
                         Some(bip) if !bip.is_unspecified() => bip,
                         _ if eff_remote.is_loopback() => IpAddrBytes::LOOPBACK_V6,
@@ -1041,7 +1048,10 @@ impl TcpEngine {
         };
         let mut ctrl = self.control.write().unwrap();
         let s = ctrl.sockets.get_mut(&id).ok_or(Errno::EBADF)?;
-        if s.listening && shut_rd {
+        if s.listening {
+            if !shut_rd {
+                return Ok(actions);
+            }
             s.shutdown_rd = true;
             let syn_children = std::mem::take(&mut s.syn_children);
             drop(ctrl);
@@ -2531,6 +2541,16 @@ impl SockoptTarget for ControlSockoptAdapter<'_> {
     }
     fn supports_ipv6_opts(&self) -> bool {
         self.state.domain == AF_INET6 as u8
+    }
+    fn tcp_info(&self) -> Option<TcpInfo> {
+        Some(TcpInfo {
+            tcpi_state: if self.state.listening && !self.state.shutdown_rd {
+                10 // TCP_LISTEN
+            } else {
+                7 // TCP_CLOSE
+            },
+            ..TcpInfo::default()
+        })
     }
 }
 

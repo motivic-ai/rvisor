@@ -393,7 +393,13 @@ impl UdpTable {
         }
 
         let port = if addr.port == 0 {
-            self.alloc_ephemeral_port(&addr.ip)?
+            match self.alloc_ephemeral_port(&addr.ip) {
+                Ok(p) => p,
+                Err(_) if (row.flags & UDP_FLAG_REUSEADDR) != 0 => {
+                    self.alloc_reusable_ephemeral_port(idx, &row, &addr.ip)?
+                }
+                Err(_) => return Err(net_errno::EADDRINUSE),
+            }
         } else {
             self.check_bind_conflict(idx, &row, &addr.ip, addr.port)?;
             addr.port
@@ -630,10 +636,16 @@ impl UdpTable {
                 default_src
             };
             let port = self.alloc_ephemeral_port(&eff_src)?;
-            row.local_ip_ver = eff_src.version;
-            row.local_ip = eff_src.bytes;
+            if row.domain == AF_INET as u8 {
+                row.local_ip_ver = eff_src.version;
+                row.local_ip = eff_src.bytes;
+                row.flags |= UDP_FLAG_BOUND;
+            } else {
+                row.local_ip_ver = IpAddrBytes::UNSPEC_V6.version;
+                row.local_ip = IpAddrBytes::UNSPEC_V6.bytes;
+                row.flags |= UDP_FLAG_BOUND | UDP_FLAG_BOUND_UNSPEC;
+            }
             row.local_port = port;
-            row.flags |= UDP_FLAG_BOUND;
             row.encode(self.rows.row_bytes_mut(idx));
             eff_src
         };
@@ -1022,7 +1034,7 @@ impl UdpTable {
                 };
                 if recverr && self.err_queues[idx].len() < MAX_UDP_ERR_QUEUE {
                     self.err_queues[idx].push_back(UdpQueuedError {
-                        payload: quoted_payload.to_vec(),
+                        payload: quoted_payload[..quoted_payload.len().min(1280)].to_vec(),
                         dst: SocketAddr::new(*remote_ip, remote_port),
                         offender: *offender,
                         ee_errno: errno.0 as u32,
@@ -1400,8 +1412,21 @@ impl UdpTable {
             };
             Ok((*target_ip, src))
         } else {
+            let bound_addr = if (row.flags & UDP_FLAG_BOUND) != 0 {
+                Some(row.local_addr())
+            } else {
+                None
+            };
             if target_ip.version == 4 {
                 if (row.flags & UDP_FLAG_V6ONLY) != 0 {
+                    return Err(net_errno::ENETUNREACH);
+                }
+                if (row.flags & UDP_FLAG_IMPLICIT_BIND) == 0
+                    && let Some(bound) = bound_addr
+                    && !bound.is_unspecified()
+                    && bound.version == 6
+                    && bound.to_v4_mapped().is_none()
+                {
                     return Err(net_errno::ENETUNREACH);
                 }
                 let src = if target_ip.is_loopback() {
@@ -1415,6 +1440,14 @@ impl UdpTable {
                 if (row.flags & UDP_FLAG_V6ONLY) != 0 {
                     return Err(net_errno::ENETUNREACH);
                 }
+                if (row.flags & UDP_FLAG_IMPLICIT_BIND) == 0
+                    && let Some(bound) = bound_addr
+                    && !bound.is_unspecified()
+                    && bound.version == 6
+                    && bound.to_v4_mapped().is_none()
+                {
+                    return Err(net_errno::ENETUNREACH);
+                }
                 let src = if mapped.is_loopback() {
                     IpAddrBytes::LOOPBACK_V4
                 } else {
@@ -1422,6 +1455,11 @@ impl UdpTable {
                 };
                 Ok((IpAddrBytes::from_v4(mapped), src))
             } else {
+                if let Some(bound) = bound_addr
+                    && (bound.version == 4 || bound.to_v4_mapped().is_some())
+                {
+                    return Err(net_errno::EAFNOSUPPORT);
+                }
                 let src = if target_ip.is_loopback() {
                     IpAddrBytes::LOOPBACK_V6
                 } else {
@@ -1491,6 +1529,24 @@ impl UdpTable {
             }
         }
         Err(net_errno::EADDRNOTAVAIL)
+    }
+
+    fn alloc_reusable_ephemeral_port(
+        &mut self,
+        self_idx: usize,
+        self_row: &UdpRow,
+        ip: &IpAddrBytes,
+    ) -> Result<u16, Errno> {
+        let (lo, hi) = self.port_range;
+        let span = (hi.saturating_sub(lo) as usize) + 1;
+        for _ in 0..span {
+            let p = self.ephemeral_cursor;
+            self.ephemeral_cursor = if p >= hi { lo } else { p + 1 };
+            if self.check_bind_conflict(self_idx, self_row, ip, p).is_ok() {
+                return Ok(p);
+            }
+        }
+        Err(net_errno::EADDRINUSE)
     }
 }
 

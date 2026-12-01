@@ -7,9 +7,11 @@ use std::net::Ipv4Addr;
 use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
-    AF_INET, AF_INET6, DeferredActions, Readiness, SnapshotError, WaitToken, net_errno,
+    AF_INET, AF_INET6, DeferredActions, PeerCredentials, Readiness, SOCK_DGRAM, SnapshotError,
+    WaitToken, net_errno,
 };
 use crate::buf::{ColumnStore, DirtyColumnPages};
+use crate::sockopt::{SocketOptions, SockoptTarget};
 use crate::wire::icmp::{
     ICMP_HDR_LEN, ICMPV4_ECHO_REQUEST, ICMPV6_ECHO_REQUEST, IcmpErrorKind, ParsedIcmpPacket,
     QuotedFlow, build_icmp_echo_vec, icmp_packet_len, write_ip_icmp_into,
@@ -102,11 +104,89 @@ impl IcmpSockRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IcmpRxMessage {
     pub src_ip: IpAddrBytes,
+    pub dst_ip: IpAddrBytes,
     pub icmp_type: u8,
     pub code: u8,
     pub echo_id: u16,
     pub echo_seq: u16,
+    pub tos: u8,
+    pub ttl: u8,
     pub payload: Vec<u8>,
+}
+
+/// Helper to stamp IPv4 TOS (recomputing header checksum) or IPv6 Traffic Class.
+fn stamp_ip_tos_tclass(buf: &mut [u8], ip_version: u8, tos_or_tclass: u8) {
+    if tos_or_tclass == 0 {
+        return;
+    }
+    if ip_version == 4 && buf.len() >= 20 {
+        buf[1] = tos_or_tclass;
+        buf[10] = 0;
+        buf[11] = 0;
+        let mut sum: u32 = 0;
+        for &chunk in buf[..20].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(chunk));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        buf[10..12].copy_from_slice(&csum.to_be_bytes());
+    } else if ip_version == 6 && buf.len() >= 40 {
+        buf[0] = (buf[0] & 0xf0) | (tos_or_tclass >> 4);
+        buf[1] = (buf[1] & 0x0f) | (tos_or_tclass << 4);
+    }
+}
+
+struct IcmpSockoptTarget<'a> {
+    ip_version: u8,
+    opts: &'a mut SocketOptions,
+}
+
+impl SockoptTarget for IcmpSockoptTarget<'_> {
+    fn domain(&self) -> i32 {
+        if self.ip_version == 4 {
+            i32::from(AF_INET)
+        } else {
+            i32::from(AF_INET6)
+        }
+    }
+
+    fn sock_type(&self) -> i32 {
+        SOCK_DGRAM
+    }
+
+    fn protocol(&self) -> i32 {
+        if self.ip_version == 4 {
+            IPPROTO_ICMP
+        } else {
+            IPPROTO_ICMPV6
+        }
+    }
+
+    fn is_listening(&self) -> bool {
+        false
+    }
+
+    fn peer_credentials(&self) -> Option<PeerCredentials> {
+        None
+    }
+
+    fn options(&self) -> &SocketOptions {
+        self.opts
+    }
+
+    fn options_mut(&mut self) -> &mut SocketOptions {
+        self.opts
+    }
+
+    fn supports_ip_opts(&self) -> bool {
+        self.ip_version == 4
+    }
+
+    fn supports_ipv6_opts(&self) -> bool {
+        self.ip_version == 6
+    }
 }
 
 /// Action returned by [`IcmpEngine::on_icmp_packet`] when an ICMP error must propagate to TCP/UDP.
@@ -137,6 +217,10 @@ pub struct IcmpEngine {
     headers: ColumnStore<4>,
     rows: ColumnStore<{ IcmpSockRow::SIZE }>,
     rx_queues: Vec<VecDeque<IcmpRxMessage>>,
+    sockopts: Vec<SocketOptions>,
+    remote_ips: Vec<Option<IpAddrBytes>>,
+    used_echo_ids_v4: Box<[u64; 1024]>,
+    used_echo_ids_v6: Box<[u64; 1024]>,
     free_list: Vec<u32>,
     next_slot: u32,
     next_echo_id: u16,
@@ -152,12 +236,54 @@ impl IcmpEngine {
             headers: ColumnStore::with_capacity(c),
             rows: ColumnStore::with_capacity(c),
             rx_queues: Vec::with_capacity(c),
+            sockopts: Vec::with_capacity(c),
+            remote_ips: Vec::with_capacity(c),
+            used_echo_ids_v4: Box::new([0u64; 1024]),
+            used_echo_ids_v6: Box::new([0u64; 1024]),
             free_list: Vec::new(),
             next_slot: 0,
             next_echo_id: 1024,
             ipv4_id: 1,
             auto_echo_reply: true,
             checksum,
+        }
+    }
+
+    fn echo_id_bitset_mut(&mut self, ip_ver: u8) -> &mut [u64; 1024] {
+        if ip_ver == 4 {
+            &mut self.used_echo_ids_v4
+        } else {
+            &mut self.used_echo_ids_v6
+        }
+    }
+
+    fn alloc_echo_id(&mut self, ip_ver: u8) -> Result<u16, Errno> {
+        let start = self.next_echo_id.max(1);
+        let bitset = self.echo_id_bitset_mut(ip_ver);
+        for offset in 0..65535u32 {
+            let cand = (((start as u32 - 1) + offset) % 65535 + 1) as u16;
+            let word = (cand as usize) >> 6;
+            let bit = 1u64 << ((cand as usize) & 63);
+            if (bitset[word] & bit) == 0 {
+                bitset[word] |= bit;
+                self.next_echo_id = if cand == u16::MAX { 1 } else { cand + 1 };
+                return Ok(cand);
+            }
+        }
+        Err(Errno::EAGAIN)
+    }
+
+    fn mark_echo_id_used(&mut self, ip_ver: u8, echo_id: u16) {
+        if echo_id != 0 {
+            let bitset = self.echo_id_bitset_mut(ip_ver);
+            bitset[(echo_id as usize) >> 6] |= 1u64 << ((echo_id as usize) & 63);
+        }
+    }
+
+    fn release_echo_id(&mut self, ip_ver: u8, echo_id: u16) {
+        if echo_id != 0 {
+            let bitset = self.echo_id_bitset_mut(ip_ver);
+            bitset[(echo_id as usize) >> 6] &= !(1u64 << ((echo_id as usize) & 63));
         }
     }
 
@@ -193,6 +319,8 @@ impl IcmpEngine {
             self.headers.ensure_row(slot);
             self.rows.ensure_row(slot);
             self.rx_queues.push(VecDeque::new());
+            self.sockopts.push(SocketOptions::default());
+            self.remote_ips.push(None);
             slot
         };
         let prev = self.read_gen(idx);
@@ -218,6 +346,8 @@ impl IcmpEngine {
         }
         .encode(self.rows.row_bytes_mut(idx));
         self.rx_queues[idx].clear();
+        self.sockopts[idx] = SocketOptions::default();
+        self.remote_ips[idx] = None;
         Ok(IcmpSocketId::new(idx as u32, new_gen))
     }
 
@@ -235,11 +365,13 @@ impl IcmpEngine {
         if local_ip.version != row.ip_version {
             return Err(Errno::EINVAL);
         }
+        if row.bound != 0 {
+            return Err(Errno::EINVAL);
+        }
         let eid = if echo_id == 0 {
-            let e = self.next_echo_id;
-            self.next_echo_id = self.next_echo_id.wrapping_add(1).max(1024);
-            e
+            self.alloc_echo_id(row.ip_version)?
         } else {
+            self.mark_echo_id_used(row.ip_version, echo_id);
             echo_id
         };
         row.local_ip = local_ip.bytes;
@@ -247,6 +379,97 @@ impl IcmpEngine {
         row.bound = 1;
         row.encode(self.rows.row_bytes_mut(idx));
         Ok(eid)
+    }
+
+    pub fn connect(&mut self, id: IcmpSocketId, peer_ip: IpAddrBytes) -> Result<(), Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let idx = id.index as usize;
+        let mut row = IcmpSockRow::decode(self.rows.row_bytes(idx));
+        if peer_ip.version == 0 {
+            self.remote_ips[idx] = None;
+            return Ok(());
+        }
+        if peer_ip.version != row.ip_version {
+            return Err(net_errno::EAFNOSUPPORT);
+        }
+        if row.bound == 0 {
+            let eid = self.alloc_echo_id(row.ip_version)?;
+            row.echo_id = eid;
+            row.bound = 1;
+            row.encode(self.rows.row_bytes_mut(idx));
+        }
+        self.remote_ips[idx] = Some(peer_ip);
+        Ok(())
+    }
+
+    pub fn getpeername(&self, id: IcmpSocketId) -> Result<crate::tcp::SocketAddr, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let idx = id.index as usize;
+        let Some(peer) = self.remote_ips[idx] else {
+            return Err(net_errno::ENOTCONN);
+        };
+        Ok(crate::tcp::SocketAddr::new(peer, 0))
+    }
+
+    pub fn getsockopt(
+        &mut self,
+        id: IcmpSocketId,
+        level: i32,
+        optname: i32,
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let idx = id.index as usize;
+        let row = IcmpSockRow::decode(self.rows.row_bytes(idx));
+        let mut target = IcmpSockoptTarget {
+            ip_version: row.ip_version,
+            opts: &mut self.sockopts[idx],
+        };
+        crate::sockopt::getsockopt(&mut target, level, optname, out)
+    }
+
+    pub fn setsockopt(
+        &mut self,
+        id: IcmpSocketId,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+    ) -> Result<(), Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        let idx = id.index as usize;
+        let mut row = IcmpSockRow::decode(self.rows.row_bytes(idx));
+        let mut target = IcmpSockoptTarget {
+            ip_version: row.ip_version,
+            opts: &mut self.sockopts[idx],
+        };
+        crate::sockopt::setsockopt(&mut target, level, optname, val)?;
+        let raw_ttl = if row.ip_version == 4 {
+            self.sockopts[idx].ip_ttl
+        } else {
+            self.sockopts[idx].ipv6_unicast_hops
+        };
+        row.ttl = if raw_ttl <= 0 {
+            64
+        } else {
+            raw_ttl.min(255) as u8
+        };
+        row.encode(self.rows.row_bytes_mut(idx));
+        Ok(())
+    }
+
+    pub fn socket_options(&self, id: IcmpSocketId) -> Result<SocketOptions, Errno> {
+        if !self.is_live(id) {
+            return Err(Errno::EBADF);
+        }
+        Ok(self.sockopts[id.index as usize])
     }
 
     /// Send an ICMPv4 or ICMPv6 Echo Request from a ping socket.
@@ -261,17 +484,46 @@ impl IcmpEngine {
         default_local_v6: [u8; 16],
         sink: &mut impl TxFrameSink,
     ) -> Result<usize, Errno> {
+        self.send_echo_opt(
+            id,
+            Some(dst_ip),
+            echo_seq,
+            payload,
+            default_local_v4,
+            default_local_v6,
+            sink,
+        )
+    }
+
+    /// Send an ICMPv4 or ICMPv6 Echo Request, falling back to connected peer when `dst_ip` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_echo_opt(
+        &mut self,
+        id: IcmpSocketId,
+        dst_ip: Option<IpAddrBytes>,
+        echo_seq: u16,
+        payload: &[u8],
+        default_local_v4: Ipv4Addr,
+        default_local_v6: [u8; 16],
+        sink: &mut impl TxFrameSink,
+    ) -> Result<usize, Errno> {
         if !self.is_live(id) {
             return Err(Errno::EBADF);
         }
         let idx = id.index as usize;
+        let dst_ip = match dst_ip {
+            Some(d) => d,
+            None => self.remote_ips[idx].ok_or(net_errno::EDESTADDRREQ)?,
+        };
+        if ICMP_HDR_LEN.saturating_add(payload.len()) > 65_535 {
+            return Err(net_errno::EMSGSIZE);
+        }
         let mut row = IcmpSockRow::decode(self.rows.row_bytes(idx));
         if dst_ip.version != row.ip_version {
             return Err(net_errno::EAFNOSUPPORT);
         }
         if row.bound == 0 {
-            let eid = self.next_echo_id;
-            self.next_echo_id = self.next_echo_id.wrapping_add(1).max(1024);
+            let eid = self.alloc_echo_id(row.ip_version)?;
             row.echo_id = eid;
             row.bound = 1;
             row.encode(self.rows.row_bytes_mut(idx));
@@ -316,12 +568,29 @@ impl IcmpEngine {
         let ipv4_id = self.ipv4_id;
         self.ipv4_id = self.ipv4_id.wrapping_add(1);
         let csum = self.checksum;
-        let ttl = if row.ttl == 0 { 64 } else { row.ttl };
+        let opts = self.sockopts[idx];
+        let raw_ttl = if row.ip_version == 4 {
+            opts.ip_ttl
+        } else {
+            opts.ipv6_unicast_hops
+        };
+        let ttl = if raw_ttl <= 0 {
+            64u8
+        } else {
+            raw_ttl.min(255) as u8
+        };
+        let tos = if row.ip_version == 4 {
+            opts.ip_tos
+        } else {
+            opts.ipv6_tclass
+        };
+        let ip_ver = row.ip_version;
 
         let ok = sink.emit_in_place(frame_meta, total_len, |buf| {
             write_ip_icmp_into(
                 buf, &src_ip, &dst_ip, icmp_type, 0, rest, ipv4_id, ttl, payload, csum,
             );
+            stamp_ip_tos_tclass(buf, ip_ver, tos);
         });
         if !ok {
             return Err(Errno::EAGAIN);
@@ -380,7 +649,13 @@ impl IcmpEngine {
             return Err(Errno::EBADF);
         }
         let idx = id.index as usize;
+        let row = IcmpSockRow::decode(self.rows.row_bytes(idx));
+        if row.bound != 0 {
+            self.release_echo_id(row.ip_version, row.echo_id);
+        }
         self.rx_queues[idx].clear();
+        self.sockopts[idx] = SocketOptions::default();
+        self.remote_ips[idx] = None;
         IcmpSockRow::default().encode(self.rows.row_bytes_mut(idx));
         self.write_gen(idx, id.generation.wrapping_add(1));
         self.free_list.push(id.index);
@@ -397,11 +672,22 @@ impl IcmpEngine {
         sink: &mut impl TxFrameSink,
         actions: &mut DeferredActions,
     ) -> IcmpIngressAction {
+        self.on_icmp_packet_with_ip_meta(pkt, 0, 64, sink, actions)
+    }
+
+    pub fn on_icmp_packet_with_ip_meta(
+        &mut self,
+        pkt: &ParsedIcmpPacket<'_>,
+        ip_tos: u8,
+        ip_ttl: u8,
+        sink: &mut impl TxFrameSink,
+        actions: &mut DeferredActions,
+    ) -> IcmpIngressAction {
         if pkt.is_echo_request() {
             if self.auto_echo_reply {
                 let ipv4_id = self.ipv4_id;
                 self.ipv4_id = self.ipv4_id.wrapping_add(1);
-                let reply = build_icmp_echo_vec(
+                let mut reply = build_icmp_echo_vec(
                     &pkt.dst_ip,
                     &pkt.src_ip,
                     true,
@@ -412,6 +698,7 @@ impl IcmpEngine {
                     pkt.payload,
                     self.checksum,
                 );
+                stamp_ip_tos_tclass(&mut reply, pkt.ip_version, ip_tos);
                 let mut nic_flags = 0u16;
                 if self.checksum == ChecksumMode::Offloaded {
                     nic_flags |= NIC_FLAG_TX_CSUM;
@@ -438,10 +725,13 @@ impl IcmpEngine {
                     if self.rx_queues[idx].len() < 128 {
                         self.rx_queues[idx].push_back(IcmpRxMessage {
                             src_ip: pkt.src_ip,
+                            dst_ip: pkt.dst_ip,
                             icmp_type: pkt.icmp_type,
                             code: pkt.code,
                             echo_id: eid,
                             echo_seq: pkt.echo_seq(),
+                            tos: ip_tos,
+                            ttl: ip_ttl,
                             payload: pkt.payload.to_vec(),
                         });
                     }
@@ -485,11 +775,25 @@ impl IcmpEngine {
         let rows = ColumnStore::restore_from_pages(&snap.rows)?;
         let n = snap.next_slot as usize;
         let mut rx_queues = vec![VecDeque::new(); n];
+        let sockopts = vec![SocketOptions::default(); n];
+        let remote_ips = vec![None; n];
+        let mut used_echo_ids_v4 = Box::new([0u64; 1024]);
+        let mut used_echo_ids_v6 = Box::new([0u64; 1024]);
         let mut free_list = Vec::new();
         for idx in 0..n {
             let g = u32::from_le_bytes(headers.row_bytes(idx).try_into().unwrap());
             if (g & 1) == 0 {
                 free_list.push(idx as u32);
+            } else {
+                let row = IcmpSockRow::decode(rows.row_bytes(idx));
+                if row.bound != 0 && row.echo_id != 0 {
+                    let bitset = if row.ip_version == 4 {
+                        &mut used_echo_ids_v4
+                    } else {
+                        &mut used_echo_ids_v6
+                    };
+                    bitset[(row.echo_id as usize) >> 6] |= 1u64 << ((row.echo_id as usize) & 63);
+                }
             }
         }
         for (slot, q) in &snap.rx_queues {
@@ -501,6 +805,10 @@ impl IcmpEngine {
             headers,
             rows,
             rx_queues,
+            sockopts,
+            remote_ips,
+            used_echo_ids_v4,
+            used_echo_ids_v6,
             free_list,
             next_slot: snap.next_slot,
             next_echo_id: snap.next_echo_id,
