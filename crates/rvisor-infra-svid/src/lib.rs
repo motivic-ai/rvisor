@@ -11,6 +11,7 @@ pub mod attest;
 pub mod ca;
 pub mod gcp_attest;
 pub mod identity;
+pub mod pem;
 pub mod revocation;
 pub mod ticket;
 pub mod tls;
@@ -31,6 +32,12 @@ pub use gcp_attest::{
     GcpJwtAlgorithm, GcpTrustKey, MAX_GCP_JWT_LEN, sign_gcp_jwt_eddsa,
 };
 pub use identity::{AllowedPeers, PeerPolicy, SvidError, SvidId, SvidRole, SvidRoleKind};
+pub use pem::{
+    LoadedSvidPem, PemSvidError, PemSvidReloader, SvidPemPaths, encode_pem_block,
+    load_svid_from_pem_files, load_svid_from_pem_files_at, write_svid_pem_files,
+};
+#[cfg(unix)]
+pub use pem::{PemSvidReloadHandle, spawn_sighup_reloader, spawn_sighup_reloader_with_hook};
 pub use revocation::{
     FederatedTrustBundle, REVOCATION_LIST_DOMAIN_SEPARATOR, RevocationEntry, RevocationError,
     RevocationReason, RevocationStore, RevocationTarget, SignedRevocationList,

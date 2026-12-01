@@ -1,0 +1,722 @@
+//! Canonical PEM-file X.509-SVID loader, atomic PEM writer, and `SIGHUP` hot-reloader.
+//!
+//! Used by service binaries (`rvisor-infra-volume`, `rvisor-infra-registry`, `rvisor-infra-data`,
+//! `rvisor-infra-log`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-worker`) to load
+//! `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, and `--tls-trust-domain` from disk with
+//! fail-closed validation and hot-reload rotated leaves and trust bundles on `SIGHUP` without
+//! dropping active connections.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+use crate::ca::{Ed25519KeyMaterial, LeafSvid, TrustBundle, TrustBundleStore, now_unix_secs};
+use crate::identity::{SvidId, SvidRoleKind, validate_trust_domain};
+use crate::tls::RotatingSvidStore;
+use crate::x509::ParsedCert;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Filesystem paths and SPIFFE trust domain for an on-disk PEM X.509-SVID bundle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SvidPemPaths {
+    /// Path to the PEM-encoded leaf (+ intermediate) certificate chain (`CERTIFICATE` blocks).
+    pub cert_chain: PathBuf,
+    /// Path to the PEM-encoded PKCS#8 Ed25519 private key (`PRIVATE KEY` block).
+    pub private_key: PathBuf,
+    /// Path to the PEM-encoded SPIFFE trust anchor bundle (`CERTIFICATE` blocks).
+    pub trust_bundle: PathBuf,
+    /// Expected SPIFFE trust domain (e.g. `rvisor.internal`).
+    pub trust_domain: String,
+}
+
+impl SvidPemPaths {
+    /// Constructs a new [`SvidPemPaths`] configuration.
+    pub fn new(
+        cert_chain: impl Into<PathBuf>,
+        private_key: impl Into<PathBuf>,
+        trust_bundle: impl Into<PathBuf>,
+        trust_domain: impl Into<String>,
+    ) -> Self {
+        Self {
+            cert_chain: cert_chain.into(),
+            private_key: private_key.into(),
+            trust_bundle: trust_bundle.into(),
+            trust_domain: trust_domain.into(),
+        }
+    }
+
+    /// Validates that all paths and the SPIFFE trust domain are non-empty and well-formed.
+    pub fn validate(&self) -> Result<(), PemSvidError> {
+        if self.cert_chain.as_os_str().is_empty() {
+            return Err(PemSvidError::InvalidConfig(
+                "SVID cert_chain path must be non-empty".into(),
+            ));
+        }
+        if self.private_key.as_os_str().is_empty() {
+            return Err(PemSvidError::InvalidConfig(
+                "SVID private_key path must be non-empty".into(),
+            ));
+        }
+        if self.trust_bundle.as_os_str().is_empty() {
+            return Err(PemSvidError::InvalidConfig(
+                "SVID trust_bundle path must be non-empty".into(),
+            ));
+        }
+        if self.trust_domain.is_empty() {
+            return Err(PemSvidError::InvalidConfig(
+                "SVID trust_domain must be non-empty".into(),
+            ));
+        }
+        validate_trust_domain(&self.trust_domain)
+            .map_err(|e| PemSvidError::InvalidConfig(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Structured errors returned by PEM SVID loading, validation, atomic writes, and `SIGHUP`
+/// hot-reloading.
+#[derive(Debug)]
+pub enum PemSvidError {
+    /// Invalid configuration (empty path or invalid trust domain).
+    InvalidConfig(String),
+    /// Filesystem I/O error while reading or writing a PEM file.
+    Io {
+        /// Path involved in the I/O operation.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        source: io::Error,
+    },
+    /// PEM certificate chain or trust bundle is empty or malformed.
+    InvalidPem {
+        /// Path of the offending PEM file.
+        path: PathBuf,
+        /// Human-readable parse error.
+        detail: String,
+    },
+    /// Private key PEM is missing, not PKCS#8, or not a valid Ed25519 key.
+    InvalidKey {
+        /// Path of the offending key file.
+        path: PathBuf,
+        /// Human-readable key error.
+        detail: String,
+    },
+    /// Private key public key does not match the leaf certificate's subject public key.
+    KeyCertMismatch {
+        /// Path of the private key file.
+        key_path: PathBuf,
+        /// Path of the leaf certificate chain file.
+        cert_path: PathBuf,
+    },
+    /// Leaf certificate lacks a valid SPIFFE URI SAN.
+    InvalidSpiffeId {
+        /// Path of the leaf certificate chain file.
+        path: PathBuf,
+        /// Human-readable SPIFFE URI error.
+        detail: String,
+    },
+    /// Leaf certificate SPIFFE trust domain does not match the configured trust domain.
+    TrustDomainMismatch {
+        /// Configured trust domain.
+        expected: String,
+        /// Trust domain found in the leaf certificate's SPIFFE URI SAN.
+        actual: String,
+    },
+    /// Leaf certificate chain failed cryptographic or validity-window verification against the
+    /// loaded trust bundle.
+    ChainVerificationFailed(String),
+    /// Hot-reload rejected the newly loaded SVID (e.g. unexpected SPIFFE role kind).
+    ReloadFailed(String),
+    /// Failed to register the OS signal handler or spawn the background reloader thread.
+    SignalRegistration(String),
+}
+
+impl fmt::Display for PemSvidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid PEM SVID config: {msg}"),
+            Self::Io { path, source } => {
+                write!(f, "I/O error on PEM SVID file {}: {source}", path.display())
+            }
+            Self::InvalidPem { path, detail } => {
+                write!(f, "invalid PEM in {}: {detail}", path.display())
+            }
+            Self::InvalidKey { path, detail } => {
+                write!(f, "invalid private key in {}: {detail}", path.display())
+            }
+            Self::KeyCertMismatch {
+                key_path,
+                cert_path,
+            } => write!(
+                f,
+                "private key {} does not match leaf certificate public key in {}",
+                key_path.display(),
+                cert_path.display()
+            ),
+            Self::InvalidSpiffeId { path, detail } => {
+                write!(
+                    f,
+                    "invalid SPIFFE ID in leaf certificate {}: {detail}",
+                    path.display()
+                )
+            }
+            Self::TrustDomainMismatch { expected, actual } => write!(
+                f,
+                "leaf SVID trust domain {actual:?} does not match configured trust domain {expected:?}"
+            ),
+            Self::ChainVerificationFailed(msg) => {
+                write!(f, "leaf SVID chain verification failed: {msg}")
+            }
+            Self::ReloadFailed(msg) => write!(f, "SVID hot-reload failed: {msg}"),
+            Self::SignalRegistration(msg) => {
+                write!(f, "SIGHUP reloader registration failed: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PemSvidError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Verified X.509-SVID material loaded from on-disk PEM files, ready to wire into `rustls`
+/// mTLS 1.3 servers, clients, and [`PemSvidReloader`].
+#[derive(Clone, Debug)]
+pub struct LoadedSvidPem {
+    /// Verified SPIFFE identity extracted from the leaf certificate.
+    pub svid_id: SvidId,
+    /// Parsed leaf SVID (chain + PKCS#8 private key + validity timestamps).
+    pub leaf: LeafSvid,
+    /// Hot-swappable leaf SVID resolver (`ResolvesServerCert` + `ResolvesClientCert`).
+    pub resolver: Arc<RotatingSvidStore>,
+    /// Hot-swappable SPIFFE trust-anchor bundle store.
+    pub trust_bundle: TrustBundleStore,
+}
+
+/// Loads and validates a PEM-encoded X.509-SVID certificate chain, PKCS#8 Ed25519 private key,
+/// and SPIFFE trust bundle from disk at the current wall-clock time (fail closed).
+pub fn load_svid_from_pem_files(paths: &SvidPemPaths) -> Result<LoadedSvidPem, PemSvidError> {
+    let now = u64::try_from(now_unix_secs()).unwrap_or(0);
+    load_svid_from_pem_files_at(paths, now)
+}
+
+/// Loads and validates a PEM-encoded X.509-SVID certificate chain, PKCS#8 Ed25519 private key,
+/// and SPIFFE trust bundle from disk at `now_unix_secs` (fail closed).
+pub fn load_svid_from_pem_files_at(
+    paths: &SvidPemPaths,
+    now_unix_secs: u64,
+) -> Result<LoadedSvidPem, PemSvidError> {
+    let (leaf, bundle) = read_and_validate_pem_files(paths, now_unix_secs)?;
+    let svid_id = leaf.svid_id.clone();
+    let resolver =
+        Arc::new(
+            RotatingSvidStore::new(&leaf).map_err(|e| PemSvidError::InvalidKey {
+                path: paths.private_key.clone(),
+                detail: format!("failed to initialize SVID resolver: {e}"),
+            })?,
+        );
+    let trust_bundle = TrustBundleStore::new(bundle);
+    Ok(LoadedSvidPem {
+        svid_id,
+        leaf,
+        resolver,
+        trust_bundle,
+    })
+}
+
+fn read_and_validate_pem_files(
+    paths: &SvidPemPaths,
+    now_unix_secs: u64,
+) -> Result<(LeafSvid, TrustBundle), PemSvidError> {
+    paths.validate()?;
+
+    let now_i64 = i64::try_from(now_unix_secs).map_err(|_| {
+        PemSvidError::InvalidConfig(format!("timestamp {now_unix_secs} exceeds i64::MAX"))
+    })?;
+
+    let cert_pem = fs::read(&paths.cert_chain).map_err(|source| PemSvidError::Io {
+        path: paths.cert_chain.clone(),
+        source,
+    })?;
+    let key_pem = fs::read(&paths.private_key).map_err(|source| PemSvidError::Io {
+        path: paths.private_key.clone(),
+        source,
+    })?;
+    let bundle_pem = fs::read(&paths.trust_bundle).map_err(|source| PemSvidError::Io {
+        path: paths.trust_bundle.clone(),
+        source,
+    })?;
+
+    let cert_chain_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PemSvidError::InvalidPem {
+            path: paths.cert_chain.clone(),
+            detail: e.to_string(),
+        })?;
+    if cert_chain_der.is_empty() {
+        return Err(PemSvidError::InvalidPem {
+            path: paths.cert_chain.clone(),
+            detail: "certificate chain contains no PEM CERTIFICATE blocks".into(),
+        });
+    }
+
+    let key_der =
+        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| PemSvidError::InvalidKey {
+            path: paths.private_key.clone(),
+            detail: e.to_string(),
+        })?;
+    let pkcs8_der = match key_der {
+        PrivateKeyDer::Pkcs8(k) => k,
+        _ => {
+            return Err(PemSvidError::InvalidKey {
+                path: paths.private_key.clone(),
+                detail: "private key must be PKCS#8-encoded (PRIVATE KEY)".into(),
+            });
+        }
+    };
+    let private_key_pkcs8_der = pkcs8_der.secret_pkcs8_der().to_vec();
+    let key_mat =
+        Ed25519KeyMaterial::from_pkcs8_der(private_key_pkcs8_der.clone()).map_err(|e| {
+            PemSvidError::InvalidKey {
+                path: paths.private_key.clone(),
+                detail: e.to_string(),
+            }
+        })?;
+
+    let anchor_ders: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&bundle_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PemSvidError::InvalidPem {
+            path: paths.trust_bundle.clone(),
+            detail: e.to_string(),
+        })?;
+    if anchor_ders.is_empty() {
+        return Err(PemSvidError::InvalidPem {
+            path: paths.trust_bundle.clone(),
+            detail: "trust bundle contains no PEM CERTIFICATE blocks".into(),
+        });
+    }
+
+    let leaf_parsed =
+        ParsedCert::from_der(cert_chain_der[0].as_ref()).map_err(|e| PemSvidError::InvalidPem {
+            path: paths.cert_chain.clone(),
+            detail: format!("failed to parse leaf X.509-SVID certificate: {e}"),
+        })?;
+
+    if key_mat.public_key() != &leaf_parsed.public_key {
+        return Err(PemSvidError::KeyCertMismatch {
+            key_path: paths.private_key.clone(),
+            cert_path: paths.cert_chain.clone(),
+        });
+    }
+
+    let svid_id = leaf_parsed
+        .spiffe_id()
+        .map_err(|e| PemSvidError::InvalidSpiffeId {
+            path: paths.cert_chain.clone(),
+            detail: e.to_string(),
+        })?;
+    if svid_id.trust_domain != paths.trust_domain {
+        return Err(PemSvidError::TrustDomainMismatch {
+            expected: paths.trust_domain.clone(),
+            actual: svid_id.trust_domain,
+        });
+    }
+
+    let trust_bundle = TrustBundle::from_der_anchors(&paths.trust_domain, &anchor_ders)
+        .map_err(|e| PemSvidError::ChainVerificationFailed(format!("invalid trust bundle: {e}")))?;
+
+    let intermediates: Vec<&[u8]> = cert_chain_der[1..].iter().map(|c| c.as_ref()).collect();
+    trust_bundle
+        .verify_leaf_chain(cert_chain_der[0].as_ref(), &intermediates, now_i64)
+        .map_err(|e| PemSvidError::ChainVerificationFailed(e.to_string()))?;
+
+    let leaf = LeafSvid {
+        svid_id,
+        cert_chain_der,
+        private_key_pkcs8_der,
+        not_before_unix_secs: leaf_parsed.not_before_unix_secs,
+        not_after_unix_secs: leaf_parsed.not_after_unix_secs,
+    };
+
+    // Ensure the leaf can be converted into a rustls CertifiedKey before any store is mutated.
+    let _ = leaf
+        .to_certified_key()
+        .map_err(|e| PemSvidError::InvalidKey {
+            path: paths.private_key.clone(),
+            detail: format!("failed to build rustls signing key: {e}"),
+        })?;
+
+    Ok((leaf, trust_bundle))
+}
+
+/// Atomic hot-reloader for on-disk PEM X.509-SVID files and trust bundles.
+///
+/// Re-reads and fully validates the certificate chain, private key, and trust bundle BEFORE
+/// mutating either store. On any validation failure, both the active [`TrustBundleStore`] and
+/// [`RotatingSvidStore`] remain completely untouched.
+#[derive(Clone, Debug)]
+pub struct PemSvidReloader {
+    paths: SvidPemPaths,
+    resolver: Arc<RotatingSvidStore>,
+    trust_bundle: TrustBundleStore,
+    expected_role: Option<SvidRoleKind>,
+    reloads_succeeded: Arc<AtomicU64>,
+    reloads_failed: Arc<AtomicU64>,
+}
+
+impl PemSvidReloader {
+    /// Creates a new reloader bound to `paths` and the stores returned by
+    /// [`load_svid_from_pem_files`].
+    pub fn from_loaded(paths: SvidPemPaths, loaded: &LoadedSvidPem) -> Self {
+        Self {
+            paths,
+            resolver: Arc::clone(&loaded.resolver),
+            trust_bundle: loaded.trust_bundle.clone(),
+            expected_role: None,
+            reloads_succeeded: Arc::new(AtomicU64::new(0)),
+            reloads_failed: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Requires every reloaded leaf certificate to carry a canonical SPIFFE identity with
+    /// [`SvidRoleKind`] equal to `role`.
+    pub fn with_expected_role(mut self, role: SvidRoleKind) -> Self {
+        self.expected_role = Some(role);
+        self
+    }
+
+    /// Reloads the PEM files from disk at the current wall-clock time.
+    pub fn reload_now(&self) -> Result<SvidId, PemSvidError> {
+        let now = u64::try_from(now_unix_secs()).unwrap_or(0);
+        self.reload_now_at(now)
+    }
+
+    /// Reloads the PEM files from disk, validating chain signatures and validity windows at
+    /// `now_unix_secs`.
+    ///
+    /// On failure, increments [`Self::reloads_failed`] and leaves both [`TrustBundleStore`] and
+    /// [`RotatingSvidStore`] completely untouched. On success, updates [`TrustBundleStore`] first
+    /// (so newly added roots are trusted before the new leaf is presented), then swaps
+    /// [`RotatingSvidStore`], increments [`Self::reloads_succeeded`], and returns the new
+    /// [`SvidId`].
+    pub fn reload_now_at(&self, now_unix_secs: u64) -> Result<SvidId, PemSvidError> {
+        let (leaf, bundle) = match read_and_validate_pem_files(&self.paths, now_unix_secs) {
+            Ok(v) => v,
+            Err(err) => {
+                self.reloads_failed.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        if let Some(expected_role) = self.expected_role {
+            let role_check = leaf
+                .svid_id
+                .role()
+                .map_err(|e| {
+                    PemSvidError::ReloadFailed(format!(
+                        "reloaded leaf {} does not match expected role {expected_role:?}: {e}",
+                        leaf.svid_id
+                    ))
+                })
+                .and_then(|role| {
+                    if role.kind() == expected_role {
+                        Ok(())
+                    } else {
+                        Err(PemSvidError::ReloadFailed(format!(
+                            "reloaded leaf {} has role {:?}, expected {expected_role:?}",
+                            leaf.svid_id,
+                            role.kind()
+                        )))
+                    }
+                });
+            if let Err(err) = role_check {
+                self.reloads_failed.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+
+        // Update trust anchors first so peers presenting leaves under a newly added root are
+        // accepted before we begin presenting our own new leaf.
+        self.trust_bundle.update(bundle);
+        if let Err(err) = self.resolver.update(&leaf) {
+            self.reloads_failed.fetch_add(1, Ordering::Relaxed);
+            return Err(PemSvidError::ReloadFailed(format!(
+                "failed to swap active leaf SVID: {err}"
+            )));
+        }
+
+        self.reloads_succeeded.fetch_add(1, Ordering::Relaxed);
+        Ok(leaf.svid_id)
+    }
+
+    /// Returns the shared hot-swappable leaf SVID resolver.
+    pub fn resolver(&self) -> &Arc<RotatingSvidStore> {
+        &self.resolver
+    }
+
+    /// Returns the shared hot-swappable SPIFFE trust-bundle store.
+    pub fn trust_bundle(&self) -> &TrustBundleStore {
+        &self.trust_bundle
+    }
+
+    /// Returns the configured on-disk PEM paths and trust domain.
+    pub fn paths(&self) -> &SvidPemPaths {
+        &self.paths
+    }
+
+    /// Returns the number of successful reloads performed by this reloader (and its clones).
+    pub fn reloads_succeeded(&self) -> u64 {
+        self.reloads_succeeded.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of failed reload attempts performed by this reloader (and its clones).
+    pub fn reloads_failed(&self) -> u64 {
+        self.reloads_failed.load(Ordering::Relaxed)
+    }
+}
+
+/// RAII handle for a background `SIGHUP` PEM SVID hot-reloader thread.
+///
+/// Dropping this handle closes the `signal-hook` iterator immediately and joins the watcher
+/// thread with zero leaks or sleeps.
+#[cfg(unix)]
+pub struct PemSvidReloadHandle {
+    signal_handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl fmt::Debug for PemSvidReloadHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PemSvidReloadHandle")
+            .field("running", &self.thread.is_some())
+            .finish()
+    }
+}
+
+#[cfg(unix)]
+impl PemSvidReloadHandle {
+    /// Explicitly stops the background `SIGHUP` watcher thread and waits for it to exit.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.signal_handle.close();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PemSvidReloadHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Registers a Unix `SIGHUP` handler and spawns a background thread that reloads PEM SVID files
+/// via `reloader` on every `SIGHUP` until the returned [`PemSvidReloadHandle`] is dropped.
+#[cfg(unix)]
+pub fn spawn_sighup_reloader(
+    reloader: PemSvidReloader,
+) -> Result<PemSvidReloadHandle, PemSvidError> {
+    spawn_sighup_reloader_with_hook(reloader, |_| {})
+}
+
+/// Like [`spawn_sighup_reloader`], invoking `on_event` after each `SIGHUP`-triggered reload
+/// attempt so callers can log successes or failures.
+#[cfg(unix)]
+pub fn spawn_sighup_reloader_with_hook<F>(
+    reloader: PemSvidReloader,
+    mut on_event: F,
+) -> Result<PemSvidReloadHandle, PemSvidError>
+where
+    F: FnMut(Result<&SvidId, &PemSvidError>) + Send + 'static,
+{
+    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])
+        .map_err(|e| PemSvidError::SignalRegistration(e.to_string()))?;
+    let signal_handle = signals.handle();
+    let thread = std::thread::Builder::new()
+        .name("svid-pem-sighup".to_owned())
+        .spawn(move || {
+            for _sig in signals.forever() {
+                let res = reloader.reload_now();
+                on_event(res.as_ref());
+            }
+        })
+        .map_err(|e| {
+            signal_handle.close();
+            PemSvidError::SignalRegistration(format!("failed to spawn SIGHUP reloader thread: {e}"))
+        })?;
+    Ok(PemSvidReloadHandle {
+        signal_handle,
+        thread: Some(thread),
+    })
+}
+
+// ============================================================================
+// PEM encoding & atomic file writer helpers
+// ============================================================================
+
+/// Encodes `der` as an RFC 7468 PEM block with 64-character base64 lines and a trailing newline.
+pub fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b64_len = der.len().div_ceil(3) * 4;
+    let mut b64 = String::with_capacity(b64_len);
+    for chunk in der.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+
+    let lines = b64.len().div_ceil(64);
+    let mut out = String::with_capacity(label.len() * 2 + 32 + b64.len() + lines);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+impl LeafSvid {
+    /// Serializes this leaf SVID's certificate chain (`[leaf, intermediate, ...]`) as PEM
+    /// `CERTIFICATE` blocks.
+    pub fn cert_chain_pem(&self) -> String {
+        let mut out = String::new();
+        for cert in &self.cert_chain_der {
+            out.push_str(&encode_pem_block("CERTIFICATE", cert.as_ref()));
+        }
+        out
+    }
+
+    /// Serializes this leaf SVID's PKCS#8 Ed25519 private key as a PEM `PRIVATE KEY` block.
+    pub fn private_key_pem(&self) -> String {
+        encode_pem_block("PRIVATE KEY", &self.private_key_pkcs8_der)
+    }
+}
+
+impl TrustBundle {
+    /// Serializes all trust anchor certificates in this bundle as PEM `CERTIFICATE` blocks.
+    pub fn to_pem(&self) -> String {
+        let mut out = String::new();
+        for anchor in self.anchors() {
+            out.push_str(&encode_pem_block("CERTIFICATE", &anchor.raw_der));
+        }
+        out
+    }
+}
+
+/// Atomically writes `bundle` and `leaf` (certificate chain + PKCS#8 private key) to `paths`
+/// using temp-file + rename in each destination directory.
+///
+/// On Unix, the private key file is written with mode `0o600`.
+pub fn write_svid_pem_files(
+    paths: &SvidPemPaths,
+    leaf: &LeafSvid,
+    bundle: &TrustBundle,
+) -> Result<(), PemSvidError> {
+    paths.validate()?;
+    write_file_atomic(&paths.trust_bundle, bundle.to_pem().as_bytes(), false)?;
+    write_file_atomic(&paths.private_key, leaf.private_key_pem().as_bytes(), true)?;
+    write_file_atomic(&paths.cert_chain, leaf.cert_chain_pem().as_bytes(), false)?;
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, contents: &[u8], secret: bool) -> Result<(), PemSvidError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("svid.pem");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        if secret {
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|source| PemSvidError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        if let Err(source) = file.write_all(contents).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PemSvidError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = secret;
+        if let Err(source) = fs::write(&tmp_path, contents) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PemSvidError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PemSvidError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
