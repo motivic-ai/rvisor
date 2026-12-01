@@ -29,6 +29,7 @@ use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::HostTerminal;
+use crate::volume::connect_volume_pager;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
 const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -315,9 +316,16 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
     if let Some(ref path) = args.export_root {
         crate::rootfs::remove_stale_export_file(path)?;
     }
-    let base_store: Arc<dyn BlobStore> = match &args.blobs {
-        BlobSource::Dir(dir) => Arc::new(LocalDirStore::open(dir)?),
-        BlobSource::Pager { socket, job_id } => connect_pager_blob_store(*job_id, socket)?,
+    let volume_pager = match &args.blobs {
+        BlobSource::Pager { socket, job_id } if !args.volumes.is_empty() => {
+            Some(connect_volume_pager(*job_id, socket)?)
+        }
+        _ => None,
+    };
+    let base_store: Arc<dyn BlobStore> = match (&volume_pager, &args.blobs) {
+        (Some(pager), _) => pager.clone(),
+        (None, BlobSource::Pager { socket, job_id }) => connect_pager_blob_store(*job_id, socket)?,
+        (None, BlobSource::Dir(dir)) => Arc::new(LocalDirStore::open(dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let argv = args
@@ -329,6 +337,12 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
     let boot =
         resolve_image_boot_with_cwd(&store, &args.image, argv, &args.env, args.cwd.as_deref())?;
     run_boot_with_launcher(boot, None, args.export_root.as_deref(), |boot| {
+        let base = match &args.blobs {
+            BlobSource::Pager { job_id, .. } if volume_pager.is_some() => {
+                SandboxFsConfig::for_job(*job_id)
+            }
+            _ => SandboxFsConfig::default(),
+        };
         let fs = SandboxFsConfig {
             data_socket: args.data_socket.clone(),
             data_worker_socket: args.data_worker_socket.clone(),
@@ -337,7 +351,10 @@ pub fn run_direct_image(args: &DirectImageArgs) -> Result<i32, WardenError> {
             guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
             export_root_at_exit: args.export_root.is_some(),
             cwd: args.cwd.clone(),
-            ..SandboxFsConfig::default()
+            volume_mounts: args.volumes.clone(),
+            volume_pager: volume_pager.clone(),
+            volume_placement_epoch: args.volume_epoch,
+            ..base
         };
         RunningSandbox::launch_with_fs(args.platform, boot, fs)
     })
@@ -400,6 +417,10 @@ fn finish_direct_completion(
     completion: SandboxCompletion,
     export_root: Option<&Path>,
 ) -> Result<i32, WardenError> {
+    if let Some(err) = completion.volume_sync_error {
+        return Err(WardenError::Volume(format!("final publish failed: {err}")));
+    }
+
     match completion.result {
         Ok(exit) => {
             let code = task_exit_to_process_code(exit);
@@ -515,6 +536,7 @@ mod tests {
             stats: None,
             live_frames_after_teardown: 0,
             root_export: Some(Err("store write failed".into())),
+            volume_sync_error: None,
         };
         let err = finish_direct_completion(failed, Some(&export_path))
             .expect_err("export failure after exit 0 must return Err");
@@ -526,6 +548,7 @@ mod tests {
             stats: None,
             live_frames_after_teardown: 0,
             root_export: None,
+            volume_sync_error: None,
         };
         assert_eq!(
             finish_direct_completion(nonzero, Some(&export_path)).unwrap(),
