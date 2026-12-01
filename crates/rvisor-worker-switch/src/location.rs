@@ -2,10 +2,116 @@
 //! immediate departed-worker eviction, and TTL backstop.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 
 use rvisor_protocol::{JobId, PlacementEpoch, WorkerId};
+
+/// Maximum number of private meshes a sandbox may belong to simultaneously.
+pub const MAX_MESH_MEMBERSHIPS: usize = 8;
+
+/// High bit distinguishing mesh IDs from home network IDs.
+pub const MESH_ID_BIT: u64 = 1 << 63;
+
+/// Errors returned by [`MeshSet::new`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MeshSetError {
+    TooMany { count: usize, max: usize },
+    Duplicate(u64),
+    MissingMeshBit(u64),
+}
+
+impl fmt::Display for MeshSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooMany { count, max } => {
+                write!(f, "too many mesh memberships: {count} (max {max})")
+            }
+            Self::Duplicate(id) => write!(f, "duplicate mesh id: {id:#x}"),
+            Self::MissingMeshBit(id) => {
+                write!(f, "mesh id {id:#x} does not have MESH_ID_BIT set")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MeshSetError {}
+
+/// Bounded, insertion-ordered set of mesh IDs (all having [`MESH_ID_BIT`] set).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct MeshSet {
+    ids: [u64; MAX_MESH_MEMBERSHIPS],
+    len: u8,
+}
+
+impl MeshSet {
+    /// Empty membership set.
+    pub const EMPTY: Self = Self {
+        ids: [0; MAX_MESH_MEMBERSHIPS],
+        len: 0,
+    };
+
+    /// Build a validated [`MeshSet`] from a slice of mesh IDs, preserving insertion order.
+    pub fn new(ids: &[u64]) -> Result<Self, MeshSetError> {
+        if ids.len() > MAX_MESH_MEMBERSHIPS {
+            return Err(MeshSetError::TooMany {
+                count: ids.len(),
+                max: MAX_MESH_MEMBERSHIPS,
+            });
+        }
+        let mut buf = [0u64; MAX_MESH_MEMBERSHIPS];
+        let mut len = 0usize;
+        for &id in ids {
+            if (id & MESH_ID_BIT) == 0 {
+                return Err(MeshSetError::MissingMeshBit(id));
+            }
+            if buf[..len].contains(&id) {
+                return Err(MeshSetError::Duplicate(id));
+            }
+            buf[len] = id;
+            len += 1;
+        }
+        Ok(Self {
+            ids: buf,
+            len: len as u8,
+        })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.ids[..self.len as usize]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn contains(&self, id: u64) -> bool {
+        self.as_slice().contains(&id)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> core::iter::Copied<core::slice::Iter<'_, u64>> {
+        self.as_slice().iter().copied()
+    }
+
+    /// Return the first mesh ID in `self`'s order that `other` also contains.
+    #[inline]
+    pub fn first_shared(&self, other: &Self) -> Option<u64> {
+        self.as_slice()
+            .iter()
+            .copied()
+            .find(|&id| other.contains(id))
+    }
+}
 
 /// Authoritative location record returned by the placement lookup interface.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -16,6 +122,7 @@ pub struct LocationEntry {
     pub region_id: u16,
     pub epoch: PlacementEpoch,
     pub network_id: u64,
+    pub mesh_ids: MeshSet,
 }
 
 /// Read interface for resolving a `JobId` to its current worker, epoch, and network.
@@ -215,6 +322,7 @@ mod tests {
         let addr1: SocketAddr = "127.0.0.1:4000".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:4001".parse().unwrap();
 
+        let m1 = MESH_ID_BIT | 1;
         let e2 = LocationEntry {
             job_id: id,
             worker_id: 10,
@@ -222,6 +330,7 @@ mod tests {
             region_id: 1,
             epoch: PlacementEpoch(2),
             network_id: 77,
+            mesh_ids: MeshSet::new(&[m1]).unwrap(),
         };
         assert!(cache.upsert(e2, 100));
 
@@ -232,10 +341,11 @@ mod tests {
         assert!(!cache.upsert(stale, 105));
         assert_eq!(cache.get(id, 110).unwrap().worker_id, 10);
 
-        // Moved to epoch 3 updates immediately
+        // Moved to epoch 3 updates immediately and preserves mesh_ids
         assert!(cache.apply_moved(id, 20, addr2, 1, PlacementEpoch(3), 200));
         assert_eq!(cache.get(id, 250).unwrap().worker_id, 20);
         assert_eq!(cache.get(id, 250).unwrap().epoch, PlacementEpoch(3));
+        assert_eq!(cache.get(id, 250).unwrap().mesh_ids, e2.mesh_ids);
 
         // Stale moved (epoch 2) rejected
         assert!(!cache.apply_moved(id, 10, addr1, 1, PlacementEpoch(2), 300));
@@ -247,5 +357,56 @@ mod tests {
         // Worker departure evicts immediately even before TTL
         assert_eq!(cache.on_worker_departed(20), 1);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn mesh_set_validation_order_and_shared_lookup() {
+        assert!(MeshSet::EMPTY.is_empty());
+        assert_eq!(MeshSet::EMPTY.len(), 0);
+        assert_eq!(MeshSet::EMPTY.iter().count(), 0);
+        assert_eq!(MeshSet::new(&[]).unwrap(), MeshSet::EMPTY);
+
+        let a = MESH_ID_BIT | 10;
+        let b = MESH_ID_BIT | 20;
+        let c = MESH_ID_BIT | 30;
+        let s1 = MeshSet::new(&[c, a, b]).unwrap();
+        assert!(!s1.is_empty());
+        assert_eq!(s1.len(), 3);
+        assert!(s1.contains(a));
+        assert!(s1.contains(b));
+        assert!(s1.contains(c));
+        assert!(!s1.contains(MESH_ID_BIT | 40));
+        assert_eq!(s1.iter().collect::<Vec<_>>(), vec![c, a, b]);
+
+        // first_shared follows self's insertion order.
+        let s2 = MeshSet::new(&[b, a]).unwrap();
+        assert_eq!(s1.first_shared(&s2), Some(a));
+        assert_eq!(s2.first_shared(&s1), Some(b));
+        assert_eq!(s1.first_shared(&MeshSet::EMPTY), None);
+
+        // Reject missing mesh bit.
+        assert_eq!(MeshSet::new(&[42]), Err(MeshSetError::MissingMeshBit(42)));
+        assert_eq!(MeshSet::new(&[a, 0]), Err(MeshSetError::MissingMeshBit(0)));
+
+        // Reject duplicates.
+        assert_eq!(MeshSet::new(&[a, b, a]), Err(MeshSetError::Duplicate(a)));
+
+        // Exactly MAX_MESH_MEMBERSHIPS succeeds; MAX_MESH_MEMBERSHIPS + 1 fails.
+        let eight: Vec<u64> = (0..MAX_MESH_MEMBERSHIPS as u64)
+            .map(|i| MESH_ID_BIT | i)
+            .collect();
+        let full = MeshSet::new(&eight).unwrap();
+        assert_eq!(full.len(), MAX_MESH_MEMBERSHIPS);
+        assert_eq!(full.iter().collect::<Vec<_>>(), eight);
+
+        let mut nine = eight;
+        nine.push(MESH_ID_BIT | 99);
+        assert_eq!(
+            MeshSet::new(&nine),
+            Err(MeshSetError::TooMany {
+                count: 9,
+                max: MAX_MESH_MEMBERSHIPS,
+            })
+        );
     }
 }

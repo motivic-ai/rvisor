@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_switch::{
     EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort,
-    LocationEntry, ManualClock, MockUpstreamResolver, NicFrame, NicPort, RateLimits,
+    LocationEntry, ManualClock, MeshSet, MockUpstreamResolver, NicFrame, NicPort, RateLimits,
     SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, TunnelError, TunnelTransport,
     UdpTunnelTransport, WardenShmNicHandle, build_ipv6_udp_packet,
 };
@@ -69,6 +69,7 @@ impl Cluster {
             region_id: sw.region_id(),
             epoch: PlacementEpoch(1),
             network_id: NETWORK,
+            mesh_ids: MeshSet::EMPTY,
         });
         ip
     }

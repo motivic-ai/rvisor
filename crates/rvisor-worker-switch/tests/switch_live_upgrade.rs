@@ -38,11 +38,11 @@ use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, R
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DomainPattern, DomainRule, EgressBlock,
     EgressPolicy, EgressSink, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
-    LocationEntry, ManualClock, MockUpstreamResolver, NicFrame, NicPort, PortRange, RateLimits,
-    RuleAction, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, SandboxRegistration,
-    SharedMemNicPort, ShmNicError, StandbySwitch, Switch, SwitchConfig, SwitchShmHandoverMeta,
-    SwitchUpgradeError, UdpTunnelTransport, UpgradePeerPolicy, WardenNicDriver,
-    WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_dns_query,
+    LocationEntry, MESH_ID_BIT, ManualClock, MeshSet, MockUpstreamResolver, NicFrame, NicPort,
+    PortRange, RateLimits, RuleAction, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION,
+    SandboxRegistration, SharedMemNicPort, ShmNicError, StandbySwitch, Switch, SwitchConfig,
+    SwitchShmHandoverMeta, SwitchUpgradeError, UdpTunnelTransport, UpgradePeerPolicy,
+    WardenNicDriver, WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_dns_query,
     build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_udp_packet, build_tls_client_hello,
     decode_egress_policy, encode_egress_policy, format_sandbox_internal_name, hmac_sha256,
     tcp_flags,
@@ -465,6 +465,7 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
         region_id: 1,
         epoch: PlacementEpoch(7),
         network_id: 70,
+        mesh_ids: MeshSet::EMPTY,
     };
     locations.upsert(remote_loc);
 
@@ -1475,4 +1476,198 @@ fn upgrade_handover_roundtrips_policy_with_ports() {
     assert_eq!(send_pkt(tcp_80), 0);
     assert_eq!(send_pkt(udp_443), 0);
     assert_eq!(new_switch.stats().egress_policy_drops, 2);
+}
+
+#[test]
+fn upgrade_reader_rejects_v2_envelope() {
+    let key = [0x66; 32];
+    let clock = Arc::new(ManualClock::new(2_000));
+
+    let mut wire = Vec::with_capacity(8 + 32);
+    wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+    wire.extend_from_slice(&2u16.to_le_bytes());
+    wire.push(1); // MSG_PHASE1_PREPARE
+    wire.push(0);
+    let tag = hmac_sha256(&key, &wire);
+    wire.extend_from_slice(&tag);
+
+    let (tx, rx) = UnixStream::pair().unwrap();
+    rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[]).unwrap();
+
+    let err = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        clock,
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .err()
+    .expect("v2 envelope must be rejected");
+    assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(2)));
+}
+
+#[test]
+fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
+    let key = [0x67; 32];
+    let clock = Arc::new(ManualClock::new(2_000));
+
+    let make_envelope = |mesh_bytes: &[u8]| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
+        body.extend_from_slice(&1u16.to_le_bytes()); // job_id.shard
+        body.extend_from_slice(&1u64.to_le_bytes()); // job_id.sequence
+        body.extend_from_slice(&1u64.to_le_bytes()); // tenant_id
+        body.extend_from_slice(&10u64.to_le_bytes()); // network_id
+        body.extend_from_slice(mesh_bytes);
+
+        let mut wire = Vec::with_capacity(8 + body.len() + 32);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&SWITCH_UPGRADE_VERSION.to_le_bytes());
+        wire.push(1); // MSG_PHASE1_PREPARE
+        wire.push(0);
+        wire.extend_from_slice(&body);
+        let tag = hmac_sha256(&key, &wire);
+        wire.extend_from_slice(&tag);
+        wire
+    };
+
+    let m1 = MESH_ID_BIT | 1;
+
+    // 1. Count 9 (> MAX_MESH_MEMBERSHIPS)
+    let mut nine = vec![9u8];
+    for i in 0..9u64 {
+        nine.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
+    }
+    // 2. Duplicate mesh id
+    let mut dup = vec![2u8];
+    dup.extend_from_slice(&m1.to_le_bytes());
+    dup.extend_from_slice(&m1.to_le_bytes());
+    // 3. Mesh id without MESH_ID_BIT
+    let mut no_bit = vec![1u8];
+    no_bit.extend_from_slice(&99u64.to_le_bytes());
+
+    for bad_meshes in [&nine, &dup, &no_bit] {
+        let wire = make_envelope(bad_meshes);
+        let (tx, rx) = UnixStream::pair().unwrap();
+        rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[]).unwrap();
+
+        let err = StandbySwitch::recv_upgrade_prepare(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .err()
+        .expect("malformed mesh set must be rejected");
+        assert!(matches!(err, SwitchUpgradeError::InvalidWire(_)));
+    }
+}
+
+#[test]
+fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
+    let key = [0x88; 32];
+    let clock = Arc::new(ManualClock::new(5_000));
+    let mesh_a = MESH_ID_BIT | 101;
+    let mesh_b = MESH_ID_BIT | 202;
+    let meshes_ab = MeshSet::new(&[mesh_a, mesh_b]).unwrap();
+    let meshes_b = MeshSet::new(&[mesh_b]).unwrap();
+
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let old_switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            locations.clone(),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+
+    let job_a = JobId::new(1, 801);
+    let job_b = JobId::new(1, 802);
+    let (port_a, mut warden_a) = SharedMemNicPort::pair().unwrap();
+    let (port_b, mut warden_b) = SharedMemNicPort::pair().unwrap();
+
+    let ip_a = old_switch
+        .register_sandbox(SandboxRegistration {
+            job_id: job_a,
+            tenant_id: 1,
+            network_id: 10,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port_a),
+            imported_state: None,
+        })
+        .unwrap();
+    let ip_b = old_switch
+        .register_sandbox(SandboxRegistration {
+            job_id: job_b,
+            tenant_id: 2,
+            network_id: 20,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port_b),
+            imported_state: None,
+        })
+        .unwrap();
+
+    old_switch.set_mesh_memberships(job_a, meshes_ab).unwrap();
+    old_switch.set_mesh_memberships(job_b, meshes_b).unwrap();
+
+    let (tx, rx) = UnixStream::pair().unwrap();
+    let sw = Arc::clone(&old_switch);
+    let tx_prep = tx.try_clone().unwrap();
+    let prep_thread = thread::spawn(move || sw.send_upgrade_prepare(&tx_prep).unwrap());
+
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        locations,
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        clock,
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    prep_thread.join().unwrap();
+
+    let sw = Arc::clone(&old_switch);
+    let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
+    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    commit_thread.join().unwrap();
+
+    assert_eq!(new_switch.mesh_memberships(job_a), Some(meshes_ab));
+    assert_eq!(new_switch.mesh_memberships(job_b), Some(meshes_b));
+
+    // Verify forwarding over the shared mesh still works after upgrade.
+    let pkt = build_ipv6_udp_packet(ip_a, ip_b, 4000, 5000, b"mesh-after-upgrade");
+    warden_a.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+    new_switch.poll_once();
+    let got = warden_b
+        .recv_blocking(Some(Duration::from_secs(2)))
+        .expect("mesh frame delivered after upgrade");
+    assert!(got.payload.ends_with(b"mesh-after-upgrade"));
+    assert_eq!(new_switch.stats().mesh_forwarded_frames, 1);
 }

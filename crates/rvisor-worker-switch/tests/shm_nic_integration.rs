@@ -20,7 +20,7 @@ use rvisor_ring::{
 };
 use rvisor_worker_switch::{
     EgressPolicy, ImportedSandboxState, InMemoryAliasDirectory, InMemoryLocationDirectory,
-    LocationEntry, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION, ManualClock,
+    LocationEntry, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION, ManualClock, MeshSet,
     MockUpstreamResolver, NIC_PROTOCOL_VERSION, NicError, NicFrame, NicFrameFlags, NicPort,
     RateLimits, SHM_NIC_DEFAULT_CAPACITY, SHM_NIC_MAX_MSG_LEN, SandboxRegistration,
     SharedMemNicPort, ShmNicError, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
@@ -130,6 +130,7 @@ impl ShmCluster {
             region_id: sw.region_id(),
             epoch,
             network_id,
+            mesh_ids: MeshSet::EMPTY,
         });
         (ipv6, port, warden)
     }
@@ -1523,6 +1524,7 @@ fn pump_ping_pong_and_64k_gso(base_cfg: WardenNicPumpConfig) {
             region_id: sw.region_id(),
             epoch: ep,
             network_id: net_id,
+            mesh_ids: MeshSet::EMPTY,
         });
     }
 
