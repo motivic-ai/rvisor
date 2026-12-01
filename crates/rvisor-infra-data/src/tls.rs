@@ -21,8 +21,8 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use rvisor_infra_log::raft::RaftPeerMtlsConfig;
 use rvisor_infra_svid::{
-    LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, PeerPolicy, RotatingSvidStore, SvidId,
-    SvidPemPaths, SvidRole, SvidRoleKind, SvidServerCertVerifier, TrustBundleStore,
+    LeafSvid, MtlsTcpAcceptor, MtlsTcpConnector, PeerPolicy, PemSvidError, RotatingSvidStore,
+    SvidId, SvidPemPaths, SvidRole, SvidRoleKind, SvidServerCertVerifier, TrustBundleStore,
     build_mtls_client_config, build_mtls_server_config, extract_peer_svid,
     load_svid_from_pem_files,
 };
@@ -204,6 +204,21 @@ impl ServerCertVerifier for DataPeerShardServerVerifier {
     }
 }
 
+fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> DataError {
+    let detail = match &err {
+        PemSvidError::ChainVerificationFailed(_) => format!(
+            "{} against trust bundle {}: {err}",
+            paths.cert_chain.display(),
+            paths.trust_bundle.display()
+        ),
+        PemSvidError::TrustDomainMismatch { .. } => {
+            format!("{}: {err}", paths.cert_chain.display())
+        }
+        _ => err.to_string(),
+    };
+    DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {detail}"))
+}
+
 /// Unified live mTLS 1.3 identity and trust-bundle controller for an `rvisor-infra-data` node.
 ///
 /// Shares a single [`RotatingSvidStore`] and [`TrustBundleStore`] across all three node
@@ -265,9 +280,7 @@ impl DataNodeMtlsConfig {
         }
 
         let paths = SvidPemPaths::new(cert_path, key_path, trust_bundle_path, &trust_domain);
-        let loaded = load_svid_from_pem_files(&paths).map_err(|e| {
-            DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {e}"))
-        })?;
+        let loaded = load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
         if require_log_role {
             verify_data_raft_peer(&loaded.svid_id, &trust_domain, &region, &expected_shard)
                 .map_err(DataError::InvalidArgument)?;
@@ -388,9 +401,7 @@ impl DataNodeMtlsConfig {
         require_log_role: bool,
     ) -> Result<SvidId, DataError> {
         let paths = SvidPemPaths::new(cert_path, key_path, trust_bundle_path, &self.trust_domain);
-        let loaded = load_svid_from_pem_files(&paths).map_err(|e| {
-            DataError::InvalidArgument(format!("failed to load TLS SVID PEM files: {e}"))
-        })?;
+        let loaded = load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
         if require_log_role {
             verify_data_raft_peer(
                 &loaded.svid_id,
@@ -1231,6 +1242,41 @@ mod tests {
         .expect("valid PEM files should load");
         assert_eq!(loaded.resolver.current_svid_id(), valid_id);
         assert_eq!(loaded.trust_bundle.current().trust_domain(), "rvisor.test");
+
+        let load = |c: &Path, k: &Path, ca: &Path| {
+            DataNodeMtlsConfig::from_pem_files(c, k, ca, "rvisor.test", "us-west", "data", true)
+        };
+        let bad_pem = dir.path().join("bad.pem");
+        std::fs::write(&bad_pem, "not valid pem\n").unwrap();
+        assert!(matches!(
+            load(&cert_p, &bad_pem, &ca_p),
+            Err(DataError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            load(&cert_p, &key_p, &bad_pem),
+            Err(DataError::InvalidArgument(_))
+        ));
+
+        let foreign = rvisor_infra_svid::TwoLoopAuthority::new(
+            "rvisor.test",
+            now,
+            rvisor_infra_svid::DEFAULT_ROOT_TTL_SECS,
+            rvisor_infra_svid::DEFAULT_INTERMEDIATE_TTL_SECS,
+        )
+        .expect("foreign authority");
+        let (_, _, foreign_ca_p) = write_pem_bundle(
+            dir.path(),
+            "foreign",
+            &foreign
+                .issue_leaf(&valid_id, now, rvisor_infra_svid::DEFAULT_LEAF_TTL_SECS)
+                .unwrap(),
+            &foreign.trust_bundle_store().current(),
+        );
+        let Err(DataError::InvalidArgument(msg)) = load(&cert_p, &key_p, &foreign_ca_p) else {
+            panic!("a leaf must not verify against another authority's bundle");
+        };
+        assert!(msg.contains(&cert_p.display().to_string()), "{msg}");
+        assert!(msg.contains(&foreign_ca_p.display().to_string()), "{msg}");
     }
 
     #[test]

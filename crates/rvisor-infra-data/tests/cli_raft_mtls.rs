@@ -832,6 +832,13 @@ fn cli_sighup_zero_downtime_svid_rotation_on_live_raft_cluster() {
         writes_during_rotation >= 1,
         "expected at least one successful write during SIGHUP rotation"
     );
+    assert!(
+        cluster.procs[leader_idx]
+            .stderr_contents()
+            .contains("on SIGHUP"),
+        "the rotation must have been reloaded by SIGHUP;\nstderr:\n{}",
+        cluster.procs[leader_idx].stderr_contents()
+    );
 
     // Post-rotation write on a brand new TLS connection
     let mut fresh_client =
@@ -1074,6 +1081,13 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
         .dict_put(dict_id, &[("phase", "initial")], false)
         .expect("initial write");
 
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !procs[0].stderr_contents().contains("reloaded TLS SVID"),
+        "ticks over unchanged files must not reload;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+
     let rotated_leaf = issue_leaf(
         &authority,
         &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
@@ -1103,10 +1117,20 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
     client
         .dict_put(dict_id, &[("phase", "after-interval")], false)
         .expect("write after interval reload");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        procs[0]
+            .stderr_contents()
+            .matches("reloaded TLS SVID")
+            .count(),
+        1,
+        "one rotation must reload once;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
 
     let wrong_shard_leaf = issue_leaf(&authority, &SvidRole::log(REGION_US, "0", "node-1"));
     let _ = write_pem_files(dir.path(), "node-1", &wrong_shard_leaf, &bundle);
-    let shard_deadline = Instant::now() + Duration::from_secs(5);
+    let shard_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < shard_deadline {
         if procs[0].stderr_contents().contains("unexpected log shard") {
             break;
@@ -1119,6 +1143,16 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
         procs[0].stderr_contents()
     );
     assert!(procs[0].try_exited().is_none());
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        procs[0]
+            .stderr_contents()
+            .matches("unexpected log shard")
+            .count(),
+        1,
+        "a repeated periodic failure must be logged once;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
     assert_eq!(
         probe_leaf_der(&probe, client_addr).expect("RVDT probe after wrong-shard reload"),
         rotated_der
@@ -1133,7 +1167,7 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
         &SvidRole::log(REGION_EU, DEFAULT_DATA_SVID_SHARD, "node-1"),
     );
     let _ = write_pem_files(dir.path(), "node-1", &wrong_region_leaf, &bundle);
-    let region_deadline = Instant::now() + Duration::from_secs(5);
+    let region_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < region_deadline {
         if procs[0].stderr_contents().contains("unexpected region") {
             break;

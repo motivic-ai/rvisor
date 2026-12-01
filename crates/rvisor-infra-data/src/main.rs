@@ -631,13 +631,13 @@ fn pem_files_fingerprint(cert: &Path, key: &Path, bundle: &Path) -> Result<[Blob
 }
 
 impl PemReloadTarget {
-    fn fingerprint(&self) -> Result<[BlobId; 3], String> {
-        pem_files_fingerprint(&self.cert_path, &self.key_path, &self.trust_bundle_path)
-    }
-
     fn reload(&self, on_sighup: bool) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let fp = match self.fingerprint() {
+        let fp = match pem_files_fingerprint(
+            &self.cert_path,
+            &self.key_path,
+            &self.trust_bundle_path,
+        ) {
             Ok(fp) => Some(fp),
             Err(msg) if !on_sighup => {
                 if state.last_err.as_deref() != Some(msg.as_str()) {
