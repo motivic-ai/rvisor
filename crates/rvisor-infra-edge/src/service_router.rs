@@ -557,7 +557,8 @@ pub struct ServiceRouterConfig {
     /// dispatch require the directory to resolve the hostname to this `service_id` and
     /// `tenant_id`, and fail closed on unknown, unverified and revoked hosts. In production
     /// this is [`crate::api_client::ApiIngressDirectory`], so the router's view is the API's
-    /// `/v1/ingress/lookup` answer and cannot disagree with it.
+    /// `/v1/ingress/lookup` answer and cannot disagree with it. The resolved pool's hold
+    /// timeout and queue bound are copied onto the router's pool on every request.
     pub service_hosts: Option<Arc<dyn IngressDirectory>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,
@@ -1782,24 +1783,29 @@ impl RouterCore {
 
         // 0. Host check FIRST: `404` on unknown, unverified or revoked hosts, `503` when no
         //    lookup can answer now, BEFORE auth, pool lookup, or wakeup.
-        if let Some(ref hosts) = self.config.service_hosts
-            && let Err(err) = check_request_domain(hosts.as_ref(), &self.config, &req, &meta)
-        {
-            let reason = match err {
-                IngressResolveError::Unavailable => {
-                    return build_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Some(1),
-                        "host lookup unavailable",
-                    );
+        if let Some(ref hosts) = self.config.service_hosts {
+            match check_request_domain(hosts.as_ref(), &self.config, &req, &meta) {
+                Ok(resolved) => {
+                    self.pool
+                        .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
                 }
-                IngressResolveError::CustomDomainRevoked => "custom domain revoked",
-                IngressResolveError::CustomDomainUnverified => "custom domain not verified",
-                IngressResolveError::NotFound | IngressResolveError::ReservedPlatformDomain => {
-                    "unknown service host"
+                Err(err) => {
+                    let reason = match err {
+                        IngressResolveError::Unavailable => {
+                            return build_error_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Some(1),
+                                "host lookup unavailable",
+                            );
+                        }
+                        IngressResolveError::CustomDomainRevoked => "custom domain revoked",
+                        IngressResolveError::CustomDomainUnverified => "custom domain not verified",
+                        IngressResolveError::NotFound
+                        | IngressResolveError::ReservedPlatformDomain => "unknown service host",
+                    };
+                    return build_error_response(StatusCode::NOT_FOUND, None, reason);
                 }
-            };
-            return build_error_response(StatusCode::NOT_FOUND, None, reason);
+            }
         }
 
         // 1. Authentication gate — BEFORE touching the pool or triggering scale-from-zero!
@@ -2389,7 +2395,7 @@ fn check_request_domain(
     config: &ServiceRouterConfig,
     req: &Request<Incoming>,
     meta: &ConnMeta,
-) -> Result<(), IngressResolveError> {
+) -> Result<ResolvedService, IngressResolveError> {
     if req.headers().get_all(header::HOST).iter().count() > 1 {
         return Err(IngressResolveError::NotFound);
     }
@@ -2419,8 +2425,7 @@ fn check_request_domain(
 
     // Only a valid DNS name of at most 253 bytes is worth a directory lookup.
     let host = normalize_dns_hostname(effective).map_err(|_| IngressResolveError::NotFound)?;
-    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)?;
-    Ok(())
+    resolve_service_host(hosts, &config.service_id, config.tenant_id, &host)
 }
 
 /// Resolve `host` and require it to be `service_id`'s, owned by `tenant_id`. A cache miss on
