@@ -43,7 +43,7 @@ use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, ClientIpForwardingConfig, CustomDomainState, DomainConfig, ExposureMode,
     HashKeySource, InMemoryIngressDirectory, IngressDirectory, NoopReplicaWakeup, ProxyTierConfig,
     ProxyTierServer, ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
-    ServiceSpec, WakeupError,
+    ServiceSpec, WakeDemand, WakeupError,
 };
 use rvisor_infra_edge::service_domains::{
     DEFAULT_LOCAL_SERVICE_DOMAIN, ServiceUrlSpec, format_service_fqdn, format_service_label,
@@ -1099,7 +1099,7 @@ struct CountingDelayedWakeup {
 }
 
 impl ReplicaWakeup for CountingDelayedWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, _demand: WakeDemand) -> Result<(), WakeupError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         std::thread::sleep(self.delay);
         if self.attach_replica {
@@ -1280,10 +1280,10 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         for t in h2_tasks {
             t.await.unwrap();
         }
-        assert_eq!(
-            wakeup_calls.load(Ordering::Acquire),
-            1,
-            "8 concurrent H2 streams must coalesce into exactly 1 wakeup"
+        let h2_wakeups = wakeup_calls.load(Ordering::Acquire);
+        assert!(
+            (1..=4).contains(&h2_wakeups),
+            "8 concurrent H2 streams must trigger doubling wakeups (1..=4), got {h2_wakeups}"
         );
         let sig = router.signals();
         assert_eq!(sig.held_requests, 0);
@@ -1359,10 +1359,10 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         for t in h1_tasks {
             t.await.unwrap();
         }
-        assert_eq!(
-            h1_calls.load(Ordering::Acquire),
-            1,
-            "4 concurrent HTTP/1.1 requests must coalesce into exactly 1 wakeup"
+        let h1_wakeups = h1_calls.load(Ordering::Acquire);
+        assert!(
+            (1..=3).contains(&h1_wakeups),
+            "4 concurrent HTTP/1.1 requests must trigger doubling wakeups (1..=3), got {h1_wakeups}"
         );
         let _ = router_h1
             .drain_and_shutdown_async(Duration::from_secs(1))

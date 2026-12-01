@@ -25,8 +25,8 @@ use rvisor_infra_edge::proxy_tier::{
     PerServiceTenantRouter, ProxyNodeState, ProxyTierConfig, ProxyTierServer, ReplicaHealth,
     ReplicaWakeup, RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
     ServiceSpec, StickyFrontBalancer, StickyTcpFrontBalancer, TLS_ALERT_FATAL_INTERNAL_ERROR,
-    TLS_ALERT_FATAL_UNRECOGNIZED_NAME, TenantRouterMode, WakeupError, derive_service_label,
-    is_valid_dns_label,
+    TLS_ALERT_FATAL_UNRECOGNIZED_NAME, TenantRouterMode, WakeDemand, WakeupError,
+    derive_service_label, is_valid_dns_label,
 };
 use rvisor_infra_edge::router::{
     EdgeRouter, EdgeRouterConfig, InMemoryDirectory, LookupResult, RouteAction, SandboxLocation,
@@ -560,7 +560,7 @@ struct DelayedCloneWakeup {
 }
 
 impl ReplicaWakeup for DelayedCloneWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, _demand: WakeDemand) -> Result<(), WakeupError> {
         self.wake_calls.fetch_add(1, Ordering::AcqRel);
         let Some(addr) = self.attach_replica_addr else {
             // Simulate cold start that never finishes (for timeout/cap tests).
@@ -640,10 +640,10 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
         "clients must have waited for the 45ms clone attach, elapsed={elapsed:?}"
     );
     assert_eq!(replica.hits(), 4);
-    assert_eq!(
-        wakeup.wake_calls.load(Ordering::Acquire),
-        1,
-        "4 concurrent cold arrivals must coalesce into a single wakeup call"
+    let calls = wakeup.wake_calls.load(Ordering::Acquire);
+    assert!(
+        (1..=3).contains(&calls),
+        "4 concurrent cold arrivals must trigger doubling wakeups (1..=3), got {calls}"
     );
     assert_eq!(coord.hold_stats(), HoldStats::default());
     let _ = proxy.begin_node_drain(Duration::from_secs(1));

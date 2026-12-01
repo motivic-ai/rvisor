@@ -36,7 +36,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::ClientConfig;
 use rvisor_infra_edge::proxy_tier::{
     BalancingPolicy, ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
-    WakeupError,
+    WakeDemand, WakeupError,
 };
 use rvisor_infra_edge::service_router::{ServiceRouter, ServiceRouterConfig, ServiceTlsConfig};
 use tokio::net::TcpStream;
@@ -79,7 +79,7 @@ struct CountingWakeup {
 }
 
 impl ReplicaWakeup for CountingWakeup {
-    fn ensure_replica(&self, _service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, _service_id: &str, _demand: WakeDemand) -> Result<(), WakeupError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -127,11 +127,16 @@ fn router_child() -> BenchResult<()> {
             let s = router.signals();
             writeln!(
                 out,
-                "STATS wakeups={} rejected_auth={} rejected_503={} total_requests={}",
+                "STATS wakeups={} rejected_auth={} rejected_503={} total_requests={} held_total={} held_served={} held_timed_out={} held_rejected={} held_wake_failed={}",
                 wakeup.calls.load(Ordering::Acquire),
                 s.rejected_auth,
                 s.rejected_503,
-                s.total_requests
+                s.total_requests,
+                s.held_total,
+                s.held_served,
+                s.held_timed_out,
+                s.held_rejected,
+                s.held_wake_failed
             )
             .map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;

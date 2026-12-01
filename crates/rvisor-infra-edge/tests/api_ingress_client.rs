@@ -27,6 +27,7 @@ use rvisor_infra_edge::proxy_tier::{
     AcmeChallengeLookup, AcmeHttp01Server, BalancingPolicy, ExposureMode, HashKeySource, HoldStats,
     IngressDirectory, IngressResolveError, ProxyTierConfig, ProxyTierServer, ReplicaState,
     RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator, TLS_ALERT_FATAL_INTERNAL_ERROR,
+    WakeDemand,
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_protocol::JobId;
@@ -834,11 +835,13 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
 
     let woken = Arc::new(AtomicBool::new(false));
     let wakeup_calls = Arc::new(AtomicUsize::new(0));
+    let wakeup_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let lookup_calls = Arc::new(AtomicUsize::new(0));
     let fail_wakeup = Arc::new(AtomicBool::new(false));
 
     let woken_bg = Arc::clone(&woken);
     let wake_calls_bg = Arc::clone(&wakeup_calls);
+    let wake_bodies_bg = Arc::clone(&wakeup_bodies);
     let lookup_calls_bg = Arc::clone(&lookup_calls);
     let fail_wake_bg = Arc::clone(&fail_wakeup);
 
@@ -953,6 +956,15 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                     );
                 }
                 assert!(body_str.contains("svc-cold"));
+                assert!(
+                    body_str.contains("\"queued\":"),
+                    "wakeup body must carry queued count: {body_str}"
+                );
+                assert!(
+                    body_str.contains("\"timeout_ms\":3000"),
+                    "wakeup body must carry timeout_ms: {body_str}"
+                );
+                wake_bodies_bg.lock().unwrap().push(body_str.into_owned());
                 wake_calls_bg.fetch_add(1, Ordering::AcqRel);
                 // Simulate cold-start clone latency before marking replica ready.
                 thread::sleep(Duration::from_millis(40));
@@ -1015,11 +1027,19 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
         "clients must have been held during the 40ms cold wakeup"
     );
     assert_eq!(backend.hits(), 4);
-    assert_eq!(
-        wakeup_calls.load(Ordering::Acquire),
-        1,
-        "4 concurrent cold clients must coalesce into 1 wakeup POST"
+    let calls = wakeup_calls.load(Ordering::Acquire);
+    assert!(
+        (1..=3).contains(&calls),
+        "4 concurrent cold clients must trigger doubling wakeup POSTs (1..=3), got {calls}"
     );
+    {
+        let bodies = wakeup_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), calls);
+        assert!(
+            bodies.iter().any(|b| b.contains("\"queued\":1")),
+            "initial wakeup POST must report queued=1, got {bodies:?}"
+        );
+    }
     assert_eq!(
         dir.directory_version(),
         21,
@@ -1591,4 +1611,65 @@ fn lookup_network_alias_resolves_job_id_and_handles_404_and_auth() {
         unauth_dir.lookup_network_alias(100, "db-primary"),
         Err(ApiClientError::ApiError { status: 401, .. })
     ));
+}
+
+#[test]
+fn wakeup_service_serializes_queued_and_clamps_timeout_ms() {
+    let seen_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen_bodies);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        seen_bg
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&req.body).into_owned());
+        MockHttpResponse::json(
+            200,
+            "OK",
+            r#"{"ready":true,"endpoint":"127.0.0.1:42000","job_id":"1:9","directory_version":5}"#,
+        )
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+        api_cfg.clone(),
+    )));
+    let wakeup = ApiReplicaWakeup::new(api_cfg, dir, Duration::from_millis(2_000));
+
+    // demand.wait < configured timeout -> timeout_ms uses demand.wait.
+    wakeup
+        .wakeup_service(
+            "svc-demand",
+            WakeDemand {
+                queued: 8,
+                wait: Duration::from_millis(750),
+            },
+        )
+        .expect("wakeup with shorter demand wait");
+
+    // demand.wait > configured timeout -> timeout_ms uses configured timeout.
+    wakeup
+        .wakeup_service(
+            "svc-demand",
+            WakeDemand {
+                queued: 16,
+                wait: Duration::from_millis(5_000),
+            },
+        )
+        .expect("wakeup with longer demand wait");
+
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[0].contains("\"queued\":8") && bodies[0].contains("\"timeout_ms\":750"),
+        "expected queued=8 and timeout_ms=750, got {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("\"queued\":16") && bodies[1].contains("\"timeout_ms\":2000"),
+        "expected queued=16 and timeout_ms=2000, got {}",
+        bodies[1]
+    );
 }
