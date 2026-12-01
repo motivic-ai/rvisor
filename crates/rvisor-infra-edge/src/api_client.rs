@@ -1007,9 +1007,13 @@ const MIN_VERSION_RETRY_AFTER: Duration = Duration::from_millis(50);
 /// always outside every watcher and directory lock.
 pub type DirectoryRefreshCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+struct WatchedService {
+    deadline: Instant,
+    refreshed_at: Option<u64>,
+}
+
 struct WatcherState {
-    watched: HashMap<String, (Instant, u64)>,
-    next_gen: u64,
+    watched: HashMap<String, WatchedService>,
     stopped: bool,
     active_stream: Option<TcpStream>,
     on_refresh: Option<DirectoryRefreshCallback>,
@@ -1043,7 +1047,6 @@ impl DirectoryVersionWatcher {
                 directory,
                 state: Mutex::new(WatcherState {
                     watched: HashMap::new(),
-                    next_gen: 1,
                     stopped: false,
                     active_stream: None,
                     on_refresh: None,
@@ -1063,62 +1066,51 @@ impl DirectoryVersionWatcher {
         self.shared.state.lock().unwrap().on_refresh = Some(cb);
     }
 
-    /// Register interest in `service_id` until `deadline` (extending any existing deadline).
+    /// Register interest in `service_id` until `deadline`. If `service_id` is already actively
+    /// watched, extends its deadline while preserving its recorded `refreshed_at`.
     pub fn watch(&self, service_id: &str, deadline: Instant) {
-        let _ = self.watch_with_gen(service_id, deadline);
-    }
-
-    fn watch_with_gen(&self, service_id: &str, deadline: Instant) -> Option<u64> {
-        let gen_id = {
+        {
             let mut st = self.shared.state.lock().unwrap();
             if st.stopped {
-                return None;
+                return;
             }
-            let gen_id = st.next_gen;
-            st.next_gen = st.next_gen.wrapping_add(1);
+            let now = Instant::now();
             st.watched
                 .entry(service_id.to_owned())
-                .and_modify(|(existing_deadline, existing_gen)| {
-                    if deadline > *existing_deadline {
-                        *existing_deadline = deadline;
+                .and_modify(|entry| {
+                    if entry.deadline <= now {
+                        entry.deadline = deadline;
+                        entry.refreshed_at = None;
+                    } else if deadline > entry.deadline {
+                        entry.deadline = deadline;
                     }
-                    *existing_gen = gen_id;
                 })
-                .or_insert((deadline, gen_id));
+                .or_insert(WatchedService {
+                    deadline,
+                    refreshed_at: None,
+                });
             self.shared.cv.notify_all();
-            gen_id
-        };
-        self.ensure_thread_started();
-        Some(gen_id)
-    }
-
-    fn unwatch_if_gen(&self, service_id: &str, expected_gen: u64) {
-        let mut st = self.shared.state.lock().unwrap();
-        if st
-            .watched
-            .get(service_id)
-            .is_some_and(|&(_, g)| g == expected_gen)
-        {
-            st.watched.remove(service_id);
         }
+        self.ensure_thread_started();
     }
 
     /// Number of currently watched services with unexpired deadlines.
     pub fn watched_count(&self) -> usize {
         let now = Instant::now();
         let st = self.shared.state.lock().unwrap();
-        st.watched.values().filter(|(d, _)| *d > now).count()
+        st.watched.values().filter(|e| e.deadline > now).count()
     }
 
     /// Return `true` if `service_id` is currently watched and its deadline has not elapsed.
     pub fn is_watching(&self, service_id: &str) -> bool {
         let now = Instant::now();
         let st = self.shared.state.lock().unwrap();
-        st.watched.get(service_id).is_some_and(|(d, _)| *d > now)
+        st.watched.get(service_id).is_some_and(|e| e.deadline > now)
     }
 
-    /// Invalidate and re-resolve cached hostnames for `service_id`, then invoke the refresh
-    /// callback outside every lock.
+    /// Invalidate and re-resolve cached hostnames for `service_id`, updating its per-service
+    /// `refreshed_at` (or removing it from the watch set if a ready replica is now present),
+    /// then invoke the refresh callback outside every lock.
     pub fn refresh_service(&self, service_id: &str) {
         refresh_one_service(&self.shared, service_id);
     }
@@ -1176,30 +1168,44 @@ enum BackoffResult {
 fn watcher_loop(shared: Arc<WatcherShared>) {
     let client = HttpApiClient::new(shared.config.clone());
     loop {
-        let poll_timeout = {
+        let (after, poll_timeout) = {
             let mut st = shared.state.lock().unwrap();
             loop {
                 if st.stopped {
                     return;
                 }
                 let now = Instant::now();
-                st.watched.retain(|_, (deadline, _)| *deadline > now);
-                if let Some(latest_deadline) = st.watched.values().map(|(d, _)| *d).max() {
-                    let remaining = latest_deadline.saturating_duration_since(now);
-                    break remaining.min(MAX_VERSION_POLL_TIMEOUT);
+                st.watched.retain(|_, entry| entry.deadline > now);
+                let mut min_after: Option<u64> = None;
+                let mut max_deadline: Option<Instant> = None;
+                for entry in st.watched.values() {
+                    if let Some(ver) = entry.refreshed_at {
+                        min_after = Some(min_after.map_or(ver, |m| m.min(ver)));
+                        max_deadline =
+                            Some(max_deadline.map_or(entry.deadline, |m| m.max(entry.deadline)));
+                    }
                 }
-                st = shared.cv.wait(st).unwrap();
+                if let (Some(after), Some(latest_deadline)) = (min_after, max_deadline) {
+                    let remaining = latest_deadline.saturating_duration_since(now);
+                    break (after, remaining.min(MAX_VERSION_POLL_TIMEOUT));
+                }
+                if let Some(earliest_deadline) = st.watched.values().map(|e| e.deadline).min() {
+                    let wait_for = earliest_deadline.saturating_duration_since(now);
+                    let (next, _) = shared.cv.wait_timeout(st, wait_for).unwrap();
+                    st = next;
+                } else {
+                    st = shared.cv.wait(st).unwrap();
+                }
             }
         };
 
-        let after = shared.directory.directory_version();
         let timeout_ms = duration_to_poll_timeout_ms(poll_timeout);
 
         match poll_directory_version(&client, &shared, after, timeout_ms) {
             VersionPollOutcome::Version(v) => {
                 if v > after {
                     shared.directory.observe_directory_version(v);
-                    refresh_all_watched(&shared);
+                    refresh_watched_older_than(&shared, v);
                 }
             }
             VersionPollOutcome::Stopped => return,
@@ -1237,8 +1243,8 @@ fn wait_backoff(shared: &WatcherShared, backoff: Duration) -> BackoffResult {
             return BackoffResult::Stopped;
         }
         let now = Instant::now();
-        st.watched.retain(|_, (deadline, _)| *deadline > now);
-        let Some(latest_deadline) = st.watched.values().map(|(d, _)| *d).max() else {
+        st.watched.retain(|_, entry| entry.deadline > now);
+        let Some(latest_deadline) = st.watched.values().map(|e| e.deadline).max() else {
             return BackoffResult::NoWatchesLeft;
         };
         if now >= retry_until {
@@ -1300,14 +1306,29 @@ fn parse_directory_version_response(body: &[u8]) -> Result<u64, ApiClientError> 
 }
 
 fn refresh_all_watched(shared: &WatcherShared) {
+    refresh_watched(shared, None);
+}
+
+fn refresh_watched_older_than(shared: &WatcherShared, version: u64) {
+    refresh_watched(shared, Some(version));
+}
+
+fn refresh_watched(shared: &WatcherShared, older_than: Option<u64>) {
     let snapshot: Vec<String> = {
         let mut st = shared.state.lock().unwrap();
         if st.stopped {
             return;
         }
         let now = Instant::now();
-        st.watched.retain(|_, (deadline, _)| *deadline > now);
-        st.watched.keys().cloned().collect()
+        st.watched.retain(|_, entry| entry.deadline > now);
+        st.watched
+            .iter()
+            .filter(|(_, entry)| match older_than {
+                None => true,
+                Some(v) => entry.refreshed_at.is_none_or(|r| r < v),
+            })
+            .map(|(service_id, _)| service_id.clone())
+            .collect()
     };
 
     for service_id in snapshot {
@@ -1315,18 +1336,27 @@ fn refresh_all_watched(shared: &WatcherShared) {
             return;
         }
         refresh_one_service(shared, &service_id);
-        if service_has_ready_replica(&shared.directory, &service_id) {
-            shared.state.lock().unwrap().watched.remove(&service_id);
-        }
     }
 }
 
 fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
+    let ver_before = shared.directory.directory_version();
     let hosts = shared.directory.invalidate_service(service_id);
     for host in &hosts {
         let _ = shared.directory.resolve_hostname(host);
     }
-    let cb = shared.state.lock().unwrap().on_refresh.clone();
+    let ready = service_has_ready_replica(&shared.directory, service_id);
+    let cb = {
+        let mut st = shared.state.lock().unwrap();
+        if ready {
+            st.watched.remove(service_id);
+            shared.cv.notify_all();
+        } else if let Some(entry) = st.watched.get_mut(service_id) {
+            entry.refreshed_at = Some(ver_before);
+            shared.cv.notify_all();
+        }
+        st.on_refresh.clone()
+    };
     if let Some(cb) = cb {
         cb(service_id);
     }
@@ -1463,29 +1493,12 @@ impl ApiReplicaWakeup {
 
 impl ReplicaWakeup for ApiReplicaWakeup {
     fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
-        let prev_ver = self.directory.directory_version();
-        let wake_ver = self
+        let _ = self
             .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
-        if wake_ver > prev_ver || self.directory.directory_version() > prev_ver {
-            self.watcher.refresh_service(service_id);
-        }
-        if !service_has_ready_replica(&self.directory, service_id)
-            && let Some(watched_gen) = self
-                .watcher
-                .watch_with_gen(service_id, Instant::now() + demand.wait)
-        {
-            // Close the window where the watcher observed a version bump or finished a
-            // refresh between our wake post and registering interest in this service.
-            if self.directory.directory_version() > prev_ver.max(wake_ver) {
-                self.watcher.refresh_service(service_id);
-            }
-            if service_has_ready_replica(&self.directory, service_id) {
-                self.watcher.unwatch_if_gen(service_id, watched_gen);
-            }
-        }
-
+        self.watcher.watch(service_id, Instant::now() + demand.wait);
+        self.watcher.refresh_service(service_id);
         Ok(())
     }
 }

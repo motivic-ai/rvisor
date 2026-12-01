@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,8 +26,8 @@ use rvisor_infra_edge::api_client::{
 use rvisor_infra_edge::proxy_tier::{
     AcmeChallengeLookup, AcmeHttp01Server, BalancingPolicy, ExposureMode, HashKeySource, HoldStats,
     IngressDirectory, IngressResolveError, ProxyTierConfig, ProxyTierServer, ReplicaState,
-    RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ScaleFromZeroError,
-    TLS_ALERT_FATAL_INTERNAL_ERROR, WakeDemand,
+    ReplicaWakeup, RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator,
+    ScaleFromZeroError, TLS_ALERT_FATAL_INTERNAL_ERROR, WakeDemand,
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_protocol::JobId;
@@ -2436,9 +2436,12 @@ fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
     );
 
     // 2. Timed-out hold (direct short watch deadline): expires and watcher returns to idle.
+    //    `watch` starts with `refreshed_at = None` so the watcher waits until the initial
+    //    refresh records the per-service baseline version before polling.
     wakeup
         .watcher()
         .watch("svc-idle-to", Instant::now() + Duration::from_millis(120));
+    wakeup.watcher().refresh_service("svc-idle-to");
     wait_for(
         Duration::from_secs(2),
         "version poll started for short watch",
@@ -2671,4 +2674,378 @@ fn api_ingress_directory_invalid_hold_settings_does_not_poison_pool_or_cache() {
     assert_eq!(res3.pool.hold_timeout(), Some(Duration::from_millis(4000)));
     assert_eq!(res3.pool.max_held(), Some(2048));
     assert!(2048 > ScaleFromZeroConfig::default().max_held_per_service_cap);
+}
+
+/// Deterministic gate for `GET /v1/internal/ingress/version` polls.
+///
+/// Each incoming poll records its `after` query value, signals the test thread, and blocks
+/// until the test explicitly supplies the answer for that poll index (or shuts the gate down).
+struct GatedVersionPolls {
+    state: Mutex<GatedVersionPollsState>,
+    cv: Condvar,
+}
+
+struct GatedVersionPollsState {
+    arrived_after: Vec<u64>,
+    answers: HashMap<usize, u64>,
+    shutdown: bool,
+}
+
+impl GatedVersionPolls {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GatedVersionPollsState {
+                arrived_after: Vec::new(),
+                answers: HashMap::new(),
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn handle_poll(&self, after: u64) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        let idx = st.arrived_after.len();
+        st.arrived_after.push(after);
+        self.cv.notify_all();
+        while !st.shutdown && !st.answers.contains_key(&idx) {
+            st = self.cv.wait(st).unwrap();
+        }
+        st.answers.get(&idx).copied().unwrap_or(after)
+    }
+
+    fn wait_for_poll(&self, idx: usize, timeout: Duration) -> u64 {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while st.arrived_after.len() <= idx {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for version poll #{idx}; arrived={:?}",
+                        st.arrived_after
+                    )
+                });
+            let (next, _) = self.cv.wait_timeout(st, rem).unwrap();
+            st = next;
+        }
+        st.arrived_after[idx]
+    }
+
+    fn answer_poll(&self, idx: usize, version: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.answers.insert(idx, version);
+        self.cv.notify_all();
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.shutdown = true;
+        self.cv.notify_all();
+    }
+}
+
+struct ShutdownGatedPollsOnDrop(Arc<GatedVersionPolls>);
+
+impl Drop for ShutdownGatedPollsOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+#[test]
+fn watcher_per_service_refreshed_at_survives_unrelated_lookup_version_bump() {
+    // Regression test for the lost-update race where an unrelated lookup raises the
+    // process-wide `directory_version` while a watched cold service is still at an older
+    // version. Every transition is ordered by an explicit synchronous call or Condvar gate
+    // rather than wall-clock timing:
+    //
+    // - Gate 0: synchronous `resolve_hostname("alpha...")` populates `svc-alpha` at version 1.
+    // - Gate 1: synchronous `ensure_replica("svc-alpha", ...)` posts the wake (202, v1),
+    //   registers the watch, and runs the inline refresh (recording `refreshed_at = Some(1)`).
+    //   `polls.wait_for_poll(0, ...)` then blocks until poll #0 arrives at the mock and parks
+    //   inside `GatedVersionPolls::handle_poll`.
+    // - Gate 2: because poll #0 cannot return until `polls.answer_poll(0, ...)` is called,
+    //   making `svc-alpha` ready at version 2 and synchronously resolving `"beta..."` through
+    //   the same `ApiIngressDirectory` is guaranteed to raise `dir.directory_version()` to 2
+    //   BEFORE poll #0 finishes.
+    // - Gate 3: `polls.answer_poll(0, 1)` releases poll #0 as a timeout (`{"directory_version":1}`),
+    //   and `polls.wait_for_poll(1, ...)` blocks until the watcher loops and parks poll #1.
+    //   Because Gate 2 already completed, poll #1 is guaranteed to observe `dir.directory_version() == 2`
+    //   yet must still send `after=1` from `svc-alpha`'s per-service `refreshed_at`.
+    // - Gate 4: `polls.answer_poll(1, 2)` releases poll #1 with version 2, and `refresh_events`
+    //   blocks on a Condvar until the refresh callback fires for `svc-alpha` with its ready
+    //   replica visible in the pool.
+    let backend_a_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+
+    let mock_version = Arc::new(AtomicU64::new(1));
+    let a_ready = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(GatedVersionPolls::new());
+
+    let mock_version_bg = Arc::clone(&mock_version);
+    let a_ready_bg = Arc::clone(&a_ready);
+    let polls_bg = Arc::clone(&polls);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                match host.as_str() {
+                    "alpha.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json(
+                            "alpha.apps.rvisor.local",
+                            "svc-alpha",
+                            ver,
+                            a_ready_bg.load(Ordering::Acquire).then_some(backend_a_addr),
+                        ),
+                    ),
+                    "beta.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json("beta.apps.rvisor.local", "svc-beta", ver, None),
+                    ),
+                    _ => MockHttpResponse::json(
+                        404,
+                        "Not Found",
+                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                    ),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let answer = polls_bg.handle_poll(after);
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{answer}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    // Declared after `api_server` and before `wakeup` so drop order is:
+    // 1. `wakeup` stops and joins the watcher thread;
+    // 2. `_polls_guard` unblocks any parked mock handler;
+    // 3. `api_server` joins its threads.
+    let _polls_guard = ShutdownGatedPollsOnDrop(Arc::clone(&polls));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir));
+
+    let refresh_events = Arc::new((Mutex::new(Vec::<(String, usize)>::new()), Condvar::new()));
+    let refresh_events_cb = Arc::clone(&refresh_events);
+    let dir_cb = Arc::clone(&dir);
+    wakeup.watcher().set_on_refresh(Arc::new(move |svc_id| {
+        let ready_count = dir_cb
+            .get_service_pool(svc_id)
+            .map_or(0, |pool| pool.eligible_replica_count());
+        let (lock, cv) = &*refresh_events_cb;
+        lock.lock().unwrap().push((svc_id.to_owned(), ready_count));
+        cv.notify_all();
+    }));
+
+    // Gate 0: Service A is cold at version 1.
+    let resolved_a = dir
+        .resolve_hostname("alpha.apps.rvisor.local")
+        .expect("initial cold lookup for alpha");
+    assert_eq!(dir.directory_version(), 1);
+    assert_eq!(resolved_a.pool.eligible_replica_count(), 0);
+
+    // Gate 1: Post wake (202, version 1), inline refresh records `refreshed_at = Some(1)`,
+    // and wait until the watcher's first version long-poll parks at the mock.
+    wakeup
+        .ensure_replica(
+            "svc-alpha",
+            WakeDemand {
+                queued: 1,
+                wait: Duration::from_secs(10),
+            },
+        )
+        .expect("wake for svc-alpha must succeed");
+    let first_after = polls.wait_for_poll(0, Duration::from_secs(5));
+    assert_eq!(first_after, 1, "first version poll must use after=1");
+
+    // Gate 2: While poll #0 is still parked, make A's replica ready and bump mock version to 2
+    // without answering poll #0, then resolve unrelated hostname B so the process observes v2.
+    a_ready.store(true, Ordering::Release);
+    mock_version.store(2, Ordering::Release);
+    let _ = dir
+        .resolve_hostname("beta.apps.rvisor.local")
+        .expect("unrelated lookup for beta at version 2");
+    assert_eq!(
+        dir.directory_version(),
+        2,
+        "unrelated lookup B must raise process-wide observed directory_version to 2"
+    );
+    assert_eq!(
+        resolved_a.pool.eligible_replica_count(),
+        0,
+        "svc-alpha pool must still be empty before watcher refreshes it"
+    );
+
+    // Gate 3: Let parked poll #0 answer as a timeout (version 1) and wait for poll #1 to park.
+    polls.answer_poll(0, 1);
+    let second_after = polls.wait_for_poll(1, Duration::from_secs(5));
+    assert_eq!(
+        second_after, 1,
+        "next version poll must still use svc-alpha's per-service refreshed_at (1), not process-wide 2"
+    );
+
+    // Gate 4: Answer poll #1 with version 2 and wait on the callback gate for svc-alpha's refresh.
+    polls.answer_poll(1, 2);
+    let (lock, cv) = &*refresh_events;
+    let cb_deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = lock.lock().unwrap();
+    while !events
+        .iter()
+        .any(|(svc, ready)| svc == "svc-alpha" && *ready > 0)
+    {
+        let rem = cb_deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| {
+                panic!(
+                    "timed out waiting for refresh callback for svc-alpha with ready replica; events={events:?}"
+                )
+            });
+        let (next, _) = cv.wait_timeout(events, rem).unwrap();
+        events = next;
+    }
+    drop(events);
+
+    assert_eq!(resolved_a.pool.eligible_replica_count(), 1);
+    assert_eq!(
+        resolved_a.pool.eligible_replicas(),
+        vec![(JobId::new(1, 10), backend_a_addr)]
+    );
+    assert!(!wakeup.watcher().is_watching("svc-alpha"));
+    assert_eq!(wakeup.watcher().watched_count(), 0);
+}
+
+#[test]
+fn scale_from_zero_stale_cache_already_ready_replica_reconciles_inline_without_version_poll() {
+    let backend = MockProxyV2Backend::start("STALE_CACHE_OK");
+    let backend_addr = backend.addr;
+
+    let mock_version = Arc::new(AtomicU64::new(10));
+    let ready = Arc::new(AtomicBool::new(false));
+    let stale_lookups = Arc::new(AtomicUsize::new(0));
+    let version_calls = Arc::new(AtomicUsize::new(0));
+
+    let mock_version_bg = Arc::clone(&mock_version);
+    let ready_bg = Arc::clone(&ready);
+    let stale_lookups_bg = Arc::clone(&stale_lookups);
+    let version_calls_bg = Arc::clone(&version_calls);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                match host.as_str() {
+                    "stale.apps.rvisor.local" => {
+                        stale_lookups_bg.fetch_add(1, Ordering::AcqRel);
+                        MockHttpResponse::json(
+                            200,
+                            "OK",
+                            replica_pool_lookup_json(
+                                "stale.apps.rvisor.local",
+                                "svc-stale",
+                                ver,
+                                ready_bg.load(Ordering::Acquire).then_some(backend_addr),
+                            ),
+                        )
+                    }
+                    "other.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json("other.apps.rvisor.local", "svc-other", ver, None),
+                    ),
+                    _ => MockHttpResponse::json(
+                        404,
+                        "Not Found",
+                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                    ),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                version_calls_bg.fetch_add(1, Ordering::AcqRel);
+                let ver = mock_version_bg.load(Ordering::Acquire);
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(10),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    // Seed the edge's cache with an old cold lookup for `svc-stale` at version 10.
+    let stale_res = dir
+        .resolve_hostname("stale.apps.rvisor.local")
+        .expect("initial cold lookup for stale service");
+    assert_eq!(dir.directory_version(), 10);
+    assert_eq!(stale_res.pool.eligible_replica_count(), 0);
+
+    // `svc-stale`'s replica is already listed by the API at version 11, and an unrelated
+    // lookup advances the process-wide `directory_version` to 11 while `svc-stale`'s cached
+    // copy stays stale (0 replicas).
+    ready.store(true, Ordering::Release);
+    mock_version.store(11, Ordering::Release);
+    let _ = dir
+        .resolve_hostname("other.apps.rvisor.local")
+        .expect("unrelated lookup advances process-wide directory_version to 11");
+    assert_eq!(dir.directory_version(), 11);
+    assert_eq!(stale_res.pool.eligible_replica_count(), 0);
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    // Wake posts 202 (version 11 == process-wide version); the unconditional inline refresh
+    // must still find the already-ready replica, leave `svc-stale` unwatched, and issue zero
+    // version long-poll requests.
+    let reply = send_sni_and_read_reply(proxy_addr, "stale.apps.rvisor.local");
+    assert_eq!(reply, b"STALE_CACHE_OK");
+    assert_eq!(backend.hits(), 1);
+    assert_eq!(stale_lookups.load(Ordering::Acquire), 2);
+    assert!(!wakeup.watcher().is_watching("svc-stale"));
+    assert_eq!(wakeup.watcher().watched_count(), 0);
+    assert_eq!(
+        version_calls.load(Ordering::Acquire),
+        0,
+        "inline refresh for an already-ready replica must not issue any version request"
+    );
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
 }
