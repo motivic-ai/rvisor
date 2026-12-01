@@ -604,7 +604,9 @@ impl ApiIngressDirectory {
     }
 
     /// Invalidate all cached entries whose recorded `directory_version` is strictly older
-    /// than `min_version`, advancing the tracked `directory_version` as well.
+    /// than `min_version`, advancing the tracked `directory_version` as well. `min_version` must
+    /// be a version this directory answered in its current life: one from before an API restart
+    /// costs a spurious reset on the next answer.
     pub fn invalidate_if_stale(&self, min_version: u64) {
         let mut st = self.state.write().unwrap();
         if min_version > st.directory_version {
@@ -1829,7 +1831,7 @@ fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
             return;
         }
         let mut stream_to_abort = None;
-        let restarted = st.epoch != epoch_before;
+        let restarted = st.epoch > epoch_before;
         if ready {
             st.watched.remove(service_id);
             st.clear_retry_if_idle();
