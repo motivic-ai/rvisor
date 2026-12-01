@@ -1576,7 +1576,7 @@ fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
         .collect::<Vec<_>>()
         .join(", ");
     let near_limit = "y".repeat(120 * 1024);
-    let total_env: String = (0..9).map(|i| format!("ENV T{i}={near_limit}\n")).collect();
+    let total_env: String = (0..8).map(|i| format!("ENV T{i}={near_limit}\n")).collect();
     let cases: Vec<(&str, BlobId, String, &str)> = vec![
         (
             "exec-nul",
@@ -1612,7 +1612,7 @@ fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
             "cwd-long",
             long_cwd_base,
             "FROM base:test\nRUN echo hi\n".into(),
-            "invalid working directory (4096 bytes",
+            "path length 4096 bytes exceeds MAX_STAGE_WORKDIR_BYTES",
         ),
         (
             "env-entry-long",
@@ -1630,7 +1630,7 @@ fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
             "env-count",
             base_id,
             format!("FROM base:test\n{many_env}RUN echo hi\n"),
-            "environment variables, more than 1024",
+            "MAX_STAGE_ENV_VARS",
         ),
         (
             "argv-count",
@@ -1641,7 +1641,7 @@ fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
         (
             "total-bytes",
             base_id,
-            format!("FROM base:test\n{total_env}RUN echo hi\n"),
+            format!("FROM base:test\n{total_env}RUN : {near_limit}\n"),
             "bytes together, more than 1048576",
         ),
     ];
@@ -1660,7 +1660,7 @@ fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
             other => panic!("case {label}: expected Execution(BuildPlan), got {other:?}"),
         };
         assert!(
-            msg.contains("stage 0") && msg.contains("step ") && msg.contains(expected),
+            msg.contains("stage 0") && msg.contains(expected),
             "case {label}: expected {expected:?} in {:?}",
             &msg[..msg.len().min(300)]
         );

@@ -17,8 +17,8 @@ use tar::{Archive, EntryType};
 
 use crate::build::{
     BuildIndex, BuildPlan, BuildStep, BuildStepKind, CopyFrom, CopySourceFs, ResolvedCopyEntry,
-    StepCacheKey, StepParent, compute_step_cache_key, dest_names_dir, resolve_copy_or_add_plan,
-    resolve_workdir,
+    StepCacheKey, StepParent, check_stage_config_env, check_workdir_len, compute_step_cache_key,
+    dest_names_dir, resolve_copy_or_add_plan, resolve_workdir,
 };
 use crate::dockerfile::{CommandForm, CopySource, Dockerfile, Heredoc, StageBase};
 use crate::error::ImageError;
@@ -560,11 +560,23 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                         .map_or("", |(_, r)| r.config().working_dir.as_str()),
                 ),
             };
+            let cur = current_image.as_ref().map(|(_, r)| r);
+            check_stage_config_env(cur, &[], stage.stage_index, 0)?;
+            check_workdir_len(&base_workdir, stage.stage_index, 0)?;
             stage_base_workdirs.insert(stage.stage_index, base_workdir.clone());
 
             for step in &stage.steps {
-                let step =
-                    &effective_step(step, &base_workdir, current_image.as_ref().map(|(_, r)| r));
+                let cur = current_image.as_ref().map(|(_, r)| r);
+                let step = &effective_step(step, &base_workdir, cur);
+                match &step.kind {
+                    BuildStepKind::Env(kvs) => {
+                        check_stage_config_env(cur, kvs, stage.stage_index, step.step_index)?
+                    }
+                    BuildStepKind::Workdir(wd) => {
+                        check_workdir_len(wd, stage.stage_index, step.step_index)?
+                    }
+                    _ => {}
+                }
                 // Resolve source ImageReader for COPY/ADD (needed both for cache key & execution).
                 let copy_source_reader: Option<ImageReader> = match &step.kind {
                     BuildStepKind::Copy { from, .. } => match from {
