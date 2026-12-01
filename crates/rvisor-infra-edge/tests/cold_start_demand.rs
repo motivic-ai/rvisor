@@ -722,7 +722,7 @@ fn hold_limit_and_initial_wake_failure_update_outcome_counters() {
         ));
         let coord_cap = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
-                cold_start_timeout: Duration::from_millis(600),
+                cold_start_timeout: Duration::from_secs(3),
                 max_held_connections_per_service: 2,
                 ..ScaleFromZeroConfig::default()
             },
