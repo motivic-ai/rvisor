@@ -554,9 +554,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_filter_admits_function_and_refuses_image_build_and_workflow_job_kinds() {
+    fn builtin_filter_admits_function_and_image_build_and_refuses_workflow_job_kind() {
         let now = Instant::now();
         let probe = base_probe(HostArch::X86_64, false);
+        let reclaimable_probe = base_probe(HostArch::X86_64, true);
         let make_candidate = || PlacementCandidate {
             worker_id: 1,
             probe: &probe,
@@ -568,32 +569,55 @@ mod tests {
             active_jobs: 0,
         };
 
-        let mut fn_req = base_request(JobTier::OnDemand, 500, 256);
-        fn_req.kind = JobKind::Function;
-        let candidate = make_candidate();
-        assert_eq!(
-            filter_candidate(&candidate, &fn_req, &HashSet::new(), now),
-            Ok(())
-        );
-        assert_eq!(
-            select_worker(vec![candidate], &fn_req, &HashSet::new(), now),
-            Some(1)
-        );
-
-        for kind in [JobKind::ImageBuild, JobKind::Workflow] {
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
             let mut req = base_request(JobTier::OnDemand, 500, 256);
             req.kind = kind;
-
             let candidate = make_candidate();
             assert_eq!(
                 filter_candidate(&candidate, &req, &HashSet::new(), now),
-                Err(FilterReject::UnsupportedJobKind)
+                Ok(())
             );
             assert_eq!(
                 select_worker(vec![candidate], &req, &HashSet::new(), now),
-                None
+                Some(1)
             );
         }
+
+        // ImageBuild obeys the same OnDemand vs Spot reclaimable-worker rules as Sandbox.
+        let reclaimable_cand = PlacementCandidate {
+            worker_id: 2,
+            probe: &reclaimable_probe,
+            connected: true,
+            draining: false,
+            lease_expires_at: now + Duration::from_secs(30),
+            free_cpu_millis: 4000,
+            free_memory_mib: 8192,
+            active_jobs: 0,
+        };
+        let mut od_build = base_request(JobTier::OnDemand, 500, 256);
+        od_build.kind = JobKind::ImageBuild;
+        assert_eq!(
+            filter_candidate(&reclaimable_cand, &od_build, &HashSet::new(), now),
+            Err(FilterReject::OnDemandTierExcludesReclaimable)
+        );
+        let mut spot_build = base_request(JobTier::Spot, 500, 256);
+        spot_build.kind = JobKind::ImageBuild;
+        assert_eq!(
+            filter_candidate(&reclaimable_cand, &spot_build, &HashSet::new(), now),
+            Ok(())
+        );
+
+        let mut wf_req = base_request(JobTier::OnDemand, 500, 256);
+        wf_req.kind = JobKind::Workflow;
+        let candidate = make_candidate();
+        assert_eq!(
+            filter_candidate(&candidate, &wf_req, &HashSet::new(), now),
+            Err(FilterReject::UnsupportedJobKind)
+        );
+        assert_eq!(
+            select_worker(vec![candidate], &wf_req, &HashSet::new(), now),
+            None
+        );
     }
 
     #[test]
