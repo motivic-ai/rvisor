@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -31,10 +32,10 @@ use crate::external::{
     ExternalCache, ExternalFetcher, ExternalRangeStoreFetcher, SandboxRegistration,
 };
 use crate::mtls::{
-    DEFAULT_VOLUME_TLS_SERVER_NAME, build_volume_relay_client_tls, load_svid_from_pem_files,
-    parse_server_name,
+    DEFAULT_VOLUME_TLS_SERVER_NAME, build_peer_stream_mtls_configs, build_volume_relay_client_tls,
+    load_svid_from_pem_files, parse_server_name,
 };
-use crate::peer::PeerRegistry;
+use crate::peer::{PeerRegistry, PeerStreamConfig, PeerStreamServer};
 use crate::proto::{
     PAGER_PROTO_VERSION, PagerRequest, PagerResponse, decode_request, encode_response,
     negotiate_version,
@@ -153,7 +154,7 @@ struct DaemonShared {
     cache: Arc<PagerCache>,
     uploader: PagerUploader,
     external: ExternalCache,
-    peers: PeerRegistry,
+    peers: Arc<PeerRegistry>,
     prefetch_pool: PrefetchPool,
     relay: RwLock<Option<VolumeRelay>>,
     sandboxes: RwLock<HashMap<JobId, SandboxRegistration>>,
@@ -293,7 +294,7 @@ impl PagerDaemon {
             cache,
             uploader,
             external,
-            peers: PeerRegistry::new(),
+            peers: Arc::new(PeerRegistry::new()),
             prefetch_pool,
             relay: RwLock::new(None),
             sandboxes: RwLock::new(HashMap::new()),
@@ -493,6 +494,11 @@ impl PagerDaemon {
     /// Access the underlying [`PeerRegistry`].
     pub fn peers(&self) -> &PeerRegistry {
         &self.shared.peers
+    }
+
+    /// Return a cloned [`Arc<PeerRegistry>`] suitable for attaching a [`PeerStreamServer`].
+    pub fn peers_arc(&self) -> Arc<PeerRegistry> {
+        Arc::clone(&self.shared.peers)
     }
 
     /// Return current [`CacheStats`] snapshot.
@@ -1028,6 +1034,8 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut socket_path: Option<PathBuf> = None;
     let mut admin_socket_path: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
+    let mut peer_listen: Option<SocketAddr> = None;
+    let mut peer_addr_file: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
     let mut volume_addrs: Vec<String> = Vec::new();
     let mut tls_cert: Option<PathBuf> = None;
@@ -1062,6 +1070,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                     "rvisor-worker-pager ({BINARY_VERSION_TAG})\n\n\
                      USAGE:\n  \
                      rvisor-worker-pager --cache-dir <PATH> [--socket <PATH>] [--admin-socket <PATH>] [--addr-file <PATH>]\n                      \
+                     [--peer-listen <HOST:PORT>] [--peer-addr-file <PATH>]\n                      \
                      [--blob-dir <PATH> | --store-dir <PATH>] [--volume-addr <HOST:PORT[,...]|unix:///PATH>]...\n                      \
                      [--tls-cert <PEM> --tls-key <PEM> --tls-trust-bundle <PEM> --tls-trust-domain <DOM> --tls-region <REG>\n                       \
                      [--tls-volume-cluster <CLUSTER>] [--tls-volume-server-name <SNI>]]\n                      \
@@ -1096,6 +1105,18 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             }
             "--addr-file" => {
                 addr_file = Some(PathBuf::from(next_arg(args, &mut i, "--addr-file")?));
+            }
+            "--peer-listen" => {
+                let raw = next_arg(args, &mut i, "--peer-listen")?;
+                let parsed: SocketAddr = raw.parse().map_err(|e| {
+                    PagerError::InvalidConfig(format!(
+                        "invalid --peer-listen {raw:?} (expected <ip>:<port>): {e}"
+                    ))
+                })?;
+                peer_listen = Some(parsed);
+            }
+            "--peer-addr-file" => {
+                peer_addr_file = Some(PathBuf::from(next_arg(args, &mut i, "--peer-addr-file")?));
             }
             "--store-dir" | "--blob-dir" => {
                 let flag = args[i].as_str();
@@ -1230,6 +1251,14 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
             addr_path.display()
         )));
     }
+    if peer_listen.is_none()
+        && let Some(peer_addr_path) = &peer_addr_file
+    {
+        return Err(PagerError::InvalidConfig(format!(
+            "--peer-addr-file {} requires --peer-listen <HOST:PORT>",
+            peer_addr_path.display()
+        )));
+    }
     let any_tls_flag = tls_cert.is_some()
         || tls_key.is_some()
         || tls_trust_bundle.is_some()
@@ -1237,7 +1266,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         || tls_region.is_some()
         || tls_volume_cluster.is_some()
         || tls_volume_server_name.is_some();
-    let volume_tls = if any_tls_flag {
+    let (volume_tls, peer_server_tls) = if any_tls_flag {
         let cert_path = tls_cert.ok_or_else(|| {
             PagerError::InvalidConfig(
                 "TLS enabled: --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, and --tls-region must all be provided".into(),
@@ -1271,15 +1300,26 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         let material =
             load_svid_from_pem_files(&cert_path, &key_path, &trust_bundle_path, &trust_domain)?;
         let client_cfg = build_volume_relay_client_tls(
-            material.resolver,
-            material.trust_bundle,
-            trust_domain,
-            region,
+            Arc::clone(&material.resolver),
+            material.trust_bundle.clone(),
+            trust_domain.clone(),
+            region.clone(),
             tls_volume_cluster,
         )?;
-        Some((sni, client_cfg))
+        let peer_srv_cfg = if peer_listen.is_some() {
+            let (srv_cfg, _) = build_peer_stream_mtls_configs(
+                material.resolver,
+                material.trust_bundle,
+                trust_domain,
+                region,
+            )?;
+            Some(srv_cfg)
+        } else {
+            None
+        };
+        (Some((sni, client_cfg)), peer_srv_cfg)
     } else {
-        None
+        (None, None)
     };
 
     let volume_backend = if volume_addrs.is_empty() {
@@ -1342,6 +1382,22 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         println!("listening={}", bound.display());
         let _ = std::io::stdout().flush();
     }
+    let peer_server = if let Some(peer_addr) = peer_listen {
+        let mut peer_cfg = PeerStreamConfig::default();
+        if let Some(tls_cfg) = peer_server_tls {
+            peer_cfg = peer_cfg.with_tls_config(tls_cfg);
+        }
+        let srv = PeerStreamServer::bind_with_config(peer_addr, daemon.peers_arc(), peer_cfg)?;
+        let bound = srv.local_addr();
+        if let Some(peer_addr_path) = &peer_addr_file {
+            write_addr_file(peer_addr_path, &bound.to_string())?;
+        }
+        println!("peer_listening={bound}");
+        let _ = std::io::stdout().flush();
+        Some(srv)
+    } else {
+        None
+    };
 
     if let Some(ms) = exit_after_ms {
         let deadline = Instant::now() + Duration::from_millis(ms);
@@ -1365,6 +1421,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
         }
     }
 
+    drop(peer_server);
     daemon.shutdown();
     Ok(())
 }
