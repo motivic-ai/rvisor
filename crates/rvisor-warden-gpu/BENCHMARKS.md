@@ -9767,3 +9767,203 @@ nvcc cuda_plain.cu: exit=0
 nvcc cuda_uvm.cu: exit=0
 native_gpu_scoreboard.sh: every cell correct
 ```
+
+### Addendum: the target launches a kernel before and after the cycle (`9d71d62c`)
+
+The rows above verify the target's device buffer after restore but launch nothing in it. At `9d71d62c` the held child
+loads `ckpt_kernel.cu` (built to PTX by the script) and launches it over its device memory before the sequence and
+again before it verifies; the buffer must then hold the pattern advanced twice. Same host, same command
+(`crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`), one run, exit 0, every step `exit=0`.
+
+| row | result |
+|---|---|
+| default checkpoint, 256 MiB / 2048 MiB | kernel after restore completes and the buffer verifies; pause 580 / 1643 ms |
+| Custom Storage, 256 MiB | kernel after restore completes and the buffer verifies; pause 750 ms |
+| Custom Storage, target stopped during the copies | as above once the target is continued; `cuCheckpointOperationComplete` again waited for it |
+| managed memory, lock, refused checkpoint, unlock | the kernel launch after the sequence fails with `CUDA_ERROR_LAUNCH_FAILED` (719) |
+| managed memory, lock and unlock only | kernel completes and the buffer verifies |
+
+This is the whole-card form of the proof the MIG run needs per slice. The `q5` section of that run, with the same
+path replacements as above (the other sections repeat the first run):
+
+```
+
+######## native_gpu_probe.sh ########
+date_utc: 2026-12-01T11:27:13Z
+commit: 9d71d62c3927d221e23fadf7e3e690d1364265bd
+mode: probe
+[...]
+--- nvcc -ptx ckpt_kernel.cu
+$ $CUDA_HOME/bin/nvcc -ptx -o $WORK/ckpt_kernel.ptx ./crates/rvisor-warden-gpu/tools/native_gpu_probe/ckpt_kernel.cu
+--- nvcc -ptx ckpt_kernel.cu: exit=0 wall_ms=340
+[...]
+######## q5 checkpoint ########
+--- ckpt symbols
+$ $WORK/ckpt symbols
+  cuInit                             CUDA_SUCCESS (0) 66.83 ms
+  cuDriverGetVersion: CUDA_SUCCESS -> 0
+  compiled against CUDA_VERSION 13040
+  dlsym cuCheckpointProcessGetState            present
+  dlsym cuCheckpointProcessLock                present
+  dlsym cuCheckpointProcessCheckpoint          present
+  dlsym cuCheckpointProcessRestore             present
+  dlsym cuCheckpointProcessUnlock              present
+  dlsym cuCheckpointProcessGetRestoreThreadId  present
+  dlsym cuCheckpointOperationComplete          present
+--- ckpt symbols: exit=0 wall_ms=107
+--- cuda-checkpoint CLI on a child holding 1024 MiB
+READY pid=1684805 mib=1024
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=20
+--- cuda-checkpoint --toggle (suspend)
+$ cuda-checkpoint --toggle --pid 1684805
+--- cuda-checkpoint --toggle (suspend): exit=0 wall_ms=856
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+checkpointed
+--- cuda-checkpoint --get-state: exit=0 wall_ms=161
+--- cuda-checkpoint --toggle (resume)
+$ cuda-checkpoint --toggle --pid 1684805
+--- cuda-checkpoint --toggle (resume): exit=0 wall_ms=419
+--- cuda-checkpoint --get-state
+$ cuda-checkpoint --get-state --pid 1684805
+running
+--- cuda-checkpoint --get-state: exit=0 wall_ms=19
+--- cuda-checkpoint --action lock
+$ cuda-checkpoint --action lock --pid 1684805
+--- cuda-checkpoint --action lock: exit=0 wall_ms=19
+--- cuda-checkpoint --action checkpoint
+$ cuda-checkpoint --action checkpoint --pid 1684805
+--- cuda-checkpoint --action checkpoint: exit=0 wall_ms=819
+--- cuda-checkpoint --action restore
+$ cuda-checkpoint --action restore --pid 1684805
+--- cuda-checkpoint --action restore: exit=0 wall_ms=404
+--- cuda-checkpoint --action unlock
+$ cuda-checkpoint --action unlock --pid 1684805
+--- cuda-checkpoint --action unlock: exit=0 wall_ms=20
+hold child output:
+READY pid=1684805 mib=1024
+VERIFY ok
+--- ckpt api 256 MiB
+$ $WORK/ckpt api 256
+  child pid=1686194 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.75 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.20 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1686195
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 387.41 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 190.61 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.19 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 580.23 ms
+  child verify after the sequence: ok
+--- ckpt api 256 MiB: exit=0 wall_ms=1147
+--- ckpt api 2048 MiB
+$ $WORK/ckpt api 2048
+  child pid=1686500 holds 2048 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.94 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.19 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1686501
+  cuCheckpointProcessCheckpoint      CUDA_SUCCESS (0) 1157.81 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore         CUDA_SUCCESS (0) 482.61 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.19 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 1642.70 ms
+  child verify after the sequence: ok
+--- ckpt api 2048 MiB: exit=0 wall_ms=3473
+--- ckpt uvm (expect refusal)
+$ $WORK/ckpt uvm
+  child pid=1687528 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.07 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.21 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.03 ms
+  restore thread tid=1687529
+  cuCheckpointProcessCheckpoint      CUDA_ERROR_NOT_SUPPORTED (801) 25.02 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 275.17 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 300.93 ms
+  child kernel after the sequence: CUDA_ERROR_LAUNCH_FAILED (719)
+  child verify after the sequence: FAIL
+--- ckpt uvm (expect refusal): exit=0 wall_ms=686
+--- ckpt uvm, lock and unlock only
+$ $WORK/ckpt uvm lock
+  child pid=1687623 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.13 ms
+  state before: 0(RUNNING)
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.27 ms
+  state: 1(LOCKED)
+  cuCheckpointProcessGetRestoreThreadId CUDA_SUCCESS (0) 0.06 ms
+  restore thread tid=1687624
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 0.22 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 1.08 ms
+  child verify after the sequence: ok
+--- ckpt uvm, lock and unlock only: exit=0 wall_ms=497
+--- ckpt maps
+$ $WORK/ckpt maps
+  child pid=1687824 holds 64 MiB device memory; kernel launched before, and again before verify
+  device memory only: /dev/nvidia-uvm mappings=1 (2048 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+  child pid=1687911 holds 64 MiB device memory + 64 MiB managed (UVM); kernel launched before, and again before verify
+  device + managed memory: /dev/nvidia-uvm mappings=2 (67584 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+--- ckpt maps: exit=0 wall_ms=943
+--- ckpt custom 256 MiB
+$ $WORK/ckpt custom 256
+  child pid=1688123 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 10.72 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 91.00 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.31 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 43.90 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 553.59 ms
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 89.12 ms
+  state: 5(other)
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 53.26 ms
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.51 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 750.19 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB: exit=0 wall_ms=1664
+--- ckpt custom 256 MiB, target frozen during copies
+$ $WORK/ckpt custom 256 freeze
+  child pid=1688509 holds 256 MiB device memory; kernel launched before, and again before verify
+  parent cuInit                      CUDA_SUCCESS (0) 11.57 ms
+  parent cuDevicePrimaryCtxRetain    CUDA_SUCCESS (0) 97.30 ms
+  cuCheckpointProcessLock            CUDA_SUCCESS (0) 0.29 ms
+  cuCheckpointProcessCheckpoint(custom) CUDA_SUCCESS (0) 44.74 ms
+  state: 4(other)
+  device 0: 713031680 bytes to copy
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  checkpoint copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30263.83 ms (target frozen throughout)
+  state: 2(CHECKPOINTED)
+  cuCheckpointProcessRestore(custom) CUDA_SUCCESS (0) 96.92 ms
+  state: 5(other)
+  target frozen with SIGSTOP: yes
+  TIMEOUT: copy+OperationComplete not done after 30 s with the target frozen (stuck in cuCheckpointOperationComplete)
+  after SIGCONT: completed
+  restore copy+OperationComplete: CUDA_SUCCESS (0) at cuCheckpointOperationComplete, 30222.86 ms (target frozen throughout)
+  cuCheckpointProcessUnlock          CUDA_SUCCESS (0) 1.38 ms
+  state: 0(RUNNING)
+  lock->unlock pause: 60646.92 ms
+  child verify after the sequence: ok
+--- ckpt custom 256 MiB, target frozen during copies: exit=0 wall_ms=61596
+```
