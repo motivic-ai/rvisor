@@ -121,6 +121,68 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
     let ready = WardenControlMessage::Ready;
     let _ = conn.write_all(&ready.encode_frame(1).unwrap());
 
+    thread::spawn(move || {
+        let mut dispatches_without_reply = 0;
+        while let Ok((mut peer, _)) = listener.accept() {
+            let Some((
+                hello,
+                WardenControlMessage::Hello {
+                    max_protocol_version,
+                    ..
+                },
+            )) = read_warden_frame(&mut peer)
+            else {
+                continue;
+            };
+            let version = max_protocol_version.min(PROTOCOL_VERSION);
+            let ready = WardenControlMessage::Ready.encode_frame(0).unwrap();
+            let ack = WardenControlMessage::HelloAck {
+                negotiated_protocol_version: version,
+            };
+            peer.write_all(&ready).unwrap();
+            peer.write_all(
+                &ack.encode_frame_with_version(version, hello.correlation_id)
+                    .unwrap(),
+            )
+            .unwrap();
+            let Some((hdr, WardenControlMessage::Exec(exec))) = read_warden_frame(&mut peer) else {
+                continue;
+            };
+            let stdout = match exec.argv[0].as_str() {
+                "disconnect-after-dispatch" => {
+                    dispatches_without_reply += 1;
+                    continue;
+                }
+                "dispatch-count" => dispatches_without_reply.to_string().into_bytes(),
+                _ => exec.argv.join(" ").into_bytes(),
+            };
+            // Exercise lifecycle broadcasts and unrelated correlations interleaved with the reply.
+            peer.write_all(&ready).unwrap();
+            let stray =
+                WardenControlMessage::ExecResult(rvisor_protocol::WardenExecResult::Failed {
+                    code: -5,
+                    message: "unrelated exec response".into(),
+                });
+            peer.write_all(
+                &stray
+                    .encode_frame_with_version(version, hdr.correlation_id + 1)
+                    .unwrap(),
+            )
+            .unwrap();
+            let result =
+                WardenControlMessage::ExecResult(rvisor_protocol::WardenExecResult::Exited {
+                    exit_code: 17,
+                    stdout,
+                    stderr: exec.workdir.unwrap_or_default().into_bytes(),
+                });
+            peer.write_all(
+                &result
+                    .encode_frame_with_version(version, hdr.correlation_id)
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+    });
     let mut negotiated = 2u16;
     while let Some((hdr, msg)) = read_warden_frame(&mut conn) {
         match msg {
@@ -372,6 +434,115 @@ impl Worker {
         assert_eq!(corr, 17);
         reply
     }
+}
+
+#[test]
+fn keyed_exec_authenticates_command_and_fences_placement_before_warden_dispatch() {
+    use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+
+    let tmp = TempDir::new("rv-exec");
+    let key_file = tmp.0.join("peer.key");
+    fs::write(&key_file, PEER_KEY).unwrap();
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut w = start_worker(
+        &tmp,
+        &cp,
+        &mock_warden_launcher(&tmp.0),
+        &["--peer-key-file", key_file.to_str().unwrap()],
+    );
+    let job = JobId::new(0, 1);
+    w.spawn(job);
+    let req = WorkerExecRequest {
+        leader_term: LEADER,
+        lease_term: LEASE,
+        job_id: job,
+        epoch: EPOCH,
+        auth: [0; 32],
+        exec: WardenExec {
+            argv: vec!["/bin/sh".into(), "arg".into()],
+            env: vec![("X".into(), "value".into())],
+            workdir: Some("/chosen".into()),
+            timeout_ms: Some(2000),
+        },
+    };
+    let sign = |r| sign_msg(PEER_KEY, WorkerMessage::ExecRequest(r));
+    let result = |msg| match w.rpc(msg) {
+        WorkerMessage::ExecResponse(r) => r.result,
+        other => panic!("expected exec response, got {other:?}"),
+    };
+    let failure = |msg, expected| {
+        assert!(matches!(result(msg), WardenExecResult::Failed { code, .. } if code == expected));
+    };
+    failure(WorkerMessage::ExecRequest(req.clone()), -3);
+    let mut forged = sign(req.clone());
+    if let WorkerMessage::ExecRequest(r) = &mut forged {
+        r.exec.argv[1] = "tampered".into();
+    }
+    failure(forged, -3);
+    failure(
+        sign(WorkerExecRequest {
+            lease_term: LeaseTerm(0),
+            ..req.clone()
+        }),
+        -3,
+    );
+    failure(
+        sign(WorkerExecRequest {
+            leader_term: LeaderTerm(0),
+            ..req.clone()
+        }),
+        -116,
+    );
+    failure(
+        sign(WorkerExecRequest {
+            epoch: PlacementEpoch(0),
+            ..req.clone()
+        }),
+        -116,
+    );
+    failure(
+        sign(WorkerExecRequest {
+            job_id: JobId::new(0, 2),
+            ..req.clone()
+        }),
+        -3,
+    );
+    assert_eq!(
+        result(sign(req.clone())),
+        WardenExecResult::Exited {
+            exit_code: 17,
+            stdout: b"/bin/sh arg".to_vec(),
+            stderr: b"/chosen".to_vec(),
+        }
+    );
+
+    let exec_command = |name: &str| {
+        let mut r = req.clone();
+        r.exec.argv = vec![name.into()];
+        sign(r)
+    };
+    failure(exec_command("disconnect-after-dispatch"), -5);
+    assert!(
+        matches!(result(exec_command("dispatch-count")), WardenExecResult::Exited { stdout, .. } if stdout == b"1")
+    );
+
+    let terminate = WorkerMessage::AuthenticatedTerminateRequest(AuthenticatedTerminateRequest {
+        req: TerminateRequest {
+            leader_term: LEADER,
+            lease_term: LEASE,
+            job_id: job,
+            epoch: EPOCH,
+            grace_ms: 0,
+        },
+        auth: [0; 32],
+    });
+    assert!(matches!(
+        w.rpc(sign_msg(PEER_KEY, terminate)),
+        WorkerMessage::TerminateResponse(_)
+    ));
+    w.wait_exit(job);
+    assert!(matches!(w.rpc(sign(req)), WorkerMessage::ExecResponse(r)
+        if matches!(r.result, WardenExecResult::Failed {code: -3, ..})));
 }
 
 #[test]
