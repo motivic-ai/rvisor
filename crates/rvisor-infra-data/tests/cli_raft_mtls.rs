@@ -988,3 +988,174 @@ fn cli_two_region_remote_region_mtls() {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn cli_interval_reload_and_wrong_shard_or_region_refused() {
+    let dir = TempDir::new("interval-reload-refuse");
+    let authority = new_authority(TRUST_DOMAIN);
+    let bundle = authority.trust_bundle_store().current();
+
+    let initial_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let initial_der = initial_leaf.cert_chain_der[0].as_ref().to_vec();
+    let pems = write_pem_files(dir.path(), "node-1", &initial_leaf, &bundle);
+
+    let client_addr_file = dir.path().join("node-1.client.addr");
+    let raft_addr_file = dir.path().join("node-1.raft.addr");
+    let state_dir = dir.path().join("state-1");
+
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--durability")
+        .arg("buffered")
+        .arg("--region")
+        .arg(REGION_US)
+        .arg("--region-id")
+        .arg("1")
+        .arg("--addr-file")
+        .arg(&client_addr_file)
+        .arg("--node-id")
+        .arg("1")
+        .arg("--raft-listen")
+        .arg("127.0.0.1:0")
+        .arg("--raft-addr-file")
+        .arg(&raft_addr_file)
+        .arg("--tls-cert")
+        .arg(&pems.cert_path)
+        .arg("--tls-key")
+        .arg(&pems.key_path)
+        .arg("--tls-trust-bundle")
+        .arg(&pems.ca_path)
+        .arg("--tls-trust-domain")
+        .arg(TRUST_DOMAIN)
+        .arg("--tls-reload-interval-ms")
+        .arg("50");
+
+    let mut procs = vec![ChildGuard::spawn(cmd, dir.path().join("node-1.stderr"))];
+    let raft_addr = wait_addr_file(&raft_addr_file, Duration::from_secs(20), &mut procs);
+    let client_addr = wait_addr_file(&client_addr_file, Duration::from_secs(20), &mut procs);
+
+    let worker_tls = build_client_tls(&authority, &SvidRole::worker(REGION_US, "w-int"), None);
+    let (_, dict_id) = discover_leader_and_dict(
+        &[client_addr],
+        &[true],
+        &worker_tls,
+        "interval-rot",
+        "d1",
+        Duration::from_secs(20),
+    );
+
+    let probe_tls = build_client_tls(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "probe-int"),
+        None,
+    );
+    let probe = MtlsTcpConnector::new(probe_tls)
+        .with_connect_timeout(Duration::from_secs(3))
+        .with_handshake_timeout(Duration::from_secs(3));
+
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("initial RVDT leaf probe"),
+        initial_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("initial Raft leaf probe"),
+        initial_der
+    );
+
+    let mut client = DataClient::connect_tcp_tls_default_name(client_addr, Arc::clone(&worker_tls))
+        .expect("connect leader");
+    client
+        .dict_put(dict_id, &[("phase", "initial")], false)
+        .expect("initial write");
+
+    let rotated_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let rotated_der = rotated_leaf.cert_chain_der[0].as_ref().to_vec();
+    assert_ne!(rotated_der, initial_der);
+    let _ = write_pem_files(dir.path(), "node-1", &rotated_leaf, &bundle);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rotated_both = false;
+    while Instant::now() < deadline {
+        let rvdt = probe_leaf_der(&probe, client_addr).ok();
+        let raft = probe_leaf_der(&probe, raft_addr).ok();
+        if rvdt.as_deref() == Some(rotated_der.as_slice())
+            && raft.as_deref() == Some(rotated_der.as_slice())
+        {
+            rotated_both = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        rotated_both,
+        "timed out waiting for interval-driven reload without SIGHUP;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    client
+        .dict_put(dict_id, &[("phase", "after-interval")], false)
+        .expect("write after interval reload");
+
+    let wrong_shard_leaf = issue_leaf(&authority, &SvidRole::log(REGION_US, "0", "node-1"));
+    let _ = write_pem_files(dir.path(), "node-1", &wrong_shard_leaf, &bundle);
+    let shard_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < shard_deadline {
+        if procs[0].stderr_contents().contains("unexpected log shard") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        procs[0].stderr_contents().contains("unexpected log shard"),
+        "expected wrong-shard reload refusal in stderr;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    assert!(procs[0].try_exited().is_none());
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("RVDT probe after wrong-shard reload"),
+        rotated_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("Raft probe after wrong-shard reload"),
+        rotated_der
+    );
+
+    let wrong_region_leaf = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_EU, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let _ = write_pem_files(dir.path(), "node-1", &wrong_region_leaf, &bundle);
+    let region_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < region_deadline {
+        if procs[0].stderr_contents().contains("unexpected region") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        procs[0].stderr_contents().contains("unexpected region"),
+        "expected wrong-region reload refusal in stderr;\nstderr:\n{}",
+        procs[0].stderr_contents()
+    );
+    assert!(procs[0].try_exited().is_none());
+    assert_eq!(
+        probe_leaf_der(&probe, client_addr).expect("RVDT probe after wrong-region reload"),
+        rotated_der
+    );
+    assert_eq!(
+        probe_leaf_der(&probe, raft_addr).expect("Raft probe after wrong-region reload"),
+        rotated_der
+    );
+
+    client
+        .dict_put(dict_id, &[("phase", "after-refused")], false)
+        .expect("write after refused reloads");
+}
