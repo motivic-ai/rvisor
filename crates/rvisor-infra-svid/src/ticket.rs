@@ -8,6 +8,7 @@ use std::sync::RwLock;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 
+use crate::base64url;
 use crate::ca::Ed25519KeyMaterial;
 
 /// Default attach ticket TTL: 60 seconds (`60_000` ms).
@@ -232,7 +233,7 @@ impl AttachTicketIssuer {
         raw.extend_from_slice(&payload);
         raw.extend_from_slice(sig.as_ref());
 
-        let encoded = base64url_encode(&raw);
+        let encoded = base64url::encode(&raw);
         if encoded.len() > MAX_ATTACH_TICKET_LEN {
             return Err(TicketError::TooLarge);
         }
@@ -353,7 +354,7 @@ impl AttachTicketVerifier {
             return Err(TicketError::TooLarge);
         }
 
-        let raw = base64url_decode(token)?;
+        let raw = base64url::decode(token).map_err(|e| TicketError::Malformed(e.to_string()))?;
         if raw.len() < FIXED_HEADER_LEN + SIGNATURE_LEN {
             return Err(TicketError::Malformed("attach ticket truncated".into()));
         }
@@ -503,78 +504,4 @@ fn decode_payload(payload: &[u8]) -> Result<(u32, AttachTicketClaims), TicketErr
             exp_unix_ms,
         },
     ))
-}
-
-// ============================================================================
-// RFC 4648 URL-safe base64 (no padding)
-// ============================================================================
-
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn base64url_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-
-        out.push(B64URL_ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(B64URL_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64URL_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64URL_ALPHABET[(b2 & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn base64url_decode(input: &str) -> Result<Vec<u8>, TicketError> {
-    let bytes = input.as_bytes();
-    if bytes.len() % 4 == 1 {
-        return Err(TicketError::Malformed(
-            "invalid base64url length (mod 4 == 1)".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        for (i, &b) in chunk.iter().enumerate() {
-            vals[i] = decode_b64url_char(b)?;
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if chunk.len() == 2 {
-            if vals[1] & 0x0f != 0 {
-                return Err(TicketError::Malformed(
-                    "non-canonical base64url trailing bits".into(),
-                ));
-            }
-        } else if chunk.len() == 3 {
-            if vals[2] & 0x03 != 0 {
-                return Err(TicketError::Malformed(
-                    "non-canonical base64url trailing bits".into(),
-                ));
-            }
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        } else {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-            out.push((vals[2] << 6) | vals[3]);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_b64url_char(b: u8) -> Result<u8, TicketError> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'-' => Ok(62),
-        b'_' => Ok(63),
-        _ => Err(TicketError::Malformed(format!(
-            "invalid base64url byte 0x{b:02x}"
-        ))),
-    }
 }
