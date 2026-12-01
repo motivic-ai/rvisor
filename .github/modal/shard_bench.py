@@ -59,6 +59,22 @@ def devices(sb):
     run_guest(sb, "chgrp runner /dev/net/tun\nchmod g+rw /dev/net/tun\n", login=False)
 
 
+def digest(names):
+    return hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
+
+
+def reference(sb):
+    data = run_guest(sb, SHELL + "source .github/scripts/ci-linker.sh\nconfigure_ci_linker >/dev/null\n" +
+                     f'cargo nextest list --workspace -E "{FILTER}" --message-format json 2>/tmp/nextest-list.stderr\n')
+    suites = json.loads(data)["rust-suites"]
+    identities = {suite["binary-id"] + " " + name for suite in suites.values()
+                  for name, test in suite["testcases"].items()
+                  if not test["ignored"] and test["filter-match"]["status"] == "matches"}
+    if not identities:
+        raise ValueError("empty unpartitioned workspace inventory")
+    return {"tests": len(identities), "test_ids_sha256": digest(identities)}
+
+
 def prepare(app, templates, revision, arch):
     get = commands(revision, arch)
     started = time.monotonic()
@@ -80,9 +96,10 @@ export WARM_BUILD_CACHE=true
                          get("Build local stack binaries") + "git rev-parse HEAD\n")
         if head.strip().splitlines()[-1] != revision:
             raise RuntimeError("unexpected build revision")
+        inventory = reference(sb)
         build_done = time.monotonic()
         snap = (sb._experimental_snapshot() if arch == "x86_64" else sb.snapshot_filesystem(timeout=300, ttl=4*3600))
-        return dict(snapshot=snap.object_id, revision=revision, prepare_s=time.monotonic()-started,
+        return dict(snapshot=snap.object_id, revision=revision, inventory=inventory, prepare_s=time.monotonic()-started,
                     build_s=build_done-started, snapshot_s=time.monotonic()-build_done)
     finally:
         sb.terminate()
@@ -143,9 +160,11 @@ def trial(app, arch, template, width):
             times[name] = elapsed
     if set(gates) != {g for group in GROUPS.values() for g in group}:
         raise RuntimeError("missing CI gate")
+    if template["inventory"] != {"tests": len(covered), "test_ids_sha256": digest(covered)}:
+        raise RuntimeError(f"{arch}: coverage differs from the unpartitioned nextest inventory")
     return dict(arch=arch, width=width, vms=len(names), wall_s=time.monotonic()-start, runner_s=sum(times.values()),
                 prepare_s=template["prepare_s"], tests=len(covered),
-                test_ids_sha256=hashlib.sha256("\n".join(sorted(covered)).encode()).hexdigest(),
+                test_ids_sha256=digest(covered),
                 gates_s=gates, lanes_s=times)
 
 
@@ -173,15 +192,11 @@ if __name__ == "__main__":
         if args.repeats < 1 or not args.widths or min(args.widths) < 1:
             p.error("widths and repeats must be positive")
         prepared = json.loads(args.templates.read_text())
-        expected = {}
         for repeat in range(args.repeats):
-            for width in args.widths:
+            order = args.widths if repeat % 2 == 0 else list(reversed(args.widths))
+            for width in order:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     tasks = [pool.submit(trial, app, arch, prepared[arch], width) for arch in ARCHES]
                     for future in as_completed(tasks):
                         result = future.result()
-                        arch = result["arch"]
-                        digest = result["test_ids_sha256"]
-                        if expected.setdefault(arch, digest) != digest:
-                            raise RuntimeError(f"{arch}: the test set changed between layouts")
                         print(json.dumps(dict(repeat=repeat+1, **result)), flush=True)
