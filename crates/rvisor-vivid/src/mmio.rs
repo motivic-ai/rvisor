@@ -268,6 +268,13 @@ impl MmioTransport {
         })
     }
 
+    /// Advances any in-flight device chain without popping new ones; returns `true` if one remains.
+    pub fn finish_pending(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
+        self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
+            device.finish_pending(queues, mem, proxy)
+        })
+    }
+
     fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F) -> bool
     where
         F: FnOnce(
