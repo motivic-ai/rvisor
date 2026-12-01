@@ -86,6 +86,34 @@ rvisor fio_random  write_iops        163840.000, 195047.619, 186181.818, 195047.
 rvisor posix_seq   fdatasync_ms      0.008, 0.008, 0.008, 0.007, 0.008
 ```
 
+### Deployed warden repeat
+
+The updated warden combines snapshot streaming (`32a942a8`) and the KVM clock-frequency change (`0f34a5d4`) at `775bfc2af99380a842b43a3fb53466dbfd65477c`. Both live warden processes in the measured job had SHA-256 `21f14ee42c6b2a4522da859a36d0f7a3a1eb8435636d326c3baefdd1ab4bfa34`. The job kept one CPU and 2 GiB. The same Mac client drove the same Linux host, release profile, systrap backends, SDK image and five SHA-verified guest binaries as the baseline above. The command and workload options above apply to this repeat, with measurement code at `e323aafd`. Each row gives the median and full range from five new trials. [Per-trial metrics and capability results](runtime_workloads/deployed-x86_64.jsonl)
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7727.000 [6377.000–7853.000] | 8216.000 [8155.000–8349.000] | 7259.000 [6851.000–7370.000] |
+| 7-Zip decompress (MIPS) | 7207.000 [7174.000–7212.000] | 6981.000 [6973.000–6987.000] | 7085.000 [7071.000–7091.000] |
+| STREAM Copy (MB/s) | 26670.300 [24493.400–27531.800] | 29552.000 [26885.200–29728.700] | 24387.500 [23455.500–24891.900] |
+| STREAM Scale (MB/s) | 19094.200 [18479.000–19485.800] | 20646.600 [20273.900–20753.300] | 16963.200 [16610.000–17235.500] |
+| STREAM Add (MB/s) | 20030.500 [19281.400–20455.400] | 20475.600 [20118.500–20652.700] | 18307.800 [17621.200–18640.400] |
+| STREAM Triad (MB/s) | 20082.500 [19220.200–20564.500] | 20846.700 [20153.300–20883.400] | 18058.700 [17469.800–18423.900] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1280.000 [1254.902–1280.000] | 1280.000 [1230.769–1280.000] |
+| fio buffered verification read (MiB/s) | 4923.077 [4571.429–4923.077] | 955.224 [914.286–2285.714] | 3047.619 [1729.730–3047.619] |
+| fio 4 KiB random write (IOPS) | 28054.795 [27306.667–28444.444] | 13385.621 [12760.125–13698.997] | 186181.818 [186181.818–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 34133.333 [25440.994–39766.990] | 315076.923 [315076.923–315076.923] |
+| fio direct-requested sequential write (MiB/s) | 1185.185 [969.697–1185.185] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 790.123 [727.273–831.169] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7420.580 [7251.310–7465.640] | 6351.830 [6013.430–6552.660] | 2043.040 [1980.940–2087.940] |
+| POSIX warm verified read (MiB/s) | 9178.790 [9140.960–9297.290] | 4172.810 [1130.470–4899.680] | 3750.820 [3295.820–3848.140] |
+| POSIX 64 MiB warm read + verify (ms) | 6.973 [6.884–7.001] | 15.337 [13.062–56.614] | 17.063 [16.631–19.419] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 11.920 [11.731–12.130] | 12.908 [12.334–58.959] | 29.379 [17.118–56.507] |
+| POSIX fdatasync (ms) | 4.181 [3.521–4.599] | 4.010 [3.934–4.489] | 0.008 [0.008–0.013] |
+
+Every standard CPU, STREAM and verified file workload passed five times on each platform. Rvisor's five stock fio invocations again exited 134 during timer initialization. The scored fio binary used the upstream `select` helper. Only native Linux returned `EINVAL` for the misaligned direct write. After the 64 MiB file eviction hint, the observed resident page count was zero on native and 16,384 on both runsc and rvisor.
+
+Three further 64 MiB POSIX samples per platform used the same host accounting command and one-second settle interval as the baseline. In each trial the native `md0` scope charged 64.000 MiB read and 64.031 MiB written, and the runsc `md0` scope charged 0.000 MiB read and 64.031 MiB written. The rvisor job's cgroup lacked `io.stat`, and both stable warden PIDs had zero changes to their read, write and cancelled-write storage-byte counters in every trial. These guest-visible filesystem rates apply to the backings described above.
+
 ## Environment & Metadata
 
 - **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
