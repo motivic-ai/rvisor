@@ -18,7 +18,8 @@
 
 is_finished() {
   [ -s "$1" ] && tail -n 1 "$1" | python3 -c '
-import json, sys
+import json, math, sys
+need_cal = len(sys.argv) > 1 and sys.argv[1] == "calibrate"
 try:
     r = json.loads(sys.stdin.read())
 except Exception:
@@ -32,8 +33,17 @@ ok = (
     and r.get("interrupted") is False
     and r.get("error") is None
 )
+if ok and (need_cal or "calibrate" in r):
+    cal = r.get("calibrate")
+    rate = cal.get("last_held_rate_per_s") if isinstance(cal, dict) else None
+    ok = (
+        isinstance(rate, (int, float))
+        and not isinstance(rate, bool)
+        and math.isfinite(rate)
+        and rate > 0.0
+    )
 sys.exit(0 if ok else 1)
-'
+' "${2:-}"
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -127,14 +137,14 @@ if [ "$do_calibrate" -eq 1 ]; then
   cal_file=$out/calibrate.jsonl
   if [ "$dry_run" -eq 1 ]; then
     echo "DRY_RUN calibrate: python3 $here/load.py --calibrate --resolve-in-doubt --resources 10000 --calibrate-start $cal_start --calibrate-step $cal_step --calibrate-seconds $cal_seconds --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out $cal_file"
-    if is_finished "$cal_file"; then
+    if is_finished "$cal_file" calibrate; then
       cal_rate=$(read_cal_rate "$cal_file")
     else
       cal_rate=$dry_run_rate
     fi
     echo "### calibrate dry_run rate=$cal_rate/s"
   else
-    if ! is_finished "$cal_file"; then
+    if ! is_finished "$cal_file" calibrate; then
       state=$(mktemp -d "$out/state.XXXXXX")
       setsid "$bin/rvisor" local up --mode real --worker null --workers 8 --capacity 40000 --bin-dir "$bin" \
         --env-file "$state/stack.env" --api-key-file "$state/api.key" --state-dir "$state/state" \
@@ -167,7 +177,7 @@ if [ "$do_calibrate" -eq 1 ]; then
       echo "### calibrate exit=$cal_exit end $(date -u +%H:%M:%S)"
       load=
       stop
-      if [ "$cal_exit" -ne 0 ] || ! is_finished "$cal_file"; then
+      if [ "$cal_exit" -ne 0 ] || ! is_finished "$cal_file" calibrate; then
         echo "### calibrate failed (exit=$cal_exit)" >&2
         exit 1
       fi

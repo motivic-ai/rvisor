@@ -33,40 +33,13 @@ _SEED_RETRY_BASE_S = 0.2
 _DEFAULT_PAGE_LIMIT = 100
 _MAX_ERROR_SAMPLES = 5
 _MAX_ERROR_MSG_CHARS = 300
-_MAX_ERROR_OBJ_KEYS = 16
-_MAX_ERROR_SAMPLE_BYTES = 1024
 _IN_DOUBT_MAX_ATTEMPTS = 5
 _IN_DOUBT_RETRY_BASE_S = 0.05
 _METRICS_WINDOW_MS = 60_000
-_SENSITIVE_KEY_SUBSTRINGS = (
-    "header",
-    "authorization",
-    "cookie",
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "x-api-key",
-)
-_CRED_BOUNDARY = r"(?:(?<![a-zA-Z0-9_-])|(?<=\\n)|(?<=\\r)|(?<=\\t))"
-_HEADER_LINE_RE = re.compile(
-    r"(?im)^[ \t]*(?:authorization|proxy-authorization|cookie|set-cookie|x-[a-z0-9-]+|host|user-agent|accept|content-type|content-length|connection|idempotency-key)[ \t]*:.*$"
-)
-_JSON_CRED_RE = re.compile(
-    r'(?i)"([^"\\]*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password)[^"\\]*)"\s*:\s*"(?:\\.|[^"\\])*"'
-)
-_ESCAPED_JSON_CRED_RE = re.compile(
-    r'(?i)((?P<q>\\+")[^"\\]*(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password)[^"\\]*(?P=q))\s*:\s*(?P=q).*?(?P=q)'
-)
-_INLINE_CRED_HEADER_RE = re.compile(
-    rf"(?i){_CRED_BOUNDARY}(?:(?:authorization|proxy-authorization)\s*:\s*(?:[a-z0-9_-]+\s+)?[^\s,;\"'\\]+|x-api-key\s*:\s*[^\s,;\"'\\]+|(?:cookie|set-cookie)\s*:\s*[^\r\n\"'\\]+)"
-)
-_BEARER_RE = re.compile(rf"(?i){_CRED_BOUNDARY}Bearer\s+[^\s,\"';&\\]+")
-_BASIC_RE = re.compile(rf"(?i){_CRED_BOUNDARY}Basic\s+[^\s,\"';&\\]+")
-_KV_CRED_RE = re.compile(
-    rf"(?i){_CRED_BOUNDARY}([a-z0-9_-]*(?:token|api[_-]?key|secret|password))\s*=\s*(?!\[redacted\])[^\s&;,\"'\\)}}\]]+"
-)
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$", re.ASCII)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+\S+")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_REDACTED = "[redacted]"
 
 
 def _import_rvisor() -> tuple[Any, Any, Any, Any, Any, Any]:
@@ -150,148 +123,74 @@ class _CountingHTTPSConnection(_NoDelayMixin, http.client.HTTPSConnection):
     pass
 
 
-def _sanitize_text(
+def _filter_message(
     text: str,
-    *,
     api_key: str | None = None,
+    *,
     max_chars: int = _MAX_ERROR_MSG_CHARS,
 ) -> str:
     cleaned = text
     if api_key:
-        cleaned = cleaned.replace(api_key, "[redacted]")
-    cleaned = _JSON_CRED_RE.sub(r'"\1":"[redacted]"', cleaned)
-    cleaned = _ESCAPED_JSON_CRED_RE.sub(r"\1:\g<q>[redacted]\g<q>", cleaned)
-    cleaned = _HEADER_LINE_RE.sub("", cleaned)
-    cleaned = _INLINE_CRED_HEADER_RE.sub("[redacted]", cleaned)
-    cleaned = _BEARER_RE.sub("Bearer [redacted]", cleaned)
-    cleaned = _BASIC_RE.sub("Basic [redacted]", cleaned)
-    cleaned = _KV_CRED_RE.sub(r"\1=[redacted]", cleaned)
-    cleaned = " ".join(cleaned.splitlines()).strip()
+        cleaned = cleaned.replace(api_key, _REDACTED)
+    cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", cleaned)
+    cleaned = _CTRL_RE.sub(" ", cleaned)
     if len(cleaned) > max_chars:
-        return cleaned[:max_chars]
+        cut = max_chars
+        start = max(0, max_chars - len(_REDACTED) + 1)
+        idx = cleaned.find(_REDACTED, start, max_chars + len(_REDACTED) - 1)
+        if idx != -1 and idx < max_chars < idx + len(_REDACTED):
+            cut = idx
+        cleaned = cleaned[:cut]
     return cleaned
 
 
-def _sanitize_error_obj(
-    obj: Any,
-    *,
-    api_key: str | None = None,
-    depth: int = 0,
-) -> Any:
-    if obj is None or isinstance(obj, (bool, int, float)):
-        return obj
-    if isinstance(obj, str):
-        return _sanitize_text(obj, api_key=api_key)
-    if depth >= 3:
-        return _sanitize_text(str(obj), api_key=api_key)
-    if isinstance(obj, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            ks = str(k)
-            kl = ks.lower()
-            if any(sub in kl for sub in _SENSITIVE_KEY_SUBSTRINGS):
-                continue
-            if len(out) >= _MAX_ERROR_OBJ_KEYS:
-                break
-            out[_sanitize_text(ks, api_key=api_key)] = _sanitize_error_obj(
-                v, api_key=api_key, depth=depth + 1
-            )
-        return out
-    if isinstance(obj, list):
-        return [_sanitize_error_obj(v, api_key=api_key, depth=depth + 1) for v in obj[:10]]
-    return _sanitize_text(str(obj), api_key=api_key)
-
-
-def _bound_error_sample(
-    sample: dict[str, Any],
-    *,
-    api_key: str | None = None,
-) -> dict[str, Any]:
-    encoded = json.dumps(sample, separators=(",", ":")).encode("utf-8")
-    if len(encoded) <= _MAX_ERROR_SAMPLE_BYTES:
-        return sample
-    bounded = dict(sample)
-    err_val = bounded.get("error")
-    bounded["error"] = None
-    base_len = len(json.dumps(bounded, separators=(",", ":")).encode("utf-8"))
-    if err_val is not None:
-        budget = _MAX_ERROR_SAMPLE_BYTES - base_len - 8
-        if budget > 0:
-            raw_err = (
-                err_val
-                if isinstance(err_val, str)
-                else json.dumps(err_val, separators=(",", ":"))
-            )
-            bounded["error"] = _sanitize_text(raw_err, api_key=api_key, max_chars=budget)
-    while len(json.dumps(bounded, separators=(",", ":")).encode("utf-8")) > _MAX_ERROR_SAMPLE_BYTES:
-        if isinstance(bounded.get("error"), str) and bounded["error"]:
-            bounded["error"] = bounded["error"][: max(0, len(bounded["error"]) - 32)] or None
-        elif isinstance(bounded.get("message"), str) and bounded["message"]:
-            bounded["message"] = bounded["message"][: max(0, len(bounded["message"]) - 32)]
-        else:
-            break
-    return bounded
-
-
-class _Sanitizer:
-    """Shared sanitizer stripping the API key and credential patterns from all output strings."""
-
-    def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or None
-
-    def text(self, value: str, *, max_chars: int = _MAX_ERROR_MSG_CHARS) -> str:
-        return _sanitize_text(value, api_key=self.api_key, max_chars=max_chars)
-
-    def obj(self, value: Any) -> Any:
-        return _sanitize_error_obj(value, api_key=self.api_key)
-
-    def bound_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
-        return _bound_error_sample(sample, api_key=self.api_key)
-
-
-def _parse_error_body(
+def _parse_http_error(
     raw: bytes | str | None,
-    *,
-    sanitizer: _Sanitizer | None = None,
-) -> tuple[str | None, Any, str]:
-    """Extract (code, sanitized_error_obj, sanitized_message) from an HTTP error body."""
-    san = sanitizer if sanitizer is not None else _Sanitizer()
+    api_key: str | None = None,
+) -> tuple[str, str]:
+    """Extract (code, filtered_message) from a JSON HTTP error body; never emits raw body."""
     if raw is None:
-        return None, None, ""
+        return "(none)", ""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     stripped = text.strip()
-    if not stripped:
-        return None, None, ""
-    if stripped.startswith("{"):
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError:
-            return None, None, san.text(stripped)
-        if isinstance(payload, Mapping):
-            err_val = payload.get("error")
-            if isinstance(err_val, Mapping):
-                raw_code = err_val.get("code")
-                code = san.text(raw_code) if isinstance(raw_code, str) and raw_code else None
-                raw_msg = (
-                    err_val.get("message")
-                    or payload.get("message")
-                    or payload.get("detail")
-                    or ""
-                )
-                return code, san.obj(err_val), san.text(str(raw_msg))
-            if isinstance(err_val, str) and err_val:
-                raw_msg = payload.get("message") or payload.get("detail") or ""
-                clean_code = san.text(err_val)
-                return clean_code, clean_code, san.text(str(raw_msg))
-            raw_code = payload.get("code")
-            if isinstance(raw_code, str) and raw_code:
-                raw_msg = payload.get("message") or payload.get("detail") or ""
-                clean_code = san.text(raw_code)
-                err_obj = payload.get("error") if payload.get("error") is not None else clean_code
-                return clean_code, san.obj(err_obj), san.text(str(raw_msg))
-            raw_msg = payload.get("message") or payload.get("detail") or ""
-            return None, san.obj(err_val), san.text(str(raw_msg))
-    return None, None, san.text(stripped)
+    if not stripped.startswith("{"):
+        return "(none)", ""
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return "(none)", ""
+    if not isinstance(payload, Mapping):
+        return "(none)", ""
+    err_val = payload.get("error")
+    if isinstance(err_val, Mapping):
+        raw_code = err_val.get("code")
+        raw_msg = err_val.get("message")
+        if not isinstance(raw_msg, str):
+            raw_msg = payload.get("message")
+    else:
+        raw_code = err_val
+        raw_msg = payload.get("message")
+    if isinstance(raw_code, str) and _ERROR_CODE_RE.fullmatch(raw_code) and raw_code != api_key:
+        code = raw_code
+    else:
+        code = "(other)"
+    msg = _filter_message(raw_msg, api_key) if isinstance(raw_msg, str) else ""
+    return code, msg
+
+
+def _format_exc_error(
+    exc: BaseException,
+    api_error_cls: type[Exception] | None,
+    api_key: str | None = None,
+) -> str:
+    if api_error_cls is not None and isinstance(exc, api_error_cls):
+        status = getattr(exc, "status", 0)
+        code, msg = _parse_http_error(getattr(exc, "body", None), api_key)
+        return f"http_{status} {code}: {msg}" if msg else f"http_{status} {code}"
+    kind = _classify_transport_error(exc)
+    cls_name = type(exc).__name__
+    msg = _filter_message(str(exc), api_key)
+    return f"{cls_name} ({kind}): {msg}" if msg else f"{cls_name} ({kind})"
 
 
 def _classify_transport_error(exc: BaseException) -> str:
@@ -347,9 +246,9 @@ def _classify_transport_error(exc: BaseException) -> str:
 class _ErrorTracker:
     """Thread-safe error breakdown per side (viewer/churn) and per route with bounded samples."""
 
-    def __init__(self, sanitizer: _Sanitizer | None = None) -> None:
+    def __init__(self, api_key: str | None = None) -> None:
         self._lock = threading.Lock()
-        self._sanitizer = sanitizer if sanitizer is not None else _Sanitizer()
+        self._api_key = api_key or None
         self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}}
 
     def _route_bucket_locked(self, side: str, route: str) -> dict[str, Any]:
@@ -373,24 +272,20 @@ class _ErrorTracker:
         status: int,
         raw_body: bytes | str | None,
         second: int,
-    ) -> tuple[str | None, str]:
-        code, err_obj, msg = _parse_error_body(raw_body, sanitizer=self._sanitizer)
-        code_key = code if code is not None else "(none)"
-        sc_key = f"{status}:{code_key}"
+    ) -> tuple[str, str]:
+        code, msg = _parse_http_error(raw_body, self._api_key)
+        sc_key = f"{status}:{code}"
         st_key = str(status)
-        sample = self._sanitizer.bound_sample(
-            {
-                "second": second,
-                "status": status,
-                "code": code,
-                "error": err_obj,
-                "message": msg,
-            }
-        )
+        sample = {
+            "second": second,
+            "status": status,
+            "code": code,
+            "message": msg,
+        }
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_status"][st_key] = b["by_status"].get(st_key, 0) + 1
-            b["by_code"][code_key] = b["by_code"].get(code_key, 0) + 1
+            b["by_code"][code] = b["by_code"].get(code, 0) + 1
             b["by_status_code"][sc_key] = b["by_status_code"].get(sc_key, 0) + 1
             samples = b["samples"].setdefault(sc_key, [])
             if len(samples) < _MAX_ERROR_SAMPLES:
@@ -402,27 +297,25 @@ class _ErrorTracker:
         side: str,
         route: str,
         kind: str,
+        exc_type: str,
         raw_message: str,
         second: int,
-    ) -> None:
+    ) -> str:
         t_key = f"transport:{kind}"
-        msg = self._sanitizer.text(raw_message)
-        sample = self._sanitizer.bound_sample(
-            {
-                "second": second,
-                "status": 0,
-                "code": None,
-                "transport": kind,
-                "error": None,
-                "message": msg,
-            }
-        )
+        msg = _filter_message(raw_message, self._api_key)
+        sample = {
+            "second": second,
+            "kind": kind,
+            "exception": exc_type,
+            "message": msg,
+        }
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_transport"][kind] = b["by_transport"].get(kind, 0) + 1
             samples = b["samples"].setdefault(t_key, [])
             if len(samples) < _MAX_ERROR_SAMPLES:
                 samples.append(sample)
+        return msg
 
     def record_client_error(
         self,
@@ -433,19 +326,16 @@ class _ErrorTracker:
         raw_message: str,
         second: int,
     ) -> None:
-        clean_code = self._sanitizer.text(code)
+        clean_code = code if _ERROR_CODE_RE.fullmatch(code) else "(other)"
         sc_key = f"{status}:{clean_code}"
         st_key = str(status)
-        msg = self._sanitizer.text(raw_message)
-        sample = self._sanitizer.bound_sample(
-            {
-                "second": second,
-                "status": status,
-                "code": clean_code,
-                "error": clean_code,
-                "message": msg,
-            }
-        )
+        msg = _filter_message(raw_message, self._api_key)
+        sample = {
+            "second": second,
+            "status": status,
+            "code": clean_code,
+            "message": msg,
+        }
         with self._lock:
             b = self._route_bucket_locked(side, route)
             b["by_status"][st_key] = b["by_status"].get(st_key, 0) + 1
@@ -509,7 +399,7 @@ class _ViewerClient:
         parsed = urllib.parse.urlsplit(base_url.strip())
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"unsupported HTTP API URL: {base_url!r}")
+            raise ValueError(f"unsupported HTTP API URL scheme {scheme!r}")
         self._scheme = scheme
         self._host = parsed.hostname
         self._port = parsed.port or (443 if scheme == "https" else 80)
@@ -546,7 +436,9 @@ class _ViewerClient:
                 pass
             self._conn = None
 
-    def get(self, path: str) -> tuple[int, bytes, int, float, float, str | None, str | None]:
+    def get(
+        self, path: str
+    ) -> tuple[int, bytes, int, float, float, tuple[str, str, str] | None]:
         full_path = f"{self._base_path}{path}"
         conn = self._ensure_conn()
         send_s = time.monotonic()
@@ -558,7 +450,7 @@ class _ViewerClient:
             wire_bytes = getattr(resp, "wire_bytes", len(body))
             if resp.will_close:
                 self.close()
-            return resp.status, body, wire_bytes, send_s, done_s, None, None
+            return resp.status, body, wire_bytes, send_s, done_s, None
         except Exception as exc:
             done_s = time.monotonic()
             self.close()
@@ -568,8 +460,7 @@ class _ViewerClient:
                 0,
                 send_s,
                 done_s,
-                f"{type(exc).__name__}: {exc}",
-                _classify_transport_error(exc),
+                (_classify_transport_error(exc), type(exc).__name__, str(exc)),
             )
 
 
@@ -1064,7 +955,7 @@ def _extract_job_from_create_body(body: bytes) -> tuple[str, bool]:
         k, sep, v = line.partition("=")
         if sep and k.strip() == "job_id" and v.strip():
             return v.strip(), False
-    raise RuntimeError(f"create response missing job_id: {text[:120]!r}")
+    raise RuntimeError("create response missing job_id")
 
 
 def _resolve_in_doubt_raw(
@@ -1132,16 +1023,11 @@ def _resolve_in_doubt_raw(
 def _in_doubt_reason_for_exc(
     exc: Exception,
     api_error_cls: type[Exception],
-    *,
-    sanitizer: _Sanitizer | None = None,
+    api_key: str | None = None,
 ) -> str:
-    san = sanitizer if sanitizer is not None else _Sanitizer()
     if isinstance(exc, api_error_cls):
-        code, _err_obj, _msg = _parse_error_body(getattr(exc, "body", None), sanitizer=san)
-        if code is None and isinstance(getattr(exc, "code", None), str) and exc.code:
-            code = san.text(exc.code)
-        status = getattr(exc, "status", 0)
-        return f"http_{status}:{code}" if code else f"http_{status}"
+        code, _msg = _parse_http_error(getattr(exc, "body", None), api_key)
+        return f"http_{getattr(exc, 'status', 0)}:{code}"
     return f"transport:{_classify_transport_error(exc)}"
 
 
@@ -1151,16 +1037,21 @@ def _make_request_record(
     route: str,
     path: str,
     intended_t: float,
-    res: tuple[int, bytes, int, float, float, str | None, str | None],
+    res: tuple[int, bytes, int, float, float, tuple[str, str, str] | None],
     *,
     primary: bool = False,
     error_code: str | None = None,
     page: int | None = None,
-    sanitizer: _Sanitizer | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
-    san = sanitizer if sanitizer is not None else _Sanitizer()
-    status, _body, wire_bytes, send_s, done_s, error, transport_kind = res
-    err = san.text(error) if error is not None else (None if 200 <= status < 300 else f"http_{status}")
+    status, _body, wire_bytes, send_s, done_s, err_info = res
+    transport_kind: str | None = None
+    if err_info is not None:
+        transport_kind, exc_type, raw_msg = err_info
+        msg = _filter_message(raw_msg, api_key)
+        err: str | None = f"{exc_type}: {msg}" if msg else exc_type
+    else:
+        err = None if 200 <= status < 300 else f"http_{status}"
     rec: dict[str, Any] = {
         "type": "request",
         "viewer": viewer,
@@ -1175,7 +1066,7 @@ def _make_request_record(
         "error": err,
     }
     if error_code is not None:
-        rec["error_code"] = san.text(error_code)
+        rec["error_code"] = error_code
     if transport_kind is not None:
         rec["transport_error_kind"] = transport_kind
     if page is not None:
@@ -1281,10 +1172,12 @@ def run_load(
         _import_rvisor()
     )
     resolved_url = resolve_api_url(api_url)
-    if urllib.parse.urlsplit(resolved_url).scheme.lower() not in ("http", "https"):
-        raise ValueError(f"dashboard load requires an http(s) API URL, got {resolved_url!r}")
+    parsed_url = urllib.parse.urlsplit(resolved_url)
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+        raise ValueError(
+            f"dashboard load requires an http(s) API URL, got scheme {parsed_url.scheme!r}"
+        )
     resolved_key = resolve_api_key(api_key)
-    sanitizer = _Sanitizer(resolved_key)
 
     client = Client(
         url=resolved_url,
@@ -1295,7 +1188,7 @@ def run_load(
     )
     writer = _JsonlWriter(config.out)
     tracker = LifecycleTracker()
-    error_tracker = _ErrorTracker(sanitizer)
+    error_tracker = _ErrorTracker(resolved_key)
     paged_anomalies = _PagedAnomalyTracker()
     stop_event = _StopEvent()
     master_rng = random.Random(config.seed)
@@ -1386,15 +1279,16 @@ def run_load(
 
     def _record_viewer_res(
         route: str,
-        res: tuple[int, bytes, int, float, float, str | None, str | None],
+        res: tuple[int, bytes, int, float, float, tuple[str, str, str] | None],
     ) -> str | None:
-        status, body, _wire_bytes, _send_s, done_s, err_str, transport_kind = res
+        status, body, _wire_bytes, _send_s, done_s, err_info = res
         _note_status(status)
         with viewer_events_lock:
             viewer_events.append((done_s, done_s - _send_s))
-        if transport_kind is not None:
+        if err_info is not None:
+            transport_kind, exc_type, raw_msg = err_info
             error_tracker.record_transport_error(
-                "viewer", route, transport_kind, err_str or transport_kind, _run_second(done_s)
+                "viewer", route, transport_kind, exc_type, raw_msg, _run_second(done_s)
             )
             return None
         if not (200 <= status < 300):
@@ -1423,7 +1317,7 @@ def run_load(
                 if isinstance(exc, ApiError):
                     _note_status(exc.status)
                 tracker.update_in_doubt_reason(
-                    req_id, _in_doubt_reason_for_exc(exc, ApiError, sanitizer=sanitizer)
+                    req_id, _in_doubt_reason_for_exc(exc, ApiError, resolved_key)
                 )
                 if attempt == 0 and _is_definitive_create_rejection(exc, ApiError):
                     tracker.clear_in_doubt(req_id)
@@ -1555,13 +1449,13 @@ def run_load(
                     tuple[
                         int,
                         str,
-                        tuple[int, bytes, int, float, float, str | None, str | None],
+                        tuple[int, bytes, int, float, float, tuple[str, str, str] | None],
                         list[Mapping[str, Any]] | None,
                         str | None,
                         str | None,
                     ]
                 ] = []
-                l_res: tuple[int, bytes, int, float, float, str | None, str | None] | None = None
+                l_res: tuple[int, bytes, int, float, float, tuple[str, str, str] | None] | None = None
 
                 if config.list_mode == "full":
                     l_res = vclient.get("/v1/frontend/sandboxes")
@@ -1579,13 +1473,13 @@ def run_load(
                                 f"&cursor={urllib.parse.quote(next_cur, safe='')}"
                             )
                         p_res = vclient.get(ppath)
-                        p_status, p_body, _p_bytes, _p_send, _p_done, p_err, _p_tk = p_res
+                        p_status, p_body, _p_bytes, _p_send, _p_done, p_err = p_res
 
                         parsed_items: list[Mapping[str, Any]] | None = None
                         parsed_next: str | None = None
                         parse_err: str | None = None
 
-                        need_eager_parse = config.pages_per_poll > 1
+                        need_eager_parse = (page_idx + 1) < config.pages_per_poll
                         if need_eager_parse and p_status == 200 and p_err is None:
                             try:
                                 payload = json.loads(p_body.decode("utf-8"))
@@ -1597,7 +1491,7 @@ def run_load(
                                 else:
                                     parse_err = "missing sandboxes list"
                             except Exception as exc:
-                                parse_err = sanitizer.text(f"decode_error: {exc}")
+                                parse_err = f"decode_error ({type(exc).__name__}): {_filter_message(str(exc), resolved_key)}"
 
                         paged_results.append(
                             (page_idx, ppath, p_res, parsed_items, parsed_next, parse_err)
@@ -1622,7 +1516,7 @@ def run_load(
                                 intended_t,
                                 w_res,
                                 error_code=w_err_code,
-                                sanitizer=sanitizer,
+                                api_key=resolved_key,
                             )
                         )
                         if w_res[0] == 403:
@@ -1661,7 +1555,7 @@ def run_load(
                             intended_t,
                             d_res,
                             error_code=d_err_code,
-                            sanitizer=sanitizer,
+                            api_key=resolved_key,
                         )
                     )
 
@@ -1690,7 +1584,7 @@ def run_load(
                             intended_t,
                             m_res,
                             error_code=m_err_code,
-                            sanitizer=sanitizer,
+                            api_key=resolved_key,
                         )
                     )
                     if 200 <= m_res[0] < 300:
@@ -1722,7 +1616,7 @@ def run_load(
                 if config.list_mode == "full":
                     assert l_res is not None
                     l_err_code = _record_viewer_res("sandboxes_list", l_res)
-                    l_status, l_body, _l_bytes, l_send, l_done, l_err, _l_tk = l_res
+                    l_status, l_body, _l_bytes, l_send, l_done, l_err = l_res
                     list_rec = _make_request_record(
                         viewer_idx,
                         poll_idx,
@@ -1732,7 +1626,7 @@ def run_load(
                         l_res,
                         primary=True,
                         error_code=l_err_code,
-                        sanitizer=sanitizer,
+                        api_key=resolved_key,
                     )
                     list_rec["checked"] = False
                     if want_check and l_status == 200 and l_err is None:
@@ -1771,7 +1665,7 @@ def run_load(
                                     _run_second(l_done),
                                 )
                         except Exception as exc:
-                            clean_dec = sanitizer.text(f"decode_error: {exc}")
+                            clean_dec = f"decode_error ({type(exc).__name__}): {_filter_message(str(exc), resolved_key)}"
                             list_rec["error"] = clean_dec
                             error_tracker.record_client_error(
                                 "viewer",
@@ -1788,13 +1682,13 @@ def run_load(
                     all_ok = True
                     for page_idx, ppath, p_res, p_items, p_next, p_parse_err in paged_results:
                         p_err_code = _record_viewer_res("sandboxes_list", p_res)
-                        p_status, p_body, _p_bytes, p_send, p_done, p_err, _p_tk = p_res
+                        p_status, p_body, _p_bytes, p_send, p_done, p_err = p_res
                         is_cursor_refused = p_err is None and (
                             p_err_code in ("invalid_cursor", "cursor_unavailable")
                             or (page_idx > 0 and p_status in (400, 410))
                         )
                         if is_cursor_refused:
-                            _c, _eo, ref_msg = _parse_error_body(p_body, sanitizer=sanitizer)
+                            ref_code, ref_msg = _parse_http_error(p_body, resolved_key)
                             paged_anomalies.record(
                                 "cursor_refused",
                                 {
@@ -1803,7 +1697,7 @@ def run_load(
                                     "page": page_idx,
                                     "second": _run_second(p_done),
                                     "status": p_status,
-                                    "code": p_err_code,
+                                    "code": ref_code,
                                     "message": ref_msg,
                                 },
                             )
@@ -1831,7 +1725,7 @@ def run_load(
                             primary=(page_idx == 0),
                             error_code=p_err_code,
                             page=page_idx,
-                            sanitizer=sanitizer,
+                            api_key=resolved_key,
                         )
                         prec["checked"] = False
                         if p_status == 200 and p_err is None:
@@ -1846,7 +1740,7 @@ def run_load(
                                     else:
                                         p_parse_err = "missing sandboxes list"
                                 except Exception as exc:
-                                    p_parse_err = sanitizer.text(f"decode_error: {exc}")
+                                    p_parse_err = f"decode_error ({type(exc).__name__}): {_filter_message(str(exc), resolved_key)}"
                             if p_parse_err is not None:
                                 prec["error"] = p_parse_err
                                 all_ok = False
@@ -1999,7 +1893,7 @@ def run_load(
                     if _is_definitive_create_rejection(exc, ApiError):
                         tracker.clear_in_doubt(req_id)
                     else:
-                        why = _in_doubt_reason_for_exc(exc, ApiError, sanitizer=sanitizer)
+                        why = _in_doubt_reason_for_exc(exc, ApiError, resolved_key)
                         tracker.update_in_doubt_reason(req_id, why)
                         with in_doubt_stats_lock:
                             in_doubt_total += 1
@@ -2016,16 +1910,22 @@ def run_load(
                 _note_status(exc.status)
                 err_status = exc.status
                 raw_body = getattr(exc, "body", None)
-                err_code, _m = error_tracker.record_http_error(
+                err_code, clean_msg = error_tracker.record_http_error(
                     "churn", actual_op, exc.status, raw_body, sec
+                )
+                err_msg = (
+                    f"http_{exc.status} {err_code}: {clean_msg}"
+                    if clean_msg
+                    else f"http_{exc.status} {err_code}"
                 )
             else:
                 err_status = 0
                 err_transport = _classify_transport_error(exc)
-                error_tracker.record_transport_error(
-                    "churn", actual_op, err_transport, f"{type(exc).__name__}: {exc}", sec
+                exc_name = type(exc).__name__
+                clean_msg = error_tracker.record_transport_error(
+                    "churn", actual_op, err_transport, exc_name, str(exc), sec
                 )
-            err_msg = sanitizer.text(f"{type(exc).__name__}: {exc}")
+                err_msg = f"{exc_name}: {clean_msg}" if clean_msg else exc_name
         assert done_s is not None
         with churn_stats_lock:
             churn_attempted += 1
@@ -2360,7 +2260,7 @@ def run_load(
     except BaseException as exc:
         if isinstance(exc, KeyboardInterrupt) and interrupted_signal is None:
             interrupted_signal = int(signal.SIGINT)
-        run_error = sanitizer.text(f"{type(exc).__name__}: {exc}")
+        run_error = _format_exc_error(exc, ApiError, resolved_key)
         raise
     finally:
         try:
@@ -2379,7 +2279,7 @@ def run_load(
                     resolver_thread.join()
         except BaseException as exc:
             if run_error is None:
-                run_error = sanitizer.text(f"{type(exc).__name__}: {exc}")
+                run_error = _format_exc_error(exc, ApiError, resolved_key)
             raise
         finally:
             try:
@@ -2654,7 +2554,17 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"dashboard_load error: {exc}", file=sys.stderr)
+        api_error_cls: type[Exception] | None = None
+        resolved_key: str | None = None
+        try:
+            _c, _g, _u, resolve_api_key, api_error_cls, _t = _import_rvisor()
+            resolved_key = resolve_api_key(None)
+        except Exception:
+            pass
+        print(
+            f"dashboard_load error: {_format_exc_error(exc, api_error_cls, resolved_key)}",
+            file=sys.stderr,
+        )
         return 1
     if args.calibrate:
         print(format_calibrate_summary(complete))

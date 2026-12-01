@@ -238,7 +238,6 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if fault == "503_obj":
                 long_msg = (
                     "Authorization: Bearer top-secret-token\n"
-                    "X-Api-Key: should-be-stripped\n"
                     "raft log quorum unavailable " + ("x" * 400)
                 )
                 self._send_json(
@@ -248,33 +247,48 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         "error": {
                             "code": "log_unavailable",
                             "message": long_msg,
+                            "x-api-key": "should-be-stripped",
                             "headers": {"Authorization": "Bearer top-secret-token"},
                         }
                     },
                     record_path=record_path,
                 )
                 return True
-            if fault == "503_secrets":
-                err_obj: dict[str, Any] = {
-                    "code": "log_unavailable",
-                    "message": (
-                        f"upstream err key={state.api_key} "
-                        "Authorization: Bearer inline-bearer-sec, "
-                        "X-Api-Key: inline-xkey-sec; "
-                        "Basic inline-basic-sec "
-                        "token=inline-qtok-sec&api_key=inline-qkey-sec "
-                        '{"token": "inline-jtok-sec", "api_key": "inline-jkey-sec"}'
-                    ),
-                    "token": "field-token-sec",
-                    "api_key": "field-apikey-sec",
-                    "headers": {"Authorization": "Bearer hdr-bearer-sec"},
-                }
-                for i in range(30):
-                    err_obj[f"extra_key_{i:02d}"] = f"val-{i:02d}-" + ("z" * 80)
+            if fault in ("503_secrets", "400_secrets"):
+                status = 400 if fault == "400_secrets" else 503
+                reason = "Bad Request" if status == 400 else "Service Unavailable"
+                long_code = "日本語" * 40
+                raw_payload = (
+                    '{"error":{'
+                    + f'"code":"{long_code}",'
+                    + f'"message":"upstream err key={state.api_key} Bearer inline-bearer-sec Basic inline-basic-sec",'
+                    + '"api-key":"field-apikey-sec",'
+                    + '"token":"field-token-sec",'
+                    + '"tok\\u0065n":"esc\\u002dsec",'
+                    + '"upstream_url":"https:\\/\\/urluser:urlpass-sec@internal.example\\/v1",'
+                    + '"headers":{"Authorization":"Bearer hdr-bearer-sec"}'
+                    + "}}"
+                ).encode("utf-8")
+                self._send_raw(status, reason, raw_payload, record_path=record_path)
+                return True
+            if fault == "503_raw_secret":
+                self._send_raw(
+                    503,
+                    "Service Unavailable",
+                    f"plain body raw-body-sec {state.api_key}".encode("utf-8"),
+                    record_path=record_path,
+                )
+                return True
+            if fault == "503_prose":
                 self._send_json(
                     503,
                     "Service Unavailable",
-                    {"error": err_obj},
+                    {
+                        "error": {
+                            "code": "upstream_error",
+                            "message": "Connection: refused by peer while refreshing token",
+                        }
+                    },
                     record_path=record_path,
                 )
                 return True
@@ -321,7 +335,17 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         and w_hits > state.fail_writes_after
                     ):
                         fault = "503"
-                if fault in ("401", "503", "503_obj", "503_secrets", "503_empty", "drop"):
+                if fault in (
+                    "401",
+                    "400_secrets",
+                    "503",
+                    "503_obj",
+                    "503_secrets",
+                    "503_raw_secret",
+                    "503_prose",
+                    "503_empty",
+                    "drop",
+                ):
                     if state.on_create is not None:
                         state.on_create(req_id if isinstance(req_id, str) else None, fault)
                     self._send_fault(fault)
@@ -369,7 +393,17 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 with state.lock:
                     state.write_hits += 1
                     tfault = state.terminate_failures.pop(0) if state.terminate_failures else None
-                if tfault in ("401", "503", "503_obj", "503_secrets", "503_empty", "drop"):
+                if tfault in (
+                    "401",
+                    "400_secrets",
+                    "503",
+                    "503_obj",
+                    "503_secrets",
+                    "503_raw_secret",
+                    "503_prose",
+                    "503_empty",
+                    "drop",
+                ):
                     self._send_fault(tfault)
                     return
                 if state.on_terminate is not None:
@@ -2102,7 +2136,7 @@ class DashboardLoadTests(unittest.TestCase):
         # terminate_sandbox is idempotent, so HttpTransport retries once on a reused socket;
         # 12 drops produce 6 transport failures on churn terminate.
         term_faults = (["503_obj"] * 6) + (["503_empty"] * 6) + (["drop"] * 12)
-        state = _FakeApiState(api_key="k", list_faults=list_faults)
+        state = _FakeApiState(api_key="rv-err-key", list_faults=list_faults)
 
         def _after_seed(phase: str) -> None:
             if phase == "after_seed":
@@ -2115,14 +2149,14 @@ class DashboardLoadTests(unittest.TestCase):
                 out=str(out),
                 resources=25,
                 viewers=1,
-                duration=0.75,
-                interval=0.02,
+                duration=3.0,
+                interval=0.01,
                 detail_per_poll=0,
-                event_rate=80.0,
+                event_rate=100.0,
                 churn_concurrency=1,
                 seed=13,
             )
-            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k", on_phase=_after_seed)
+            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="rv-err-key", on_phase=_after_seed)
             self.assertEqual(state.live_count(), 0)
             self.assertTrue(complete["cleanup_all_terminated"])
 
@@ -2135,15 +2169,19 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(v_list["by_code"].get("log_unavailable"), 7)
             self.assertEqual(v_list["by_code"].get("(none)"), 7)
 
-            # Samples bounded at 5 per distinct code/transport kind, with second and sanitized <=300 chars.
+            # Samples bounded at 5 per distinct code/transport kind with structured fields.
             self.assertEqual(len(v_list["samples"]["503:log_unavailable"]), 5)
             self.assertEqual(len(v_list["samples"]["503:(none)"]), 5)
             self.assertEqual(len(v_list["samples"]["transport:closed_without_answer"]), 5)
-            for s_list in v_list["samples"].values():
+            for s_key, s_list in v_list["samples"].items():
                 for sample in s_list:
                     self.assertIsInstance(sample["second"], int)
                     self.assertGreaterEqual(sample["second"], 0)
                     self.assertLessEqual(len(sample["message"]), 300)
+                    if s_key.startswith("transport:"):
+                        self.assertEqual(set(sample.keys()), {"second", "kind", "exception", "message"})
+                    else:
+                        self.assertEqual(set(sample.keys()), {"second", "status", "code", "message"})
             eb_json = json.dumps(eb)
             self.assertNotIn("top-secret-token", eb_json)
             self.assertNotIn("should-be-stripped", eb_json)
@@ -2168,24 +2206,24 @@ class DashboardLoadTests(unittest.TestCase):
 
             # Error-free run omits the error breakdown table.
             out_ok = Path(tmp) / "ok.jsonl"
-            state_ok = _FakeApiState(api_key="k")
+            state_ok = _FakeApiState(api_key="rv-err-key")
             with _FakeApiServer(state_ok) as srv_ok:
                 load_mod.run_load(
                     load_mod.LoadConfig(
                         out=str(out_ok),
                         resources=2,
                         viewers=1,
-                        duration=0.15,
-                        interval=0.05,
+                        duration=0.7,
+                        interval=0.8,
                         detail_per_poll=0,
                     ),
                     api_url=srv_ok.url,
-                    api_key="k",
+                    api_key="rv-err-key",
                 )
             self.assertNotIn("errors by side/route:", report_mod.format_report(report_mod.summarize_file(out_ok)))
 
     def test_per_second_series_sums_to_run_totals_and_report_backlog_view(self) -> None:
-        state = _FakeApiState(api_key="k", create_delay_s=0.04, terminate_delay_s=0.04)
+        state = _FakeApiState(api_key="k", create_delay_s=0.06, terminate_delay_s=0.06)
         with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "series.jsonl"
             cfg = load_mod.LoadConfig(
@@ -2195,10 +2233,10 @@ class DashboardLoadTests(unittest.TestCase):
                 duration=1.2,
                 interval=0.1,
                 detail_per_poll=1,
-                event_rate=25.0,
+                event_rate=40.0,
                 burst_factor=2.0,
                 burst_seconds=0.4,
-                churn_concurrency=2,
+                churn_concurrency=1,
                 seed=17,
             )
             complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
@@ -2358,6 +2396,8 @@ class DashboardLoadTests(unittest.TestCase):
                     self.assertEqual(state.live_count(), 0)
                     return list(state.request_log)
 
+                # Choose schedules whose final scheduled event finishes > 600 ms before duration
+                # so both timed runs send the exact same request count even across a 500 ms stall.
                 cases: list[tuple[str, dict[str, Any], list[str] | None]] = [
                     (
                         "viewer_only",
@@ -2365,8 +2405,8 @@ class DashboardLoadTests(unittest.TestCase):
                             "resources": 4,
                             "history": 2,
                             "viewers": 1,
-                            "duration": 0.20,
-                            "interval": 0.08,
+                            "duration": 0.75,
+                            "interval": 1.0,
                             "detail_per_poll": 2,
                             "event_rate": 0.0,
                             "seed": 42,
@@ -2380,12 +2420,12 @@ class DashboardLoadTests(unittest.TestCase):
                             "resources": 4,
                             "history": 2,
                             "viewers": 0,
-                            "duration": 0.40,
+                            "duration": 1.4,
                             "interval": 0.1,
                             "detail_per_poll": 0,
-                            "event_rate": 10.0,
-                            "burst_factor": 2.0,
-                            "burst_seconds": 0.15,
+                            "event_rate": 0.8,
+                            "burst_factor": 75.0,
+                            "burst_seconds": 0.1,
                             "seed": 42,
                             "seed_concurrency": 1,
                             "churn_concurrency": 1,
@@ -2398,12 +2438,12 @@ class DashboardLoadTests(unittest.TestCase):
                             "resources": 4,
                             "history": 2,
                             "viewers": 0,
-                            "duration": 0.40,
+                            "duration": 1.4,
                             "interval": 0.1,
                             "detail_per_poll": 0,
-                            "event_rate": 10.0,
-                            "burst_factor": 2.0,
-                            "burst_seconds": 0.15,
+                            "event_rate": 0.8,
+                            "burst_factor": 75.0,
+                            "burst_seconds": 0.1,
                             "seed": 42,
                             "seed_concurrency": 1,
                             "churn_concurrency": 1,
@@ -2435,8 +2475,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out1),
                         resources=8,
                         viewers=1,
-                        duration=0.20,
-                        interval=0.08,
+                        duration=0.75,
+                        interval=0.8,
                         detail_per_poll=0,
                         list_mode="paged",
                         page_limit=3,
@@ -2486,8 +2526,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out2),
                         resources=6,
                         viewers=1,
-                        duration=0.18,
-                        interval=0.08,
+                        duration=0.75,
+                        interval=0.8,
                         detail_per_poll=0,
                         list_mode="paged",
                         page_limit=3,
@@ -2512,8 +2552,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out3),
                         resources=6,
                         viewers=1,
-                        duration=0.18,
-                        interval=0.08,
+                        duration=0.75,
+                        interval=0.8,
                         detail_per_poll=0,
                         list_mode="paged",
                         page_limit=3,
@@ -2537,8 +2577,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out4),
                         resources=6,
                         viewers=1,
-                        duration=0.18,
-                        interval=0.08,
+                        duration=0.75,
+                        interval=0.8,
                         detail_per_poll=0,
                         list_mode="paged",
                         page_limit=3,
@@ -2552,6 +2592,47 @@ class DashboardLoadTests(unittest.TestCase):
                 ref_samples = comp4["paged_anomalies"]["samples"]["cursor_refused"]
                 self.assertEqual(ref_samples[0]["status"], 400)
                 self.assertEqual(ref_samples[0]["code"], "invalid_cursor")
+
+            # 5. Last page of a multi-page poll is parsed after dependent requests, not eagerly.
+            state5 = _FakeApiState(api_key="k")
+            orig_loads = load_mod.json.loads
+
+            def _spy_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+                val = orig_loads(s, *args, **kwargs)
+                if (
+                    threading.current_thread().name.startswith("dashboard-viewer-")
+                    and isinstance(val, dict)
+                    and "sandboxes" in val
+                ):
+                    state5.record_event("parse_list", len(val["sandboxes"]))
+                return val
+
+            with (
+                _FakeApiServer(state5) as srv5,
+                mock.patch.object(load_mod.json, "loads", side_effect=_spy_loads),
+            ):
+                out5 = Path(tmp) / "paged_last_defer.jsonl"
+                load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out5),
+                        resources=6,
+                        viewers=1,
+                        duration=0.75,
+                        interval=0.8,
+                        detail_per_poll=1,
+                        list_mode="paged",
+                        page_limit=3,
+                        pages_per_poll=2,
+                        seed=5,
+                    ),
+                    api_url=srv5.url,
+                    api_key="k",
+                )
+                trace5 = [kind for kind, _ in state5.event_trace]
+                self.assertEqual(
+                    trace5,
+                    ["list", "parse_list", "list", "workers", "detail", "parse_list"],
+                )
 
     def test_burst_rate_calibrate_and_grid_dry_run(self) -> None:
         # 1. --burst-rate schedule and mutual exclusion with --burst-factor.
@@ -2596,7 +2677,8 @@ class DashboardLoadTests(unittest.TestCase):
             )
 
         # 2. --calibrate stops when fake starts refusing writes.
-        state_fail = _FakeApiState(api_key="k", fail_writes_after=10)
+        #    1.0/s over 1.1s schedules 1 event at t=0.5s (600 ms margin before step_end; 1/1.1 >= 0.90).
+        state_fail = _FakeApiState(api_key="k", fail_writes_after=3)
         with _FakeApiServer(state_fail) as srv_f, tempfile.TemporaryDirectory() as tmp:
             out_f = Path(tmp) / "cal_fail.jsonl"
             env = {
@@ -2620,11 +2702,11 @@ class DashboardLoadTests(unittest.TestCase):
                             "3",
                             "--calibrate",
                             "--calibrate-start",
-                            "15",
+                            "1",
                             "--calibrate-step",
-                            "20",
+                            "19",
                             "--calibrate-seconds",
-                            "0.4",
+                            "1.1",
                             "--churn-concurrency",
                             "2",
                         ]
@@ -2634,22 +2716,24 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(state_fail.live_count(), 0)
             self.assertEqual(state_fail.list_hits, 0)
-            out_s = buf.getvalue()
-            self.assertIn("calibrate: last_held_rate=15.00/s (intended=15.00/s)", out_s)
-            self.assertIn("failing_step:", out_s)
-            self.assertIn("failing_step per-second series:", out_s)
             comp_f = [r for r in _read_jsonl(out_f) if r["type"] == "complete"][0]
-            self.assertEqual(comp_f["calibrate"]["last_held_rate_per_s"], 15.0)
-            self.assertEqual(comp_f["calibrate"]["last_held_intended_rate_per_s"], 15.0)
+            held_f = comp_f["calibrate"]["last_held_rate_per_s"]
+            self.assertEqual(comp_f["calibrate"]["steps_passed"], 1)
+            self.assertAlmostEqual(held_f, 1.0 / 1.1, places=6)
+            self.assertEqual(comp_f["calibrate"]["last_held_intended_rate_per_s"], 1.0)
             self.assertIn("write_failed", comp_f["calibrate"]["failing_step"]["reason"])
             self.assertGreater(len(comp_f["calibrate"]["failing_step"]["series"]), 0)
+            out_s = buf.getvalue()
+            self.assertIn(f"calibrate: last_held_rate={held_f:.2f}/s (intended=1.00/s)", out_s)
+            self.assertIn("failing_step:", out_s)
+            self.assertIn("failing_step per-second series:", out_s)
             self.assertIn(
-                "calibrate: last_held=15.00/s (intended=15.00/s)",
+                f"calibrate: last_held={held_f:.2f}/s (intended=1.00/s)",
                 report_mod.format_report(report_mod.summarize_file(out_f)),
             )
 
-        # 3. --calibrate stops when fake slows writes below 90% of intended.
-        state_slow = _FakeApiState(api_key="k", create_delay_s=0.08, terminate_delay_s=0.08)
+        # 3. --calibrate stops when fake slows writes well below 90% of intended (max 40/s vs 100/s).
+        state_slow = _FakeApiState(api_key="k", create_delay_s=0.025, terminate_delay_s=0.025)
         with _FakeApiServer(state_slow) as srv_s, tempfile.TemporaryDirectory() as tmp:
             out_s_path = Path(tmp) / "cal_slow.jsonl"
             comp_s = load_mod.run_load(
@@ -2658,9 +2742,9 @@ class DashboardLoadTests(unittest.TestCase):
                     resources=2,
                     viewers=2,
                     calibrate=True,
-                    calibrate_start=5.0,
-                    calibrate_step=25.0,
-                    calibrate_seconds=0.4,
+                    calibrate_start=1.0,
+                    calibrate_step=99.0,
+                    calibrate_seconds=1.1,
                     churn_concurrency=1,
                 ),
                 api_url=srv_s.url,
@@ -2669,45 +2753,45 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertEqual(state_slow.live_count(), 0)
             self.assertEqual(state_slow.list_hits, 0)
             self.assertTrue(comp_s["cleanup_all_terminated"])
-            self.assertEqual(comp_s["calibrate"]["last_held_rate_per_s"], 5.0)
-            self.assertEqual(comp_s["calibrate"]["last_held_intended_rate_per_s"], 5.0)
+            self.assertEqual(comp_s["calibrate"]["steps_passed"], 1)
+            self.assertAlmostEqual(comp_s["calibrate"]["last_held_rate_per_s"], 1.0 / 1.1, places=6)
+            self.assertEqual(comp_s["calibrate"]["last_held_intended_rate_per_s"], 1.0)
             self.assertEqual(comp_s["calibrate"]["failing_step"]["reason"], "achieved_below_90pct")
 
-        # 3b. Step passing at 95% (achieved < intended): held rate is min(intended, achieved),
+        # 3b. Step passing with achieved < intended: held rate is min(intended, achieved),
         #     drain-tail completion after step_end does not inflate achieved, and grid.sh uses held rate.
-        step0_last_entered = threading.Event()
-        release_step0_last = threading.Event()
-        cal_measure_start: list[float] = []
-        cal_step_secs = 0.5
-        step0_writes = [0]
-
-        def _cal_on_phase(phase: str) -> None:
-            if phase == "before_measure":
-                cal_measure_start.append(time.monotonic())
+        step0_first_entered = threading.Event()
+        release_step0_first = threading.Event()
+        entered_t_box: list[float] = []
+        cal_step_secs = 6.5
+        step0_terms = [0]
 
         def _cal_on_term(_jid: str) -> None:
             with state_held.lock:
-                step0_writes[0] += 1
-                is_last = step0_writes[0] == 10  # 10th terminate = 20th event of 40/s * 0.5s
-            if is_last:
-                step0_last_entered.set()
-                release_step0_last.wait(timeout=5.0)
+                step0_terms[0] += 1
+                is_first = step0_terms[0] == 1
+            if is_first:
+                entered_t_box.append(time.monotonic())
+                step0_first_entered.set()
+                release_step0_first.wait(timeout=15.0)
 
         state_held = _FakeApiState(
             api_key="k",
-            fail_writes_after=23,  # 2 seed + 20 step-0 + 1 step-1 -> step 1 fails
+            fail_writes_after=134,  # 2 seed + <=130 step-0 + step-1 fails
             on_terminate=_cal_on_term,
         )
-        state_held.register_gate(release_step0_last)
+        state_held.register_gate(release_step0_first)
 
         def _release_after_step_window() -> None:
-            if step0_last_entered.wait(timeout=5.0):
-                # Hold until strictly past step 0's 0.5s window so event 20 completes in the drain tail.
-                target = (cal_measure_start[0] if cal_measure_start else time.monotonic()) + cal_step_secs + 0.08
-                rem = target - time.monotonic()
-                if rem > 0.0:
-                    time.sleep(rem)
-                release_step0_last.set()
+            if step0_first_entered.wait(timeout=15.0):
+                # step_start <= entered_t_box[0], so target is strictly past step_end even across stalls.
+                target = entered_t_box[0] + cal_step_secs + 0.1
+                while True:
+                    rem = target - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    time.sleep(min(rem, 0.2))
+                release_step0_first.set()
 
         rel_t = threading.Thread(target=_release_after_step_window, name="test-cal-held", daemon=True)
         with _FakeApiServer(state_held) as srv_h, tempfile.TemporaryDirectory() as tmp:
@@ -2719,29 +2803,39 @@ class DashboardLoadTests(unittest.TestCase):
                     resources=2,
                     viewers=0,
                     calibrate=True,
-                    calibrate_start=40.0,
-                    calibrate_step=40.0,
+                    calibrate_start=20.0,
+                    calibrate_step=20.0,
                     calibrate_seconds=cal_step_secs,
                     churn_concurrency=2,
                     seed=19,
                 ),
                 api_url=srv_h.url,
                 api_key="k",
-                on_phase=_cal_on_phase,
             )
-            rel_t.join(timeout=5.0)
-            self.assertTrue(step0_last_entered.is_set())
+            rel_t.join(timeout=15.0)
+            self.assertTrue(step0_first_entered.is_set())
             self.assertEqual(state_held.live_count(), 0)
             self.assertTrue(comp_h["cleanup_all_terminated"])
             self.assertEqual(comp_h["calibrate"]["steps_passed"], 1)
-            self.assertAlmostEqual(comp_h["calibrate"]["last_held_rate_per_s"], 38.0, places=6)
-            self.assertEqual(comp_h["calibrate"]["last_held_intended_rate_per_s"], 40.0)
+            recs_h = _read_jsonl(cal_out)
+            step0_rec = [r for r in recs_h if r["type"] == "calibrate_step" and r["step"] == 0][0]
+            step0_churn_ok = [
+                r for r in recs_h if r["type"] == "churn" and r.get("calibrate_step") == 0 and r["ok"]
+            ]
+            # The 1 held terminate completed in the drain tail and must not inflate step0 succeeded.
+            self.assertEqual(len(step0_churn_ok), step0_rec["succeeded"] + 1)
+            held_h = comp_h["calibrate"]["last_held_rate_per_s"]
+            self.assertAlmostEqual(held_h, step0_rec["succeeded"] / cal_step_secs, places=6)
+            self.assertLess(held_h, 20.0)
+            self.assertGreaterEqual(held_h, 18.0)
+            self.assertEqual(comp_h["calibrate"]["last_held_intended_rate_per_s"], 20.0)
+            held_s = f"{held_h:.2f}"
             self.assertIn(
-                "calibrate: last_held_rate=38.00/s (intended=40.00/s)",
+                f"calibrate: last_held_rate={held_s}/s (intended=20.00/s)",
                 load_mod.format_calibrate_summary(comp_h),
             )
             self.assertIn(
-                "calibrate: last_held=38.00/s (intended=40.00/s)",
+                f"calibrate: last_held={held_s}/s (intended=20.00/s)",
                 report_mod.format_report(report_mod.summarize_file(cal_out)),
             )
             p_from_cal = subprocess.run(
@@ -2760,9 +2854,12 @@ class DashboardLoadTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_from_cal.returncode, 0, p_from_cal.stderr)
-            self.assertIn("### calibrate dry_run rate=38.00/s", p_from_cal.stdout)
-            self.assertIn("--event-rate 19.00 ", p_from_cal.stdout)
-            self.assertIn("--burst-rate 47.50 --burst-seconds 5 --resolve-in-doubt", p_from_cal.stdout)
+            self.assertIn(f"### calibrate dry_run rate={held_s}/s", p_from_cal.stdout)
+            self.assertIn(f"--event-rate {float(held_s) * 0.50:.2f} ", p_from_cal.stdout)
+            self.assertIn(
+                f"--burst-rate {float(held_s) * 1.25:.2f} --burst-seconds 5 --resolve-in-doubt",
+                p_from_cal.stdout,
+            )
 
         # 4. grid.sh --dry-run (default vs --calibrate).
         with tempfile.TemporaryDirectory() as tmp:
@@ -2836,7 +2933,7 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out0),
                         resources=0,
                         viewers=0,
-                        duration=0.35,
+                        duration=0.75,
                         event_rate=20.0,
                         churn_concurrency=1,
                         seed=20,
@@ -2868,7 +2965,7 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out1),
                         resources=0,
                         viewers=0,
-                        duration=0.35,
+                        duration=0.80,
                         event_rate=20.0,
                         churn_concurrency=1,
                         resolve_in_doubt=True,
@@ -2931,8 +3028,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out2),
                         resources=0,
                         viewers=0,
-                        duration=0.35,
-                        event_rate=10.0,
+                        duration=0.80,
+                        event_rate=20.0,
                         churn_concurrency=1,
                         resolve_in_doubt=True,
                         seed=22,
@@ -2949,6 +3046,7 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertFalse(resolved2[0]["sandbox_existed"])
 
             # 3. Background resolver exhausts retries during run -> cleanup backstop resolves it.
+            #    1.4/s over 1.0s schedules exactly 1 event at t=0.357s (643 ms margin).
             state3 = _FakeApiState(api_key="k")
 
             def _after_seed_3(phase: str) -> None:
@@ -2962,10 +3060,10 @@ class DashboardLoadTests(unittest.TestCase):
                 comp3 = load_mod.run_load(
                     load_mod.LoadConfig(
                         out=str(out3),
-                        resources=0,
+                        resources=1,
                         viewers=0,
-                        duration=0.25,
-                        event_rate=5.0,
+                        duration=1.0,
+                        event_rate=1.4,
                         churn_concurrency=1,
                         resolve_in_doubt=True,
                         seed=23,
@@ -2992,8 +3090,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out1),
                         resources=4,
                         viewers=1,
-                        duration=0.20,
-                        interval=0.06,
+                        duration=0.80,
+                        interval=0.05,
                         detail_per_poll=1,
                         metrics_per_poll=2,
                         seed=31,
@@ -3034,7 +3132,7 @@ class DashboardLoadTests(unittest.TestCase):
                                 out=str(out2),
                                 resources=3,
                                 viewers=1,
-                                duration=1.0,
+                                duration=0.80,
                                 interval=0.04,
                                 detail_per_poll=0,
                                 metrics_per_poll=2,
@@ -3070,8 +3168,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out3),
                         resources=3,
                         viewers=1,
-                        duration=0.22,
-                        interval=0.04,
+                        duration=0.80,
+                        interval=0.05,
                         detail_per_poll=0,
                         metrics_per_poll=2,
                         seed=33,
@@ -3106,7 +3204,7 @@ class DashboardLoadTests(unittest.TestCase):
                             out=str(out4),
                             resources=3,
                             viewers=2,
-                            duration=0.25,
+                            duration=0.80,
                             interval=0.04,
                             detail_per_poll=0,
                             metrics_per_poll=2,
@@ -3128,34 +3226,62 @@ class DashboardLoadTests(unittest.TestCase):
                     sum(1 for r in recs4 if r.get("route") == "sandboxes_list"), 4
                 )
 
-    def test_sanitizer_strips_api_key_and_credentials_across_jsonl_and_report(self) -> None:
-        # Standalone Bearer pattern (no Authorization: header prefix) must be stripped.
-        standalone = load_mod._sanitize_text("upstream rejected Bearer lonely-bearer-secret while calling")
-        self.assertNotIn("lonely-bearer-secret", standalone)
-        self.assertIn("Bearer [redacted]", standalone)
-
+    def test_error_filtering_structure_and_stderr_across_outputs(self) -> None:
         api_key = "rv-live-secret-key-98765"
+
+        # 1. Prose preservation: Connection: header-like text and "token" survive unchanged.
+        prose_conn = "Connection: refused by peer"
+        prose_tok = "invalid token in request prose"
+        self.assertEqual(load_mod._filter_message(prose_conn, api_key), prose_conn)
+        self.assertEqual(load_mod._filter_message(prose_tok, api_key), prose_tok)
+        self.assertEqual(
+            load_mod._filter_message("ctrl\n\r\t\x00ok Bearer b-sec Basic dXNlcjpwYXNz", api_key),
+            "ctrl    ok Bearer [redacted] Basic [redacted]",
+        )
+
+        # 2. API key cut by the 300-char limit must not survive as a prefix, nor leave partial [redacted].
+        prefix_msg = ("a" * 295) + api_key + " tail"
+        filtered_prefix = load_mod._filter_message(prefix_msg, api_key)
+        self.assertLessEqual(len(filtered_prefix), 300)
+        self.assertNotIn(api_key[:5], filtered_prefix)
+        self.assertEqual(filtered_prefix, "a" * 295)
+
+        bearer_cut = ("b" * 287) + " Bearer bearer-secret-tail"
+        filtered_bearer = load_mod._filter_message(bearer_cut, api_key)
+        self.assertLessEqual(len(filtered_bearer), 300)
+        self.assertNotIn("bearer-secret", filtered_bearer)
+        self.assertEqual(filtered_bearer, ("b" * 287) + " Bearer ")
+
+        # Full [redacted] fitting exactly at 300 chars is kept intact.
+        exact_fit = ("c" * 290) + api_key + " overflow"
+        self.assertEqual(load_mod._filter_message(exact_fit, api_key), ("c" * 290) + "[redacted]")
+
         planted_secrets = [
             api_key,
             "inline-bearer-sec",
-            "inline-xkey-sec",
             "inline-basic-sec",
-            "inline-qtok-sec",
-            "inline-qkey-sec",
-            "inline-jtok-sec",
-            "inline-jkey-sec",
-            "field-token-sec",
             "field-apikey-sec",
+            "field-token-sec",
+            "esc-sec",
+            "esc\\u002dsec",
+            "urluser",
+            "urlpass-sec",
             "hdr-bearer-sec",
+            "raw-body-sec",
+            "日本語",
         ]
 
-        # 1. Faulty viewer + churn responses carrying all planted secrets and >16 extra keys.
-        state = _FakeApiState(api_key=api_key, list_faults=["503_secrets", "503_secrets"])
+        # 3. Whole-output test: unlisted fields, JSON escapes, URL userinfo, long non-ASCII code,
+        #    raw non-JSON body, and prose preservation across viewer, churn, JSONL, and report.
+        state = _FakeApiState(
+            api_key=api_key,
+            list_faults=["503_secrets", "503_raw_secret", "503_prose"],
+        )
 
         def _after_seed(phase: str) -> None:
             if phase == "after_seed":
                 with state.lock:
-                    state.terminate_failures.extend(["503_secrets", "503_secrets"])
+                    state.terminate_failures.extend(["503_secrets", "503_raw_secret"])
                     state.create_failures.extend(["503_secrets"])
 
         with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
@@ -3165,8 +3291,8 @@ class DashboardLoadTests(unittest.TestCase):
                     out=str(out),
                     resources=6,
                     viewers=1,
-                    duration=0.35,
-                    interval=0.04,
+                    duration=0.80,
+                    interval=0.03,
                     detail_per_poll=0,
                     event_rate=30.0,
                     churn_concurrency=1,
@@ -3185,32 +3311,38 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertNotIn(secret, raw_jsonl, f"secret leaked into JSONL: {secret}")
                 self.assertNotIn(secret, rendered, f"secret leaked into report: {secret}")
 
-            # Verify sample key count and serialized byte bounds.
-            eb = comp["error_breakdown"]
-            seen_samples = 0
-            for side_map in eb.values():
-                for bucket in side_map.values():
-                    for s_list in bucket["samples"].values():
-                        for sample in s_list:
-                            seen_samples += 1
-                            if isinstance(sample.get("error"), dict):
-                                self.assertLessEqual(
-                                    len(sample["error"]), load_mod._MAX_ERROR_OBJ_KEYS
-                                )
-                            self.assertLessEqual(
-                                len(json.dumps(sample, separators=(",", ":")).encode("utf-8")),
-                                load_mod._MAX_ERROR_SAMPLE_BYTES,
-                            )
-            self.assertGreaterEqual(seen_samples, 2)
+            # Prose message survived unchanged end-to-end.
+            self.assertIn("Connection: refused by peer while refreshing token", raw_jsonl)
 
-            # 2. Run-level exception containing API key and credentials is sanitized in complete.error.
+            # Long non-ASCII code became "(other)" everywhere; raw non-JSON became "(none)" with empty message.
+            eb = comp["error_breakdown"]
+            v_list = eb["viewer"]["sandboxes_list"]
+            self.assertEqual(v_list["by_code"].get("(other)"), 1)
+            self.assertEqual(v_list["by_code"].get("(none)"), 1)
+            self.assertEqual(v_list["samples"]["503:(other)"][0]["code"], "(other)")
+            self.assertEqual(v_list["samples"]["503:(none)"][0]["message"], "")
+            c_term = eb["churn"]["terminate"]
+            self.assertEqual(c_term["by_code"].get("(other)"), 1)
+            self.assertEqual(c_term["by_code"].get("(none)"), 1)
+            c_create = eb["churn"]["create"]
+            self.assertEqual(c_create["by_code"].get("(other)"), 1)
+
+            recs = _read_jsonl(out)
+            other_churn = [
+                r for r in recs if r["type"] == "churn" and r.get("error_code") == "(other)"
+            ]
+            self.assertGreaterEqual(len(other_churn), 2)
+            in_doubt_recs = [r for r in recs if r["type"] == "in_doubt_resolved"]
+            self.assertGreaterEqual(len(in_doubt_recs), 1)
+            self.assertEqual(in_doubt_recs[0]["why"], "http_503:(other)")
+
+            # 4. Run-level exception containing API key and Bearer/Basic is filtered in complete.error.
             out_err = Path(tmp) / "run_err.jsonl"
 
             def _boom(phase: str) -> None:
                 if phase == "after_seed":
                     raise RuntimeError(
-                        f"boom key={api_key} Bearer run-bearer-sec token=run-qtok-sec "
-                        '{"api_key": "run-jkey-sec"}'
+                        f"boom key={api_key} Bearer run-bearer-sec Basic run-basic-sec"
                     )
 
             with self.assertRaises(RuntimeError):
@@ -3227,9 +3359,68 @@ class DashboardLoadTests(unittest.TestCase):
                 )
             raw_err_jsonl = out_err.read_text(encoding="utf-8")
             rendered_err = report_mod.format_report(report_mod.summarize_file(out_err))
-            for secret in (api_key, "run-bearer-sec", "run-qtok-sec", "run-jkey-sec"):
+            for secret in (api_key, "run-bearer-sec", "run-basic-sec"):
                 self.assertNotIn(secret, raw_err_jsonl)
                 self.assertNotIn(secret, rendered_err)
+
+            # 5. Failing main() stderr: wrong URL (with credentials + key) and fatal API error body.
+            bad_url_err = io.StringIO()
+            with (
+                _with_env(
+                    {
+                        "RVISOR_API_URL": f"ftp://urluser:urlpass-sec@bad.invalid/{api_key}",
+                        "RVISOR_API_KEY": api_key,
+                        "RVISOR_API_KEY_FILE": None,
+                        "RVISOR_RPC_URL": None,
+                    }
+                ),
+                mock.patch.object(sys, "stderr", bad_url_err),
+            ):
+                rc_url = load_mod.main(
+                    ["--out", str(Path(tmp) / "bad_url.jsonl"), "--resources", "0", "--viewers", "0"]
+                )
+            self.assertEqual(rc_url, 1)
+            stderr_url = bad_url_err.getvalue()
+            self.assertIn("dashboard_load error:", stderr_url)
+            for secret in (api_key, "urluser", "urlpass-sec"):
+                self.assertNotIn(secret, stderr_url)
+
+            fatal_state = _FakeApiState(api_key=api_key, create_failures=["400_secrets"])
+            with _FakeApiServer(fatal_state) as fatal_srv:
+                fatal_out = Path(tmp) / "fatal_api.jsonl"
+                fatal_err = io.StringIO()
+                with (
+                    _with_env(
+                        {
+                            "RVISOR_API_URL": fatal_srv.url,
+                            "RVISOR_API_KEY": api_key,
+                            "RVISOR_API_KEY_FILE": None,
+                            "RVISOR_RPC_URL": None,
+                        }
+                    ),
+                    mock.patch.object(sys, "stderr", fatal_err),
+                ):
+                    rc_fatal = load_mod.main(
+                        [
+                            "--out",
+                            str(fatal_out),
+                            "--resources",
+                            "1",
+                            "--viewers",
+                            "0",
+                            "--duration",
+                            "0.1",
+                        ]
+                    )
+                self.assertEqual(rc_fatal, 1)
+                stderr_fatal = fatal_err.getvalue()
+                raw_fatal = fatal_out.read_text(encoding="utf-8")
+                rendered_fatal = report_mod.format_report(report_mod.summarize_file(fatal_out))
+                self.assertIn("dashboard_load error: http_400 (other):", stderr_fatal)
+                for secret in planted_secrets:
+                    self.assertNotIn(secret, stderr_fatal, f"secret leaked to stderr: {secret}")
+                    self.assertNotIn(secret, raw_fatal, f"secret leaked to JSONL: {secret}")
+                    self.assertNotIn(secret, rendered_fatal, f"secret leaked to report: {secret}")
 
     def test_report_half_run_rates_steady_burst_and_fractional(self) -> None:
         def _write_series(path: Path, counts: list[int], duration_s: float) -> report_mod.FileSummary:
@@ -3294,15 +3485,6 @@ class DashboardLoadTests(unittest.TestCase):
     def test_grid_is_finished_bash_cases(self) -> None:
         grid_sh = str(_THIS_DIR / "grid.sh")
 
-        def _check(path: Path) -> int:
-            proc = subprocess.run(
-                ["bash", "-c", 'source "$1" && is_finished "$2"', "_", grid_sh, str(path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return proc.returncode
-
         base_complete: dict[str, Any] = {
             "type": "complete",
             "window_s": 1.0,
@@ -3314,10 +3496,11 @@ class DashboardLoadTests(unittest.TestCase):
             "error": None,
         }
         with tempfile.TemporaryDirectory() as tmp:
-            cases: list[tuple[str, str, bool]] = [
-                ("finished_cell", json.dumps(base_complete, separators=(",", ":")) + "\n", True),
+            cases: list[tuple[str, str, str, bool]] = [
+                ("finished_cell", "", json.dumps(base_complete, separators=(",", ":")) + "\n", True),
                 (
                     "finished_calibrate",
+                    "calibrate",
                     json.dumps(
                         {
                             "type": "complete",
@@ -3335,42 +3518,130 @@ class DashboardLoadTests(unittest.TestCase):
                     True,
                 ),
                 (
+                    "calibrate_zero_rate",
+                    "calibrate",
+                    json.dumps(
+                        {
+                            "type": "complete",
+                            "auth_errors": 0,
+                            "cleanup_all_terminated": True,
+                            "cleanup_errors": 0,
+                            "calibrate": {"last_held_rate_per_s": 0.0},
+                            "interrupted": False,
+                            "signal": None,
+                            "error": None,
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n",
+                    False,
+                ),
+                (
+                    "calibrate_missing_block",
+                    "calibrate",
+                    json.dumps(base_complete, separators=(",", ":")) + "\n",
+                    False,
+                ),
+                (
                     "failed_cleanup",
+                    "",
                     json.dumps({**base_complete, "cleanup_all_terminated": False}, separators=(",", ":")) + "\n",
                     False,
                 ),
                 (
                     "interrupted",
+                    "",
                     json.dumps({**base_complete, "interrupted": True, "signal": "SIGTERM"}, separators=(",", ":"))
                     + "\n",
                     False,
                 ),
                 (
                     "with_error",
+                    "",
                     json.dumps({**base_complete, "error": "RuntimeError: boom"}, separators=(",", ":")) + "\n",
                     False,
                 ),
                 (
                     "auth_errors",
+                    "",
                     json.dumps({**base_complete, "auth_errors": 2}, separators=(",", ":")) + "\n",
                     False,
                 ),
                 (
                     "truncated",
+                    "",
                     json.dumps({"type": "meta", "args": {}}, separators=(",", ":")) + "\n"
                     + '{"type":"complete","auth_errors":0',
                     False,
                 ),
             ]
-            for label, content, expected_ok in cases:
+            bash_args: list[str] = []
+            for label, mode, content, _expected_ok in cases:
+                p = Path(tmp) / f"{label}.jsonl"
+                p.write_text(content, encoding="utf-8")
+                bash_args.extend([label, str(p), mode])
+
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; shift; while [ $# -gt 0 ]; do '
+                    'label=$1; path=$2; mode=$3; shift 3; '
+                    'if [ -n "$mode" ]; then is_finished "$path" "$mode"; else is_finished "$path"; fi; '
+                    'echo "$label:$?"; done',
+                    "_",
+                    grid_sh,
+                    *bash_args,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            results: dict[str, int] = {}
+            for line in proc.stdout.strip().splitlines():
+                lbl, _, rc_s = line.partition(":")
+                results[lbl] = int(rc_s)
+            for label, _mode, _content, expected_ok in cases:
                 with self.subTest(case=label):
-                    p = Path(tmp) / f"{label}.jsonl"
-                    p.write_text(content, encoding="utf-8")
-                    rc = _check(p)
                     if expected_ok:
-                        self.assertEqual(rc, 0)
+                        self.assertEqual(results[label], 0)
                     else:
-                        self.assertNotEqual(rc, 0)
+                        self.assertNotEqual(results[label], 0)
+
+            # A failed calibrate.jsonl (last_held_rate_per_s == 0) is not treated as finished on restart.
+            cal_dir = Path(tmp) / "restart_zero_cal"
+            cal_dir.mkdir()
+            (cal_dir / "calibrate.jsonl").write_text(
+                json.dumps(
+                    {
+                        **base_complete,
+                        "calibrate": {"last_held_rate_per_s": 0.0, "steps_passed": 0},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_retry = subprocess.run(
+                [
+                    "bash",
+                    grid_sh,
+                    "--calibrate",
+                    "--dry-run",
+                    "--dry-run-rate",
+                    "120",
+                    "/nonexistent",
+                    str(cal_dir),
+                    "1",
+                    "base",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_retry.returncode, 0, p_retry.stderr)
+            self.assertIn("### calibrate dry_run rate=120/s", p_retry.stdout)
 
     def test_timed_path_on_errors_and_surviving_mutations(self) -> None:
         # 1. TimeoutError / socket.timeout classification without "timeout" text in message.
@@ -3410,7 +3681,7 @@ class DashboardLoadTests(unittest.TestCase):
             status: int,
             raw_body: Any,
             second: int,
-        ) -> tuple[str | None, str]:
+        ) -> tuple[str, str]:
             if side == "viewer" and route == "sandboxes_list":
                 state.record_event("list_err_recorded", status)
             return orig_record_http(self_et, side, route, status, raw_body, second)
@@ -3426,8 +3697,8 @@ class DashboardLoadTests(unittest.TestCase):
                     out=str(out),
                     resources=2,
                     viewers=1,
-                    duration=0.18,
-                    interval=0.06,
+                    duration=0.75,
+                    interval=0.8,
                     detail_per_poll=1,
                     seed=51,
                 ),
@@ -3451,7 +3722,7 @@ class DashboardLoadTests(unittest.TestCase):
             status: int,
             raw_body: Any,
             second: int,
-        ) -> tuple[str | None, str]:
+        ) -> tuple[str, str]:
             if side == "churn":
                 record_times.append(time.monotonic())
             return orig_record_http(self_et, side, route, status, raw_body, second)
@@ -3472,8 +3743,8 @@ class DashboardLoadTests(unittest.TestCase):
                     out=str(out_c),
                     resources=2,
                     viewers=0,
-                    duration=0.25,
-                    event_rate=10.0,
+                    duration=0.75,
+                    event_rate=20.0,
                     churn_concurrency=1,
                     seed=52,
                 ),

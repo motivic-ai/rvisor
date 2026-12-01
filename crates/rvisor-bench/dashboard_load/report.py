@@ -663,15 +663,21 @@ def format_report(summary: FileSummary) -> str:
                 s0 = er.samples[0]
                 first_s = str(s0.get("second", "-"))
                 msg = str(s0.get("message", ""))
-                err_obj = s0.get("error")
-                if msg:
+                exc_name = str(s0.get("exception", ""))
+                if exc_name and msg:
+                    sample_s = f"{exc_name}: {msg}"
+                elif msg:
                     sample_s = msg
-                elif err_obj is not None:
-                    sample_s = json.dumps(err_obj, separators=(",", ":"))
+                elif exc_name:
+                    sample_s = exc_name
                 else:
                     sample_s = "-"
                 if len(sample_s) > 80:
-                    sample_s = sample_s[:77] + "..."
+                    cut = 77
+                    idx = sample_s.find("[redacted]", max(0, cut - 9), cut + 9)
+                    if idx != -1 and idx < cut < idx + 10:
+                        cut = idx
+                    sample_s = sample_s[:cut] + "..."
             else:
                 first_s = "-"
                 sample_s = "-"
