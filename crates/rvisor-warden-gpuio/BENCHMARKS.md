@@ -987,22 +987,23 @@ Ring p50 minus direct p50 in us (direct p50 / ring p50; ring p95), repeats 1 | 2
   control pays between -1.79 and +0.68 us. The ranges are disjoint. The two-process benchmark agrees: with 8 us of work,
   18.03 to 18.13 us at 256 iterations against 8.48 to 8.53 us from 10 us up. The 2.3 us control and the 0 us case do not
   move. A count of pause instructions is also a different length of time on every CPU, which a time bound is not.
-- **Decided: the default is 20 us (`DEFAULT_SPIN_BUDGET_NS`).** It is a choice with margin over the longest real control
-  measured, not a measured optimum: called directly, that control's p50 is 8.13 to 11.02 us and its p99 12.47 to
+- **Interim: the default is 20 us (`DEFAULT_SPIN_BUDGET_NS`).** It is a choice with margin over the longest real control
+  measured, not a measured optimum, and stands until the 20 us or 50 us question below is answered: called directly, that control's p50 is 8.13 to 11.02 us and its p99 12.47 to
   34.80 us over the 30 measurements here (under 17.4 us in 25 of them), so 20 us covers its median with room and most
   of its tail. 10 us is not separated from 20 us by anything here. The run after the change confirms the default behaves as the 20 us rows do: +0.31 to
   +0.38 us on the 8.2 us control.
 - **What it costs.** A wait that outlasts the budget and sleeps uses more CPU than before: a worker 29.68 to 31.95 us
   per wait at 20 us against 19.10 to 24.21 us at 256 iterations, a client 30.45 to 35.59 us against 19.03 to 22.85 us.
-  An idle broker uses none at any budget (0.0 us in 1000 ms, every repeat). A 2 us budget is worse than the count on
-  every measure and is not a candidate.
+  An idle broker uses none at any budget (0.0 us in 1000 ms, every repeat). A 2 us budget is not a candidate: it is
+  slower than the count with 8 and 25 us of work and on both real controls, in every repeat. It does use less worker
+  CPU per wait that sleeps (14.59 to 15.65 us).
 - **Not decided: anything about wall time.** In the split scoreboard the spreads within an invocation and across the
   three invocations are wider than the gaps between 256 iterations, 20 us, 50 us and 262144 iterations on all three
   workloads (the load average was 11.5 to 22.2 during them).
 - **Not decided: the broker's hop summed over a real workload.** 20 us is below 256 iterations in 7 of the 9
-  invocation cells and above it in 2, and the repeats overlap. Spinning 262144 iterations (about 4.9 ms) takes the hop
-  to zero or below, so most of the hop in these workloads comes from calls longer than any budget considered here,
-  where both sides sleep whatever the bound is.
+  invocation cells and above it in 2, and the repeats overlap. Spinning 262144 iterations (about 4.9 ms) leaves a hop
+  between -3.6 and 2.7 ms in 8 of the 9 cells (20.3 ms in the other), against 0.4 to 20.9 ms at 50 us, so part of the
+  hop comes from calls longer than 50 us, where both sides sleep at either budget the scoreboard ran.
 - **Open: 20 us or 50 us.** With 25 us of simulated work, 50 us gives 25.49 to 25.52 us against 31.38 to 34.57 us at
   20 us, disjoint, and costs 58.99 to 59.98 us of worker CPU per wait that sleeps. Choosing needs the distribution of
   real call durations between 20 and 50 us in CUDA workloads, which the scoreboard does not print (it lists the five
