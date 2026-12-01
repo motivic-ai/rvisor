@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Black-box process tests for `rvisor-image serve-contexts --store <dir> --listen <addr>`.
+//! Black-box process tests for the `serve-contexts` example (`--store <dir> --listen <addr>`).
 //!
 //! Uses only raw `std::net::TcpStream` (no HTTP client crate), fresh temporary directories,
 //! port 0, and an RAII child-process drop guard. Synchronisation reads the `listening=<ip:port>`
@@ -13,8 +13,13 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
-use rvisor_blob::{hash_data, hex_encode};
+use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, hash_data, hex_encode};
+use rvisor_image::format::{
+    ImageConfig, ImageDirent, ImageIndex, ImageInode, ImageInodeId, InodeKind,
+};
 use rvisor_image::json::{JsonValue, push_json_string};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +49,22 @@ impl Drop for TempDir {
     }
 }
 
+fn serve_contexts_example_bin() -> PathBuf {
+    let exe = std::env::current_exe().expect("locate current test executable");
+    let exe_name = format!("serve-contexts{}", std::env::consts::EXE_SUFFIX);
+    for ancestor in exe.ancestors().skip(1) {
+        let candidate = ancestor.join("examples").join(&exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!(
+        "serve-contexts example binary not found relative to test executable `{}`; \
+         build it with `cargo build -p rvisor-image --example serve-contexts`",
+        exe.display()
+    );
+}
+
 struct ServerGuard {
     child: Child,
     addr: SocketAddr,
@@ -51,17 +72,32 @@ struct ServerGuard {
 
 impl ServerGuard {
     fn spawn(store_dir: &Path) -> Self {
-        let bin = env!("CARGO_BIN_EXE_rvisor-image");
-        let mut child = Command::new(bin)
-            .args(["serve-contexts", "--store"])
+        Self::spawn_with_env(store_dir, &[])
+    }
+
+    fn spawn_with_env(store_dir: &Path, envs: &[(&str, &str)]) -> Self {
+        let bin = serve_contexts_example_bin();
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--store")
             .arg(store_dir)
             .args(["--listen", "127.0.0.1:0"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = cmd
             .spawn()
-            .expect("spawn rvisor-image serve-contexts");
+            .unwrap_or_else(|e| panic!("spawn `{}`: {e}", bin.display()));
 
-        let stdout = child.stdout.take().expect("piped stdout");
+        // Guard the child immediately after spawn so any panic while waiting for `listening=`
+        // still terminates and reaps the child process.
+        let mut guard = Self {
+            child,
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
+
+        let stdout = guard.child.stdout.take().expect("piped stdout");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let n = reader
@@ -76,7 +112,8 @@ impl ServerGuard {
             .parse()
             .unwrap_or_else(|e| panic!("invalid listening address {addr_str:?}: {e}"));
 
-        Self { child, addr }
+        guard.addr = addr;
+        guard
     }
 
     fn connect(&self) -> HttpConn {
@@ -797,4 +834,446 @@ fn protocol_errors_and_limits_return_expected_statuses_and_headers() {
         assert_eq!(resp.store_put_bytes(), 0);
         conn.assert_eof();
     }
+}
+
+#[test]
+fn repro_decision4_http_strictness_failures() {
+    let dir = TempDir::new("http-strict-repro");
+    let server = ServerGuard::spawn(dir.path());
+    let zeros = "00".repeat(32);
+
+    // 4a: Bare LF in request line -> 400 + close.
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            format!(
+                "GET /v1/contexts/{zeros}/listing HTTP/1.1\nHost: localhost\nConnection: close\n\n"
+            )
+            .as_bytes(),
+        );
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 400, "bare LF in request line must return 400");
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+
+    // 4a: Bare LF in header line -> 400 + close.
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            format!(
+                "GET /v1/contexts/{zeros}/listing HTTP/1.1\r\nHost: localhost\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 400, "bare LF in header must return 400");
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+
+    // 4b: Malformed chunk lines ("  e\r;ext\r\n", leading whitespace, signed, overflow, bare CR trailer).
+    for (label, chunk_body) in [
+        (
+            "bare CR + leading space",
+            "  e\r;ext\r\n{\"digests\":[]}\r\n0\r\n\r\n",
+        ),
+        ("leading whitespace", "  e\r\n{\"digests\":[]}\r\n0\r\n\r\n"),
+        (
+            "leading whitespace before ext",
+            "  e;ext\r\n{\"digests\":[]}\r\n0\r\n\r\n",
+        ),
+        (
+            "trailing whitespace without ext",
+            "e \r\n{\"digests\":[]}\r\n0\r\n\r\n",
+        ),
+        ("signed plus", "+e\r\n{\"digests\":[]}\r\n0\r\n\r\n"),
+        ("signed minus", "-e\r\n{\"digests\":[]}\r\n0\r\n\r\n"),
+        ("hex overflow", "10000000000000000\r\n"),
+        (
+            "bare CR in trailer",
+            "e\r\n{\"digests\":[]}\r\n0\r\nX-T: a\rb\r\n\r\n",
+        ),
+    ] {
+        let mut conn = server.connect();
+        let req = format!(
+            "POST /v1/contexts/missing HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Transfer-Encoding: chunked\r\n\
+             \r\n\
+             {chunk_body}"
+        );
+        conn.write_all(req.as_bytes());
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 400, "chunk case {label} must return 400");
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+
+    // Valid chunk extension with SP/HTAB before `;` is accepted.
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            b"POST /v1/contexts/missing HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Transfer-Encoding: chunked\r\n\
+              \r\n\
+              e \t;ext=1\r\n{\"digests\":[]}\r\n0\r\n\r\n",
+        );
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 200);
+    }
+
+    // 4c: HEAD (and any unsupported method) gets 405 with Content-Length: 0, Connection: close,
+    // no body; next request on a NEW connection works.
+    for (method, path) in [
+        ("HEAD", "/v1/contexts/tar"),
+        ("HEAD", &format!("/v1/contexts/{zeros}/listing")),
+        ("DELETE", "/v1/contexts/tar"),
+    ] {
+        let mut conn = server.connect();
+        conn.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes());
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 405, "{method} {path} must return 405");
+        assert_eq!(resp.header("content-length"), Some("0"));
+        assert_eq!(resp.header("connection"), Some("close"));
+        assert!(resp.body.is_empty());
+        conn.assert_eof();
+
+        let mut conn2 = server.connect();
+        let ok = conn2.request("POST", "/v1/contexts/missing", &[], b"{\"digests\":[]}");
+        assert_eq!(ok.status, 200);
+    }
+
+    // 4d: Expect: 100-continue on bad listing path and on body-less route must NOT emit 100 Continue;
+    // body-less route refuses Content-Length > 0 and chunked; good upload DOES get 100 Continue.
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            b"GET /v1/contexts/not-hex/listing HTTP/1.1\r\n\
+              Host: localhost\r\n\
+              Expect: 100-continue\r\n\
+              \r\n",
+        );
+        let resp = conn.read_response();
+        assert_eq!(
+            resp.status, 400,
+            "must get 400 directly without 100 Continue"
+        );
+    }
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            format!(
+                "GET /v1/contexts/{zeros}/listing HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Expect: 100-continue\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        );
+        let resp = conn.read_response();
+        assert_eq!(
+            resp.status, 404,
+            "must get 404 directly without 100 Continue"
+        );
+    }
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            format!(
+                "GET /v1/contexts/{zeros}/listing HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Expect: 100-continue\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        );
+        let resp = conn.read_response();
+        assert_eq!(
+            resp.status, 400,
+            "body-less route with chunked must get 400 without 100"
+        );
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+    {
+        let mut conn = server.connect();
+        conn.write_all(
+            format!(
+                "GET /v1/contexts/{zeros}/listing HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Content-Length: 5\r\n\
+                 Expect: 100-continue\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        );
+        let resp = conn.read_response();
+        assert_eq!(
+            resp.status, 400,
+            "body-less route with Content-Length > 0 must get 400 without 100"
+        );
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+
+    // 4e: Duplicate Content-Encoding, unknown Content-Encoding, and zstd on non-tar route -> 400 + close.
+    for (label, raw_req) in [
+        (
+            "duplicate gzip + identity",
+            "PUT /v1/contexts/tar HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Encoding: gzip\r\n\
+             Content-Encoding: identity\r\n\
+             Content-Length: 0\r\n\
+             \r\n",
+        ),
+        (
+            "duplicate identity + identity",
+            "PUT /v1/contexts/tar HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Encoding: identity\r\n\
+             Content-Encoding: identity\r\n\
+             Content-Length: 0\r\n\
+             \r\n",
+        ),
+        (
+            "unknown gzip on missing",
+            "POST /v1/contexts/missing HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Encoding: gzip\r\n\
+             Content-Length: 14\r\n\
+             \r\n\
+             {\"digests\":[]}",
+        ),
+        (
+            "zstd on non-tar route",
+            "POST /v1/contexts/missing HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Encoding: zstd\r\n\
+             Content-Length: 14\r\n\
+             \r\n\
+             {\"digests\":[]}",
+        ),
+    ] {
+        let mut conn = server.connect();
+        conn.write_all(raw_req.as_bytes());
+        let resp = conn.read_response();
+        assert_eq!(resp.status, 400, "case {label} must return 400");
+        assert_eq!(resp.header("connection"), Some("close"));
+        conn.assert_eof();
+    }
+}
+
+#[test]
+fn connection_cap_refuses_excess_and_recovers_and_idle_timeout_closes() {
+    // 1. Lower connection cap to 3 via test-only env knob: 3 active keep-alive connections fill
+    // the cap; the 4th is refused (closed immediately); after the 3 close, a new connection works.
+    {
+        let dir = TempDir::new("conn-cap");
+        let server = ServerGuard::spawn_with_env(
+            dir.path(),
+            &[("RVISOR_SERVE_CONTEXTS_MAX_CONNECTIONS", "3")],
+        );
+
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut c = server.connect();
+            let r = c.request("POST", "/v1/contexts/missing", &[], b"{\"digests\":[]}");
+            assert_eq!(r.status, 200);
+            held.push(c);
+        }
+
+        // 4th connection exceeds cap and is closed immediately by the accept loop.
+        {
+            let mut excess = TcpStream::connect(server.addr).expect("connect 4th");
+            excess
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let res = excess.read(&mut buf);
+            match res {
+                Ok(0) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected excess connection to be refused/closed, got {other:?}"),
+            }
+        }
+
+        // Release all 3 held connections; the server must keep serving normally.
+        drop(held);
+        let mut ok = false;
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(server.addr) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let req = b"POST /v1/contexts/missing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"digests\":[]}";
+                if stream.write_all(req).is_ok() {
+                    let mut resp = Vec::new();
+                    if stream.read_to_end(&mut resp).is_ok()
+                        && resp.starts_with(b"HTTP/1.1 200 OK\r\n")
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ok, "server did not recover after held connections closed");
+    }
+
+    // 2. Short read timeout via test-only env knob: idle connection is closed by the server.
+    {
+        let dir = TempDir::new("read-timeout");
+        let server = ServerGuard::spawn_with_env(
+            dir.path(),
+            &[("RVISOR_SERVE_CONTEXTS_READ_TIMEOUT_MS", "200")],
+        );
+        let mut conn = TcpStream::connect(server.addr).expect("connect idle");
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 1];
+        let n = conn
+            .read(&mut buf)
+            .expect("idle connection should close cleanly on read timeout");
+        assert_eq!(n, 0, "expected EOF after server read timeout");
+    }
+}
+
+#[test]
+fn listing_http_refuses_non_context_404_and_huge_sparse_or_json_413() {
+    let dir = TempDir::new("listing-http-limits");
+    let store = LocalDirStore::open(dir.path()).unwrap();
+
+    // Non-context blob (`IndexKind::Manifest`) -> 404.
+    let manifest_env = IndexEnvelope::new(IndexKind::Manifest, vec![], b"not-an-image".to_vec());
+    let (manifest_id, _) = store.put_index(&manifest_env).unwrap();
+    let manifest_hex = hex_encode(&manifest_id.digest);
+
+    // Huge extent-less sparse ImageIndex (100 GiB, 0 extents) -> 413 + close.
+    let sparse_index = ImageIndex {
+        config: ImageConfig::default(),
+        refs: vec![],
+        inodes: vec![
+            ImageInode {
+                id: ImageInodeId(1),
+                kind: InodeKind::Directory,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                nlink: 2,
+                rdev_major: 0,
+                rdev_minor: 0,
+                data_start: 0,
+                data_len: 1,
+            },
+            ImageInode {
+                id: ImageInodeId(2),
+                kind: InodeKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size: 100 * 1024 * 1024 * 1024,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                nlink: 1,
+                rdev_major: 0,
+                rdev_minor: 0,
+                data_start: 0,
+                data_len: 0,
+            },
+        ],
+        dirents: vec![ImageDirent {
+            name_offset: 0,
+            name_len: 10,
+            child: ImageInodeId(2),
+            kind: InodeKind::Regular,
+        }],
+        extents: vec![],
+        string_pool: b"sparse.bin".to_vec(),
+        xattrs: Default::default(),
+    };
+    let (sparse_id, _) = store
+        .put_index(&sparse_index.to_envelope().unwrap())
+        .unwrap();
+    let sparse_hex = hex_encode(&sparse_id.digest);
+    drop(store);
+
+    let server = ServerGuard::spawn_with_env(
+        dir.path(),
+        &[("RVISOR_SERVE_CONTEXTS_MAX_LISTING_JSON_BYTES", "64")],
+    );
+
+    // 1. Non-context blob -> 404.
+    let mut conn = server.connect();
+    let r_404 = conn.request(
+        "GET",
+        &format!("/v1/contexts/{manifest_hex}/listing"),
+        &[],
+        &[],
+    );
+    assert_eq!(r_404.status, 404);
+
+    // 2. Huge sparse file -> 413 + close.
+    let r_sparse = conn.request(
+        "GET",
+        &format!("/v1/contexts/{sparse_hex}/listing"),
+        &[],
+        &[],
+    );
+    assert_eq!(r_sparse.status, 413);
+    assert_eq!(r_sparse.header("connection"), Some("close"));
+    conn.assert_eof();
+
+    // 3. Valid context whose listing JSON exceeds MAX_LISTING_JSON_BYTES (64) -> 413 + close.
+    let fixture = SampleFixture::new();
+    let tar_bytes = fixture.build_tar();
+    let mut conn2 = server.connect();
+    let r_tar = conn2.request("PUT", "/v1/contexts/tar", &[], &tar_bytes);
+    assert_eq!(r_tar.status, 200);
+    let ctx_hex = r_tar.json().get_str("context").unwrap().to_owned();
+
+    let r_json_cap = conn2.request("GET", &format!("/v1/contexts/{ctx_hex}/listing"), &[], &[]);
+    assert_eq!(r_json_cap.status, 413);
+    assert_eq!(r_json_cap.header("connection"), Some("close"));
+    conn2.assert_eof();
+}
+
+#[test]
+fn concurrent_requests_isolate_store_put_bytes() {
+    let dir = TempDir::new("concurrent-put-bytes");
+    let server = ServerGuard::spawn(dir.path());
+    let addr = server.addr;
+
+    // Two concurrent threads each upload distinct unique blobs; their `x-rvisor-store-put-bytes`
+    // headers must report only their own newly written bytes, never mixed.
+    let blob_a = vec![0x11u8; 43_210];
+    let blob_b = vec![0x22u8; 19_876];
+    let framed_a = frame_put_files(&[&blob_a]);
+    let framed_b = frame_put_files(&[&blob_b]);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b1 = std::sync::Arc::clone(&barrier);
+    let b2 = std::sync::Arc::clone(&barrier);
+
+    let t1 = thread::spawn(move || {
+        let mut conn = HttpConn::connect(addr);
+        b1.wait();
+        let r = conn.request("PUT", "/v1/contexts/files", &[], &framed_a);
+        assert_eq!(r.status, 200);
+        r.store_put_bytes()
+    });
+    let t2 = thread::spawn(move || {
+        let mut conn = HttpConn::connect(addr);
+        b2.wait();
+        let r = conn.request("PUT", "/v1/contexts/files", &[], &framed_b);
+        assert_eq!(r.status, 200);
+        r.store_put_bytes()
+    });
+
+    assert_eq!(t1.join().unwrap(), blob_a.len() as u64);
+    assert_eq!(t2.join().unwrap(), blob_b.len() as u64);
 }

@@ -1,16 +1,27 @@
-//! Interim HTTP/1.1 server for `rvisor-image serve-contexts --store <dir> --listen <addr>`.
+//! Interim HTTP/1.1 server for the `serve-contexts` example (`--store <dir> --listen <addr>`).
 //!
 //! **Interim status:** This server exists to benchmark build-context upload transports (issue
 //! #1581) against a real local-directory [`LocalDirStore`] without coupling to the OCI registry
-//! binary. It is interim and will be replaced by whatever issue #1366 settles.
+//! binary or pulling `zstd` / `rustix` into crates that depend on `rvisor-image`. It is interim
+//! and will be replaced by whatever issue #1366 settles.
 //!
-//! # Concurrency and transport
+//! # Concurrency, timeouts, and transport
 //!
-//! Blocking standard-library TCP I/O, one OS thread per accepted connection, no async runtime.
-//! HTTP/1.1 keep-alive is enabled by default; `Connection: close` is honoured. Both
-//! `Content-Length` and `Transfer-Encoding: chunked` request bodies are streamed directly to the
-//! route handler (never buffered whole for the two streaming routes), and `Expect: 100-continue`
-//! is answered with `HTTP/1.1 100 Continue` before the body is read.
+//! Blocking standard-library TCP I/O, one OS thread per accepted connection (capped at
+//! [`MAX_CONCURRENT_CONNECTIONS`]; excess connections are closed immediately without blocking the
+//! accept loop), no async runtime. Every accepted socket has per-read ([`SOCKET_READ_TIMEOUT`])
+//! and per-write ([`SOCKET_WRITE_TIMEOUT`]) timeouts so slow uploads that keep making progress
+//! succeed while stalled or idle sockets are reaped.
+//!
+//! HTTP/1.1 keep-alive is enabled by default; `Connection: close` is honoured. Strict CRLF line
+//! endings are required on request lines, headers, chunk-size lines, and trailers (bare LF or
+//! bare CR is rejected with `400 Bad Request` and `Connection: close`). Unsupported HTTP methods
+//! (`HEAD`, `DELETE`, etc.) receive `405 Method Not Allowed` with `Content-Length: 0`, no body,
+//! and `Connection: close`. Duplicate `Content-Encoding` headers or any encoding other than
+//! `zstd` or `identity` (or `zstd` on routes other than `PUT /v1/contexts/tar`) are rejected with
+//! `400 Bad Request` and `Connection: close`. `Expect: 100-continue` is answered with
+//! `HTTP/1.1 100 Continue` only after every body-independent check (method, route, path hex,
+//! framing, limits, encoding) passes, and never for a request with no body.
 //!
 //! Every response — including errors — carries:
 //! - `x-rvisor-cpu-us`: process CPU time (user + system, all threads) in microseconds since
@@ -21,38 +32,55 @@
 //!
 //! # Limits (refused, never truncated)
 //!
+//! - [`MAX_CONCURRENT_CONNECTIONS`]: `256` concurrent connections.
+//! - [`SOCKET_READ_TIMEOUT`] / [`SOCKET_WRITE_TIMEOUT`]: `60s` per read / write operation.
 //! - [`MAX_HTTP_HEADER_BYTES`]: `16_384` bytes (16 KiB) for the request line plus all headers.
 //! - [`MAX_HTTP_HEADERS`]: `64` headers per request.
 //! - [`MAX_CHUNK_LINE_BYTES`]: `1_024` bytes per chunk-size header line.
 //! - [`MAX_JSON_BODY_BYTES`]: `64 MiB` for `POST /v1/contexts/missing` and
 //!   `POST /v1/contexts/commit`.
+//! - [`MAX_LISTING_JSON_BYTES`]: `64 MiB` for `GET /v1/contexts/<hex>/listing` responses.
 //! - [`MAX_HTTP_TAR_BODY_BYTES`]: `2 GiB` wire body for `PUT /v1/contexts/tar` (decompressed tar
-//!   is additionally bounded by [`IngestOptions::max_layer_uncompressed_bytes`](rvisor_image::IngestOptions::max_layer_uncompressed_bytes),
+//!   and logical file bytes are additionally bounded by
+//!   [`IngestOptions::max_layer_uncompressed_bytes`](rvisor_image::IngestOptions::max_layer_uncompressed_bytes),
 //!   default `2 GiB`).
 //! - [`MAX_HTTP_PUT_FILES_BODY_BYTES`]: `MAX_PUT_FILES_TOTAL_BYTES + 4 * MAX_PUT_FILES_COUNT`
 //!   (`2 GiB + 800_000` bytes) wire body for `PUT /v1/contexts/files`.
 //! - [`MAX_MISSING_DIGESTS`]: `200_000` digests per `POST /v1/contexts/missing`.
-//! - [`MAX_CONTEXT_ENTRIES`]: `200_000` entries per `POST /v1/contexts/commit` or
-//!   `PUT /v1/contexts/tar`.
+//! - [`MAX_CONTEXT_ENTRIES`]: `200_000` entries per `POST /v1/contexts/commit`,
+//!   `PUT /v1/contexts/tar`, or `GET /v1/contexts/<hex>/listing`.
 //! - [`MAX_PUT_FILE_BYTES`]: `256 MiB` maximum single file length in `PUT /v1/contexts/files`.
 //! - [`MAX_PUT_FILES_TOTAL_BYTES`]: `2 GiB` maximum total file payload per `PUT /v1/contexts/files`.
 //! - [`MAX_PUT_FILES_COUNT`]: `200_000` maximum files per `PUT /v1/contexts/files`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
-use rvisor_blob::{LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_blob::{Digest, LocalDirStore, hex_decode_32, hex_encode};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
-    CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
-    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, commit, index_blob_id, ingest_tar, listing,
-    missing, put_files,
+    MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT,
+    MAX_PUT_FILES_TOTAL_BYTES, commit, index_blob_id, ingest_tar, listing, missing, put_files,
 };
 use rvisor_image::json::{JsonValue, push_json_string};
+
+/// Maximum number of concurrent TCP connections served simultaneously.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Per-read socket timeout applied to every accepted connection (60 seconds).
+pub const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-write socket timeout applied to every accepted connection (60 seconds).
+pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Short back-off when `accept()` or `thread::Builder::spawn()` fails due to resource exhaustion.
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Maximum total byte length of the HTTP request line plus all header lines (16 KiB).
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -67,6 +95,9 @@ pub const MAX_CHUNK_LINE_BYTES: usize = 1024;
 /// (64 MiB).
 pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum JSON response body size built by `GET /v1/contexts/<hex>/listing` (64 MiB).
+pub const MAX_LISTING_JSON_BYTES: usize = MAX_JSON_BODY_BYTES;
+
 /// Maximum HTTP request wire body size for `PUT /v1/contexts/tar` (2 GiB).
 pub const MAX_HTTP_TAR_BODY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -79,8 +110,68 @@ pub const MAX_HTTP_PUT_FILES_BODY_BYTES: u64 =
 const _LIMIT_ASSERTIONS: (usize, usize, u32) =
     (MAX_MISSING_DIGESTS, MAX_CONTEXT_ENTRIES, MAX_PUT_FILE_BYTES);
 
+/// Runtime configuration for [`serve_contexts`].
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub max_connections: usize,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub max_listing_json_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            read_timeout: SOCKET_READ_TIMEOUT,
+            write_timeout: SOCKET_WRITE_TIMEOUT,
+            max_listing_json_bytes: MAX_LISTING_JSON_BYTES,
+        }
+    }
+}
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn is_resource_exhaustion(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(|code| {
+        let e = rustix::io::Errno::from_raw_os_error(code);
+        matches!(
+            e,
+            rustix::io::Errno::MFILE
+                | rustix::io::Errno::NFILE
+                | rustix::io::Errno::NOMEM
+                | rustix::io::Errno::NOBUFS
+        )
+    })
+}
+
 /// Open `<store_dir>`, bind `<listen_addr>`, print `listening=<ip:port>`, and serve forever.
-pub fn serve_contexts(store_dir: &Path, listen_addr: &str) -> Result<(), String> {
+pub fn serve_contexts(
+    store_dir: &Path,
+    listen_addr: &str,
+    config: ServerConfig,
+) -> Result<(), String> {
     let store = Arc::new(
         LocalDirStore::open(store_dir)
             .map_err(|e| format!("cannot open store dir `{}`: {e}", store_dir.display()))?,
@@ -99,22 +190,47 @@ pub fn serve_contexts(store_dir: &Path, listen_addr: &str) -> Result<(), String>
     }
 
     let opts = Arc::new(ContextUploadOptions::default());
+    let config = Arc::new(config);
+    let active_connections = Arc::new(AtomicUsize::new(0));
+
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("rvisor-image serve-contexts: accept error: {e}");
+                eprintln!("serve-contexts: accept error: {e}");
+                if is_resource_exhaustion(&e) {
+                    thread::sleep(ACCEPT_ERROR_BACKOFF);
+                }
                 continue;
             }
         };
+
+        let Some(permit) =
+            ConnectionPermit::try_acquire(&active_connections, config.max_connections)
+        else {
+            // Connection cap reached: refuse immediately by closing the accepted socket so the
+            // accept loop never blocks.
+            let _ = stream.shutdown(Shutdown::Both);
+            drop(stream);
+            continue;
+        };
+
         let store = Arc::clone(&store);
         let opts = Arc::clone(&opts);
-        let _ = thread::spawn(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                handle_connection(stream, &store, &opts);
-            }));
-        });
+        let cfg = Arc::clone(&config);
+        let spawn_res = thread::Builder::new()
+            .name("serve-contexts-conn".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    handle_connection(stream, &store, &opts, &cfg);
+                }));
+            });
+        if let Err(e) = spawn_res {
+            eprintln!("serve-contexts: failed to spawn connection thread: {e}");
+            thread::sleep(ACCEPT_ERROR_BACKOFF);
+        }
     }
     Ok(())
 }
@@ -147,15 +263,15 @@ struct ParsedRequest {
 enum HeaderParseError {
     CleanEof,
     Io,
-    BadRequest(String),
+    BadRequest { message: String, is_head: bool },
 }
 
-enum Route<'a> {
+enum Route {
     Tar,
     Missing,
     Files,
     Commit,
-    Listing(&'a str),
+    Listing(Digest),
 }
 
 struct Response {
@@ -172,6 +288,15 @@ impl Response {
             body,
             store_put_bytes,
             force_close: false,
+        }
+    }
+
+    fn empty(status: u16, force_close: bool) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            store_put_bytes: 0,
+            force_close,
         }
     }
 
@@ -211,16 +336,27 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-fn handle_connection(stream: TcpStream, store: &LocalDirStore, opts: &ContextUploadOptions) {
+fn handle_connection(
+    stream: TcpStream,
+    store: &LocalDirStore,
+    opts: &ContextUploadOptions,
+    cfg: &ServerConfig,
+) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(cfg.read_timeout));
+    let _ = stream.set_write_timeout(Some(cfg.write_timeout));
     let mut reader = BufReader::new(stream);
 
     loop {
         let req = match read_request_head(&mut reader) {
             Ok(req) => req,
             Err(HeaderParseError::CleanEof | HeaderParseError::Io) => return,
-            Err(HeaderParseError::BadRequest(msg)) => {
-                let resp = Response::error(400, &msg, 0, true);
+            Err(HeaderParseError::BadRequest { message, is_head }) => {
+                let resp = if is_head {
+                    Response::empty(400, true)
+                } else {
+                    Response::error(400, &message, 0, true)
+                };
                 let _ = write_response(reader.get_mut(), &resp, true);
                 return;
             }
@@ -228,7 +364,7 @@ fn handle_connection(stream: TcpStream, store: &LocalDirStore, opts: &ContextUpl
 
         let mut close_after = req.close_after;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            dispatch_request(&mut reader, &req, store, opts)
+            dispatch_request(&mut reader, &req, store, opts, cfg)
         }));
 
         let resp = match result {
@@ -240,7 +376,11 @@ fn handle_connection(stream: TcpStream, store: &LocalDirStore, opts: &ContextUpl
             }
             Err(_) => {
                 close_after = true;
-                Response::error(500, "internal server error", 0, true)
+                if req.method == "HEAD" {
+                    Response::empty(500, true)
+                } else {
+                    Response::error(500, "internal server error", 0, true)
+                }
             }
         };
 
@@ -255,12 +395,19 @@ fn dispatch_request(
     req: &ParsedRequest,
     store: &LocalDirStore,
     opts: &ContextUploadOptions,
+    cfg: &ServerConfig,
 ) -> (Response, bool) {
+    // Any method this server does not serve (including HEAD) receives 405 with Content-Length: 0,
+    // no body, and Connection: close before any route handling or 100 Continue.
+    if !matches!(req.method.as_str(), "GET" | "POST" | "PUT") {
+        return (Response::empty(405, true), false);
+    }
+
     let route = match match_route(&req.method, &req.path) {
         Ok(r) => r,
         Err((status, msg)) => {
             let body_clean = req.framing == BodyFraming::Empty;
-            return (Response::error(status, msg, 0, !body_clean), body_clean);
+            return (Response::error(status, &msg, 0, !body_clean), body_clean);
         }
     };
 
@@ -270,6 +417,15 @@ fn dispatch_request(
         Route::Missing | Route::Commit => MAX_JSON_BODY_BYTES as u64,
         Route::Listing(_) => 0,
     };
+
+    // Routes that take no body refuse any non-empty framing (including Transfer-Encoding: chunked)
+    // before answering `Expect: 100-continue`.
+    if max_body_bytes == 0 && req.framing != BodyFraming::Empty {
+        return (
+            Response::error(400, "route does not accept a request body", 0, true),
+            false,
+        );
+    }
 
     // Enforce Content-Length limit before answering `Expect: 100-continue` or reading the body.
     if let BodyFraming::ContentLength(len) = req.framing
@@ -286,29 +442,38 @@ fn dispatch_request(
         );
     }
 
-    // Validate Content-Encoding for tar route before sending `100 Continue`.
-    let tar_zstd = match route {
-        Route::Tar => match req.content_encoding.as_deref() {
-            None | Some("identity") => false,
-            Some("zstd") => true,
-            Some(other) => {
-                let body_clean = req.framing == BodyFraming::Empty;
-                return (
-                    Response::error(
-                        400,
-                        &format!("unsupported Content-Encoding {other:?}"),
-                        0,
-                        !body_clean,
-                    ),
-                    body_clean,
-                );
-            }
-        },
-        _ => false,
+    // Validate route-level Content-Encoding before sending `100 Continue`.
+    // (`read_request_head` already rejected duplicate headers and values outside zstd/identity.)
+    let tar_zstd = match (&route, req.content_encoding.as_deref()) {
+        (Route::Tar, Some("zstd")) => true,
+        (_, None | Some("identity")) => false,
+        (_, Some("zstd")) => {
+            return (
+                Response::error(
+                    400,
+                    "Content-Encoding \"zstd\" is only supported on PUT /v1/contexts/tar",
+                    0,
+                    true,
+                ),
+                false,
+            );
+        }
+        (_, Some(other)) => {
+            return (
+                Response::error(
+                    400,
+                    &format!("unsupported Content-Encoding {other:?}"),
+                    0,
+                    true,
+                ),
+                false,
+            );
+        }
     };
 
-    // Answer `Expect: 100-continue` before reading the request body.
-    if req.expect_continue {
+    // Answer `Expect: 100-continue` only after every body-independent check has passed, and never
+    // for a request with no body.
+    if req.expect_continue && req.framing != BodyFraming::Empty {
         let out = reader.get_mut();
         if out
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
@@ -329,41 +494,41 @@ fn dispatch_request(
         Route::Missing => handle_missing(&mut body, store, opts),
         Route::Files => handle_files(&mut body, store, opts),
         Route::Commit => handle_commit(&mut body, store, opts),
-        Route::Listing(hex) => handle_listing(hex, store, opts),
+        Route::Listing(digest) => handle_listing(digest, store, opts, cfg.max_listing_json_bytes),
     };
 
     let body_clean = body.is_eof() && body.error().is_none() && !resp.force_close;
     (resp, body_clean)
 }
 
-fn match_route<'a>(method: &str, path: &'a str) -> Result<Route<'a>, (u16, &'static str)> {
+fn match_route(method: &str, path: &str) -> Result<Route, (u16, String)> {
     match path {
         "/v1/contexts/tar" => {
             if method == "PUT" {
                 Ok(Route::Tar)
             } else {
-                Err((405, "method not allowed"))
+                Err((405, "method not allowed".into()))
             }
         }
         "/v1/contexts/missing" => {
             if method == "POST" {
                 Ok(Route::Missing)
             } else {
-                Err((405, "method not allowed"))
+                Err((405, "method not allowed".into()))
             }
         }
         "/v1/contexts/files" => {
             if method == "PUT" {
                 Ok(Route::Files)
             } else {
-                Err((405, "method not allowed"))
+                Err((405, "method not allowed".into()))
             }
         }
         "/v1/contexts/commit" => {
             if method == "POST" {
                 Ok(Route::Commit)
             } else {
-                Err((405, "method not allowed"))
+                Err((405, "method not allowed".into()))
             }
         }
         _ => {
@@ -371,13 +536,14 @@ fn match_route<'a>(method: &str, path: &'a str) -> Result<Route<'a>, (u16, &'sta
                 && let Some(hex) = rest.strip_suffix("/listing")
                 && !hex.contains('/')
             {
-                if method == "GET" {
-                    Ok(Route::Listing(hex))
-                } else {
-                    Err((405, "method not allowed"))
+                if method != "GET" {
+                    return Err((405, "method not allowed".into()));
                 }
+                let digest = hex_decode_32(hex)
+                    .map_err(|e| (400, format!("invalid context digest: {e}")))?;
+                Ok(Route::Listing(digest))
             } else {
-                Err((404, "not found"))
+                Err((404, "not found".into()))
             }
         }
     }
@@ -393,42 +559,43 @@ fn handle_tar(
     store: &LocalDirStore,
     opts: &ContextUploadOptions,
 ) -> Response {
-    let counting = CountingStore::new(store);
     let res = if zstd_compressed {
         match zstd::stream::read::Decoder::new(&mut *body) {
             Ok(decoder) => {
-                let r = ingest_tar(&counting, decoder, opts);
-                if r.is_ok() {
+                let r = ingest_tar(store, decoder, opts);
+                if let Ok(tar_res) = r {
                     // Ensure chunked framing terminator (0\r\n\r\n) after the zstd frame is
                     // consumed so keep-alive stays synchronized.
                     let mut probe = [0u8; 1];
                     match body.read(&mut probe) {
-                        Ok(0) => {}
+                        Ok(0) => Ok(tar_res),
                         Ok(_) => {
                             return Response::error(
                                 400,
                                 "unexpected trailing bytes after zstd stream",
-                                counting.new_bytes(),
+                                tar_res.store_put_bytes,
                                 true,
                             );
                         }
                         Err(_) => {
-                            return map_body_error(body, counting.new_bytes());
+                            return map_body_error(body, tar_res.store_put_bytes);
                         }
                     }
+                } else {
+                    r
                 }
-                r
             }
             Err(e) => Err(ContextUploadError::InvalidInput(format!(
                 "invalid zstd stream: {e}"
             ))),
         }
     } else {
-        ingest_tar(&counting, &mut *body, opts)
+        ingest_tar(store, &mut *body, opts)
     };
 
     if body.error().is_some() {
-        return map_body_error(body, counting.new_bytes());
+        let put_bytes = res.as_ref().map_or(0, |r| r.store_put_bytes);
+        return map_body_error(body, put_bytes);
     }
 
     match res {
@@ -437,9 +604,9 @@ fn handle_tar(
                 "{{\"context\":\"{}\"}}",
                 hex_encode(&tar_res.context_id.digest)
             );
-            Response::ok(json, counting.new_bytes())
+            Response::ok(json, tar_res.store_put_bytes)
         }
-        Err(err) => map_upload_error(err, counting.new_bytes()),
+        Err(err) => map_upload_error(err, 0),
     }
 }
 
@@ -448,49 +615,55 @@ fn handle_missing(
     store: &LocalDirStore,
     opts: &ContextUploadOptions,
 ) -> Response {
-    let raw = match read_json_body(body) {
-        Ok(b) => b,
-        Err(resp) => return resp,
+    let doc = {
+        let raw = match read_json_body(body) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        match JsonValue::parse_bytes(&raw) {
+            Ok(v) => v,
+            Err(e) => return Response::error(400, &e.to_string(), 0, false),
+        }
     };
 
-    let doc = match JsonValue::parse_bytes(&raw) {
-        Ok(v) => v,
-        Err(e) => return Response::error(400, &e.to_string(), 0, false),
-    };
-    let Some(arr) = doc.get_array("digests") else {
-        return Response::error(400, "missing required \"digests\" array", 0, false);
-    };
-    if arr.len() > opts.max_missing_digests {
-        return Response::error(
-            413,
-            &format!(
-                "missing request has {} digests, exceeding limit of {}",
-                arr.len(),
-                opts.max_missing_digests
-            ),
-            0,
-            true,
-        );
-    }
-
-    let mut digests = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let Some(hex) = item.as_str() else {
+    let digests = {
+        let Some(arr) = doc.get_array("digests") else {
+            return Response::error(400, "missing required \"digests\" array", 0, false);
+        };
+        if arr.len() > opts.max_missing_digests {
             return Response::error(
-                400,
-                &format!("digests[{idx}] must be a hex string"),
+                413,
+                &format!(
+                    "missing request has {} digests, exceeding limit of {}",
+                    arr.len(),
+                    opts.max_missing_digests
+                ),
                 0,
-                false,
+                true,
             );
-        };
-        let digest = match hex_decode_32(hex) {
-            Ok(d) => d,
-            Err(e) => {
-                return Response::error(400, &format!("digests[{idx}]: {e}"), 0, false);
-            }
-        };
-        digests.push(digest);
-    }
+        }
+
+        let mut digests = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(hex) = item.as_str() else {
+                return Response::error(
+                    400,
+                    &format!("digests[{idx}] must be a hex string"),
+                    0,
+                    false,
+                );
+            };
+            let digest = match hex_decode_32(hex) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Response::error(400, &format!("digests[{idx}]: {e}"), 0, false);
+                }
+            };
+            digests.push(digest);
+        }
+        digests
+    };
+    drop(doc);
 
     match missing(store, &digests, opts) {
         Ok(absent) => {
@@ -516,10 +689,10 @@ fn handle_files(
     store: &LocalDirStore,
     opts: &ContextUploadOptions,
 ) -> Response {
-    let counting = CountingStore::new(store);
-    let res = put_files(&counting, &mut *body, opts);
+    let res = put_files(store, &mut *body, opts);
     if body.error().is_some() {
-        return map_body_error(body, counting.new_bytes());
+        let put_bytes = res.as_ref().map_or(0, |r| r.store_put_bytes);
+        return map_body_error(body, put_bytes);
     }
     match res {
         Ok(put_res) => {
@@ -527,9 +700,9 @@ fn handle_files(
                 "{{\"stored\":{},\"bytes\":{}}}",
                 put_res.stored, put_res.bytes
             );
-            Response::ok(json, counting.new_bytes())
+            Response::ok(json, put_res.store_put_bytes)
         }
-        Err(err) => map_upload_error(err, counting.new_bytes()),
+        Err(err) => map_upload_error(err, 0),
     }
 }
 
@@ -538,46 +711,57 @@ fn handle_commit(
     store: &LocalDirStore,
     opts: &ContextUploadOptions,
 ) -> Response {
-    let raw = match read_json_body(body) {
-        Ok(b) => b,
-        Err(resp) => return resp,
+    // Drop the raw request bytes immediately after JSON parsing and drop the parsed DOM before
+    // running `commit` so peak memory stays bounded on large manifests.
+    let doc = {
+        let raw = match read_json_body(body) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        match JsonValue::parse_bytes(&raw) {
+            Ok(v) => v,
+            Err(e) => return Response::error(400, &e.to_string(), 0, false),
+        }
     };
 
-    let doc = match JsonValue::parse_bytes(&raw) {
-        Ok(v) => v,
-        Err(e) => return Response::error(400, &e.to_string(), 0, false),
-    };
-    let Some(arr) = doc.get_array("entries") else {
-        return Response::error(400, "missing required \"entries\" array", 0, false);
-    };
-    if arr.len() > opts.max_entries {
-        return Response::error(
-            413,
-            &format!(
-                "manifest has {} entries, exceeding limit of {}",
-                arr.len(),
-                opts.max_entries
-            ),
-            0,
-            true,
-        );
-    }
+    let entries = {
+        let Some(arr) = doc.get_array("entries") else {
+            return Response::error(400, "missing required \"entries\" array", 0, false);
+        };
+        if arr.len() > opts.max_entries {
+            return Response::error(
+                413,
+                &format!(
+                    "manifest has {} entries, exceeding limit of {}",
+                    arr.len(),
+                    opts.max_entries
+                ),
+                0,
+                true,
+            );
+        }
 
-    let mut entries = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        match parse_context_entry_json(item) {
-            Ok(entry) => entries.push(entry),
-            Err(msg) => {
-                return Response::error(400, &format!("entries[{idx}]: {msg}"), 0, false);
+        let mut entries = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            match parse_context_entry_json(item) {
+                Ok(entry) => entries.push(entry),
+                Err(msg) => {
+                    return Response::error(400, &format!("entries[{idx}]: {msg}"), 0, false);
+                }
             }
         }
-    }
+        entries
+    };
+    drop(doc);
 
-    let counting = CountingStore::new(store);
-    match commit(&counting, &entries, opts) {
-        Ok(CommitResult::Committed { context_id, .. }) => {
+    match commit(store, &entries, opts) {
+        Ok(CommitResult::Committed {
+            context_id,
+            store_put_bytes,
+            ..
+        }) => {
             let json = format!("{{\"context\":\"{}\"}}", hex_encode(&context_id.digest));
-            Response::ok(json, counting.new_bytes())
+            Response::ok(json, store_put_bytes)
         }
         Ok(CommitResult::Missing(absent)) => {
             let mut json = String::with_capacity(16 + absent.len() * 67);
@@ -593,21 +777,27 @@ fn handle_commit(
             json.push_str("]}");
             Response::json(409, json, 0, false)
         }
-        Err(err) => map_upload_error(err, counting.new_bytes()),
+        Err(err) => map_upload_error(err, 0),
     }
 }
 
-fn handle_listing(hex: &str, store: &LocalDirStore, opts: &ContextUploadOptions) -> Response {
-    let digest = match hex_decode_32(hex) {
-        Ok(d) => d,
-        Err(e) => return Response::error(400, &format!("invalid context digest: {e}"), 0, false),
-    };
+fn handle_listing(
+    digest: Digest,
+    store: &LocalDirStore,
+    opts: &ContextUploadOptions,
+    max_listing_json_bytes: usize,
+) -> Response {
     let context_id = index_blob_id(digest);
     match listing(store, &context_id, opts) {
-        Ok(entries) => {
-            let json = encode_entries_json(&entries);
-            Response::ok(json, 0)
-        }
+        Ok(entries) => match encode_entries_json(&entries, max_listing_json_bytes) {
+            Ok(json) => Response::ok(json, 0),
+            Err(()) => Response::error(
+                413,
+                &format!("context listing JSON exceeds maximum of {max_listing_json_bytes} bytes"),
+                0,
+                true,
+            ),
+        },
         Err(ContextUploadError::NotFound(_)) => Response::error(404, "context not found", 0, false),
         Err(err) => map_upload_error(err, 0),
     }
@@ -676,11 +866,18 @@ fn parse_context_entry_json(val: &JsonValue) -> Result<ContextEntry, String> {
     })
 }
 
-fn encode_entries_json(entries: &[ContextEntry]) -> String {
+fn encode_entries_json(entries: &[ContextEntry], max_bytes: usize) -> Result<String, ()> {
     use std::fmt::Write as _;
 
-    let mut out = String::with_capacity(16 + entries.len() * 128);
+    let initial_cap = 16usize
+        .saturating_add(entries.len().saturating_mul(128))
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut out = String::with_capacity(initial_cap);
     out.push_str("{\"entries\":[");
+    if out.len().saturating_add(2) > max_bytes {
+        return Err(());
+    }
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -709,9 +906,12 @@ fn encode_entries_json(entries: &[ContextEntry]) -> String {
             }
         }
         out.push('}');
+        if out.len().saturating_add(2) > max_bytes {
+            return Err(());
+        }
     }
     out.push_str("]}");
-    out
+    Ok(out)
 }
 
 fn map_body_error(body: &BodyReader<'_, TcpStream>, store_put_bytes: u64) -> Response {
@@ -741,37 +941,38 @@ fn map_upload_error(err: ContextUploadError, store_put_bytes: u64) -> Response {
 
 fn read_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedRequest, HeaderParseError> {
     let mut budget = MAX_HTTP_HEADER_BYTES;
-    let req_line = match read_crlf_line(reader, &mut budget, true)? {
+    let req_line = match read_crlf_line(reader, &mut budget, true, false)? {
         Some(line) => line,
         None => return Err(HeaderParseError::CleanEof),
     };
-    let req_str = std::str::from_utf8(&req_line)
-        .map_err(|_| HeaderParseError::BadRequest("request line is not valid UTF-8".into()))?;
+    let req_str = std::str::from_utf8(&req_line).map_err(|_| HeaderParseError::BadRequest {
+        message: "request line is not valid UTF-8".into(),
+        is_head: false,
+    })?;
+    let is_head = req_str.starts_with("HEAD ");
+    let bad = |message: String| HeaderParseError::BadRequest { message, is_head };
+
     let mut parts = req_str.split(' ');
     let method = parts
         .next()
         .filter(|s| !s.is_empty() && s.bytes().all(is_tchar))
-        .ok_or_else(|| HeaderParseError::BadRequest("malformed HTTP method".into()))?;
+        .ok_or_else(|| bad("malformed HTTP method".into()))?;
     let path = parts
         .next()
         .filter(|s| s.starts_with('/'))
-        .ok_or_else(|| HeaderParseError::BadRequest("malformed request target".into()))?;
+        .ok_or_else(|| bad("malformed request target".into()))?;
     let version = parts
         .next()
-        .ok_or_else(|| HeaderParseError::BadRequest("missing HTTP version".into()))?;
+        .ok_or_else(|| bad("missing HTTP version".into()))?;
     if parts.next().is_some() {
-        return Err(HeaderParseError::BadRequest(
-            "unexpected extra tokens in request line".into(),
-        ));
+        return Err(bad("unexpected extra tokens in request line".into()));
     }
 
     let mut close_after = match version {
         "HTTP/1.1" => false,
         "HTTP/1.0" => true,
         _ => {
-            return Err(HeaderParseError::BadRequest(format!(
-                "unsupported HTTP version {version:?}"
-            )));
+            return Err(bad(format!("unsupported HTTP version {version:?}")));
         }
     };
 
@@ -782,7 +983,7 @@ fn read_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedRequest,
     let mut content_encoding: Option<String> = None;
 
     loop {
-        let Some(line) = read_crlf_line(reader, &mut budget, false)? else {
+        let Some(line) = read_crlf_line(reader, &mut budget, false, is_head)? else {
             return Err(HeaderParseError::Io);
         };
         if line.is_empty() {
@@ -790,55 +991,43 @@ fn read_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedRequest,
         }
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
-            return Err(HeaderParseError::BadRequest(format!(
+            return Err(bad(format!(
                 "request exceeds maximum of {MAX_HTTP_HEADERS} headers"
             )));
         }
 
-        let line_str = std::str::from_utf8(&line)
-            .map_err(|_| HeaderParseError::BadRequest("header line is not valid UTF-8".into()))?;
+        let line_str =
+            std::str::from_utf8(&line).map_err(|_| bad("header line is not valid UTF-8".into()))?;
         let Some((raw_name, raw_val)) = line_str.split_once(':') else {
-            return Err(HeaderParseError::BadRequest(
-                "malformed header line (missing ':')".into(),
-            ));
+            return Err(bad("malformed header line (missing ':')".into()));
         };
         if raw_name.is_empty() || !raw_name.bytes().all(is_tchar) {
-            return Err(HeaderParseError::BadRequest("invalid header name".into()));
+            return Err(bad("invalid header name".into()));
         }
         let val = raw_val.trim_matches(|c| c == ' ' || c == '\t');
         if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return Err(HeaderParseError::BadRequest(
-                "invalid control character in header value".into(),
-            ));
+            return Err(bad("invalid control character in header value".into()));
         }
 
         if raw_name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(HeaderParseError::BadRequest(
-                    "duplicate Content-Length header".into(),
-                ));
+                return Err(bad("duplicate Content-Length header".into()));
             }
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(HeaderParseError::BadRequest(
-                    "malformed Content-Length header".into(),
-                ));
+                return Err(bad("malformed Content-Length header".into()));
             }
-            let len = val.parse::<u64>().map_err(|_| {
-                HeaderParseError::BadRequest("Content-Length value overflows u64".into())
-            })?;
+            let len = val
+                .parse::<u64>()
+                .map_err(|_| bad("Content-Length value overflows u64".into()))?;
             content_length = Some(len);
         } else if raw_name.eq_ignore_ascii_case("transfer-encoding") {
             if chunked {
-                return Err(HeaderParseError::BadRequest(
-                    "duplicate Transfer-Encoding header".into(),
-                ));
+                return Err(bad("duplicate Transfer-Encoding header".into()));
             }
             if val.eq_ignore_ascii_case("chunked") {
                 chunked = true;
             } else {
-                return Err(HeaderParseError::BadRequest(format!(
-                    "unsupported Transfer-Encoding {val:?}"
-                )));
+                return Err(bad(format!("unsupported Transfer-Encoding {val:?}")));
             }
         } else if raw_name.eq_ignore_ascii_case("connection") {
             for tok in val.split(',').map(str::trim) {
@@ -852,17 +1041,24 @@ fn read_request_head(reader: &mut BufReader<TcpStream>) -> Result<ParsedRequest,
             if val.eq_ignore_ascii_case("100-continue") {
                 expect_continue = true;
             } else {
-                return Err(HeaderParseError::BadRequest(format!(
-                    "unsupported Expect header {val:?}"
-                )));
+                return Err(bad(format!("unsupported Expect header {val:?}")));
             }
         } else if raw_name.eq_ignore_ascii_case("content-encoding") {
-            content_encoding = Some(val.to_ascii_lowercase());
+            if content_encoding.is_some() {
+                return Err(bad("duplicate Content-Encoding header".into()));
+            }
+            let lowered = val.to_ascii_lowercase();
+            if !matches!(lowered.as_str(), "zstd" | "identity") {
+                return Err(bad(format!(
+                    "unsupported Content-Encoding {val:?} (only \"zstd\" and \"identity\" are supported)"
+                )));
+            }
+            content_encoding = Some(lowered);
         }
     }
 
     if chunked && content_length.is_some() {
-        return Err(HeaderParseError::BadRequest(
+        return Err(bad(
             "request must not carry both Content-Length and Transfer-Encoding".into(),
         ));
     }
@@ -893,6 +1089,7 @@ fn read_crlf_line(
     reader: &mut BufReader<TcpStream>,
     budget: &mut usize,
     allow_clean_eof: bool,
+    is_head: bool,
 ) -> Result<Option<Vec<u8>>, HeaderParseError> {
     let mut line = Vec::new();
     loop {
@@ -910,28 +1107,34 @@ fn read_crlf_line(
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if take > *budget {
-                return Err(HeaderParseError::BadRequest(format!(
-                    "request headers exceed {MAX_HTTP_HEADER_BYTES} byte limit"
-                )));
+                return Err(HeaderParseError::BadRequest {
+                    message: format!("request headers exceed {MAX_HTTP_HEADER_BYTES} byte limit"),
+                    is_head,
+                });
             }
             *budget -= take;
             line.extend_from_slice(&buf[..pos]);
             reader.consume(take);
-            if line.last() == Some(&b'\r') {
-                line.pop();
+            if line.pop() != Some(b'\r') {
+                return Err(HeaderParseError::BadRequest {
+                    message: "HTTP line missing CRLF terminator".into(),
+                    is_head,
+                });
             }
             if line.contains(&b'\r') {
-                return Err(HeaderParseError::BadRequest(
-                    "bare CR inside HTTP header line".into(),
-                ));
+                return Err(HeaderParseError::BadRequest {
+                    message: "bare CR inside HTTP header line".into(),
+                    is_head,
+                });
             }
             return Ok(Some(line));
         }
         let avail = buf.len();
         if avail > *budget {
-            return Err(HeaderParseError::BadRequest(format!(
-                "request headers exceed {MAX_HTTP_HEADER_BYTES} byte limit"
-            )));
+            return Err(HeaderParseError::BadRequest {
+                message: format!("request headers exceed {MAX_HTTP_HEADER_BYTES} byte limit"),
+                is_head,
+            });
         }
         *budget -= avail;
         line.extend_from_slice(buf);
@@ -1082,19 +1285,21 @@ impl<R: Read> Read for BodyReader<'_, R> {
                                 return Err(io_err);
                             }
                         };
-                        let size_str = match std::str::from_utf8(&line) {
-                            Ok(s) => s.split(';').next().unwrap_or("").trim(),
+                        let line_str = match std::str::from_utf8(&line) {
+                            Ok(s) => s,
                             Err(_) => {
                                 let msg = "non-UTF-8 chunk size line".to_owned();
                                 self.error = Some(BodyError::Malformed(msg.clone()));
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
                             }
                         };
-                        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            let msg = format!("malformed chunk size {size_str:?}");
-                            self.error = Some(BodyError::Malformed(msg.clone()));
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
-                        }
+                        let size_str = match parse_chunk_size_hex(line_str) {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                self.error = Some(BodyError::Malformed(msg.clone()));
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                            }
+                        };
                         let chunk_len = match u64::from_str_radix(size_str, 16) {
                             Ok(n) => n,
                             Err(_) => {
@@ -1166,6 +1371,26 @@ impl<R: Read> Read for BodyReader<'_, R> {
     }
 }
 
+fn parse_chunk_size_hex(line: &str) -> Result<&str, String> {
+    let (before_ext, has_ext) = match line.split_once(';') {
+        Some((before, _)) => (before, true),
+        None => (line, false),
+    };
+    let hex_len = before_ext.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if hex_len == 0 {
+        return Err(format!("malformed chunk size {before_ext:?}"));
+    }
+    let trailing = &before_ext[hex_len..];
+    if has_ext {
+        if !trailing.bytes().all(|b| b == b' ' || b == b'\t') {
+            return Err(format!("malformed chunk size {before_ext:?}"));
+        }
+    } else if !trailing.is_empty() {
+        return Err(format!("malformed chunk size {before_ext:?}"));
+    }
+    Ok(&before_ext[..hex_len])
+}
+
 fn read_chunk_line<R: Read>(
     reader: &mut BufReader<R>,
     max_len: usize,
@@ -1190,12 +1415,14 @@ fn read_chunk_line<R: Read>(
             }
             line.extend_from_slice(&buf[..pos]);
             reader.consume(take);
-            if line.last() != Some(&b'\r') {
+            if line.pop() != Some(b'\r') {
                 return Err(BodyError::Malformed(
                     "chunk header line missing CRLF".into(),
                 ));
             }
-            line.pop();
+            if line.contains(&b'\r') {
+                return Err(BodyError::Malformed("bare CR inside chunk line".into()));
+            }
             return Ok(line);
         }
         let avail = buf.len();
@@ -1254,6 +1481,8 @@ fn write_response(stream: &mut TcpStream, resp: &Response, close: bool) -> io::R
         resp.store_put_bytes,
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(resp.body.as_bytes())?;
+    if !resp.body.is_empty() {
+        stream.write_all(resp.body.as_bytes())?;
+    }
     stream.flush()
 }

@@ -2,8 +2,6 @@
 
 //! `rvisor-image`: put an image into a blob directory as `RVIM` and write its cold-boot spec.
 
-mod context_server;
-
 use std::env;
 use std::fs::File;
 use std::io::Write;
@@ -27,7 +25,6 @@ Usage:
   rvisor-image spec <image-id> --blob-dir <dir> [--env K=V]... [-- <argv>...]
   rvisor-image inspect <image-id> --blob-dir <dir>
   rvisor-image ls <image-id> --blob-dir <dir> [--hash]
-  rvisor-image serve-contexts --store <dir> --listen <addr>
   rvisor-image version | -V | --version
 
 pull     fetches <ref> (e.g. ubuntu:24.04) from its OCI registry.
@@ -42,8 +39,6 @@ ls       prints one line per path, its fields separated by single spaces:
          and including space, a backslash or DEL in a path or target is written as \\xNN, so
          neither holds a space: a line splits on spaces into 7 fields, 9 for a symlink (7 if its
          target is empty) and 8 for a device.
-serve-contexts
-         (interim) serves build-context upload endpoints over HTTP/1.1 backed by <dir> until killed.
 
 --platform picks one image of a multi-platform index or OCI layout (default: the host's).
 pull, import and spec print three lines on stdout:
@@ -56,11 +51,6 @@ Exit status: 0, 1 for a failure, 2 for a bad command line.";
 
 const FORMATS: [&str; 4] = ["docker-save", "oci", "rootfs", "dir"];
 const HASH_CHUNK: usize = 1 << 20;
-
-enum Command {
-    Standard(Box<Args>),
-    ServeContexts { store: PathBuf, listen: String },
-}
 
 struct Args {
     command: String,
@@ -95,18 +85,14 @@ fn main() -> ExitCode {
         Ok(raw) => parse_args(raw.into_iter()),
         Err(_) => Err("arguments must be UTF-8".to_owned()),
     };
-    let cmd = match parsed {
-        Ok(cmd) => cmd,
+    let args = match parsed {
+        Ok(args) => args,
         Err(msg) => {
             eprintln!("rvisor-image: {msg}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    let res = match cmd {
-        Command::Standard(args) => run(&args),
-        Command::ServeContexts { store, listen } => context_server::serve_contexts(&store, &listen),
-    };
-    match res {
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("rvisor-image: {msg}");
@@ -115,32 +101,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = it.next().ok_or("missing command")?;
-    if command == "serve-contexts" {
-        let mut store = None;
-        let mut listen = None;
-        while let Some(arg) = it.next() {
-            match arg.as_str() {
-                "--store" => {
-                    store = Some(PathBuf::from(
-                        it.next().ok_or("`--store` requires a value")?,
-                    ));
-                }
-                "--listen" => {
-                    listen = Some(it.next().ok_or("`--listen` requires a value")?);
-                }
-                flag if flag.starts_with("--") => {
-                    return Err(format!("`serve-contexts` does not take `{flag}`"));
-                }
-                _ => return Err(format!("unexpected argument `{arg}`")),
-            }
-        }
-        return Ok(Command::ServeContexts {
-            store: store.ok_or("missing required option `--store <dir>`")?,
-            listen: listen.ok_or("missing required option `--listen <addr>`")?,
-        });
-    }
     if !matches!(
         command.as_str(),
         "pull" | "import" | "spec" | "inspect" | "ls"
@@ -258,7 +220,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
         ),
         _ => None,
     };
-    Ok(Command::Standard(Box::new(Args {
+    Ok(Args {
         command,
         target,
         image_id,
@@ -275,7 +237,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Command, String> {
         max_total_inodes,
         env,
         argv,
-    })))
+    })
 }
 
 fn parse_pos_u64(flag: &str, raw: &str) -> Result<u64, String> {

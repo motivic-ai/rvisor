@@ -9,17 +9,17 @@ readme.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
-rustix = { workspace = true, features = ["time"] }
 rustls = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-protocol = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 webpki-roots = { workspace = true }
-zstd = { workspace = true }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 rvisor-worker-pager = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true
