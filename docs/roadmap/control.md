@@ -1,7 +1,7 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-infra-svid`, `rvisor-infra-ami`, `rvisor-worker`.
-**Refreshed at:** `origin/main` `361cc803` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
+**Refreshed at:** `origin/main` `6e20c24f` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
 
 ---
 
@@ -112,7 +112,7 @@ The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one curre
 
 | Lane | What control owes | Where |
 |---|---|---|
-| Image build admission | Merged: `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); the result kept with the exit and exposed as a GC root in the shard log (`#1464`). Open: scheduler admission and worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1599`). Approved by the owner and not started: structured submission on `POST /v1/image-builds` and polling by job id. Project and environment checks on context and named cache follow `#1379`; transport and cache defaults follow the comparison storage and devex own | `#1366`, `#1477` |
+| Image build admission | Merged: `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); the result kept with the exit and exposed as a GC root in the shard log (`#1464`); scheduler admission and worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1599`). Not started: wiring storage's step sandbox (`#1454`) so `RUN` steps run. Approved by the owner and not started: structured submission on `POST /v1/image-builds` and polling by job id. Project and environment checks on context and named cache follow `#1379`; transport and cache defaults follow the comparison storage and devex own | `#1366`, `#1477` |
 | Function pools | Merged: one queue per revision with rollback (`#1408`); replicas as `JobKind::Function` jobs with a scale route, pool status and `max_concurrency` (`#1505`); the autoscaler daemon posts decisions and retires drained revisions (`#1574`). Not started: cold admission (`POST /v1/functions/<name>/admissions`), Function definitions in the data service so they survive an API restart and are shared by two API processes (`#1555`), Server pools on the same pool record (`#1375`) | `#1384`, `#1369`, `#1555` |
 | Access | Organization, project, environment; "tenant" retired; grants per user, environment, resource and action; `environment_id` in the create record's reserved bytes; the rename series | `#1379` |
 | Dashboard reads | Merged: cursor and watermark paging of the job list (`#1442`). Not started: the range read pushed into the shard log (a page still reads every job), retention for exited jobs, group commit in the single-node log so reads do not wait on per-record sync (`#1588`), a CPU and memory series per job attempt in the worker (`#1543`), then project-scoped routes | `#1364`, `#1379`, `#1543`, `#1588` |
@@ -123,7 +123,7 @@ The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one curre
 | Usage metering | Proposal stage: attribution record, cumulative usage points from the worker with a local spool, attempt totals in the exit record, allocation intervals written by the log, and a benchmark with failure runs before any rollup code | `#1571` |
 | Vivid | Review the runtime byte when platform-x86 proposes it; worker dispatch for the new runtime | `#1381` |
 
-The flaky `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`) was fixed in `#1492`; control knows of no flaky test of its own at `361cc803`.
+The flaky `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`) was fixed in `#1492`; control knows of no flaky test of its own at `6e20c24f`.
 
 ---
 
