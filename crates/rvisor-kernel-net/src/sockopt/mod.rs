@@ -13,7 +13,7 @@ use crate::abi::{AF_UNIX, PeerCredentials, SOL_SOCKET, net_errno};
 pub const DEFAULT_SO_BUF: u32 = 212_992;
 pub const MIN_SO_RCVBUF: u32 = 2_304;
 pub const MIN_SO_SNDBUF: u32 = 4_608;
-pub const MAX_SO_BUF: u32 = 3_584 * 1024;
+pub const MAX_SO_BUF: u32 = 16 * 1024 * 1024;
 
 // Default TCP / IP / IPv6 option values matching Linux defaults.
 pub const DEFAULT_TCP_KEEPIDLE: i32 = 7200;
