@@ -1971,6 +1971,18 @@ impl Filesystem {
         h.is_valid().then_some(h)
     }
 
+    /// Return every valid `Handle<FileContent>` attached to a live inode of this filesystem.
+    pub fn live_file_contents(&self, thread: &RegisteredThread) -> Vec<Handle<FileContent>> {
+        let pin = thread.pin();
+        let mut contents = Vec::new();
+        self.inodes.for_each_live(|h| {
+            if let Some(fc) = self.file_content_of(&pin, h) {
+                contents.push(fc);
+            }
+        });
+        contents
+    }
+
     // -----------------------------------------------------------------------
     // Lock-free & locked single-component child lookup
     // -----------------------------------------------------------------------

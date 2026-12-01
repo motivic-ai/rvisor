@@ -3650,3 +3650,60 @@ fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
     }
     assert!(handle.take_last_error().is_none());
 }
+
+#[test]
+fn volume_fs_flush_all_and_release_idle_and_has_local_symlinks() {
+    let server = SharedMockVolumeServer::new(1802);
+    let blobs = MockBlobStore::new();
+    let sb = SandboxVfs::new();
+    let transport = CheckedTransport::new(Arc::clone(&server));
+    let handle = mount_checked_volume(
+        &sb,
+        b"/vol",
+        Arc::clone(&transport),
+        &blobs,
+        1802,
+        JobId::new(18, 2),
+        false,
+    );
+
+    assert!(!handle.has_local_symlinks());
+    assert!(!handle.volume_fs().has_local_symlinks());
+
+    sb.vfs
+        .mkdir(&sb.thread, sb.ctx, b"/vol/dir", 0o755)
+        .unwrap();
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/vol/dir/data.txt",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o644,
+        )
+        .unwrap();
+    sb.vfs
+        .write(&sb.thread, &sb.fds, fd, b"payload-for-flush")
+        .unwrap();
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+
+    sb.vfs
+        .symlink(&sb.thread, sb.ctx, b"data.txt", b"/vol/dir/link")
+        .unwrap();
+    assert!(handle.has_local_symlinks());
+    assert!(handle.volume_fs().has_local_symlinks());
+
+    sb.vfs.unlink(&sb.thread, sb.ctx, b"/vol/dir/link").unwrap();
+    assert!(!handle.has_local_symlinks());
+    assert!(!handle.volume_fs().has_local_symlinks());
+
+    handle.flush_all_and_release_idle().unwrap();
+    let snap = handle.export_mount_state();
+    assert!(snap.held_dir_leases.is_empty(), "{snap:?}");
+    assert!(snap.held_file_leases.is_empty(), "{snap:?}");
+    assert!(snap.dirty_inodes.is_empty(), "{snap:?}");
+    assert!(snap.open_handles.is_empty(), "{snap:?}");
+    assert!(handle.take_last_error().is_none());
+}

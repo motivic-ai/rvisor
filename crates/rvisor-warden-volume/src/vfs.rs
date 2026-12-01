@@ -269,6 +269,7 @@ trait VolumeMountOps: Send + Sync {
     fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
     fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError>;
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError>;
+    fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError>;
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
     fn dirty_bytes(&self, inode: InodeId) -> u64;
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool;
@@ -402,6 +403,10 @@ where
 
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
         SharedVolumeMount::fsync_dir(self, dir_inode)
+    }
+
+    fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
+        SharedVolumeMount::flush_all_and_release_idle(self)
     }
 
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError> {
@@ -1919,6 +1924,16 @@ impl VolumeFsHandle {
         self.volume_fs.sync_dir(ROOT_INODE)
     }
 
+    /// Flush every directory lease, publish every dirty inode, and release every idle lease.
+    pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
+        self.volume_fs.flush_all_and_release_idle()
+    }
+
+    /// Returns whether this mount holds any local-only symlinks.
+    pub fn has_local_symlinks(&self) -> bool {
+        self.volume_fs.has_local_symlinks()
+    }
+
     /// Drain and handle any pending file or directory lease recalls.
     pub fn poll_and_handle_recalls(
         &self,
@@ -2128,6 +2143,17 @@ impl VolumeFs {
     /// Flush pending directory-lease operations on the volume root directory.
     pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
         self.state.mount.fsync_dir(ROOT_INODE)
+    }
+
+    /// Flush every directory lease, publish every dirty inode, and release every idle lease.
+    pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
+        self.state.mount.flush_all_and_release_idle()
+    }
+
+    /// Returns whether this mount holds any local-only symlinks.
+    pub fn has_local_symlinks(&self) -> bool {
+        let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+        !guard.local_symlinks.is_empty()
     }
 
     /// Drain pushed recall notices (and optionally poll the volume service) and handle them.

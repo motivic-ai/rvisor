@@ -6,7 +6,7 @@
 //! `rvisor_blob::FamilyArenaStore`, and `rvisor_worker_pager::PagerClientBlobStore`
 //! over shared-memory `rvisor-ring` IPC.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_blob::{BlobId, BlobStore};
 use rvisor_kernel_abi::signal::{SIGKILL, SigInfo};
 use rvisor_kernel_core::Platform;
-use rvisor_kernel_core::kind::{AddressSpace, FsContext};
+use rvisor_kernel_core::kind::{AddressSpace, FileContent, FsContext};
 use rvisor_kernel_fs::FdTable;
 use rvisor_kernel_mm::MmManager;
 use rvisor_kernel_sys::{Kernel, VcpuRegistry};
@@ -194,7 +194,10 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             if self.tasks.alive_tasks().is_empty() {
                 return Err(WardenError::SandboxExited);
             }
-            if self.fs_guard.has_volumes() {
+            let quiesce_volumes = self.fs_guard.has_volumes()
+                && end.is_some()
+                && options.parts.contains(SnapshotParts::FILESYSTEM);
+            if self.fs_guard.has_volumes() && !quiesce_volumes {
                 return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
                     "live snapshot refused: the sandbox has mounted shared volumes".into(),
                 )));
@@ -217,13 +220,17 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let mut as_handle_to_raw_id: HashMap<Handle<AddressSpace>, u32> = HashMap::new();
             let capture_parts = options.parts;
             let mut image_root = None;
+            let mut recall_pause = None;
+            let mut volume_mounts_captured = Vec::new();
             let res = SnapshotEngine::prepare_snapshot_with_image_files(
                 &input,
                 options,
                 &lineage_guard,
                 kick,
                 || {
-                    self.fs_guard.check_for_parts(capture_parts)?;
+                    if !quiesce_volumes {
+                        self.fs_guard.check_for_parts(capture_parts)?;
+                    }
                     let alive = self.tasks.alive_tasks();
                     if alive.is_empty() {
                         stw_err = Some(WardenError::SandboxExited);
@@ -285,6 +292,51 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                             "sandbox address space released before STW".into(),
                         ));
                     }
+                    if quiesce_volumes {
+                        recall_pause = self.fs_guard.pause_volume_recalls()?;
+                        let kernel_opt = self.kernel.upgrade();
+                        let mut vol_fs_ctxs: Vec<(u32, Handle<FsContext>)> = Vec::new();
+                        let mut seen_ctxs: HashSet<Handle<FsContext>> = HashSet::new();
+                        let mut vol_fd_tables_owned: Vec<(u32, Arc<FdTable>)> = Vec::new();
+                        let mut seen_fds: HashSet<usize> = HashSet::new();
+                        for &task_h in &alive {
+                            if let Some(handles) = self.tasks.task_handles(&thread, task_h)
+                                && handles.fs_context.is_valid()
+                                && seen_ctxs.insert(handles.fs_context)
+                            {
+                                vol_fs_ctxs
+                                    .push((vol_fs_ctxs.len() as u32 + 1, handles.fs_context));
+                            }
+                            if let Some(ft) =
+                                kernel_opt.as_ref().and_then(|k| k.task_fd_table(task_h))
+                                && seen_fds.insert(Arc::as_ptr(&ft) as usize)
+                            {
+                                vol_fd_tables_owned
+                                    .push((vol_fd_tables_owned.len() as u32 + 1, ft));
+                            }
+                        }
+                        let vol_fd_refs: Vec<(u32, &FdTable)> = vol_fd_tables_owned
+                            .iter()
+                            .map(|(id, ft)| (*id, ft.as_ref()))
+                            .collect();
+                        let mut mapped_fcs: Vec<Handle<FileContent>> = Vec::new();
+                        for &(_, as_h) in &spaces {
+                            if let Ok(vmas) = mm.list_vmas(as_h) {
+                                for vma in vmas {
+                                    if vma.file_content.is_valid() {
+                                        mapped_fcs.push(vma.file_content);
+                                    }
+                                }
+                            }
+                        }
+                        volume_mounts_captured = self.fs_guard.check_and_quiesce_volumes(
+                            &vol_fs_ctxs,
+                            &vol_fd_refs,
+                            &mapped_fcs,
+                        )?;
+                        self.fs_guard
+                            .check_for_parts_allow_quiesced_volumes(capture_parts)?;
+                    }
                     let image_files = if capture_parts.contains(SnapshotParts::FILESYSTEM)
                         && let Some((id, files)) = self.fs_guard.export_image(&thread, store)?
                     {
@@ -300,6 +352,9 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 Ok(pair) => pair,
                 Err(err) => return Err(stw_err.unwrap_or(WardenError::Snapshot(err))),
             };
+            if !volume_mounts_captured.is_empty() {
+                frozen.set_volume_mounts(volume_mounts_captured);
+            }
 
             // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
             // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
@@ -440,6 +495,9 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             );
             *lineage_guard = committed.lineage.clone();
             if end(&committed) {
+                if let Some(pause) = recall_pause.take() {
+                    pause.commit_and_stop();
+                }
                 let thread = self.quiescence.register();
                 if let Some(k) = self.kernel.upgrade() {
                     k.kill_all(&thread);

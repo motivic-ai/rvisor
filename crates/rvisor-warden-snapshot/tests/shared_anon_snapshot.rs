@@ -26,10 +26,10 @@ use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, ExtentBacking, ExtentTreeConfig, ExtentTreeWriter,
     ExtentUpdate, FileContentDesc, HostResourceRebuilder, LogicalPageRange, MemorySpaceDesc,
-    RebuildContext, RestoreInput, RestoreOptions, SNAPSHOT_MANIFEST_VERSION, SavedClocks,
-    SchemaRegistry, SnapshotEngine, SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode,
-    SnapshotParts, VmaSnapshotDesc, address_space_object_id, file_content_object_id,
-    is_shared_anon_object_id, shared_anon_object_id,
+    RebuildContext, RestoreInput, RestoreOptions, SavedClocks, SchemaRegistry, SnapshotEngine,
+    SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, VmaSnapshotDesc,
+    address_space_object_id, file_content_object_id, is_shared_anon_object_id,
+    shared_anon_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -967,7 +967,7 @@ fn legacy_manifest_anonymous_map_shared_without_file_object_id_restores_cleanly(
     // Legacy manifest: anonymous MAP_SHARED VMA has `file_object_id: None` and no
     // shared-anon entry in `file_contents`.
     let manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::Arm64,
@@ -1002,6 +1002,7 @@ fn legacy_manifest_anonymous_map_shared_without_file_object_id_restores_cleanly(
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (manifest_id, _) = manifest.commit(store.as_ref()).unwrap();
 
@@ -1149,7 +1150,7 @@ fn commit_manifest_with_memory(
     let writer = ExtentTreeWriter::new(store.as_ref(), ExtentTreeConfig::default()).unwrap();
     let (tree_root, _) = writer.apply_updates(None, &[]).unwrap();
     let manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::Arm64,
@@ -1171,6 +1172,7 @@ fn commit_manifest_with_memory(
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     manifest.commit(store.as_ref()).unwrap().0
 }

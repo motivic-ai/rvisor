@@ -33,7 +33,7 @@ use rvisor_warden_gpu::dxg::{DXG_DEVICE_PATH, probe_host_adapters};
 use rvisor_warden_gpu::passthrough::BrokerTransport;
 use rvisor_warden_gpuio::{BrokerServer, FnExecutor, parse_cli_args, run_broker_cli};
 use rvisor_warden_snapshot::{
-    SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
+    SavedClocks, SnapshotManifest, SnapshotMode as ManifestSnapshotMode,
     SnapshotParts as ManifestSnapshotParts,
 };
 
@@ -624,7 +624,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
     let tmp = TempDir::new("rvisor-warden-gpu-manifest");
     let store = LocalDirStore::open(tmp.0.join("blobs")).unwrap();
     let non_gpu_manifest = SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 1,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -646,6 +646,7 @@ fn control_socket_refuses_restore_and_clone_of_a_gpu_sandbox() {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     };
     let (manifest_id, _) = non_gpu_manifest.commit(&store).unwrap();
 

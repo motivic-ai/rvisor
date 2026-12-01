@@ -13,12 +13,12 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,7 +40,10 @@ use rvisor_warden::pager_session::{
 };
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
 use rvisor_warden_control::ExitJournal;
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotError, SnapshotParts};
+use rvisor_warden_snapshot::{
+    CaptureOptions, RestoreOptions, SnapshotError, SnapshotManifest, SnapshotParts,
+    VolumeMountManifestEntry,
+};
 use rvisor_worker_pager::{
     PagerBlobStore, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
 };
@@ -321,15 +324,17 @@ impl TestCluster {
     }
 
     fn register_job(&self, job: JobId, allow_volume: bool) {
-        let mut reg = SandboxRegistration::new(job, 1, PlacementEpoch(1));
+        self.register_job_at_epoch(job, PlacementEpoch(1), allow_volume);
+    }
+
+    fn register_job_at_epoch(&self, job: JobId, epoch: PlacementEpoch, allow_volume: bool) {
+        let pager = self.pager.as_ref().expect("pager running");
+        pager.unregister_sandbox(job);
+        let mut reg = SandboxRegistration::new(job, 1, epoch);
         if allow_volume {
             reg = reg.with_volume_allowlist(vec![self.volume_id]);
         }
-        self.pager
-            .as_ref()
-            .expect("pager running")
-            .register_sandbox(reg)
-            .expect("register sandbox");
+        pager.register_sandbox(reg).expect("register sandbox");
     }
 
     fn restart_pager(&mut self, jobs: &[(JobId, bool)]) {
@@ -1001,24 +1006,30 @@ struct ControlWarden {
 
 impl ControlWarden {
     fn spawn(cluster: &TestCluster, tag: &str, volume_spec: &str) -> Self {
+        Self::spawn_with_volumes(cluster, tag, &[volume_spec])
+    }
+
+    fn spawn_with_volumes(cluster: &TestCluster, tag: &str, volume_specs: &[&str]) -> Self {
         let dir = cluster._tmp.path().join(format!("ctl-{tag}"));
         fs::create_dir_all(&dir).expect("create control job dir");
         let sock = dir.join("warden.sock");
         let exit_journal = dir.join("exit.journal");
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
-            .args([
-                "--control-socket",
-                sock.to_str().unwrap(),
-                "--blob-dir",
-                cluster.blob_dir.to_str().unwrap(),
-                "--exit-journal",
-                exit_journal.to_str().unwrap(),
-                "--pager-socket",
-                cluster.pager_sock.to_str().unwrap(),
-                "--volume",
-                volume_spec,
-            ])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        cmd.args([
+            "--control-socket",
+            sock.to_str().unwrap(),
+            "--blob-dir",
+            cluster.blob_dir.to_str().unwrap(),
+            "--exit-journal",
+            exit_journal.to_str().unwrap(),
+            "--pager-socket",
+            cluster.pager_sock.to_str().unwrap(),
+        ]);
+        for spec in volume_specs {
+            cmd.args(["--volume", spec]);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1077,19 +1088,81 @@ impl ControlWarden {
     }
 
     fn wait_guest_ready_line(&mut self) {
+        self.wait_guest_line("ready");
+    }
+
+    fn wait_guest_line(&mut self, expected: &str) {
         let mut line = String::new();
         self.stdout
             .as_mut()
             .expect("stdout available")
             .read_line(&mut line)
-            .expect("read guest ready line");
-        assert_eq!(line.trim(), "ready");
+            .expect("read guest line");
+        assert_eq!(line.trim(), expected);
+    }
+
+    fn send_stdin_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line.as_bytes()).expect("write stdin line");
+        stdin.flush().expect("flush stdin");
     }
 
     fn send_stdin_go_and_close(&mut self) {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"go\n");
         }
+    }
+
+    fn start_from_manifest(
+        &mut self,
+        job_id: JobId,
+        epoch: PlacementEpoch,
+        manifest: BlobId,
+        mode: SpawnMode,
+        corr: u64,
+    ) -> WardenControlMessage {
+        self.send(
+            &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch,
+                manifest,
+                spec_blob: BlobId::ZERO,
+                mode,
+                lease_deadline_ms: 60_000,
+            }),
+            corr,
+        );
+        let (hdr, reply) = self.recv();
+        assert_eq!(hdr.correlation_id, corr);
+        reply
+    }
+
+    fn snapshot(
+        &mut self,
+        epoch: PlacementEpoch,
+        mode: SnapshotMode,
+        corr: u64,
+    ) -> WardenControlMessage {
+        self.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch,
+                mode,
+                parts: ProtoSnapshotParts::FS_AND_MEMORY,
+            }),
+            corr,
+        );
+        let (hdr, reply) = self.recv();
+        assert_eq!(hdr.correlation_id, corr);
+        reply
+    }
+
+    fn terminate(&mut self, corr: u64) {
+        self.send(
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 1_000 }),
+            corr,
+        );
     }
 
     fn recv_exited_and_verify_journal(&mut self) -> ExitRecord {
@@ -1359,38 +1432,47 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
     assert_eq!(hdr.correlation_id, 2);
     assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
 
-    // 2. Cold boot with --volume, then refuse live snapshots (Fork and Stop) while running.
+    // 2. Cold boot with --volume, then refuse Fork/Pass (blanket) and Stop (open regular file).
     let boot_spec = cluster.put_spec(&["write-unclosed-wait", "/mnt/vol/alive.bin"]);
     warden.start_cold_boot(job_vol, boot_spec, 3);
     warden.wait_guest_ready_line();
 
-    for (corr, mode) in [(4, SnapshotMode::Fork), (5, SnapshotMode::Stop)] {
-        warden.send(
-            &WardenControlMessage::Snapshot(WardenSnapshot {
-                epoch: PlacementEpoch(1),
-                mode,
-                parts: ProtoSnapshotParts::FS_AND_MEMORY,
-            }),
-            corr,
-        );
-        let (hdr, reply) = warden.recv();
-        assert_eq!(hdr.correlation_id, corr);
+    for (corr, mode, expected_substr) in [
+        (
+            4,
+            SnapshotMode::Fork,
+            "the sandbox has mounted shared volumes",
+        ),
+        (
+            5,
+            SnapshotMode::Pass,
+            "the sandbox has mounted shared volumes",
+        ),
+        (6, SnapshotMode::Stop, "open regular file"),
+    ] {
+        let reply = warden.snapshot(PlacementEpoch(1), mode, corr);
         match reply {
             WardenControlMessage::Error { code, message } => {
                 assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
                 assert!(
-                    message.contains("the sandbox has mounted shared volumes"),
+                    message.contains(expected_substr),
                     "unexpected snapshot refusal for mode={mode:?}: {message:?}"
                 );
+                if mode == SnapshotMode::Stop {
+                    assert!(
+                        message.contains("/mnt/vol"),
+                        "Stop refusal should name mount path: {message:?}"
+                    );
+                }
             }
             other => panic!("expected snapshot refusal Error for mode={mode:?}, got {other:?}"),
         }
     }
 
     // Sandbox stays Running and completes normally after the refused snapshots.
-    warden.send(&WardenControlMessage::QueryStatus, 6);
+    warden.send(&WardenControlMessage::QueryStatus, 7);
     let (hdr, status) = warden.recv();
-    assert_eq!(hdr.correlation_id, 6);
+    assert_eq!(hdr.correlation_id, 7);
     assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
 
     warden.send_stdin_go_and_close();
@@ -1410,4 +1492,460 @@ fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
         &["verify-pattern", "/mnt/vol", "alive.bin", "8192"],
     );
     assert_ok("verify alive.bin after refused snapshots", &out_verify);
+}
+
+struct CountingTcpProxy {
+    addr: SocketAddr,
+    c2s_bytes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl CountingTcpProxy {
+    fn start(upstream: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+        let addr = listener.local_addr().expect("proxy local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("proxy nonblocking accept");
+        let c2s_bytes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bytes_ref = Arc::clone(&c2s_bytes);
+        let stop_ref = Arc::clone(&stop);
+        let accept_thread = thread::spawn(move || {
+            while !stop_ref.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(server) = TcpStream::connect(upstream) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = server.set_nonblocking(false);
+                        let Ok(mut c_in) = client.try_clone() else {
+                            continue;
+                        };
+                        let Ok(mut s_out) = server.try_clone() else {
+                            continue;
+                        };
+                        let bytes = Arc::clone(&bytes_ref);
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = c_in.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                bytes.fetch_add(n, Ordering::SeqCst);
+                                if s_out.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = s_out.shutdown(std::net::Shutdown::Write);
+                        });
+                        let mut s_in = server;
+                        let mut c_out = client;
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = s_in.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                if c_out.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = c_out.shutdown(std::net::Shutdown::Write);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            c2s_bytes,
+            stop,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn client_to_server_bytes(&self) -> usize {
+        self.c2s_bytes.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingTcpProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_volume_ending_snapshot_and_resume(label: &str, volume_id: u64, mode: SnapshotMode) {
+    let cluster = TestCluster::start(label, volume_id);
+    let job = JobId::new(9, volume_id);
+    let job_verify = JobId::new(9, volume_id + 100);
+    cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+    cluster.register_job_at_epoch(job_verify, PlacementEpoch(1), true);
+    let vol_spec = format!("{volume_id},/mnt/vol");
+
+    let boot_spec = cluster.put_spec(&[
+        "stop-resume",
+        "/mnt/vol/work",
+        "before.bin",
+        "16384",
+        "after.bin",
+        "12288",
+    ]);
+
+    // 1. Source warden writes before.bin, closes it, and waits.
+    let mut source = ControlWarden::spawn(&cluster, "src", &vol_spec);
+    source.start_cold_boot(job, boot_spec, 1);
+    source.wait_guest_ready_line();
+
+    let committed = match source.snapshot(PlacementEpoch(1), mode, 2) {
+        WardenControlMessage::SnapshotCommitted(c) => c,
+        other => panic!("expected SnapshotCommitted for mode={mode:?}, got {other:?}"),
+    };
+
+    // Manifest must be v4 carrying the volume mount list with empty state_blob.
+    let manifest =
+        SnapshotManifest::load(cluster.store.as_ref(), &committed.manifest).expect("load manifest");
+    assert_eq!(manifest.format_version, 4);
+    assert_eq!(
+        manifest.volume_mounts,
+        vec![VolumeMountManifestEntry {
+            volume_id,
+            mount_path: "/mnt/vol".into(),
+            read_only: false,
+            state_blob: None,
+        }]
+    );
+
+    source.terminate(3);
+    let rec1 = source.recv_exited_and_verify_journal();
+    assert_eq!(rec1.job_id, job);
+    assert_eq!(rec1.epoch, PlacementEpoch(1));
+    assert_eq!((rec1.reason, rec1.exit_code), (ExitReason::Moved, 0));
+    let (st1, _out1, err1) = source.finish();
+    assert!(
+        st1.success(),
+        "source warden exited non-zero: stderr={err1:?}"
+    );
+
+    // 2. Resume in a fresh warden process at PlacementEpoch(2).
+    cluster.register_job_at_epoch(job, PlacementEpoch(2), true);
+    let mut resumed = ControlWarden::spawn(&cluster, "resumed", &vol_spec);
+    let reply = resumed.start_from_manifest(
+        job,
+        PlacementEpoch(2),
+        committed.manifest,
+        SpawnMode::Resume,
+        10,
+    );
+    assert_eq!(reply, WardenControlMessage::Ready);
+
+    resumed.send_stdin_go_and_close();
+    resumed.wait_guest_line("resumed-ok");
+    let rec2 = resumed.recv_exited_and_verify_journal();
+    assert_eq!(rec2.job_id, job);
+    assert_eq!(rec2.epoch, PlacementEpoch(2));
+    assert_eq!((rec2.reason, rec2.exit_code), (ExitReason::Exited, 0));
+    let (st2, _out2, err2) = resumed.finish();
+    assert!(
+        st2.success(),
+        "resumed warden exited non-zero: stderr={err2:?}"
+    );
+
+    // 3. A third warden (different job) sees both files byte-exact.
+    let out_before = cluster.run_guest(
+        job_verify,
+        &vol_spec,
+        &["verify-pattern", "/mnt/vol/work", "before.bin", "16384"],
+    );
+    assert_ok("verify before.bin in third warden", &out_before);
+    let out_after = cluster.run_guest(
+        job_verify,
+        &vol_spec,
+        &["verify-pattern", "/mnt/vol/work", "after.bin", "12288"],
+    );
+    assert_ok("verify after.bin in third warden", &out_after);
+}
+
+#[test]
+fn volume_stop_and_resume_preserves_data_and_inode_at_next_epoch() {
+    run_volume_ending_snapshot_and_resume("vol-stop-resume", 71, SnapshotMode::Stop);
+}
+
+#[test]
+fn volume_move_and_resume_preserves_data_and_inode_at_next_epoch() {
+    run_volume_ending_snapshot_and_resume("vol-move-resume", 72, SnapshotMode::Move);
+}
+
+#[test]
+fn volume_stop_refuses_each_held_resource_and_succeeds_after_release() {
+    let cluster = TestCluster::start("vol-hold-refuse", 73);
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+
+    let cases = [
+        ("file", "open regular file", 1u64),
+        ("dir", "open directory", 2u64),
+        ("cwd", "current working directory", 3u64),
+        ("lock", "advisory lock", 4u64),
+        ("symlink", "local symlink", 5u64),
+    ];
+
+    for (kind, expected_reason, seq) in cases {
+        let job = JobId::new(10, seq);
+        let dir = format!("/mnt/vol/case-{kind}");
+        cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+        let boot_spec = cluster.put_spec(&["hold-and-release", kind, &dir]);
+
+        let mut warden = ControlWarden::spawn(&cluster, &format!("hold-{kind}"), &vol_spec);
+        warden.start_cold_boot(job, boot_spec, 1);
+        warden.wait_guest_ready_line();
+
+        // First Stop snapshot must refuse and name both what is held and the mount path.
+        match warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert!(
+                    message.contains(expected_reason) && message.contains("/mnt/vol"),
+                    "kind={kind}: expected refusal mentioning {expected_reason:?} and \"/mnt/vol\", got {message:?}"
+                );
+            }
+            other => panic!("kind={kind}: expected Error refusal, got {other:?}"),
+        }
+
+        // Sandbox must remain Running.
+        warden.send(&WardenControlMessage::QueryStatus, 3);
+        let (hdr, status) = warden.recv();
+        assert_eq!(hdr.correlation_id, 3);
+        assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+
+        // Wake guest: it writes a new probe file on the volume, releases its hold, and signals.
+        warden.send_stdin_line("go\n");
+        warden.wait_guest_line("released");
+
+        // Second Stop snapshot must now succeed.
+        let committed = match warden.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 4) {
+            WardenControlMessage::SnapshotCommitted(c) => c,
+            other => panic!("kind={kind}: second Stop snapshot should succeed, got {other:?}"),
+        };
+        warden.terminate(5);
+        let rec1 = warden.recv_exited_and_verify_journal();
+        assert_eq!((rec1.reason, rec1.exit_code), (ExitReason::Moved, 0));
+        let (st1, _out1, err1) = warden.finish();
+        assert!(st1.success(), "kind={kind}: source exit failed: {err1:?}");
+
+        // Resume at epoch 2 and finish cleanly (guest reads back the probe written after refusal).
+        cluster.register_job_at_epoch(job, PlacementEpoch(2), true);
+        let mut resumed = ControlWarden::spawn(&cluster, &format!("resume-{kind}"), &vol_spec);
+        let reply = resumed.start_from_manifest(
+            job,
+            PlacementEpoch(2),
+            committed.manifest,
+            SpawnMode::Resume,
+            10,
+        );
+        assert_eq!(reply, WardenControlMessage::Ready);
+        resumed.send_stdin_go_and_close();
+        let rec2 = resumed.recv_exited_and_verify_journal();
+        assert_eq!((rec2.reason, rec2.exit_code), (ExitReason::Exited, 0));
+        let (st2, _out2, err2) = resumed.finish();
+        assert!(st2.success(), "kind={kind}: resumed exit failed: {err2:?}");
+    }
+}
+
+#[test]
+fn volume_committed_stop_sends_zero_teardown_traffic_to_volume_service() {
+    let mut cluster = TestCluster::start("vol-stop-silent-teardown", 74);
+    let proxy = CountingTcpProxy::start(cluster.vol_addr);
+
+    // Point a fresh pager at the real volume service through the counting TCP proxy.
+    if let Some(old) = cluster.pager.take() {
+        old.shutdown();
+        drop(old);
+    }
+    let proxied_cache_dir = cluster._tmp.path().join("pager-cache-proxied");
+    let proxied_pager_sock = cluster._tmp.path().join("pager-proxied.sock");
+    let pager = PagerDaemon::new(
+        PagerConfig::new(&proxied_cache_dir),
+        Arc::clone(&cluster.store) as Arc<dyn PagerBlobStore>,
+    )
+    .expect("start proxied PagerDaemon")
+    .with_volume_relay(Arc::new(
+        SocketVolumeRelayBackend::parse(&proxy.addr.to_string()).expect("parse proxy addr"),
+    ));
+    pager
+        .bind_unix(&proxied_pager_sock)
+        .expect("bind proxied pager unix sock");
+    cluster.pager_sock = proxied_pager_sock;
+    cluster.pager = Some(pager);
+
+    let job = JobId::new(11, 74);
+    cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let boot_spec = cluster.put_spec(&[
+        "stop-resume",
+        "/mnt/vol/silent",
+        "before.bin",
+        "8192",
+        "after.bin",
+        "4096",
+    ]);
+
+    let mut source = ControlWarden::spawn(&cluster, "silent-src", &vol_spec);
+    source.start_cold_boot(job, boot_spec, 1);
+    source.wait_guest_ready_line();
+
+    let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 2) {
+        WardenControlMessage::SnapshotCommitted(c) => c,
+        other => panic!("expected SnapshotCommitted, got {other:?}"),
+    };
+    assert_ne!(committed.manifest, BlobId::ZERO);
+
+    let bytes_at_commit = proxy.client_to_server_bytes();
+    assert!(
+        bytes_at_commit > 0,
+        "expected volume RPC traffic before SnapshotCommitted"
+    );
+
+    // Wait several recall-poll intervals while source sits in STOP_HOLD: recalls must stay paused.
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        proxy.client_to_server_bytes(),
+        bytes_at_commit,
+        "recall driver sent traffic while paused after SnapshotCommitted"
+    );
+
+    // Stop the volume service completely before telling the source warden to exit.
+    cluster.volume_proc.kill_and_reap();
+
+    source.terminate(3);
+    let rec = source.recv_exited_and_verify_journal();
+    assert_eq!(rec.job_id, job);
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Moved, 0));
+    let (status, _out, stderr) = source.finish();
+    assert!(
+        status.success(),
+        "source warden exited non-zero after committed stop: stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("sync_mount failed") && !stderr.contains("final close publish failed"),
+        "source warden attempted remote publish during teardown: stderr={stderr:?}"
+    );
+    assert_eq!(
+        proxy.client_to_server_bytes(),
+        bytes_at_commit,
+        "source warden sent volume RPC bytes during teardown after committed stop"
+    );
+}
+
+#[test]
+fn volume_resume_and_non_ending_snapshot_refusals() {
+    let cluster = TestCluster::start("vol-resume-refuse", 75);
+    let job = JobId::new(12, 75);
+    let clone_job = JobId::new(12, 175);
+    cluster.register_job_at_epoch(job, PlacementEpoch(1), true);
+    cluster.register_job_at_epoch(clone_job, PlacementEpoch(1), true);
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+
+    let boot_spec = cluster.put_spec(&[
+        "stop-resume",
+        "/mnt/vol/refuse",
+        "before.bin",
+        "4096",
+        "after.bin",
+        "4096",
+    ]);
+
+    // Cold boot, refuse Fork and Pass (non-ending snapshots), then take a clean Stop snapshot.
+    let mut source = ControlWarden::spawn(&cluster, "refuse-src", &vol_spec);
+    source.start_cold_boot(job, boot_spec, 1);
+    source.wait_guest_ready_line();
+
+    for (corr, mode) in [(2, SnapshotMode::Fork), (3, SnapshotMode::Pass)] {
+        match source.snapshot(PlacementEpoch(1), mode, corr) {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert!(
+                    message.contains("the sandbox has mounted shared volumes"),
+                    "unexpected {mode:?} refusal: {message:?}"
+                );
+            }
+            other => panic!("expected Error for {mode:?}, got {other:?}"),
+        }
+    }
+
+    let committed = match source.snapshot(PlacementEpoch(1), SnapshotMode::Stop, 4) {
+        WardenControlMessage::SnapshotCommitted(c) => c,
+        other => panic!("expected Stop SnapshotCommitted, got {other:?}"),
+    };
+    source.terminate(5);
+    let rec = source.recv_exited_and_verify_journal();
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Moved, 0));
+    let _ = source.finish();
+
+    cluster.register_job_at_epoch(job, PlacementEpoch(2), true);
+
+    // 1. Mismatched --volume flags on Resume must be refused, naming the difference.
+    let wrong_id = format!("{},/mnt/vol", cluster.volume_id + 1);
+    let wrong_path = format!("{},/mnt/other", cluster.volume_id);
+    let wrong_ro = format!("{},/mnt/vol,ro", cluster.volume_id);
+    let extra_spec = format!("{},/mnt/extra", cluster.volume_id + 2);
+    let mismatch_cases: [(&str, Vec<&str>, &str); 5] = [
+        ("wrong-id", vec![wrong_id.as_str()], "volume_id"),
+        ("wrong-path", vec![wrong_path.as_str()], "/mnt/vol"),
+        ("wrong-ro", vec![wrong_ro.as_str()], "read_only"),
+        ("missing-flag", vec![], "no --volume"),
+        (
+            "extra-flag",
+            vec![vol_spec.as_str(), extra_spec.as_str()],
+            "/mnt/extra",
+        ),
+    ];
+    for (tag, flags, expected_substr) in mismatch_cases {
+        let mut w = ControlWarden::spawn_with_volumes(&cluster, tag, &flags);
+        match w.start_from_manifest(
+            job,
+            PlacementEpoch(2),
+            committed.manifest,
+            SpawnMode::Resume,
+            20,
+        ) {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert!(
+                    message.contains(expected_substr),
+                    "tag={tag}: expected refusal naming {expected_substr:?}, got {message:?}"
+                );
+            }
+            other => panic!("tag={tag}: expected Error, got {other:?}"),
+        }
+    }
+
+    // 2. Clone from a manifest with volumes must stay refused.
+    let mut clone_w = ControlWarden::spawn(&cluster, "clone-refuse", &vol_spec);
+    match clone_w.start_from_manifest(
+        clone_job,
+        PlacementEpoch(1),
+        committed.manifest,
+        SpawnMode::Clone,
+        21,
+    ) {
+        WardenControlMessage::Error { code, message } => {
+            assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+            assert!(
+                message.contains("cloning") && message.contains("mounted shared volumes"),
+                "unexpected clone refusal: {message:?}"
+            );
+        }
+        other => panic!("expected Error for Clone with volumes, got {other:?}"),
+    }
 }

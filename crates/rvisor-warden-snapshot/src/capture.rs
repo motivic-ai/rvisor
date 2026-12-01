@@ -50,7 +50,7 @@ use crate::extent_tree::{
 use crate::manifest::{
     CapturedTaskState, FileContentDesc, FsRootRef, GpuSnapshotMeta, MemorySpaceDesc,
     SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotManifest, SnapshotMode, SnapshotParts,
-    TableImageIndex, TableImageRef, VmaSnapshotDesc,
+    TableImageIndex, TableImageRef, VmaSnapshotDesc, VolumeMountManifestEntry,
 };
 use crate::profile::BlobProfile;
 use crate::restore::{CloneContext, CloneResetHook, IdentityRewriteHook};
@@ -328,6 +328,8 @@ pub struct CaptureOptions {
     /// is captured by the caller via `RVPT0001` (`FrozenSnapshot::push_raw_table_blob`)
     /// rather than failing closed inside STW on `capture_process_snapshot_state`.
     pub allow_multitask_capture: bool,
+    /// Mounted shared volumes recorded in a version 4 manifest (written only when non-empty).
+    pub volume_mounts: Vec<VolumeMountManifestEntry>,
 }
 
 impl CaptureOptions {
@@ -354,6 +356,7 @@ impl CaptureOptions {
             guestfs_state: None,
             guest_cpu: None,
             allow_multitask_capture: false,
+            volume_mounts: Vec::new(),
         }
     }
 
@@ -589,6 +592,11 @@ impl FrozenSnapshot {
     /// Attach or replace serialized `/run/rvisor` guestfs state captured at STW time.
     pub fn set_guestfs_state(&mut self, guestfs_state: Option<Vec<u8>>) {
         self.options.guestfs_state = guestfs_state;
+    }
+
+    /// Attach or replace mounted shared volumes recorded in the manifest.
+    pub fn set_volume_mounts(&mut self, volume_mounts: Vec<VolumeMountManifestEntry>) {
+        self.options.volume_mounts = volume_mounts;
     }
 
     /// Attach a self-contained raw table payload (e.g. `RVPT0001` `TaskTreeSnapshot` bytes)
@@ -850,15 +858,18 @@ impl FrozenSnapshot {
 
         // 3. Build and commit the SnapshotManifest envelope.
         let parent_manifest = if is_full { None } else { lineage.last_manifest };
+        let format_version = if !options.volume_mounts.is_empty() {
+            SNAPSHOT_MANIFEST_VERSION
+        } else if fs_roots
+            .iter()
+            .any(|r| r.fs_kind == crate::manifest::RVIM_FS_KIND)
+        {
+            crate::manifest::LAST_VERSION_WITHOUT_VOLUME_MOUNTS
+        } else {
+            crate::manifest::LAST_VERSION_WITHOUT_IMAGE_FILES
+        };
         let manifest = SnapshotManifest {
-            format_version: if fs_roots
-                .iter()
-                .any(|r| r.fs_kind == crate::manifest::RVIM_FS_KIND)
-            {
-                SNAPSHOT_MANIFEST_VERSION
-            } else {
-                crate::manifest::LAST_VERSION_WITHOUT_IMAGE_FILES
-            },
+            format_version,
             schema_epoch: options.schema_epoch,
             min_build: options.min_build,
             arch: options.arch,
@@ -880,6 +891,7 @@ impl FrozenSnapshot {
             live_tasks,
             guest_cpu: options.guest_cpu,
             guestfs_state: options.guestfs_state,
+            volume_mounts: options.volume_mounts,
         };
         let (manifest_id, manifest_meta) = manifest.commit(store.as_ref())?;
         stats.index_bytes_written += manifest_meta.size;
