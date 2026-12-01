@@ -1,7 +1,7 @@
 # Data Swath (`docs/swaths/data.md`)
 
 **Owned crates:** `rvisor-lease`, `rvisor-infra-data`, `rvisor-worker-data`, `rvisor-warden-data` (all `#![forbid(unsafe_code)]`). `rvisor-lease` has zero non-workspace Rust dependencies (`rvisor-protocol` only); `rvisor-worker-data` depends on `rustls` and `rustls-pki-types` (plus workspace `rvisor-ring`, `rvisor-lease`, `rvisor-infra-svid`) with zero runtime dependency on `rvisor-infra-data`; `rvisor-warden-data` depends on `mio` (plus workspace `rvisor-ring`, `rvisor-lease`, kernel crates) with zero runtime dependency on `rvisor-infra-data`; `rvisor-infra-data` depends on `crc32c` (unconditional per PR `#1125`), `rustls`, `rustls-pki-types`, and Unix `signal-hook`.  
-**Where things stand and what is next:** `docs/roadmap/data.md` (synced to `main` `849b0a24`; Phase 2 & Phase 3 core data plane complete). This file is the handbook: what exists on `main`, how to use it, and what was measured.  
+**Where things stand and what is next:** `docs/roadmap/data.md` (data crates as of `main` `9781c6f9`; later commits that do not touch them leave this accurate; Phase 2 & Phase 3 core data plane complete). This file is the handbook: what exists on `main`, how to use it, and what was measured.  
 **Coordinated cross-swath surfaces (all merged on `main`):**
 - `devex`: Python SDK data primitives (`python/src/rvisor/{data,data_client,sdk,errors}.py`), `DrainingError` (PR #570), `QueueStatsV2` (`0x0206`) & `file:///run/rvisor/data` char-device transport with `S_ISCHR` auto-default (PR #631; verified live inside `rvisor-warden` in PRs #1159 & #1313), `rvisor local up` launching `rvisor-infra-data` and bridging its Unix socket into real `rvisor-worker` (`crates/rvisor/src/local.rs`, PR #144, #168, #1312 `32394fd2`, closing `#1181`; `--data-relay` mode in PR #1335), `e2e/run_e2e.py --tier data` (+ `test -c /run/rvisor/data` in real shell tier), and unified binary framing (`crates/rvisor-rpc`, PR #185 & #425).
 - `storage`: `rvisor-ring` shared-memory fast path, `rvisor-blob` >64 KiB large-value spilling (`DataService::live_blob_roots()` + `Opcode::BlobRoots` `0x000A`, PR #460; atomic `LocalDirStore` delete PR #572; `rvisor-infra-registry` `DataServiceLiveRootSource` + `--data-addr` PR #586; SVID mTLS 1.3 in `DataServiceLiveRootSource` PR `#1299` `aa4fe388`), and lease evaluation on `rvisor-infra-volume` (Issue #110, PR #178).
@@ -10,7 +10,7 @@
 
 ---
 
-## Status & Merged PRs on `main` (`849b0a24`)
+## Status & Merged PRs on `main` (`9781c6f9`)
 
 | PR | Scope | Status | Verification |
 |---|---|---|---|
