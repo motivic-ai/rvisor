@@ -3,6 +3,7 @@
 Run on the worker with its client environment loaded and PYTHONPATH=python/src.
 Pass --cgroup-root matching the worker and --image naming a Python 3 image.
 Each JSON line is one checkpoint; --samples also saves the timestamped observations.
+--summarize FILE... prints saved JSON lines as a table instead of measuring.
 """
 import argparse
 import hashlib
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import statistics
 import threading
 import time
 
@@ -121,10 +123,43 @@ def measure(client, args, mib, rep):
             client.delete_snapshot(snapshot.snapshot_id)
 
 
+COLUMNS = (
+    ("ready_MiB", lambda r: r["before"]["current"] / 2**20),
+    ("peak_before_MiB", lambda r: r["before"]["peak"] / 2**20),
+    ("peak_MiB", lambda r: r["end"]["peak"] / 2**20),
+    ("after_MiB", lambda r: r["after"]["current"] / 2**20),
+    ("after_anon_MiB", lambda r: r["after"]["anon"] / 2**20),
+    ("after_shmem_MiB", lambda r: r["after"]["shmem"] / 2**20),
+    ("after_file_MiB", lambda r: r["after"]["file"] / 2**20),
+    ("warden_HWM_MiB", lambda r: r["end"]["VmHWM"] / 2**20),
+    ("wall_ms", lambda r: (r["end"]["us"] - r["before"]["us"]) / 1000),
+    ("cpu_ms", lambda r: (r["end"]["cpu_us"] - r["before"]["cpu_us"]) / 1000),
+)
+
+
+def summarize(paths):
+    rows = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+    print("label guest_MiB verified", *(name for name, _ in COLUMNS))
+    for r in rows:
+        print(r["label"], r["payload_mib"], r["verified"], *(f"{get(r):.1f}" for _, get in COLUMNS))
+    print()
+    print("group guest_MiB runs", *(f"{name}:median[min..max]" for name, _ in COLUMNS))
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["label"].rsplit("-r", 1)[0], r["payload_mib"]), []).append(r)
+    for (group, mib), members in sorted(groups.items(), key=lambda item: (item[0][1], item[0][0])):
+        cells = []
+        for _, get in COLUMNS:
+            values = [get(r) for r in members]
+            cells.append(f"{statistics.median(values):.1f}[{min(values):.1f}..{max(values):.1f}]")
+        print(group, mib, len(members), *cells)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cgroup-root", type=Path, required=True)
-    parser.add_argument("--image", required=True)
+    parser.add_argument("--summarize", nargs="+", type=Path, metavar="FILE")
+    parser.add_argument("--cgroup-root", type=Path)
+    parser.add_argument("--image")
     parser.add_argument("--python", default="/usr/local/bin/python3")
     parser.add_argument("--payload-mib", nargs="+", type=int, default=[0, 32, 96])
     parser.add_argument("--memory-mib", type=int, default=768)
@@ -132,6 +167,10 @@ def main():
     parser.add_argument("--label", default="warden")
     parser.add_argument("--samples", type=Path)
     args = parser.parse_args()
+    if args.summarize:
+        return summarize(args.summarize)
+    if not args.cgroup_root or not args.image:
+        parser.error("--cgroup-root and --image are required to measure")
     client = Client(os.environ["RVISOR_API_URL"])
     for rep in range(args.repeat):
         for mib in args.payload_mib:
