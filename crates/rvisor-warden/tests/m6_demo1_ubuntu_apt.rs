@@ -805,6 +805,7 @@ fn ingest_ubuntu_spec(blob_dir: &Path, root: &Path, script: &str) -> BlobId {
                 "DEBIAN_FRONTEND=noninteractive".into(),
             ],
             tty: false,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec
