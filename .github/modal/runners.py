@@ -135,6 +135,37 @@ def register(repo, name, label):
     })
 
 
+LAST_WORDS = """uptime
+grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+head -n 1 /proc/pressure/memory /proc/pressure/io 2>/dev/null
+pgrep -l 'Runner\\.(Listener|Worker)' || echo 'no runner process'
+dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 5
+ps -eo rss=,etimes=,comm= --sort=-rss | head -n 8
+"""
+
+
+LAST_WORDS_LIMIT = 25
+
+
+def last_words(sb):
+    # GitHub keeps no log of a job whose runner it lost, so ask the machine before it is terminated.
+    # The client's timeout starts only once the command has; the thread bounds the whole exchange.
+    said = []
+
+    def ask():
+        try:
+            asked = sb.exec("sh", "-c", LAST_WORDS, timeout=20)
+            code = asked.wait()
+            said.append(asked.stdout.read()[-2000:] or f"nothing (exit status {code})")
+        except Exception as error:
+            said.append(f"no answer from the VM: {error}")
+
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    thread.join(LAST_WORDS_LIMIT)
+    return said[0] if said else f"no answer from the VM in {LAST_WORDS_LIMIT} s"
+
+
 def provision(repo, app, images, job, arch, label, use_memory=False, shards=False):
     # Only the single-use registration is sent to the guest.
     name = f"rvisor-modal-{job['id']}"
@@ -194,6 +225,11 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 time.sleep(10)
                 continue
             if current["status"] == "completed":
+                # A step left without a conclusion means the runner stopped answering, not that a step failed.
+                if (not vm_exited and current.get("conclusion") == "failure"
+                        and any(isinstance(step, dict) and step.get("conclusion") is None
+                                for step in current.get("steps") or [])):
+                    print(f"Job {job['id']}: GitHub lost the runner; the VM says:\n{last_words(sb)}", flush=True)
                 break
             if vm_exited:
                 raise RuntimeError(f"VM {sb.object_id} exited with status {exit_code} "
