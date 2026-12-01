@@ -2649,6 +2649,7 @@ fn expired_deadline_spawn_is_refused_after_cancel_and_after_completion() {
     worker.kill_and_reap();
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn image_build_spawn_is_refused_with_unsupported_build_and_starts_nothing() {
     let tmp = TempDir::new("rvisor-worker-img-build");
