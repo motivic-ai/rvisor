@@ -217,6 +217,7 @@ fn tcp_log_server_and_client_full_lifecycle_with_condvar_wakeups() {
             job_id: created.job_id,
             manifest_blob: Some(BlobId::new(tag, [0x11; 32])),
             spec_blob: Some(BlobId::new(tag, [0x22; 32])),
+            result_blob: None,
         }]
     );
 
@@ -716,11 +717,13 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
                 job_id: JobId::new(shard, 0),
                 manifest_blob: Some(BlobId::new(tag, m_fork)),
                 spec_blob: None,
+                result_blob: None,
             },
             LiveJobRoot {
                 job_id: job1,
                 manifest_blob: Some(BlobId::new(tag, m_stop)),
                 spec_blob: None,
+                result_blob: None,
             },
         ]
     );
@@ -738,6 +741,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
             job_id: JobId::new(shard, 0),
             manifest_blob: Some(BlobId::new(tag, m_fork)),
             spec_blob: None,
+            result_blob: None,
         }]
     );
 

@@ -1015,6 +1015,7 @@ fn m11_rescheduled_spot_job_cuts_over_to_healthy_region_and_drains_blackout_ip_p
         worker_addr: sw_b.local_tunnel_addr(),
         region_id: region_b,
         epoch: PlacementEpoch(2),
+        tenant_id,
         network_id,
         mesh_ids: MeshSet::EMPTY,
     });

@@ -545,9 +545,9 @@ pub trait BrokerTransport: Send + Sync {
     /// Mirror an ordered sequence of extents contiguously into a single virtual
     /// address span inside the broker's address space.
     ///
-    /// Transports targeting `rvisor-warden-gpuio` v5+ map multi-extent ranges into
-    /// one contiguous broker VA via `MapTransientScatter` while keeping single-extent
-    /// ranges on `MapTransient` for `N - 1` compatibility.
+    /// Transports backed by `rvisor-warden-gpuio` map multi-extent ranges into one
+    /// contiguous broker VA via `MapTransientScatter` and single-extent ranges via
+    /// `MapTransient`.
     fn map_transient_runs(
         &self,
         extents: &[ExtentRun],
@@ -573,8 +573,8 @@ pub trait BrokerTransport: Send + Sync {
     /// Take (read and clear) the latched poll readiness bits for `fd`.
     fn take_poll_latch(&self, fd: BrokerFdId) -> Result<u32, PassthroughError>;
 
-    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this broker
-    /// never sends them (an `N - 1` broker). At most one per transport; a second call fails.
+    /// Notifications that some [`Self::arm_poll`] latch may be set: `Ok(None)` if this transport
+    /// does not supply them. At most one per transport; a second call fails.
     fn poll_notifier(&self) -> Result<Option<Box<dyn PollNotifier>>, PassthroughError> {
         Ok(None)
     }

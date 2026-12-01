@@ -448,6 +448,45 @@ impl BenchService {
                 }
                 Ok(VolumeResponse::PublishDirBatch { applied })
             }
+            VolumeRequest::Rename {
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+            } => {
+                let moved_ino = *st
+                    .inodes
+                    .get(&old_parent)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {old_parent}")))?
+                    .children
+                    .get(&old_name)
+                    .ok_or_else(|| {
+                        VolumeClientError::NotFound(format!("{old_parent}/{old_name}"))
+                    })?;
+                if !st.inodes.contains_key(&new_parent) {
+                    return Err(VolumeClientError::NotFound(format!("inode {new_parent}")));
+                }
+                st.inodes
+                    .get_mut(&old_parent)
+                    .unwrap()
+                    .children
+                    .remove(&old_name);
+                if let Some(replaced) = st
+                    .inodes
+                    .get_mut(&new_parent)
+                    .unwrap()
+                    .children
+                    .insert(new_name, moved_ino)
+                    && replaced != moved_ino
+                {
+                    st.inodes.remove(&replaced);
+                }
+                let node = st.inodes.get_mut(&moved_ino).unwrap();
+                node.attr.parent = new_parent;
+                Ok(VolumeResponse::Attr {
+                    attr: node.attr.clone(),
+                })
+            }
             _ => Ok(VolumeResponse::Unit),
         }
     }

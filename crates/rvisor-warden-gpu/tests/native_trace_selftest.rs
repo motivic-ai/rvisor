@@ -71,3 +71,22 @@ fn native_gpu_trace_script_parses() {
         .expect("spawn bash -n");
     assert!(status.success(), "bash -n {SCRIPT}: {status}");
 }
+
+#[test]
+fn extract_gvisor_nvproxy_self_test_passes() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tools/native_gpu_trace/extract_gvisor_nvproxy.py"
+    );
+    let out = Command::new("python3")
+        .args([script, "--self-test"])
+        .output()
+        .expect("spawn extract_gvisor_nvproxy.py --self-test");
+    assert!(
+        out.status.success(),
+        "extract_gvisor_nvproxy.py --self-test failed: {}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

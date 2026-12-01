@@ -3568,13 +3568,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--client-env",
         metavar="PATH",
-        help="The file `rvisor local up --client-env` wrote: RVISOR_API_URL, RVISOR_API_KEY, RVISOR_SPEC_DIGEST "
-        "(--api-url, --api-key-file and --spec-digest win over it)",
+        help="The file `rvisor local up --client-env` wrote: RVISOR_API_URL, RVISOR_API_KEY, RVISOR_RPC_URL, "
+        "RVISOR_SPEC_DIGEST and RVISOR_SHELL_SPEC_DIGEST (--api-url, --api-key-file, --rpc-url and --spec-digest "
+        "win over it)",
     )
     parser.add_argument(
         "--spec-digest",
         metavar="HEX",
-        help="Cold-boot spec of the guest that stack seeded (its RVISOR_SPEC_DIGEST; default: that env var)",
+        help="Cold-boot spec of the guest that stack seeded. The g1, remote and shell tiers use it, and it wins "
+        "over --client-env and the environment (default: RVISOR_SPEC_DIGEST from --client-env, then from the "
+        "environment; the shell tier tries RVISOR_SHELL_SPEC_DIGEST before RVISOR_SPEC_DIGEST in each)",
     )
     parser.add_argument(
         "--remote-iters",

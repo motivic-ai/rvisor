@@ -752,8 +752,9 @@ pub struct DnsProxy<'a> {
 impl<'a> DnsProxy<'a> {
     /// Process a raw DNS query wire message on behalf of a sandbox.
     ///
-    /// `resolve_sandbox_network` maps an internal `JobId` to its `(network_id, mesh_ids)`
-    /// so `<shard>-<seq>.rvisor.internal` never leaks cross-tenant sandboxes.
+    /// `resolve_sandbox_network` maps an internal `JobId` to its
+    /// `(tenant_id, network_id, mesh_ids)` so `<shard>-<seq>.rvisor.internal` never leaks
+    /// cross-tenant sandboxes.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_query<F>(
         &self,
@@ -766,7 +767,7 @@ impl<'a> DnsProxy<'a> {
         resolve_sandbox_network: F,
     ) -> DnsProxyOutcome
     where
-        F: Fn(JobId) -> Option<(u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(TenantId, u64, MeshSet)>,
     {
         let Ok(mut req) = DnsMessage::parse(query_wire) else {
             return DnsProxyOutcome {
@@ -789,10 +790,11 @@ impl<'a> DnsProxy<'a> {
         if let Some(label) = qname.strip_suffix(&suffix_dot) {
             let target_id = if let Some(id) = parse_job_id_label(label) {
                 match resolve_sandbox_network(id) {
-                    Some((dst_net, dst_meshes))
+                    Some((dst_tenant, dst_net, dst_meshes))
                         if dst_net == network_id
                             || policy.allows_cross_network(dst_net)
-                            || mesh_ids.first_shared(&dst_meshes).is_some() =>
+                            || (dst_tenant == tenant_id
+                                && mesh_ids.first_shared(&dst_meshes).is_some()) =>
                     {
                         Some(id)
                     }
@@ -1043,7 +1045,7 @@ impl TcpDnsTable {
         resolve_sandbox_network: F,
     ) -> (Vec<Vec<u8>>, Vec<LearnedAllowance>)
     where
-        F: Fn(JobId) -> Option<(u64, MeshSet)>,
+        F: Fn(JobId) -> Option<(TenantId, u64, MeshSet)>,
     {
         let TransportMeta::Tcp {
             src_port,
@@ -1241,7 +1243,7 @@ mod tests {
         let q_cross = build_dns_query(2, "2-99.rvisor.internal", DNS_TYPE_AAAA);
         let out_cross = proxy.handle_query(&q_cross, 1, 10, MeshSet::EMPTY, &policy, 1000, |id| {
             if id == sb_b {
-                Some((20, MeshSet::EMPTY))
+                Some((2, 20, MeshSet::EMPTY))
             } else {
                 None
             }
@@ -1313,11 +1315,11 @@ mod tests {
             RCODE_NXDOMAIN
         );
 
-        // Job-id resolves across different home networks when a mesh is shared.
+        // Job-id resolves across different home networks when a mesh is shared in the same tenant.
         let q_id = build_dns_query(3, "1-30.rvisor.internal", DNS_TYPE_AAAA);
         let out_id = proxy.handle_query(&q_id, 1, 10, meshes_ab, &policy, 1000, |id| {
             if id == sb_mb {
-                Some((99, MeshSet::new(&[mesh_b]).unwrap()))
+                Some((1, 99, MeshSet::new(&[mesh_b]).unwrap()))
             } else {
                 None
             }
@@ -1328,6 +1330,33 @@ mod tests {
             resp_id.answers[0].rdata,
             addr_cfg.sandbox_ipv6(sb_mb).octets()
         );
+
+        // Same mesh id in another tenant gets the same negative answer as an unknown name.
+        let q_unknown = build_dns_query(4, "unknown.rvisor.internal", DNS_TYPE_AAAA);
+        let out_unknown = proxy.handle_query(&q_unknown, 1, 10, meshes_ab, &policy, 1000, |_| None);
+        let resp_unknown = DnsMessage::parse(&out_unknown.response_wire).unwrap();
+        assert_eq!(resp_unknown.rcode(), RCODE_NXDOMAIN);
+        assert!(resp_unknown.answers.is_empty());
+
+        let out_other_tenant = proxy.handle_query(&q_id, 1, 10, meshes_ab, &policy, 1000, |id| {
+            if id == sb_mb {
+                Some((2, 99, MeshSet::new(&[mesh_b]).unwrap()))
+            } else {
+                None
+            }
+        });
+        let resp_other_tenant = DnsMessage::parse(&out_other_tenant.response_wire).unwrap();
+        assert_eq!(resp_other_tenant.rcode(), resp_unknown.rcode());
+        assert_eq!(resp_other_tenant.answers.len(), resp_unknown.answers.len());
+
+        // Mesh alias registered under another tenant is not resolved by tenant 1.
+        aliases.set_alias(2, mesh_b, "other-tenant-svc", sb_mb);
+        let q_other_alias = build_dns_query(5, "other-tenant-svc.rvisor.internal", DNS_TYPE_AAAA);
+        let out_other_alias =
+            proxy.handle_query(&q_other_alias, 1, 10, meshes_ab, &policy, 1000, |_| None);
+        let resp_other_alias = DnsMessage::parse(&out_other_alias.response_wire).unwrap();
+        assert_eq!(resp_other_alias.rcode(), resp_unknown.rcode());
+        assert_eq!(resp_other_alias.answers.len(), resp_unknown.answers.len());
     }
 
     #[test]

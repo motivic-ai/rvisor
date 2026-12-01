@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 from data_workloads.__main__ import main as cli_main
 from data_workloads.checker import check_history_files, check_history_records
@@ -64,6 +65,9 @@ from data_workloads.workloads import (
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
     WorkloadConfig,
+    WorkloadIncomplete,
+    _drain_until_idle,
+    _raise_first,
     encode_item_payload,
     run_workload_threaded,
 )
@@ -2372,6 +2376,592 @@ class Review3RegressionTests(unittest.TestCase):
         ]
         with self.assertRaises(BadHistoryError):
             check_history_records(recs)
+
+
+class RingCheckerFollowupTests(unittest.TestCase):
+    """Tests for issue #1516 ring checker and drain follow-ups."""
+
+    @staticmethod
+    def _append(b: _PairBuilder, client: str, i: int, seq: int, outcome: str = OUTCOME_OK) -> list[dict]:
+        item = f"{client}:{i}"
+        value = seq if outcome == OUTCOME_OK else None
+        return b.op(WORKLOAD_RING_FANOUT, client, "append", item, value, outcome, start_value=item)
+
+    @staticmethod
+    def _read(
+        b: _PairBuilder,
+        value: object,
+        mode: str,
+        *,
+        drain: bool = False,
+        outcome: str = OUTCOME_OK,
+        max_items: int | None = None,
+    ) -> list[dict]:
+        meta: dict = {"cursor_mode": mode}
+        if max_items is not None:
+            meta["max_items"] = max_items
+        if drain:
+            meta["drain"] = True
+        return b.op(WORKLOAD_RING_FANOUT, "r0", "read", "r0", value, outcome, start_meta=meta)
+
+    def test_ring_reader_records_max_items_in_start_meta(self) -> None:
+        for mode in ("client", "server"):
+            adapter = MemoryAdapter()
+            cfg = WorkloadConfig(
+                name_prefix=f"rmax-{mode}", payload_bytes=24, ring_read_batch=8, drain_idle_rounds=1
+            )
+            rec = InMemoryRecorder(workload=WORKLOAD_RING_FANOUT, adapter=adapter.name, labels=adapter.labels())
+            app = RingAppenderClient(adapter, cfg, "a0", 0)
+            rdr = RingReaderClient(adapter, cfg, "r0", 0, cursor_mode=mode)
+            app.step(rec)
+            rdr.step(rec)
+            rdr.drain(rec)
+            read_starts = [
+                r for r in rec.records if r.get("type") == "start" and r.get("op") == "read"
+            ]
+            self.assertGreaterEqual(len(read_starts), 2)
+            for r in read_starts:
+                meta = r.get("meta") or {}
+                self.assertEqual(meta.get("cursor_mode"), mode)
+                self.assertEqual(meta.get("max_items"), 8)
+
+    def test_ring_server_cursor_ambiguous_read_budget_bounds_dropped_append(self) -> None:
+        # 1. Legal within budget in server mode; still a violation in client mode.
+        for mode, legal in (("server", True), ("client", False)):
+            b = _PairBuilder()
+            recs = [
+                *self._append(b, "a0", 0, 0),
+                *self._append(b, "a0", 1, 1),
+                *self._append(b, "a0", 2, 2),
+                *self._read(b, [[0, "a0:0"], [1, "a0:1"]], mode, max_items=2),
+                *self._read(b, None, mode, drain=True, outcome=OUTCOME_AMBIGUOUS, max_items=1),
+                *self._read(b, [], mode, drain=True, max_items=1),
+            ]
+            summary = check_history_records(recs)
+            if legal:
+                self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
+            else:
+                self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT))
+
+        # 2. One early ambiguous read with max_items=8 cannot excuse 100 unseen acked appends.
+        b = _PairBuilder()
+        recs_over: list[dict] = [self._append(b, "a0", i, i) for i in range(102)]
+        flat_over = [r for pair in recs_over for r in pair]
+        flat_over.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=8))
+        flat_over.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=8))
+        flat_over.extend(self._read(b, [], "server", drain=True, max_items=8))
+        s_over = check_history_records(flat_over)
+        self.assertIn("ring_dropped_append", _violation_kinds(s_over, WORKLOAD_RING_FANOUT))
+
+        # 3. Same when reader never completed any non-empty read (high_seq is None).
+        b = _PairBuilder()
+        flat_none = [r for i in range(100) for r in self._append(b, "a0", i, i)]
+        flat_none.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=8))
+        flat_none.extend(self._read(b, [], "server", drain=True, max_items=8))
+        s_none = check_history_records(flat_none)
+        self.assertIn("ring_dropped_append", _violation_kinds(s_none, WORKLOAD_RING_FANOUT))
+
+        # 4. Budget is NOT cleared by later acknowledged reads (timed-out fetch can execute late).
+        for total_appends, legal in ((101, True), (102, False)):
+            b = _PairBuilder()
+            recs_late = [r for i in range(total_appends) for r in self._append(b, "a0", i, i)]
+            recs_late.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=8))
+            recs_late.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=8))
+            recs_late.extend(
+                self._read(b, [[i, f"a0:{i}"] for i in range(2, 93)], "server", max_items=91)
+            )
+            recs_late.extend(self._read(b, [], "server", drain=True, max_items=8))
+            s_late = check_history_records(recs_late)
+            if legal:
+                self.assertTrue(s_late["ok"], msg=json.dumps(s_late, indent=2))
+            else:
+                self.assertIn("ring_dropped_append", _violation_kinds(s_late, WORKLOAD_RING_FANOUT))
+
+        # 5. Unmatched start (no end) counts as ambiguous and sums with other ambiguous reads.
+        for total_appends, legal in ((10, True), (11, False)):
+            b = _PairBuilder()
+            recs_inc = [r for i in range(total_appends) for r in self._append(b, "a0", i, i)]
+            recs_inc.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=4))
+            recs_inc.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=4))
+            recs_inc.append(
+                b.start(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    None,
+                    meta={"cursor_mode": "server", "max_items": 4},
+                )
+            )
+            recs_inc.extend(self._read(b, [], "server", drain=True, max_items=4))
+            s_inc = check_history_records(recs_inc)
+            if legal:
+                self.assertTrue(s_inc["ok"], msg=json.dumps(s_inc, indent=2))
+            else:
+                self.assertIn("ring_dropped_append", _violation_kinds(s_inc, WORKLOAD_RING_FANOUT))
+
+        # 6. seek_earliest advances floor before an ambiguous read consumes the remaining tail.
+        for ambig_max, legal in ((4, True), (3, False)):
+            b = _PairBuilder()
+            recs_seek = [r for i in range(102) for r in self._append(b, "a0", i, i)]
+            recs_seek.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=4))
+            recs_seek.extend(
+                self._read(
+                    b,
+                    {"lagged": True, "requested_seq": 2, "earliest_seq": 98, "tail_seq": 102},
+                    "server",
+                    max_items=4,
+                )
+            )
+            recs_seek.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 98, OUTCOME_OK))
+            recs_seek.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=ambig_max))
+            recs_seek.extend(self._read(b, [], "server", drain=True, max_items=4))
+            s_seek = check_history_records(recs_seek)
+            if legal:
+                self.assertTrue(s_seek["ok"], msg=json.dumps(s_seek, indent=2))
+            else:
+                self.assertIn("ring_dropped_append", _violation_kinds(s_seek, WORKLOAD_RING_FANOUT))
+
+        # 7. Legacy history (no max_items) and max_items=0 (unbounded) remain exempt.
+        for legacy_max in (None, 0):
+            b = _PairBuilder()
+            recs_leg = [r for i in range(100) for r in self._append(b, "a0", i, i)]
+            recs_leg.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=legacy_max))
+            recs_leg.extend(self._read(b, [], "server", drain=True))
+            s_leg = check_history_records(recs_leg)
+            self.assertTrue(s_leg["ok"], msg=f"max_items={legacy_max}: {json.dumps(s_leg, indent=2)}")
+
+        # 8. Negative or non-int max_items is BadHistoryError.
+        for bad_max in (-1, "8", True):
+            b = _PairBuilder()
+            recs_bad = [
+                *self._append(b, "a0", 0, 0),
+                *b.op(
+                    WORKLOAD_RING_FANOUT,
+                    "r0",
+                    "read",
+                    "r0",
+                    None,
+                    OUTCOME_AMBIGUOUS,
+                    start_meta={"cursor_mode": "server", "max_items": bad_max},
+                ),
+            ]
+            with self.assertRaises(BadHistoryError, msg=f"bad_max={bad_max!r}"):
+                check_history_records(recs_bad)
+
+    def test_ring_read_below_highest_seek_earliest_is_violation_in_both_modes(self) -> None:
+        for mode in ("client", "server"):
+            # Immediate read below seek_earliest.
+            b = _PairBuilder()
+            recs_imm = [r for i in range(10) for r in self._append(b, "a0", i, i)]
+            recs_imm.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+            recs_imm.extend(self._read(b, [[4, "a0:4"], [5, "a0:5"]], mode, max_items=4))
+            recs_imm.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"], [8, "a0:8"], [9, "a0:9"]], mode, drain=True))
+            recs_imm.extend(self._read(b, [], mode, drain=True))
+            s_imm = check_history_records(recs_imm)
+            self.assertIn(
+                "ring_seq_not_increasing",
+                _violation_kinds(s_imm, WORKLOAD_RING_FANOUT),
+                msg=f"immediate mode={mode}",
+            )
+
+            # Later read below highest seek_earliest (after an intervening ok read).
+            b = _PairBuilder()
+            recs_later = [r for i in range(10) for r in self._append(b, "a0", i, i)]
+            recs_later.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+            recs_later.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"]], mode, max_items=4))
+            recs_later.extend(self._read(b, [[4, "a0:4"], [5, "a0:5"]], mode, max_items=4))
+            recs_later.extend(self._read(b, [[8, "a0:8"], [9, "a0:9"]], mode, drain=True))
+            recs_later.extend(self._read(b, [], mode, drain=True))
+            s_later = check_history_records(recs_later)
+            self.assertIn(
+                "ring_seq_not_increasing",
+                _violation_kinds(s_later, WORKLOAD_RING_FANOUT),
+                msg=f"later mode={mode}",
+            )
+
+            # Read below highest seek_earliest after a lag event without a new seek.
+            b = _PairBuilder()
+            recs_lag = [r for i in range(10) for r in self._append(b, "a0", i, i)]
+            recs_lag.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+            recs_lag.extend(
+                self._read(
+                    b,
+                    {"lagged": True, "requested_seq": 6, "earliest_seq": 7, "tail_seq": 10},
+                    mode,
+                    max_items=4,
+                )
+            )
+            recs_lag.extend(self._read(b, [[4, "a0:4"], [5, "a0:5"]], mode, max_items=4))
+            recs_lag.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"], [8, "a0:8"], [9, "a0:9"]], mode, drain=True))
+            recs_lag.extend(self._read(b, [], mode, drain=True))
+            s_lag = check_history_records(recs_lag)
+            self.assertIn(
+                "ring_seq_not_increasing",
+                _violation_kinds(s_lag, WORKLOAD_RING_FANOUT),
+                msg=f"after-lag mode={mode}",
+            )
+
+        # Legal server-cursor redelivery AT or ABOVE highest seek_earliest (failover reset).
+        b = _PairBuilder()
+        recs_ok = [r for i in range(10) for r in self._append(b, "a0", i, i)]
+        recs_ok.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+        recs_ok.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"]], "server", max_items=4))
+        recs_ok.extend(
+            self._read(b, [[6, "a0:6"], [7, "a0:7"], [8, "a0:8"], [9, "a0:9"]], "server", drain=True)
+        )
+        recs_ok.extend(self._read(b, [], "server", drain=True))
+        s_ok = check_history_records(recs_ok)
+        self.assertTrue(s_ok["ok"], msg=json.dumps(s_ok, indent=2))
+        self.assertEqual(s_ok["workloads"][WORKLOAD_RING_FANOUT]["metrics"]["ring_redelivered"], 2)
+
+    def test_ring_second_backwards_seek_6_3_4_reports_two_regressions(self) -> None:
+        for mode in ("client", "server"):
+            b = _PairBuilder()
+            recs = [r for i in range(10) for r in self._append(b, "a0", i, i)]
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 6, OUTCOME_OK))
+            recs.extend(self._read(b, [[6, "a0:6"], [7, "a0:7"]], mode))
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 3, OUTCOME_OK))
+            recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", 4, OUTCOME_OK))
+            recs.extend(self._read(b, [[i, f"a0:{i}"] for i in range(4, 10)], mode, drain=True))
+            recs.extend(self._read(b, [], mode, drain=True))
+            summary = check_history_records(recs)
+            by_kind = {v["kind"]: v for v in summary["workloads"][WORKLOAD_RING_FANOUT]["violations"]}
+            self.assertIn("ring_seek_regression", by_kind, msg=f"mode={mode}")
+            self.assertEqual(by_kind["ring_seek_regression"]["count"], 2, msg=f"mode={mode}")
+            self.assertIn("ring_seq_not_increasing", by_kind, msg=f"mode={mode}")
+
+    def test_ring_lag_report_floors_what_an_ambiguous_read_must_cover(self) -> None:
+        # The seek after the lag report is lost, so only the report says the ring starts at 98.
+        for seek_outcome in (OUTCOME_AMBIGUOUS, OUTCOME_REJECTED):
+            for max_items, legal in ((4, True), (3, False)):
+                b = _PairBuilder()
+                recs = [r for i in range(102) for r in self._append(b, "a0", i, i)]
+                recs.extend(self._read(b, [[0, "a0:0"], [1, "a0:1"]], "server", max_items=max_items))
+                lagged = {"lagged": True, "requested_seq": 2, "earliest_seq": 98, "tail_seq": 102}
+                recs.extend(self._read(b, lagged, "server", max_items=max_items))
+                recs.extend(b.op(WORKLOAD_RING_FANOUT, "r0", "seek_earliest", "r0", None, seek_outcome))
+                recs.extend(self._read(b, None, "server", outcome=OUTCOME_AMBIGUOUS, max_items=max_items))
+                recs.extend(self._read(b, [], "server", drain=True, max_items=max_items))
+                summary = check_history_records(recs)
+                msg = f"seek={seek_outcome} max_items={max_items}"
+                if legal:
+                    self.assertTrue(summary["ok"], msg=msg + json.dumps(summary, indent=2))
+                else:
+                    self.assertIn("ring_dropped_append", _violation_kinds(summary, WORKLOAD_RING_FANOUT), msg=msg)
+
+    def test_ring_drain_sleeps_on_repeated_lag_until_timeout(self) -> None:
+        read_calls = 0
+        seek_calls = 0
+
+        class _AlwaysLagRing:
+            def append(self, item: bytes) -> int:
+                raise AssertionError("unexpected append")
+
+            def read(
+                self,
+                reader: str,
+                max_items: int,
+                timeout: float = 0.0,
+                *,
+                server_cursor: bool = False,
+            ) -> list[tuple[int, bytes]]:
+                nonlocal read_calls
+                read_calls += 1
+                raise RingLagged(requested_seq=0, earliest_seq=1, tail_seq=2)
+
+            def seek_earliest(self, reader: str) -> int:
+                nonlocal seek_calls
+                seek_calls += 1
+                return 1
+
+        class _AlwaysLagAdapter:
+            name = "always-lag"
+
+            def open_ring(self, name: str) -> _AlwaysLagRing:
+                return _AlwaysLagRing()
+
+        cfg = WorkloadConfig(
+            name_prefix="lagspin",
+            ring_read_batch=4,
+            drain_idle_rounds=2,
+            drain_timeout_s=0.06,
+        )
+        rec = InMemoryRecorder(
+            workload=WORKLOAD_RING_FANOUT,
+            adapter="always-lag",
+            labels={"runtime": "stub", "consistency": "linearizable", "durability": "memory"},
+        )
+        rdr = RingReaderClient(_AlwaysLagAdapter(), cfg, "r0", 0)  # type: ignore[arg-type]
+        with self.assertRaises(WorkloadIncomplete):
+            rdr.drain(rec)
+        self.assertEqual(seek_calls, read_calls)
+        self.assertGreaterEqual(read_calls, 1)
+        self.assertLessEqual(read_calls, 20)
+
+
+class _FakeTime:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def monotonic_ns(self) -> int:
+        return int(self.now * 1e9)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _StubAdapter:
+    name = "stub"
+
+    def __init__(self, port: object) -> None:
+        self._port = port
+
+    def open_queue(self, name: str) -> object:
+        return self._port
+
+    def open_ring(self, name: str) -> object:
+        return self._port
+
+
+def _stub_recorder(workload: str) -> InMemoryRecorder:
+    return InMemoryRecorder(
+        workload=workload,
+        adapter="stub",
+        labels={"runtime": "stub", "consistency": "linearizable", "durability": "memory"},
+    )
+
+
+class DrainTimeoutTests(unittest.TestCase):
+    """A drain gives up only when it stops making progress, and the CLI reports that as incomplete."""
+
+    def test_queue_drain_gives_up_on_a_queue_that_redelivers_one_item_forever(self) -> None:
+        class _Queue:
+            def get(self, timeout: float = 0.0) -> bytes:
+                return encode_item_payload("p0:0", 24)
+
+            def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
+                return [encode_item_payload("p0:0", 24)]
+
+        cfg = WorkloadConfig(name_prefix="redeliver", drain_idle_rounds=2, drain_timeout_s=0.05)
+        for cls, wl in (
+            (QueueConsumerClient, WORKLOAD_QUEUE_MPMC),
+            (QueueRevisionsConsumerClient, WORKLOAD_QUEUE_REVISIONS),
+        ):
+            t0 = time.monotonic()
+            with self.assertRaises(WorkloadIncomplete, msg=wl):
+                cls(_StubAdapter(_Queue()), cfg, "c0", 0).drain(_stub_recorder(wl))  # type: ignore[arg-type]
+            self.assertLess(time.monotonic() - t0, 2.0, msg=wl)
+
+    def test_ring_drain_gives_up_on_a_ring_that_repeats_one_entry_forever(self) -> None:
+        class _Ring:
+            def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                return [(0, encode_item_payload("a0:0", 24))]
+
+        cfg = WorkloadConfig(name_prefix="repeat", drain_idle_rounds=2, drain_timeout_s=0.05)
+        t0 = time.monotonic()
+        with self.assertRaises(WorkloadIncomplete):
+            RingReaderClient(_StubAdapter(_Ring()), cfg, "r0", 0).drain(  # type: ignore[arg-type]
+                _stub_recorder(WORKLOAD_RING_FANOUT)
+            )
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def _drain_scripted_ring(self, batches: list[list[int]], mode: str, fake: _FakeTime, repeat: bool) -> None:
+        # Each read takes 5 s on the fake clock, a quarter of the drain timeout.
+        script = iter(batches)
+
+        class _Ring:
+            def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                nonlocal script
+                fake.now += 5.0
+                batch = next(script, None)
+                if batch is None and repeat:
+                    script = iter(batches)
+                    batch = next(script)
+                return [(seq, encode_item_payload(f"a0:{seq}", 24)) for seq in batch or []]
+
+        cfg = WorkloadConfig(name_prefix="scripted", drain_idle_rounds=2, drain_timeout_s=20.0)
+        rdr = RingReaderClient(_StubAdapter(_Ring()), cfg, "r0", 0, cursor_mode=mode)  # type: ignore[arg-type]
+        with mock.patch("data_workloads.workloads.time", fake):
+            rdr.drain(_stub_recorder(WORKLOAD_RING_FANOUT))
+
+    def test_ring_drain_follows_a_server_cursor_reset_to_the_end(self) -> None:
+        # The drain has read up to 47 when a leader change resets the stored cursor to 0: twelve
+        # reads of entries it has already seen, a minute on the fake clock, before a new one.
+        replay = [[40, 41, 42, 43, 44, 45, 46, 47]] + [list(range(i, i + 4)) for i in range(0, 52, 4)]
+        fake = _FakeTime()
+        self._drain_scripted_ring(replay, "server", fake, repeat=False)
+        self.assertGreater(fake.now, 60.0)
+        with self.assertRaises(WorkloadIncomplete):
+            self._drain_scripted_ring(replay, "client", _FakeTime(), repeat=False)
+
+    def test_ring_drain_gives_up_on_a_ring_that_cycles_forever(self) -> None:
+        cycle = [list(range(0, 16)), list(range(16, 32))]
+        for mode in ("server", "client"):
+            fake = _FakeTime()
+            with self.assertRaises(WorkloadIncomplete, msg=mode):
+                self._drain_scripted_ring(cycle, mode, fake, repeat=True)
+            self.assertLess(fake.now, 200.0, msg=mode)
+
+    def test_drain_gives_up_when_every_claim_stays_ambiguous(self) -> None:
+        fake = _FakeTime()
+        cfg = WorkloadConfig(drain_timeout_s=20.0)
+
+        def step() -> tuple[str, int]:
+            self.assertLess(fake.now, 1000.0, "the wait for an ambiguous claim was extended without bound")
+            fake.now += 0.1
+            return OUTCOME_AMBIGUOUS, 0
+
+        with mock.patch("data_workloads.workloads.time", fake), self.assertRaises(WorkloadIncomplete):
+            _drain_until_idle(
+                step, cfg, "ambiguous", min_wait_until_fn=lambda: fake.now + 15.5, max_extension_s=15.5
+            )
+        self.assertGreaterEqual(fake.now, 20.0 + 15.5)
+        self.assertLess(fake.now, 60.0)
+
+    def test_drain_stops_at_the_overall_cap_even_while_items_keep_arriving(self) -> None:
+        fake = _FakeTime()
+        cfg = WorkloadConfig(drain_timeout_s=20.0, drain_cap_s=100.0)
+
+        def step() -> tuple[str, int]:
+            self.assertLess(fake.now, 1000.0, "the overall cap was not applied")
+            fake.now += 1.0
+            return OUTCOME_OK, 1
+
+        with mock.patch("data_workloads.workloads.time", fake):
+            with self.assertRaisesRegex(WorkloadIncomplete, "still running after 100.0s"):
+                _drain_until_idle(step, cfg, "endless")
+        self.assertLess(fake.now, 110.0)
+
+    def test_an_incomplete_client_does_not_hide_another_clients_error(self) -> None:
+        incomplete, crash = WorkloadIncomplete("gave up"), ValueError("truncated item payload")
+        with self.assertRaises(ValueError):
+            _raise_first([incomplete, crash])
+        with self.assertRaises(WorkloadIncomplete):
+            _raise_first([incomplete, WorkloadIncomplete("also gave up")])
+        _raise_first([])
+
+    def test_drain_outlasts_its_timeout_while_items_keep_arriving(self) -> None:
+        cfg = WorkloadConfig(drain_idle_rounds=2, drain_timeout_s=0.05)
+        left = 12
+
+        def step() -> tuple[str, int]:
+            nonlocal left
+            if left == 0:
+                return OUTCOME_OK, 0
+            left -= 1
+            time.sleep(0.01)
+            return OUTCOME_OK, 1
+
+        t0 = time.monotonic()
+        _drain_until_idle(step, cfg, "slow")
+        self.assertEqual(left, 0)
+        self.assertGreater(time.monotonic() - t0, cfg.drain_timeout_s)
+
+    def test_drain_gives_up_after_the_timeout_without_progress(self) -> None:
+        cfg = WorkloadConfig(drain_idle_rounds=2, drain_timeout_s=0.05)
+        left = 3
+
+        def step() -> tuple[str, int]:
+            nonlocal left
+            if left == 0:
+                return OUTCOME_REJECTED, 0
+            left -= 1
+            return OUTCOME_OK, 1
+
+        t0 = time.monotonic()
+        with self.assertRaises(WorkloadIncomplete):
+            _drain_until_idle(step, cfg, "stuck")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_revision_consumer_stays_on_the_queue_that_has_items(self) -> None:
+        adapter = MemoryAdapter()
+        cfg = WorkloadConfig(name_prefix="revstay", payload_bytes=24)
+        rec = InMemoryRecorder(
+            workload=WORKLOAD_QUEUE_REVISIONS, adapter=adapter.name, labels=adapter.labels()
+        )
+        prod = QueueRevisionsProducerClient(adapter, cfg, "p0", 0)
+        cons = QueueRevisionsConsumerClient(adapter, cfg, "c0", 0)
+        for _ in range(6):
+            prod.step(rec)
+        self.assertGreater(min(cons.step(rec, timeout=0.0)[1] for _ in range(6)), 0)
+        prod.select_revision(2)
+        for _ in range(3):
+            prod.step(rec)
+        self.assertEqual(cons.step(rec, timeout=0.0)[1], 0)
+        self.assertGreater(cons.step(rec, timeout=0.0)[1], 0)
+        cons.drain(rec)
+        self.assertTrue(check_history_records(rec.records)["ok"])
+
+    def test_cli_reports_an_incomplete_workload_with_its_own_exit_status(self) -> None:
+        def _give_up(workload: str, *a: object, **k: object) -> None:
+            run_workload_threaded(workload, *a, **k)  # type: ignore[arg-type]
+            if workload == WORKLOAD_QUEUE_MPMC:
+                raise WorkloadIncomplete("queue_mpmc drain made no progress for 20.0s")
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory(prefix="dw-incomplete-") as tmp,
+            mock.patch("data_workloads.__main__.run_workload_threaded", _give_up),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = cli_main(
+                ["run", "--adapter", "memory", "--workloads", "dict_rw,queue_mpmc", "--out-dir", tmp]
+            )
+            summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(rc, 3)
+        self.assertFalse(summary["ok"])
+        rows = {}
+        for ln in out_buf.getvalue().splitlines():
+            if ln.startswith("RESULT "):
+                kv = dict(tok.split("=", 1) for tok in ln.split()[1:])
+                rows[kv["workload"]] = kv
+        self.assertEqual(rows[WORKLOAD_DICT_RW]["incomplete"], "0")
+        self.assertEqual(rows[WORKLOAD_QUEUE_MPMC]["incomplete"], "1")
+        self.assertEqual(list(summary["incomplete"]), [WORKLOAD_QUEUE_MPMC])
+        self.assertIn("incomplete: queue_mpmc: queue_mpmc drain made no progress", err_buf.getvalue())
+        self.assertNotIn("Traceback", err_buf.getvalue())
+
+    def test_cli_exits_1_only_for_a_violation_in_a_workload_that_completed(self) -> None:
+        def _give_up(workload: str, *a: object, **k: object) -> None:
+            run_workload_threaded(workload, *a, **k)  # type: ignore[arg-type]
+            if workload == WORKLOAD_QUEUE_MPMC:
+                raise WorkloadIncomplete("gave up")
+
+        for violated, want in ((WORKLOAD_DICT_RW, 1), (WORKLOAD_QUEUE_MPMC, 3)):
+
+            def _check(paths: list[Path], violated: str = violated) -> dict:
+                summary = check_history_files(paths)
+                summary["workloads"][violated]["violation_count"] = 1
+                summary["ok"] = False
+                return summary
+
+            with (
+                tempfile.TemporaryDirectory(prefix="dw-exit-") as tmp,
+                mock.patch("data_workloads.__main__.run_workload_threaded", _give_up),
+                mock.patch("data_workloads.__main__.check_history_files", _check),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = cli_main(
+                    ["run", "--adapter", "memory", "--workloads", "dict_rw,queue_mpmc", "--out-dir", tmp]
+                )
+            self.assertEqual(rc, want, msg=violated)
+
+    def test_cli_refuses_durations_that_are_not_finite_numbers_in_range(self) -> None:
+        cases = [("--drain-timeout", bad) for bad in ("0", "-1", "nan", "inf")]
+        for flag in ("--timeout", "--open-timeout", "--lock-ttl", "--lock-acquire-timeout"):
+            cases += [(flag, "nan"), (flag, "inf"), (flag, "-1")]
+        cases += [("--stall-prob", "nan"), ("--stall-prob", "1.5")]
+        for flag, bad in cases:
+            with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                rc = cli_main(["run", "--adapter", "memory", "--workloads", "dict_rw", "--ops", "1", flag, bad])
+            self.assertEqual(rc, 2, msg=f"{flag} {bad}")
+            self.assertIn(flag, err_buf.getvalue(), msg=f"{flag} {bad}")
 
 
 if __name__ == "__main__":
