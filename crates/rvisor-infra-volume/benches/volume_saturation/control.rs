@@ -1,0 +1,580 @@
+//! Length-prefixed binary control protocol between the `volume_saturation` driver and peer processes.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+use rvisor_protocol::JobId;
+use rvisor_warden_volume::{InodeId, VolumeId};
+
+use crate::core::{
+    ObserverReport, RunParams, ScenarioKind, VerifierReport, WriterReport, now_unix_ns,
+    open_tcp_mount, run_observer, run_verifier, run_writer,
+};
+
+const MAX_CTRL_FRAME_LEN: usize = 64 * 1024 * 1024;
+const CTRL_TIMEOUT: Duration = Duration::from_secs(300);
+
+const TAG_PING: u8 = 1;
+const TAG_PONG: u8 = 2;
+const TAG_ASSIGN: u8 = 3;
+const TAG_READY: u8 = 4;
+const TAG_GO: u8 = 5;
+const TAG_RESULT: u8 = 6;
+const TAG_ERROR: u8 = 7;
+
+#[derive(Clone, Debug)]
+pub enum PeerRole {
+    Writer { writer_id: u32 },
+    Observer { reader_id: u32 },
+    Verifier { expected_writers: Vec<(u32, u64)> },
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerAssignment {
+    pub service_addr: String,
+    pub blob_dir: String,
+    pub volume_id: VolumeId,
+    pub job_id: JobId,
+    pub role: PeerRole,
+    pub scenario: ScenarioKind,
+    pub writer_count: u32,
+    pub op_size_bytes: u64,
+    pub shared_inode: InodeId,
+    pub warmup_ms: u64,
+    pub window_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum PeerOutcome {
+    Writer(WriterReport),
+    Observer(ObserverReport),
+    Verifier(VerifierReport),
+}
+
+#[derive(Clone, Debug)]
+pub enum CtrlMessage {
+    Ping { seq: u32 },
+    Pong { seq: u32, peer_unix_ns: u64 },
+    Assign(Box<PeerAssignment>),
+    Ready { pid: u32 },
+    Go { start_unix_ns: u64 },
+    Result(Box<PeerOutcome>),
+    Error(String),
+}
+
+struct WriterBuf(Vec<u8>);
+
+impl WriterBuf {
+    fn new(tag: u8) -> Self {
+        let mut v = Vec::with_capacity(64);
+        v.push(tag);
+        Self(v)
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+
+    fn err_map(&mut self, map: &BTreeMap<String, u64>) {
+        self.u32(map.len() as u32);
+        for (k, &v) in map {
+            self.str(k);
+            self.u64(v);
+        }
+    }
+}
+
+struct ReaderBuf<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ReaderBuf<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).ok_or("control cursor overflow")?;
+        if end > self.buf.len() {
+            return Err(format!(
+                "short control frame: need {end}, have {}",
+                self.buf.len()
+            ));
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2B")))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4B")))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8B")))
+    }
+
+    fn f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().expect("8B")))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 in control frame".to_owned())
+    }
+
+    fn err_map(&mut self) -> Result<BTreeMap<String, u64>, String> {
+        let n = self.u32()? as usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..n {
+            let k = self.string()?;
+            let v = self.u64()?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+}
+
+pub fn send_ctrl(stream: &mut TcpStream, msg: &CtrlMessage) -> Result<(), String> {
+    let payload = encode_ctrl(msg);
+    if payload.len() > MAX_CTRL_FRAME_LEN {
+        return Err(format!("control frame too large: {}", payload.len()));
+    }
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    stream
+        .write_all(&len_bytes)
+        .and_then(|()| stream.write_all(&payload))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("send control message: {e}"))
+}
+
+pub fn recv_ctrl(stream: &mut TcpStream) -> Result<CtrlMessage, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("recv control length: {e}"))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_CTRL_FRAME_LEN {
+        return Err(format!("invalid control frame length {len}"));
+    }
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .map_err(|e| format!("recv control payload: {e}"))?;
+    decode_ctrl(&payload)
+}
+
+fn encode_ctrl(msg: &CtrlMessage) -> Vec<u8> {
+    match msg {
+        CtrlMessage::Ping { seq } => {
+            let mut w = WriterBuf::new(TAG_PING);
+            w.u32(*seq);
+            w.0
+        }
+        CtrlMessage::Pong { seq, peer_unix_ns } => {
+            let mut w = WriterBuf::new(TAG_PONG);
+            w.u32(*seq);
+            w.u64(*peer_unix_ns);
+            w.0
+        }
+        CtrlMessage::Assign(a) => {
+            let mut w = WriterBuf::new(TAG_ASSIGN);
+            w.str(&a.service_addr);
+            w.str(&a.blob_dir);
+            w.u64(a.volume_id);
+            w.u16(a.job_id.shard);
+            w.u64(a.job_id.sequence);
+            match &a.role {
+                PeerRole::Writer { writer_id } => {
+                    w.u8(1);
+                    w.u32(*writer_id);
+                }
+                PeerRole::Observer { reader_id } => {
+                    w.u8(2);
+                    w.u32(*reader_id);
+                }
+                PeerRole::Verifier { expected_writers } => {
+                    w.u8(3);
+                    w.u32(expected_writers.len() as u32);
+                    for &(wid, seq) in expected_writers {
+                        w.u32(wid);
+                        w.u64(seq);
+                    }
+                }
+            }
+            w.u8(a.scenario as u8);
+            w.u32(a.writer_count);
+            w.u64(a.op_size_bytes);
+            w.u64(a.shared_inode);
+            w.u64(a.warmup_ms);
+            w.u64(a.window_ms);
+            w.0
+        }
+        CtrlMessage::Ready { pid } => {
+            let mut w = WriterBuf::new(TAG_READY);
+            w.u32(*pid);
+            w.0
+        }
+        CtrlMessage::Go { start_unix_ns } => {
+            let mut w = WriterBuf::new(TAG_GO);
+            w.u64(*start_unix_ns);
+            w.0
+        }
+        CtrlMessage::Result(outcome) => {
+            let mut w = WriterBuf::new(TAG_RESULT);
+            match outcome.as_ref() {
+                PeerOutcome::Writer(r) => {
+                    w.u8(1);
+                    w.u32(r.writer_id);
+                    w.u64(r.total_acked_seq);
+                    w.u64(r.measured_ops);
+                    w.u64(r.measured_bytes);
+                    w.u64(r.max_op_wait_ns);
+                    w.f64(r.cpu_secs);
+                    w.err_map(&r.errors);
+                    w.u32(r.acks.len() as u32);
+                    for &(seq, ts) in &r.acks {
+                        w.u64(seq);
+                        w.u64(ts);
+                    }
+                }
+                PeerOutcome::Observer(r) => {
+                    w.u8(2);
+                    w.u32(r.reader_id);
+                    w.f64(r.cpu_secs);
+                    w.err_map(&r.errors);
+                    w.u64(r.corrupt_records);
+                    w.u32(r.corrupt_details.len() as u32);
+                    for d in &r.corrupt_details {
+                        w.str(d);
+                    }
+                    w.u32(r.observations.len() as u32);
+                    for &(wid, seq, ts) in &r.observations {
+                        w.u32(wid);
+                        w.u64(seq);
+                        w.u64(ts);
+                    }
+                }
+                PeerOutcome::Verifier(r) => {
+                    w.u8(3);
+                    w.u64(r.checked_records);
+                    w.u64(r.lost_count);
+                    w.u32(r.details.len() as u32);
+                    for d in &r.details {
+                        w.str(d);
+                    }
+                }
+            }
+            w.0
+        }
+        CtrlMessage::Error(msg) => {
+            let mut w = WriterBuf::new(TAG_ERROR);
+            w.str(msg);
+            w.0
+        }
+    }
+}
+
+fn decode_ctrl(payload: &[u8]) -> Result<CtrlMessage, String> {
+    let mut r = ReaderBuf::new(payload);
+    let tag = r.u8()?;
+    match tag {
+        TAG_PING => Ok(CtrlMessage::Ping { seq: r.u32()? }),
+        TAG_PONG => Ok(CtrlMessage::Pong {
+            seq: r.u32()?,
+            peer_unix_ns: r.u64()?,
+        }),
+        TAG_ASSIGN => {
+            let service_addr = r.string()?;
+            let blob_dir = r.string()?;
+            let volume_id = r.u64()?;
+            let shard = r.u16()?;
+            let sequence = r.u64()?;
+            let role = match r.u8()? {
+                1 => PeerRole::Writer {
+                    writer_id: r.u32()?,
+                },
+                2 => PeerRole::Observer {
+                    reader_id: r.u32()?,
+                },
+                3 => {
+                    let n = r.u32()? as usize;
+                    let mut exp = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        exp.push((r.u32()?, r.u64()?));
+                    }
+                    PeerRole::Verifier {
+                        expected_writers: exp,
+                    }
+                }
+                v => return Err(format!("invalid peer role discriminant {v}")),
+            };
+            let sc_u8 = r.u8()?;
+            let scenario = ScenarioKind::from_u8(sc_u8)
+                .ok_or_else(|| format!("invalid scenario discriminant {sc_u8}"))?;
+            let writer_count = r.u32()?;
+            let op_size_bytes = r.u64()?;
+            let shared_inode = r.u64()?;
+            let warmup_ms = r.u64()?;
+            let window_ms = r.u64()?;
+            Ok(CtrlMessage::Assign(Box::new(PeerAssignment {
+                service_addr,
+                blob_dir,
+                volume_id,
+                job_id: JobId::new(shard, sequence),
+                role,
+                scenario,
+                writer_count,
+                op_size_bytes,
+                shared_inode,
+                warmup_ms,
+                window_ms,
+            })))
+        }
+        TAG_READY => Ok(CtrlMessage::Ready { pid: r.u32()? }),
+        TAG_GO => Ok(CtrlMessage::Go {
+            start_unix_ns: r.u64()?,
+        }),
+        TAG_RESULT => {
+            let outcome = match r.u8()? {
+                1 => {
+                    let writer_id = r.u32()?;
+                    let total_acked_seq = r.u64()?;
+                    let measured_ops = r.u64()?;
+                    let measured_bytes = r.u64()?;
+                    let max_op_wait_ns = r.u64()?;
+                    let cpu_secs = r.f64()?;
+                    let errors = r.err_map()?;
+                    let n_acks = r.u32()? as usize;
+                    let mut acks = Vec::with_capacity(n_acks);
+                    for _ in 0..n_acks {
+                        acks.push((r.u64()?, r.u64()?));
+                    }
+                    PeerOutcome::Writer(WriterReport {
+                        writer_id,
+                        total_acked_seq,
+                        measured_ops,
+                        measured_bytes,
+                        max_op_wait_ns,
+                        cpu_secs,
+                        errors,
+                        acks,
+                    })
+                }
+                2 => {
+                    let reader_id = r.u32()?;
+                    let cpu_secs = r.f64()?;
+                    let errors = r.err_map()?;
+                    let corrupt_records = r.u64()?;
+                    let n_cd = r.u32()? as usize;
+                    let mut corrupt_details = Vec::with_capacity(n_cd);
+                    for _ in 0..n_cd {
+                        corrupt_details.push(r.string()?);
+                    }
+                    let n_obs = r.u32()? as usize;
+                    let mut observations = Vec::with_capacity(n_obs);
+                    for _ in 0..n_obs {
+                        observations.push((r.u32()?, r.u64()?, r.u64()?));
+                    }
+                    PeerOutcome::Observer(ObserverReport {
+                        reader_id,
+                        cpu_secs,
+                        errors,
+                        corrupt_records,
+                        corrupt_details,
+                        observations,
+                    })
+                }
+                3 => {
+                    let checked_records = r.u64()?;
+                    let lost_count = r.u64()?;
+                    let n_det = r.u32()? as usize;
+                    let mut details = Vec::with_capacity(n_det);
+                    for _ in 0..n_det {
+                        details.push(r.string()?);
+                    }
+                    PeerOutcome::Verifier(VerifierReport {
+                        checked_records,
+                        lost_count,
+                        details,
+                    })
+                }
+                v => return Err(format!("invalid outcome discriminant {v}")),
+            };
+            Ok(CtrlMessage::Result(Box::new(outcome)))
+        }
+        TAG_ERROR => Ok(CtrlMessage::Error(r.string()?)),
+        v => Err(format!("invalid control tag {v}")),
+    }
+}
+
+/// Measure peer clock offset upper bound as `min_rtt / 2` over `rounds` pings.
+pub fn measure_clock_offset_bound_ns(stream: &mut TcpStream, rounds: u32) -> Result<u64, String> {
+    let mut min_rtt = u64::MAX;
+    for seq in 0..rounds {
+        let t0 = now_unix_ns();
+        send_ctrl(stream, &CtrlMessage::Ping { seq })?;
+        match recv_ctrl(stream)? {
+            CtrlMessage::Pong { seq: got, .. } if got == seq => {
+                let rtt = now_unix_ns().saturating_sub(t0);
+                min_rtt = min_rtt.min(rtt);
+            }
+            other => return Err(format!("unexpected ping reply: {other:?}")),
+        }
+    }
+    Ok(min_rtt / 2)
+}
+
+/// Connect to a driver control socket and execute one peer assignment.
+pub fn run_peer_connect(driver_addr: &str) -> Result<(), String> {
+    let mut stream =
+        TcpStream::connect(driver_addr).map_err(|e| format!("peer connect {driver_addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(CTRL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CTRL_TIMEOUT));
+    serve_one_peer_stream(&mut stream)
+}
+
+/// Listen as a reusable remote peer agent accepting assignments from a remote driver.
+pub fn run_peer_listen(listen_addr: &str) -> Result<(), String> {
+    let listener =
+        TcpListener::bind(listen_addr).map_err(|e| format!("peer listen {listen_addr}: {e}"))?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| format!("peer local_addr: {e}"))?;
+    println!("peer_listening={local}");
+    let _ = io::stdout().flush();
+
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("peer accept error: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(CTRL_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CTRL_TIMEOUT));
+        if let Err(e) = serve_one_peer_stream(&mut stream) {
+            eprintln!("peer assignment error: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn serve_one_peer_stream(stream: &mut TcpStream) -> Result<(), String> {
+    let assign = loop {
+        match recv_ctrl(stream)? {
+            CtrlMessage::Ping { seq } => {
+                send_ctrl(
+                    stream,
+                    &CtrlMessage::Pong {
+                        seq,
+                        peer_unix_ns: now_unix_ns(),
+                    },
+                )?;
+            }
+            CtrlMessage::Assign(a) => break a,
+            other => return Err(format!("expected Ping or Assign, got {other:?}")),
+        }
+    };
+
+    let svc_addr: SocketAddr = assign
+        .service_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve service addr {}: {e}", assign.service_addr))?
+        .next()
+        .ok_or_else(|| format!("service addr {} resolved to nothing", assign.service_addr))?;
+
+    let mount = match open_tcp_mount(
+        svc_addr,
+        Path::new(&assign.blob_dir),
+        assign.volume_id,
+        assign.job_id,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = send_ctrl(stream, &CtrlMessage::Error(e.clone()));
+            return Err(e);
+        }
+    };
+
+    send_ctrl(
+        stream,
+        &CtrlMessage::Ready {
+            pid: std::process::id(),
+        },
+    )?;
+
+    let start_unix_ns = match recv_ctrl(stream)? {
+        CtrlMessage::Go { start_unix_ns } => start_unix_ns,
+        other => return Err(format!("expected Go, got {other:?}")),
+    };
+
+    let params = RunParams {
+        scenario: assign.scenario,
+        writer_count: assign.writer_count,
+        op_size_bytes: assign.op_size_bytes,
+        shared_inode: assign.shared_inode,
+        start_unix_ns,
+        warmup_ms: assign.warmup_ms,
+        window_ms: assign.window_ms,
+    };
+
+    let outcome = match assign.role {
+        PeerRole::Writer { writer_id } => {
+            run_writer(&mount, writer_id, &params).map(PeerOutcome::Writer)
+        }
+        PeerRole::Observer { reader_id } => {
+            run_observer(&mount, reader_id, &params).map(PeerOutcome::Observer)
+        }
+        PeerRole::Verifier { expected_writers } => {
+            run_verifier(&mount, &params, &expected_writers).map(PeerOutcome::Verifier)
+        }
+    };
+
+    match outcome {
+        Ok(out) => send_ctrl(stream, &CtrlMessage::Result(Box::new(out))),
+        Err(e) => {
+            let _ = send_ctrl(stream, &CtrlMessage::Error(e.clone()));
+            Err(e)
+        }
+    }
+}
