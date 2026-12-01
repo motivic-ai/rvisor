@@ -82,3 +82,7 @@ harness = false
 [[bench]]
 name = "vfs_startup"
 harness = false
+
+[[bench]]
+name = "process_churn"
+harness = false
