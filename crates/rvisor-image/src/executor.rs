@@ -560,21 +560,21 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                         .map_or("", |(_, r)| r.config().working_dir.as_str()),
                 ),
             };
-            if let Some((_, ref reader)) = current_image {
-                check_stage_config_env(&reader.config().env, &[], stage.stage_index, 0)?;
-            }
+            check_stage_config_env(
+                current_image.as_ref().map(|(_, r)| r),
+                &[],
+                stage.stage_index,
+                0,
+            )?;
             check_workdir_len(&base_workdir, stage.stage_index, 0)?;
             stage_base_workdirs.insert(stage.stage_index, base_workdir.clone());
 
             for step in &stage.steps {
-                let step =
-                    &effective_step(step, &base_workdir, current_image.as_ref().map(|(_, r)| r));
+                let cur = current_image.as_ref().map(|(_, r)| r);
+                let step = &effective_step(step, &base_workdir, cur);
                 match &step.kind {
                     BuildStepKind::Env(kvs) => {
-                        let base_env = current_image
-                            .as_ref()
-                            .map_or(&[][..], |(_, r)| r.config().env.as_slice());
-                        check_stage_config_env(base_env, kvs, stage.stage_index, step.step_index)?;
+                        check_stage_config_env(cur, kvs, stage.stage_index, step.step_index)?;
                     }
                     BuildStepKind::Workdir(wd) => {
                         check_workdir_len(wd, stage.stage_index, step.step_index)?;

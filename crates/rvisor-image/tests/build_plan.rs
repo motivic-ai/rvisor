@@ -19,9 +19,9 @@ use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, hash_data,
 use rvisor_image::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BuildIndex, BuildOptions,
     BuildPlan, BuildStepKind, CopyFrom, CopySourceFs, Dockerfile, ImageBuildExecutor,
-    ImageBuildSpec, ImageConfig, ImageError, IngestOptions, MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS,
-    MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_EXPANDED_BYTES, MAX_STAGE_LABEL_BYTES,
-    MAX_STAGE_LABELS, MAX_STAGE_WORKDIR_BYTES, StageBase, StepCacheKey, StepParent, TargetPlatform,
+    ImageBuildSpec, ImageConfig, ImageError, IngestOptions, MAX_PLAN_RETAINED_BYTES,
+    MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS, MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS,
+    MAX_STAGE_WORKDIR_BYTES, StageBase, StepCacheKey, StepParent, TargetPlatform,
     compute_step_cache_key, ingest_build_context, ingest_single_binary,
 };
 
@@ -890,7 +890,7 @@ fn assert_build_plan_err(err: ImageError, expected_substrings: &[&str]) {
 }
 
 #[test]
-fn doubling_env_amplification_dockerfile_is_refused_quickly() {
+fn doubling_env_amplification_refused_by_stage_env_bytes_cap() {
     // Small (~1.5 KiB) Dockerfile: double a 16-byte ENV up to 512 KiB (15 doublings), then copy
     // it into 100 separate variables. Without aggregate bounds this would retain 50+ MiB in the
     // final env and gigabytes across cloned step environments.
@@ -932,7 +932,7 @@ fn doubling_env_amplification_dockerfile_is_refused_quickly() {
 }
 
 #[test]
-fn doubling_arg_amplification_and_oversized_override_are_refused() {
+fn doubling_arg_and_oversized_override_refused_by_stage_arg_bytes_cap() {
     // Stage-local ARG doubling + fan-out across 100 ARGs (< 2 KiB Dockerfile).
     let mut src = String::from("FROM scratch\nARG A=0123456789abcdef\n");
     for _ in 0..15 {
@@ -980,7 +980,7 @@ fn doubling_arg_amplification_and_oversized_override_are_refused() {
 }
 
 #[test]
-fn env_exact_bounds_accepted_and_one_over_refused() {
+fn env_exact_bounds_and_one_over_stage_env_bytes_and_vars_caps() {
     // 1. Exact byte bound: "A" (1) + val_a + "B" (1) + val_b == MAX_STAGE_ENV_BYTES.
     let val_a_len = MAX_STAGE_ENV_BYTES / 2 - 1;
     let val_b_len = MAX_STAGE_ENV_BYTES - (1 + val_a_len) - 1;
@@ -1031,7 +1031,7 @@ fn env_exact_bounds_accepted_and_one_over_refused() {
 }
 
 #[test]
-fn arg_exact_bounds_accepted_and_one_over_refused() {
+fn arg_exact_bounds_and_one_over_stage_arg_bytes_and_count_caps() {
     // 1. Exact byte bound via `--build-arg` overrides.
     let df = Dockerfile::parse("FROM scratch\nARG A\nARG B\nARG B\n").unwrap();
     let val_a_len = MAX_STAGE_ARG_BYTES / 2 - 1;
@@ -1075,7 +1075,7 @@ fn arg_exact_bounds_accepted_and_one_over_refused() {
 }
 
 #[test]
-fn inherited_env_from_earlier_stage_and_base_image_counts() {
+fn inherited_env_counts_toward_stage_env_bytes_and_vars_caps() {
     // 1. Inherited from an earlier stage (`FROM base`): bytes bound.
     let parent_val_len = 600 * 1024;
     let remaining_val_len = MAX_STAGE_ENV_BYTES - (1 + parent_val_len) - 1;
@@ -1219,73 +1219,7 @@ fn inherited_env_from_earlier_stage_and_base_image_counts() {
 }
 
 #[test]
-fn label_workdir_and_expanded_data_amplification_are_bounded() {
-    // 1. LABEL byte amplification from a small doubling Dockerfile.
-    let mut label_bomb = String::from("FROM scratch\nENV A=0123456789abcdef\n");
-    for _ in 0..15 {
-        label_bomb.push_str("ENV A=$A$A\n");
-    }
-    for i in 0..20 {
-        label_bomb.push_str(&format!("LABEL L{i}=$A\n"));
-    }
-    let err = BuildPlan::compile(
-        &Dockerfile::parse(&label_bomb).unwrap(),
-        &BuildOptions::default(),
-    )
-    .unwrap_err();
-    assert_build_plan_err(err, &["stage 0", "instruction 17", "MAX_STAGE_LABEL_BYTES"]);
-
-    // Exact LABEL count accepted, one over refused.
-    let mut labels_exact = String::from("FROM scratch\n");
-    for i in 0..MAX_STAGE_LABELS {
-        labels_exact.push_str(&format!("LABEL L{i}=v\n"));
-    }
-    BuildPlan::compile(
-        &Dockerfile::parse(&labels_exact).unwrap(),
-        &BuildOptions::default(),
-    )
-    .unwrap();
-    labels_exact.push_str("LABEL OVER=v\n");
-    let err = BuildPlan::compile(
-        &Dockerfile::parse(&labels_exact).unwrap(),
-        &BuildOptions::default(),
-    )
-    .unwrap_err();
-    assert_build_plan_err(
-        err,
-        &[
-            "stage 0",
-            &format!("instruction {MAX_STAGE_LABELS}"),
-            "MAX_STAGE_LABELS",
-        ],
-    );
-
-    // Exact LABEL byte bound accepted, one byte over refused.
-    let label_a_len = MAX_STAGE_LABEL_BYTES / 2 - 1;
-    let label_b_len = MAX_STAGE_LABEL_BYTES - (1 + label_a_len) - 1;
-    let exact_label_bytes = format!(
-        "FROM scratch\nLABEL A={}\nLABEL B={}\n",
-        "a".repeat(label_a_len),
-        "b".repeat(label_b_len),
-    );
-    BuildPlan::compile(
-        &Dockerfile::parse(&exact_label_bytes).unwrap(),
-        &BuildOptions::default(),
-    )
-    .unwrap();
-    let over_label_bytes = format!(
-        "FROM scratch\nLABEL A={}\nLABEL B={}\n",
-        "a".repeat(label_a_len),
-        "b".repeat(label_b_len + 1),
-    );
-    let err = BuildPlan::compile(
-        &Dockerfile::parse(&over_label_bytes).unwrap(),
-        &BuildOptions::default(),
-    )
-    .unwrap_err();
-    assert_build_plan_err(err, &["stage 0", "instruction 1", "MAX_STAGE_LABEL_BYTES"]);
-
-    // 2. WORKDIR relative accumulation: exact MAX_STAGE_WORKDIR_BYTES accepted, one over refused.
+fn workdir_exact_bound_and_one_over_stage_workdir_bytes_cap() {
     let exact_wd = format!(
         "FROM scratch\nWORKDIR /{}\n",
         "a".repeat(MAX_STAGE_WORKDIR_BYTES - 1)
@@ -1310,33 +1244,139 @@ fn label_workdir_and_expanded_data_amplification_are_bounded() {
         err,
         &["stage 0", "instruction 9", "MAX_STAGE_WORKDIR_BYTES"],
     );
+}
 
-    // 3. Repeated non-state variable expansion (e.g., `EXPOSE $A $A ...`) bounded by
-    //    MAX_STAGE_EXPANDED_BYTES without allocating hundreds of megabytes.
-    let mut expose_bomb = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+#[test]
+fn steps_times_env_bounded_by_plan_retained_bytes_cap() {
+    // One ENV just under 1 MiB followed by cheap one-line steps.
+    let val_len = MAX_STAGE_ENV_BYTES - 16;
+    let shell_bytes = "/bin/sh".len() + "-c".len();
+    let step0_charge = shell_bytes + val_len;
+    let per_step_charge = (1 + val_len) + shell_bytes;
+    let max_extra_steps = (MAX_PLAN_RETAINED_BYTES - step0_charge) / per_step_charge;
+
+    let mut under = format!("FROM scratch\nENV A={}\n", "a".repeat(val_len));
+    for _ in 0..max_extra_steps {
+        under.push_str("RUN true\n");
+    }
+    let plan = BuildPlan::compile(
+        &Dockerfile::parse(&under).unwrap(),
+        &BuildOptions::default(),
+    )
+    .expect("steps under MAX_PLAN_RETAINED_BYTES should compile");
+    assert_eq!(plan.stages[0].steps.len(), 1 + max_extra_steps);
+
+    // Adding more steps crosses the budget on instruction `max_extra_steps + 1` before cloning it.
+    let mut over = under;
+    for _ in 0..2000 {
+        over.push_str("RUN true\n");
+    }
+    let err = BuildPlan::compile(&Dockerfile::parse(&over).unwrap(), &BuildOptions::default())
+        .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 0",
+            &format!("instruction {}", max_extra_steps + 1),
+            "MAX_PLAN_RETAINED_BYTES",
+        ],
+    );
+}
+
+#[test]
+fn env_overwrites_of_single_key_refused_by_plan_retained_bytes_cap() {
+    // Repeated `ENV K=<large>` lines overwriting the same key stay under MAX_STAGE_ENV_BYTES
+    // (1 MiB) and MAX_STAGE_ENV_VARS (1024), but retained step snapshots + operands cross 64 MiB.
+    let mut src = String::from("FROM scratch\nARG BIG\n");
+    for _ in 0..100 {
+        src.push_str("ENV K=$BIG\n");
+    }
+    let opts = BuildOptions::default().with_build_arg("BIG", "x".repeat(512 * 1024));
+    let err = BuildPlan::compile(&Dockerfile::parse(&src).unwrap(), &opts).unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "MAX_PLAN_RETAINED_BYTES"]);
+
+    // Single-line repeated overwrites of one key (`ENV A=$A A=$A ...`) also hit the plan budget.
+    let mut oneline = String::from("FROM scratch\nENV A=0123456789abcdef\n");
     for _ in 0..15 {
-        expose_bomb.push_str("ENV A=$A$A\n"); // 512 KiB
+        oneline.push_str("ENV A=$A$A\n"); // 512 KiB
     }
-    let repeats = (MAX_STAGE_EXPANDED_BYTES / (512 * 1024)) + 4;
-    expose_bomb.push_str("EXPOSE");
+    let repeats = (MAX_PLAN_RETAINED_BYTES / (512 * 1024)) + 4;
+    oneline.push_str("ENV");
     for _ in 0..repeats {
-        expose_bomb.push_str(" $A");
+        oneline.push_str(" A=$A");
     }
-    expose_bomb.push('\n');
-    assert!(expose_bomb.len() < 1024);
+    oneline.push('\n');
     let err = BuildPlan::compile(
-        &Dockerfile::parse(&expose_bomb).unwrap(),
+        &Dockerfile::parse(&oneline).unwrap(),
         &BuildOptions::default(),
     )
     .unwrap_err();
     assert_build_plan_err(
         err,
-        &["stage 0", "instruction 16", "MAX_STAGE_EXPANDED_BYTES"],
+        &["stage 0", "instruction 16", "MAX_PLAN_RETAINED_BYTES"],
     );
 }
 
 #[test]
-fn normal_corpus_dockerfile_still_compiles() {
+fn expanded_operands_label_expose_copy_refused_by_plan_retained_bytes_cap() {
+    // Double a 16-byte ENV to 512 KiB, then expand it repeatedly into non-ENV/ARG operands.
+    let mut prefix = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..15 {
+        prefix.push_str("ENV A=$A$A\n");
+    }
+    let repeats = (MAX_PLAN_RETAINED_BYTES / (512 * 1024)) + 4;
+
+    let mut label_src = prefix.clone();
+    label_src.push_str("LABEL");
+    for i in 0..repeats {
+        label_src.push_str(&format!(" L{i}=$A"));
+    }
+    label_src.push('\n');
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&label_src).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &["stage 0", "instruction 16", "MAX_PLAN_RETAINED_BYTES"],
+    );
+
+    let mut expose_src = prefix.clone();
+    expose_src.push_str("EXPOSE");
+    for _ in 0..repeats {
+        expose_src.push_str(" $A");
+    }
+    expose_src.push('\n');
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&expose_src).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &["stage 0", "instruction 16", "MAX_PLAN_RETAINED_BYTES"],
+    );
+
+    let mut copy_src = prefix;
+    copy_src.push_str("COPY");
+    for _ in 0..repeats {
+        copy_src.push_str(" $A");
+    }
+    copy_src.push_str(" /dest/\n");
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&copy_src).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &["stage 0", "instruction 16", "MAX_PLAN_RETAINED_BYTES"],
+    );
+}
+
+#[test]
+fn normal_corpus_dockerfile_compiles_within_all_plan_bounds() {
     let df = Dockerfile::parse(
         r#"# syntax=docker/dockerfile:1.7
 ARG RUST_VERSION=1.82

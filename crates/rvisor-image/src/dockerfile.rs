@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::build::{MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS};
+use crate::build::KvMap;
 use crate::error::ImageError;
 use crate::json::JsonValue;
 
@@ -743,8 +743,7 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
 
     // Phase 3: Parse instructions into global ARGs + stages.
     let mut global_args: Vec<ArgDecl> = Vec::new();
-    let mut global_arg_values: BTreeMap<String, String> = BTreeMap::new();
-    let mut global_arg_bytes = 0usize;
+    let mut global_arg_values = KvMap::default();
     let mut stages: Vec<Stage> = Vec::new();
     let mut stage_name_to_idx: HashMap<String, usize> = HashMap::new();
 
@@ -759,7 +758,7 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
                 stage_idx,
                 rest,
                 directives.escape,
-                &global_arg_values,
+                &global_arg_values.map,
                 &stage_name_to_idx,
             )?;
             if let Some(name) = &stage.name {
@@ -781,38 +780,18 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
                 let decls = parse_arg(stmt.line, rest, directives.escape)?;
                 for decl in decls {
                     if let Some(raw_def) = &decl.raw_default {
-                        let expanded = expand_word(raw_def, &global_arg_values, directives.escape)
-                            .map_err(|e| with_line(e, stmt.line))?;
-                        let (next_count, next_bytes) = match global_arg_values.get(&decl.name) {
-                            Some(old) => (
-                                global_arg_values.len(),
-                                (global_arg_bytes - old.len()).saturating_add(expanded.len()),
-                            ),
-                            None => (
-                                global_arg_values.len().saturating_add(1),
-                                global_arg_bytes
-                                    .saturating_add(decl.name.len())
-                                    .saturating_add(expanded.len()),
-                            ),
-                        };
-                        if next_count > MAX_STAGE_ARGS {
-                            return Err(ImageError::DockerfileParse {
-                                line: stmt.line,
-                                message: format!(
-                                    "global ARG count {next_count} exceeds MAX_STAGE_ARGS ({MAX_STAGE_ARGS})"
-                                ),
-                            });
-                        }
-                        if next_bytes > MAX_STAGE_ARG_BYTES {
-                            return Err(ImageError::DockerfileParse {
-                                line: stmt.line,
-                                message: format!(
-                                    "global ARG total size {next_bytes} bytes exceeds MAX_STAGE_ARG_BYTES ({MAX_STAGE_ARG_BYTES} bytes)"
-                                ),
-                            });
-                        }
-                        global_arg_bytes = next_bytes;
-                        global_arg_values.insert(decl.name.clone(), expanded);
+                        let expanded =
+                            expand_word(raw_def, &global_arg_values.map, directives.escape)
+                                .map_err(|e| with_line(e, stmt.line))?;
+                        global_arg_values
+                            .insert(&decl.name, &expanded, false, (None, global_args.len()))
+                            .map_err(|e| match e {
+                                ImageError::BuildPlan(message) => ImageError::DockerfileParse {
+                                    line: stmt.line,
+                                    message,
+                                },
+                                other => other,
+                            })?;
                     }
                     global_args.push(decl);
                 }
