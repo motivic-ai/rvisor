@@ -19,7 +19,7 @@ def main():
         for variant, binary in (reversed(binaries) if pair % 2 else binaries):
             started = time.perf_counter_ns()
             subprocess.run([binary, "--platform=systrap", "--run", args.busybox, "--", "true"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=15)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             elapsed_ms = (time.perf_counter_ns() - started) / 1e6
             if pair:
                 print(json.dumps({"pair": pair, "warden": variant, "wall_ms": elapsed_ms}), flush=True)
