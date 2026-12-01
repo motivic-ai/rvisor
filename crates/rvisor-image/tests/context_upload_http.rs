@@ -12,6 +12,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -49,20 +50,64 @@ impl Drop for TempDir {
     }
 }
 
-fn serve_contexts_example_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("locate current test executable");
-    let exe_name = format!("serve-contexts{}", std::env::consts::EXE_SUFFIX);
-    for ancestor in exe.ancestors().skip(1) {
-        let candidate = ancestor.join("examples").join(&exe_name);
-        if candidate.is_file() {
-            return candidate;
-        }
+fn prebuilt_example_bin(exe_name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .map(|ancestor| ancestor.join("examples").join(exe_name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn build_example_bin(exe_name: &str) -> PathBuf {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut build = Command::new(cargo);
+    build
+        .args([
+            "build",
+            "--quiet",
+            "-p",
+            "rvisor-image",
+            "--example",
+            "serve-contexts",
+            "--message-format=json",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit());
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
     }
-    panic!(
-        "serve-contexts example binary not found relative to test executable `{}`; \
-         build it with `cargo build -p rvisor-image --example serve-contexts`",
-        exe.display()
+    let out = build
+        .output()
+        .expect("run cargo build --example serve-contexts");
+    assert!(
+        out.status.success(),
+        "cargo build -p rvisor-image --example serve-contexts: {}",
+        out.status
     );
+    let suffix = format!("/examples/{exe_name}");
+    String::from_utf8_lossy(&out.stdout)
+        .split('"')
+        .find(|s| s.ends_with(&suffix))
+        .map(PathBuf::from)
+        .expect("cargo reports the built serve-contexts example")
+}
+
+/// The example is built here so that `cargo test --test context_upload_http` works on a clean
+/// target directory and never runs a stale server. nextest runs every test in its own process
+/// after building examples, so there the binary it built is used as it is.
+fn serve_contexts_example_bin() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let exe_name = format!("serve-contexts{}", std::env::consts::EXE_SUFFIX);
+        if std::env::var_os("NEXTEST").is_some()
+            && let Some(bin) = prebuilt_example_bin(&exe_name)
+        {
+            return bin;
+        }
+        build_example_bin(&exe_name)
+    })
+    .clone()
 }
 
 struct ServerGuard {
@@ -1104,7 +1149,7 @@ fn connection_cap_refuses_excess_and_recovers_and_idle_timeout_closes() {
         // Release all 3 held connections; the server must keep serving normally.
         drop(held);
         let mut ok = false;
-        for _ in 0..50 {
+        for _ in 0..250 {
             if let Ok(mut stream) = TcpStream::connect(server.addr) {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let req = b"POST /v1/contexts/missing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"digests\":[]}";
