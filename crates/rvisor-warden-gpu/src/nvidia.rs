@@ -3217,6 +3217,14 @@ impl MockNvidiaBroker {
         self.record_log.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_open_fd(&self, fd: BrokerFdId, path: impl Into<String>) {
+        self.open_fds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fd, path.into());
+    }
+
     /// Install a driver-side byte audit hook; any `false` return increments `audit_violations()`.
     pub fn set_audit_hook(&self, hook: DriverByteAuditHook) {
         *self.audit_hook.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
@@ -3812,5 +3820,54 @@ mod tests {
         );
         p_managed_after.close_fd(uvm_managed.guest_fd).unwrap();
         assert!(p_managed_after.check_checkpointable().is_ok());
+
+        // 4. Two open UVM descriptors, only one mapped: only the mapped one is marked;
+        //    closing the other keeps refusing; closing the marked one clears refusal and
+        //    leaves the other tracked exactly.
+        let p_two = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![]),
+            vec![],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let uvm_mapped = p_two.open_uvm(0).unwrap();
+        let uvm_unmapped = p_two.open_uvm(0).unwrap();
+        p_two.record_uvm_mapping(uvm_mapped.guest_fd, 2 << 20);
+        assert!(p_two.check_checkpointable().is_ok());
+
+        let p_two_close_other = round_trip(&p_two);
+        assert_eq!(
+            p_two_close_other.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                guest_fd: uvm_mapped.guest_fd,
+            }]
+        );
+        p_two_close_other.close_fd(uvm_unmapped.guest_fd).unwrap();
+        assert_eq!(
+            p_two_close_other.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                guest_fd: uvm_mapped.guest_fd,
+            }]
+        );
+        p_two_close_other.close_fd(uvm_mapped.guest_fd).unwrap();
+        assert!(p_two_close_other.check_checkpointable().is_ok());
+
+        let p_two_keep_other = round_trip(&p_two);
+        p_two_keep_other.close_fd(uvm_mapped.guest_fd).unwrap();
+        assert!(p_two_keep_other.check_checkpointable().is_ok());
+        let plain = p_two_keep_other.record_uvm_mapping(uvm_unmapped.guest_fd, 2 << 20);
+        assert!(p_two_keep_other.check_checkpointable().is_ok());
+        let managed = p_two_keep_other.record_uvm_mapping(uvm_unmapped.guest_fd, 64 << 20);
+        assert_eq!(
+            p_two_keep_other.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappings {
+                guest_fd: uvm_unmapped.guest_fd,
+                count: 2,
+                bytes: 66 << 20,
+            }]
+        );
+        p_two_keep_other.remove_uvm_mapping(managed);
+        assert!(p_two_keep_other.check_checkpointable().is_ok());
+        p_two_keep_other.remove_uvm_mapping(plain);
+        assert!(p_two_keep_other.check_checkpointable().is_ok());
     }
 }
