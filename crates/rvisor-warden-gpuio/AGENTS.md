@@ -125,10 +125,11 @@ lease.
 Its OS-descriptor region backing (`standin.rs`) exists only because a native process's memory
 is not region-backed; rvisor's guest memory is. `tests/nv_interpose.rs` keeps it alive in CI.
 
-Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN` (ring spin
-iterations before the futex, both sides, read once per process; default 256; an operator value of
-`u32::MAX` makes waiting threads busy-spin), `RVISOR_GPUIO_SPIN_NS` (time-bounded spin budget in
-nanoseconds, both sides, read once per process; wins over `RVISOR_GPUIO_SPIN` when both are set),
+Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN_NS` (how long
+both sides of the ring spin before the futex, in nanoseconds, read once per process; the default is
+`ring::DEFAULT_SPIN_BUDGET_NS`, 20 us), `RVISOR_GPUIO_SPIN` (spin a count of iterations instead,
+which is what the ring did before; `u32::MAX` makes waiting threads busy-spin;
+`RVISOR_GPUIO_SPIN_NS` wins when both are set),
 `ring::set_thread_ring_timing` /
 `ring::take_thread_ring_ns` (per-thread time from ring submission to completion; off by default so
 the normal hot path pays one TLS load and zero clock reads), and the interposer's

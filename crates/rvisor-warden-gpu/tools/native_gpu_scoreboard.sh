@@ -322,7 +322,8 @@ WORKLOADS=(nvidia-smi cuda_plain cuda_uvm)
 [ -n "$TORCH_VENV" ] && WORKLOADS+=(torch_work)
 # SCOREBOARD_SPLIT=1: interposed variants that split its overhead. `passthrough`: the same
 # hooks, no proxy, the driver called directly (interposition alone). `interposed-spin`: both
-# ring sides spin SPLIT_SPIN iterations before sleeping on the futex (default 256).
+# ring sides spin SPLIT_SPIN iterations before sleeping on the futex (`interposed` itself uses
+# the ring's default, a time budget).
 # `interposed-ns-<ns>`: comma-separated nanosecond budgets from SPLIT_SPIN_NS.
 # `interposed-pinned`: the broker on the last CPU, the program on the others.
 SPLIT_SPIN=${SPLIT_SPIN:-262144}

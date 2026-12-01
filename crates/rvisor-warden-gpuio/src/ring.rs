@@ -42,12 +42,9 @@ const RING_MAGIC: u32 = u32::from_le_bytes(*b"RVGI");
 /// Ring ABI version 2 (decoupled submission queue + 64-bit completion slot bitmap).
 const RING_VERSION: u32 = 2;
 
-/// Bounded adaptive spin iterations before entering cross-process `FUTEX_WAIT`
-/// (0% idle CPU when quiescent; eliminates kernel wakeup latency under bursts).
-const SPIN_ITERS: u32 = 256;
-/// Candidate time-bounded spin budget in nanoseconds. Default remains `SPIN_ITERS`
-/// until measurements decide; selected via `RVISOR_GPUIO_SPIN_NS`.
-pub const DEFAULT_SPIN_BUDGET_NS: u64 = 50_000;
+/// How long a waiter spins before entering cross-process `FUTEX_WAIT`, in nanoseconds
+/// (an idle broker sleeps; a call shorter than this never pays a kernel wakeup).
+pub const DEFAULT_SPIN_BUDGET_NS: u64 = 20_000;
 /// Iterations between `Instant::now()` checks during time-bounded spin (power of two).
 pub const SPIN_CLOCK_STRIDE: u32 = 16;
 
@@ -60,17 +57,17 @@ enum SpinPolicy {
 }
 
 /// Measurement knobs read once per process (not a tuning interface):
-/// `RVISOR_GPUIO_SPIN_NS` selects a time budget in nanoseconds; `RVISOR_GPUIO_SPIN`
-/// selects an iteration count (default [`SPIN_ITERS`], `u32::MAX` busy-spins).
-/// When both are set, `RVISOR_GPUIO_SPIN_NS` wins.
+/// `RVISOR_GPUIO_SPIN_NS` selects a time budget in nanoseconds (default
+/// [`DEFAULT_SPIN_BUDGET_NS`]); `RVISOR_GPUIO_SPIN` selects an iteration count instead
+/// (`u32::MAX` busy-spins). When both are set, `RVISOR_GPUIO_SPIN_NS` wins.
 fn parse_spin_policy(spin_ns: Option<&str>, spin_iters: Option<&str>) -> SpinPolicy {
     if let Some(ns) = spin_ns.and_then(|v| v.parse::<u64>().ok()) {
         return SpinPolicy::Time(Duration::from_nanos(ns));
     }
-    let iters = spin_iters
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(SPIN_ITERS);
-    SpinPolicy::Iters(iters)
+    match spin_iters.and_then(|v| v.parse::<u32>().ok()) {
+        Some(iters) => SpinPolicy::Iters(iters),
+        None => SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS)),
+    }
 }
 
 fn spin_policy() -> SpinPolicy {
@@ -985,7 +982,10 @@ mod tests {
 
     #[test]
     fn parse_spin_policy_precedence_and_defaults() {
-        assert_eq!(parse_spin_policy(None, None), SpinPolicy::Iters(SPIN_ITERS));
+        assert_eq!(
+            parse_spin_policy(None, None),
+            SpinPolicy::Time(Duration::from_nanos(DEFAULT_SPIN_BUDGET_NS))
+        );
         assert_eq!(
             parse_spin_policy(None, Some("1024")),
             SpinPolicy::Iters(1024)
