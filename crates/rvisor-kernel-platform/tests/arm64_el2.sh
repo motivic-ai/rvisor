@@ -69,4 +69,4 @@ timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
     -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m 1024 \
     -nographic -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
     -append "console=ttyAMA0 quiet panic=-1" < /dev/null | tee "$work/console.log"
-tr -d '\r' < "$work/console.log" | grep -qx 'el2-exit=0'
+tr -d '\r' < "$work/console.log" | grep -x 'el2-exit=0' > /dev/null
