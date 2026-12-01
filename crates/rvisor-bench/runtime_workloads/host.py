@@ -32,15 +32,18 @@ def execute(config):
                     'env': ['LC_ALL=C', 'PATH=/tools'], 'noNewPrivileges': True}, 'mounts': mounts,
                     'linux': {'namespaces': [{'type': n} for n in ('pid', 'ipc', 'uts', 'mount', 'network')]}}
             (bundle / 'config.json').write_text(json.dumps(spec))
-            cmd = [str(root / 'runtime/runsc'), '--root=' + str(work / 'state'), '--platform=systrap',
+            cmd = ['unshare', '--mount', '--propagation', 'private', '--', str(root / 'runtime/runsc'), '--root=' + str(work / 'state'), '--platform=systrap',
                    '--ignore-cgroups', '--network=none', '--overlay2=none', 'run', '--bundle', str(bundle), 'bench-' + uuid.uuid4().hex]
-        scope = ['systemd-run', '--scope', '--quiet', '-p', 'CPUQuota=100%', '-p', f'MemoryMax={config["memory"]}M']
+        unit = 'runtime-workload-' + uuid.uuid4().hex + '.scope'
+        scope = ['systemd-run', '--scope', '--quiet', '--unit=' + unit, '-p', 'CPUQuota=100%', '-p', f'MemoryMax={config["memory"]}M']
         if os.geteuid() != 0:
             scope.append('--user')
         try:
             proc = subprocess.run([*scope, '--', *cmd], cwd=work, text=True, errors='replace', capture_output=True, timeout=config['timeout'])
             return {'exit_code': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr}
         except subprocess.TimeoutExpired as err:
+            systemctl = ['systemctl'] if os.geteuid() == 0 else ['systemctl', '--user']
+            subprocess.run([*systemctl, 'stop', unit], check=True, timeout=20)
             return {'exit_code': 124, 'stdout': '', 'stderr': f'host command exceeded {err.timeout}s'}
 
 

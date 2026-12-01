@@ -3,12 +3,14 @@ import argparse
 import base64
 from contextlib import ExitStack
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import tarfile
 import time
 import uuid
 
@@ -119,6 +121,22 @@ def host_call(args, platform, argv):
     return json.loads(response.stdout)
 
 
+def check_host_tools(args, packed):
+    names = ['7zzs', 'stream', 'fio', 'fio-stock', 'io-check']
+    with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+        if set(archive.getnames()) != set(names):
+            raise ValueError('bundle must contain exactly the expected workload binaries')
+        expected = {name: hashlib.sha256(archive.extractfile(name).read()).hexdigest() for name in names}
+    cmd = ['sha256sum', *[str(Path(args.host_root) / 'tools' / name) for name in names]]
+    if args.host:
+        cmd = ['ssh', '-T', '--', args.host, shlex.join(cmd)]
+    lines = subprocess.check_output(cmd, text=True).splitlines()
+    actual = {Path(line.split(maxsplit=1)[1]).name: line.split(maxsplit=1)[0] for line in lines}
+    if actual != expected:
+        raise ValueError('Linux staged binaries differ from SDK bundle')
+    return expected
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--host', help='SSH target for Linux and runsc (default local Linux)')
@@ -138,11 +156,12 @@ def main():
         p.error('use positive runs/timeout and unique platforms')
     jobs = workloads()
     packed = args.bundle.read_bytes()
+    hashes = check_host_tools(args, packed)
     with args.out.open('x') as out, ExitStack() as cleanup:
         def emit(record):
             print(json.dumps(record), file=out, flush=True)
         emit(dict(kind='metadata', bundle_sha256=hashlib.sha256(packed).hexdigest(), memory_mib=args.memory,
-                  platforms=args.platforms, runs=args.runs, commands=jobs))
+                  platforms=args.platforms, runs=args.runs, binary_sha256=hashes, commands=jobs))
         guests = {}
         for name in args.platforms:
             if name in ('rvisor', 'modal'):
