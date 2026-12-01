@@ -6548,7 +6548,10 @@ back to back:
 1. `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt`: exit 0, every step `exit=0`.
 2. `crates/rvisor-warden-gpu/tools/native_gpu_trace.sh 2>&1 | tee native_gpu_trace.txt`: exit 0.
 3. `SCOREBOARD_RUNS=5 SCOREBOARD_SPLIT=1 SPLIT_SPIN=<n> crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`, three
-   invocations (`SPLIT_SPIN` 4096, 65536, 4096): exit 0, every cell correct.
+   invocations: exit 0, every cell correct. They ran in the order `SPLIT_SPIN` 4096, 65536, 4096 (`date_utc`
+   11:16:35Z, 11:17:09Z, 11:17:44Z). Below they are presented as the two 4096 runs and then the 65536 run. At this
+   commit the script did not print `SPLIT_SPIN`, so which output had which value rests on the invocation, not on the
+   raw output.
 4. `for s in 256 1024 4096 16384 65536; do RVISOR_GPUIO_SPIN=$s target/release/examples/native_gpu_probe --only q2; done`,
    the loop run twice.
 
@@ -6556,13 +6559,13 @@ back to back:
   Linux 7.0.0, NVIDIA open kernel module and userspace 615.71.09, MIG not available on this card, no `/dev/kvm`.
   Toolchain: rustc 1.100.0, release profile, cc 13.3.0; CUDA toolkit 13.4 (`nvcc` 13.4.92, from NVIDIA's redistributable
   archives in a private directory, nothing installed system-wide); `cuda-checkpoint` 615.71.09 from
-  NVIDIA/cuda-checkpoint; `runsc release-20261123.2` (its nvproxy lists no 615 driver, so the scripts pass
-  `--nvproxy-allow-unsupported-driver`). Passwordless sudo, used by the scripts for the `runsc` cells only.
+  NVIDIA/cuda-checkpoint; `runsc release-20261123.2` (its nvproxy lists 615.71.09 as supported, so the scripts pass
+  no `--nvproxy-allow-unsupported-driver`). Passwordless sudo, used by the scripts for the `runsc` cells only.
 - **A shared virtual machine, not bare metal.** Other builds ran on the host during these runs. Same-run deltas and
   spreads are the result; absolute values would move on bare metal.
 - **ABI profile:** at this commit 615.71.09 has no node in the version tree; the tools used the R615 profile
   (`615.78.08`) as a same-branch fallback, labelled unqualified. The two tags have since been compared by the extractor
-  and do not differ in anything the tables cover (the pull request that adds the `615.71.09` node).
+  and do not differ in anything the tables cover (PR #1397, which adds the `615.71.09` node).
 
 ### What it measured
 
@@ -6582,10 +6585,10 @@ back to back:
 | `q5` **Custom Storage**, child holding 256 MiB | the driver hands back 713,031,680 bytes to copy for device 0; checkpoint call 45 ms, copy + `cuCheckpointOperationComplete` 556 ms; restore call 97 ms, copy + complete 53 ms; lock-to-unlock pause 769 ms; the child verifies its memory afterwards |
 | `q5` Custom Storage with the target under `SIGSTOP` during each copy | **`cuCheckpointOperationComplete` does not return while the target is stopped** (30 s watchdog on checkpoint and again on restore); it completes after `SIGCONT`, and the child then verifies its memory |
 | `ipc_bench` on this machine, 64 B, C=1 | `shm_futex_spin` 0.74 us p50; `uds_arena_direct` 15.33 us; `shm_futex_pure` 16.27 us |
-| trace audit, 10 recordings (5 native, 5 under `runsc --nvproxy`) | the proxy denies 18 of 181 distinct calls; 6 not judged (the replay could not follow memory the proxy reads) |
+| trace audit, 10 recordings (5 native, 5 under `runsc --nvproxy`) | the proxy denies 18 of 181 distinct calls; 6 not judged (5: the replay could not follow memory the proxy reads; 1: guest memory with no region backing) |
 
-Split scoreboard, `cuda_plain` (418 calls) and `cuda_uvm` (417 calls), ms, the three invocations in order
-(`SPLIT_SPIN` 4096, 4096, 65536). `interposed` is the default spin budget (256); columns as in "Where the interposed
+Split scoreboard, `cuda_plain` (418 calls) and `cuda_uvm` (417 calls), ms, the three invocations as presented
+(`SPLIT_SPIN` 4096, 4096, 65536: the first, third and second to run). `interposed` is the default spin budget (256); columns as in "Where the interposed
 overhead goes" above:
 
 | workload | column | wall (median [min-max]) | hop |
@@ -6600,11 +6603,21 @@ overhead goes" above:
 | `cuda_uvm` | interposed-pinned | 362 [316–386], 371 [330–399], 402 [330–456] | 7.6, 4.9, 10.5 |
 
 `nvidia-smi` (40 calls): hop 1.5, 1.4, 1.4 ms interposed against 0.3, 0.2, 0.2 ms with the larger spin budget. `proxy`
-(`call - ring`) is 18.6–20.6 ms for both CUDA programs in every column; 12 ms of it is the four OS-descriptor
-allocations (`gpu 0x27`: 4.3 ms each interposed against 1.35 ms native, almost none of it in the ring), which includes
-the interposer's stand-in for guest memory and so is not a number for rvisor itself. The adapter was held open
-(`gpu_holders_before=1` on 90, 88 and 89 of the 90 cells; two cells of the second invocation saw 4 holders and one of
-the third saw 5, so other processes had the device open at those moments on this shared host).
+(`call - ring`) is 18.6–20.6 ms for both CUDA programs in each of the three interposed columns (`passthrough` has no
+ring, so the figure means nothing there); about 14 ms of it is the four OS-descriptor allocations (`gpu 0x27`: 16.5–17.1
+ms for the four interposed, of which 2.1–2.7 ms is the ring round trip, against 5.0–5.4 ms native), which includes the
+interposer's stand-in for guest memory and so is not a number for rvisor itself. The adapter was held open
+(`gpu_holders_before=1` on 90, 88 and 89 of the 90 cells). The per-cell lines of the second and third invocations are
+not in the raw output below; the three that differ are:
+
+```
+C column=interposed workload=cuda_plain run=2 exit=0 correct=yes wall_ms=349 ioctls=418 ioctl_us=179155 gpu_holders_before=4
+C column=passthrough workload=cuda_plain run=2 exit=0 correct=yes wall_ms=362 ioctls=419 ioctl_us=144614 gpu_holders_before=4
+C column=interposed-spin workload=cuda_plain run=5 exit=0 correct=yes wall_ms=439 ioctls=418 ioctl_us=216703 gpu_holders_before=5
+```
+
+The first two are from the second invocation presented and the last from the third, so other processes had the device
+open at those moments on this shared host.
 
 ### What it decides
 
@@ -6623,7 +6636,8 @@ the third saw 5, so other processes had the device open at those moments on this
 - **The default checkpoint works on R615 and costs more per byte here than on the first host:** 598 ms at 256 MiB and
   1709 ms at 2048 MiB. Two cards, two drivers, two hosts: not a comparison of anything.
 - **The ring's wake cost depends on whether the ioctl outlasts the spin budget.** With the default 256 iterations a
-  2.3 us control pays about a quarter to half a microsecond over direct and an 8.2 us control pays 10 to 18 us; from
+  2.3 us control pays +0.25 to +1.27 us over direct (the larger figure is the probe run, with a p95 of 26.86 us) and an
+  8.2 us control pays 10 to 18 us; from
   1024 iterations up the 8.2 us control pays under 0.7 us, in both passes, with disjoint spreads against the default.
   Under the real CUDA userspace the larger budget cuts the hop on `nvidia-smi` in all three invocations (1.4–1.5 ms to
   0.2–0.3 ms) and on `cuda_uvm` (13.2–14.0 ms to at most 5.9 ms); `cuda_plain` agrees in two invocations and the third
@@ -6633,16 +6647,22 @@ the third saw 5, so other processes had the device open at those moments on this
   compared against the present default in one run of this scoreboard and of `ipc_bench`; `SPIN_ITERS` stays 256 until
   that is measured. This reopens the "broker as its own process" cost item with a cheaper wake available.
 - **The handlers run on a second driver branch.** `nvidia-smi`, plain CUDA and unified memory are correct through
-  `NvidiaProxy` and the broker on R615 in every interposed cell (90 of 90 cells correct in each invocation).
+  `NvidiaProxy` and the broker on R615 in every interposed cell (all 90 cells of each invocation are correct; 45 of them
+  go through the proxy and the ring).
 
 ### The 18 calls the proxy denies on this driver
 
-No gVisor allow table exists for 615.71.09 in `runsc release-20261123.2`, so the worklist is not split by what gVisor
-allows. Refused on purpose, as on R580: `NV_ESC_NUMA_INFO`, `NV2080_CTRL_CMD_GPU_GET_PIDS` (host PIDs),
+`runsc release-20261123.2` supports 615.71.09, but this repository has no extracted gVisor allow table for it
+(`tools/native_gpu_trace/gvisor_nvproxy_<driver>.tsv` exists for 580.95.05 only), so the worklist is not split by what
+gVisor allows. Refused on purpose, as on R580: `NV_ESC_NUMA_INFO`, `NV2080_CTRL_CMD_GPU_GET_PIDS` (host PIDs),
 `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (capability not granted). Not in the ABI tables: `RM_ALLOC` classes `0xc640` and
 `0x0073`, and `RM_CONTROL` `0x00000b02`, `0x208001a4`, `0x20803083`, `0x90e70113`, `0x90e70102`, `0x20801813`,
-`0x20801819`, `0x20801829`, `0x20801830`, `0x2080016d`, `0x2080017b`, `0x20803404`, `0x20801322`. Every one answers with
-a status and the three workloads complete correctly without them. Each is to be named and either handled or kept
+`0x20801819`, `0x20801829`, `0x20801830`, `0x2080016d`, `0x2080017b`, `0x20803404`, `0x20801322`. `NV_ESC_NUMA_INFO` is
+rejected with an errno before the driver; the other 17 answer with a status. Three of the 18 (`NV_ESC_NUMA_INFO`,
+`RM_ALLOC` `0xc640`, `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`) are issued by the scoreboard's three workloads, which complete
+correctly without them. The other 15 (`RM_ALLOC` `0x0073`, `GET_PIDS` and the 13 controls) appear only in
+the recordings of plain `nvidia-smi` and `nvidia-smi -q`, which the scoreboard does not run through the proxy: this run
+does not show those two commands completing without them. Each is to be named and either handled or kept
 denied with its reason, as step 12 of the roadmap asks.
 
 ### Not answered by this run
@@ -6653,6 +6673,16 @@ denied with its reason, as step 12 of the roadmap asks.
 - Whether the damage to a managed-memory process after a refused checkpoint is specific to this driver build.
 - Bare-metal latencies; a second GPU; MIG; PyTorch (no CUDA-enabled PyTorch on this host).
 - The `runsc` cost on kvm.
+
+### Corrected after review
+
+An independent review checked the prose above against the raw output below and found four statements the raw output
+did not support: that this `runsc` release lacks the driver, the order of the scoreboard invocations, where the
+`gpu 0x27` time goes, and how many of the denied calls the scoreboard's workloads issue. They are corrected in place in
+the commit after `0d54422e`; no raw output changed. The same commit makes `ckpt maps` match the `/dev/nvidia-uvm` node
+exactly and report a maps file it cannot read, guards the trace script's `chown`, and makes the split scoreboard print
+`SPLIT_SPIN`. `ckpt maps` rebuilt and rerun on this host at that commit prints the same counts as above (1 and 2
+`/dev/nvidia-uvm` mappings, 25 others).
 
 ### Raw output
 
@@ -9773,7 +9803,8 @@ native_gpu_scoreboard.sh: every cell correct
 The rows above verify the target's device buffer after restore but launch nothing in it. At `9d71d62c` the held child
 loads `ckpt_kernel.cu` (built to PTX by the script) and launches it over its device memory before the sequence and
 again before it verifies; the buffer must then hold the pattern advanced twice. Same host, same command
-(`crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`), one run, exit 0, every step `exit=0`.
+(`crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`), one run, exit 0; its summary section, not repeated below, lists
+every step `exit=0`.
 
 | row | result |
 |---|---|

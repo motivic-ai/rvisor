@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 #include <cuda.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -309,14 +310,18 @@ static void maps_of(struct child *c, const char *label) {
     char path[64], line[512];
     snprintf(path, sizeof path, "/proc/%d/maps", c->pid);
     FILE *f = fopen(path, "r");
+    if (!f) {
+        printf("  %s: cannot read %s: %s\n", label, path, strerror(errno));
+        return;
+    }
     unsigned long uvm_n = 0, uvm_kib = 0, other_n = 0, other_kib = 0;
-    while (f && fgets(line, sizeof line, f)) {
+    while (fgets(line, sizeof line, f)) {
         unsigned long lo, hi;
         if (!strstr(line, "/dev/nvidia") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
-        if (strstr(line, "/dev/nvidia-uvm")) uvm_n++, uvm_kib += (hi - lo) >> 10;
+        if (strstr(line, "/dev/nvidia-uvm\n")) uvm_n++, uvm_kib += (hi - lo) >> 10;
         else other_n++, other_kib += (hi - lo) >> 10;
     }
-    if (f) fclose(f);
+    fclose(f);
     printf("  %s: /dev/nvidia-uvm mappings=%lu (%lu KiB), other /dev/nvidia* mappings=%lu (%lu KiB)\n",
            label, uvm_n, uvm_kib, other_n, other_kib);
 }

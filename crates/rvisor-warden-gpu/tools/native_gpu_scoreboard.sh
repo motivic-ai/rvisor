@@ -213,7 +213,8 @@ COLUMNS=(native runsc-systrap runsc-kvm interposed)
 # `interposed-pinned`: the broker on the last CPU, the program on the others.
 SPLIT_SPIN=${SPLIT_SPIN:-262144}
 LAST_CPU=$(($(nproc) - 1))
-[ "${SCOREBOARD_SPLIT:-0}" = 1 ] && COLUMNS+=(passthrough interposed-spin interposed-pinned)
+[ "${SCOREBOARD_SPLIT:-0}" = 1 ] && COLUMNS+=(passthrough interposed-spin interposed-pinned) \
+    && echo "split: SPLIT_SPIN=$SPLIT_SPIN"
 
 # argv WORKLOAD COLUMN: the workload's command line as that column sees it.
 argv() {
