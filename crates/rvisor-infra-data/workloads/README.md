@@ -2,7 +2,7 @@
 
 Python 3.10+ standard-library-only package defining comparable and rvisor-only
 data-primitive workloads, the thin adapter interface they run against, and a
-standalone correctness checker over recorded JSONL operation histories.
+standalone correctness checker over crash-safe JSONL operation histories.
 
 ## Adapter Contract (`data_workloads/ports.py`)
 
@@ -13,133 +13,152 @@ raw `bytes` and `str` keys so serialization never differs between runtimes.
 ### Capabilities (`Adapter.capabilities() -> frozenset[str]`)
 
 - **Comparable ports** (implementable on Modal's public SDK in one call each):
-  - `dict` (`DictPort`):
-    - `put(key: str, value: bytes) -> None`
-    - `get(key: str) -> bytes | None`
-  - `queue` (`QueuePort`):
-    - `put(item: bytes) -> None`
-    - `put_many(items: Sequence[bytes]) -> None`
-    - `get(timeout: float = 0.0) -> bytes | None`
-    - `get_many(n: int, timeout: float = 0.0) -> list[bytes]`
+  - `dict` (`DictPort`): `put(key, value) -> None`, `get(key) -> bytes | None`
+  - `queue` (`QueuePort`): `put(item)`, `put_many(items)`,
+    `get(timeout=0.0) -> bytes | None`, `get_many(n, timeout=0.0) -> list[bytes]`
     - **Removal semantics:** any item returned by `get` or `get_many` is removed
       from the queue. Adapters over claim/ack queues (such as `rvisor`) must
       claim and acknowledge before returning the item.
-- **rvisor-only ports** (not required for comparable-only adapters):
-  - `dict_cas` (`VersionedDictPort`, extending `DictPort` returned by `open_dict`):
-    - `get_versioned(key: str) -> tuple[bytes, int] | None`
-    - `cas(key: str, expected_version: int, value: bytes) -> tuple[bool, int]`
-      (`expected_version == 0` requires the key to be absent)
-  - `counter` (`CounterPort`): `add(delta: int) -> int`, `get() -> int`
-  - `lock` (`LockPort`, distinct holder per `open_lock` call):
-    `acquire(ttl: float, timeout: float) -> int | None`, `check() -> bool`,
-    `release() -> None`
-  - `ring` (`RingPort`): `append(item: bytes) -> int`,
-    `read(reader: str, max_items: int) -> list[tuple[int, bytes]]`
+- **rvisor-only ports**:
+  - `dict_cas` (`VersionedDictPort`, extending `DictPort`):
+    `get_versioned(key) -> tuple[bytes, int] | None`,
+    `cas(key, expected_version, value) -> tuple[bool, int]`
+  - `counter` (`CounterPort`): `add(delta) -> int`, `get() -> int`
+  - `lock` (`LockPort`, distinct holder per `open_lock`):
+    `acquire(ttl, timeout) -> int | None`, `check() -> bool`, `release() -> None`
+  - `ring` (`RingPort`): `append(item) -> int`,
+    `read(reader, max_items, timeout=0.0, *, server_cursor=False) -> list[tuple[int, bytes]]`
     (raises `RingLagged` when behind `earliest_seq`),
-    `seek_earliest(reader: str) -> int`
+    `seek_earliest(reader) -> int`
   - `future`: reserved capability name (`future_wakeup` is not implemented yet).
 
 ### Failure Exceptions: `Rejected` vs `Ambiguous`
 
-- `Rejected`: the operation **definitely did not apply** and is safe to retry
-  (for example: `NotLeader`, `Draining`, connection refused before sending
-  request bytes, or an explicit server rejection that mutated nothing).
+- `Rejected`: the operation **definitely did not apply** and is safe to retry.
 - `Ambiguous`: the operation **may or may not have applied** and must not be
-  blindly retried for non-idempotent operations (for example: RPC timeout or
-  connection loss after the request may have been sent).
-  - For queue `get`/`get_many`, an adapter may pass `items=[...]` on `Ambiguous`
-    when it knows the exact claimed payloads whose removal/ack is uncertain
-    (`items=[]` if failure occurred before any removal could commit, or
-    `items=None` when the potentially removed item(s) are unknown).
+  blindly retried for non-idempotent operations. For queue `get`/`get_many`,
+  `items` carries known claimed payloads (`[]` before ack, or `None` if unknown).
 
 ### Required Labels (`Adapter.labels() -> dict[str, str]`)
 
-Every adapter returns at least:
-- `runtime`: runtime identifier (e.g. `"memory"`, `"rvisor"`, `"modal"`)
-- `consistency`: `"linearizable"` (or `"strong"` / `"serializable"`) when reads
-  claim linearizability; `"stale_ok"` or `"eventual"` otherwise. The checker
-  enforces per-client monotonic Dict reads whenever `consistency` claims
-  linearizable reads.
-- `durability`: durability mode (e.g. `"memory"`, `"buffered"`, `"fdatasync"`,
-  `"raft"`).
+Every adapter returns at least `runtime`, `consistency` (`"linearizable"` /
+`"strong"` / `"serializable"` enables per-client monotonic Dict reads;
+`"stale_ok"` / `"eventual"` disables them), and `durability`.
 
-## History Format (`data_workloads/history.py`)
+## Crash-Safe History Format (`data_workloads/history.py`)
 
-One compact JSON object per line (JSONL). Optional metadata header lines have:
+One compact JSON object per line (JSONL), flushed to the OS (`flush()`, not
+`fsync`) on every record so a client killed with `SIGKILL` loses at most the
+final partial line:
 
 ```json
 {"type":"meta","workload":"dict_rw","adapter":"rvisor","labels":{"runtime":"rvisor","consistency":"linearizable","durability":"raft"}}
+{"type":"start","workload":"dict_rw","client":"dict-c0","seq":0,"op":"put","key":"k:0:0","value":1,"start_ns":1000,"intended_ns":950}
+{"type":"end","workload":"dict_rw","client":"dict-c0","seq":0,"outcome":"ok","end_ns":2000}
 ```
 
-Operation lines contain:
-
-```json
-{"workload":"dict_rw","client":"dict-c0","op":"put","key":"k:0:0","value":1,"outcome":"ok","start_ns":1000,"end_ns":2000,"seq":0}
-```
-
-- `outcome` is always one of `"ok"`, `"rejected"`, or `"ambiguous"`.
-- `start_ns` and `end_ns` are from that client's local `time.monotonic_ns()`.
-  They are used only for latency and per-client local duration; the checker
-  never compares timestamps across clients.
+- Every `start` record carries everything needed to treat the operation as
+  `ambiguous` (`workload`, `client`, per-client `seq`, `op`, `key`, intended
+  `value`, `start_ns`, optional `intended_ns`, and op metadata such as `delta`,
+  `max_items`, or `queue`).
+- A `start` record with no matching `end` record is treated as `ambiguous` by
+  the checker (accepted in both resolutions: applied or not applied).
+- A truncated partial JSON line is tolerated **only** as the final non-empty
+  line of a file; malformed JSON earlier in a file fails with exit status `2`.
+- `outcome` on `end` records is `"ok"`, `"rejected"`, or `"ambiguous"`.
+- `start_ns`, `end_ns`, and `intended_ns` come from that client's local
+  `time.monotonic_ns()`. The checker never compares timestamps across clients,
+  and reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
+  `intended_ns`) whenever `intended_ns` is recorded.
 
 ## Workloads and Invariants (`workloads.py`, `checker.py`)
 
-Workloads expose both per-client functions (`run_*_client`) and per-operation
-step classes (`*.step(recorder)`) for open-loop fleet drivers.
+Every client exposes a `.step(recorder, ..., intended_ns=None)` method. Steps
+that can block (`QueueConsumerClient`, `QueueRevisionsConsumerClient`,
+`LockFencingClient`, `RingReaderClient`) accept `timeout` from the caller, and
+no step ever waits on another client.
 
-- **`dict_rw`** (comparable): each client owns a disjoint key range, writes
-  strictly increasing integer versions (padded to `payload_bytes`), reads other
-  clients' keys, and runs a final read phase after writers stop.
-  - Invariants: reads only return versions written (`ok` or `ambiguous`);
-    per-client reads of a key never go backward when labels claim linearizable
-    reads; each key's final read equals its last `ok` write or a later
-    `ambiguous` write.
-- **`queue_mpmc`** (comparable): producers enqueue uniquely identified items
-  (`put` and `put_many`); consumers remove items (`get` and `get_many`),
-  followed by a drain phase after producers finish.
-  - Invariants: every `ok` put is delivered once by the end of drain (unless
-    covered by an ambiguous removal); an `ambiguous` put is delivered 0 or 1
-    times; nothing is delivered that was never put. Per-producer order inversions
-    are reported as a count, not a violation.
-- **`counter_contend`** (rvisor-only): clients increment one counter, followed
-  by a final read.
-  - Invariants: values returned by `ok` adds are unique; final value lies within
+- **`dict_rw`** (comparable): disjoint per-client keys, strictly increasing
+  versions, cross-client reads, final read phase.
+  - Invariants: reads only return written (`ok` or `ambiguous`) versions;
+    per-client monotonic reads under linearizable labels; final read matches
+    last `ok` write or a later `ambiguous` write.
+- **`queue_mpmc`** (comparable): producers put unique items (`put`/`put_many`);
+  consumers remove (`get`/`get_many`) and drain.
+  - Invariants: every `ok` put delivered once (unless covered by an ambiguous
+    removal); `ambiguous` put delivered 0 or 1 times; no phantom deliveries.
+- **`queue_revisions`** (comparable): two queues `fnq:<name>@1` and
+  `fnq:<name>@2`; producers put to `@1` then switch to `@2`, while consumers
+  drain both.
+  - Invariants: `queue_mpmc` invariants hold per queue, and no item put to one
+    queue is ever delivered from the other.
+- **`counter_contend`** (rvisor-only): concurrent increments + final read.
+  - Invariants: `ok` add return values are unique; final value lies within
     `[acked_sum, acked_sum + ambiguous_sum]`.
-- **`lock_fencing`** (rvisor-only): clients contend for a short-TTL lock,
-  occasionally stall past TTL, and write their fencing token to a Dict register
-  via versioned read + CAS (refusing to write if the register already holds a
-  higher token).
-  - Invariants: each fencing token is granted to at most one client; accepted
-    register writes (and observed register versions) have strictly increasing
-    tokens in register-version order (zero stale tokens accepted). Reports
-    `stale_writes_refused`, `lock_checks_expired`, and `lock_takeovers`.
-- **`ring_fanout`** (rvisor-only): appenders write unique items while
-  independent readers fetch with per-reader cursors (recovering via
-  `seek_earliest` on `RingLagged`) and drain at the end.
-  - Invariants: `ok` append sequence numbers are unique; each reader observes
-    strictly increasing sequence numbers with the appended payload; sequence
-    gaps are permitted only where the reader was reported as lagged.
+- **`lock_fencing`** (rvisor-only): short-TTL lock contention with stalls past
+  TTL and versioned-CAS register writes refusing stale tokens.
+  - Invariants: fencing tokens are unique; accepted and observed register
+    versions have strictly increasing tokens.
+- **`ring_fanout`** (rvisor-only): unique appends + independent readers
+  recovering via `seek_earliest` on `RingLagged`.
+  - Default `cursor_mode="client"` tracks cursors client-side across failover;
+    `cursor_mode="server"` uses the server-stored cursor (`from_seq=u64::MAX`,
+    not replicated across Raft failover) and counts post-failover re-deliveries
+    in `ring_redelivered` (reported, not a violation).
+
+## Open-Loop Driver Example
+
+An external driver controls the arrival schedule on each client's monotonic
+clock and passes `intended_ns` (and `timeout` for blocking steps):
+
+```python
+import time
+from data_workloads.history import HistoryRecorder
+from data_workloads.memory import MemoryAdapter
+from data_workloads.workloads import (
+    QueueConsumerClient,
+    QueueProducerClient,
+    WorkloadConfig,
+)
+
+adapter = MemoryAdapter()
+cfg = WorkloadConfig(name_prefix="openloop", num_clients=2, payload_bytes=64)
+prod = QueueProducerClient(adapter, cfg, "q-p0", 0)
+cons = QueueConsumerClient(adapter, cfg, "q-c0", 0)
+
+interval_ns = 10_000_000  # 100 ops/s
+next_send_ns = time.monotonic_ns()
+with HistoryRecorder("/tmp/openloop.jsonl", workload="queue_mpmc", adapter=adapter.name, labels=adapter.labels()) as rec:
+    for _ in range(20):
+        now_ns = time.monotonic_ns()
+        if next_send_ns > now_ns:
+            time.sleep((next_send_ns - now_ns) / 1e9)
+        prod.step(rec, intended_ns=next_send_ns)
+        cons.step(rec, timeout=0.05, intended_ns=next_send_ns)
+        next_send_ns += interval_ns
+    cons.drain(rec)
+```
 
 ## Commands
 
-Run from the repository root with `PYTHONPATH=crates/rvisor-infra-data/workloads`
-(and add `:python/src` when using `--adapter rvisor`):
+Run from the repository root with `PYTHONDONTWRITEBYTECODE=1` and
+`PYTHONPATH=crates/rvisor-infra-data/workloads` (add `:python/src` for rvisor):
 
 ```sh
 # Self-test unit suite (reference adapter + all fault-injecting variants)
-python3 -m unittest discover -s crates/rvisor-infra-data/workloads -p 'test_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s crates/rvisor-infra-data/workloads -p 'test_*.py' -v
 
-# Run workloads against the in-process reference adapter
-PYTHONPATH=crates/rvisor-infra-data/workloads \
+# Run workloads against the in-process reference adapter (prints RESULT lines)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
   python3 -m data_workloads run --adapter memory --workloads all --clients 4 --ops 50 --out-dir /tmp/dw-out
 
 # Run workloads against a live rvisor-infra-data cluster
-PYTHONPATH=crates/rvisor-infra-data/workloads:python/src \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/src \
   python3 -m data_workloads run --adapter rvisor \
     --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
-    --workloads all --clients 4 --ops 50 --out-dir /tmp/dw-rvisor
+    --workloads all --ring-cursor-mode both --clients 2 --duration 12 --out-dir /tmp/dw-rvisor
 
 # Check recorded history files standalone (exit 0=clean, 1=violation, 2=bad input)
-PYTHONPATH=crates/rvisor-infra-data/workloads \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \
   python3 -m data_workloads check /tmp/dw-out
 ```

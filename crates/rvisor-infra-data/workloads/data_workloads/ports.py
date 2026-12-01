@@ -18,15 +18,7 @@ CAP_RING = "ring"
 CAP_FUTURE = "future"
 
 ALL_CAPABILITIES: frozenset[str] = frozenset(
-    {
-        CAP_DICT,
-        CAP_DICT_CAS,
-        CAP_QUEUE,
-        CAP_COUNTER,
-        CAP_LOCK,
-        CAP_RING,
-        CAP_FUTURE,
-    }
+    {CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING, CAP_FUTURE}
 )
 
 COMPARABLE_CAPABILITIES: frozenset[str] = frozenset({CAP_DICT, CAP_QUEUE})
@@ -43,19 +35,12 @@ class Rejected(Exception):
 class Ambiguous(Exception):
     """The operation may or may not have applied; callers must not blindly retry.
 
-    Examples: timeout or connection loss after a request may have been sent.
     For queue `get` / `get_many` implementations that separate claim and ack,
     `items` may carry the claimed payloads whose removal is ambiguous (`[]` when
-    the failure occurred before any removal could commit, or `None` when the
-    potentially removed item(s) are unknown).
+    failure occurred before any removal could commit, or `None` when unknown).
     """
 
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        items: Sequence[bytes] | None = None,
-    ) -> None:
+    def __init__(self, message: str = "", *, items: Sequence[bytes] | None = None) -> None:
         super().__init__(message)
         self.items: list[bytes] | None = None if items is None else [bytes(x) for x in items]
 
@@ -81,64 +66,34 @@ class RingLagged(Exception):
 class DictPort(Protocol):
     """Comparable minimal key-value store port (1 call per method on Modal/rvisor)."""
 
-    def put(self, key: str, value: bytes) -> None:
-        """Write `value` at `key`."""
-        ...
-
-    def get(self, key: str) -> bytes | None:
-        """Return current value at `key`, or `None` if absent."""
-        ...
+    def put(self, key: str, value: bytes) -> None: ...
+    def get(self, key: str) -> bytes | None: ...
 
 
 @runtime_checkable
 class VersionedDictPort(DictPort, Protocol):
     """Extension of `DictPort` advertised via capability `dict_cas`."""
 
-    def get_versioned(self, key: str) -> tuple[bytes, int] | None:
-        """Return `(value, version)` for `key` (positive `version`), or `None` if absent."""
-        ...
-
-    def cas(self, key: str, expected_version: int, value: bytes) -> tuple[bool, int]:
-        """Atomically write `value` iff `key`'s current version equals `expected_version`.
-
-        `expected_version == 0` requires `key` to be absent.
-        Returns `(True, new_version)` on swap, or `(False, current_version_or_0)` on mismatch.
-        """
-        ...
+    def get_versioned(self, key: str) -> tuple[bytes, int] | None: ...
+    def cas(self, key: str, expected_version: int, value: bytes) -> tuple[bool, int]: ...
 
 
 @runtime_checkable
 class QueuePort(Protocol):
     """Comparable FIFO-like work queue port where returned items are removed."""
 
-    def put(self, item: bytes) -> None:
-        """Enqueue a single item."""
-        ...
-
-    def put_many(self, items: Sequence[bytes]) -> None:
-        """Enqueue a batch of items."""
-        ...
-
-    def get(self, timeout: float = 0.0) -> bytes | None:
-        """Remove and return one item, or `None` if empty after `timeout` seconds."""
-        ...
-
-    def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
-        """Remove and return up to `n` items, waiting up to `timeout` seconds."""
-        ...
+    def put(self, item: bytes) -> None: ...
+    def put_many(self, items: Sequence[bytes]) -> None: ...
+    def get(self, timeout: float = 0.0) -> bytes | None: ...
+    def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]: ...
 
 
 @runtime_checkable
 class CounterPort(Protocol):
     """Atomic integer counter port (rvisor-only)."""
 
-    def add(self, delta: int) -> int:
-        """Add `delta` and return the resulting counter value."""
-        ...
-
-    def get(self) -> int:
-        """Return the current counter value."""
-        ...
+    def add(self, delta: int) -> int: ...
+    def get(self) -> int: ...
 
 
 @runtime_checkable
@@ -149,41 +104,27 @@ class LockPort(Protocol):
     concurrent callers contend with distinct holder identities.
     """
 
-    def acquire(self, ttl: float, timeout: float) -> int | None:
-        """Acquire the lock for `ttl` seconds, waiting up to `timeout` seconds.
-
-        Returns the granted monotonic fencing token (`int`), or `None` if the lock
-        remained contended past `timeout`.
-        """
-        ...
-
-    def check(self) -> bool:
-        """Return `True` if this handle's active lease is still held, else `False`."""
-        ...
-
-    def release(self) -> None:
-        """Release this handle's active lease (no-op if already expired or taken)."""
-        ...
+    def acquire(self, ttl: float, timeout: float) -> int | None: ...
+    def check(self) -> bool: ...
+    def release(self) -> None: ...
 
 
 @runtime_checkable
 class RingPort(Protocol):
     """Bounded append-log ring buffer with per-reader cursors (rvisor-only)."""
 
-    def append(self, item: bytes) -> int:
-        """Append `item` and return its assigned sequence number."""
-        ...
+    def append(self, item: bytes) -> int: ...
 
-    def read(self, reader: str, max_items: int) -> list[tuple[int, bytes]]:
-        """Read up to `max_items` `(seq, payload)` pairs for `reader`.
+    def read(
+        self,
+        reader: str,
+        max_items: int,
+        timeout: float = 0.0,
+        *,
+        server_cursor: bool = False,
+    ) -> list[tuple[int, bytes]]: ...
 
-        Raises `RingLagged` if `reader`'s cursor fell behind `earliest_seq`.
-        """
-        ...
-
-    def seek_earliest(self, reader: str) -> int:
-        """Advance `reader`'s cursor to the earliest retained sequence and return it."""
-        ...
+    def seek_earliest(self, reader: str) -> int: ...
 
 
 @runtime_checkable
@@ -192,38 +133,11 @@ class Adapter(Protocol):
 
     name: str
 
-    def capabilities(self) -> frozenset[str]:
-        """Return the subset of capabilities supported by this adapter."""
-        ...
-
-    def labels(self) -> dict[str, str]:
-        """Return key/value labels (`runtime`, `consistency`, `durability`, ...)."""
-        ...
-
-    def open_dict(self, name: str) -> DictPort:
-        """Open or create a named Dict.
-
-        Adapters advertising `dict_cas` must return an object implementing
-        `VersionedDictPort`.
-        """
-        ...
-
-    def open_queue(self, name: str) -> QueuePort:
-        """Open or create a named Queue."""
-        ...
-
-    def open_counter(self, name: str) -> CounterPort:
-        """Open or create a named Counter."""
-        ...
-
-    def open_lock(self, name: str) -> LockPort:
-        """Open or create a named Lock handle with a distinct holder identity."""
-        ...
-
-    def open_ring(self, name: str) -> RingPort:
-        """Open or create a named Ring."""
-        ...
-
-    def close(self) -> None:
-        """Release any underlying network or client resources."""
-        ...
+    def capabilities(self) -> frozenset[str]: ...
+    def labels(self) -> dict[str, str]: ...
+    def open_dict(self, name: str) -> DictPort: ...
+    def open_queue(self, name: str) -> QueuePort: ...
+    def open_counter(self, name: str) -> CounterPort: ...
+    def open_lock(self, name: str) -> LockPort: ...
+    def open_ring(self, name: str) -> RingPort: ...
+    def close(self) -> None: ...

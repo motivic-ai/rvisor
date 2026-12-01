@@ -4,7 +4,7 @@
 //! against the reference adapter self-test suite and a live 3-node Raft cluster under
 //! leader crash failover.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,9 +21,10 @@ const LEADER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
-const ALL_WORKLOADS: [&str; 5] = [
+const ALL_WORKLOADS: [&str; 6] = [
     "dict_rw",
     "queue_mpmc",
+    "queue_revisions",
     "counter_contend",
     "lock_fencing",
     "ring_fanout",
@@ -137,8 +138,14 @@ impl Drop for ChildGuard {
     }
 }
 
+fn python3_cmd() -> Command {
+    let mut cmd = Command::new("python3");
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    cmd
+}
+
 fn require_python3() {
-    let status = Command::new("python3")
+    let status = python3_cmd()
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -273,7 +280,6 @@ impl RaftCluster {
     }
 }
 
-/// Find the current Raft leader by creating/reading a probe object via linearizable RPC.
 fn find_leader(addrs: &[String], timeout: Duration) -> usize {
     let deadline = Instant::now() + timeout;
     let mut target = 0usize;
@@ -298,9 +304,7 @@ fn find_leader(addrs: &[String], timeout: Duration) -> usize {
                         target = (target + 1) % addrs.len();
                     }
                 }
-                Err(_) => {
-                    target = (target + 1) % addrs.len();
-                }
+                Err(_) => target = (target + 1) % addrs.len(),
             }
         } else {
             target = (target + 1) % addrs.len();
@@ -323,232 +327,30 @@ fn count_acked_lines(path: &Path) -> u64 {
         .count() as u64
 }
 
-// ---------------------------------------------------------------------------
-// Minimal dependency-free JSON parser for checker `summary.json`
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
+fn parse_result_lines(stdout: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut rows = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("RESULT ") else {
+            continue;
+        };
+        let mut fields = HashMap::new();
+        for tok in rest.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                fields.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        if let Some(wl) = fields.get("workload").cloned() {
+            rows.insert(wl, fields);
+        }
+    }
+    rows
 }
 
-impl JsonVal {
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Num(n) if *n >= 0.0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn get(&self, key: &str) -> Option<&JsonVal> {
-        self.as_obj()?.get(key)
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_val(&mut self) -> Result<JsonVal, String> {
-        match self.peek().ok_or_else(|| "unexpected EOF".to_owned())? {
-            b'{' => self.parse_obj(),
-            b'[' => self.parse_arr(),
-            b'"' => self.parse_str().map(JsonVal::Str),
-            b't' => self.expect_lit(b"true").map(|()| JsonVal::Bool(true)),
-            b'f' => self.expect_lit(b"false").map(|()| JsonVal::Bool(false)),
-            b'n' => self.expect_lit(b"null").map(|()| JsonVal::Null),
-            b'-' | b'0'..=b'9' => self.parse_num().map(JsonVal::Num),
-            other => Err(format!(
-                "unexpected byte '{}' at {}",
-                other as char, self.pos
-            )),
-        }
-    }
-
-    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("expected literal at {}", self.pos))
-        }
-    }
-
-    fn parse_str(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(format!("expected '\"' at {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| "unterminated escape".to_owned())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = std::str::from_utf8(
-                                self.bytes
-                                    .get(self.pos..self.pos + 4)
-                                    .ok_or_else(|| "short unicode escape".to_owned())?,
-                            )
-                            .map_err(|e| e.to_string())?;
-                            self.pos += 4;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                            }
-                        }
-                        other => return Err(format!("invalid escape \\{}", other as char)),
-                    }
-                }
-                _ => out.push(b as char),
-            }
-        }
-        Err("unterminated string".to_owned())
-    }
-
-    fn parse_num(&mut self) -> Result<f64, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-        s.parse::<f64>()
-            .map_err(|e| format!("bad number `{s}`: {e}"))
-    }
-
-    fn parse_arr(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_val()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
-            }
-        }
-    }
-
-    fn parse_obj(&mut self) -> Result<JsonVal, String> {
-        self.skip_ws();
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(map));
-        }
-        loop {
-            let k = self.parse_str()?;
-            match self.peek() {
-                Some(b':') => self.pos += 1,
-                other => return Err(format!("expected ':' in object, got {other:?}")),
-            }
-            let v = self.parse_val()?;
-            map.insert(k, v);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                other => return Err(format!("expected ',' or '}}' in object, got {other:?}")),
-            }
-        }
-    }
-}
-
-fn parse_json(input: &str) -> Result<JsonVal, String> {
-    let mut p = JsonParser::new(input);
-    let val = p.parse_val()?;
-    if p.peek().is_some() {
-        return Err(format!("trailing bytes at offset {}", p.pos));
-    }
-    Ok(val)
+fn field_u64(row: &HashMap<String, String>, key: &str, wl: &str) -> u64 {
+    row.get(key)
+        .unwrap_or_else(|| panic!("missing field `{key}` in RESULT row for {wl}: {row:?}"))
+        .parse::<u64>()
+        .unwrap_or_else(|e| panic!("bad u64 for `{key}` in RESULT row for {wl}: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +361,7 @@ fn parse_json(input: &str) -> Result<JsonVal, String> {
 fn python_workload_checker_self_test() {
     require_python3();
     let wl_dir = workloads_dir();
-    let output = Command::new("python3")
+    let output = python3_cmd()
         .args(["-m", "unittest", "discover", "-s"])
         .arg(&wl_dir)
         .args(["-p", "test_*.py", "-v"])
@@ -590,13 +392,14 @@ fn python_workloads_three_node_raft_leader_kill() {
     let run_dir = TempDir::new("run");
     let out_dir = run_dir.path().join("out");
     fs::create_dir_all(&out_dir).expect("create out dir");
+    let mark_file = run_dir.path().join("kill.mark");
 
     let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
         .expect("join PYTHONPATH");
     let urls_csv = addrs.join(",");
     let workloads_csv = ALL_WORKLOADS.join(",");
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = python3_cmd();
     cmd.env("PYTHONPATH", &py_path)
         .args(["-m", "data_workloads", "run"])
         .args(["--adapter", "rvisor"])
@@ -609,8 +412,11 @@ fn python_workloads_three_node_raft_leader_kill() {
         .args(["--lock-ttl", "0.2"])
         .args(["--lock-acquire-timeout", "1.5"])
         .args(["--stall-prob", "0.35"])
+        .args(["--ring-cursor-mode", "both"])
         .args(["--timeout", "10"])
         .args(["--open-timeout", "30"])
+        .arg("--mark-file")
+        .arg(&mark_file)
         .arg("--out-dir")
         .arg(&out_dir);
 
@@ -620,8 +426,7 @@ fn python_workloads_three_node_raft_leader_kill() {
         run_dir.path().join("python.stderr"),
     );
 
-    // Wait until every workload has acknowledged at least 2 operations on disk before
-    // killing the Raft leader so the failover spans all 5 workloads.
+    // Wait until every workload has acknowledged at least 2 ops before killing the leader.
     let pre_kill_counts: HashMap<&str, u64> = wait_for(
         "pre-kill acknowledged ops across all workloads",
         PRE_KILL_WAIT_TIMEOUT,
@@ -651,6 +456,7 @@ fn python_workloads_three_node_raft_leader_kill() {
         "python_workloads: killing leader node {} ({}) after pre_kill_counts={:?}",
         cluster.members[leader_idx].id, addrs[leader_idx], pre_kill_counts
     );
+    fs::write(&mark_file, "kill\n").expect("write kill mark file");
     cluster.members[leader_idx].proc.kill_and_reap();
 
     let status = py_proc.wait_exit(WORKLOAD_WAIT_TIMEOUT).unwrap_or_else(|| {
@@ -670,97 +476,47 @@ fn python_workloads_three_node_raft_leader_kill() {
         cluster.stderr_dump(),
     );
 
-    let summary_path = out_dir.join("summary.json");
-    let summary_raw = fs::read_to_string(&summary_path).unwrap_or_else(|e| {
-        panic!(
-            "missing summary.json at {}: {e}\nstdout={py_stdout}\nstderr={py_stderr}",
-            summary_path.display()
-        )
-    });
-    let summary = parse_json(&summary_raw)
-        .unwrap_or_else(|e| panic!("failed to parse summary.json: {e}\nraw={summary_raw}"));
-
-    assert_eq!(
-        summary.get("ok").and_then(JsonVal::as_bool),
-        Some(true),
-        "checker summary reported ok != true:\n{summary_raw}"
-    );
-    assert_eq!(
-        summary.get("total_violations").and_then(JsonVal::as_u64),
-        Some(0),
-        "checker reported violations:\n{summary_raw}"
-    );
-
-    let workloads = summary
-        .get("workloads")
-        .and_then(JsonVal::as_obj)
-        .expect("summary.workloads object");
-
+    let rows = parse_result_lines(&py_stdout);
     for &wl in &ALL_WORKLOADS {
-        let info = workloads
+        let row = rows
             .get(wl)
-            .unwrap_or_else(|| panic!("missing workload {wl} in summary:\n{summary_raw}"));
+            .unwrap_or_else(|| panic!("missing RESULT line for {wl}:\n{py_stdout}"));
         assert_eq!(
-            info.get("violation_count").and_then(JsonVal::as_u64),
-            Some(0),
-            "workload {wl} reported violations:\n{summary_raw}"
-        );
-        assert!(
-            info.get("violations")
-                .and_then(JsonVal::as_arr)
-                .is_some_and(|v| v.is_empty()),
-            "workload {wl} violations array non-empty:\n{summary_raw}"
-        );
-        let ok_total = info
-            .get("outcomes")
-            .and_then(|o| o.get("ok"))
-            .and_then(JsonVal::as_u64)
-            .unwrap_or(0);
-        let rejected = info
-            .get("outcomes")
-            .and_then(|o| o.get("rejected"))
-            .and_then(JsonVal::as_u64)
-            .unwrap_or(0);
-        let ambiguous = info
-            .get("outcomes")
-            .and_then(|o| o.get("ambiguous"))
-            .and_then(JsonVal::as_u64)
-            .unwrap_or(0);
-        let runtime_label = info
-            .get("labels")
-            .and_then(|l| l.get("runtime"))
-            .and_then(JsonVal::as_str);
-        assert_eq!(
-            runtime_label,
+            row.get("runtime").map(String::as_str),
             Some("rvisor"),
-            "workload {wl} missing runtime=rvisor label:\n{summary_raw}"
+            "workload {wl} missing runtime=rvisor:\n{py_stdout}"
         );
-        let before = pre_kill_counts[wl];
+        let violations = field_u64(row, "violations", wl);
+        let ok = field_u64(row, "ok", wl);
+        let rejected = field_u64(row, "rejected", wl);
+        let ambiguous = field_u64(row, "ambiguous", wl);
+        let before = field_u64(row, "ok_before_mark", wl);
+        let after = field_u64(row, "ok_after_mark", wl);
         eprintln!(
-            "python_workloads: {wl} before_kill={before} total_ok={ok_total} rejected={rejected} ambiguous={ambiguous}"
+            "python_workloads: {wl} ok={ok} before_mark={before} after_mark={after} rejected={rejected} ambiguous={ambiguous} violations={violations}"
+        );
+        assert_eq!(
+            violations, 0,
+            "workload {wl} had violations:\n{py_stdout}\n{py_stderr}"
         );
         assert!(
-            before > 0 && ok_total > before,
-            "workload {wl} did not span leader kill (before={before}, total={ok_total}):\n{summary_raw}"
+            before > 0 && after > 0,
+            "workload {wl} did not span leader kill (before_mark={before}, after_mark={after}):\n{py_stdout}"
         );
     }
 
-    let lock_metrics = workloads["lock_fencing"]
-        .get("metrics")
-        .expect("lock_fencing metrics");
-    let stale_refused = lock_metrics
-        .get("stale_writes_refused")
-        .and_then(JsonVal::as_u64)
-        .unwrap_or(0);
-    let takeovers = lock_metrics
-        .get("lock_takeovers")
-        .and_then(JsonVal::as_u64)
-        .unwrap_or(0);
+    let lock_row = &rows["lock_fencing"];
+    let stale_refused = field_u64(lock_row, "stale_writes_refused", "lock_fencing");
+    let takeovers = field_u64(lock_row, "lock_takeovers", "lock_fencing");
     eprintln!(
         "python_workloads: lock_fencing stale_writes_refused={stale_refused} lock_takeovers={takeovers}"
     );
     assert!(
         stale_refused > 0 || takeovers > 0,
-        "expected at least one stale write refusal or lock takeover in lock_fencing (stale_writes_refused={stale_refused}, lock_takeovers={takeovers}):\n{summary_raw}"
+        "expected stale_writes_refused > 0 or lock_takeovers > 0:\n{py_stdout}"
     );
+
+    let ring_row = &rows["ring_fanout"];
+    let ring_redelivered = field_u64(ring_row, "ring_redelivered", "ring_fanout");
+    eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
 }
