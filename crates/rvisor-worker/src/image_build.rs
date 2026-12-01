@@ -31,6 +31,15 @@ use rvisor_protocol::{
 /// allocation.
 pub const MAX_IMAGE_BUILD_SPEC_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Most entries in a step's `argv`, and most in its environment.
+const MAX_STEP_ARG_ENTRIES: usize = 1024;
+/// Longest single `argv` entry or `KEY=VALUE` (Linux `MAX_ARG_STRLEN` less the terminator).
+const MAX_STEP_ARG_BYTES: usize = 128 * 1024 - 1;
+/// Most bytes over a step's `argv`, environment and working directory together.
+const MAX_STEP_ARGS_TOTAL_BYTES: usize = 1024 * 1024;
+/// Longest step working directory (Linux `PATH_MAX` less the terminator).
+const MAX_STEP_CWD_BYTES: usize = 4095;
+
 const ABORT_NONE: u8 = 0;
 const ABORT_CANCELLED: u8 = 1;
 const ABORT_TIMED_OUT: u8 = 2;
@@ -496,29 +505,75 @@ impl StepRunner for SandboxStepRunner {
             )));
         }
 
+        let refuse = |what: String| {
+            ImageError::BuildPlan(format!(
+                "stage {} step {} `RUN` {what}",
+                ctx.stage_index, ctx.step_index
+            ))
+        };
+        if ctx.workdir.len() > MAX_STEP_CWD_BYTES || ctx.workdir.contains('\0') {
+            return Err(refuse(format!(
+                "has an invalid working directory ({} bytes, at most {MAX_STEP_CWD_BYTES}, no NUL)",
+                ctx.workdir.len()
+            )));
+        }
+        if ctx.env.len() > MAX_STEP_ARG_ENTRIES {
+            return Err(refuse(format!(
+                "has {} environment variables, more than {MAX_STEP_ARG_ENTRIES}",
+                ctx.env.len()
+            )));
+        }
+        let mut total_bytes = ctx.workdir.len();
         let mut env = Vec::with_capacity(ctx.env.len());
         for (k, v) in ctx.env {
             if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
-                return Err(ImageError::BuildPlan(format!(
-                    "stage {} step {} `RUN` has invalid environment variable key {k:?}",
-                    ctx.stage_index, ctx.step_index
+                return Err(refuse(format!(
+                    "has invalid environment variable key {k:?}"
                 )));
             }
+            let len = k.len() + 1 + v.len();
+            if len > MAX_STEP_ARG_BYTES {
+                return Err(refuse(format!(
+                    "environment variable {k:?} is {len} bytes, more than {MAX_STEP_ARG_BYTES}"
+                )));
+            }
+            total_bytes += len;
             env.push(format!("{k}={v}"));
         }
 
-        let argv = match ctx.command {
-            CommandForm::Exec(args) => args.clone(),
-            CommandForm::Shell(script) => {
-                let mut argv = if ctx.shell.is_empty() {
-                    vec!["/bin/sh".to_owned(), "-c".to_owned()]
-                } else {
-                    ctx.shell.to_vec()
-                };
-                argv.push(script.clone());
-                argv
-            }
+        let default_shell = ["/bin/sh".to_owned(), "-c".to_owned()];
+        let (head, script): (&[String], Option<&String>) = match ctx.command {
+            CommandForm::Exec(args) => (args, None),
+            CommandForm::Shell(script) if ctx.shell.is_empty() => (&default_shell, Some(script)),
+            CommandForm::Shell(script) => (ctx.shell, Some(script)),
         };
+        let entries = head.len() + usize::from(script.is_some());
+        if entries > MAX_STEP_ARG_ENTRIES {
+            return Err(refuse(format!(
+                "has {entries} arguments, more than {MAX_STEP_ARG_ENTRIES}"
+            )));
+        }
+        if head.first().is_none_or(String::is_empty) {
+            return Err(refuse("has an empty program name".into()));
+        }
+        for (i, arg) in head.iter().chain(script).enumerate() {
+            if arg.contains('\0') {
+                return Err(refuse(format!("argument {i} contains NUL")));
+            }
+            if arg.len() > MAX_STEP_ARG_BYTES {
+                return Err(refuse(format!(
+                    "argument {i} is {} bytes, more than {MAX_STEP_ARG_BYTES}",
+                    arg.len()
+                )));
+            }
+            total_bytes += arg.len();
+        }
+        if total_bytes > MAX_STEP_ARGS_TOTAL_BYTES {
+            return Err(refuse(format!(
+                "arguments, environment and working directory are {total_bytes} bytes together, more than {MAX_STEP_ARGS_TOTAL_BYTES}"
+            )));
+        }
+        let argv: Vec<String> = head.iter().chain(script).cloned().collect();
         let request = StepSandboxRequest {
             image: ctx.base_image_id,
             export_blob_dir: self.export_blob_dir.as_deref(),

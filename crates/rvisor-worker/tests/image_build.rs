@@ -1540,6 +1540,138 @@ fn step_sandbox_refuses_invalid_env_entries_without_calling_sandbox() {
 }
 
 #[test]
+fn step_sandbox_refuses_unlaunchable_arguments_without_calling_sandbox() {
+    let tmp = TempDir::new("sandbox-bad-args");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let base_id = build_base_image(&shared, tmp.path());
+    let base_with_workdir = |label: &str, working_dir: String| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).expect("mkdir base");
+        ingest_dir(
+            shared.as_ref(),
+            &dir,
+            ImageConfig {
+                working_dir,
+                ..ImageConfig::default()
+            },
+            &IngestOptions::default(),
+        )
+        .expect("ingest base with workdir")
+        .image_id
+    };
+    let nul_cwd_base = base_with_workdir("nul-cwd-base", "/work\0dir".into());
+    let long_cwd_base = base_with_workdir("long-cwd-base", format!("/{}", "w".repeat(4095)));
+
+    let sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| panic!("sandbox must not be called for unlaunchable arguments")),
+    ));
+    let runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(sandbox.clone());
+
+    let big = "x".repeat(128 * 1024);
+    let many_env: String = (0..1025).map(|i| format!("ENV V{i}=1\n")).collect();
+    let many_args: String = (0..1025)
+        .map(|i| format!("\"a{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let near_limit = "y".repeat(120 * 1024);
+    let total_env: String = (0..9).map(|i| format!("ENV T{i}={near_limit}\n")).collect();
+    let cases: Vec<(&str, BlobId, String, &str)> = vec![
+        (
+            "exec-nul",
+            base_id,
+            "FROM base:test\nRUN [\"/bin/echo\", \"a\\u0000b\"]\n".into(),
+            "argument 1 contains NUL",
+        ),
+        (
+            "shell-nul",
+            base_id,
+            "FROM base:test\nSHELL [\"/bin/sh\\u0000\", \"-c\"]\nRUN echo hi\n".into(),
+            "argument 0 contains NUL",
+        ),
+        (
+            "exec-empty-program",
+            base_id,
+            "FROM base:test\nRUN [\"\"]\n".into(),
+            "empty program name",
+        ),
+        (
+            "shell-empty-program",
+            base_id,
+            "FROM base:test\nSHELL [\"\", \"-c\"]\nRUN echo hi\n".into(),
+            "empty program name",
+        ),
+        (
+            "cwd-nul",
+            nul_cwd_base,
+            "FROM base:test\nRUN echo hi\n".into(),
+            "invalid working directory",
+        ),
+        (
+            "cwd-long",
+            long_cwd_base,
+            "FROM base:test\nRUN echo hi\n".into(),
+            "invalid working directory (4096 bytes",
+        ),
+        (
+            "env-entry-long",
+            base_id,
+            format!("FROM base:test\nENV BIG={big}\nRUN echo hi\n"),
+            "environment variable \"BIG\" is 131076 bytes",
+        ),
+        (
+            "script-long",
+            base_id,
+            format!("FROM base:test\nRUN : {big}\n"),
+            "argument 2 is 131074 bytes",
+        ),
+        (
+            "env-count",
+            base_id,
+            format!("FROM base:test\n{many_env}RUN echo hi\n"),
+            "environment variables, more than 1024",
+        ),
+        (
+            "argv-count",
+            base_id,
+            format!("FROM base:test\nRUN [{many_args}]\n"),
+            "has 1025 arguments, more than 1024",
+        ),
+        (
+            "total-bytes",
+            base_id,
+            format!("FROM base:test\n{total_env}RUN echo hi\n"),
+            "bytes together, more than 1048576",
+        ),
+    ];
+
+    for (i, (label, stage_base, df, expected)) in cases.iter().enumerate() {
+        let spec_id = make_spec_for_dockerfile(&shared, &tmp.path().join(label), df, *stage_base);
+        let err = runner
+            .execute_job(
+                test_job_id(180 + i as u64),
+                spec_id,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect_err(&format!("case {label} must be refused"));
+        let msg = match err {
+            ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+            other => panic!("case {label}: expected Execution(BuildPlan), got {other:?}"),
+        };
+        assert!(
+            msg.contains("stage 0") && msg.contains("step ") && msg.contains(expected),
+            "case {label}: expected {expected:?} in {:?}",
+            &msg[..msg.len().min(300)]
+        );
+    }
+
+    assert!(sandbox.requests().is_empty());
+    assert_eq!(runner.stats().failed, cases.len() as u64);
+    assert_eq!(runner.stats().succeeded, 0);
+}
+
+#[test]
 fn step_sandbox_error_mapping_nonzero_missing_image_and_err() {
     let tmp = TempDir::new("sandbox-errors");
     let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
