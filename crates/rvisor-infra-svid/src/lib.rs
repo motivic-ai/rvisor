@@ -8,6 +8,7 @@
 //! (`rvisor shell`). Owned by the `control` swath.
 
 pub mod attest;
+pub mod base64url;
 pub mod ca;
 pub mod gcp_attest;
 pub mod identity;
@@ -22,6 +23,7 @@ pub use attest::{
     AttestationError, AttestorRegistry, AwsIidAttestor, AwsIidConfig, AwsIidEvidence,
     AwsIidTrustKey, BareMetalEvidence, BareMetalKeyAttestor, NodeAttestor, StaticTokenAttestor,
 };
+pub use base64url::Base64UrlError;
 pub use ca::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS,
     Ed25519KeyMaterial, IntermediateCa, LeafSvid, RootCa, TrustBundle, TrustBundleStore,
