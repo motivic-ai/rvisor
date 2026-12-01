@@ -1381,6 +1381,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvisor-vivid"
+version = "0.1.0"
+
+[[package]]
 name = "rvisor-warden"
 version = "0.1.0"
 dependencies = [
