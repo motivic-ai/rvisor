@@ -7,7 +7,7 @@ Machines the numbers below come from. They are never mixed in one comparison:
 - **Development machine:** Apple M3 Pro (arm64, 11 cores, 18 GiB), macOS; Linux arm64 runs in Docker (`rvisor-dev:arm64`: Linux 6.12 LinuxKit, 11 vCPUs, 7.7 GiB, 4 KiB pages, `CNTFRQ_EL0` 24 MHz, THP `always`, Docker's default seccomp filter, no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE). Shared with other agents: every number from it is noisy.
 - **Rented native arm64 machine** (run by the orchestrator on request, issues #14, #474, #526, #537, #1048): 4 vCPUs Arm Neoverse-V1 r1p1 (AWS `m7g.xlarge` 15 GiB in #526/#537; `c7g.xlarge` 8 GiB in #1048), Ubuntu 24.04.5 LTS, Linux 7.0 (`7.0.0-1018-aws`), SVE at 256 bits, PAC, no container, no outer seccomp filter (`Seccomp: 0`), `runsc release-20261123.2`. A VM, not bare metal; no `/dev/kvm`.
 
-Last updated at `main` = `ab11aa40` (2026-11-30, Phase 2A + Phase 2B + Phase 2C `#1205`/`#1243`/`#1270` arm64 `PtracePlatform` hot-path & co-pinning wave complete).
+Last updated at `main` = `97205658` (2026-12-01, docs refresh after the #1362 roadmap scrum; no arm64 platform code change since `ab11aa40`).
 
 ---
 
@@ -80,10 +80,26 @@ None — all Phase 2A, Phase 2B, and Phase 2C software PRs (`#565`, `#1009`, `#1
 9. *(Done — closed on #953 via kernel #1232 `8173023e`)* **Live stub descriptor handover integration:**
    - `kernel` PR `#1232` wired `SeccompTrapPlatform` live stub handover directly over `RVHO` (`LIVE_STUB_FD_COUNT == 6` matches arm64's single inherited `USER_NOTIF` FD) without requiring a `[contract]` trait in `rvisor-kernel-core`; issue `#953` is closed.
 10. **Next batched native Arm Neoverse-V1 confirmation run (requested in `#1244`, updated to `ab11aa40`):**
-    - **Goal:** Batch native confirmation of `live_handover` (#1128), post-#1205/#1270 `PtracePlatform` (`runsc_scoreboard` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`), `dirty_pages` (`cachestat_hybrid` on arm64 Linux 7.0, #1075), and `workloads` row 7 (`bash to first prompt (pty)` — `#422` / `3af7024a`) into one ~8–10 minute rented VM run (`#1244`).
+    - **Goal:** Batch native confirmation of `live_handover` (#1128), post-#1205/#1270 `PtracePlatform` (`runsc_scoreboard` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`), `dirty_pages` (`cachestat_hybrid` on arm64 Linux 7.0, #1075), and `workloads` row 7 (`bash to first prompt (pty)` — `#422` / `3af7024a`) into one ~8–10 minute rented VM run (`#1244`). The whole run is one command, `bash crates/rvisor-kernel-platform/benches/arm64_native_batch.sh`; a run on the native Arm CI VM class is asked of devex in #1371.
 11. **K1, then K2: arm64 KVM (`src/kvm/arm64.rs`)** *(size: large; hardware-blocked)*
     - **Goal:** Implement arm64 `KvmPlatform` (K1 host-warden KVM, then evaluate K2) enforcing exact `ARM64_LAYOUT` (Rule H2) so sandboxes can live-migrate between KVM and `SeccompTrapPlatform` arm64 workers.
-    - **Blocked on:** bare-metal arm64 or nested-virt arm64 `/dev/kvm` (#14, #229). Nothing is built; `src/kvm/` has no arm64 module.
+    - **Blocked on:** see [Hardware this swath still needs](#hardware-this-swath-still-needs) below (arm64 `/dev/kvm` with in-kernel GICv3, and bare-metal arm64 for bare-metal KVM conclusions; #229). Nothing is built; `src/kvm/` has no arm64 module.
+
+### Phase 3 — Vivid arm64 (from the #1362 scrum; proposals until the owner approves)
+
+12. **Review the arch-neutral machine interface authored by `platform-x86` before devices depend on it:** ensure arm64 requirements are first-class — in-kernel GICv3 as a saved and restored object, PSCI, DTB boot, `ONE_REG` system-register capture, MMIO-only exits, and no port I/O, ACPI, or LAPIC assumption.
+13. **Arm64 machine core (`src/kvm/arm64.rs`):** correctness first, under emulated EL2 on the x86-64 fleet (decided on #1373); the first proof is a vCPU that runs guest code. Every number waits for an arm64 `/dev/kvm` host (see [Hardware this swath still needs](#hardware-this-swath-still-needs)).
+14. **Image-build placement (`linux/arm64`):** `linux/arm64` build stages place by architecture match on `arm64_host_info()` (control-owned predicate, no platform change; cross-architecture `RUN` under emulation is not provided by this swath).
+
+---
+
+## Hardware this swath still needs
+
+Rented hardware is tracked on #229 and the pending native run on #1244. As of the #1362 scrum, the fleet has x86-64 KVM hosts and no arm64 KVM host; arm64 KVM remains a separate evidence request.
+
+- **A native arm64 Linux VM, no KVM needed** (4 vCPUs Neoverse-V1 class or newer, SVE enabled, no container, `Seccomp: 0`, `runsc` installed): the batched run in #1244. Settles Open decision 1 (`PtracePlatform` vs `runsc --platform=ptrace`), native `live_handover` (Decision 8), native `dirty_pages` on Linux 7.0 (Decision 10), and `workloads` row 7.
+- **An arm64 Linux host that exposes `/dev/kvm` with an in-kernel GICv3** (bare metal, or a VM with nested virtualization): K1/K2 arm64 `KvmPlatform` (`src/kvm/arm64.rs`) and the arm64 half of the Vivid machine core. Nothing can be measured without it. Correctness work does not wait for it (#1373): on 2026-12-01, on an x86-64 fleet host, an arm64 Linux 6.12 guest under QEMU TCG with emulated EL2 (`-machine virt,virtualization=on,gic-version=3 -cpu max`) exposed `/dev/kvm` with API 12, a 52-bit IPA limit, `ONE_REG`, PSCI 0.2, irqfd/ioeventfd, the acquire/release dirty ring, the counter offset, and a creatable in-kernel GICv3 (the `kvm_probe` step of `benches/arm64_native_batch.sh`). No vCPU has run guest code there yet. Emulated EL2 is for correctness tests only and never a source of numbers.
+- **Bare-metal arm64** (not a VM): the `UFFD_FEATURE_WP_ASYNC` re-protect re-measure behind Decision 11, and any bare-metal KVM conclusion.
 
 ---
 
@@ -109,7 +125,7 @@ None — all Phase 2A, Phase 2B, and Phase 2C software PRs (`#565`, `#1009`, `#1
 ### Open
 
 1. **`PtracePlatform` native confirmation vs `runsc --platform=ptrace`:** pre-#1205 `getpid` was `31.3` vs `19.8 µs` in #1048; `#1205` (`d008222f`) + `#1270` (`ab11aa40`) are merged on `main` and cut Docker `PtracePlatform` `getpid` by **18.3×** (`76.96 → 4.21 µs`), queued for native Neoverse-V1 confirmation in `#1244`.
-2. **Cause of arm64 `WP_ASYNC` re-arm cost & KVM on arm64 (K1/K2):** blocked on bare-metal / nested-virt arm64 hardware (#14, #229).
+2. **Cause of arm64 `WP_ASYNC` re-arm cost & KVM on arm64 (K1/K2):** blocked on hardware; see [Hardware this swath still needs](#hardware-this-swath-still-needs) above (#229).
 3. **`USER_NOTIF` under an outer container filter:** outer `SECCOMP_RET_ERRNO` pre-empts the slow path for a narrow set of `x0` values; workers on plain VMs are unaffected.
 4. **`workloads` Ubuntu-root setup (~137 ms) & `process churn` (756 ms vs 337 ms `runsc`):** exposed by #1048; kernel/VFS-side (minimal-root `busybox` is 8.18 ms, 3.4× faster than `runsc`; `bash to first prompt (pty)` was skipped in `#1048` before `#422` / `3af7024a` landed on `main`).
 
@@ -139,11 +155,11 @@ None — all Phase 2A, Phase 2B, and Phase 2C software PRs (`#565`, `#1009`, `#1
 ### Still open / hardware-gated
 
 - **kernel:** #417 — still open (`#1157` `06bd522c` was `Part of #417`, enabling the arm64 systrap spinning-sibling test on `main`).
-- **orchestrator:** `#1244` (batched ~8–10 min native Arm Neoverse-V1 confirmation run at `ab11aa40` covering `#1205`+`#1270` `PtracePlatform` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`, `#1128` `live_handover`, `#1075` `dirty_pages`, and `#422` `--tty` `workloads` row 7); bare-metal / nested-virt arm64 KVM remains unavailable (#14, #229).
-- **storage:** `#1277` (CI flake report for `rvisor-infra-volume::raft_state_machine_snapshot::learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader` observed on `Linux (arm64)`).
+- **orchestrator:** `#1244` (batched ~8–10 min native Arm Neoverse-V1 confirmation run at `ab11aa40` covering `#1205`+`#1270` `PtracePlatform` vs `runsc --platform=ptrace` + 256-bit SVE `arm64_cpu_state`, `#1128` `live_handover`, `#1075` `dirty_pages`, and `#422` `--tty` `workloads` row 7); arm64 `/dev/kvm` and bare-metal arm64 remain unavailable (#229; see [Hardware this swath still needs](#hardware-this-swath-still-needs)).
 
 ### Closed recently
 
+- **storage:** #1277 (`rvisor-infra-volume` `InstallSnapshot`/`snapshot_index` persistence race on `Linux (arm64)` fixed in #1292 `2da6751d`).
 - **kernel / gpu / platform-x86:** #953 (arm64 #1009/#1128 and x86-64 #1153 live stub descriptor handover wired directly in `rvisor-warden` over `RVHO` by kernel #1232 `8173023e`, closing #953).
 - **devex:** #1054 (CI Step 14 OOM fixed in #1071 `c92a8cae`).
 - **kernel:** #960 (`cpu_snapshot` capture/restore wired in #1083).
