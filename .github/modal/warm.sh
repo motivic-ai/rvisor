@@ -12,7 +12,8 @@ git fetch -q --depth 1 --no-tags origin "$2"
 git checkout -q --detach FETCH_HEAD
 configure_ci_linker
 export CARGO_TARGET_DIR="$workspace/target"
-cargo xtask check
+# Clippy and the test profile can invalidate each other's workspace fingerprints.
+CARGO_TARGET_DIR="$HOME/rvisor-ci-checks" cargo xtask check
 cargo nextest run --workspace --no-run
 # checkout@v4 cleans the worktree. Hide target until checkout has finished.
 mv target "$HOME/rvisor-ci-target"

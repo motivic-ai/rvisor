@@ -17,7 +17,7 @@ If the supervisor restarts, it can reattach to an assigned VM and release its wo
 
 ### Compiled main snapshots
 
-Use `warm.py` with the toolchain manifest to build a new pair of native caches from the public main branch. It runs the repository checks and compiles the workspace tests before requesting a filesystem and memory snapshot of each VM. The seed never registers as a GitHub runner. Each fork checks out its assigned revision normally, restores the compiled target directory after checkout, and receives a new JIT registration. Cargo checks fingerprints for the revision it is about to build. Each fork has its own writable build directory.
+Use `warm.py` with the toolchain manifest to build a new pair of native caches from the public main branch. It runs the repository checks and compiles the workspace tests before requesting a filesystem and memory snapshot of each VM. Clippy uses its own Cargo target directory so switching between linting and compiling test binaries preserves each set of artifacts. The seed never registers as a GitHub runner. Each fork checks out its assigned revision normally, restores the compiled target directory after checkout, and receives a new JIT registration. Cargo checks fingerprints for the revision it is about to build. Each fork has its own writable build directory.
 
 ```sh
 uv run .github/modal/warm.py --images ~/.config/rvisor-ci/images.json --out ~/.config/rvisor-ci/warm.json

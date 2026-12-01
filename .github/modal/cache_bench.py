@@ -20,12 +20,12 @@ REPO = "https://github.com/motivic-ai/rvisor.git"
 GUEST = r"""
 import json, os, pathlib, subprocess, sys, tempfile, time
 
-repo, revision, project, linker = sys.argv[1:]
+repo, revision, project, linker, checks = sys.argv[1:]
 path = pathlib.Path(project)
 path.mkdir(parents=True, exist_ok=True)
 os.chdir(path)
-def run(*cmd, quiet=True):
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL if quiet else None)
+def run(*cmd, env=None):
+    subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL)
 def checkout(sha):
     run("git", "fetch", "-q", "--depth=1", "origin", sha)
     run("git", "checkout", "-q", "--detach", "FETCH_HEAD")
@@ -43,7 +43,10 @@ with tempfile.NamedTemporaryFile() as settings:
         name, value = line.split("=", 1)
         os.environ[name] = value
 checked_out = time.monotonic()
-run("cargo", "xtask", "check")
+check_env = dict(os.environ)
+if checks == "separate":
+    check_env["CARGO_TARGET_DIR"] = str(pathlib.Path.home() / "rvisor-ci-checks")
+run("cargo", "xtask", "check", env=check_env)
 checked = time.monotonic()
 run("cargo", "nextest", "run", "--workspace", "--no-run")
 built = time.monotonic()
@@ -51,12 +54,12 @@ print(json.dumps(dict(checkout_s=checked_out-t, check_s=checked-checked_out, com
 """
 
 
-def build(sandbox, revision):
+def build(sandbox, revision, checks):
     proc = sandbox.exec("sudo", "-Hu", "runner", "env",
                         "PATH=/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
                         "CARGO_TARGET_DIR=" + PROJECT + "/target", "CARGO_BUILD_JOBS=8",
                         "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0",
-                        "python3", "-c", GUEST, REPO, revision, PROJECT, (HERE.parent / "scripts/ci-linker.sh").read_text(), timeout=1200)
+                        "python3", "-c", GUEST, REPO, revision, PROJECT, (HERE.parent / "scripts/ci-linker.sh").read_text(), checks, timeout=1200)
     stdout = proc.stdout.read()
     if proc.wait():
         raise RuntimeError(proc.stderr.read()[-2500:])
@@ -68,11 +71,11 @@ def experiment(args, app, arch, image):
         return vm(app, arch, image, "sleep", "infinity", _experimental_enable_snapshot=memory)
 
     def row(**data):
-        print(json.dumps(dict(arch=arch, **data)), flush=True)
+        print(json.dumps(dict(arch=arch, checks=args.checks, **data)), flush=True)
 
     seed = create(image, memory=True)
     try:
-        row(mode="seed", **build(seed, args.base))
+        row(mode="seed", **build(seed, args.base, args.checks))
         start = time.monotonic()
         disk = seed.snapshot_filesystem(timeout=300, ttl=86400)
         row(mode="save-filesystem", seconds=time.monotonic()-start)
@@ -96,7 +99,7 @@ def experiment(args, app, arch, image):
                 if hello.wait():
                     raise RuntimeError("VM readiness probe failed")
                 ready = time.monotonic()
-                timings = build(sandbox, args.revision)
+                timings = build(sandbox, args.revision, args.checks)
                 row(mode=mode, iteration=iteration+1, hardware=hardware, ready_s=ready-start,
                     total_s=time.monotonic()-start, **timings)
             finally:
@@ -109,6 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--images", type=Path, required=True)
     parser.add_argument("--base", required=True, help="reviewed main commit to seed")
     parser.add_argument("--revision", required=True, help="public commit to test after restoring")
+    parser.add_argument("--checks", choices=["shared", "separate"], default="separate")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.repeats < 1 or not all(re.fullmatch("[0-9a-f]{40}", v) for v in (args.base, args.revision)):

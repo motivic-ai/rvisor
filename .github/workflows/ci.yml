@@ -132,7 +132,13 @@ jobs:
 
       - name: Run repository checks (policies, fmt, check, clippy)
         if: steps.plan.outputs.check != 'false'
-        run: cargo xtask check
+        env:
+          WARM_BUILD_CACHE: ${{ steps.modal-cache.outputs.warm }}
+        run: |
+          if [[ "$WARM_BUILD_CACHE" == true && -d "$HOME/rvisor-ci-checks" ]]; then
+            export CARGO_TARGET_DIR="$HOME/rvisor-ci-checks"
+          fi
+          cargo xtask check
 
       - name: Build musl-static arm64 and x86_64 gate fixtures
         if: steps.plan.outputs.warden != 'false'
