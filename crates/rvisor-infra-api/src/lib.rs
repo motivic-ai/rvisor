@@ -68,7 +68,8 @@ pub use functions::{
     validate_function_name,
 };
 pub use image_build_contexts::{
-    ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES, DEFAULT_MAX_CONTEXT_ENTRIES,
+    CONTEXT_UPLOAD_DEADLINE, ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES,
+    DEFAULT_MAX_CONTEXT_ENTRIES,
 };
 pub use image_builds::{
     DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_DEADLINE_OFFSET_MS, DEFAULT_BUILD_MEMORY_MIB,
@@ -182,6 +183,8 @@ pub struct ApiConfig {
     pub image_builds: ImageBuildStore,
     /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
     pub context_upload_limits: ContextUploadLimits,
+    /// Overall deadline for a single streaming context upload (default [`CONTEXT_UPLOAD_DEADLINE`]).
+    pub context_upload_deadline: Duration,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -270,6 +273,7 @@ impl fmt::Debug for ApiConfig {
             .field("membership", &self.membership)
             .field("image_builds", &self.image_builds)
             .field("context_upload_limits", &self.context_upload_limits)
+            .field("context_upload_deadline", &self.context_upload_deadline)
             .field(
                 "spec_store",
                 &self.spec_store.as_ref().map(SpecStore::image_alias_count),
@@ -313,6 +317,7 @@ impl ApiConfig {
             workflows: WorkflowStore::new(),
             image_builds: ImageBuildStore::new(),
             context_upload_limits: ContextUploadLimits::default(),
+            context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -462,6 +467,12 @@ impl ApiConfig {
         self
     }
 
+    /// Override the overall deadline for a single streaming context upload.
+    pub fn with_context_upload_deadline(mut self, deadline: Duration) -> Self {
+        self.context_upload_deadline = deadline;
+        self
+    }
+
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -607,6 +618,7 @@ impl ApiServer {
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
+        let context_upload_deadline = config.context_upload_deadline;
         let admin_key = match normalize_api_key(config.api_key)
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
@@ -736,6 +748,7 @@ impl ApiServer {
                                             stream,
                                             &client_stop,
                                             request_read_timeout,
+                                            context_upload_deadline,
                                             |req| dispatch_request(req, &client_state),
                                             image_build_contexts::is_context_upload_route,
                                             |req, body| {

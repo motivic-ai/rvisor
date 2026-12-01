@@ -21,6 +21,7 @@ pub(crate) const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_HEADER_COUNT: usize = 128;
 pub(crate) const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CHUNK_EXTENSION_BYTES: usize = 256;
 
 pub(crate) const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -201,6 +202,7 @@ pub(crate) enum StreamDisposition {
 pub(crate) enum StreamBodyError {
     Truncated(String),
     BadRequest(String),
+    TooLarge(String),
     HeadersTooLarge(String),
     TimedOut,
     Shutdown,
@@ -230,7 +232,10 @@ pub(crate) struct StreamingBody<'a> {
     expect_continue: bool,
     stop: &'a AtomicBool,
     idle_timeout: Duration,
+    total_deadline: Instant,
     wire_bytes_read: u64,
+    payload_bytes_read: u64,
+    max_wire_bytes: Option<u64>,
     error: Option<StreamBodyError>,
 }
 
@@ -241,6 +246,7 @@ impl<'a> StreamingBody<'a> {
         expect_continue: bool,
         stop: &'a AtomicBool,
         idle_timeout: Duration,
+        total_deadline: Instant,
     ) -> Self {
         let state = match framing {
             BodyFraming::None | BodyFraming::ContentLength(0) => StreamState::Done,
@@ -257,7 +263,10 @@ impl<'a> StreamingBody<'a> {
             expect_continue,
             stop,
             idle_timeout,
+            total_deadline,
             wire_bytes_read: 0,
+            payload_bytes_read: 0,
+            max_wire_bytes: None,
             error: None,
         }
     }
@@ -266,8 +275,12 @@ impl<'a> StreamingBody<'a> {
         self.framing
     }
 
-    pub(crate) fn wire_bytes_read(&self) -> u64 {
-        self.wire_bytes_read
+    pub(crate) fn payload_bytes_read(&self) -> u64 {
+        self.payload_bytes_read
+    }
+
+    pub(crate) fn set_max_wire_bytes(&mut self, max: u64) {
+        self.max_wire_bytes = Some(max);
     }
 
     pub(crate) fn is_eof(&self) -> bool {
@@ -279,26 +292,45 @@ impl<'a> StreamingBody<'a> {
     }
 
     /// Consume any unread trailing bytes (e.g. tar record zero-padding or the final chunked
-    /// `0\r\n\r\n` terminator) up to `max_wire_bytes` total decoded bytes so truncated bodies and
-    /// oversized trailing data are detected without buffering.
+    /// `0\r\n\r\n` terminator and trailers) up to `max_wire_bytes` total wire bytes so truncated
+    /// bodies and oversized trailing data are detected without buffering.
     pub(crate) fn finish_within(&mut self, max_wire_bytes: u64) -> Result<(), StreamFinishError> {
+        self.max_wire_bytes = Some(
+            self.max_wire_bytes
+                .map_or(max_wire_bytes, |prev| prev.min(max_wire_bytes)),
+        );
+        if self.wire_bytes_read > max_wire_bytes {
+            return Err(StreamFinishError::TooLarge);
+        }
         let mut scratch = [0u8; 4096];
-        while !matches!(self.state, StreamState::Done) {
-            if self.error.is_some() {
-                return Err(StreamFinishError::Stream);
-            }
+        while !matches!(self.state, StreamState::Done) && self.error.is_none() {
             match self.read(&mut scratch) {
                 Ok(0) => break,
-                Ok(_) => {
-                    if self.wire_bytes_read > max_wire_bytes {
-                        return Err(StreamFinishError::TooLarge);
-                    }
+                Ok(_) if self.wire_bytes_read > max_wire_bytes => {
+                    return Err(StreamFinishError::TooLarge);
                 }
-                Err(_) => return Err(StreamFinishError::Stream),
+                Ok(_) => {}
+                Err(_) => break,
             }
         }
-        if self.error.is_some() {
-            return Err(StreamFinishError::Stream);
+        match self.error {
+            None => Ok(()),
+            Some(StreamBodyError::TooLarge(_)) => Err(StreamFinishError::TooLarge),
+            Some(_) => Err(StreamFinishError::Stream),
+        }
+    }
+
+    fn charge_wire_bytes(&mut self, n: u64) -> io::Result<()> {
+        self.wire_bytes_read = self.wire_bytes_read.saturating_add(n);
+        if let Some(limit) = self.max_wire_bytes
+            && self.wire_bytes_read > limit
+        {
+            let msg = format!("context upload exceeded maximum archive budget {limit} bytes");
+            return Err(self.fail(
+                StreamBodyError::TooLarge(msg.clone()),
+                ErrorKind::InvalidData,
+                &msg,
+            ));
         }
         Ok(())
     }
@@ -306,6 +338,46 @@ impl<'a> StreamingBody<'a> {
     fn fail(&mut self, err: StreamBodyError, kind: ErrorKind, msg: &str) -> io::Error {
         self.error = Some(err);
         io::Error::new(kind, msg.to_owned())
+    }
+
+    fn fail_body_error(&mut self, err: BodyReadError) -> io::Error {
+        match err {
+            BodyReadError::TooLarge(msg) => self.fail(
+                StreamBodyError::TooLarge(msg.clone()),
+                ErrorKind::InvalidData,
+                &msg,
+            ),
+            BodyReadError::HeadersTooLarge(msg) => self.fail(
+                StreamBodyError::HeadersTooLarge(msg.clone()),
+                ErrorKind::InvalidData,
+                &msg,
+            ),
+            BodyReadError::Truncated(msg) => self.fail(
+                StreamBodyError::Truncated(msg.clone()),
+                ErrorKind::UnexpectedEof,
+                &msg,
+            ),
+            BodyReadError::BadRequest(msg) => self.fail(
+                StreamBodyError::BadRequest(msg.clone()),
+                ErrorKind::InvalidData,
+                &msg,
+            ),
+            BodyReadError::TimedOut => self.fail(
+                StreamBodyError::TimedOut,
+                ErrorKind::TimedOut,
+                "timed out reading HTTP request body",
+            ),
+            BodyReadError::Shutdown => self.fail(
+                StreamBodyError::Shutdown,
+                ErrorKind::Interrupted,
+                "server shutting down",
+            ),
+            BodyReadError::Io => self.fail(
+                StreamBodyError::Io,
+                ErrorKind::BrokenPipe,
+                "socket read error",
+            ),
+        }
     }
 }
 
@@ -320,6 +392,14 @@ impl Read for StreamingBody<'_> {
                 "HTTP streaming body already failed",
             ));
         }
+        let now = Instant::now();
+        if now >= self.total_deadline {
+            return Err(self.fail(
+                StreamBodyError::TimedOut,
+                ErrorKind::TimedOut,
+                "timed out reading HTTP request body",
+            ));
+        }
         if self.expect_continue {
             self.expect_continue = false;
             if write_all_retry(self.reader.get_mut(), b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
@@ -331,7 +411,8 @@ impl Read for StreamingBody<'_> {
             }
         }
 
-        let deadline = Instant::now() + self.idle_timeout;
+        let deadline = (now + self.idle_timeout).min(self.total_deadline);
+        let mut line = Vec::new();
 
         loop {
             match self.state {
@@ -370,7 +451,9 @@ impl Read for StreamingBody<'_> {
                         }
                         Ok(n) => {
                             let new_rem = remaining - (n as u64);
-                            self.wire_bytes_read = self.wire_bytes_read.saturating_add(n as u64);
+                            self.payload_bytes_read =
+                                self.payload_bytes_read.saturating_add(n as u64);
+                            self.charge_wire_bytes(n as u64)?;
                             self.state = if new_rem == 0 {
                                 StreamState::Done
                             } else {
@@ -394,197 +477,16 @@ impl Read for StreamingBody<'_> {
                     }
                 }
                 StreamState::ChunkedNeedSize => {
-                    let mut line = Vec::with_capacity(64);
-                    let n = match read_line_limited(
-                        self.reader,
-                        &mut line,
-                        MAX_HEADER_LINE_BYTES,
-                        self.stop,
-                        deadline,
-                    ) {
-                        Ok(0) | Err(LineReadError::UnexpectedEof) => {
-                            let msg = "unexpected EOF while reading chunk size".to_owned();
-                            return Err(self.fail(
-                                StreamBodyError::Truncated(msg.clone()),
-                                ErrorKind::UnexpectedEof,
-                                &msg,
-                            ));
-                        }
-                        Ok(n) => n,
-                        Err(LineReadError::TooLong) => {
-                            let msg = "chunk size line exceeded maximum length".to_owned();
-                            return Err(self.fail(
-                                StreamBodyError::BadRequest(msg.clone()),
-                                ErrorKind::InvalidData,
-                                &msg,
-                            ));
-                        }
-                        Err(LineReadError::TimedOut) => {
-                            return Err(self.fail(
-                                StreamBodyError::TimedOut,
-                                ErrorKind::TimedOut,
-                                "timed out reading chunk size",
-                            ));
-                        }
-                        Err(LineReadError::Shutdown) => {
-                            return Err(self.fail(
-                                StreamBodyError::Shutdown,
-                                ErrorKind::Interrupted,
-                                "server shutting down",
-                            ));
-                        }
-                        Err(LineReadError::Io) => {
-                            return Err(self.fail(
-                                StreamBodyError::Io,
-                                ErrorKind::BrokenPipe,
-                                "socket read error",
-                            ));
-                        }
-                    };
-                    let _ = n;
-                    let Some(raw_size_line) = strip_strict_crlf(&line) else {
-                        let msg = "chunk size line must be terminated by CRLF without embedded CR"
-                            .to_owned();
-                        return Err(self.fail(
-                            StreamBodyError::BadRequest(msg.clone()),
-                            ErrorKind::InvalidData,
-                            &msg,
-                        ));
-                    };
-                    let Ok(size_line) = std::str::from_utf8(raw_size_line) else {
-                        let msg = "non-UTF-8 chunk size line".to_owned();
-                        return Err(self.fail(
-                            StreamBodyError::BadRequest(msg.clone()),
-                            ErrorKind::InvalidData,
-                            &msg,
-                        ));
-                    };
-                    let (hex_part, ext_opt) = match size_line.split_once(';') {
-                        Some((h, ext)) => (h, Some(ext)),
-                        None => (size_line, None),
-                    };
-                    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        let msg = format!("invalid chunk size `{hex_part}`");
-                        return Err(self.fail(
-                            StreamBodyError::BadRequest(msg.clone()),
-                            ErrorKind::InvalidData,
-                            &msg,
-                        ));
-                    }
-                    if let Some(ext) = ext_opt
-                        && let Err(BodyReadError::BadRequest(msg)) = validate_chunk_extension(ext)
-                    {
-                        return Err(self.fail(
-                            StreamBodyError::BadRequest(msg.clone()),
-                            ErrorKind::InvalidData,
-                            &msg,
-                        ));
-                    }
-                    let Ok(chunk_len) = u64::from_str_radix(hex_part, 16) else {
-                        let msg = "chunk size overflow".to_owned();
-                        return Err(self.fail(
-                            StreamBodyError::BadRequest(msg.clone()),
-                            ErrorKind::InvalidData,
-                            &msg,
-                        ));
-                    };
+                    let (chunk_len, line_bytes) =
+                        read_chunk_size_line(self.reader, &mut line, self.stop, deadline)
+                            .map_err(|e| self.fail_body_error(e))?;
+                    self.charge_wire_bytes(line_bytes as u64)?;
 
                     if chunk_len == 0 {
-                        let mut trailers = 0usize;
-                        let mut trailer_bytes = 0usize;
-                        loop {
-                            line.clear();
-                            let tn = match read_line_limited(
-                                self.reader,
-                                &mut line,
-                                MAX_HEADER_LINE_BYTES,
-                                self.stop,
-                                deadline,
-                            ) {
-                                Ok(0) | Err(LineReadError::UnexpectedEof) => {
-                                    let msg =
-                                        "unexpected EOF while reading chunk trailer terminator"
-                                            .to_owned();
-                                    return Err(self.fail(
-                                        StreamBodyError::Truncated(msg.clone()),
-                                        ErrorKind::UnexpectedEof,
-                                        &msg,
-                                    ));
-                                }
-                                Ok(tn) => tn,
-                                Err(LineReadError::TooLong) => {
-                                    let msg =
-                                        "chunk trailer line exceeded maximum length".to_owned();
-                                    return Err(self.fail(
-                                        StreamBodyError::HeadersTooLarge(msg.clone()),
-                                        ErrorKind::InvalidData,
-                                        &msg,
-                                    ));
-                                }
-                                Err(LineReadError::TimedOut) => {
-                                    return Err(self.fail(
-                                        StreamBodyError::TimedOut,
-                                        ErrorKind::TimedOut,
-                                        "timed out reading chunk trailer",
-                                    ));
-                                }
-                                Err(LineReadError::Shutdown) => {
-                                    return Err(self.fail(
-                                        StreamBodyError::Shutdown,
-                                        ErrorKind::Interrupted,
-                                        "server shutting down",
-                                    ));
-                                }
-                                Err(LineReadError::Io) => {
-                                    return Err(self.fail(
-                                        StreamBodyError::Io,
-                                        ErrorKind::BrokenPipe,
-                                        "socket read error",
-                                    ));
-                                }
-                            };
-                            trailer_bytes = trailer_bytes.saturating_add(tn);
-                            if trailer_bytes > MAX_TOTAL_HEADER_BYTES {
-                                let msg = format!(
-                                    "chunk trailers exceeded maximum {MAX_TOTAL_HEADER_BYTES} bytes"
-                                );
-                                return Err(self.fail(
-                                    StreamBodyError::HeadersTooLarge(msg.clone()),
-                                    ErrorKind::InvalidData,
-                                    &msg,
-                                ));
-                            }
-                            let Some(trimmed) = strip_strict_crlf(&line) else {
-                                let msg = "chunk trailer line must be terminated by CRLF without embedded CR"
-                                    .to_owned();
-                                return Err(self.fail(
-                                    StreamBodyError::BadRequest(msg.clone()),
-                                    ErrorKind::InvalidData,
-                                    &msg,
-                                ));
-                            };
-                            if trimmed.is_empty() {
-                                break;
-                            }
-                            trailers += 1;
-                            if trailers > MAX_HEADER_COUNT {
-                                let msg = format!(
-                                    "chunk trailer count exceeded maximum of {MAX_HEADER_COUNT}"
-                                );
-                                return Err(self.fail(
-                                    StreamBodyError::HeadersTooLarge(msg.clone()),
-                                    ErrorKind::InvalidData,
-                                    &msg,
-                                ));
-                            }
-                            if let Err(msg) = parse_header_line(trimmed) {
-                                return Err(self.fail(
-                                    StreamBodyError::BadRequest(msg.clone()),
-                                    ErrorKind::InvalidData,
-                                    &msg,
-                                ));
-                            }
-                        }
+                        let trailer_bytes =
+                            read_chunk_trailers(self.reader, &mut line, self.stop, deadline)
+                                .map_err(|e| self.fail_body_error(e))?;
+                        self.charge_wire_bytes(trailer_bytes as u64)?;
                         self.state = StreamState::Done;
                         return Ok(0);
                     }
@@ -623,50 +525,13 @@ impl Read for StreamingBody<'_> {
                         }
                         Ok(n) => {
                             let new_rem = remaining - (n as u64);
-                            self.wire_bytes_read = self.wire_bytes_read.saturating_add(n as u64);
+                            self.payload_bytes_read =
+                                self.payload_bytes_read.saturating_add(n as u64);
+                            self.charge_wire_bytes(n as u64)?;
                             if new_rem == 0 {
-                                let mut crlf = [0u8; 2];
-                                for byte in &mut crlf {
-                                    match read_exact_byte(self.reader, byte, self.stop, deadline) {
-                                        Ok(()) => {}
-                                        Err(BodyReadError::BadRequest(msg)) => {
-                                            return Err(self.fail(
-                                                StreamBodyError::Truncated(msg.clone()),
-                                                ErrorKind::UnexpectedEof,
-                                                &msg,
-                                            ));
-                                        }
-                                        Err(BodyReadError::TimedOut) => {
-                                            return Err(self.fail(
-                                                StreamBodyError::TimedOut,
-                                                ErrorKind::TimedOut,
-                                                "timed out reading chunk CRLF",
-                                            ));
-                                        }
-                                        Err(BodyReadError::Shutdown) => {
-                                            return Err(self.fail(
-                                                StreamBodyError::Shutdown,
-                                                ErrorKind::Interrupted,
-                                                "server shutting down",
-                                            ));
-                                        }
-                                        Err(_) => {
-                                            return Err(self.fail(
-                                                StreamBodyError::Io,
-                                                ErrorKind::BrokenPipe,
-                                                "socket read error",
-                                            ));
-                                        }
-                                    }
-                                }
-                                if crlf != *b"\r\n" {
-                                    let msg = "chunk payload must be terminated by CRLF".to_owned();
-                                    return Err(self.fail(
-                                        StreamBodyError::BadRequest(msg.clone()),
-                                        ErrorKind::InvalidData,
-                                        &msg,
-                                    ));
-                                }
+                                read_chunk_crlf(self.reader, self.stop, deadline)
+                                    .map_err(|e| self.fail_body_error(e))?;
+                                self.charge_wire_bytes(2)?;
                                 self.state = StreamState::ChunkedNeedSize;
                             } else {
                                 self.state = StreamState::ChunkedData { remaining: new_rem };
@@ -703,6 +568,7 @@ pub(crate) fn serve_connection<F, P, S>(
     stream: TcpStream,
     stop: &AtomicBool,
     request_read_timeout: Duration,
+    stream_total_deadline: Duration,
     mut handler: F,
     should_stream: P,
     mut stream_handler: S,
@@ -743,6 +609,7 @@ where
                     head.expect_continue,
                     stop,
                     request_read_timeout,
+                    Instant::now() + stream_total_deadline,
                 );
                 let (resp, disposition) = stream_handler(&head.req, &mut body)?;
                 (resp, disposition, body.is_eof())
@@ -1298,13 +1165,9 @@ fn map_body_read_error(err: BodyReadError, wants_json: bool) -> ReadOutcome {
             msg,
             wants_json,
         )),
-        BodyReadError::BadRequest(msg) => ReadOutcome::Reject(RejectInfo::new(
-            400,
-            "Bad Request",
-            "bad_request",
-            msg,
-            wants_json,
-        )),
+        BodyReadError::Truncated(msg) | BodyReadError::BadRequest(msg) => ReadOutcome::Reject(
+            RejectInfo::new(400, "Bad Request", "bad_request", msg, wants_json),
+        ),
         BodyReadError::TimedOut => ReadOutcome::Reject(RejectInfo::new(
             408,
             "Request Timeout",
@@ -1428,6 +1291,7 @@ fn is_tchar(b: u8) -> bool {
 enum BodyReadError {
     TooLarge(String),
     HeadersTooLarge(String),
+    Truncated(String),
     BadRequest(String),
     TimedOut,
     Shutdown,
@@ -1487,96 +1351,12 @@ fn read_chunked_body<R: BufRead>(
     let mut body = Vec::new();
     let mut line = Vec::with_capacity(64);
     loop {
-        line.clear();
-        let n = read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES, stop, deadline)
-            .map_err(|e| match e {
-                LineReadError::TooLong => {
-                    BodyReadError::BadRequest("chunk size line exceeded maximum length".into())
-                }
-                LineReadError::UnexpectedEof => {
-                    BodyReadError::BadRequest("unexpected EOF while reading chunk size".into())
-                }
-                LineReadError::TimedOut => BodyReadError::TimedOut,
-                LineReadError::Shutdown => BodyReadError::Shutdown,
-                LineReadError::Io => BodyReadError::Io,
-            })?;
-        if n == 0 {
-            return Err(BodyReadError::BadRequest(
-                "unexpected EOF while reading chunk size".into(),
-            ));
-        }
-
-        // Strict RFC 9112 §7.1: chunk size line MUST end with `\r\n` and contain no embedded CR.
-        let Some(raw_size_line) = strip_strict_crlf(&line) else {
-            return Err(BodyReadError::BadRequest(
-                "chunk size line must be terminated by CRLF without embedded CR".into(),
-            ));
-        };
-        let size_line = std::str::from_utf8(raw_size_line)
-            .map_err(|_| BodyReadError::BadRequest("non-UTF-8 chunk size line".into()))?;
-
-        let (hex_part, ext_opt) = match size_line.split_once(';') {
-            Some((h, ext)) => (h, Some(ext)),
-            None => (size_line, None),
-        };
-        // Reject leading/trailing whitespace, tabs, Unicode whitespace, or empty size.
-        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(BodyReadError::BadRequest(format!(
-                "invalid chunk size `{hex_part}`"
-            )));
-        }
-        if let Some(ext) = ext_opt {
-            validate_chunk_extension(ext)?;
-        }
-
-        let chunk_len = usize::from_str_radix(hex_part, 16)
+        let (chunk_len_u64, _) = read_chunk_size_line(reader, &mut line, stop, deadline)?;
+        let chunk_len = usize::try_from(chunk_len_u64)
             .map_err(|_| BodyReadError::TooLarge("chunk size overflow".into()))?;
 
         if chunk_len == 0 {
-            let mut trailers = 0usize;
-            let mut trailer_bytes = 0usize;
-            loop {
-                line.clear();
-                let tn =
-                    read_line_limited(reader, &mut line, MAX_HEADER_LINE_BYTES, stop, deadline)
-                        .map_err(|e| match e {
-                            LineReadError::TooLong => BodyReadError::HeadersTooLarge(
-                                "chunk trailer line exceeded maximum length".into(),
-                            ),
-                            LineReadError::UnexpectedEof => BodyReadError::BadRequest(
-                                "unexpected EOF while reading chunk trailer terminator".into(),
-                            ),
-                            LineReadError::TimedOut => BodyReadError::TimedOut,
-                            LineReadError::Shutdown => BodyReadError::Shutdown,
-                            LineReadError::Io => BodyReadError::Io,
-                        })?;
-                if tn == 0 {
-                    return Err(BodyReadError::BadRequest(
-                        "unexpected EOF while reading chunk trailer terminator".into(),
-                    ));
-                }
-                trailer_bytes = trailer_bytes.saturating_add(tn);
-                if trailer_bytes > MAX_TOTAL_HEADER_BYTES {
-                    return Err(BodyReadError::HeadersTooLarge(format!(
-                        "chunk trailers exceeded maximum {MAX_TOTAL_HEADER_BYTES} bytes"
-                    )));
-                }
-                let Some(trimmed) = strip_strict_crlf(&line) else {
-                    return Err(BodyReadError::BadRequest(
-                        "chunk trailer line must be terminated by CRLF without embedded CR".into(),
-                    ));
-                };
-                if trimmed.is_empty() {
-                    break;
-                }
-                trailers += 1;
-                if trailers > MAX_HEADER_COUNT {
-                    return Err(BodyReadError::HeadersTooLarge(format!(
-                        "chunk trailer count exceeded maximum of {MAX_HEADER_COUNT}"
-                    )));
-                }
-                parse_header_line(trimmed).map_err(BodyReadError::BadRequest)?;
-            }
+            let _ = read_chunk_trailers(reader, &mut line, stop, deadline)?;
             break;
         }
 
@@ -1591,21 +1371,140 @@ fn read_chunked_body<R: BufRead>(
         }
 
         read_exact_incremental(reader, &mut body, chunk_len, stop, deadline)?;
-
-        // Strict RFC 9112 §7.1: chunk payload MUST be followed by exact `\r\n`.
-        let mut crlf = [0u8; 2];
-        read_exact_byte(reader, &mut crlf[0], stop, deadline)?;
-        read_exact_byte(reader, &mut crlf[1], stop, deadline)?;
-        if crlf != *b"\r\n" {
-            return Err(BodyReadError::BadRequest(
-                "chunk payload must be terminated by CRLF".into(),
-            ));
-        }
+        read_chunk_crlf(reader, stop, deadline)?;
     }
     Ok(body)
 }
 
+fn read_chunk_size_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<(u64, usize), BodyReadError> {
+    line.clear();
+    let n = read_line_limited(reader, line, MAX_HEADER_LINE_BYTES, stop, deadline).map_err(
+        |e| match e {
+            LineReadError::TooLong => {
+                BodyReadError::BadRequest("chunk size line exceeded maximum length".into())
+            }
+            LineReadError::UnexpectedEof => {
+                BodyReadError::Truncated("unexpected EOF while reading chunk size".into())
+            }
+            LineReadError::TimedOut => BodyReadError::TimedOut,
+            LineReadError::Shutdown => BodyReadError::Shutdown,
+            LineReadError::Io => BodyReadError::Io,
+        },
+    )?;
+    if n == 0 {
+        return Err(BodyReadError::Truncated(
+            "unexpected EOF while reading chunk size".into(),
+        ));
+    }
+
+    // Strict RFC 9112 §7.1: chunk size line MUST end with `\r\n` and contain no embedded CR.
+    let Some(raw_size_line) = strip_strict_crlf(line) else {
+        return Err(BodyReadError::BadRequest(
+            "chunk size line must be terminated by CRLF without embedded CR".into(),
+        ));
+    };
+    let size_line = std::str::from_utf8(raw_size_line)
+        .map_err(|_| BodyReadError::BadRequest("non-UTF-8 chunk size line".into()))?;
+
+    let (hex_part, ext_opt) = match size_line.split_once(';') {
+        Some((h, ext)) => (h, Some(ext)),
+        None => (size_line, None),
+    };
+    // Reject leading/trailing whitespace, tabs, Unicode whitespace, or empty size.
+    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BodyReadError::BadRequest(format!(
+            "invalid chunk size `{hex_part}`"
+        )));
+    }
+    if let Some(ext) = ext_opt {
+        validate_chunk_extension(ext)?;
+    }
+
+    let chunk_len = u64::from_str_radix(hex_part, 16)
+        .map_err(|_| BodyReadError::TooLarge("chunk size overflow".into()))?;
+    Ok((chunk_len, n))
+}
+
+fn read_chunk_trailers<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<usize, BodyReadError> {
+    let mut trailers = 0usize;
+    let mut trailer_bytes = 0usize;
+    loop {
+        line.clear();
+        let tn = read_line_limited(reader, line, MAX_HEADER_LINE_BYTES, stop, deadline).map_err(
+            |e| match e {
+                LineReadError::TooLong => BodyReadError::HeadersTooLarge(
+                    "chunk trailer line exceeded maximum length".into(),
+                ),
+                LineReadError::UnexpectedEof => BodyReadError::Truncated(
+                    "unexpected EOF while reading chunk trailer terminator".into(),
+                ),
+                LineReadError::TimedOut => BodyReadError::TimedOut,
+                LineReadError::Shutdown => BodyReadError::Shutdown,
+                LineReadError::Io => BodyReadError::Io,
+            },
+        )?;
+        if tn == 0 {
+            return Err(BodyReadError::Truncated(
+                "unexpected EOF while reading chunk trailer terminator".into(),
+            ));
+        }
+        trailer_bytes = trailer_bytes.saturating_add(tn);
+        if trailer_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(BodyReadError::HeadersTooLarge(format!(
+                "chunk trailers exceeded maximum {MAX_TOTAL_HEADER_BYTES} bytes"
+            )));
+        }
+        let Some(trimmed) = strip_strict_crlf(line) else {
+            return Err(BodyReadError::BadRequest(
+                "chunk trailer line must be terminated by CRLF without embedded CR".into(),
+            ));
+        };
+        if trimmed.is_empty() {
+            return Ok(trailer_bytes);
+        }
+        trailers += 1;
+        if trailers > MAX_HEADER_COUNT {
+            return Err(BodyReadError::HeadersTooLarge(format!(
+                "chunk trailer count exceeded maximum of {MAX_HEADER_COUNT}"
+            )));
+        }
+        parse_header_line(trimmed).map_err(BodyReadError::BadRequest)?;
+    }
+}
+
+fn read_chunk_crlf<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), BodyReadError> {
+    // Strict RFC 9112 §7.1: chunk payload MUST be followed by exact `\r\n`.
+    let mut crlf = [0u8; 2];
+    read_exact_byte(reader, &mut crlf[0], stop, deadline)?;
+    read_exact_byte(reader, &mut crlf[1], stop, deadline)?;
+    if crlf != *b"\r\n" {
+        return Err(BodyReadError::BadRequest(
+            "chunk payload must be terminated by CRLF".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_chunk_extension(ext: &str) -> Result<(), BodyReadError> {
+    if ext.len() > MAX_CHUNK_EXTENSION_BYTES {
+        return Err(BodyReadError::BadRequest(format!(
+            "chunk extension exceeded maximum {MAX_CHUNK_EXTENSION_BYTES} bytes"
+        )));
+    }
     for ch in ext.chars() {
         let code = ch as u32;
         if (code < 0x20 && ch != '\t') || code == 0x7F {
@@ -1638,7 +1537,7 @@ fn read_exact_byte<R: BufRead>(
         }
         match reader.read(&mut b) {
             Ok(0) => {
-                return Err(BodyReadError::BadRequest(
+                return Err(BodyReadError::Truncated(
                     "unexpected EOF after chunk payload".into(),
                 ));
             }

@@ -52,10 +52,18 @@ impl Drop for TempDir {
 #[derive(Debug)]
 struct Resp {
     status: u16,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
 impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     fn field(&self, key: &str) -> Option<&str> {
         let needle = format!("\"{key}\":\"");
         let start = self.body.find(&needle)? + needle.len();
@@ -170,6 +178,10 @@ fn send_chunked_post(
 
 fn read_response(stream: TcpStream) -> Resp {
     let mut reader = BufReader::new(stream);
+    read_response_from_reader(&mut reader)
+}
+
+fn read_response_from_reader(reader: &mut BufReader<TcpStream>) -> Resp {
     let mut line = String::new();
     reader.read_line(&mut line).expect("status line");
     let status = line
@@ -178,6 +190,7 @@ fn read_response(stream: TcpStream) -> Resp {
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| panic!("bad status line {line:?}"));
     let mut len = None;
+    let mut headers = Vec::new();
     loop {
         line.clear();
         reader.read_line(&mut line).expect("header line");
@@ -185,10 +198,12 @@ fn read_response(stream: TcpStream) -> Resp {
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            len = Some(v.trim().parse::<usize>().expect("content-length"));
+        if let Some((k, v)) = h.split_once(':') {
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                len = Some(val.parse::<usize>().expect("content-length"));
+            }
+            headers.push((k.trim().to_owned(), val.to_owned()));
         }
     }
     let body = if let Some(len) = len {
@@ -202,7 +217,23 @@ fn read_response(stream: TcpStream) -> Resp {
     };
     Resp {
         status,
+        headers,
         body: String::from_utf8(body).expect("utf-8 body"),
+    }
+}
+
+fn assert_socket_closed(reader: &mut BufReader<TcpStream>) {
+    let mut b = [0u8; 1];
+    match reader.read(&mut b) {
+        Ok(0) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected server to close connection, got {other:?}"),
     }
 }
 
@@ -1314,6 +1345,149 @@ fn context_entry_budget_refused_while_streaming_before_writer_finishes() {
         entries_sent.load(Ordering::Acquire) < TOTAL_ENTRIES,
         "writer sent all {TOTAL_ENTRIES} entries"
     );
+}
+
+#[test]
+fn context_upload_total_deadline_enforced_despite_trickle() {
+    let stack = TestStack::new(|cfg, _, _| {
+        cfg.with_request_read_timeout(Duration::from_secs(5))
+            .with_context_upload_deadline(Duration::from_millis(250))
+    });
+
+    let stream = TcpStream::connect(stack.addr()).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut writer_stream = stream.try_clone().expect("clone tcp stream");
+    writer_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_writer);
+    let addr = stack.addr();
+
+    let writer = thread::spawn(move || {
+        let head = format!(
+            "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+        );
+        if writer_stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let hdr = tar_header("slow.bin", 1024 * 1024);
+        let prefix = format!("{:x}\r\n", hdr.len());
+        if writer_stream.write_all(prefix.as_bytes()).is_err()
+            || writer_stream.write_all(&hdr).is_err()
+            || writer_stream.write_all(b"\r\n").is_err()
+        {
+            return;
+        }
+        let trickle = b"10\r\n0123456789abcdef\r\n";
+        while !stop_flag.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(30));
+            if stop_flag.load(Ordering::Acquire) || writer_stream.write_all(trickle).is_err() {
+                return;
+            }
+        }
+    });
+
+    let start = Instant::now();
+    let mut reader = BufReader::new(stream);
+    let resp = read_response_from_reader(&mut reader);
+    let elapsed = start.elapsed();
+    stop_writer.store(true, Ordering::Release);
+    let _ = writer.join();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "total deadline should fire well before 5s idle timeout, took {elapsed:?}"
+    );
+    assert_eq!(resp.status, 408, "expected 408: {}", resp.body);
+    assert_eq!(resp.error(), Some("request_timeout"));
+    assert_eq!(resp.header("connection"), Some("close"));
+    assert_socket_closed(&mut reader);
+}
+
+#[test]
+fn context_upload_chunked_extensions_and_framing_wire_budget() {
+    const BYTE_BUDGET: u64 = 32 * 1024;
+    let stack = TestStack::new(|cfg, _, _| cfg.with_context_upload_limits(BYTE_BUDGET, 1000));
+    let addr = stack.addr();
+
+    // 1. A chunk extension longer than the small extension bound is refused with 400.
+    {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let long_ext = "x".repeat(512);
+        let req = format!(
+            "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n1;ext={long_ext}\r\na\r\n0\r\n\r\n"
+        );
+        let _ = s.write_all(req.as_bytes());
+        let mut reader = BufReader::new(s);
+        let resp = read_response_from_reader(&mut reader);
+        assert_eq!(resp.status, 400, "long chunk extension: {}", resp.body);
+        assert_eq!(resp.error(), Some("bad_request"));
+        assert_eq!(resp.header("connection"), Some("close"));
+        assert_socket_closed(&mut reader);
+    }
+
+    // 2. One-byte chunks with legal extensions still count framing bytes against the wire budget:
+    //    only 2048 payload bytes (far under BYTE_BUDGET), but > 96 KiB total wire bytes -> 413.
+    {
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer_stream = stream.try_clone().expect("clone");
+        writer_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let stop_flag = Arc::clone(&stop_writer);
+        let sent_counter = Arc::clone(&chunks_sent);
+
+        let writer = thread::spawn(move || {
+            let head = format!(
+                "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            if writer_stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let ext = "e".repeat(200);
+            let tar = build_tar(&[("a.bin", &[b'A'; 2048])]);
+            for (i, &byte) in tar.iter().enumerate() {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let prefix = format!("1;x={ext}\r\n");
+                if writer_stream.write_all(prefix.as_bytes()).is_err()
+                    || writer_stream.write_all(&[byte]).is_err()
+                    || writer_stream.write_all(b"\r\n").is_err()
+                {
+                    return;
+                }
+                sent_counter.store(i + 1, Ordering::Release);
+                if i >= 512 {
+                    thread::yield_now();
+                }
+            }
+            let _ = writer_stream.write_all(b"0\r\n\r\n");
+        });
+
+        let mut reader = BufReader::new(stream);
+        let resp = read_response_from_reader(&mut reader);
+        stop_writer.store(true, Ordering::Release);
+        let _ = writer.join();
+
+        assert_eq!(resp.status, 413, "framing wire budget: {}", resp.body);
+        assert_eq!(resp.error(), Some("context_too_large"));
+        assert_eq!(resp.header("connection"), Some("close"));
+        assert_socket_closed(&mut reader);
+        let _ = chunks_sent.load(Ordering::Acquire);
+    }
 }
 
 // ---------------------------------------------------------------------------

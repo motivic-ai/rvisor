@@ -8,6 +8,7 @@
 //! buffering the body in memory, enforcing uncompressed byte and entry budgets while streaming.
 
 use std::io::ErrorKind;
+use std::time::Duration;
 
 use rvisor_image::{ImageConfig, ImageError, IngestOptions, ingest_rootfs_tar};
 
@@ -25,6 +26,8 @@ use crate::tenancy::AuthIdentity;
 pub const DEFAULT_MAX_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
 /// Default entry count budget for a single context upload (100,000 entries).
 pub const DEFAULT_MAX_CONTEXT_ENTRIES: usize = 100_000;
+/// Default overall deadline for a single streaming context upload (10 minutes).
+pub const CONTEXT_UPLOAD_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// Streaming budgets enforced on `POST /v1/image-builds/contexts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +166,8 @@ pub(crate) fn handle_upload_context(
         // `TreeState` pre-allocates 1 root directory inode, so N entries require N + 1 inodes.
         .with_max_total_inodes(max_total_inodes);
 
+    body.set_max_wire_bytes(max_archive_bytes);
+
     let ingest = match ingest_rootfs_tar(
         specs.blob_store().as_ref(),
         &mut *body,
@@ -178,7 +183,7 @@ pub(crate) fn handle_upload_context(
         }
     };
 
-    if body.wire_bytes_read() == 0 {
+    if body.payload_bytes_read() == 0 {
         return Some((
             HttpResponse::error(
                 true,
@@ -261,6 +266,9 @@ fn map_stream_error(err: StreamBodyError) -> Option<(HttpResponse, StreamDisposi
         }
         StreamBodyError::BadRequest(msg) => {
             HttpResponse::error(true, 400, "Bad Request", "bad_request", &msg)
+        }
+        StreamBodyError::TooLarge(msg) => {
+            HttpResponse::error(true, 413, "Payload Too Large", "context_too_large", &msg)
         }
         StreamBodyError::HeadersTooLarge(msg) => HttpResponse::error(
             true,
