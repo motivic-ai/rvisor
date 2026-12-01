@@ -579,6 +579,10 @@ impl EgressPolicy {
                 }
             }
         }
+        h.update(&(self.allowed_peer_networks.len() as u32).to_le_bytes());
+        for net_id in &self.allowed_peer_networks {
+            h.update(&net_id.to_le_bytes());
+        }
         h.finalize()
     }
 }
@@ -2178,5 +2182,9 @@ mod tests {
                 .with_ports(PortRange { lo: 443, hi: 443 }),
         );
         assert_ne!(base.digest(), diff_cidr.digest());
+
+        let mut diff_peers = with_rule(base_rule);
+        diff_peers.allowed_peer_networks.push(7);
+        assert_ne!(base.digest(), diff_peers.digest());
     }
 }
