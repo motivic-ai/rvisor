@@ -1,15 +1,15 @@
-//! Bounded host-thread (and backend-safe vCPU) pool for guest tasks.
+//! Bounded host-thread pool for guest tasks.
 //!
 //! Init runs on `warden-vcpu-0` (`runtime.rs`); cloned tasks run on `warden-task`
 //! threads here, dropping `Arc<Kernel>` and quiescence registration before parking.
-//! x86-64 `PtracePlatform` pins a vCPU to its creating thread, so it reuses threads only.
+//! The vCPU is per task and destroyed before parking because a backend may cache
+//! per-vCPU guest state (issue #1693).
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_kernel_arch::ArchKind;
-use rvisor_kernel_core::{Platform, PlatformCaps, VcpuConfig, VcpuId};
+use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId};
 use rvisor_kernel_sys::{Kernel, NewTask, TaskSpawner, run_guest_task};
 use rvisor_kernel_table::{QuiescenceDomain, RegisteredThread};
 
@@ -20,7 +20,6 @@ const MAX_IDLE_TASK_THREADS: usize = 8;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum TaskPoolMode {
     Off,
-    Threads,
     Default,
 }
 
@@ -29,14 +28,9 @@ impl TaskPoolMode {
         static MODE: OnceLock<TaskPoolMode> = OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("RVISOR_TASK_POOL").as_deref() {
             Ok("off") => Self::Off,
-            Ok("threads") => Self::Threads,
             _ => Self::Default,
         })
     }
-}
-
-fn can_reuse_vcpu(caps: &PlatformCaps) -> bool {
-    caps.arch == ArchKind::X86_64 && caps.vcpu_thread_movable
 }
 
 struct Work {
@@ -55,7 +49,6 @@ pub(crate) struct WardenSpawner<P: Platform + 'static> {
     pool: Arc<(Mutex<PoolState>, Condvar)>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     mode: TaskPoolMode,
-    reuse_vcpu: bool,
 }
 
 impl<P: Platform + 'static> WardenSpawner<P> {
@@ -68,7 +61,6 @@ impl<P: Platform + 'static> WardenSpawner<P> {
         quiescence: Arc<QuiescenceDomain>,
         mode: TaskPoolMode,
     ) -> Arc<Self> {
-        let reuse_vcpu = mode == TaskPoolMode::Default && can_reuse_vcpu(&platform.caps());
         Arc::new(Self {
             platform,
             quiescence,
@@ -81,7 +73,6 @@ impl<P: Platform + 'static> WardenSpawner<P> {
             )),
             threads: Mutex::new(Vec::new()),
             mode,
-            reuse_vcpu,
         })
     }
 
@@ -132,36 +123,20 @@ impl Drop for LiveGuard {
     }
 }
 
-struct VcpuGuard<P: Platform + 'static> {
+struct TaskThread<P: Platform + 'static> {
     platform: Arc<P>,
     vcpu: Option<VcpuId>,
-}
-
-impl<P: Platform + 'static> VcpuGuard<P> {
-    fn destroy(&mut self) {
-        if let Some(v) = self.vcpu.take() {
-            let _ = self.platform.destroy_vcpu(v);
-        }
-    }
-}
-
-impl<P: Platform + 'static> Drop for VcpuGuard<P> {
-    fn drop(&mut self) {
-        self.destroy();
-    }
-}
-
-struct TaskThread<'a, P: Platform + 'static> {
-    vcpu: &'a mut VcpuGuard<P>,
     // Declared before `kernel` so quiescence registration drops before `Arc<Kernel>`.
     thread: RegisteredThread,
     kernel: Arc<Kernel>,
 }
 
-impl<P: Platform + 'static> Drop for TaskThread<'_, P> {
+impl<P: Platform + 'static> Drop for TaskThread<P> {
     fn drop(&mut self) {
+        if let Some(v) = self.vcpu.take() {
+            let _ = self.platform.destroy_vcpu(v);
+        }
         if thread::panicking() {
-            self.vcpu.destroy();
             self.kernel.kill_all(&self.thread);
         }
     }
@@ -171,45 +146,29 @@ fn worker_loop<P: Platform + 'static>(
     platform: Arc<P>,
     quiescence: Arc<QuiescenceDomain>,
     park: bool,
-    reuse_vcpu: bool,
     mut live_guard: LiveGuard,
     mut work: Work,
 ) {
     let pool = live_guard.0.clone();
-    // Declared after `live_guard` so unwind destroys any kept vCPU before decrementing `live`.
-    let mut vcpu = VcpuGuard {
-        platform: Arc::clone(&platform),
-        vcpu: None,
-    };
     loop {
-        let ok = {
+        {
             let mut t = TaskThread {
-                vcpu: &mut vcpu,
+                platform: Arc::clone(&platform),
+                vcpu: None,
                 thread: quiescence.register(),
                 kernel: work.kernel,
             };
-            let v = match t.vcpu.vcpu {
-                Some(v) => Ok(v),
-                None => platform
-                    .new_vcpu(&VcpuConfig {
-                        id: next_vcpu_id(),
-                        cpu_features: Default::default(),
-                    })
-                    .inspect(|&v| t.vcpu.vcpu = Some(v)),
-            };
-            match v {
-                Ok(v) => {
+            match platform.new_vcpu(&VcpuConfig {
+                id: next_vcpu_id(),
+                cpu_features: Default::default(),
+            }) {
+                Ok(vcpu) => {
+                    t.vcpu = Some(vcpu);
                     let kernel = Arc::clone(&t.kernel);
-                    run_guest_task(&kernel, work.task, v, &mut t.thread).is_ok()
+                    let _ = run_guest_task(&kernel, work.task, vcpu, &mut t.thread);
                 }
-                Err(_) => {
-                    t.kernel.discard_task(work.task, &t.thread);
-                    false
-                }
+                Err(_) => t.kernel.discard_task(work.task, &t.thread),
             }
-        };
-        if !reuse_vcpu || !ok {
-            vcpu.destroy();
         }
         // Park before decrementing `live` so `live == 0` implies every worker is in `idle` or exiting.
         let rx = if park {
@@ -226,9 +185,6 @@ fn worker_loop<P: Platform + 'static>(
         } else {
             None
         };
-        if rx.is_none() {
-            vcpu.destroy();
-        }
         drop(live_guard);
         let Some(rx) = rx else { return };
         let Ok(next) = rx.recv() else { return };
@@ -256,7 +212,6 @@ impl<P: Platform + 'static> TaskSpawner for WardenSpawner<P> {
         let platform = Arc::clone(&self.platform);
         let quiescence = Arc::clone(&self.quiescence);
         let park = self.mode != TaskPoolMode::Off;
-        let reuse_vcpu = self.reuse_vcpu;
         // The closure owns the task; a failed `spawn` hands it back through this slot.
         let slot = Arc::new(Mutex::new(Some(work)));
         let thread_slot = Arc::clone(&slot);
@@ -267,7 +222,7 @@ impl<P: Platform + 'static> TaskSpawner for WardenSpawner<P> {
                 else {
                     return;
                 };
-                worker_loop(platform, quiescence, park, reuse_vcpu, live_guard, work);
+                worker_loop(platform, quiescence, park, live_guard, work);
             });
         match res {
             Ok(h) => {
@@ -296,9 +251,9 @@ mod tests {
     use std::thread::ThreadId;
 
     use rvisor_kernel_abi::signal::{SIGKILL, SigSet};
-    use rvisor_kernel_arch::{AddressSpaceLayout, CpuFeatures, Regs};
+    use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind, CpuFeatures, Regs};
     use rvisor_kernel_core::{
-        DirtyFrames, Exit, GuestRange, MapSource, PlatformError, Prot, SpaceId,
+        DirtyFrames, Exit, GuestRange, MapSource, PlatformCaps, PlatformError, Prot, SpaceId,
     };
     use rvisor_kernel_frames::ExtentPool;
     use rvisor_kernel_mm::{MmConfig, MmManager};
@@ -311,7 +266,6 @@ mod tests {
     type RunHook = Arc<dyn Fn() + Send + Sync>;
 
     struct MockPlatform {
-        caps: PlatformCaps,
         new_vcpus: AtomicUsize,
         destroyed_vcpus: AtomicUsize,
         runs: Mutex<Vec<(ThreadId, VcpuId)>>,
@@ -319,21 +273,8 @@ mod tests {
     }
 
     impl MockPlatform {
-        fn new(arch: ArchKind, movable: bool) -> Arc<Self> {
-            let fp_state = match arch {
-                ArchKind::X86_64 => rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
-                ArchKind::Arm64 => rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
-            };
+        fn new() -> Arc<Self> {
             Arc::new(Self {
-                caps: PlatformCaps {
-                    arch,
-                    cpu_feature_masking: false,
-                    native_dirty_tracking: false,
-                    precise_fault_access: false,
-                    device_mapping: false,
-                    vcpu_thread_movable: movable,
-                    fp_state,
-                },
                 new_vcpus: AtomicUsize::new(0),
                 destroyed_vcpus: AtomicUsize::new(0),
                 runs: Mutex::new(Vec::new()),
@@ -353,38 +294,50 @@ mod tests {
         }
     }
 
-    fn set_exit_zero(arch: ArchKind, regs: &mut Regs) {
+    fn set_exit_zero(regs: &mut Regs) {
         #[cfg(target_arch = "x86_64")]
         {
-            regs.orig_rax = match arch {
-                ArchKind::X86_64 => 60,
-                ArchKind::Arm64 => rvisor_kernel_arch::arm64::syscall::SYS_EXIT,
-            };
-            regs.rax = regs.orig_rax;
+            regs.orig_rax = 60;
+            regs.rax = 60;
             regs.rdi = 0;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        match arch {
-            ArchKind::X86_64 => {
-                regs.orig_x0 = 60;
-                regs.pt.x[0] = 60;
-                regs.pt.x[1] = 0;
-            }
-            ArchKind::Arm64 => {
-                regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_EXIT;
-                regs.pt.x[0] = 0;
-            }
+        {
+            regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_EXIT;
+            regs.pt.x[0] = 0;
         }
     }
 
     impl Platform for MockPlatform {
         fn caps(&self) -> PlatformCaps {
-            self.caps
+            #[cfg(target_arch = "x86_64")]
+            let (arch, fp_state) = (
+                ArchKind::X86_64,
+                rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let (arch, fp_state) = (
+                ArchKind::Arm64,
+                rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+            );
+            PlatformCaps {
+                arch,
+                cpu_feature_masking: false,
+                native_dirty_tracking: false,
+                precise_fault_access: false,
+                device_mapping: false,
+                vcpu_thread_movable: false,
+                fp_state,
+            }
         }
         fn layout(&self) -> AddressSpaceLayout {
-            match self.caps.arch {
-                ArchKind::X86_64 => rvisor_kernel_arch::x86_64::X86_64_LAYOUT,
-                ArchKind::Arm64 => rvisor_kernel_arch::arm64::ARM64_LAYOUT,
+            #[cfg(target_arch = "x86_64")]
+            {
+                rvisor_kernel_arch::x86_64::X86_64_LAYOUT
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                rvisor_kernel_arch::arm64::ARM64_LAYOUT
             }
         }
         fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
@@ -426,7 +379,7 @@ mod tests {
             if let Some(hook) = hook {
                 hook();
             }
-            set_exit_zero(self.caps.arch, regs);
+            set_exit_zero(regs);
             Ok(Exit::Syscall)
         }
         fn get_fp_state(&self, _: VcpuId, out: &mut [u8]) -> Result<(), PlatformError> {
@@ -459,12 +412,12 @@ mod tests {
     }
 
     impl Harness {
-        fn new(arch: ArchKind, movable: bool, mode: TaskPoolMode) -> Self {
+        fn new(mode: TaskPoolMode) -> Self {
             let _ = crate::runtime::ensure_host_initialized();
             let quiescence = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&quiescence));
             let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
-            let platform = MockPlatform::new(arch, movable);
+            let platform = MockPlatform::new();
             let mm = Arc::new(
                 MmManager::new(
                     &ts,
@@ -562,14 +515,16 @@ mod tests {
     }
 
     #[test]
-    fn task_pool_parked_thread_holds_no_kernel_no_live_no_quiescence() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+    fn task_pool_parked_thread_holds_no_vcpu_kernel_live_or_quiescence() {
+        let h = Harness::new(TaskPoolMode::Default);
         let base_strong = Arc::strong_count(&h.kernel);
         h.spawn_child();
         h.wait_idle();
 
         assert_eq!(h.live(), 0);
         assert_eq!(h.idle(), 1);
+        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 1);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 1);
         assert_eq!(Arc::strong_count(&h.kernel), base_strong);
         assert_eq!(h.quiescence.registered_threads(), 0);
         let target = h.quiescence.capture_retire_epoch();
@@ -588,38 +543,23 @@ mod tests {
     }
 
     #[test]
-    fn task_pool_vcpu_reuse_and_thread_only_policy() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+    fn task_pool_reuses_thread_with_fresh_vcpu() {
+        let h = Harness::new(TaskPoolMode::Default);
         for _ in 0..4 {
             h.spawn_child();
             h.wait_idle();
         }
-        assert_eq!(h.platform.unique_runs(), (1, 1));
-        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 1);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 0);
+        assert_eq!(h.platform.unique_runs(), (1, 4));
+        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 4);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 4);
+        assert_eq!(h.idle(), 1);
         assert_eq!(h.spawner.join_all(Duration::from_secs(5)), 0);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 1);
-
-        for (arch, movable, mode) in [
-            (ArchKind::X86_64, true, TaskPoolMode::Threads),
-            (ArchKind::X86_64, false, TaskPoolMode::Default),
-            (ArchKind::Arm64, true, TaskPoolMode::Default),
-        ] {
-            let h = Harness::new(arch, movable, mode);
-            for _ in 0..4 {
-                h.spawn_child();
-                h.wait_idle();
-            }
-            assert_eq!(h.platform.unique_runs().0, 1);
-            assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 4);
-            assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 4);
-            assert_eq!(h.spawner.join_all(Duration::from_secs(5)), 0);
-        }
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 4);
     }
 
     #[test]
     fn task_pool_off_spawns_thread_and_vcpu_per_task() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Off);
+        let h = Harness::new(TaskPoolMode::Off);
         for _ in 0..4 {
             h.spawn_child();
             h.wait_idle();
@@ -634,7 +574,7 @@ mod tests {
     #[test]
     fn task_pool_idle_list_is_bounded() {
         let total = MAX_IDLE_TASK_THREADS + 3;
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+        let h = Harness::new(TaskPoolMode::Default);
         let barrier = Arc::new(Barrier::new(total));
         h.platform.set_on_run(move || {
             barrier.wait();
@@ -646,14 +586,14 @@ mod tests {
 
         assert_eq!(h.idle(), MAX_IDLE_TASK_THREADS);
         assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), total);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 3);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), total);
         assert_eq!(h.spawner.join_all(Duration::from_secs(5)), 0);
         assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), total);
     }
 
     #[test]
     fn task_pool_join_all_deadline_and_shutdown() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+        let h = Harness::new(TaskPoolMode::Default);
         let b2 = Arc::new(Barrier::new(2));
         h.platform.set_on_run(move || {
             b2.wait();
@@ -662,6 +602,7 @@ mod tests {
         h.spawn_child();
         h.wait_idle();
         assert_eq!(h.idle(), 2);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
 
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let entered = Arc::new(AtomicBool::new(false));
@@ -681,31 +622,35 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(h.idle(), 1);
+        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 3);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
 
         assert_eq!(h.spawner.join_all(Duration::from_millis(20)), 1);
         assert_eq!(h.idle(), 1);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 0);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
 
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
         assert_eq!(h.spawner.join_all(Duration::from_secs(5)), 0);
         assert_eq!(h.idle(), 0);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 3);
     }
 
     #[test]
     fn task_pool_panic_on_reused_thread_destroys_vcpu_and_kills_sandbox() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+        let h = Harness::new(TaskPoolMode::Default);
         h.spawn_child();
         h.wait_idle();
         assert_eq!(h.idle(), 1);
+        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 1);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 1);
 
         h.platform.set_on_run(|| panic!("intentional task panic"));
         h.spawn_child();
         assert_eq!(h.spawner.join_all(Duration::from_secs(5)), 0);
         assert_eq!(h.idle(), 0);
-        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 1);
-        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 1);
+        assert_eq!(h.platform.new_vcpus.load(Ordering::Acquire), 2);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
 
         let reg = h.quiescence.register();
         assert!(
@@ -717,7 +662,7 @@ mod tests {
 
     #[test]
     fn task_pool_drop_without_join_lets_parked_threads_exit() {
-        let h = Harness::new(ArchKind::X86_64, true, TaskPoolMode::Default);
+        let h = Harness::new(TaskPoolMode::Default);
         let b2 = Arc::new(Barrier::new(2));
         h.platform.set_on_run(move || {
             b2.wait();
@@ -726,6 +671,7 @@ mod tests {
         h.spawn_child();
         h.wait_idle();
         assert_eq!(h.idle(), 2);
+        assert_eq!(h.platform.destroyed_vcpus.load(Ordering::Acquire), 2);
 
         let platform = Arc::clone(&h.platform);
         let handles = std::mem::take(&mut *h.spawner.threads.lock().unwrap());

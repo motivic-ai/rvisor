@@ -13,7 +13,7 @@
 //! Options (pass after `--`):
 //! - `--iters <a,b,c>`  Comma-separated iteration counts (default: `0,200,800`).
 //! - `--runs <n>`       Timed runs per (column, N) after 1 warm-up (default: `5`).
-//! - `--pool <mode>`    Set `RVISOR_TASK_POOL` on warden runs (`off`, `threads`, `default`).
+//! - `--pool <mode>`    Set `RVISOR_TASK_POOL` on warden runs (`off`, `default`).
 //! - `--json`           Emit one machine-readable JSON object to stdout.
 
 #[cfg(not(all(
@@ -199,10 +199,22 @@ mod linux {
              Options:\n\
              \x20 --iters <a,b,c>  Comma-separated iteration counts (default: 0,200,800)\n\
              \x20 --runs <n>       Timed runs per (column, N) after 1 warm-up (default: 5)\n\
-             \x20 --pool <mode>    Set RVISOR_TASK_POOL for warden runs (off, threads, default)\n\
+             \x20 --pool <mode>    Set RVISOR_TASK_POOL for warden runs (off, default)\n\
              \x20 --json           Emit one JSON object to stdout\n\
              \x20 -h, --help       Show this help"
         );
+    }
+
+    fn parse_pool(raw: &str) -> Result<String, String> {
+        match raw {
+            "off" | "default" => Ok(raw.to_owned()),
+            _ => {
+                print_usage();
+                Err(format!(
+                    "invalid --pool value {raw:?} (expected `off` or `default`)"
+                ))
+            }
+        }
     }
 
     fn parse_iters(raw: &str) -> Result<Vec<u64>, String> {
@@ -238,7 +250,7 @@ mod linux {
     fn parse_args() -> Result<Option<Config>, String> {
         let mut iters = DEFAULT_ITERS.to_vec();
         let mut runs = DEFAULT_RUNS;
-        let mut pool = std::env::var("RVISOR_TASK_POOL").ok();
+        let mut pool = None;
         let mut json = false;
 
         let mut args = std::env::args().skip(1);
@@ -261,10 +273,13 @@ mod linux {
             } else if let Some(val) = arg.strip_prefix("--runs=") {
                 runs = parse_runs(val)?;
             } else if arg == "--pool" {
-                let val = args.next().ok_or("--pool requires a value")?;
-                pool = Some(val);
+                let val = args.next().ok_or_else(|| {
+                    print_usage();
+                    "--pool requires a value".to_owned()
+                })?;
+                pool = Some(parse_pool(&val)?);
             } else if let Some(val) = arg.strip_prefix("--pool=") {
-                pool = Some(val.to_owned());
+                pool = Some(parse_pool(val)?);
             } else {
                 return Err(format!("unknown option {arg:?} (pass --help for usage)"));
             }
