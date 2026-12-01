@@ -218,6 +218,8 @@ pub enum OpenFileTarget {
         ino: u64,
         file_kind: u16,
     },
+    /// A still-linked file on the separately snapshotted image root.
+    ImagePath { path: Vec<u8>, file_kind: u16 },
     /// Standard character/virtual device (`/dev/null`, `/dev/zero`, `/dev/full`,
     /// `/dev/random`, `/dev/urandom`).
     CharDev { path: String, char_dev_tag: u64 },
@@ -304,6 +306,19 @@ impl VfsSnapshot {
         thread: &RegisteredThread,
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
+        skip_fd: impl FnMut(u32, u32, Handle<FileDescription>) -> bool,
+    ) -> Result<Self, VfsSnapshotError> {
+        Self::capture_with_image_root(vfs, thread, fs_contexts, fd_tables, false, skip_fd)
+    }
+
+    /// Capture linked descriptors on an ExtentFs root when the caller also
+    /// persists that root's contents. Other external mount types fail closed.
+    pub fn capture_with_image_root(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_contexts: &[(u32, Handle<FsContext>)],
+        fd_tables: &[(u32, &FdTable)],
+        image_root: bool,
         mut skip_fd: impl FnMut(u32, u32, Handle<FileDescription>) -> bool,
     ) -> Result<Self, VfsSnapshotError> {
         assert_eq!(
@@ -454,6 +469,43 @@ impl VfsSnapshot {
 
                     let kind = FileKind::from_raw(meta.kind);
                     let target = match kind {
+                        FileKind::EXTENT_FILE | FileKind::DIRECTORY | FileKind::SYMLINK
+                            if image_root && meta.mount == vfs.mounts().root_mount() =>
+                        {
+                            let fs = vfs
+                                .mounts()
+                                .get_fs_for_thread(thread, meta.mount)
+                                .filter(|fs| fs.fs_type() == "extentfs")
+                                .ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
+                            let components = fs.dentry_path_components(thread, meta.dentry)?;
+                            let mut path = vec![b'/'];
+                            for (i, component) in components.iter().rev().enumerate() {
+                                if i != 0 {
+                                    path.push(b'/');
+                                }
+                                path.extend(component);
+                            }
+                            let ctx = vfs.create_root_fs_context(thread, 0)?;
+                            let found = vfs.lookup_path(thread, ctx, &path, LookupFlags::EMPTY);
+                            vfs.unpin_fs_context(thread, ctx);
+                            let linked = found.is_ok_and(|p| {
+                                let same = p.mount == meta.mount && p.inode == meta.inode;
+                                vfs.unpin_path(thread, p);
+                                same
+                            });
+                            if !linked {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: "image inode no longer reachable at its open path"
+                                        .into(),
+                                });
+                            }
+                            OpenFileTarget::ImagePath {
+                                path,
+                                file_kind: meta.kind,
+                            }
+                        }
                         FileKind::REGULAR | FileKind::DIRECTORY | FileKind::SYMLINK => {
                             let Some(&mount_idx) = mount_handle_to_idx.get(&meta.mount) else {
                                 return Err(VfsSnapshotError::UnsupportedFileKind {
@@ -1132,7 +1184,35 @@ impl VfsSnapshot {
         // 5. Restore deduplicated OpenFileDescriptions (each starts with external_pins = 1).
         for ofd in &self.open_files {
             let flags = OpenFlags::from_bits(ofd.status_flags);
+            if let OpenFileTarget::ImagePath { path, file_kind } = &ofd.target {
+                let ctx = guard
+                    .temp_root_ctx
+                    .ok_or(VfsSnapshotError::Errno(Errno::ENOENT))?;
+                let p = vfs.lookup_path(thread, ctx, path, LookupFlags::EMPTY)?;
+                let matches = p.mount == vfs.mounts().root_mount()
+                    && vfs
+                        .mounts()
+                        .get_fs_for_thread(thread, p.mount)
+                        .filter(|fs| fs.fs_type() == "extentfs")
+                        .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+                        .is_some_and(|m| m.file_kind == *file_kind);
+                if !matches {
+                    vfs.unpin_path(thread, p);
+                    return Err(VfsSnapshotError::Corrupt(
+                        "image descriptor target changed".into(),
+                    ));
+                }
+                let fh = vfs
+                    .open_pinned_path(thread, ctx, p, OpenFlags::from_bits(flags.status_bits()))?
+                    .0;
+                if let Some(offset) = vfs.file_table().offset_atomic(&thread.pin(), fh) {
+                    offset.store(ofd.offset, Ordering::Release);
+                }
+                guard.restored_ofds.push(fh);
+                continue;
+            }
             let (spec, pinned_path) = match &ofd.target {
+                OpenFileTarget::ImagePath { .. } => unreachable!("image opened above"),
                 OpenFileTarget::MountInode {
                     mount_idx,
                     ino,
@@ -1935,6 +2015,24 @@ impl VfsSnapshot {
                         )));
                     }
                 }
+                OpenFileTarget::ImagePath { path, file_kind } => {
+                    if path.len() > MAX_PATH_LEN
+                        || path.first() != Some(&b'/')
+                        || path.contains(&0)
+                        || (path.len() > 1
+                            && path[1..]
+                                .split(|&b| b == b'/')
+                                .any(|c| c.is_empty() || c == b"." || c == b".."))
+                        || !matches!(
+                            FileKind::from_raw(*file_kind),
+                            FileKind::EXTENT_FILE | FileKind::DIRECTORY | FileKind::SYMLINK
+                        )
+                    {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid image path or kind"
+                        )));
+                    }
+                }
                 OpenFileTarget::CharDev { path, char_dev_tag } => {
                     if path.len() > MAX_PATH_LEN
                         || path.as_bytes().contains(&0)
@@ -2327,6 +2425,11 @@ impl VfsSnapshot {
                     e.u64(*ino);
                     e.u16(*file_kind);
                 }
+                OpenFileTarget::ImagePath { path, file_kind } => {
+                    e.u8(6);
+                    e.bytes(path);
+                    e.u16(*file_kind);
+                }
                 OpenFileTarget::CharDev { path, char_dev_tag } => {
                     e.u8(2);
                     e.str(path);
@@ -2561,6 +2664,10 @@ impl VfsSnapshot {
                 1 => OpenFileTarget::MountInode {
                     mount_idx: d.u32()?,
                     ino: d.u64()?,
+                    file_kind: d.u16()?,
+                },
+                6 => OpenFileTarget::ImagePath {
+                    path: d.bytes(MAX_PATH_LEN, "image descriptor path")?,
                     file_kind: d.u16()?,
                 },
                 2 => OpenFileTarget::CharDev {

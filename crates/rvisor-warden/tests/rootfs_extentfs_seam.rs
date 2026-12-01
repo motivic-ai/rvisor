@@ -504,7 +504,7 @@ fn teardown_releases_every_page_cache_frame() {
     assert_eq!(m.finish(), 0);
 }
 
-/// The guard `snapshot_live` consults refuses an image root, touched or not.
+/// A memory-only capture of an opaque image source must still refuse its missing filesystem.
 #[test]
 fn snapshot_guard_refuses_an_image_root() {
     let tmp = TempDir::new("guard");
@@ -723,14 +723,13 @@ mod live {
             sandbox.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch));
         match snap {
             Err(WardenError::SandboxExited) => {}
-            Err(other) => {
-                let refusal = other.to_string();
-                assert!(
-                    refusal.contains("root filesystem is not captured"),
-                    "{refusal}"
-                );
-            }
-            Ok(_) => panic!("snapshot of an image-rooted sandbox was taken"),
+            Err(other) => panic!("image-root snapshot failed: {other}"),
+            Ok(c) => assert!(
+                c.manifest
+                    .fs_roots
+                    .iter()
+                    .any(|r| r.mount_path == "/" && r.root_blob == image_id)
+            ),
         }
         let deadline = Instant::now() + GUEST_TIMEOUT;
         let done = loop {
@@ -749,6 +748,100 @@ mod live {
         );
         assert_eq!(out, GREETING.repeat(3));
         assert_eq!(done.live_frames_after_teardown, 0);
+    }
+
+    #[test]
+    fn restored_image_preserves_open_file_and_memory() {
+        run_image_checkpoint(false);
+    }
+
+    #[test]
+    fn image_checkpoint_refuses_cached_bytes_beyond_eof() {
+        run_image_checkpoint(true);
+    }
+
+    fn run_image_checkpoint(dirty_tail: bool) {
+        let tmp = TempDir::new("restore");
+        let elf = fs::read(build_fixture(&tmp.0, "image_checkpoint")).unwrap();
+        let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
+        let image = source.reader().image_id();
+        let mut argv = vec!["/bin/probe".into()];
+        if dirty_tail {
+            argv.push("dirty-tail".into());
+        }
+        let boot = resolve_image_boot(&store, &image, argv, &[]).unwrap();
+        let console = Console::capture();
+        let mut original = RunningSandbox::launch_native(boot).unwrap();
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        while !console.bytes().windows(6).any(|b| b == b"READY\n") {
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                String::from_utf8_lossy(&console.bytes())
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let arch = if cfg!(target_arch = "aarch64") {
+            HostArch::Arm64
+        } else {
+            HostArch::X86_64
+        };
+        // A pre-seeded index can have missing children in a distinct destination.
+        let destination: Arc<dyn BlobStore> =
+            Arc::new(LocalDirStore::open(tmp.0.join("snapshot-store")).unwrap());
+        destination
+            .put(&image, &store.get_verified(&image).unwrap())
+            .unwrap();
+        let capture = original.snapshot_live(
+            &destination,
+            CaptureOptions::durable_full(JobId::new(2, 1), arch),
+        );
+        if dirty_tail {
+            let err = capture.expect_err("must refuse nonzero cache bytes past EOF");
+            assert!(err.to_string().contains("cached bytes past EOF"), "{err}");
+            original.send_sigkill().unwrap();
+            assert_eq!(
+                original
+                    .recv_completion_timeout(GUEST_TIMEOUT)
+                    .unwrap()
+                    .live_frames_after_teardown,
+                0
+            );
+            return;
+        }
+        let committed = capture.unwrap();
+        assert!(
+            committed
+                .manifest
+                .fs_roots
+                .iter()
+                .any(|r| r.mount_path == "/" && r.root_blob != image)
+        );
+        original.send_sigkill().unwrap();
+        assert_eq!(
+            original
+                .recv_completion_timeout(GUEST_TIMEOUT)
+                .unwrap()
+                .live_frames_after_teardown,
+            0
+        );
+        let (mut restored, _) = RunningSandbox::restore_native(
+            &destination,
+            &committed.manifest_id,
+            rvisor_warden_snapshot::RestoreOptions::resume(1),
+        )
+        .unwrap();
+        let done = restored
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("restored guest exit");
+        assert_eq!(
+            done.result.unwrap(),
+            TaskExit::GroupExited(0),
+            "{}",
+            String::from_utf8_lossy(&console.bytes())
+        );
+        assert_eq!(done.live_frames_after_teardown, 0);
+        assert!(console.bytes().ends_with(b"PASS\n"));
     }
 
     /// An entry program whose inode claims 1 TiB (a hole past its extents) boots: the loader

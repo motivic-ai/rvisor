@@ -610,6 +610,11 @@ impl FrozenSnapshot {
         });
     }
 
+    /// Include an existing content-addressed filesystem index in the manifest's GC roots.
+    pub fn push_fs_root(&mut self, root: FsRootRef) {
+        self.options.fs_roots.push(root);
+    }
+
     /// Attach a serialized filesystem/metadata payload (e.g. `RVFS0001` `VfsSnapshot` bytes)
     /// to be committed as a data blob referenced from `manifest.fs_roots`.
     pub fn push_fs_root_blob(
@@ -634,6 +639,11 @@ impl FrozenSnapshot {
     #[inline]
     pub fn stw_pause_ns(&self) -> u64 {
         self.stw_pause_ns
+    }
+
+    /// Include companion filesystem and task capture performed under the same stop.
+    pub fn add_stopped_time(&mut self, nanos: u64) {
+        self.stw_pause_ns = self.stw_pause_ns.saturating_add(nanos);
     }
 
     /// Breakdown `(table_dump_ns, write_protect_ns)` of the STW pause.
@@ -841,7 +851,14 @@ impl FrozenSnapshot {
         // 3. Build and commit the SnapshotManifest envelope.
         let parent_manifest = if is_full { None } else { lineage.last_manifest };
         let manifest = SnapshotManifest {
-            format_version: SNAPSHOT_MANIFEST_VERSION,
+            format_version: if fs_roots
+                .iter()
+                .any(|r| r.fs_kind == crate::manifest::RVIM_FS_KIND)
+            {
+                SNAPSHOT_MANIFEST_VERSION
+            } else {
+                crate::manifest::LAST_VERSION_WITHOUT_IMAGE_FILES
+            },
             schema_epoch: options.schema_epoch,
             min_build: options.min_build,
             arch: options.arch,
@@ -940,6 +957,10 @@ pub struct InMemoryForkResult {
 /// same-host in-memory fork, and lazy restore.
 pub struct SnapshotEngine;
 
+/// Image-backed page caches indexed by their exported inode. Orphans are refused when mapped.
+pub type ImageFileInodes = HashMap<Handle<FileContent>, Option<u32>>;
+type StoppedResources = (Vec<(u64, Handle<AddressSpace>)>, ImageFileInodes);
+
 impl SnapshotEngine {
     /// Phase 1 (STW): Pause all guest tasks, capture table snapshots,
     /// write-protect memory, take frozen extent holds, record clocks, and
@@ -996,6 +1017,19 @@ impl SnapshotEngine {
         kick_vcpu: impl Fn(Handle<Task>),
         resolve_stopped: impl FnOnce() -> Result<Vec<(u64, Handle<AddressSpace>)>, SnapshotError>,
     ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
+        Self::prepare_snapshot_with_image_files(input, options, lineage, kick_vcpu, || {
+            Ok((resolve_stopped()?, ImageFileInodes::new()))
+        })
+    }
+
+    /// Resolve both address spaces and durable image inodes atomically under the same stop.
+    pub fn prepare_snapshot_with_image_files<'a, P: Platform>(
+        input: &CaptureInput<'a, P>,
+        options: CaptureOptions,
+        lineage: &SnapshotLineage,
+        kick_vcpu: impl Fn(Handle<Task>),
+        resolve_stopped: impl FnOnce() -> Result<StoppedResources, SnapshotError>,
+    ) -> Result<(FrozenSnapshot, WorldStoppedGuard<'a>), SnapshotError> {
         options.parts.validate()?;
         options.tree_config.validate()?;
         if options.parts.contains(SnapshotParts::GPU) && options.gpu_meta.is_none() {
@@ -1049,11 +1083,37 @@ impl SnapshotEngine {
             options.stw_timeout,
             kick_vcpu,
         )?;
-        let address_spaces = resolve_stopped()?;
+        let pause_start_ns = host().monotonic_nanos();
+        let (address_spaces, image_files) = resolve_stopped()?;
         if let Some(mm) = input.mm {
             refuse_device_mappings(mm, &address_spaces)?;
+            // A MAP_SHARED writer may store bytes after EOF within the final
+            // cached page. RVIM stores file bytes only. Reject this cache state
+            // before publishing a snapshot that would silently zero those bytes.
+            for fc in image_files.keys() {
+                let size = mm.file_content_size(*fc)?;
+                let first = (size % PAGE_SIZE_U64) as usize;
+                if first == 0 {
+                    continue;
+                }
+                if let Some((slice, _)) =
+                    mm.file_content_extent_for_page(*fc, size / PAGE_SIZE_U64)?
+                {
+                    let mut tail = [0; PAGE_SIZE];
+                    let bytes = &mut tail[first..];
+                    mm.pool()
+                        .copy_from_guest(slice.extent, slice.byte_offset() + first as u64, bytes)
+                        .map_err(|_| {
+                            SnapshotError::InvalidArgument("unable to read image cache tail".into())
+                        })?;
+                    if !is_all_zero(bytes) {
+                        return Err(SnapshotError::InvalidArgument(
+                            "image mapping contains cached bytes past EOF".into(),
+                        ));
+                    }
+                }
+            }
         }
-        let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).
         let saved_clocks = match input.clock_rebase {
@@ -1237,6 +1297,18 @@ impl SnapshotEngine {
                 for (space_oid, _, vmas) in &space_vmas {
                     for vma in vmas {
                         if vma.flags.is_immutable() {
+                            continue;
+                        }
+                        if vma.is_file_backed()
+                            && let Some(ino) = image_files.get(&vma.file_content)
+                        {
+                            let ino = ino.ok_or_else(|| {
+                                SnapshotError::InvalidArgument(format!("mapped image inode is no longer linked (VMA {:#x}..{:#x}, offset {:#x})", vma.start, vma.end, vma.file_offset))
+                            })?;
+                            fc_handle_to_oid.insert(
+                                vma.file_content,
+                                crate::extent_tree::OBJECT_NS_IMAGE_FILE | u64::from(ino),
+                            );
                             continue;
                         }
                         if vma.is_file_backed()
@@ -1519,7 +1591,9 @@ impl SnapshotEngine {
                             oid,
                             vma.start,
                             vma.end,
-                            false,
+                            file_oid
+                                .and_then(crate::extent_tree::image_file_inode)
+                                .is_some(),
                             is_anon_private,
                             &mut hold,
                             &mut frozen_runs,
@@ -2336,12 +2410,16 @@ fn capture_vma_runs<P: Platform>(
     oid: u64,
     vma_start: u64,
     vma_end: u64,
-    copy_eagerly: bool,
+    image_file: bool,
     discardable: bool,
     hold: &mut FrozenExtentHold,
     out: &mut Vec<FrozenPageRun>,
 ) -> Result<(), SnapshotError> {
-    let resident_runs = mm.resident_runs_in_range(as_handle, vma_start, vma_end)?;
+    let resident_runs = if image_file {
+        mm.private_file_overrides(as_handle, vma_start, vma_end)?
+    } else {
+        mm.resident_runs_in_range(as_handle, vma_start, vma_end)?
+    };
     let mut cur: Option<(u64, ExtentSlice)> = None;
 
     let flush_run = |run_start: u64,
@@ -2349,29 +2427,14 @@ fn capture_vma_runs<P: Platform>(
                      hold: &mut FrozenExtentHold,
                      out: &mut Vec<FrozenPageRun>|
      -> Result<(), SnapshotError> {
-        if copy_eagerly {
-            let byte_len = (run_slice.page_count as usize) * PAGE_SIZE;
-            let mut buf = vec![0u8; byte_len];
-            mm.pool()
-                .copy_from_guest(run_slice.extent, run_slice.byte_offset(), &mut buf)
-                .map_err(|_| SnapshotError::InvalidArgument("failed reading frozen run".into()))?;
-            out.push(FrozenPageRun {
-                object_id: oid,
-                page_start: run_start,
-                page_count: run_slice.page_count,
-                source: FrozenRunSource::CopiedBytes(buf),
-                discardable: false,
-            });
-        } else {
-            hold.acquire(run_slice)?;
-            out.push(FrozenPageRun {
-                object_id: oid,
-                page_start: run_start,
-                page_count: run_slice.page_count,
-                source: FrozenRunSource::Extent(run_slice),
-                discardable,
-            });
-        }
+        hold.acquire(run_slice)?;
+        out.push(FrozenPageRun {
+            object_id: oid,
+            page_start: run_start,
+            page_count: run_slice.page_count,
+            source: FrozenRunSource::Extent(run_slice),
+            discardable,
+        });
         Ok(())
     };
 

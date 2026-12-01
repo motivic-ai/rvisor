@@ -1211,6 +1211,65 @@ fn assert_restore_invalid_manifest_no_leaks(
 }
 
 #[test]
+fn shared_file_tail_page_keeps_original_byte_length() {
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let va = 0x1000_0000;
+    let size = PAGE_SIZE_U64 + 17;
+    let oid = shared_anon_object_id(1);
+    let id = commit_manifest_with_memory(
+        &store,
+        710,
+        vec![FileContentDesc {
+            object_id: oid,
+            size,
+        }],
+        vec![MemorySpaceDesc {
+            object_id: address_space_object_id(1),
+            brk_start: 0,
+            brk_current: 0,
+            vmas: vec![VmaSnapshotDesc {
+                start: va,
+                len: 2 * PAGE_SIZE_U64,
+                prot: Prot::READ.0,
+                kind: MappingKind::Anonymous as u8,
+                flags: MappingFlags::SHARED.0,
+                file_object_id: Some(oid),
+                file_offset: 0,
+            }],
+        }],
+    );
+    let dst = TestSandbox::new();
+    let thread = dst.quiescence.register();
+    let schema = SchemaRegistry::new();
+    let mut input = RestoreInput {
+        schema_registry: &schema,
+        clock_rebase: &dst.clocks,
+        tasks: Some(&dst.tasks),
+        mm: Some(&dst.mm),
+        thread: Some(&thread),
+        deferred: None,
+        tables: &mut [],
+        resource_rebuilders: &[],
+        identity_hook: None,
+        clone_hooks: &[],
+    };
+    let restored =
+        SnapshotEngine::restore_snapshot(&store, &id, RestoreOptions::resume(1), &mut input)
+            .unwrap();
+    let space = restored.restored_spaces[0].1;
+    let file = restored.lazy_backing_files[0];
+    assert_eq!(dst.mm.file_content_size(file).unwrap(), size);
+    assert_eq!(
+        read_bytes(&dst.mm, space, va + 2 * PAGE_SIZE_U64 - 1, 1),
+        [0]
+    );
+    dst.mm.destroy_address_space(&thread, space).unwrap();
+    dst.mm.destroy_file_content(&thread, file).unwrap();
+    drop(dst.mm);
+    assert_eq!(dst.pool.live_frames(), 0);
+}
+
+#[test]
 fn restore_rejects_missing_shared_anon_file_object_id() {
     let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
     let valid_oid = shared_anon_object_id(1);
