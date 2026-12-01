@@ -96,6 +96,40 @@ class ModalPilot(unittest.TestCase):
         with patch.object(runners, "gh", side_effect=lambda path, **kw: self.routes[path]):
             return [j["id"] for j, _, _ in runners.queued("org/repo", 11, 9)[0]]
 
+    def test_pending_workflow_with_two_queued_jobs_and_main_with_no_jobs(self):
+        self.run["status"] = "pending"
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        self.jobs.append({"id":82, "name":"Linux (x86_64)", "status":"queued",
+                          "labels":["rvisor-modal-11-2-x86_64"]})
+        self.routes["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"]["total_count"] = 2
+        main = dict(self.run, id=12, event="push", head_branch="main")
+        self.routes["repos/org/repo/actions/runs/12/attempts/2/jobs?per_page=100"] = {"total_count":0, "jobs":[]}
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, runs in (("pending",[self.run,main]),("queued",[]),("in_progress",[])):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":runs}
+        def global_jobs():
+            return sorted(j["id"] for j, _, _ in runners.queued("org/repo",None,9)[0])
+        with patch.object(runners, "gh", side_effect=lambda path, **kw:self.routes[path]):
+            self.assertEqual(global_jobs(),[81,82])
+            self.pr["labels"] = []
+            self.assertEqual(global_jobs(),[])
+            self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
+            self.jobs[0]["status"]="waiting"
+            self.jobs[1]["status"]="completed"
+            self.assertEqual(global_jobs(),[])
+
+    def test_global_scan_queries_each_run_once_even_across_status_and_attempt_races(self):
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, attempt in (("pending",2),("queued",2),("in_progress",1)):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {
+                "workflow_runs":[dict(self.run,status=status,run_attempt=attempt)]}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[81])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
+
     def test_forged_labels_do_not_opt_in_a_fork(self):
         self.assertEqual(self.select(), [])
 

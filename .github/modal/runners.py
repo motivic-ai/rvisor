@@ -267,15 +267,21 @@ def queued(repo, run_id, workflow_id):
         if runs[0]["workflow_id"] != workflow_id:
             raise ValueError(f"run {run_id} does not belong to ci.yml")
     else:
-        runs = []
-        for status in ("queued", "in_progress"):
+        # A concurrency-pending workflow may already have real queued jobs.
+        # During pagination or a transition the same run can appear more than once.
+        by_id = {}
+        for status in ("pending", "queued", "in_progress"):
             page = 1
             while True:
                 batch = gh(f"repos/{repo}/actions/workflows/{workflow_id}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
-                runs.extend(batch)
+                for run in batch:
+                    previous = by_id.get(run["id"])
+                    if previous is None or run["run_attempt"] >= previous["run_attempt"]:
+                        by_id[run["id"]] = run
                 if len(batch) < 100:
                     break
                 page += 1
+        runs = list(by_id.values())
     jobs = []
     if runs and any(run["status"] != "completed" for run in runs):
         setting = gh(f"repos/{repo}/actions/variables/RVISOR_CI_PROVIDER", missing_ok=True)
