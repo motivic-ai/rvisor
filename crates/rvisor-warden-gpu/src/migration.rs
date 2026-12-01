@@ -55,8 +55,8 @@ const PINNED_RANGE_WIRE_LEN: usize = 24;
 
 /// Fixed header byte length before the pinned range table:
 /// `magic(4) + version(2) + reserved_flags(2) + move_id(8) + placement_epoch(8)
-/// + source_worker_id(8) + pinned_count(4)`.
-const MIGRATION_HEADER_WIRE_LEN: usize = 4 + 2 + 2 + 8 + 8 + 8 + 4;
+/// + source_worker_id(8) + source_vram_mib(4) + pinned_count(4)`.
+const MIGRATION_HEADER_WIRE_LEN: usize = 4 + 2 + 2 + 8 + 8 + 8 + 4 + 4;
 
 // ---------------------------------------------------------------------------
 // Phases & Errors
@@ -244,6 +244,32 @@ pub fn check_migration_eligibility<B: BrokerTransport>(
     Ok(())
 }
 
+/// Extract and validate homogeneous non-zero VRAM (in MiB) across assigned source GPUs.
+fn source_vram_mib_for_assigned(assigned: &[AssignedGpu]) -> Result<u32, GpuMigrationError> {
+    let Some(first_gpu) = assigned.first() else {
+        return Err(GpuMigrationError::HardwareMismatch {
+            reason: "sandbox has no assigned GPUs".into(),
+        });
+    };
+    let first_mib = gpu_class_for_assigned(first_gpu).memory_mib;
+    if first_mib == 0 {
+        return Err(GpuMigrationError::HardwareMismatch {
+            reason: "source GPU VRAM must be non-zero".into(),
+        });
+    }
+    for (idx, gpu) in assigned.iter().enumerate().skip(1) {
+        let mib = gpu_class_for_assigned(gpu).memory_mib;
+        if mib != first_mib {
+            return Err(GpuMigrationError::HardwareMismatch {
+                reason: format!(
+                    "heterogeneous source GPU VRAM: GPU 0 has {first_mib} MiB, GPU {idx} has {mib} MiB"
+                ),
+            });
+        }
+    }
+    Ok(first_mib)
+}
+
 /// Validate target GPU compatibility and compute `old_uuid -> new_uuid` remapping.
 ///
 /// Enforces:
@@ -252,6 +278,8 @@ pub fn check_migration_eligibility<B: BrokerTransport>(
 ///   virtual GPUs never alias onto the same physical target GPU.
 /// - M10 Decision 9 via [`DeviceRemapping::compute`]: exact card model, PCI
 ///   vendor/device ID, driver version, slice profile, and GPU count.
+/// - Per-GPU target VRAM (`memory_mib`) consistency against `source_vram_mib`
+///   and optional `target.target_gpu_class`.
 /// - Optional exact [`GpuClass`] match when `target.target_gpu_class` is `Some`.
 pub fn plan_gpu_migration_target(
     source: &GpuHardwareSpec,
@@ -266,6 +294,11 @@ pub fn plan_gpu_migration_target(
             reason: "source hardware spec has no assigned GPUs".into(),
         });
     }
+    if source_vram_mib == Some(0) {
+        return Err(GpuMigrationError::HardwareMismatch {
+            reason: "source GPU VRAM must be non-zero".into(),
+        });
+    }
 
     let mut seen_source_uuids = BTreeSet::new();
     for (idx, &uuid) in source.gpu_uuids.iter().enumerate() {
@@ -278,6 +311,7 @@ pub fn plan_gpu_migration_target(
 
     let mut seen_target_visible = BTreeSet::new();
     let mut seen_target_host = BTreeSet::new();
+    let mut first_target_mib: Option<u32> = None;
     for (idx, gpu) in target.target_gpus.iter().enumerate() {
         let visible = gpu.visible_uuid();
         if !seen_target_visible.insert(visible) {
@@ -290,6 +324,43 @@ pub fn plan_gpu_migration_target(
                 reason: format!(
                     "duplicate target physical host GPU UUID at index {idx}: {}",
                     gpu.host_uuid
+                ),
+            });
+        }
+
+        let target_mib = gpu_class_for_assigned(gpu).memory_mib;
+        if target_mib == 0 {
+            return Err(GpuMigrationError::HardwareMismatch {
+                reason: format!("target GPU {idx} has zero VRAM"),
+            });
+        }
+        match first_target_mib {
+            None => first_target_mib = Some(target_mib),
+            Some(first_mib) if first_mib != target_mib => {
+                return Err(GpuMigrationError::HardwareMismatch {
+                    reason: format!(
+                        "heterogeneous target GPU VRAM: GPU 0 has {first_mib} MiB, GPU {idx} has {target_mib} MiB"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+        if let Some(src_mib) = source_vram_mib
+            && target_mib != src_mib
+        {
+            return Err(GpuMigrationError::HardwareMismatch {
+                reason: format!(
+                    "target GPU {idx} memory_mib mismatch: source {src_mib} MiB, target {target_mib} MiB"
+                ),
+            });
+        }
+        if let Some(class) = &target.target_gpu_class
+            && target_mib != class.memory_mib
+        {
+            return Err(GpuMigrationError::HardwareMismatch {
+                reason: format!(
+                    "target GPU {idx} memory_mib disagrees with target GpuClass: gpu {target_mib} MiB, class {} MiB",
+                    class.memory_mib
                 ),
             });
         }
@@ -350,9 +421,9 @@ pub fn plan_gpu_migration_target(
 /// A validated, 4 KiB page-aligned driver-pinned guest virtual address range.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PinnedMigrationRange {
-    pub space_id: u64,
-    pub guest_start: u64,
-    pub len_bytes: u64,
+    space_id: u64,
+    guest_start: u64,
+    len_bytes: u64,
 }
 
 impl PinnedMigrationRange {
@@ -383,6 +454,21 @@ impl PinnedMigrationRange {
             guest_start,
             len_bytes,
         })
+    }
+
+    /// Guest address space identifier owning this pinned range.
+    pub const fn space_id(&self) -> u64 {
+        self.space_id
+    }
+
+    /// Inclusive start guest virtual address (4 KiB page-aligned).
+    pub const fn guest_start(&self) -> u64 {
+        self.guest_start
+    }
+
+    /// Length of the pinned range in bytes (non-zero, 4 KiB page-aligned).
+    pub const fn len_bytes(&self) -> u64 {
+        self.len_bytes
     }
 
     /// Exclusive end guest virtual address (`guest_start + len_bytes`).
@@ -476,9 +562,9 @@ fn validate_canonical_pinned_ranges(
                     validated.space_id, p.space_id
                 )));
             }
-            if validated.space_id == p.space_id && validated.guest_start < p.end_exclusive() {
+            if validated.space_id == p.space_id && validated.guest_start <= p.end_exclusive() {
                 return Err(GpuMigrationError::PinnedRangeInvalid(format!(
-                    "pinned ranges unsorted or overlapping in space {}: [0x{:x}, 0x{:x}) after [0x{:x}, 0x{:x})",
+                    "pinned ranges unsorted, overlapping, or uncoalesced in space {}: [0x{:x}, 0x{:x}) after [0x{:x}, 0x{:x})",
                     validated.space_id,
                     validated.guest_start,
                     validated.end_exclusive(),
@@ -502,6 +588,8 @@ pub struct GpuMigrationPayload {
     pub move_id: u64,
     pub placement_epoch: u64,
     pub source_worker_id: u64,
+    /// Per-GPU VRAM capacity of the source GPU(s), in MiB (must be non-zero).
+    pub source_vram_mib: u32,
     pub pinned_ranges: Vec<PinnedMigrationRange>,
     pub snapshot_image: GpuSnapshotImage,
 }
@@ -514,6 +602,11 @@ impl GpuMigrationPayload {
         }
         if self.source_worker_id == 0 {
             return Err(GpuMigrationError::InvalidSourceWorkerId);
+        }
+        if self.source_vram_mib == 0 {
+            return Err(GpuMigrationError::Codec(
+                "migration source_vram_mib must be non-zero".into(),
+            ));
         }
         validate_canonical_pinned_ranges(&self.pinned_ranges)?;
 
@@ -557,6 +650,7 @@ impl GpuMigrationPayload {
         out.extend_from_slice(&self.move_id.to_le_bytes());
         out.extend_from_slice(&self.placement_epoch.to_le_bytes());
         out.extend_from_slice(&self.source_worker_id.to_le_bytes());
+        out.extend_from_slice(&self.source_vram_mib.to_le_bytes());
         out.extend_from_slice(&pinned_count_u32.to_le_bytes());
         for r in &self.pinned_ranges {
             out.extend_from_slice(&r.space_id.to_le_bytes());
@@ -605,6 +699,12 @@ impl GpuMigrationPayload {
         if source_worker_id == 0 {
             return Err(GpuMigrationError::InvalidSourceWorkerId);
         }
+        let source_vram_mib = r.read_u32()?;
+        if source_vram_mib == 0 {
+            return Err(GpuMigrationError::Codec(
+                "migration source_vram_mib must be non-zero".into(),
+            ));
+        }
 
         let pinned_count = r.read_u32()? as usize;
         if pinned_count > MAX_PINNED_MIGRATION_RANGES {
@@ -635,9 +735,9 @@ impl GpuMigrationPayload {
                         range.space_id, p.space_id
                     )));
                 }
-                if range.space_id == p.space_id && range.guest_start < p.end_exclusive() {
+                if range.space_id == p.space_id && range.guest_start <= p.end_exclusive() {
                     return Err(GpuMigrationError::PinnedRangeInvalid(format!(
-                        "pinned ranges unsorted or overlapping in space {}: [0x{:x}, 0x{:x}) after [0x{:x}, 0x{:x})",
+                        "pinned ranges unsorted, overlapping, or uncoalesced in space {}: [0x{:x}, 0x{:x}) after [0x{:x}, 0x{:x})",
                         range.space_id,
                         range.guest_start,
                         range.end_exclusive(),
@@ -672,6 +772,7 @@ impl GpuMigrationPayload {
             move_id,
             placement_epoch,
             source_worker_id,
+            source_vram_mib,
             pinned_ranges,
             snapshot_image,
         })
@@ -829,11 +930,8 @@ impl GpuMigrationSource {
 
         check_migration_eligibility(proxy)?;
         let hardware = GpuHardwareSpec::from_assigned(proxy.assigned_gpus())?;
-        let source_vram_mib = proxy
-            .assigned_gpus()
-            .first()
-            .map(|g| gpu_class_for_assigned(g).memory_mib);
-        let remapping = plan_gpu_migration_target(&hardware, source_vram_mib, target)?;
+        let source_vram_mib = source_vram_mib_for_assigned(proxy.assigned_gpus())?;
+        let remapping = plan_gpu_migration_target(&hardware, Some(source_vram_mib), target)?;
         let initial_pinned_ranges = export_pinned_migration_ranges(pinned)?;
         let tracked_vram_bytes = proxy.tracked_gpu_bytes();
 
@@ -859,6 +957,34 @@ impl GpuMigrationSource {
         driver: &mut dyn CudaCheckpointDriver,
         custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
     ) -> Result<GpuMigrationPayload, GpuMigrationError> {
+        self.checkpoint_and_freeze_with_exporter(
+            proxy,
+            pinned,
+            backing,
+            process_ctrl,
+            driver,
+            custom_sink,
+            true,
+            export_pinned_migration_ranges,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checkpoint_and_freeze_with_exporter<'s, B, F>(
+        &mut self,
+        proxy: &NvidiaProxy<B>,
+        pinned: &PinnedExtentTracker,
+        backing: &dyn ExtentMemoryOps,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        driver: &mut dyn CudaCheckpointDriver,
+        mut custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
+        pre_validate_pinned: bool,
+        export_pinned: F,
+    ) -> Result<GpuMigrationPayload, GpuMigrationError>
+    where
+        B: BrokerTransport,
+        F: FnOnce(&PinnedExtentTracker) -> Result<Vec<PinnedMigrationRange>, GpuMigrationError>,
+    {
         if self.phase == GpuMigrationPhase::Fenced {
             return Err(GpuMigrationError::Fenced);
         }
@@ -874,13 +1000,19 @@ impl GpuMigrationSource {
             return Err(GpuMigrationError::Fenced);
         }
 
+        let source_vram_mib = source_vram_mib_for_assigned(proxy.assigned_gpus())?;
+        if pre_validate_pinned {
+            // Pre-validate pinned ranges before acquiring any CUDA lock or pausing the sandbox.
+            let _ = export_pinned_migration_ranges(pinned)?;
+        }
+
         let image = match self.orchestrator.take_snapshot(
             proxy,
             pinned,
             backing,
             process_ctrl,
             driver,
-            custom_sink,
+            custom_sink.as_deref_mut(),
         ) {
             Ok(img) => img,
             Err(SnapshotError::Fenced) => {
@@ -891,7 +1023,33 @@ impl GpuMigrationSource {
             Err(err) => return Err(GpuMigrationError::from(err)),
         };
 
-        let pinned_ranges = export_pinned_migration_ranges(pinned)?;
+        let pinned_ranges = match export_pinned(pinned) {
+            Ok(ranges) => ranges,
+            Err(export_err) => {
+                // Roll back the frozen sandbox immediately so `Prepared` is never
+                // left frozen with an armed gate or leaked headroom.
+                match self.orchestrator.resume_source(
+                    &image,
+                    proxy,
+                    process_ctrl,
+                    driver,
+                    custom_sink.as_deref(),
+                ) {
+                    Ok(_) => return Err(export_err),
+                    Err(SnapshotError::Fenced) => {
+                        self.phase = GpuMigrationPhase::Fenced;
+                        self.frozen_image = None;
+                        return Err(GpuMigrationError::Fenced);
+                    }
+                    Err(_) => {
+                        self.frozen_image = Some(image);
+                        self.phase = GpuMigrationPhase::FrozenCheckpointed;
+                        return Err(export_err);
+                    }
+                }
+            }
+        };
+
         self.frozen_image = Some(image.clone());
         self.phase = GpuMigrationPhase::FrozenCheckpointed;
 
@@ -899,6 +1057,7 @@ impl GpuMigrationSource {
             move_id: self.move_id,
             placement_epoch: self.placement_epoch,
             source_worker_id: self.source_worker_id,
+            source_vram_mib,
             pinned_ranges,
             snapshot_image: image,
         })
@@ -1032,6 +1191,7 @@ pub struct GpuMigrationTarget {
     phase: GpuTargetPhase,
     verified_payload: Option<GpuMigrationPayload>,
     verified_remapping: Option<DeviceRemapping>,
+    verified_target: Option<GpuTargetCapabilities>,
 }
 
 impl GpuMigrationTarget {
@@ -1051,6 +1211,7 @@ impl GpuMigrationTarget {
             phase: GpuTargetPhase::Idle,
             verified_payload: None,
             verified_remapping: None,
+            verified_target: None,
         })
     }
 
@@ -1095,9 +1256,14 @@ impl GpuMigrationTarget {
             });
         }
 
-        let remapping = plan_gpu_migration_target(&payload.snapshot_image.hardware, None, target)?;
+        let remapping = plan_gpu_migration_target(
+            &payload.snapshot_image.hardware,
+            Some(payload.source_vram_mib),
+            target,
+        )?;
         self.verified_payload = Some(payload);
         self.verified_remapping = Some(remapping.clone());
+        self.verified_target = Some(target.clone());
         self.phase = GpuTargetPhase::Verified;
         Ok(remapping)
     }
@@ -1118,13 +1284,64 @@ impl GpuMigrationTarget {
             });
         }
 
+        if target_proxy
+            .passthrough()
+            .in_flight_tracker()
+            .is_lease_fenced()
+        {
+            self.phase = GpuTargetPhase::Aborted;
+            self.verified_payload = None;
+            self.verified_remapping = None;
+            self.verified_target = None;
+            return Err(GpuMigrationError::Fenced);
+        }
+
         let Some(payload) = self.verified_payload.take() else {
             self.phase = GpuTargetPhase::Aborted;
+            self.verified_remapping = None;
+            self.verified_target = None;
             return Err(GpuMigrationError::Snapshot(
                 "missing verified payload during target restore".into(),
             ));
         };
-        self.verified_remapping = None;
+        let Some(expected_remapping) = self.verified_remapping.take() else {
+            self.phase = GpuTargetPhase::Aborted;
+            self.verified_target = None;
+            return Err(GpuMigrationError::Snapshot(
+                "missing verified device remapping during target restore".into(),
+            ));
+        };
+        let Some(expected_target) = self.verified_target.take() else {
+            self.phase = GpuTargetPhase::Aborted;
+            return Err(GpuMigrationError::Snapshot(
+                "missing verified target capabilities during target restore".into(),
+            ));
+        };
+
+        let proxy_caps = GpuTargetCapabilities {
+            target_supports_gpu: true,
+            target_gpus: target_proxy.assigned_gpus().to_vec(),
+            target_gpu_class: expected_target.target_gpu_class.clone(),
+        };
+        let actual_remapping = match plan_gpu_migration_target(
+            &payload.snapshot_image.hardware,
+            Some(payload.source_vram_mib),
+            &proxy_caps,
+        ) {
+            Ok(remapping) => remapping,
+            Err(err) => {
+                self.phase = GpuTargetPhase::Aborted;
+                return Err(err);
+            }
+        };
+        if target_proxy.assigned_gpus() != expected_target.target_gpus.as_slice()
+            || actual_remapping != expected_remapping
+        {
+            self.phase = GpuTargetPhase::Aborted;
+            return Err(GpuMigrationError::HardwareMismatch {
+                reason: "target proxy assigned GPUs diverged from verified migration target capabilities".into(),
+            });
+        }
 
         match self.orchestrator.restore_from_snapshot(
             &payload.snapshot_image,
@@ -1157,6 +1374,7 @@ impl GpuMigrationTarget {
                 self.phase = GpuTargetPhase::Aborted;
                 self.verified_payload = None;
                 self.verified_remapping = None;
+                self.verified_target = None;
                 Ok(())
             }
             GpuTargetPhase::Restored | GpuTargetPhase::Aborted => {
@@ -1166,5 +1384,207 @@ impl GpuMigrationTarget {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nvidia::{GateState, GpuUuid, HostGpuConfig, MockNvidiaBroker};
+    use crate::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
+    use crate::passthrough::CapabilityMask;
+    use crate::pinned::InMemoryExtentBacking;
+    use crate::snapshot::{
+        DeviceMappingFault, MockCudaCheckpointDriver, MockCudaProcessState,
+        MockSandboxProcessControl, SnapshotConfig, TaskInfo,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn test_gpu(minor: u32, uuid_byte: u8) -> HostGpuConfig {
+        HostGpuConfig {
+            host_minor: minor,
+            host_gpu_id: 0x100 + minor,
+            pci_domain: 0,
+            pci_bus: 0x40 + minor as u8,
+            pci_slot: 0,
+            pci_function: 0,
+            pci_vendor_id: 0x10DE,
+            pci_device_id: 0x2330,
+            model_name: "NVIDIA H100 80GB HBM3".into(),
+            driver_version: "580.65.06".into(),
+            uuid: GpuUuid([uuid_byte; 16]),
+            total_vram_bytes: 80 * 1024 * MIB,
+            mig_slice: None,
+            guest_uuid: None,
+            guest_pci: None,
+        }
+    }
+
+    fn setup_prepared_source() -> (
+        GpuMigrationSource,
+        NvidiaProxy<MockNvidiaBroker>,
+        InMemoryExtentBacking,
+        PinnedExtentTracker,
+        MockSandboxProcessControl,
+        MockCudaCheckpointDriver,
+    ) {
+        let src_gpu = test_gpu(0, 0x11);
+        let src_uuid = src_gpu.uuid;
+        let src_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![src_gpu.clone()]),
+            vec![src_gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = src_proxy.open_ctl(0).unwrap();
+        let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+        src_proxy.with_object_tree_mut(|tree| {
+            let c = RmClientHandle(0xC100);
+            let root = RmObjectHandle(0xC100);
+            tree.create_client(c).unwrap();
+            let dev = RmObjectHandle(0xC101);
+            tree.alloc_object(
+                c,
+                root,
+                dev,
+                RmObjectKind::Device {
+                    virtual_gpu_index: 0,
+                },
+            )
+            .unwrap();
+            tree.alloc_object(c, dev, RmObjectHandle(0xC102), RmObjectKind::ComputeContext)
+                .unwrap();
+            tree.alloc_object(
+                c,
+                dev,
+                RmObjectHandle(0xC103),
+                RmObjectKind::DeviceMemory { bytes: MIB },
+            )
+            .unwrap();
+        });
+
+        let backing = InMemoryExtentBacking::new();
+        let pinned = PinnedExtentTracker::new();
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+        ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+        });
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        driver.register_process(100, src_uuid, vec![0x42; MIB as usize], Some(102));
+
+        let dst_gpu = test_gpu(2, 0x88);
+        let dst_proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![dst_gpu.clone()]),
+            vec![dst_gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let target_caps = GpuTargetCapabilities {
+            target_supports_gpu: true,
+            target_gpus: dst_proxy.assigned_gpus().to_vec(),
+            target_gpu_class: Some(gpu_class_for_assigned(&dst_proxy.assigned_gpus()[0])),
+        };
+
+        let mut source = GpuMigrationSource::new(
+            901,
+            1,
+            10,
+            GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+        )
+        .unwrap();
+        source.prepare(&src_proxy, &pinned, &target_caps).unwrap();
+        (source, src_proxy, backing, pinned, ctrl, driver)
+    }
+
+    #[test]
+    fn post_snapshot_export_error_rolls_back_frozen_source_cleanly() {
+        let (mut source, proxy, backing, pinned, mut ctrl, mut driver) = setup_prepared_source();
+
+        let err = source
+            .checkpoint_and_freeze_with_exporter(
+                &proxy,
+                &pinned,
+                &backing,
+                &mut ctrl,
+                &mut driver,
+                None,
+                false,
+                |_| {
+                    Err(GpuMigrationError::PinnedRangeInvalid(
+                        "injected post-snapshot pinned export failure".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, GpuMigrationError::PinnedRangeInvalid(_)));
+        // take_snapshot did lock/checkpoint, then immediate rollback unfroze the sandbox!
+        assert_eq!(driver.lock_call_count, 1);
+        assert_eq!(source.phase(), GpuMigrationPhase::Prepared);
+        assert!(source.frozen_image.is_none());
+        assert!(!ctrl.is_world_stopped());
+        assert_eq!(proxy.gate().state(), GateState::Open);
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(
+            driver.process_state(100),
+            Some(MockCudaProcessState::Running)
+        );
+        assert_eq!(
+            source
+                .abort_and_resume_source(&proxy, &mut ctrl, &mut driver, None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
+    }
+
+    #[test]
+    fn post_snapshot_export_error_with_failed_rollback_preserves_frozen_state_for_recovery() {
+        let (mut source, proxy, backing, pinned, mut ctrl, mut driver) = setup_prepared_source();
+        // Force the automatic rollback's restore_process call to fail once with a restore-thread fault.
+        driver.inject_fault_during_restore = Some(DeviceMappingFault {
+            tgid: 100,
+            tid: 102,
+            fault_addr: 0x1000,
+        });
+
+        let err = source
+            .checkpoint_and_freeze_with_exporter(
+                &proxy,
+                &pinned,
+                &backing,
+                &mut ctrl,
+                &mut driver,
+                None,
+                false,
+                |_| {
+                    Err(GpuMigrationError::PinnedRangeInvalid(
+                        "injected post-snapshot pinned export failure".into(),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, GpuMigrationError::PinnedRangeInvalid(_)));
+        // Because automatic rollback failed, state must stay FrozenCheckpointed with
+        // cached image so caller can retry abort_and_resume_source instead of wedging!
+        assert_eq!(source.phase(), GpuMigrationPhase::FrozenCheckpointed);
+        assert!(source.frozen_image.is_some());
+
+        // Clear fault latch on ctrl and recover via abort_and_resume_source.
+        let _ = ctrl.drain_device_mapping_faults();
+        let report = source
+            .abort_and_resume_source(&proxy, &mut ctrl, &mut driver, None)
+            .unwrap()
+            .expect("retry abort_and_resume_source should resume the frozen image");
+        assert_eq!(report.restored_tgids, vec![100]);
+        assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
+        assert!(!ctrl.is_world_stopped());
+        assert_eq!(proxy.gate().state(), GateState::Open);
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(
+            driver.process_state(100),
+            Some(MockCudaProcessState::Running)
+        );
     }
 }

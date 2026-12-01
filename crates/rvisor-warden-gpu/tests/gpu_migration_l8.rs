@@ -1211,6 +1211,10 @@ fn pinned_range_export_sorts_coalesces_sums_and_roundtrips_on_wire() {
             PinnedMigrationRange::new(2, 0x5000_0000, 8192).unwrap(),
         ]
     );
+    assert_eq!(exported[0].space_id(), 1);
+    assert_eq!(exported[0].guest_start(), 0x1000_0000);
+    assert_eq!(exported[0].len_bytes(), 12288);
+    assert_eq!(exported[0].end_exclusive(), 0x1000_3000);
     assert_eq!(total_pinned_migration_bytes(&exported).unwrap(), 24576);
 
     // Also verify overlapping coalescing directly via coalesce_pinned_migration_ranges.
@@ -1246,6 +1250,7 @@ fn pinned_range_export_sorts_coalesces_sums_and_roundtrips_on_wire() {
         move_id: 55,
         placement_epoch: 4,
         source_worker_id: 9,
+        source_vram_mib: 80 * 1024,
         pinned_ranges: exported.clone(),
         snapshot_image: image,
     };
@@ -1291,6 +1296,7 @@ fn sample_valid_payload_bytes() -> (GpuMigrationPayload, Vec<u8>) {
         move_id: 100,
         placement_epoch: 2,
         source_worker_id: 7,
+        source_vram_mib: 80 * 1024,
         pinned_ranges: vec![
             PinnedMigrationRange::new(1, 0x1000, MIGRATION_PAGE_SIZE).unwrap(),
             PinnedMigrationRange::new(1, 0x3000, MIGRATION_PAGE_SIZE).unwrap(),
@@ -1361,6 +1367,20 @@ fn wire_codec_rejects_all_tampered_and_malformed_frames() {
         Err(GpuMigrationError::InvalidSourceWorkerId)
     );
 
+    // 7e-2. Zero source_vram_mib (on decode and encode)
+    let mut zero_vram = valid_bytes.clone();
+    zero_vram[32..36].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        GpuMigrationPayload::decode(&zero_vram),
+        Err(GpuMigrationError::Codec(_))
+    ));
+    let mut bad_vram_struct = valid_payload.clone();
+    bad_vram_struct.source_vram_mib = 0;
+    assert!(matches!(
+        bad_vram_struct.encode(),
+        Err(GpuMigrationError::Codec(_))
+    ));
+
     // 7f. Truncated bytes (header, pinned table, and snapshot body)
     assert!(matches!(
         GpuMigrationPayload::decode(&valid_bytes[..10]),
@@ -1379,12 +1399,12 @@ fn wire_codec_rejects_all_tampered_and_malformed_frames() {
         Err(GpuMigrationError::Codec(_))
     ));
 
-    // 7h. Unsorted pinned ranges (swap the two 24-byte pinned range records at offset 36)
+    // 7h. Unsorted pinned ranges (swap the two 24-byte pinned range records at offset 40)
     let mut unsorted = valid_bytes.clone();
-    let rec0 = valid_bytes[36..60].to_vec();
-    let rec1 = valid_bytes[60..84].to_vec();
-    unsorted[36..60].copy_from_slice(&rec1);
-    unsorted[60..84].copy_from_slice(&rec0);
+    let rec0 = valid_bytes[40..64].to_vec();
+    let rec1 = valid_bytes[64..88].to_vec();
+    unsorted[40..64].copy_from_slice(&rec1);
+    unsorted[64..88].copy_from_slice(&rec0);
     assert!(matches!(
         GpuMigrationPayload::decode(&unsorted),
         Err(GpuMigrationError::PinnedRangeInvalid(_))
@@ -1392,32 +1412,49 @@ fn wire_codec_rejects_all_tampered_and_malformed_frames() {
 
     // 7i. Overlapping pinned ranges (make record 0 length = 0x3000 so it overlaps 0x3000)
     let mut overlapping = valid_bytes.clone();
-    overlapping[52..60].copy_from_slice(&0x3000u64.to_le_bytes());
+    overlapping[56..64].copy_from_slice(&0x3000u64.to_le_bytes());
     assert!(matches!(
         GpuMigrationPayload::decode(&overlapping),
         Err(GpuMigrationError::PinnedRangeInvalid(_))
     ));
 
+    // 7i-2. Adjacent uncoalesced pinned ranges ([0x1000, 0x2000) + [0x2000, 0x3000)) rejected on decode & encode
+    let mut adjacent = valid_bytes.clone();
+    adjacent[56..64].copy_from_slice(&0x2000u64.to_le_bytes()); // rec0 = [0x1000, 0x3000), rec1 = [0x3000, 0x4000)
+    assert!(matches!(
+        GpuMigrationPayload::decode(&adjacent),
+        Err(GpuMigrationError::PinnedRangeInvalid(_))
+    ));
+    let mut uncoalesced_struct = valid_payload.clone();
+    uncoalesced_struct.pinned_ranges = vec![
+        PinnedMigrationRange::new(1, 0x1000, MIGRATION_PAGE_SIZE).unwrap(),
+        PinnedMigrationRange::new(1, 0x2000, MIGRATION_PAGE_SIZE).unwrap(),
+    ];
+    assert!(matches!(
+        uncoalesced_struct.encode(),
+        Err(GpuMigrationError::PinnedRangeInvalid(_))
+    ));
+
     // 7j. Unaligned pinned range start (0x1001)
     let mut unaligned = valid_bytes.clone();
-    unaligned[44..52].copy_from_slice(&0x1001u64.to_le_bytes());
+    unaligned[48..56].copy_from_slice(&0x1001u64.to_le_bytes());
     assert!(matches!(
         GpuMigrationPayload::decode(&unaligned),
         Err(GpuMigrationError::PinnedRangeInvalid(_))
     ));
 
-    // 7k. Pinned count exceeding MAX_PINNED_MIGRATION_RANGES
+    // 7k. Pinned count exceeding MAX_PINNED_MIGRATION_RANGES (offset 36..40)
     let mut too_many_pins = valid_bytes.clone();
-    too_many_pins[32..36]
+    too_many_pins[36..40]
         .copy_from_slice(&((MAX_PINNED_MIGRATION_RANGES as u32) + 1).to_le_bytes());
     assert!(matches!(
         GpuMigrationPayload::decode(&too_many_pins),
         Err(GpuMigrationError::PinnedRangeInvalid(_))
     ));
 
-    // 7l. Oversized snapshot_len (at offset 36 + 2 * 24 = 84)
+    // 7l. Oversized snapshot_len (at offset 40 + 2 * 24 = 88)
     let mut oversized_snap = valid_bytes.clone();
-    oversized_snap[84..88].copy_from_slice(&u32::MAX.to_le_bytes());
+    oversized_snap[88..92].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         GpuMigrationPayload::decode(&oversized_snap),
         Err(GpuMigrationError::Codec(_))
@@ -1469,4 +1506,451 @@ fn wire_codec_rejects_all_tampered_and_malformed_frames() {
         .err(),
         Some(GpuMigrationError::InvalidMoveId)
     );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Review Regression Tests: VRAM Verification, Target Proxy Binding & Fence,
+//    and Non-Wedged Pinned-Range Export Failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn target_vram_mismatch_rejected_by_planner_and_verify_payload() {
+    let src_gpu = h100_gpu(0, 0x100, 0x11);
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC100, 0, MIB);
+
+    let src_hw = GpuHardwareSpec::from_assigned(src_proxy.assigned_gpus()).unwrap();
+    let src_mib = gpu_class_for_assigned(&src_proxy.assigned_gpus()[0]).memory_mib;
+
+    // Smaller-VRAM (40 GiB) H100 target card with identical PCI IDs, model, and driver.
+    let mut half_vram_gpu = h100_gpu(2, 0x300, 0x99);
+    half_vram_gpu.total_vram_bytes = 40 * 1024 * MIB;
+    let half_vram_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![half_vram_gpu.clone()]),
+        vec![half_vram_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let half_assigned = half_vram_proxy.assigned_gpus()[0].clone();
+
+    // 8a. Planner rejects smaller target GPU VRAM even when target_gpu_class is None.
+    assert!(matches!(
+        plan_gpu_migration_target(
+            &src_hw,
+            Some(src_mib),
+            &GpuTargetCapabilities {
+                target_supports_gpu: true,
+                target_gpus: vec![half_assigned.clone()],
+                target_gpu_class: None,
+            }
+        ),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+
+    // 8b. Planner rejects target GPU whose VRAM disagrees with target_gpu_class.memory_mib
+    //     even when source_vram_mib is None.
+    let full_class = gpu_class_for_assigned(&src_proxy.assigned_gpus()[0]);
+    assert!(matches!(
+        plan_gpu_migration_target(
+            &src_hw,
+            None,
+            &GpuTargetCapabilities {
+                target_supports_gpu: true,
+                target_gpus: vec![half_assigned.clone()],
+                target_gpu_class: Some(full_class.clone()),
+            }
+        ),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+
+    // 8c. End-to-end target verify_payload enforces payload.source_vram_mib against
+    //     both target_gpus (with target_gpu_class = None) and target_gpu_class.
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut src_ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(100, GpuUuid([0x11; 16]), vec![0x77; MIB as usize], None);
+
+    let full_dst_gpu = h100_gpu(3, 0x400, 0x88);
+    let full_dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![full_dst_gpu.clone()]),
+        vec![full_dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let full_target_caps = make_target_caps(full_dst_proxy.assigned_gpus(), true);
+
+    let mut source = GpuMigrationSource::new(
+        601,
+        1,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source
+        .prepare(&src_proxy, &pinned, &full_target_caps)
+        .unwrap();
+    let payload = source
+        .checkpoint_and_freeze(
+            &src_proxy,
+            &pinned,
+            &backing,
+            &mut src_ctrl,
+            &mut src_driver,
+            None,
+        )
+        .unwrap();
+    assert_eq!(payload.source_vram_mib, src_mib);
+    let wire = payload.encode().unwrap();
+
+    // Target with half-VRAM GPU and target_gpu_class: None -> refused.
+    let mut target_no_class = GpuMigrationTarget::new(
+        601,
+        1,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    assert!(matches!(
+        target_no_class.verify_payload(
+            &wire,
+            &GpuTargetCapabilities {
+                target_supports_gpu: true,
+                target_gpus: vec![half_assigned],
+                target_gpu_class: None,
+            }
+        ),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+    assert_eq!(target_no_class.phase(), GpuTargetPhase::Idle);
+
+    // Target with full-VRAM GPU but half-VRAM GpuClass -> refused.
+    let mut target_bad_class = GpuMigrationTarget::new(
+        601,
+        1,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    assert!(matches!(
+        target_bad_class.verify_payload(
+            &wire,
+            &GpuTargetCapabilities {
+                target_supports_gpu: true,
+                target_gpus: full_dst_proxy.assigned_gpus().to_vec(),
+                target_gpu_class: Some(GpuClass {
+                    memory_mib: src_mib / 2,
+                    ..full_class
+                }),
+            }
+        ),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+    assert_eq!(target_bad_class.phase(), GpuTargetPhase::Idle);
+}
+
+#[test]
+fn restore_and_activate_rejects_divergent_proxy_aliased_host_uuid_and_fenced_proxy() {
+    let vram_size = MIB;
+    let base_limit = 8 * MIB;
+    let base_usage = 2 * MIB;
+
+    // Prepare a 1-GPU migration payload.
+    let src_gpu = h100_gpu(0, 0x100, 0x11);
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC100, 0, vram_size);
+
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut src_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(
+        100,
+        GpuUuid([0x11; 16]),
+        vec![0x55; vram_size as usize],
+        None,
+    );
+
+    let verified_dst_gpu = h100_gpu(2, 0x300, 0x88);
+    let verified_dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![verified_dst_gpu.clone()]),
+        vec![verified_dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let verified_caps = make_target_caps(verified_dst_proxy.assigned_gpus(), true);
+
+    let mut source = GpuMigrationSource::new(
+        701,
+        2,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source.prepare(&src_proxy, &pinned, &verified_caps).unwrap();
+    let wire = source
+        .checkpoint_and_freeze(
+            &src_proxy,
+            &pinned,
+            &backing,
+            &mut src_ctrl,
+            &mut src_driver,
+            None,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+    // Case A: Divergent target_proxy (different GPU UUID than what verify_payload checked).
+    let wrong_dst_gpu = h100_gpu(4, 0x500, 0x99);
+    let wrong_dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![wrong_dst_gpu.clone()]),
+        vec![wrong_dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let mut target = GpuMigrationTarget::new(
+        701,
+        2,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    target.verify_payload(&wire, &verified_caps).unwrap();
+    let mut dst_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    let mut dst_driver = MockCudaCheckpointDriver::new(true);
+    assert!(matches!(
+        target.restore_and_activate(&wrong_dst_proxy, &mut dst_ctrl, &mut dst_driver, None),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+    assert_eq!(target.phase(), GpuTargetPhase::Aborted);
+    assert_eq!(dst_driver.process_state(100), None);
+
+    // Case B: Lease-fenced target_proxy -> rejected immediately with Fenced.
+    let fenced_dst_gpu = h100_gpu(2, 0x300, 0x88);
+    let fenced_dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![fenced_dst_gpu.clone()]),
+        vec![fenced_dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    fenced_dst_proxy.trigger_lease_fence();
+    let mut target_fenced = GpuMigrationTarget::new(
+        701,
+        2,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    target_fenced.verify_payload(&wire, &verified_caps).unwrap();
+    let mut dst_ctrl2 = MockSandboxProcessControl::new(base_limit, base_usage);
+    let mut dst_driver2 = MockCudaCheckpointDriver::new(true);
+    assert_eq!(
+        target_fenced.restore_and_activate(
+            &fenced_dst_proxy,
+            &mut dst_ctrl2,
+            &mut dst_driver2,
+            None
+        ),
+        Err(GpuMigrationError::Fenced)
+    );
+    assert_eq!(target_fenced.phase(), GpuTargetPhase::Aborted);
+    assert_eq!(dst_driver2.process_state(100), None);
+
+    // Case C: 2-GPU restore onto a target_proxy with aliased physical host_uuids
+    //         (distinct guest_uuids, same host_uuid) -> rejected with HardwareMismatch.
+    let src2_gpu0 = h100_gpu(0, 0x100, 0x21);
+    let src2_gpu1 = h100_gpu(1, 0x101, 0x22);
+    let src2_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src2_gpu0.clone(), src2_gpu1.clone()]),
+        vec![src2_gpu0, src2_gpu1],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl2 = src2_proxy.open_ctl(0).unwrap();
+    let g2_0 = src2_proxy.open_gpu(0, 0).unwrap();
+    let g2_1 = src2_proxy.open_gpu(0, 1).unwrap();
+    seed_checkpointable_vram(&src2_proxy, 0xC100, 0, vram_size);
+    seed_checkpointable_vram(&src2_proxy, 0xC200, 1, vram_size);
+
+    let mut src2_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    src2_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl2.guest_fd, g2_0.guest_fd, g2_1.guest_fd],
+    });
+    let mut src2_driver = MockCudaCheckpointDriver::new(true);
+    src2_driver.register_process(
+        100,
+        GpuUuid([0x21; 16]),
+        vec![0x66; vram_size as usize],
+        None,
+    );
+
+    let valid_dst2_gpu0 = h100_gpu(2, 0x300, 0xA1);
+    let valid_dst2_gpu1 = h100_gpu(3, 0x301, 0xA2);
+    let valid_dst2_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![valid_dst2_gpu0.clone(), valid_dst2_gpu1.clone()]),
+        vec![valid_dst2_gpu0, valid_dst2_gpu1],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let valid_dst2_caps = make_target_caps(valid_dst2_proxy.assigned_gpus(), true);
+
+    let mut source2 = GpuMigrationSource::new(
+        702,
+        1,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source2
+        .prepare(&src2_proxy, &pinned, &valid_dst2_caps)
+        .unwrap();
+    let wire2 = source2
+        .checkpoint_and_freeze(
+            &src2_proxy,
+            &pinned,
+            &backing,
+            &mut src2_ctrl,
+            &mut src2_driver,
+            None,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+    let mut aliased_gpu0 = h100_gpu(2, 0x300, 0xA1);
+    aliased_gpu0.guest_uuid = Some(GpuUuid([0xA1; 16]));
+    let mut aliased_gpu1 = h100_gpu(3, 0x301, 0xA1); // same host_uuid as aliased_gpu0!
+    aliased_gpu1.guest_uuid = Some(GpuUuid([0xA2; 16])); // matches verified visible_uuid!
+    let aliased_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![aliased_gpu0.clone(), aliased_gpu1.clone()]),
+        vec![aliased_gpu0, aliased_gpu1],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+
+    let mut target2 = GpuMigrationTarget::new(
+        702,
+        1,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    target2.verify_payload(&wire2, &valid_dst2_caps).unwrap();
+    let mut dst2_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    let mut dst2_driver = MockCudaCheckpointDriver::new(true);
+    assert!(matches!(
+        target2.restore_and_activate(&aliased_proxy, &mut dst2_ctrl, &mut dst2_driver, None),
+        Err(GpuMigrationError::HardwareMismatch { .. })
+    ));
+    assert_eq!(target2.phase(), GpuTargetPhase::Aborted);
+    assert_eq!(dst2_driver.process_state(100), None);
+}
+
+#[test]
+fn pinned_range_cap_and_checkpoint_failure_leave_source_unwedged() {
+    // 8d. Coalescer enforces MAX_PINNED_MIGRATION_RANGES cleanly in O(N log N).
+    let oversized: Vec<PinnedMigrationRange> = (0..=(MAX_PINNED_MIGRATION_RANGES as u64))
+        .map(|i| {
+            PinnedMigrationRange::new(
+                1,
+                0x1000_0000 + i * (2 * MIGRATION_PAGE_SIZE),
+                MIGRATION_PAGE_SIZE,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        coalesce_pinned_migration_ranges(&oversized),
+        Err(GpuMigrationError::PinnedRangeInvalid(_))
+    ));
+
+    // 8e. Mid-checkpoint driver failure leaves source unwedged in Prepared (gate open,
+    //     zero headroom, world running) and allows clean abort_and_resume_source.
+    let vram_size = MIB;
+    let base_limit = 8 * MIB;
+    let base_usage = 2 * MIB;
+
+    let src_gpu = h100_gpu(0, 0x100, 0x11);
+    let src_uuid = src_gpu.uuid;
+    let src_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![src_gpu.clone()]),
+        vec![src_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let ctl = src_proxy.open_ctl(0).unwrap();
+    let gpu0 = src_proxy.open_gpu(0, 0).unwrap();
+    seed_checkpointable_vram(&src_proxy, 0xC100, 0, vram_size);
+
+    let backing = InMemoryExtentBacking::new();
+    let pinned = PinnedExtentTracker::new();
+    let mut src_ctrl = MockSandboxProcessControl::new(base_limit, base_usage);
+    src_ctrl.add_task(TaskInfo {
+        tid: 100,
+        tgid: 100,
+        is_leader: true,
+        open_device_fds: vec![ctl.guest_fd, gpu0.guest_fd],
+    });
+    let mut src_driver = MockCudaCheckpointDriver::new(true);
+    src_driver.register_process(100, src_uuid, vec![0x88; vram_size as usize], None);
+    src_driver.fail_lock_timeout_tgid = Some(100);
+
+    let dst_gpu = h100_gpu(2, 0x300, 0x88);
+    let dst_proxy = NvidiaProxy::new(
+        MockNvidiaBroker::new(vec![dst_gpu.clone()]),
+        vec![dst_gpu],
+        CapabilityMask::DEFAULT_COMPUTE,
+    );
+    let target_caps = make_target_caps(dst_proxy.assigned_gpus(), true);
+
+    let mut source = GpuMigrationSource::new(
+        801,
+        1,
+        10,
+        GpuSnapshotOrchestrator::new(SnapshotConfig::default()),
+    )
+    .unwrap();
+    source.prepare(&src_proxy, &pinned, &target_caps).unwrap();
+    assert_eq!(source.phase(), GpuMigrationPhase::Prepared);
+
+    let err = source
+        .checkpoint_and_freeze(
+            &src_proxy,
+            &pinned,
+            &backing,
+            &mut src_ctrl,
+            &mut src_driver,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, GpuMigrationError::Snapshot(_)));
+    assert_eq!(source.phase(), GpuMigrationPhase::Prepared);
+    assert!(!src_ctrl.is_world_stopped());
+    assert_eq!(src_proxy.gate().state(), GateState::Open);
+    assert_eq!(src_ctrl.memory_headroom_bytes(), 0);
+    assert_eq!(
+        src_driver.process_state(100),
+        Some(MockCudaProcessState::Running)
+    );
+    assert_eq!(
+        source
+            .abort_and_resume_source(&src_proxy, &mut src_ctrl, &mut src_driver, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(source.phase(), GpuMigrationPhase::Aborted);
 }
