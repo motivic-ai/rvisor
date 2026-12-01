@@ -25,7 +25,7 @@ Tiers:
   - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
   - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
                 (clean SKIP on HTTP 501 unless `--strict`).
-  - `data`:     Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
+  - `data`:     Binary `RVDT` v2 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
                 `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
                 (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
   - `compute`:  Issue #210 / #212 compute primitives (`Function` remote/spawn/map/bytes, `Workflow` +

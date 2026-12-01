@@ -443,7 +443,7 @@ impl FrozenCounter {
         self.estimated_bytes
     }
 
-    /// Encode this frozen counter into the canonical `RVDS` v2 counter body format.
+    /// Encode this frozen counter into the canonical `RVDS` v3 counter body format.
     pub fn encode(self, w: &mut BinWriter) {
         w.write_i64(self.global_value);
         w.write_u32(self.slots.len() as u32);

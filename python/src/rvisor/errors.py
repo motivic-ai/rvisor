@@ -51,7 +51,7 @@ class TimeoutError(RvisorError):
 
 
 class DataError(RvisorError):
-    """Error returned by the rvisor data service (`RVDT` v1 binary protocol)."""
+    """Error returned by the rvisor data service (`RVDT` v2 binary protocol)."""
 
     def __init__(
         self,

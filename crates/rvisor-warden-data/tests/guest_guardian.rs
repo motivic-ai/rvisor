@@ -190,7 +190,7 @@ impl ScopedEnv {
 fn encode_frame(opcode: Opcode, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode: opcode as u16,
         status: 0,
