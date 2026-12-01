@@ -1,6 +1,6 @@
 # Network Swath Roadmap
 
-Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-12-01 against `origin/main` at `3e67bf19` (**Phase 2 complete + Phase 3 Waves 6–7 merged** — 0 open network PRs); pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
+Crates owned: `rvisor-kernel-net`, `rvisor-worker-switch`, `rvisor-infra-edge` (all `#![forbid(unsafe_code)]` in crate roots, tests and benches). Updated on 2026-12-01 against `origin/main` at `3e67bf19` (**Phase 2 complete + Phase 3 Waves 6–7 merged**); sections 2, 3c, 5 and 6 were refreshed after the `#1362` scrum at `9781c6f9`; pull request numbers are the source for anything this file summarises, and `docs/swaths/network.md` is the handbook other swaths read.
 
 Every number below was measured on one shared x86-64 host (AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Ubuntu 24.04 under WSL2, Linux 6.18, nested KVM) unless a line says otherwise. The host is loaded by other swaths' builds, so absolute latencies move between runs; each `BENCHMARKS.md` section carries its own command, commit, raw output and spread.
 
@@ -36,7 +36,13 @@ No network-crate test is `#[ignore]`d. Proof for everything in this section: `ca
 
 ## 2. In flight
 
-Zero open network PRs remain as of 2026-12-01 against `origin/main` `3e67bf19` (all 26 Phase 2 network PRs plus `#1265`, Phase 3 Wave 6 `#1285`/`#1287`/`#1306`, and Phase 3 Wave 7 `#1309`/`#1321` are merged on `main`). Only this Wave 7 scoreboard & docs refresh PR (`net-phase3-wave7-docs`) is in flight.
+Checked on 2026-12-01 after the `#1362` scrum. The Wave 7 docs PR named here before merged as `#1332`. Open network work, all of it from section 3c:
+
+- `#1400` per-job policy bytes (`NetPolicySpec` v1) and destination port matching in the switch.
+- `#1404` held-request depth on the edge wake, and hold outcome counters.
+- Branch `network/worker-attach-policy` (no PR yet, stacked on `#1400`): `WorkerNet::attach` installs a job's policy bytes; golden vectors for SDK encoders.
+
+**Correction to section 1.** "Real-worker networking" there means `eth0`, same-worker peers and internet egress. On `main` the real worker's switch (`WorkerNet::start`, `crates/rvisor-worker/src/net.rs`) binds its tunnel socket to loopback and is given empty location and alias directories, and `rvisor local up` starts no edge. So on the real stack there is no sandbox-to-sandbox traffic across workers, no ingress from an edge to a sandbox port, and no private DNS. The switch, tunnel and edge code for these is tested in-process only. Tracked in `#1421`.
 
 ---
 
@@ -76,6 +82,28 @@ All 9 Phase 2 steps are complete and merged on `main`:
    - Phase 3 Waves 6–7 (`#1285`, `#1287`, `#1309`, `#1321`) lifted `--preset net-sockets` by `+58` subtests (`3,635 -> 3,693 / 4,323`, `85.4%`, **`98.3%` (`3,565 / 3,628`) of native**, `+890` ahead of `runsc`, `35.65s` wall time with `tcp_socket_test` `188/194` completing without timeout) and lifted the full 96-binary `--category net` suite to **`36/96` binaries passing (`+10`)** and **`6,003 / 11,373` subtests (`+207` passing, `-468` failures)**. Coordinate with `kernel` on the remaining 63 natively-passing cross-crate items recorded in `crates/rvisor-kernel-net/BENCHMARKS.md`: `CAP_NET_ADMIN`/`CAP_NET_RAW` plumbing for `SO_RCVBUFFORCE` (48 subtests; `runsc` fails identically) and `socket_capability_test` (2), pinned open-file description across concurrent `close` in `retry_fd_blocking` (4), `SIOCGSTAMP*` `ioctl_with_memory` dispatch in `rvisor-kernel-fs` (4), `getsockopt` size-probe copy-out (3), socket `fchmod` (1), and `CLONE_NEWPID` peer creds (2), plus native arm64 / KVM 3-column runs.
 3. **Production control-plane & fleet wiring follow-ons.**
    - Wire `Switch::{export_sandbox_state, import_sandbox_state}` into worker switch restart/live-move control paths and populate `egress_block_used` in exit records when control adds those hooks; wire autoscaler polling of `ServiceRouter::signals()` once `@app.server` pool records land; revisit sandbox-to-sandbox IPv4 if owner decides Open Decision 2.
+
+---
+
+## 3c. Post-checkpoint workstreams (`#1362`, `#1363`)
+
+The owner started these on 2026-12-01. They come before section 3b: conformance Wave 8 and the hardware runs wait. Each line says what is on `main`, what is open, and who owes the next step.
+
+1. **Per-job network policy.**
+   - Bytes: `NetPolicySpec` v1 (`RVNP`, at most 8192 bytes, ordered CIDR rules with protocol and destination port range, domain rules, one default action), compiled into the switch's `EgressPolicy`. Open as `#1400`.
+   - Carrier: section 3 (`net_policy`) of `ColdBootOptions` in `rvisor-blob` (`#1378`, merged as `#1390`). The API checks size, magic and version only; the worker refuses the rest at spawn.
+   - Worker: control authors the bounded options read on the supervisor thread; network authors `WorkerNet::attach(.., Option<&[u8]>)` (`#1374`).
+   - Rules agreed on `#1374` and `#1376`: a job with no policy keeps public egress with the platform and operator guards; bytes that cannot be read, decoded or installed refuse the spawn; a resumed job gets its original spec again; a clone inherits its source's policy unless it declares one.
+   - Proof still owed: two sandboxes with different policies through a real worker (`crates/rvisor-warden/tests/worker_net.rs`).
+2. **Cold Server at the edge.**
+   - The edge already held requests at zero replicas. `#1404` adds the held depth to the wake post (re-sent as the depth doubles) and counters for what happened to held requests.
+   - Agreed with control on `#1375`: a wake is idempotent demand; the edge will send `"wait": false`, accept `202`, and learn ready members from a long-poll on the directory version once control's handler has them; per-service `hold_timeout_ms` and `max_held` arrive on the `ReplicaPool` lookup target.
+3. **Cross-host dataplane on the real worker (`#1421`).** Network: `--net-tunnel-bind`, control-plane-backed location and alias lookups in the worker, an edge in the local stack. Control: a cluster tunnel key (today every join gets a fresh random key), the tunnel address in the join request (`[contract]`), and `GET /v1/internal/locations/<job_id>`. This gates the three proofs below.
+4. **Mesh.** Private IPv6 plus DNS names first (owner, `#1376`). The switch already separates sandboxes by `network_id`; the real worker sets it to the tenant. Owed: a tenant-scoped mesh id authorised at deploy, several memberships per sandbox, and the two-worker proof with the route taken (local switch or tunnel) recorded.
+5. **Job-scoped tunnel.** The API has single-job ingress routes, with no lifetime tied to the job and no token check at the edge for them. Proposal, not yet filed: a tunnel is a one-member pool behind `ServiceRouter`, removed at job exit.
+6. **Vivid virtio-net** on `NicPort`: joins after platform-x86's virtio transport passes a frame loopback test.
+
+**Format rule before the first release (`#1430`):** one current encoding per rvisor-owned format, both ends changed together, other versions rejected. `#1400` follows it for the switch upgrade wire (`RVSU` version 2 only) and the policy digest.
 
 ---
 
@@ -189,7 +217,11 @@ All 9 Phase 2 steps are complete and merged on `main`:
 13. **Bounded queues between stacks drop; never make `Switch` block on a full NIC ring:** One slow sandbox would stall every sender sharing the switch.
 14. **CI tests the merge of a branch with `main`:** Merge/rebase `origin/main` and push instead of re-running a stale merge.
 15. **Shared host:** Remove merged worktrees to keep disk space healthy, and commit/push at every natural boundary.
-16. **Running `rvisor-worker-switch --test egress_uplink` in-process under default `ulimit -n 1024`:** All 24 multi-switch tests running concurrently in one `cargo test` process can exhaust 1024 FDs (`EMFILE`); run with `-- --test-threads=4` or under `cargo nextest` (which isolates each test in its own process).
+16. **Running `rvisor-worker-switch --test egress_uplink` in-process under default `ulimit -n 1024`:** All 24 multi-switch tests running concurrently in one `cargo test` process can exhaust 1024 FDs (`EMFILE`); run with `-- --test-threads=4` or under `cargo nextest` (which isolates each test in its own process). `tests/event_loop.rs` (`idle_loop_with_100_sandboxes_makes_no_passes`) hits the same limit on its own; `ulimit -n 65536` clears both.
+17. **A scoped deny rule must fail closed on what it cannot read (`#1400` review):** a deny rule with a port range or a protocol has to take IPv4 fragments, short TCP/UDP headers and IPv6 packets behind an extension header, or one Hop-by-Hop header walks past it. Allow rules must not match those packets. Any new match criterion needs both halves and a test for each.
+18. **Tenant-supplied policy bytes never widen:** `NetPolicySpec::compile` pins the metadata guard on and peer networks empty, and the worker does not prepend its own allow rules to a job's policy. Keep it that way when adding fields.
+19. **Edge wake results can arrive late (`#1404` review):** a wake posted for one hold episode may answer after the next episode began. Results are matched to a per-service generation; anything new that reacts to a wake result must check it too.
+20. **Squashing a branch with `git reset --soft origin/main`** after `origin/main` moved stages the reversal of everyone else's merges. Reset to the merge base, commit, then rebase.
 
 ---
 
@@ -200,6 +232,15 @@ An open issue means somebody still owes something (`AGENTS.md`). All network Pha
 ### Owed by network
 
 - **issue `#356` (`[to:all]`):** network's part is **complete on `main`** (`#486` real worker `--net`, `#977` `tenant_id` isolation & `--egress-uplink host`, `#986` `/etc/resolv.conf`, `#1175` M6 Demo 1 stock Ubuntu 24.04 `apt-get` + TLS 1.3 HTTPS, devex `#1174` `rvisor local up`).
+- **issue `#1374` (`[to:control]`, opened by network):** the worker attach change and the two-sandbox proof through a real worker.
+- **issue `#1375` (`[to:control]`, opened by network):** reading `hold_timeout_ms` and `max_held` from the lookup, then the `202` and long-poll path once control's handler has them.
+- **issue `#1421` (`[to:control]`, opened by network):** `--net-tunnel-bind`, the location and alias clients in the worker, the edge flags for the local stack, and the two-worker proof.
+- **devex:** golden `NetPolicySpec` vectors for the SDK encoder (on branch `network/worker-attach-policy`).
+
+### Owed to network
+
+- **control:** the options read before attach (`#1374`); `"wait": false`, `202` and the directory-version long-poll (`#1375`, with `#1384`); the cluster tunnel key, the join-request tunnel address and the location endpoint (`#1421`).
+- **platform-x86:** the virtio transport frame loopback that virtio-net joins on.
 
 ### Open for owner / hardware
 
