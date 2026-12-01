@@ -343,24 +343,22 @@ class Client(WorkflowsMixin):
         payload: Mapping[str, Any] | None,
         message: str,
     ) -> int | None:
+        u64_max = 0xFFFF_FFFF_FFFF_FFFF
         if payload is not None:
             for key in ("next_revision", "actual_revision", "revision"):
                 val = payload.get(key)
-                if not isinstance(val, bool) and isinstance(val, int) and val >= 1:
+                if not isinstance(val, bool) and isinstance(val, int) and 1 <= val <= u64_max:
                     return val
         marker = "next revision is "
         idx = message.find(marker)
         if idx != -1:
             rest = message[idx + len(marker) :]
-            digits = []
-            for ch in rest:
-                if ch.isdigit():
-                    digits.append(ch)
-                else:
-                    break
-            if digits:
-                parsed = int("".join(digits))
-                if parsed >= 1:
+            end = 0
+            while end < len(rest) and rest[end].isascii() and rest[end].isdigit():
+                end += 1
+            if end > 0 and (end == len(rest) or not (rest[end].isalnum() or rest[end] == "_")):
+                parsed = int(rest[:end])
+                if 1 <= parsed <= u64_max:
                     return parsed
         return None
 
@@ -1337,10 +1335,12 @@ class Client(WorkflowsMixin):
     # M6 Service Bearer Tokens
     # ------------------------------------------------------------------
 
-    def _with_optional_tenant_query(self, path: str, tenant_id: int | None) -> str:
+    def _with_optional_tenant_query(
+        self, path: str, tenant_id: int | None, *, allow_zero: bool = False
+    ) -> str:
         if tenant_id is None:
             return path
-        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=True)
+        tid = self._validate_u64(tenant_id, "tenant_id", non_zero=not allow_zero)
         return f"{path}?tenant_id={tid}"
 
     def issue_service_token(
@@ -1713,16 +1713,31 @@ class Client(WorkflowsMixin):
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/functions")
-        return FunctionPool.from_dict(parsed)
+        return self._require_public_function_pool(FunctionPool.from_dict(parsed))
+
+    @staticmethod
+    def _require_public_function_pool(pool: FunctionPool) -> FunctionPool:
+        if pool.next_revision is None or pool.revisions is None:
+            raise ValueError("public function pool response missing 'next_revision' or 'revisions'")
+        return pool
+
+    @staticmethod
+    def _require_internal_function_pool(pool: FunctionPool) -> FunctionPool:
+        if pool.current is None:
+            raise ValueError("internal function pool row missing 'current'")
+        return pool
 
     def list_functions(self, *, tenant_id: int | None = None) -> FunctionPoolList:
         """List function pools visible to the caller (`GET /v1/functions[?tenant_id=...]`)."""
-        path = self._with_optional_tenant_query("/v1/functions", tenant_id)
+        path = self._with_optional_tenant_query("/v1/functions", tenant_id, allow_zero=True)
         resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /v1/functions")
-        return FunctionPoolList.from_dict(parsed)
+        out = FunctionPoolList.from_dict(parsed)
+        for fn in out.functions:
+            self._require_public_function_pool(fn)
+        return out
 
     def list_internal_functions(self) -> FunctionPoolList:
         """Admin-only discovery listing all function pools (`GET /v1/internal/functions`)."""
@@ -1730,22 +1745,27 @@ class Client(WorkflowsMixin):
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /v1/internal/functions")
-        return FunctionPoolList.from_dict(parsed)
+        out = FunctionPoolList.from_dict(parsed)
+        for fn in out.functions:
+            self._require_internal_function_pool(fn)
+        return out
 
     def get_function(self, name: str, *, tenant_id: int | None = None) -> FunctionPool:
         """Fetch one function pool (`GET /v1/functions/<name>[?tenant_id=...]`)."""
         seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
         resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from GET /v1/functions/<name>")
-        return FunctionPool.from_dict(parsed)
+        return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     def get_function_status(self, name: str, *, tenant_id: int | None = None) -> FunctionStatus:
         """Fetch per-revision replica counts and last queue sample (`GET /v1/functions/<name>/status`)."""
         seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/status", tenant_id)
+        path = self._with_optional_tenant_query(
+            f"/v1/functions/{seg}/status", tenant_id, allow_zero=True
+        )
         resp = self._request("GET", path)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
@@ -1782,7 +1802,7 @@ class Client(WorkflowsMixin):
         when ``expected_revision`` does not match the server's next revision.
         """
         seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
 
         payload: dict[str, Any] = {}
         if image is not _UNSET:
@@ -1862,7 +1882,7 @@ class Client(WorkflowsMixin):
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from PATCH /v1/functions/<name>")
-        return FunctionPool.from_dict(parsed)
+        return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     def rollback_function(
         self,
@@ -1874,12 +1894,14 @@ class Client(WorkflowsMixin):
         """Roll a function pool back to a retained revision (`POST /v1/functions/<name>/rollback`)."""
         seg = validate_path_segment(name, "name")
         rev = self._validate_u64(revision, "revision", non_zero=True)
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/rollback", tenant_id)
+        path = self._with_optional_tenant_query(
+            f"/v1/functions/{seg}/rollback", tenant_id, allow_zero=True
+        )
         resp = self._request("POST", path, json_body={"revision": rev}, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError("expected JSON object from POST /v1/functions/<name>/rollback")
-        return FunctionPool.from_dict(parsed)
+        return self._require_public_function_pool(FunctionPool.from_dict(parsed))
 
     def retire_function_revision(
         self,
@@ -1888,11 +1910,17 @@ class Client(WorkflowsMixin):
         *,
         tenant_id: int | None = None,
     ) -> RetireFunctionRevisionResponse:
-        """Retire a non-current retained revision (`DELETE /v1/functions/<name>/revisions/<rev>`)."""
+        """Retire a non-current retained revision (`DELETE /v1/functions/<name>/revisions/<rev>`).
+
+        Not retried by the client on socket drop: a retry after an unheard success returns
+        HTTP 404, which reads as if the revision never existed.
+        """
         seg = validate_path_segment(name, "name")
         rev = self._validate_u64(revision, "revision", non_zero=True)
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}/revisions/{rev}", tenant_id)
-        resp = self._request("DELETE", path, idempotent=True)
+        path = self._with_optional_tenant_query(
+            f"/v1/functions/{seg}/revisions/{rev}", tenant_id, allow_zero=True
+        )
+        resp = self._request("DELETE", path, idempotent=False)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):
             raise TransportError(
@@ -1946,7 +1974,7 @@ class Client(WorkflowsMixin):
     ) -> DeleteFunctionPoolResponse:
         """Delete a function pool (`DELETE /v1/functions/<name>[?tenant_id=...]`)."""
         seg = validate_path_segment(name, "name")
-        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id)
+        path = self._with_optional_tenant_query(f"/v1/functions/{seg}", tenant_id, allow_zero=True)
         resp = self._request("DELETE", path, idempotent=True)
         parsed = self._try_parse_json(resp)
         if not isinstance(parsed, dict):

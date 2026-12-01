@@ -23,6 +23,7 @@ MAX_CPU_CAPS: int = 64
 MAX_CPU_TOKEN_LEN: int = 64
 ATTACH_SESSION_ID_HEX_LEN: int = 32
 _U32_MAX: int = 0xFFFF_FFFF
+_U64_MAX: int = 0xFFFF_FFFF_FFFF_FFFF
 
 _JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
@@ -1969,17 +1970,23 @@ def validate_cron_trigger_name(name: str) -> str:
     return name
 
 
-def _strict_nonneg_int(data: Mapping[str, Any], key: str, *, non_zero: bool = False) -> int:
+def _strict_u64(data: Mapping[str, Any], key: str, *, non_zero: bool = False) -> int:
     val = data.get(key)
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > _U64_MAX:
         raise ValueError(f"missing or invalid integer field {key!r}")
     if non_zero and val == 0:
         raise ValueError(f"field {key!r} must be >= 1")
     return val
 
 
-def _strict_u32(data: Mapping[str, Any], key: str) -> int:
-    val = _strict_nonneg_int(data, key)
+def _strict_opt_u64(data: Mapping[str, Any], key: str, *, non_zero: bool = False) -> int | None:
+    if key not in data or data[key] is None:
+        return None
+    return _strict_u64(data, key, non_zero=non_zero)
+
+
+def _strict_u32(data: Mapping[str, Any], key: str, *, non_zero: bool = False) -> int:
+    val = _strict_u64(data, key, non_zero=non_zero)
     if val > _U32_MAX:
         raise ValueError(f"field {key!r} value {val} exceeds u32 range")
     return val
@@ -1990,6 +1997,27 @@ def _strict_bool(data: Mapping[str, Any], key: str) -> bool:
     if not isinstance(val, bool):
         raise ValueError(f"missing or invalid boolean field {key!r}")
     return val
+
+
+def _strict_opt_bool(data: Mapping[str, Any], key: str) -> bool | None:
+    if key not in data or data[key] is None:
+        return None
+    return _strict_bool(data, key)
+
+
+def _strict_str(data: Mapping[str, Any], key: str, *, non_empty: bool = False) -> str:
+    val = data.get(key)
+    if not isinstance(val, str):
+        raise ValueError(f"missing or invalid string field {key!r}")
+    if non_empty and not val:
+        raise ValueError(f"field {key!r} must be non-empty")
+    return val
+
+
+def _strict_opt_str(data: Mapping[str, Any], key: str) -> str | None:
+    if key not in data or data[key] is None:
+        return None
+    return _strict_str(data, key)
 
 
 @dataclass(frozen=True)
@@ -2007,23 +2035,13 @@ class FunctionRevision:
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionRevision:
         if not isinstance(data, Mapping):
             raise ValueError("expected JSON object for function revision")
-        revision = _strict_nonneg_int(data, "revision", non_zero=True)
-        queue_object_id = _strict_nonneg_int(data, "queue_object_id")
-        current = _strict_bool(data, "current")
-        created_raw = data.get("created_at_unix_ms")
-        if created_raw is None:
-            created_at_unix_ms = 0
-        elif isinstance(created_raw, bool) or not isinstance(created_raw, int) or created_raw < 0:
-            raise ValueError("invalid 'created_at_unix_ms' in function revision")
-        else:
-            created_at_unix_ms = created_raw
         return cls(
-            revision=revision,
-            queue_object_id=queue_object_id,
-            current=current,
-            image=_opt_str(data, "image"),
-            spec_digest=_opt_str(data, "spec_digest"),
-            created_at_unix_ms=created_at_unix_ms,
+            revision=_strict_u64(data, "revision", non_zero=True),
+            queue_object_id=_strict_u64(data, "queue_object_id"),
+            current=_strict_bool(data, "current"),
+            image=_strict_opt_str(data, "image"),
+            spec_digest=_strict_opt_str(data, "spec_digest"),
+            created_at_unix_ms=_strict_u64(data, "created_at_unix_ms"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2054,10 +2072,10 @@ class FunctionQueueSample:
         if not isinstance(data, Mapping):
             raise ValueError("expected JSON object for function queue sample")
         return cls(
-            queued=_strict_nonneg_int(data, "queued"),
-            in_flight=_strict_nonneg_int(data, "in_flight"),
-            oldest_queued_age_ms=_strict_nonneg_int(data, "oldest_queued_age_ms"),
-            sampled_at_unix_ms=_strict_nonneg_int(data, "sampled_at_unix_ms"),
+            queued=_strict_u64(data, "queued"),
+            in_flight=_strict_u64(data, "in_flight"),
+            oldest_queued_age_ms=_strict_u64(data, "oldest_queued_age_ms"),
+            sampled_at_unix_ms=_strict_u64(data, "sampled_at_unix_ms"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2094,7 +2112,7 @@ class FunctionRevisionStatus:
         else:
             sample = None
         return cls(
-            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+            revision=_strict_u64(data, "revision", non_zero=True),
             current=_strict_bool(data, "current"),
             desired=_strict_u32(data, "desired"),
             starting=_strict_u32(data, "starting"),
@@ -2131,10 +2149,12 @@ class FunctionStatus:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionStatus:
-        name = _opt_str(data, "name")
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function status")
+        name = _strict_str(data, "name", non_empty=True)
         raw_revs = data.get("revisions")
-        if not name or not isinstance(raw_revs, list):
-            raise ValueError("function status response missing 'name' or 'revisions' array")
+        if not isinstance(raw_revs, list):
+            raise ValueError("function status response missing 'revisions' array")
         return cls(
             name=name,
             revisions=tuple(FunctionRevisionStatus.from_dict(item) for item in raw_revs),
@@ -2157,13 +2177,12 @@ class RetireFunctionRevisionResponse:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RetireFunctionRevisionResponse:
-        name = _opt_str(data, "name")
-        if not name:
-            raise ValueError("retire function revision response missing 'name'")
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for retire function revision response")
         return cls(
-            deleted=bool(_opt_bool(data, "deleted")),
-            name=name,
-            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+            deleted=_strict_bool(data, "deleted"),
+            name=_strict_str(data, "name", non_empty=True),
+            revision=_strict_u64(data, "revision", non_zero=True),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -2185,7 +2204,7 @@ class ScaleFunctionResponse:
         if not isinstance(data, Mapping):
             raise ValueError("expected JSON object for scale function response")
         return cls(
-            revision=_strict_nonneg_int(data, "revision", non_zero=True),
+            revision=_strict_u64(data, "revision", non_zero=True),
             desired=_strict_u32(data, "desired"),
             starting=_strict_u32(data, "starting"),
             ready=_strict_u32(data, "ready"),
@@ -2234,67 +2253,54 @@ class FunctionPool:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionPool:
-        name = _opt_str(data, "name")
-        tenant_id = _opt_int(data, "tenant_id")
-        revision = _strict_nonneg_int(data, "revision", non_zero=True)
-        queue_object_id = _opt_int(data, "queue_object_id")
-        shape_class = _opt_int(data, "shape_class")
-        cpu_millis = _opt_int(data, "cpu_millis")
-        memory_mib = _opt_int(data, "memory_mib")
-        tier_raw = _opt_str(data, "tier")
-        runtime_raw = _opt_str(data, "runtime")
-        target_concurrency = _opt_int(data, "target_concurrency")
-        max_concurrency = _strict_u32(data, "max_concurrency")
-        if max_concurrency == 0:
-            raise ValueError("function pool 'max_concurrency' must be >= 1")
-        min_replicas = _opt_int(data, "min_replicas")
-        max_replicas = _opt_int(data, "max_replicas")
-        buffer_replicas = _opt_int(data, "buffer_replicas")
-        scaleup_window_ms = _opt_int(data, "scaleup_window_ms")
-        scaledown_window_ms = _opt_int(data, "scaledown_window_ms")
-        stale_after_ms = _opt_int(data, "stale_after_ms")
-        if (
-            not name
-            or tenant_id is None
-            or queue_object_id is None
-            or shape_class is None
-            or cpu_millis is None
-            or memory_mib is None
-            or not tier_raw
-            or not runtime_raw
-            or target_concurrency is None
-            or min_replicas is None
-            or max_replicas is None
-            or buffer_replicas is None
-            or scaleup_window_ms is None
-            or scaledown_window_ms is None
-            or stale_after_ms is None
-        ):
-            raise ValueError("function pool response missing required fields")
-        next_revision: int | None = None
-        if data.get("next_revision") is not None:
-            next_revision = _strict_nonneg_int(data, "next_revision", non_zero=True)
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function pool")
+        name = _strict_str(data, "name", non_empty=True)
+        tenant_id = _strict_u64(data, "tenant_id")
+        revision = _strict_u64(data, "revision", non_zero=True)
+        image = _strict_opt_str(data, "image")
+        spec_digest = _strict_opt_str(data, "spec_digest")
+        queue_object_id = _strict_u64(data, "queue_object_id")
+        shape_class = _strict_u32(data, "shape_class")
+        cpu_millis = _strict_u32(data, "cpu_millis")
+        memory_mib = _strict_u32(data, "memory_mib")
+        tier = JobTier.coerce(_strict_str(data, "tier"))
+        runtime = JobRuntime.coerce(_strict_str(data, "runtime"))
+        if runtime not in (JobRuntime.RVISOR, JobRuntime.BARE):
+            raise ValueError(
+                f"unknown function runtime {runtime.value!r} (expected 'rvisor' or 'bare')"
+            )
+        target_concurrency = _strict_u32(data, "target_concurrency")
+        max_concurrency = _strict_u32(data, "max_concurrency", non_zero=True)
+        min_replicas = _strict_u32(data, "min_replicas")
+        max_replicas = _strict_u32(data, "max_replicas")
+        buffer_replicas = _strict_u32(data, "buffer_replicas")
+        scaleup_window_ms = _strict_u64(data, "scaleup_window_ms")
+        scaledown_window_ms = _strict_u64(data, "scaledown_window_ms")
+        stale_after_ms = _strict_u64(data, "stale_after_ms")
+        queue_age_target_ms = _strict_opt_u64(data, "queue_age_target_ms")
+        created_at_unix_ms = _strict_u64(data, "created_at_unix_ms")
+        updated_at_unix_ms = _strict_u64(data, "updated_at_unix_ms")
+        next_revision = _strict_opt_u64(data, "next_revision", non_zero=True)
         revisions: tuple[FunctionRevision, ...] | None = None
         if data.get("revisions") is not None:
             raw_revs = data["revisions"]
             if not isinstance(raw_revs, list):
                 raise ValueError("function pool 'revisions' must be an array")
             revisions = tuple(FunctionRevision.from_dict(item) for item in raw_revs)
-        current: bool | None = None
-        if data.get("current") is not None:
-            current = _strict_bool(data, "current")
+        current = _strict_opt_bool(data, "current")
         return cls(
             name=name,
             tenant_id=tenant_id,
             revision=revision,
-            image=_opt_str(data, "image"),
-            spec_digest=_opt_str(data, "spec_digest"),
+            image=image,
+            spec_digest=spec_digest,
             queue_object_id=queue_object_id,
             shape_class=shape_class,
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
-            tier=JobTier.coerce(tier_raw),
-            runtime=JobRuntime.coerce(runtime_raw),
+            tier=tier,
+            runtime=runtime,
             target_concurrency=target_concurrency,
             max_concurrency=max_concurrency,
             min_replicas=min_replicas,
@@ -2303,9 +2309,9 @@ class FunctionPool:
             scaleup_window_ms=scaleup_window_ms,
             scaledown_window_ms=scaledown_window_ms,
             stale_after_ms=stale_after_ms,
-            queue_age_target_ms=_opt_int(data, "queue_age_target_ms"),
-            created_at_unix_ms=_opt_int(data, "created_at_unix_ms") or 0,
-            updated_at_unix_ms=_opt_int(data, "updated_at_unix_ms") or 0,
+            queue_age_target_ms=queue_age_target_ms,
+            created_at_unix_ms=created_at_unix_ms,
+            updated_at_unix_ms=updated_at_unix_ms,
             next_revision=next_revision,
             revisions=revisions,
             current=current,
@@ -2356,6 +2362,8 @@ class FunctionPoolList:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FunctionPoolList:
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for function pool list")
         raw_items = data.get("functions")
         if not isinstance(raw_items, list):
             raise ValueError("function pool list response missing 'functions' array")
@@ -2374,10 +2382,12 @@ class DeleteFunctionPoolResponse:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeleteFunctionPoolResponse:
-        name = _opt_str(data, "name")
-        if not name:
-            raise ValueError("delete function pool response missing 'name'")
-        return cls(deleted=bool(_opt_bool(data, "deleted")), name=name)
+        if not isinstance(data, Mapping):
+            raise ValueError("expected JSON object for delete function pool response")
+        return cls(
+            deleted=_strict_bool(data, "deleted"),
+            name=_strict_str(data, "name", non_empty=True),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {"deleted": self.deleted, "name": self.name}

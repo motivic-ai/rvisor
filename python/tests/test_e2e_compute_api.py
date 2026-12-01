@@ -84,11 +84,18 @@ class E2EComputeApiTests(unittest.TestCase):
         api_url: str | None,
         api_key: str | None = None,
         data_url: str | None = None,
+        spec_digest: str | None = None,
         strict: bool = False,
     ) -> list[Any]:
         saved = {
             k: os.environ.get(k)
-            for k in ("RVISOR_API_URL", "RVISOR_API_KEY", "RVISOR_API_KEY_FILE", "RVISOR_DATA_URL")
+            for k in (
+                "RVISOR_API_URL",
+                "RVISOR_API_KEY",
+                "RVISOR_API_KEY_FILE",
+                "RVISOR_DATA_URL",
+                "RVISOR_SPEC_DIGEST",
+            )
         }
         try:
             for k in saved:
@@ -99,6 +106,8 @@ class E2EComputeApiTests(unittest.TestCase):
                 os.environ["RVISOR_API_KEY"] = api_key
             if data_url is not None:
                 os.environ["RVISOR_DATA_URL"] = data_url
+            if spec_digest is not None:
+                os.environ["RVISOR_SPEC_DIGEST"] = spec_digest
             self.e2e.rvisor.reset_default_client()
             return self.e2e.run_compute_tier(strict=strict)
         finally:
@@ -111,10 +120,35 @@ class E2EComputeApiTests(unittest.TestCase):
 
     def test_compute_api_crud_cases_pass_without_data_url(self) -> None:
         with _MockFunctionsCronServer() as srv:
+            # Without seeded spec_digest, the replica-scaling case skips with a stated reason.
+            no_spec = {
+                r.name: r
+                for r in self._run_with_env(
+                    api_url=srv.url,
+                    api_key="test-admin-key",
+                    data_url=None,
+                    spec_digest=None,
+                    strict=False,
+                )
+            }
+            self.assertEqual(no_spec["functions_control_plane_crud"].status, "pass")
+            self.assertEqual(
+                no_spec["function_revisions_scale_status_and_conflict"].status, "skip"
+            )
+            self.assertIn(
+                "spec_digest", no_spec["function_revisions_scale_status_and_conflict"].detail
+            )
+            self.assertEqual(no_spec["cron_triggers_control_plane_crud"].status, "pass")
+            self.assertEqual(srv.functions, {})
+            self.assertEqual(srv.triggers, {})
+
+            # With seeded spec_digest, it mints a tenant key for public calls and uses admin key for scale.
+            srv.auth_log.clear()
             results = self._run_with_env(
                 api_url=srv.url,
                 api_key="test-admin-key",
                 data_url=None,
+                spec_digest="c" * 64,
                 strict=False,
             )
             by_name = {r.name: r for r in results}
@@ -130,12 +164,71 @@ class E2EComputeApiTests(unittest.TestCase):
             self.assertEqual(by_name["cron_triggers_control_plane_crud"].status, "pass", by_name["cron_triggers_control_plane_crud"])
             self.assertIn("internal=ok", by_name["functions_control_plane_crud"].detail)
             self.assertIn("internal=ok", by_name["cron_triggers_control_plane_crud"].detail)
+            # Verify the minted tenant key was used for the rev-case public calls and admin key for scale.
+            self.assertTrue(srv.tenant_keys, "expected case to mint a tenant key")
+            tenant_tokens = set(srv.tenant_keys)
+            rev_public_calls = [
+                (m, p, tok)
+                for (m, p, tok) in srv.auth_log
+                if p.startswith("/v1/functions/e2e-fn-rev-")
+            ]
+            self.assertTrue(rev_public_calls, "expected public calls on e2e-fn-rev-*")
+            for m, p, tok in rev_public_calls:
+                self.assertIn(tok, tenant_tokens, f"expected tenant key on {m} {p}, got {tok!r}")
+            scale_calls = [
+                (m, p, tok)
+                for (m, p, tok) in srv.auth_log
+                if p == "/v1/internal/functions/scale"
+            ]
+            self.assertTrue(scale_calls, "expected internal scale calls")
+            for m, p, tok in scale_calls:
+                self.assertEqual(tok, "test-admin-key", f"expected admin key on {m} {p}")
             # Without RVISOR_DATA_URL, data-backed cases are guarded by a clean skip.
             self.assertIn("compute_data_service_available", by_name)
             self.assertEqual(by_name["compute_data_service_available"].status, "skip")
             # Both CRUD cases must leave the server completely clean.
             self.assertEqual(srv.functions, {})
             self.assertEqual(srv.triggers, {})
+
+    def test_function_revisions_cleanup_leak_fails_case(self) -> None:
+        orig_timeout = self.e2e._FUNCTION_CLEANUP_TIMEOUT_SECS
+        self.e2e._FUNCTION_CLEANUP_TIMEOUT_SECS = 0.2
+        try:
+            with _MockFunctionsCronServer() as srv:
+                # Force every delete on e2e-fn-rev-* to keep returning 409 so cleanup times out.
+                orig_pop = srv.functions.pop
+
+                class _StickyDict(dict):
+                    def pop(self, key: Any, *args: Any) -> Any:
+                        if isinstance(key, tuple) and str(key[1]).startswith("e2e-fn-rev-"):
+                            srv.fail_delete_names.add(str(key[1]))
+                            return None
+                        return super().pop(key, *args)
+
+                del orig_pop
+                srv.functions = _StickyDict()
+                # Also fail immediately when delete is called on e2e-fn-rev-* by hooking via fail_delete_names:
+                orig_setitem = _StickyDict.__setitem__
+
+                def _track_set(d: Any, k: Any, v: Any) -> None:
+                    if isinstance(k, tuple) and str(k[1]).startswith("e2e-fn-rev-"):
+                        srv.fail_delete_names.add(str(k[1]))
+                    orig_setitem(d, k, v)
+
+                _StickyDict.__setitem__ = _track_set  # type: ignore[method-assign]
+                results = self._run_with_env(
+                    api_url=srv.url,
+                    api_key="test-admin-key",
+                    data_url=None,
+                    spec_digest="c" * 64,
+                    strict=False,
+                )
+                by_name = {r.name: r for r in results}
+                res = by_name["function_revisions_scale_status_and_conflict"]
+                self.assertEqual(res.status, "fail", res)
+                self.assertIn("leaked", res.detail)
+        finally:
+            self.e2e._FUNCTION_CLEANUP_TIMEOUT_SECS = orig_timeout
 
     def test_sim_or_mock_404_skips_in_non_strict_and_fails_in_strict(self) -> None:
         with _Always404Server() as srv:

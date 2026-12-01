@@ -5302,7 +5302,7 @@ fn print_root_help() {
          \x20                              (env RVISOR_RPC_URL routes create/ls/get/wait/terminate over RVRP;\n\
          \x20                              RVISOR_RPC_CA_CERT, RVISOR_RPC_SERVER_NAME for rvrps://)\n\
          \x20 --api-key <KEY>              Bearer API key (env: RVISOR_API_KEY, or RVISOR_API_KEY_FILE naming a file)\n\
-         \x20 --json                       Emit machine-readable JSON output\n\
+         \x20 --json                       Emit machine-readable JSON output (fields known to this CLI)\n\
          \x20 --request-timeout-ms <MS>    HTTP request timeout in milliseconds\n\
          \x20 -h, --help                   Show help\n\
          \x20 -V, --version                Show version\n\n\
@@ -5536,7 +5536,9 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --scaleup-window-ms <MS>                  Scale-up window in ms (<= 3600000)\n\
              \x20 --scaledown-window-ms <MS>                Scale-down window in ms (<= 3600000)\n\
              \x20 --stale-after-ms <MS>                     Stale metric horizon in ms (> 0)\n\
-             \x20 --queue-age-target-ms <MS> | --clear-queue-age-target-ms"
+             \x20 --queue-age-target-ms <MS> | --clear-queue-age-target-ms\n\n\
+             Output:\n\
+             \x20 --json prints the fields known to this CLI (not the raw server body)."
         ),
         "cron" | "crons" => println!(
             "Usage:\n\

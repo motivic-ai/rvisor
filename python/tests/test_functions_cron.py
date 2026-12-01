@@ -46,8 +46,11 @@ class _MockFunctionsCronServer:
         # (tid, name) -> {"record": dict, "highest_revision": int, "revisions": dict[int, dict]}
         self.functions: dict[tuple[int, str], dict[str, Any]] = {}
         self.triggers: dict[tuple[int, str], dict[str, Any]] = {}
+        self.tenant_keys: dict[str, int] = {}
+        self.fail_delete_names: set[str] = set()
         self.next_schedule_id = 1
         self.requests: list[tuple[str, str, Any]] = []
+        self.auth_log: list[tuple[str, str, str | None]] = []
         parent = self
 
         def public_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -74,7 +77,10 @@ class _MockFunctionsCronServer:
         def internal_rows(entry: dict[str, Any]) -> list[dict[str, Any]]:
             rows = []
             cur_rev = entry["record"]["revision"]
-            for rnum in sorted(entry["revisions"]):
+            ordered_revs = [cur_rev] + [
+                rnum for rnum in sorted(entry["revisions"]) if rnum != cur_rev
+            ]
+            for rnum in ordered_revs:
                 rm = entry["revisions"][rnum]
                 row = dict(entry["record"])
                 row["revision"] = rnum
@@ -119,15 +125,52 @@ class _MockFunctionsCronServer:
                     return int(qs["tenant_id"][0])
                 return None
 
+            def _bearer_token(self) -> str | None:
+                auth = self.headers.get("Authorization")
+                if auth and auth.startswith("Bearer "):
+                    return auth.removeprefix("Bearer ").strip()
+                return None
+
+            def _caller_tenant(self) -> int | None:
+                tok = self._bearer_token()
+                if tok is not None and tok in parent.tenant_keys:
+                    return parent.tenant_keys[tok]
+                return None
+
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path
                 qtid = self._query_tid(parsed)
                 body = self._read_json()
                 with parent._lock:
+                    tok = self._bearer_token()
+                    caller_tid = self._caller_tenant()
                     parent.requests.append(("POST", self.path, body))
+                    parent.auth_log.append(("POST", path, tok))
+                    if path == "/v1/tenants":
+                        if caller_tid is not None:
+                            self._send_json(403, {"error": "forbidden", "message": "admin only"})
+                            return
+                        tid = int(body["tenant_id"])
+                        resp: dict[str, Any] = {
+                            "tenant_id": tid,
+                            "name": body.get("name") or f"tenant-{tid}",
+                            "quota_mode": body.get("quota_mode") or "home_shard",
+                            "enabled": True,
+                            "created_at_unix_ms": 1700000000000,
+                        }
+                        if body.get("issue_key"):
+                            key = body.get("initial_api_key") or f"rvk_mock_tenant_{tid}"
+                            parent.tenant_keys[key] = tid
+                            resp["key_id"] = f"key-{tid}"
+                            resp["api_key"] = key
+                        self._send_json(201, resp)
+                        return
                     if path == "/v1/functions":
-                        tid = int(body.get("tenant_id") if body.get("tenant_id") is not None else 1)
+                        if caller_tid is not None:
+                            tid = caller_tid
+                        else:
+                            tid = int(body.get("tenant_id") if body.get("tenant_id") is not None else 1)
                         name = body["name"]
                         if (tid, name) in parent.functions:
                             self._send_json(409, {"error": "already_exists", "message": "duplicate"})
@@ -192,6 +235,9 @@ class _MockFunctionsCronServer:
                         return
 
                     if path == "/v1/internal/functions/scale":
+                        if caller_tid is not None:
+                            self._send_json(403, {"error": "forbidden", "message": "admin only"})
+                            return
                         tid = int(body["tenant_id"])
                         name = body["name"]
                         rev = int(body["revision"])
@@ -226,7 +272,7 @@ class _MockFunctionsCronServer:
 
                     if path.startswith("/v1/functions/") and path.endswith("/rollback"):
                         name = path.removeprefix("/v1/functions/").removesuffix("/rollback")
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
                         entry = parent.functions.get((tid, name))
                         if entry is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
@@ -286,16 +332,23 @@ class _MockFunctionsCronServer:
                 path = parsed.path
                 qtid = self._query_tid(parsed)
                 with parent._lock:
+                    tok = self._bearer_token()
+                    caller_tid = self._caller_tenant()
                     parent.requests.append(("GET", self.path, None))
+                    parent.auth_log.append(("GET", path, tok))
                     if path == "/v1/functions":
+                        filter_tid = caller_tid if caller_tid is not None else qtid
                         items = [
                             public_entry(v)
                             for (t, _), v in sorted(parent.functions.items())
-                            if qtid is None or t == qtid
+                            if filter_tid is None or t == filter_tid
                         ]
                         self._send_json(200, {"functions": items})
                         return
                     if path == "/v1/internal/functions":
+                        if caller_tid is not None:
+                            self._send_json(403, {"error": "forbidden", "message": "admin only"})
+                            return
                         items: list[dict[str, Any]] = []
                         for _, v in sorted(parent.functions.items()):
                             items.extend(internal_rows(v))
@@ -303,7 +356,7 @@ class _MockFunctionsCronServer:
                         return
                     if path.startswith("/v1/functions/") and path.endswith("/status"):
                         name = path.removeprefix("/v1/functions/").removesuffix("/status")
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
                         entry = parent.functions.get((tid, name))
                         if entry is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
@@ -335,7 +388,7 @@ class _MockFunctionsCronServer:
                         return
                     if path.startswith("/v1/functions/"):
                         name = path.removeprefix("/v1/functions/")
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
                         entry = parent.functions.get((tid, name))
                         if entry is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
@@ -366,10 +419,13 @@ class _MockFunctionsCronServer:
                 qtid = self._query_tid(parsed)
                 body = self._read_json()
                 with parent._lock:
+                    tok = self._bearer_token()
+                    caller_tid = self._caller_tenant()
                     parent.requests.append(("PATCH", self.path, body))
+                    parent.auth_log.append(("PATCH", path, tok))
                     if path.startswith("/v1/functions/"):
                         name = path.removeprefix("/v1/functions/")
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
                         entry = parent.functions.get((tid, name))
                         if entry is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
@@ -507,11 +563,14 @@ class _MockFunctionsCronServer:
                 path = parsed.path
                 qtid = self._query_tid(parsed)
                 with parent._lock:
+                    tok = self._bearer_token()
+                    caller_tid = self._caller_tenant()
                     parent.requests.append(("DELETE", self.path, None))
+                    parent.auth_log.append(("DELETE", path, tok))
                     if path.startswith("/v1/functions/") and "/revisions/" in path:
                         rest = path.removeprefix("/v1/functions/")
                         name, rev_str = rest.split("/revisions/", 1)
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
                         entry = parent.functions.get((tid, name))
                         if entry is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
@@ -530,7 +589,16 @@ class _MockFunctionsCronServer:
                         return
                     if path.startswith("/v1/functions/"):
                         name = path.removeprefix("/v1/functions/")
-                        tid = qtid if qtid is not None else 1
+                        tid = caller_tid if caller_tid is not None else (qtid if qtid is not None else 1)
+                        if name in parent.fail_delete_names:
+                            self._send_json(
+                                409,
+                                {
+                                    "error": "job_not_placed",
+                                    "message": "starting replica cannot be stopped yet",
+                                },
+                            )
+                            return
                         if parent.functions.pop((tid, name), None) is None:
                             self._send_json(404, {"error": "not_found", "message": "not found"})
                             return
@@ -624,6 +692,13 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 client.create_cron_trigger("-bad", "0 2 * * *", target_function="fn")
             with self.assertRaises(ValueError):
                 client.delete_cron_trigger("a/b")
+            # Non-function routes sharing the query helper must keep rejecting tenant_id=0.
+            with self.assertRaises(ValueError):
+                client.list_cron_triggers(tenant_id=0)
+            with self.assertRaises(ValueError):
+                client.list_service_tokens("svc", tenant_id=0)
+            with self.assertRaises(ValueError):
+                client.list_workspace_service_tokens(tenant_id=0)
         finally:
             client.close()
 
@@ -737,16 +812,110 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 }
             )
 
-        # Invalid revision=0 or bool-as-int is rejected.
-        bad_pool = dict(pool_dict)
-        bad_pool["revision"] = 0
-        with self.assertRaises(ValueError):
-            FunctionPool.from_dict(bad_pool)
+        # Invalid revision=0, max_concurrency=0, wrong types, and missing required fields are rejected.
+        for bad_updates in (
+            {"revision": 0},
+            {"max_concurrency": 0},
+            {"max_concurrency": True},
+            {"tenant_id": -1},
+            {"tenant_id": 1.5},
+            {"tenant_id": "1"},
+            {"tenant_id": True},
+            {"tenant_id": (1 << 64)},
+            {"cpu_millis": (1 << 32)},
+            {"min_replicas": -1},
+            {"min_replicas": 1.0},
+            {"min_replicas": "0"},
+            {"queue_age_target_ms": "bad"},
+            {"queue_age_target_ms": -1},
+            {"queue_age_target_ms": True},
+            {"queue_age_target_ms": 1.5},
+            {"created_at_unix_ms": None},
+            {"created_at_unix_ms": True},
+            {"created_at_unix_ms": "100"},
+            {"updated_at_unix_ms": None},
+            {"updated_at_unix_ms": -1},
+            {"name": 123},
+            {"name": ""},
+            {"image": 123},
+            {"spec_digest": True},
+            {"tier": 123},
+            {"runtime": "vm"},
+            {"current": "true"},
+            {"next_revision": 0},
+        ):
+            bad_pool = dict(pool_dict)
+            bad_pool.update(bad_updates)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_updates}"):
+                FunctionPool.from_dict(bad_pool)
 
-        bad_pool2 = dict(pool_dict)
-        bad_pool2["max_concurrency"] = True
+        for missing_key in ("created_at_unix_ms", "updated_at_unix_ms"):
+            bad_pool = dict(pool_dict)
+            bad_pool.pop(missing_key)
+            with self.assertRaises(ValueError, msg=f"expected ValueError missing {missing_key}"):
+                FunctionPool.from_dict(bad_pool)
+
+        # FunctionRevision strictness (revision=0, required created_at_unix_ms, strict image).
+        base_rev = {
+            "revision": 1,
+            "queue_object_id": 88,
+            "image": "registry.local/infer:v1",
+            "created_at_unix_ms": 200,
+            "current": True,
+        }
+        for bad_rev_updates in (
+            {"revision": 0},
+            {"created_at_unix_ms": None},
+            {"created_at_unix_ms": True},
+            {"image": 42},
+            {"spec_digest": False},
+            {"current": "true"},
+        ):
+            bad_rev = dict(base_rev)
+            bad_rev.update(bad_rev_updates)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for rev {bad_rev_updates}"):
+                FunctionRevision.from_dict(bad_rev)
+        missing_ts_rev = dict(base_rev)
+        missing_ts_rev.pop("created_at_unix_ms")
         with self.assertRaises(ValueError):
-            FunctionPool.from_dict(bad_pool2)
+            FunctionRevision.from_dict(missing_ts_rev)
+
+        # RetireFunctionRevisionResponse and DeleteFunctionPoolResponse require JSON bool `deleted`.
+        for bad_deleted in (None, "true", 1):
+            with self.assertRaises(ValueError):
+                RetireFunctionRevisionResponse.from_dict(
+                    {"deleted": bad_deleted, "name": "infer", "revision": 2}
+                )
+            with self.assertRaises(ValueError):
+                DeleteFunctionPoolResponse.from_dict({"deleted": bad_deleted, "name": "infer"})
+        with self.assertRaises(ValueError):
+            RetireFunctionRevisionResponse.from_dict({"name": "infer", "revision": 2})
+        with self.assertRaises(ValueError):
+            DeleteFunctionPoolResponse.from_dict({"name": "infer"})
+        with self.assertRaises(ValueError):
+            RetireFunctionRevisionResponse.from_dict({"deleted": True, "name": 123, "revision": 2})
+        with self.assertRaises(ValueError):
+            DeleteFunctionPoolResponse.from_dict({"deleted": True, "name": 123})
+
+    def test_conflict_next_revision_parser_ascii_boundary_and_u64_bounds(self) -> None:
+        parse = Client._extract_conflict_next_revision
+        u64_max = (1 << 64) - 1
+        self.assertEqual(parse(None, "expected new revision 9, but next revision is 2"), 2)
+        self.assertEqual(parse(None, "next revision is 42."), 42)
+        self.assertEqual(parse(None, f"next revision is {u64_max}"), u64_max)
+        # Reject Unicode digits, non-boundary suffixes, zero, and u64 overflow.
+        for bad_msg in (
+            "next revision is ²",
+            "next revision is 3²",
+            "next revision is 3beta",
+            "next revision is 3_0",
+            "next revision is 0",
+            f"next revision is {u64_max + 1}",
+            "patch does not create a new revision",
+        ):
+            self.assertIsNone(parse(None, bad_msg), f"expected None for {bad_msg!r}")
+        self.assertIsNone(parse({"next_revision": u64_max + 1}, ""))
+        self.assertIsNone(parse({"next_revision": True}, ""))
 
     def test_mock_functions_revisions_status_rollback_retire_scale_and_cron(self) -> None:
         with _MockFunctionsCronServer() as srv:
@@ -843,14 +1012,14 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 self.assertEqual([r.revision for r in v2.revisions], [1, 2])
                 self.assertEqual([r.current for r in v2.revisions], [False, True])
 
-                # Internal discovery lists both revisions with `current` marker and without `revisions`.
+                # Internal discovery lists current revision first, then remaining ascending.
                 internal = client.list_internal_functions()
                 self.assertIsInstance(internal, FunctionPoolList)
                 self.assertEqual(len(internal.functions), 2)
-                self.assertEqual([f.revision for f in internal.functions], [1, 2])
-                self.assertEqual([f.current for f in internal.functions], [False, True])
+                self.assertEqual([f.revision for f in internal.functions], [2, 1])
+                self.assertEqual([f.current for f in internal.functions], [True, False])
                 self.assertIsNone(internal.functions[0].revisions)
-                self.assertEqual(internal.functions[0].min_replicas, 0)
+                self.assertEqual(internal.functions[1].min_replicas, 0)
 
                 # Rollback to rev 1; next_revision remains 3.
                 rolled = client.rollback_function("infer", 1)
@@ -876,6 +1045,26 @@ class FunctionsCronSdkTests(unittest.TestCase):
 
                 with self.assertRaises(NotFoundError):
                     client.get_function("infer")
+
+                # Operator tenant_id=0 works on all query-param function routes.
+                op_fn = client.create_function(
+                    "op-fn", 901, image="registry.local/op:v1", tenant_id=0
+                )
+                self.assertEqual(op_fn.tenant_id, 0)
+                op_list = client.list_functions(tenant_id=0)
+                self.assertEqual([f.name for f in op_list.functions], ["op-fn"])
+                self.assertEqual(client.get_function("op-fn", tenant_id=0).tenant_id, 0)
+                self.assertEqual(client.get_function_status("op-fn", tenant_id=0).name, "op-fn")
+                op_v2 = client.update_function(
+                    "op-fn", image="registry.local/op:v2", queue_object_id=902, tenant_id=0
+                )
+                self.assertEqual(op_v2.revision, 2)
+                op_rb = client.rollback_function("op-fn", 1, tenant_id=0)
+                self.assertEqual(op_rb.revision, 1)
+                op_ret = client.retire_function_revision("op-fn", 2, tenant_id=0)
+                self.assertTrue(op_ret.deleted)
+                op_del = client.delete_function("op-fn", tenant_id=0)
+                self.assertTrue(op_del.deleted)
 
                 # Cron CRUD
                 trig = client.create_cron_trigger(
@@ -921,15 +1110,66 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 client.close()
 
     def test_non_idempotent_mutating_calls_are_not_retried(self) -> None:
-        """POST rollback, POST internal scale, and PATCH update must not retry on socket drop."""
+        """Create, update, rollback, retire, and scale must not retry on a reused-socket drop."""
         hits: list[str] = []
+        accepted = 0
+        lock = threading.Lock()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
-        listener.listen(8)
+        listener.listen(16)
         port = listener.getsockname()[1]
         stop = threading.Event()
 
+        def read_one_request(conn: socket.socket) -> str | None:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf += chunk
+            head, body = buf.split(b"\r\n\r\n", 1)
+            lines = head.decode("latin-1", "replace").split("\r\n")
+            content_len = 0
+            for line in lines[1:]:
+                if line.lower().startswith("content-length:"):
+                    content_len = int(line.split(":", 1)[1].strip())
+            while len(body) < content_len:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            return lines[0]
+
+        def send_keep_alive(conn: socket.socket, payload: bytes) -> None:
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Connection: keep-alive\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+                + payload
+            )
+
+        def handle_conn(conn: socket.socket) -> None:
+            with conn:
+                conn.settimeout(2.0)
+                first = read_one_request(conn)
+                if first is None:
+                    return
+                if first.startswith("GET /healthz "):
+                    send_keep_alive(conn, b'{"status":"ok"}')
+                    second = read_one_request(conn)
+                    if second is not None:
+                        with lock:
+                            hits.append(second)
+                    # Drop the reused keep-alive socket without replying.
+                    return
+                with lock:
+                    hits.append(first)
+                if first.startswith("GET /v1/functions "):
+                    send_keep_alive(conn, b'{"functions":[]}')
+
         def serve() -> None:
+            nonlocal accepted
             listener.settimeout(0.1)
             while not stop.is_set():
                 try:
@@ -938,12 +1178,9 @@ class FunctionsCronSdkTests(unittest.TestCase):
                     continue
                 except OSError:
                     break
-                with conn:
-                    data = conn.recv(4096)
-                    if data:
-                        first_line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-                        hits.append(first_line)
-                    # Close immediately without replying to simulate an abrupt peer drop.
+                with lock:
+                    accepted += 1
+                threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
 
         t = threading.Thread(target=serve, daemon=True)
         t.start()
@@ -953,15 +1190,41 @@ class FunctionsCronSdkTests(unittest.TestCase):
                 sample = FunctionQueueSample(
                     queued=1, in_flight=0, oldest_queued_age_ms=10, sampled_at_unix_ms=100
                 )
-                for action in (
-                    lambda: client.rollback_function("infer", 1),
-                    lambda: client.scale_internal_function(1, "infer", 1, 1, sample),
-                    lambda: client.update_function("infer", min_replicas=1),
+                for label, action in (
+                    ("create", lambda: client.create_function("infer", 77, image="img:v1")),
+                    ("update", lambda: client.update_function("infer", min_replicas=1)),
+                    ("rollback", lambda: client.rollback_function("infer", 1)),
+                    ("retire", lambda: client.retire_function_revision("infer", 1)),
+                    ("scale", lambda: client.scale_internal_function(1, "infer", 1, 1, sample)),
                 ):
-                    hits.clear()
-                    with self.assertRaises(TransportError):
+                    with lock:
+                        hits.clear()
+                    # Prime the pool with one keep-alive response so the next request reuses the socket.
+                    self.assertEqual(client.health().status, "ok")
+                    with lock:
+                        conns_after_prime = accepted
+                    with self.assertRaises(TransportError, msg=f"{label} must fail on reused-socket drop"):
                         action()
-                    self.assertEqual(len(hits), 1, f"expected single attempt, saw {hits}")
+                    with lock:
+                        self.assertEqual(
+                            len(hits), 1, f"{label}: expected single attempt, saw {hits}"
+                        )
+                        self.assertEqual(
+                            accepted,
+                            conns_after_prime,
+                            f"{label}: expected reused socket with no retry reconnect",
+                        )
+
+                # Control check: an idempotent GET on the same reused-socket drop DOES retry once.
+                with lock:
+                    hits.clear()
+                self.assertEqual(client.health().status, "ok")
+                with lock:
+                    conns_after_prime = accepted
+                self.assertEqual(client.list_functions().functions, ())
+                with lock:
+                    self.assertEqual(len(hits), 2, f"expected GET retry, saw {hits}")
+                    self.assertEqual(accepted, conns_after_prime + 1)
             finally:
                 client.close()
         finally:
@@ -1044,8 +1307,8 @@ class FunctionsCronSdkTests(unittest.TestCase):
 
                     internal = client.list_internal_functions()
                     self.assertEqual(
-                        sorted((f.name, f.revision, f.current) for f in internal.functions),
-                        [("py-infer", 1, False), ("py-infer", 2, True)],
+                        [(f.name, f.revision, f.current) for f in internal.functions],
+                        [("py-infer", 2, True), ("py-infer", 1, False)],
                     )
 
                     rolled = client.rollback_function("py-infer", 1)

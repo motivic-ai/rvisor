@@ -1,6 +1,6 @@
 use rvisor_protocol::{JobRuntime, JobTier};
 
-use crate::client::{Client, append_tenant_query, ensure_success};
+use crate::client::{Client, ensure_success};
 use crate::error::{Error, Result};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::types::{job_tier_str, parse_job_tier, validate_path_segment};
@@ -101,6 +101,44 @@ fn parse_optional_string_field(obj: &JsonObject, key: &str, ctx: &str) -> Result
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| Error::Protocol(format!("expected string for `{key}` in {ctx}"))),
     }
+}
+
+fn parse_non_empty_string_field(obj: &JsonObject, key: &str, ctx: &str) -> Result<String> {
+    let s = obj
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| Error::Protocol(format!("missing `{key}` in {ctx}")))?;
+    if s.is_empty() {
+        return Err(Error::Protocol(format!(
+            "`{key}` must be non-empty in {ctx}"
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+fn append_function_tenant_query(path: String, tenant_id: Option<u64>) -> String {
+    match tenant_id {
+        None => path,
+        Some(tid) => format!("{path}?tenant_id={tid}"),
+    }
+}
+
+fn require_public_function_pool(pool: FunctionPool) -> Result<FunctionPool> {
+    if pool.next_revision.is_none() || pool.revisions.is_none() {
+        return Err(Error::Protocol(
+            "public function pool response missing `next_revision` or `revisions`".into(),
+        ));
+    }
+    Ok(pool)
+}
+
+fn require_internal_function_pool(pool: &FunctionPool) -> Result<()> {
+    if pool.current.is_none() {
+        return Err(Error::Protocol(
+            "internal function pool row missing `current`".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Retained revision entry embedded in [`FunctionPool::revisions`].
@@ -343,11 +381,7 @@ impl FunctionStatus {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
-        let name = obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol(format!("missing `name` in {ctx}")))?
-            .to_owned();
+        let name = parse_non_empty_string_field(obj, "name", ctx)?;
         let revisions = obj
             .get("revisions")
             .and_then(JsonValue::as_array)
@@ -385,11 +419,7 @@ impl RetireFunctionRevisionResponse {
             .get("deleted")
             .and_then(JsonValue::as_bool)
             .ok_or_else(|| Error::Protocol(format!("missing `deleted` in {ctx}")))?;
-        let name = obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol(format!("missing `name` in {ctx}")))?
-            .to_owned();
+        let name = parse_non_empty_string_field(obj, "name", ctx)?;
         let revision = parse_positive_u64_field(obj, "revision", ctx)?;
         Ok(Self {
             deleted,
@@ -598,11 +628,7 @@ impl FunctionPool {
         let obj = val
             .as_object()
             .ok_or_else(|| Error::Protocol("expected JSON object for function pool".into()))?;
-        let name = obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| Error::Protocol("missing `name` in function pool".into()))?
-            .to_owned();
+        let name = parse_non_empty_string_field(obj, "name", "function pool")?;
         let tenant_id = obj
             .get("tenant_id")
             .and_then(JsonValue::as_u64)
@@ -659,15 +685,26 @@ impl FunctionPool {
             .get("stale_after_ms")
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| Error::Protocol("missing `stale_after_ms` in function pool".into()))?;
-        let queue_age_target_ms = obj.get("queue_age_target_ms").and_then(JsonValue::as_u64);
+        let queue_age_target_ms = match obj.get("queue_age_target_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                Error::Protocol(
+                    "expected non-negative integer `queue_age_target_ms` in function pool".into(),
+                )
+            })?),
+        };
         let created_at_unix_ms = obj
             .get("created_at_unix_ms")
             .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
+            .ok_or_else(|| {
+                Error::Protocol("missing `created_at_unix_ms` in function pool".into())
+            })?;
         let updated_at_unix_ms = obj
             .get("updated_at_unix_ms")
             .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
+            .ok_or_else(|| {
+                Error::Protocol("missing `updated_at_unix_ms` in function pool".into())
+            })?;
         let next_revision = match obj.get("next_revision") {
             None | Some(JsonValue::Null) => None,
             Some(v) => {
@@ -784,20 +821,15 @@ impl DeleteFunctionPoolResponse {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self> {
-        let obj = val.as_object().ok_or_else(|| {
-            Error::Protocol("expected JSON object for delete function pool response".into())
-        })?;
+        let ctx = "delete function pool response";
+        let obj = val
+            .as_object()
+            .ok_or_else(|| Error::Protocol(format!("expected JSON object for {ctx}")))?;
         let deleted = obj
             .get("deleted")
             .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let name = obj
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| {
-                Error::Protocol("missing `name` in delete function pool response".into())
-            })?
-            .to_owned();
+            .ok_or_else(|| Error::Protocol(format!("missing `deleted` in {ctx}")))?;
+        let name = parse_non_empty_string_field(obj, "name", ctx)?;
         Ok(Self { deleted, name })
     }
 }
@@ -1333,16 +1365,24 @@ impl Client {
             .request("POST", path, &headers, Some(payload.as_bytes()))?;
         ensure_success(path, &resp, &[200, 201])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPool::from_json_value(&val)
+        require_public_function_pool(FunctionPool::from_json_value(&val)?)
     }
 
     /// `GET /v1/functions[?tenant_id=<id>]` — list function pools visible to the caller.
     pub fn list_functions(&self, tenant_id: Option<u64>) -> Result<FunctionPoolList> {
-        let path = append_tenant_query("/v1/functions".to_owned(), tenant_id)?;
+        let path = append_function_tenant_query("/v1/functions".to_owned(), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPoolList::from_json_value(&val)
+        let list = FunctionPoolList::from_json_value(&val)?;
+        for f in &list.functions {
+            if f.next_revision.is_none() || f.revisions.is_none() {
+                return Err(Error::Protocol(
+                    "public function pool response missing `next_revision` or `revisions`".into(),
+                ));
+            }
+        }
+        Ok(list)
     }
 
     /// `GET /v1/internal/functions` — admin-only discovery listing all function pools across tenants.
@@ -1351,17 +1391,21 @@ impl Client {
         let resp = self.http()?.request("GET", path, &[], None)?;
         ensure_success(path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPoolList::from_json_value(&val)
+        let list = FunctionPoolList::from_json_value(&val)?;
+        for f in &list.functions {
+            require_internal_function_pool(f)?;
+        }
+        Ok(list)
     }
 
     /// `GET /v1/functions/<name>[?tenant_id=<id>]` — fetch one function pool.
     pub fn get_function(&self, name: &str, tenant_id: Option<u64>) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPool::from_json_value(&val)
+        require_public_function_pool(FunctionPool::from_json_value(&val)?)
     }
 
     /// `GET /v1/functions/<name>/status[?tenant_id=<id>]` — fetch per-revision counts and last queue sample.
@@ -1371,7 +1415,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionStatus> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}/status"), tenant_id)?;
+        let path = append_function_tenant_query(format!("/v1/functions/{seg}/status"), tenant_id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -1386,7 +1430,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<FunctionPool> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -1394,7 +1438,7 @@ impl Client {
             .request("PATCH", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPool::from_json_value(&val)
+        require_public_function_pool(FunctionPool::from_json_value(&val)?)
     }
 
     /// `POST /v1/functions/<name>/rollback[?tenant_id=<id>]` — roll back to a retained revision.
@@ -1408,7 +1452,7 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_tenant_query(format!("/v1/functions/{seg}/rollback"), tenant_id)?;
+        let path = append_function_tenant_query(format!("/v1/functions/{seg}/rollback"), tenant_id);
         let mut body = JsonObject::new();
         body.insert("revision".into(), JsonValue::from(revision));
         let payload = JsonValue::Object(body).to_json_string();
@@ -1418,10 +1462,13 @@ impl Client {
             .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
-        FunctionPool::from_json_value(&val)
+        require_public_function_pool(FunctionPool::from_json_value(&val)?)
     }
 
     /// `DELETE /v1/functions/<name>/revisions/<revision>[?tenant_id=<id>]` — retire a non-current revision.
+    ///
+    /// Not retried by the client on socket drop: a retry after an unheard success returns
+    /// HTTP 404, which reads as if the revision never existed.
     pub fn retire_function_revision(
         &self,
         name: &str,
@@ -1432,11 +1479,13 @@ impl Client {
         if revision == 0 {
             return Err(Error::InvalidInput("`revision` must be >= 1".into()));
         }
-        let path = append_tenant_query(
+        let path = append_function_tenant_query(
             format!("/v1/functions/{seg}/revisions/{revision}"),
             tenant_id,
-        )?;
-        let resp = self.http()?.request("DELETE", &path, &[], None)?;
+        );
+        let resp = self
+            .http()?
+            .request_with_idempotency("DELETE", &path, &[], None, false)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         RetireFunctionRevisionResponse::from_json_value(&val)
@@ -1465,7 +1514,7 @@ impl Client {
         tenant_id: Option<u64>,
     ) -> Result<DeleteFunctionPoolResponse> {
         let seg = validate_path_segment(name, "name")?;
-        let path = append_tenant_query(format!("/v1/functions/{seg}"), tenant_id)?;
+        let path = append_function_tenant_query(format!("/v1/functions/{seg}"), tenant_id);
         let resp = self.http()?.request("DELETE", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
