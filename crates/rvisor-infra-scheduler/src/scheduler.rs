@@ -3940,7 +3940,8 @@ fn handle_exit_report(
         return;
     }
 
-    if commit_exit(shared, rec) {
+    let result = (!report.result.is_zero()).then_some(report.result);
+    if commit_exit(shared, rec, result) {
         let ack = WorkerMessage::ExitAck {
             job_id: rec.job_id,
             attempt: rec.attempt,
@@ -3950,12 +3951,18 @@ fn handle_exit_report(
     }
 }
 
-/// Append `rec` to the log and stop tracking the job once its exit is recorded. Returns whether
-/// the worker may retire the exit from its outbox.
-fn commit_exit(shared: &SchedulerShared, rec: ExitRecord) -> bool {
+/// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
+/// recorded. Returns whether the worker may retire the exit from its outbox.
+fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
     let leader_term = shared.lock_state().leader_term;
 
-    let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
+    let append_res = match result {
+        Some(blob) => shared
+            .log
+            .append_exit_with_result(leader_term, rec, Some(blob)),
+        None => shared.log.append_exit(leader_term, rec),
+    };
+    let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
             let summary = {
@@ -4128,7 +4135,7 @@ fn submit_scheduler_exit(
         true
     };
 
-    if !commit_exit(shared, rec) && !shared.is_shutdown() {
+    if !commit_exit(shared, rec, None) && !shared.is_shutdown() {
         let mut state = shared.lock_state();
         state.enqueue_pending_exit(rec, ready_failure_message, ready_reported, Instant::now());
     }
@@ -4189,7 +4196,7 @@ fn retry_pending_exits(shared: &SchedulerShared) {
                 entry.ready_reported = true;
             }
         }
-        if !commit_exit(shared, entry.record) && !shared.is_shutdown() {
+        if !commit_exit(shared, entry.record, None) && !shared.is_shutdown() {
             let mut state = shared.lock_state();
             state.enqueue_pending_exit(
                 entry.record,
