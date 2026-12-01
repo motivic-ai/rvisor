@@ -92,7 +92,7 @@ pub use live_upgrade::{
     adopt_handover_gpu_state, format_job_dir_name, handover_job_ids, parse_job_dir_name,
     scan_job_run_dirs,
 };
-pub use net::{EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
+pub use net::{BoundWorkerNet, EgressUplinkMode, NetConfig, StandbyWorkerNet, WorkerNet};
 pub use pager_hook::PagerLifecycleHook;
 pub use pool::{PrestartedWarden, WardenPool, WardenPoolConfig};
 pub use probe::{
