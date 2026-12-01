@@ -34,10 +34,10 @@ use rvisor_protocol::{HostArch, JobId, PreemptionOutcome};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, CloneContext, CloneResetHook, ExposureTracker,
     FsRootRef, GpuSnapshotMeta, HostResourceRebuilder, IdentityRewriteHook, LogicalPageRange,
-    MigrationRowView, MultiHopSchemaStep, PassPolicy, PassScheduler, PassTrigger, RebuildContext,
-    RestoreInput, RestoreOptions, SavedClocks, SchemaRegistry, SnapshotEngine, SnapshotError,
-    SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, TableSource, TableTarget,
-    TransientSecretsProvider, address_space_object_id,
+    MigrationRowView, MultiHopSchemaStep, PassPolicy, PassScheduler, PassTrigger, RVIM_FS_KIND,
+    RebuildContext, RestoreInput, RestoreOptions, SavedClocks, SchemaRegistry, SnapshotEngine,
+    SnapshotError, SnapshotLineage, SnapshotManifest, SnapshotMode, SnapshotParts, TableSource,
+    TableTarget, TransientSecretsProvider, address_space_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -548,6 +548,24 @@ fn snapshot_parts_validation_and_manifest_roundtrip() {
     let (gpu_id, _) = good_gpu.commit(&store).unwrap();
     let loaded_gpu = SnapshotManifest::load(&store, &gpu_id).unwrap();
     assert_eq!(loaded_gpu, good_gpu);
+
+    let mut image_root = fs_only_manifest.clone();
+    image_root.fs_roots[0].fs_kind = RVIM_FS_KIND.into();
+    for version in [1, 2] {
+        image_root.format_version = version;
+        let err = image_root.validate().unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::InvalidManifest(m) if m.contains("needs manifest version 3")),
+            "version {version}: {err:?}"
+        );
+        assert!(image_root.commit(&store).is_err());
+    }
+    image_root.format_version = 3;
+    let (image_id, _) = image_root.commit(&store).unwrap();
+    assert_eq!(
+        SnapshotManifest::load(&store, &image_id).unwrap(),
+        image_root
+    );
 }
 
 // ===========================================================================
