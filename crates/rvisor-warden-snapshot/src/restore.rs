@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rvisor_blob::{BlobId, BlobStore, DEFAULT_FETCH_UNIT};
-use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_STACK};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
@@ -773,6 +773,11 @@ fn restore_image_mapping<P: Platform>(
         vma.len,
         install,
         MAP_FIXED
+            | if flags.contains(MappingFlags::STACK) {
+                MAP_STACK
+            } else {
+                0
+            }
             | if flags.is_shared() {
                 MAP_SHARED
             } else {

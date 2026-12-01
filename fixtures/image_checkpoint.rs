@@ -30,6 +30,9 @@ fn main() {
         shared.write_volatile(0x45);
         private.add(4096).write_volatile(0x67);
         assert_eq!(private.read_volatile(), 0x45);
+        if std::env::args().nth(1).as_deref() == Some("dirty-tail") {
+            shared.add(12287).write_volatile(0xa6);
+        }
     }
     let state = std::hint::black_box(vec![0x98; 51_137]);
     println!("READY");

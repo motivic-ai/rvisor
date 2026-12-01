@@ -504,7 +504,7 @@ fn teardown_releases_every_page_cache_frame() {
     assert_eq!(m.finish(), 0);
 }
 
-/// The guard `snapshot_live` consults refuses an image root, touched or not.
+/// A memory-only capture of an opaque image source must still refuse its missing filesystem.
 #[test]
 fn snapshot_guard_refuses_an_image_root() {
     let tmp = TempDir::new("guard");
@@ -752,11 +752,24 @@ mod live {
 
     #[test]
     fn restored_image_preserves_open_file_and_memory() {
+        run_image_checkpoint(false);
+    }
+
+    #[test]
+    fn image_checkpoint_refuses_cached_bytes_beyond_eof() {
+        run_image_checkpoint(true);
+    }
+
+    fn run_image_checkpoint(dirty_tail: bool) {
         let tmp = TempDir::new("restore");
         let elf = fs::read(build_fixture(&tmp.0, "image_checkpoint")).unwrap();
         let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
         let image = source.reader().image_id();
-        let boot = resolve_image_boot(&store, &image, vec!["/bin/probe".into()], &[]).unwrap();
+        let mut argv = vec!["/bin/probe".into()];
+        if dirty_tail {
+            argv.push("dirty-tail".into());
+        }
+        let boot = resolve_image_boot(&store, &image, argv, &[]).unwrap();
         let console = Console::capture();
         let mut original = RunningSandbox::launch_native(boot).unwrap();
         let deadline = Instant::now() + GUEST_TIMEOUT;
@@ -773,9 +786,30 @@ mod live {
         } else {
             HostArch::X86_64
         };
-        let committed = original
-            .snapshot_live(&store, CaptureOptions::durable_full(JobId::new(2, 1), arch))
+        // A pre-seeded index can have missing children in a distinct destination.
+        let destination: Arc<dyn BlobStore> =
+            Arc::new(LocalDirStore::open(tmp.0.join("snapshot-store")).unwrap());
+        destination
+            .put(&image, &store.get_verified(&image).unwrap())
             .unwrap();
+        let capture = original.snapshot_live(
+            &destination,
+            CaptureOptions::durable_full(JobId::new(2, 1), arch),
+        );
+        if dirty_tail {
+            let err = capture.expect_err("must refuse nonzero cache bytes past EOF");
+            assert!(err.to_string().contains("cached bytes past EOF"), "{err}");
+            original.send_sigkill().unwrap();
+            assert_eq!(
+                original
+                    .recv_completion_timeout(GUEST_TIMEOUT)
+                    .unwrap()
+                    .live_frames_after_teardown,
+                0
+            );
+            return;
+        }
+        let committed = capture.unwrap();
         assert!(
             committed
                 .manifest
@@ -792,7 +826,7 @@ mod live {
             0
         );
         let (mut restored, _) = RunningSandbox::restore_native(
-            &store,
+            &destination,
             &committed.manifest_id,
             rvisor_warden_snapshot::RestoreOptions::resume(1),
         )

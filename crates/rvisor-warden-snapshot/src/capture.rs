@@ -641,6 +641,11 @@ impl FrozenSnapshot {
         self.stw_pause_ns
     }
 
+    /// Include companion filesystem and task capture performed under the same stop.
+    pub fn add_stopped_time(&mut self, nanos: u64) {
+        self.stw_pause_ns = self.stw_pause_ns.saturating_add(nanos);
+    }
+
     /// Breakdown `(table_dump_ns, write_protect_ns)` of the STW pause.
     #[inline]
     pub fn pause_breakdown_ns(&self) -> (u64, u64) {
@@ -1078,11 +1083,37 @@ impl SnapshotEngine {
             options.stw_timeout,
             kick_vcpu,
         )?;
+        let pause_start_ns = host().monotonic_nanos();
         let (address_spaces, image_files) = resolve_stopped()?;
         if let Some(mm) = input.mm {
             refuse_device_mappings(mm, &address_spaces)?;
+            // A MAP_SHARED writer may store bytes after EOF within the final
+            // cached page. RVIM stores file bytes only. Reject this cache state
+            // before publishing a snapshot that would silently zero those bytes.
+            for fc in image_files.keys() {
+                let size = mm.file_content_size(*fc)?;
+                let first = (size % PAGE_SIZE_U64) as usize;
+                if first == 0 {
+                    continue;
+                }
+                if let Some((slice, _)) =
+                    mm.file_content_extent_for_page(*fc, size / PAGE_SIZE_U64)?
+                {
+                    let mut tail = [0; PAGE_SIZE];
+                    let bytes = &mut tail[first..];
+                    mm.pool()
+                        .copy_from_guest(slice.extent, slice.byte_offset() + first as u64, bytes)
+                        .map_err(|_| {
+                            SnapshotError::InvalidArgument("unable to read image cache tail".into())
+                        })?;
+                    if !is_all_zero(bytes) {
+                        return Err(SnapshotError::InvalidArgument(
+                            "image mapping contains cached bytes past EOF".into(),
+                        ));
+                    }
+                }
+            }
         }
-        let pause_start_ns = host().monotonic_nanos();
 
         // 2. Capture guest clocks via ClockRebase or raw host clocks (Rule H1).
         let saved_clocks = match input.clock_rebase {

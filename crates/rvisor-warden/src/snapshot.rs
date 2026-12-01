@@ -299,6 +299,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
             // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
             // `/proc/<tgid>` metadata) while the world is still stopped under STW.
+            let companion_start = rvisor_kernel_core::host().monotonic_nanos();
             let stw_capture_res: Result<(), SnapshotError> = (|| {
                 let thread = self.quiescence.register();
                 let kernel_opt = self.kernel.upgrade();
@@ -414,13 +415,24 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 return Err(WardenError::Snapshot(err));
             }
 
+            frozen.add_stopped_time(
+                rvisor_kernel_core::host()
+                    .monotonic_nanos()
+                    .saturating_sub(companion_start),
+            );
             let Some(end) = end else {
                 let _ = stopped.resume();
                 break 'phase1 (frozen, commit);
             };
             // Ending modes: the world stays stopped through the commit, and the guest is
             // killed before it resumes, so it never runs past the captured point.
-            let committed = frozen.commit_to_store(store)?;
+            let commit_start = rvisor_kernel_core::host().monotonic_nanos();
+            let mut committed = frozen.commit_to_store(store)?;
+            committed.stats.stw_pause_ns = committed.stats.stw_pause_ns.saturating_add(
+                rvisor_kernel_core::host()
+                    .monotonic_nanos()
+                    .saturating_sub(commit_start),
+            );
             *lineage_guard = committed.lineage.clone();
             if end(&committed) {
                 let thread = self.quiescence.register();

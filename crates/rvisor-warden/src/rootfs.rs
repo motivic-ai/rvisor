@@ -223,25 +223,26 @@ pub(crate) fn checkpoint_image_root(
     store: &Arc<dyn BlobStore>,
 ) -> Result<(BlobId, ImageFileInodes), WardenError> {
     let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), &MOUNTPOINTS, true)?;
-    if !Arc::ptr_eq(&base.store, store) && store.head(&base.reader.image_id())?.is_none() {
-        for id in base
-            .reader
-            .refs()
-            .iter()
-            .chain(std::iter::once(&base.reader.image_id()))
-        {
-            if store.head(id)?.is_none() {
-                let bytes = base.store.get_verified(id)?;
-                store.put(id, &bytes)?;
-            }
-        }
-    }
     let (export, inode_map) = rvisor_image::commit_delta_with_inode_map(
         store.as_ref(),
         base.reader(),
         &delta,
         &IngestOptions::default(),
     )?;
+    if !Arc::ptr_eq(&base.store, store) {
+        // The destination may already hold a deduplicated index but only some
+        // of its children. Publish a snapshot only once its entire root is available.
+        for id in export
+            .reader
+            .refs()
+            .iter()
+            .chain(std::iter::once(&export.image_id))
+        {
+            if store.head(id)?.is_none() {
+                store.put(id, &base.store.get_verified(id)?)?;
+            }
+        }
+    }
     let mut files = ImageFileInodes::new();
     for (fc, ino) in efs.snapshot_file_inodes() {
         let id = ino
