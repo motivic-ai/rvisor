@@ -292,23 +292,35 @@ fn udp_socket(ip: IpAddr) -> Res<UdpSocket> {
     Ok(s)
 }
 
-fn host_mtu(ip: IpAddr) -> usize {
-    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
-    if ip.is_loopback() {
-        return read("/sys/class/net/lo/mtu".to_owned())
+// MTU of the link the kernel routes `peer` over (longest-prefix match in `/proc/net/route`), so
+// an unrelated interface with a smaller MTU does not raise a false fragmentation warning.
+// 0 when unknown: an IPv6 peer, or no matching route.
+fn link_mtu(peer: IpAddr) -> usize {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let mtu_of = |iface: &str| {
+        read(&format!("/sys/class/net/{iface}/mtu"))
             .trim()
             .parse()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    };
+    if peer.is_loopback() {
+        return mtu_of("lo");
     }
-    let Ok(dir) = std::fs::read_dir("/sys/class/net") else {
+    let IpAddr::V4(peer) = peer else {
         return 0;
     };
-    dir.flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "lo" && read(format!("/sys/class/net/{n}/operstate")).trim() != "down")
-        .filter_map(|n| read(format!("/sys/class/net/{n}/mtu")).trim().parse().ok())
-        .min()
-        .unwrap_or(0)
+    let peer = u32::from(peer);
+    read("/proc/net/route")
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let dst = u32::from_be(u32::from_str_radix(f.get(1)?, 16).ok()?);
+            let mask = u32::from_be(u32::from_str_radix(f.get(7)?, 16).ok()?);
+            (peer & mask == dst).then(|| (mask.count_ones(), f[0].to_owned()))
+        })
+        .max_by_key(|(bits, _)| *bits)
+        .map_or(0, |(_, iface)| mtu_of(&iface))
 }
 
 // Cumulative kernel receive-buffer drop counters for UDP sockets bound to `port` from
@@ -1076,7 +1088,7 @@ fn run_role_b(peer_ctl: SocketAddr, connect_deadline: Duration, announce: bool) 
 
     ctl.send(&format!(
         "READY {sw2_tunnel_port} {native_echo_port} {sw2_rcv} {sw2_snd} {} {sw2_gso}",
-        host_mtu(local_ip)
+        link_mtu(peer_ctl.ip())
     ))?;
 
     let mut mesh_bulk_before: Option<(RouteCounters, Option<u64>)> = None;
@@ -1279,7 +1291,7 @@ fn run_role_a(
     };
     let tunnel_wire = TUNNEL_BULK_UDP_LEN + outer_hdr;
     let native_wire = BULK_PAYLOAD + outer_hdr;
-    let host_a_mtu = host_mtu(local_ip);
+    let host_a_mtu = link_mtu(host_b_ip);
     let cpus = thread::available_parallelism().map_or(0, |n| n.get());
 
     println!(
@@ -1323,7 +1335,7 @@ fn run_role_a(
         );
     }
     println!(
-        "mtu: host_a={host_a_mtu}, host_b={host_b_mtu} (loopback if single-host, else smallest active non-loopback link); tunnel bulk datagram={tunnel_wire} B"
+        "mtu: host_a={host_a_mtu}, host_b={host_b_mtu} (the link each host routes the other over; 0 = unknown); tunnel bulk datagram={tunnel_wire} B"
     );
     if host_a_mtu > 0 && host_b_mtu > 0 && host_a_mtu.min(host_b_mtu) < tunnel_wire {
         println!(
