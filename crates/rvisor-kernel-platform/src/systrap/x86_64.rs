@@ -5972,8 +5972,10 @@ impl StubPool {
     fn pooled_pids(&self) -> Vec<i32> {
         self.shared.lock().ready.iter().map(|s| s.pid).collect()
     }
+}
 
-    fn shutdown_and_join(&mut self) {
+impl Drop for StubPool {
+    fn drop(&mut self) {
         let drained: Vec<StubProcess> = {
             let mut st = self.shared.lock();
             st.shutdown = true;
@@ -5986,12 +5988,6 @@ impl StubPool {
         }
         let leftover: Vec<StubProcess> = self.shared.lock().ready.drain(..).collect();
         drop(leftover);
-    }
-}
-
-impl Drop for StubPool {
-    fn drop(&mut self) {
-        self.shutdown_and_join();
     }
 }
 
@@ -7624,9 +7620,7 @@ impl Drop for SeccompTrapPlatform {
     fn drop(&mut self) {
         // Stop and join the refill thread and reap all pooled stubs first so no new
         // stub is spawned while live and dying spaces are torn down.
-        if let Some(mut pool) = self.stub_pool.take() {
-            pool.shutdown_and_join();
-        }
+        drop(self.stub_pool.take());
         // Kill and synchronously reap all remaining non-handed-off stub processes.
         let remaining = self.spaces.drain_values();
         for stub in remaining {
@@ -9540,14 +9534,16 @@ mod tests {
     }
 
     fn max_backoff_attempts(elapsed: Duration) -> u64 {
+        const EXPECTED_INITIAL: Duration = Duration::from_millis(50);
+        const EXPECTED_MAX: Duration = Duration::from_secs(2);
         let mut remaining = elapsed;
-        let mut delay = REFILL_BACKOFF_INITIAL;
+        let mut delay = EXPECTED_INITIAL;
         // +2 slack for an already-waking retry at measurement start plus timer jitter.
         let mut allowed = 2u64;
         while remaining >= delay {
             remaining -= delay;
             allowed += 1;
-            delay = (delay * 2).min(REFILL_BACKOFF_MAX);
+            delay = (delay * 2).min(EXPECTED_MAX);
         }
         allowed
     }
@@ -9608,6 +9604,24 @@ mod tests {
                 .count()
         }
 
+        fn count_self_tasks() -> usize {
+            std::fs::read_dir("/proc/self/task")
+                .expect("read /proc/self/task")
+                .filter_map(Result::ok)
+                .count()
+        }
+
+        fn wait_for_task_count(expected: usize, timeout: Duration) -> usize {
+            let start = std::time::Instant::now();
+            loop {
+                let count = count_self_tasks();
+                if count == expected || start.elapsed() >= timeout {
+                    return count;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` takes integer arguments.
         let rc = unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
         assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER failed");
@@ -9618,6 +9632,7 @@ mod tests {
                 .expect("warmup platform"),
         );
         let fds_before = count_self_fds();
+        let tasks_before = count_self_tasks();
 
         // 1. Drop immediately after creation.
         for _ in 0..16 {
@@ -9662,6 +9677,13 @@ mod tests {
             )
             .expect("platform");
             wait_for_pool_ready(&plat, 3, Duration::from_secs(5));
+            // Wait for any already-joined refill thread from step 2 to unlink from /proc/self/task.
+            let tasks_during = wait_for_task_count(tasks_before + 1, Duration::from_secs(5));
+            assert_eq!(
+                tasks_during,
+                tasks_before + 1,
+                "expected one refill thread while pool is alive: before={tasks_before}, during={tasks_during}"
+            );
             let s1 = plat.new_address_space().expect("s1");
             let s2 = plat.new_address_space().expect("s2");
             let _s3 = plat.new_address_space().expect("s3");
@@ -9685,6 +9707,12 @@ mod tests {
         assert_eq!(
             fds_after, fds_before,
             "fd leak after pool drops: before={fds_before}, after={fds_after}"
+        );
+        // pthread_join wakes on clear_child_tid before the kernel unlinks the task from /proc/self/task.
+        let tasks_after = wait_for_task_count(tasks_before, Duration::from_secs(5));
+        assert_eq!(
+            tasks_after, tasks_before,
+            "thread leak after pool drops: before={tasks_before}, after={tasks_after}"
         );
     }
 
@@ -9835,29 +9863,45 @@ mod tests {
             );
         }
 
+        let count_live_spaces = || -> usize {
+            plat.spaces
+                .shards
+                .iter()
+                .map(|s| {
+                    s.0.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len()
+                })
+                .sum()
+        };
+
         let mut all_pids = plat.debug_pooled_stub_pids();
-        let mut live = 0usize;
         for _ in 0..24 {
             let space = plat.new_address_space().expect("new_address_space");
-            live += 1;
             all_pids.push(plat.stub_pid(space).expect("stub_pid"));
+            let live = count_live_spaces();
+            assert_eq!(live, 1, "expected 1 live space after create");
             let (ready, in_flight) = {
                 let st = pool.shared.lock();
                 (st.ready.len(), usize::from(st.in_flight))
             };
             let dying = plat.dying.len();
-            assert!(ready <= TARGET, "ready={ready} > target={TARGET}");
             assert!(
                 ready + in_flight <= TARGET,
                 "ready+in_flight={} > target={TARGET}",
                 ready + in_flight
             );
             assert!(dying <= MAX_DYING_STUBS);
-            assert!(live + ready + in_flight + dying <= live + TARGET + MAX_DYING_STUBS);
+            assert!(
+                live + ready + in_flight + dying <= 1 + TARGET + MAX_DYING_STUBS,
+                "total tracked stubs {} exceeded bound",
+                live + ready + in_flight + dying
+            );
 
             plat.destroy_address_space(space)
                 .expect("destroy_address_space");
-            live -= 1;
+            let live = count_live_spaces();
+            assert_eq!(live, 0, "expected 0 live spaces after destroy");
             let (ready, in_flight) = {
                 let st = pool.shared.lock();
                 (st.ready.len(), usize::from(st.in_flight))
@@ -9865,7 +9909,11 @@ mod tests {
             let dying = plat.dying.len();
             assert!(ready + in_flight <= TARGET);
             assert!(dying <= MAX_DYING_STUBS);
-            assert!(live + ready + in_flight + dying <= live + TARGET + MAX_DYING_STUBS);
+            assert!(
+                live + ready + in_flight + dying <= TARGET + MAX_DYING_STUBS,
+                "total tracked stubs {} exceeded bound",
+                live + ready + in_flight + dying
+            );
         }
         all_pids.extend(plat.debug_pooled_stub_pids());
         drop(plat);
@@ -10283,6 +10331,138 @@ mod tests {
         all_pids.dedup();
         for pid in all_pids {
             assert_pid_fully_reaped(pid);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_pooled_space_writable_alias_drops_usertrap_patches() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::{PAGE_SIZE, X86_64};
+        use rvisor_kernel_core::Host;
+
+        if !has_kernel_fsgsbase() {
+            eprintln!("skipping: no FSGSBASE, patching is off");
+            return;
+        }
+
+        const CODE_VA: u64 = 0x0100_0000;
+        const ALIAS_VA: u64 = 0x0200_0000;
+        const SYS_GETPID: u64 = 39;
+        let threshold = SeccompTrapConfig::DEFAULT_PATCH_THRESHOLD;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default()
+                .with_patch_threshold(threshold)
+                .with_stub_pool_size(1),
+        )
+        .expect("plat");
+
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(5));
+        let pooled_pids = plat.debug_pooled_stub_pids();
+        let space = plat.new_address_space().expect("pooled space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        assert!(
+            pooled_pids.contains(&pid),
+            "expected pooled stub hit: pid {pid} not in {pooled_pids:?}"
+        );
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // `L: mov eax, 39; syscall; jmp L`
+        let code: [u8; 9] = [0xb8, 0x27, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xf7];
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let hammer = |n: u32| {
+            for _ in 0..n {
+                let mut regs = X86_64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+                assert_eq!(regs.orig_rax, SYS_GETPID);
+            }
+        };
+
+        hammer(threshold + 2);
+        assert_eq!(
+            plat.debug_usertrap_stats(space)
+                .expect("usertrap stats")
+                .patched_sites,
+            1
+        );
+
+        let code_mapping = || -> String {
+            let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+            let want = format!("{CODE_VA:08x}-");
+            maps.lines()
+                .find(|l| l.starts_with(&want))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(code_mapping().contains("rvisor-usertrap"));
+
+        let other = plat.new_address_space().expect("second space");
+        let other_pid = plat.stub_pid(other).expect("other pid");
+        plat.map(
+            other,
+            GuestRange::new(ALIAS_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("writable alias in second space");
+
+        assert_eq!(
+            plat.debug_usertrap_stats(space)
+                .expect("usertrap stats")
+                .patched_sites,
+            0,
+            "writable alias in second space must drop patched site in pooled space"
+        );
+        assert!(
+            !code_mapping().contains("rvisor-usertrap"),
+            "pooled space still maps rvisor-usertrap after writable alias"
+        );
+
+        hammer(threshold * 2);
+        assert_eq!(
+            plat.debug_usertrap_stats(space)
+                .expect("usertrap stats")
+                .patched_sites,
+            0,
+            "a page with a writable alias is never re-patched"
+        );
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(other).expect("destroy other");
+        plat.destroy_address_space(space).expect("destroy space");
+        let mut pids = vec![pid, other_pid];
+        pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for p in pids {
+            assert_pid_fully_reaped(p);
         }
         host.release_region(code_reg.id).expect("release");
     }

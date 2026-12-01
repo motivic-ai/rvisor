@@ -61,6 +61,9 @@ pub struct SeccompTrapConfig {
     /// `new_address_space` on x86-64, capped at [`Self::MAX_STUB_POOL_SIZE`] (`8`).
     ///
     /// `0` disables the pool and spawns no refill thread. arm64 ignores this field.
+    /// With a non-zero [`Self::handover_lifeline_ns`], each pooled stub probes its
+    /// lifeline at that period like a stub in use, so an idle pool is not free of
+    /// wake-ups.
     pub stub_pool_size: usize,
 }
 
