@@ -8,11 +8,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use rvisor_blob::{BlobId, BlobStore, LocalDirStore, hash_data, hash_index};
 use rvisor_image::receipt::ImageBuildReceipt;
 use rvisor_image::registry::TargetPlatform;
@@ -1268,6 +1270,124 @@ fn context_byte_budget_refused_while_streaming_before_writer_finishes() {
     assert!(
         chunks_sent.load(Ordering::Acquire) < TOTAL_CHUNKS,
         "writer sent all {TOTAL_CHUNKS} chunks"
+    );
+}
+
+#[test]
+fn context_uncompressed_budget_refused_while_streaming_gzip_before_writer_finishes() {
+    const UNCOMPRESSED_BUDGET: u64 = 64 * 1024;
+    const TOTAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+    const FIRST_PHASE_BYTES: usize = 256 * 1024;
+    let stack =
+        TestStack::new(|cfg, _, _| cfg.with_context_upload_limits(UNCOMPRESSED_BUDGET, 1000));
+
+    let stream = TcpStream::connect(stack.addr()).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut writer_stream = stream.try_clone().expect("clone tcp stream");
+    writer_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let writer_finished = Arc::new(AtomicBool::new(false));
+    let wire_bytes_sent = Arc::new(AtomicUsize::new(0));
+
+    let writer_stop = Arc::clone(&stop_signal);
+    let finished_flag = Arc::clone(&writer_finished);
+    let wire_counter = Arc::clone(&wire_bytes_sent);
+    let addr = stack.addr();
+
+    let writer = thread::spawn(move || {
+        let head = format!(
+            "POST /v1/image-builds/contexts HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        if writer_stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        let hdr = tar_header("zeros.bin", TOTAL_FILE_BYTES as u64);
+        gz.write_all(&hdr).expect("gz tar header");
+        let zero_block = [0u8; 32 * 1024];
+        let mut written = 0usize;
+        while written < FIRST_PHASE_BYTES {
+            let step = zero_block.len().min(FIRST_PHASE_BYTES - written);
+            gz.write_all(&zero_block[..step]).expect("gz zeros");
+            written += step;
+        }
+        gz.flush().expect("gz sync flush");
+
+        let first_chunk = std::mem::take(gz.get_mut());
+        assert!(!first_chunk.is_empty());
+        let prefix = format!("{:x}\r\n", first_chunk.len());
+        let chunk_wire = prefix.len() + first_chunk.len() + 2;
+        if writer_stream.write_all(prefix.as_bytes()).is_err()
+            || writer_stream.write_all(&first_chunk).is_err()
+            || writer_stream.write_all(b"\r\n").is_err()
+        {
+            return;
+        }
+        wire_counter.fetch_add(chunk_wire, Ordering::AcqRel);
+
+        // Wait for the reader to observe 413 without sleeping; if the uncompressed budget were
+        // disabled, the timeout expires and we send the rest of the tiny compressed stream so the
+        // server returns 201 and fails the test cleanly.
+        let (lock, cv) = &*writer_stop;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(1), |done| !*done)
+            .unwrap();
+        if *guard {
+            return;
+        }
+        drop(guard);
+
+        while written < TOTAL_FILE_BYTES {
+            let step = zero_block.len().min(TOTAL_FILE_BYTES - written);
+            gz.write_all(&zero_block[..step]).expect("gz rest zeros");
+            written += step;
+        }
+        gz.write_all(&[0u8; 1024]).expect("gz tar eof");
+        let rest_chunk = gz.finish().expect("gz finish");
+        let rest_prefix = format!("{:x}\r\n", rest_chunk.len());
+        let rest_wire = rest_prefix.len() + rest_chunk.len() + 2 + 5;
+        if writer_stream.write_all(rest_prefix.as_bytes()).is_err()
+            || writer_stream.write_all(&rest_chunk).is_err()
+            || writer_stream.write_all(b"\r\n0\r\n\r\n").is_err()
+        {
+            return;
+        }
+        wire_counter.fetch_add(rest_wire, Ordering::AcqRel);
+        finished_flag.store(true, Ordering::Release);
+    });
+
+    let start = Instant::now();
+    let resp = read_response(stream);
+    let elapsed = start.elapsed();
+    let finished_before_resp = writer_finished.load(Ordering::Acquire);
+    {
+        let (lock, cv) = &*stop_signal;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let _ = writer.join();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "refusal took too long: {elapsed:?}"
+    );
+    assert_eq!(resp.status, 413, "expected 413: {}", resp.body);
+    assert_eq!(resp.error(), Some("context_too_large"));
+    assert!(
+        !finished_before_resp,
+        "server read the entire compressed stream instead of refusing on uncompressed budget"
+    );
+    let wire_sent = wire_bytes_sent.load(Ordering::Acquire);
+    assert!(
+        wire_sent > 0 && (wire_sent as u64) < UNCOMPRESSED_BUDGET,
+        "expected compressed wire bytes ({wire_sent}) to stay far under archive wire budget"
     );
 }
 

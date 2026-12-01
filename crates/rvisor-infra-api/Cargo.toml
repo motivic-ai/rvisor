@@ -18,6 +18,9 @@ rvisor-infra-svid = { workspace = true }
 ring = { workspace = true }
 socket2 = { workspace = true }
 
+[dev-dependencies]
+flate2 = { workspace = true }
+
 [[bench]]
 name = "api_perf"
 harness = false
