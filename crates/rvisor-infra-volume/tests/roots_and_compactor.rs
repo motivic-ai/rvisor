@@ -149,6 +149,7 @@ fn query_all_gc_roots_multi_volume_snapshots_tails_dedup_and_pagination() {
     let (s1, _, _) = svc
         .open_session(
             1,
+            7,
             JobId {
                 shard: 1,
                 sequence: 1,
@@ -222,6 +223,7 @@ fn query_all_gc_roots_multi_volume_snapshots_tails_dedup_and_pagination() {
     let (s2, _, _) = svc
         .open_session(
             2,
+            7,
             JobId {
                 shard: 1,
                 sequence: 2,
@@ -479,6 +481,7 @@ fn compactor_coalesces_fragmented_file_and_preserves_snapshots() {
     let (sess, _, _) = svc
         .open_session(
             10,
+            7,
             JobId {
                 shard: 2,
                 sequence: 1,
@@ -606,6 +609,7 @@ fn compactor_skips_safely_on_concurrent_write_race() {
     let (writer_sess, _, _) = svc
         .open_session(
             20,
+            7,
             JobId {
                 shard: 3,
                 sequence: 1,
@@ -703,6 +707,7 @@ fn compactor_traverses_deep_directory_tree_iteratively() {
     let (sess, _, _) = svc
         .open_session(
             30,
+            7,
             JobId {
                 shard: 4,
                 sequence: 1,
@@ -805,6 +810,7 @@ fn compactor_preserves_sparse_holes_and_respects_blob_cap() {
     let (sess, _, _) = svc
         .open_session(
             40,
+            7,
             JobId {
                 shard: 5,
                 sequence: 1,

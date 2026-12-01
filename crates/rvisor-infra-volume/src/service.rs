@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobSlice, BlobStore, DEFAULT_BLOB_CAP, MemoryStore};
-use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, WireError};
+use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
 
 use crate::bucket::ExternalObjectStore;
 use crate::clock::{Clock, SystemClock};
@@ -32,7 +32,7 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 1;
+const LOG_CMD_VERSION: u16 = 2;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
@@ -428,6 +428,7 @@ enum LogCommand {
     },
     OpenSession {
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         held_leases: Vec<HeldLease>,
@@ -520,12 +521,14 @@ impl LogCommand {
             }
             Self::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
                 held_leases,
             } => {
                 w.put_u8(2);
                 w.put_u64(*volume_id);
+                w.put_u64(*tenant_id);
                 w.put_job_id(*job_id);
                 w.put_u64(placement_epoch.0);
                 w.put_len(held_leases.len())?;
@@ -712,6 +715,7 @@ impl LogCommand {
             },
             2 => {
                 let volume_id = r.get_u64()?;
+                let tenant_id = r.get_u64()?;
                 let job_id = r.get_job_id()?;
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
                 let n = r.get_len(17)?;
@@ -721,6 +725,7 @@ impl LogCommand {
                 }
                 Self::OpenSession {
                     volume_id,
+                    tenant_id,
                     job_id,
                     placement_epoch,
                     held_leases,
@@ -1384,10 +1389,11 @@ impl VolumeService {
         }
     }
 
-    /// Open a fenced, deduplicated metadata session for `(volume_id, job_id, placement_epoch)`.
+    /// Open a fenced, deduplicated metadata session for `(volume_id, tenant_id, job_id, placement_epoch)`.
     pub fn open_session(
         &self,
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         held_leases: Vec<HeldLease>,
@@ -1397,6 +1403,7 @@ impl VolumeService {
             seq: 0,
             request: VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
                 held_leases,
@@ -1887,12 +1894,14 @@ impl VolumeService {
             }
             VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
                 held_leases,
             } => self.handle_open_session(
                 &mut guard,
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
                 held_leases,
@@ -1901,6 +1910,15 @@ impl VolumeService {
                 job_id,
                 until_unix_ms,
             } => {
+                if env.session_id != 0 {
+                    let (_sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                    if sess_job != job_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {} belongs to job {sess_job:?}, not {job_id:?}",
+                            env.session_id
+                        )));
+                    }
+                }
                 self.append_and_apply_locked(
                     &mut guard,
                     LogCommand::AnnouncePause {
@@ -1969,6 +1987,15 @@ impl VolumeService {
                 })
             }
             VolumeRequest::PollRecalls { volume_id, job_id } => {
+                if env.session_id != 0 {
+                    let (sess_vol, sess_job) = guard.resolve_session(env.session_id)?;
+                    if sess_vol != volume_id || sess_job != job_id {
+                        return Err(VolumeError::PermissionDenied(format!(
+                            "session {} belongs to (vol={sess_vol}, job={sess_job:?}), not (vol={volume_id}, job={job_id:?})",
+                            env.session_id
+                        )));
+                    }
+                }
                 let notices = guard
                     .recall_queues
                     .remove(&(volume_id, job_id))
@@ -2113,12 +2140,20 @@ impl VolumeService {
         &self,
         state: &mut ServiceState,
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
         held_leases: Vec<HeldLease>,
     ) -> Result<VolumeResponse, VolumeError> {
-        if !state.volumes.contains_key(&volume_id) {
-            return Err(VolumeError::NoSuchVolume(volume_id));
+        let vol = state
+            .volumes
+            .get(&volume_id)
+            .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+        if vol.config.tenant_id != tenant_id {
+            return Err(VolumeError::TenantMismatch {
+                volume_id,
+                caller_tenant: tenant_id,
+            });
         }
         if let Some(existing) = state.active_sessions.get(&(volume_id, job_id))
             && placement_epoch < existing.placement_epoch
@@ -2133,6 +2168,7 @@ impl VolumeService {
             state,
             LogCommand::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
                 held_leases,
@@ -3200,6 +3236,7 @@ fn apply_log_command(
         }
         LogCommand::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
             held_leases,
@@ -3208,6 +3245,12 @@ fn apply_log_command(
                 .volumes
                 .get(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
+            if vol.config.tenant_id != tenant_id {
+                return Err(VolumeError::TenantMismatch {
+                    volume_id,
+                    caller_tenant: tenant_id,
+                });
+            }
 
             let mut revoked_leases = Vec::new();
             for held in &held_leases {
@@ -5844,10 +5887,10 @@ mod tests {
                 .unwrap();
         svc1.create_volume(1, VolumeConfig::default()).unwrap();
         let (sa, _, _) = svc1
-            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
             .unwrap();
         let (sb, _, _) = svc1
-            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 2), PlacementEpoch(1), vec![])
             .unwrap();
 
         // Create file + directory, acquire leases under job 1.
@@ -5984,10 +6027,10 @@ mod tests {
         .unwrap();
         svc.create_volume(1, VolumeConfig::default()).unwrap();
         let (sa, _, _) = svc
-            .open_session(1, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 1), PlacementEpoch(1), vec![])
             .unwrap();
         let (sb, _, _) = svc
-            .open_session(1, JobId::new(1, 2), PlacementEpoch(1), vec![])
+            .open_session(1, 0, JobId::new(1, 2), PlacementEpoch(1), vec![])
             .unwrap();
         let VolumeResponse::Attr { attr } = svc
             .execute(VolumeRequestEnvelope {

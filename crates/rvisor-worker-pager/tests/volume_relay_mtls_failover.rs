@@ -139,11 +139,22 @@ fn encode_open_session(
     job_id: JobId,
     placement_epoch: PlacementEpoch,
 ) -> Vec<u8> {
+    encode_open_session_with_tenant(corr_id, volume_id, 0, job_id, placement_epoch)
+}
+
+fn encode_open_session_with_tenant(
+    corr_id: u64,
+    volume_id: u64,
+    tenant_id: u64,
+    job_id: JobId,
+    placement_epoch: PlacementEpoch,
+) -> Vec<u8> {
     VolumeMessage::Request(VolumeRequestEnvelope {
         session_id: 0,
         seq: 0,
         request: VolumeRequest::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
             held_leases: Vec::new(),
@@ -180,6 +191,13 @@ enum MockAction {
     NotLeader(Option<String>),
     /// Serve `OpenSession` (returning `session_id`) and `Lookup` (returning dummy attr).
     Leader { session_id: u64 },
+    /// Enforce `(volume_id -> expected_tenant_id)` on `OpenSession`, recording every observed
+    /// `(volume_id, tenant_id)`, and serve `PollRecalls` / `AnnouncePause` / `Lookup`.
+    TenantEnforcing {
+        owners: std::collections::HashMap<u64, u64>,
+        next_session_id: Arc<std::sync::atomic::AtomicU64>,
+        seen_opens: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    },
     /// Read one request frame and immediately drop the connection (simulating mid-flight crash).
     CrashMidFlight,
 }
@@ -371,6 +389,74 @@ fn handle_mock_conn(
                     message: text,
                 }))
             }
+            MockAction::TenantEnforcing {
+                owners,
+                next_session_id,
+                seen_opens,
+            } => match msg {
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request:
+                        VolumeRequest::OpenSession {
+                            volume_id,
+                            tenant_id,
+                            ..
+                        },
+                    ..
+                }) => {
+                    seen_opens.lock().unwrap().push((volume_id, tenant_id));
+                    match owners.get(&volume_id).copied() {
+                        Some(owner) if owner == tenant_id => {
+                            let sid = next_session_id.fetch_add(1, Ordering::Relaxed);
+                            VolumeMessage::Response(Ok(VolumeResponse::SessionOpened {
+                                session_id: sid,
+                                leader_term: LeaderTerm(1),
+                                revoked_leases: Vec::new(),
+                            }))
+                        }
+                        Some(_) => VolumeMessage::Response(Err(WireVolumeError {
+                            code: rvisor_warden_volume::wire_code::TENANT_MISMATCH,
+                            message: format!(
+                                "tenant {tenant_id} is not authorized to open volume {volume_id}"
+                            ),
+                        })),
+                        None => VolumeMessage::Response(Err(WireVolumeError {
+                            code: 2,
+                            message: format!("volume {volume_id} not found"),
+                        })),
+                    }
+                }
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::PollRecalls { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Recalls {
+                    notices: Vec::new(),
+                })),
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::AnnouncePause { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Unit)),
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::Lookup { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Attr {
+                    attr: InodeAttr {
+                        inode: 100,
+                        parent: ROOT_INODE,
+                        kind: FileKind::Regular,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        size: 4096,
+                        nlink: 1,
+                        mtime_unix_ms: 1_234,
+                        atime_unix_ms: 1_234,
+                    },
+                })),
+                other => VolumeMessage::Response(Err(WireVolumeError {
+                    code: 20,
+                    message: format!("unexpected mock request: {other:?}"),
+                })),
+            },
             MockAction::Leader { session_id } => match msg {
                 VolumeMessage::Request(VolumeRequestEnvelope {
                     request: VolumeRequest::OpenSession { .. },
@@ -1023,4 +1109,176 @@ fn stalled_tls_handshake_respects_deadline_and_fails_over() {
         })
     ));
     assert_eq!(healthy.requests.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn volume_relay_stamps_authoritative_tenant_and_guards_non_session_rpcs() {
+    let vol_t7 = 700u64;
+    let vol_t8 = 800u64;
+    let mut owners = std::collections::HashMap::new();
+    owners.insert(vol_t7, 7);
+    owners.insert(vol_t8, 8);
+    let seen_opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let srv = MockRvvmServer::start(
+        MockAction::TenantEnforcing {
+            owners,
+            next_session_id: Arc::new(std::sync::atomic::AtomicU64::new(500)),
+            seen_opens: Arc::clone(&seen_opens),
+        },
+        None,
+    );
+
+    let relay = SocketVolumeRelayBackend::with_timeout(
+        VolumeRelayEndpoint::Tcp(srv.addr.to_string()),
+        Duration::from_secs(2),
+    );
+    let job_t8 = JobId::new(1, 88);
+    let job_t7 = JobId::new(1, 77);
+    let epoch = PlacementEpoch(1);
+
+    // 1. Sandbox registered for tenant 8 sends OpenSession with spoofed tenant_id = 7 for vol_t7.
+    //    Relay MUST overwrite tenant_id to 8 before forwarding, so backend sees (vol_t7, 8) and
+    //    returns TENANT_MISMATCH (wire code 28).
+    let spoofed_open = encode_open_session_with_tenant(1, vol_t7, 7, job_t8, epoch);
+    let reply = relay
+        .forward(job_t8, 8, epoch, vol_t7, 0, &spoofed_open)
+        .expect("relay forwards stamped OpenSession and returns service error frame");
+    match decode_response(&reply) {
+        Err(err) => assert_eq!(
+            err.code,
+            rvisor_warden_volume::wire_code::TENANT_MISMATCH,
+            "expected TENANT_MISMATCH for spoofed frame, got: {err:?}"
+        ),
+        Ok(other) => panic!("expected TENANT_MISMATCH, got Ok({other:?})"),
+    }
+    assert_eq!(
+        seen_opens.lock().unwrap().as_slice(),
+        &[(vol_t7, 8)],
+        "relay MUST overwrite sandbox-supplied tenant_id=7 with registration tenant_id=8"
+    );
+
+    // 2. Tenant 8 opens its own volume (vol_t8) cleanly.
+    let open_t8 = encode_open_session_with_tenant(2, vol_t8, 0, job_t8, epoch);
+    let reply_t8 = relay
+        .forward(job_t8, 8, epoch, vol_t8, 0, &open_t8)
+        .expect("tenant 8 opening vol_t8 must succeed");
+    let t8_sid = match decode_response(&reply_t8) {
+        Ok(VolumeResponse::SessionOpened { session_id, .. }) => session_id,
+        other => panic!("expected SessionOpened for vol_t8, got: {other:?}"),
+    };
+
+    // 3. PollRecalls and AnnouncePause targeting vol_t7 from tenant 8 (both with session_id=0 and
+    //    with tenant 8's session_id from vol_t8) MUST be rejected by the relay with Unauthorized!
+    for sid in [0u64, t8_sid] {
+        let poll = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: sid,
+            seq: 10 + sid,
+            request: VolumeRequest::PollRecalls {
+                volume_id: vol_t7,
+                job_id: job_t8,
+            },
+        })
+        .encode_frame(100 + sid)
+        .unwrap();
+        assert!(
+            matches!(
+                relay.forward(job_t8, 8, epoch, vol_t7, 10 + sid, &poll),
+                Err(PagerError::Unauthorized(_))
+            ),
+            "PollRecalls on vol_t7 without vol_t7 session (sid={sid}) must be Unauthorized"
+        );
+
+        let pause = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: sid,
+            seq: 20 + sid,
+            request: VolumeRequest::AnnouncePause {
+                job_id: job_t8,
+                until_unix_ms: 9_999_999_999,
+            },
+        })
+        .encode_frame(200 + sid)
+        .unwrap();
+        assert!(
+            matches!(
+                relay.forward(job_t8, 8, epoch, vol_t7, 20 + sid, &pause),
+                Err(PagerError::Unauthorized(_))
+            ),
+            "AnnouncePause on vol_t7 without vol_t7 session (sid={sid}) must be Unauthorized"
+        );
+    }
+
+    // 4. Matching tenant 7 opens vol_t7 (even with placeholder tenant_id=0 in frame), and can
+    //    issue Lookup, PollRecalls, and AnnouncePause with its owned session_id.
+    let open_t7 = encode_open_session_with_tenant(3, vol_t7, 0, job_t7, epoch);
+    let reply_t7 = relay
+        .forward(job_t7, 7, epoch, vol_t7, 0, &open_t7)
+        .expect("tenant 7 opening vol_t7 must succeed");
+    let t7_sid = match decode_response(&reply_t7) {
+        Ok(VolumeResponse::SessionOpened { session_id, .. }) => session_id,
+        other => panic!("expected SessionOpened for vol_t7, got: {other:?}"),
+    };
+    assert_eq!(
+        seen_opens.lock().unwrap().as_slice(),
+        &[(vol_t7, 8), (vol_t8, 8), (vol_t7, 7)]
+    );
+
+    let lookup_t7 = encode_lookup(4, t7_sid, 1, "hello");
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 1, &lookup_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Attr { .. })
+    ));
+
+    let poll_t7 = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: t7_sid,
+        seq: 2,
+        request: VolumeRequest::PollRecalls {
+            volume_id: vol_t7,
+            job_id: job_t7,
+        },
+    })
+    .encode_frame(5)
+    .unwrap();
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 2, &poll_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Recalls { .. })
+    ));
+
+    let pause_t7 = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: t7_sid,
+        seq: 3,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_t7,
+            until_unix_ms: 9_999_999_999,
+        },
+    })
+    .encode_frame(6)
+    .unwrap();
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 3, &pause_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Unit)
+    ));
+
+    // 5. Legacy RVVM v1 frames are rejected cleanly by the relay (no v1 compatibility branch).
+    let mut v1_open = open_t7.clone();
+    v1_open[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        relay.forward(job_t7, 7, epoch, vol_t7, 0, &v1_open),
+        Err(PagerError::UnsupportedVersion {
+            found: 1,
+            min: 2,
+            max: 2,
+        })
+    ));
 }

@@ -7,6 +7,7 @@
 //! volume_id, seq)` identity and per-sandbox `session_id` ownership table, and forwards only
 //! authorized frames to `rvisor-infra-volume`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
@@ -30,11 +31,15 @@ use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Supported `RVVM` wire protocol version range.
-const MIN_VOLUME_PROTO_VERSION: u16 = 1;
-const MAX_VOLUME_PROTO_VERSION: u16 = 1;
+const MIN_VOLUME_PROTO_VERSION: u16 = 2;
+const MAX_VOLUME_PROTO_VERSION: u16 = 2;
 
 /// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
 const VOLUME_FRAME_HEADER_LEN: usize = 20;
+
+/// Byte offset of the 8-byte `tenant_id` field inside an `RVVM` `OpenSession` request frame:
+/// 20-byte header + 18-byte request envelope (`session_id(8) + seq(8) + tag(2)`) + 8-byte `volume_id`.
+const OPEN_SESSION_TENANT_OFFSET: usize = VOLUME_FRAME_HEADER_LEN + 18 + 8;
 
 /// Top-level `VolumeMessage` frame kinds.
 const MSG_HELLO: u16 = 1;
@@ -684,8 +689,8 @@ impl SocketVolumeRelayBackend {
 
                 match req_tag {
                     REQ_OPEN_SESSION => {
-                        // Layout: volume_id(8) + job_id(10) + placement_epoch(8) + held_leases(...)
-                        if req_body.len() < 26 {
+                        // Layout: volume_id(8) + tenant_id(8) + job_id(10) + placement_epoch(8) + held_leases(...)
+                        if req_body.len() < 34 {
                             return Err(PagerError::InvalidRequest(
                                 "RVVM OpenSession payload truncated".into(),
                             ));
@@ -693,9 +698,9 @@ impl SocketVolumeRelayBackend {
                         let req_vol =
                             u64::from_le_bytes(req_body[0..8].try_into().expect("8 bytes"));
                         let req_job =
-                            JobId::from_le_bytes(req_body[8..18].try_into().expect("10 bytes"));
+                            JobId::from_le_bytes(req_body[16..26].try_into().expect("10 bytes"));
                         let req_epoch = PlacementEpoch(u64::from_le_bytes(
-                            req_body[18..26].try_into().expect("8 bytes"),
+                            req_body[26..34].try_into().expect("8 bytes"),
                         ));
                         if req_vol != volume_id || req_job != job_id || req_epoch != epoch {
                             return Err(PagerError::Unauthorized(format!(
@@ -719,6 +724,16 @@ impl SocketVolumeRelayBackend {
                                 "AnnouncePause job mismatch: frame={req_job:?} != registered={job_id:?}"
                             )));
                         }
+                        let owned = self
+                            .sessions
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_owned_by(session_id, job_id, volume_id);
+                        if !owned {
+                            return Err(PagerError::Unauthorized(format!(
+                                "sandbox {job_id:?} does not own volume {volume_id} session {session_id} for AnnouncePause"
+                            )));
+                        }
                         Ok(InspectedFrame::AnnouncePause)
                     }
                     REQ_POLL_RECALLS => {
@@ -735,6 +750,16 @@ impl SocketVolumeRelayBackend {
                         if req_vol != volume_id || req_job != job_id {
                             return Err(PagerError::Unauthorized(format!(
                                 "PollRecalls identity mismatch: frame=(vol={req_vol}, job={req_job:?}) != registered=(vol={volume_id}, job={job_id:?})"
+                            )));
+                        }
+                        let owned = self
+                            .sessions
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_owned_by(session_id, job_id, volume_id);
+                        if !owned {
+                            return Err(PagerError::Unauthorized(format!(
+                                "sandbox {job_id:?} does not own volume {volume_id} session {session_id} for PollRecalls"
                             )));
                         }
                         Ok(InspectedFrame::PollRecalls)
@@ -985,18 +1010,28 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
     fn forward(
         &self,
         job_id: JobId,
-        _tenant_id: TenantId,
+        tenant_id: TenantId,
         epoch: PlacementEpoch,
         volume_id: u64,
         seq: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, PagerError> {
         let inspected = self.authorize_outbound_frame(job_id, epoch, volume_id, seq, payload)?;
+        // Stamp the worker-registered authoritative `tenant_id` into `OpenSession` frames,
+        // unconditionally overwriting whatever bytes the untrusted sandbox wrote.
+        let outbound: Cow<'_, [u8]> = if inspected == InspectedFrame::OpenSession {
+            let mut buf = payload.to_vec();
+            buf[OPEN_SESSION_TENANT_OFFSET..OPEN_SESSION_TENANT_OFFSET + 8]
+                .copy_from_slice(&tenant_id.to_le_bytes());
+            Cow::Owned(buf)
+        } else {
+            Cow::Borrowed(payload)
+        };
         let deadline = Instant::now() + self.timeout;
         let n = self.endpoints.len();
 
         if n == 1 {
-            return match self.try_endpoint(0, inspected, payload, deadline) {
+            return match self.try_endpoint(0, inspected, &outbound, deadline) {
                 EndpointAttempt::Reply(reply) => {
                     if inspected == InspectedFrame::OpenSession {
                         self.record_session_opened_if_applicable(job_id, volume_id, &reply);
@@ -1023,7 +1058,7 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
                 tried[idx] = true;
                 let mut hinted_idx: Option<usize> = None;
 
-                match self.try_endpoint(idx, inspected, payload, deadline) {
+                match self.try_endpoint(idx, inspected, &outbound, deadline) {
                     EndpointAttempt::Reply(reply) => {
                         if let Some(hint) = parse_not_leader_reply(&reply) {
                             saw_not_leader_this_round = true;

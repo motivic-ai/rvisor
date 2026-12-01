@@ -374,10 +374,10 @@ fn rvvr_snapshot_roundtrip_async_determinism_and_corruption_rejection() {
     let vol_id: VolumeId = 7;
     svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess1, _, _) = svc
-        .open_session(vol_id, job(101), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(101), PlacementEpoch(1), vec![])
         .unwrap();
     let (sess2, _, _) = svc
-        .open_session(vol_id, job(102), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(102), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq1 = 0u64;
     let payload = vec![0xAB; 4096];
@@ -593,7 +593,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     let vol_id: VolumeId = 42;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess_old, _, _) = svc1
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let payload_initial = vec![0x11; 8192];
@@ -618,7 +618,7 @@ fn three_node_raft_compaction_install_snapshot_lagging_follower_and_failover() {
     // write 20 files, lock one, take a second snapshot, flush CoW root, and compact the Raft log
     // strictly past `before_kill_idx` so Follower C MUST catch up via `InstallSnapshot`.
     let (sess_new, _, _) = svc1
-        .open_session(vol_id, job(1), PlacementEpoch(2), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(2), vec![])
         .unwrap();
     let mut seq2 = 0u64;
     let mut expected_files: Vec<(InodeId, Vec<u8>)> = vec![(ino_initial, payload_initial.clone())];
@@ -797,7 +797,7 @@ fn standby_volume_service_sync_from_log_recovers_across_compaction() {
     let vol_id: VolumeId = 99;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(5), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(5), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let mut last_ino = ROOT_INODE;
@@ -847,7 +847,7 @@ fn raft_node_restarts_cleanly_from_persisted_rvvr_snapshot_on_disk() {
     let vol_id: VolumeId = 55;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(8), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(8), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let pre_data = vec![0x33; 4096];
@@ -942,7 +942,7 @@ fn learner_joins_compacted_cluster_via_install_snapshot_and_promotes_to_leader()
     let vol_id: VolumeId = 77;
     svc1.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(vol_id, job(42), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(42), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     let mut files = Vec::new();
@@ -1137,7 +1137,7 @@ fn hydrate_cow_tree_fallback_marks_all_shards_dirty_on_missing_root_blob() {
     let vol_id: VolumeId = 88;
     svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc
-        .open_session(vol_id, job(11), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(11), PlacementEpoch(1), vec![])
         .unwrap();
     let mut seq = 0u64;
     // Seed 66 files across shard 0 and shard 1 and flush to `cluster.blob_store`.

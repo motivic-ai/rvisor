@@ -831,6 +831,7 @@ mod sighup_tests {
             seq,
             request: VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id: 0,
                 job_id,
                 placement_epoch: PlacementEpoch(1),
                 held_leases: Vec::new(),

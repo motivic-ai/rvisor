@@ -438,7 +438,7 @@ fn raft_peer_mtls_cluster_compaction_install_snapshot_failover_and_rogue_rejecti
         .create_volume(vol_id, VolumeConfig::default())
         .unwrap();
     let (sess, _, _) = svcs[&leader1_id]
-        .open_session(vol_id, job(1), PlacementEpoch(1), vec![])
+        .open_session(vol_id, 0, job(1), PlacementEpoch(1), vec![])
         .unwrap();
 
     // Stop Follower B, write 6 files, and compact the Raft log on Leader 1 so Follower B
@@ -799,6 +799,7 @@ fn cli_three_node_raft_cluster_compaction_leader_failover_and_restart() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(10),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: vec![],
@@ -1170,6 +1171,7 @@ fn cli_three_node_raft_cluster_with_end_to_end_svid_mtls() {
             seq: 2,
             request: VolumeRequest::OpenSession {
                 volume_id: vol_id,
+                tenant_id: 0,
                 job_id: job(88),
                 placement_epoch: PlacementEpoch(1),
                 held_leases: vec![],

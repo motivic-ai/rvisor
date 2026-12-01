@@ -96,7 +96,9 @@ pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
             Errno::EOPNOTSUPP
         }
         VolumeClientError::QuotaExceeded(_) => Errno::ENOSPC,
-        VolumeClientError::PermissionDenied(_) => Errno::EACCES,
+        VolumeClientError::PermissionDenied(_) | VolumeClientError::TenantMismatch(_) => {
+            Errno::EACCES
+        }
         VolumeClientError::InvalidArgument(_) => Errno::EINVAL,
         VolumeClientError::InvalidHandle(_) => Errno::EBADF,
         VolumeClientError::LeasePendingRecall { .. }
@@ -125,7 +127,8 @@ pub fn volume_err_to_errno(err: VolumeClientError) -> Errno {
             crate::error::wire_code::IS_DIR => Errno::EISDIR,
             crate::error::wire_code::NOT_EMPTY => Errno::ENOTEMPTY,
             crate::error::wire_code::QUOTA_EXCEEDED => Errno::ENOSPC,
-            crate::error::wire_code::PERMISSION_DENIED => Errno::EACCES,
+            crate::error::wire_code::PERMISSION_DENIED
+            | crate::error::wire_code::TENANT_MISMATCH => Errno::EACCES,
             crate::error::wire_code::INVALID_ARGUMENT | crate::error::wire_code::LOOP_DETECTED => {
                 Errno::EINVAL
             }

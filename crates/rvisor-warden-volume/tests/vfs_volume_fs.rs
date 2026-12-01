@@ -3545,3 +3545,76 @@ fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
     }
     assert!(handle.take_last_error().is_none());
 }
+
+#[test]
+fn tenant_mismatch_maps_to_eacces_in_volume_fs() {
+    use rvisor_warden_volume::{volume_err_to_errno, wire_code};
+
+    assert_eq!(
+        volume_err_to_errno(VolumeClientError::TenantMismatch(
+            "tenant 8 is not authorized for volume 700".into()
+        )),
+        Errno::EACCES
+    );
+    assert_eq!(
+        volume_err_to_errno(VolumeClientError::Remote {
+            code: wire_code::TENANT_MISMATCH,
+            message: "tenant mismatch".into(),
+        }),
+        Errno::EACCES
+    );
+
+    // Also verify end-to-end through a mounted VolumeFs when a transport RPC returns TenantMismatch.
+    struct FailingTenantTransport {
+        inner: Arc<SharedMockVolumeServer>,
+        fail_lookups: AtomicUsize,
+    }
+
+    impl VolumeTransport for FailingTenantTransport {
+        fn send_request(
+            &self,
+            env: VolumeRequestEnvelope,
+        ) -> Result<VolumeResponse, VolumeClientError> {
+            if self.fail_lookups.load(Ordering::Relaxed) > 0
+                && matches!(env.request, VolumeRequest::Lookup { .. })
+            {
+                return Err(VolumeClientError::TenantMismatch(
+                    "tenant mismatch on lookup".into(),
+                ));
+            }
+            self.inner.handle(env)
+        }
+    }
+
+    let server = SharedMockVolumeServer::new(77);
+    let blobs = MockBlobStore::new();
+    let transport = Arc::new(FailingTenantTransport {
+        inner: Arc::clone(&server),
+        fail_lookups: AtomicUsize::new(0),
+    });
+    let sb = SandboxVfs::new();
+    sb.vfs.mkdir(&sb.thread, sb.ctx, b"/vol", 0o755).unwrap();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(77, JobId::new(1, 77), PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        blobs,
+    )
+    .expect("mount volume");
+    let _handle = VolumeFs::mount_at(
+        &sb.vfs,
+        &sb.thread,
+        sb.ctx,
+        b"/vol",
+        mount,
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+
+    transport.fail_lookups.store(1, Ordering::Relaxed);
+    let err = sb
+        .vfs
+        .stat(&sb.thread, sb.ctx, b"/vol/blocked")
+        .expect_err("TenantMismatch during lookup must fail stat");
+    assert_eq!(err, Errno::EACCES);
+}
