@@ -23,11 +23,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
@@ -39,10 +39,15 @@ use rvisor_infra_data::{
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
-use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::{JobState, LogServer, ReadyReport, ShardLog, SharedShardLog};
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, LeaderTerm, LeaseTerm, PlacementEpoch,
+    PlacementRecord, RECORD_VERSION, TerminateResponse, TerminateStatus, WorkerMessage,
+};
 
 const ADMIN_KEY: &str = "bench-fn-store-admin-key";
+const BENCH_WORKER_ID: u64 = 42;
 const SPEC_DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WARMUP_OPS: usize = 100;
 const MEASURED_OPS: usize = 1_000;
@@ -314,9 +319,141 @@ fn summarize(mut samples_ns: Vec<u64>) -> LatencySummary {
     }
 }
 
+struct BenchMockWorker {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BenchMockWorker {
+    fn start(log: SharedShardLog) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind bench mock worker");
+        let addr = listener.local_addr().expect("mock worker local addr");
+        log.register_worker(WorkerSummary {
+            worker_id: BENCH_WORKER_ID,
+            identity: "bench-fn-store-worker".into(),
+            listen_addr: addr.to_string(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 64_000,
+            free_cpu_millis: 64_000,
+            total_memory_mib: 131_072,
+            free_memory_mib: 131_072,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_loop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+                if stream.read_exact(&mut hdr_buf).is_err() {
+                    continue;
+                }
+                let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                    continue;
+                };
+                let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+                full.extend_from_slice(&hdr_buf);
+                let mut payload = vec![0u8; hdr.payload_len as usize];
+                if stream.read_exact(&mut payload).is_err() {
+                    continue;
+                }
+                full.extend_from_slice(&payload);
+                let Ok((_, WorkerMessage::TerminateRequest(req))) =
+                    WorkerMessage::decode_frame(&full)
+                else {
+                    continue;
+                };
+                let _ = log.append_exit(
+                    LeaderTerm(1),
+                    ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id: req.job_id,
+                        reason: ExitReason::Exited,
+                        worker_id: BENCH_WORKER_ID,
+                        epoch: PlacementEpoch(1),
+                        attempt: Attempt(1),
+                        exit_code: 0,
+                        exited_at_unix_ms: 1_700_000_001_000,
+                    },
+                );
+                let reply = WorkerMessage::TerminateResponse(TerminateResponse {
+                    job_id: req.job_id,
+                    status: TerminateStatus::AlreadyExited,
+                });
+                if let Ok(wire) = reply.encode_frame(hdr.correlation_id) {
+                    let _ = stream.write_all(&wire);
+                }
+            }
+        });
+
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for BenchMockWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn place_pending_jobs(log: &SharedShardLog) {
+    for job in log.list_jobs() {
+        if job.state == JobState::Pending
+            && log
+                .append_placement(
+                    LeaderTerm(1),
+                    PlacementRecord::assigned(
+                        job.job_id,
+                        BENCH_WORKER_ID,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        0,
+                        0,
+                    ),
+                )
+                .is_ok()
+        {
+            log.report_ready(ReadyReport {
+                job_id: job.job_id,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                ready: true,
+                control_endpoint: format!(
+                    "unix:///tmp/bench-fn-{}-{}.sock",
+                    job.job_id.shard, job.job_id.sequence
+                ),
+                error_code: 0,
+                error_message: String::new(),
+            });
+        }
+    }
+}
+
 fn bench_backing(label: &str, data_addrs: Vec<String>) {
     let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
-    let mut log_server = LogServer::bind("127.0.0.1:0", log).expect("bind LogServer");
+    let _mock_worker = BenchMockWorker::start(log.clone());
+    let mut log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind LogServer");
     let mut cfg = ApiConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         ApiBackend::RemoteLog(log_server.local_addr()),
@@ -374,10 +511,12 @@ fn bench_backing(label: &str, data_addrs: Vec<String>) {
     let scale_two_body = r#"{"tenant_id":0,"name":"bench-fn","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1700000000300}}"#;
     let s = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
     assert_eq!(s, 200, "{label}: seed scale 0->1 failed");
+    place_pending_jobs(&log);
 
     for i in 0..WARMUP_OPS {
         let s_up = cli.request("POST", "/v1/internal/functions/scale", scale_two_body);
         assert_eq!(s_up, 200, "{label}: warmup scale 1->2 failed at iter {i}");
+        place_pending_jobs(&log);
         let s_down = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
         assert_eq!(s_down, 200, "{label}: warmup scale 2->1 failed at iter {i}");
     }
@@ -389,6 +528,7 @@ fn bench_backing(label: &str, data_addrs: Vec<String>) {
         let elapsed_up = t0.elapsed().as_nanos() as u64;
         assert_eq!(s_up, 200, "{label}: measured scale 1->2 failed at iter {i}");
         scale_up_ns.push(elapsed_up);
+        place_pending_jobs(&log);
 
         let t1 = Instant::now();
         let s_down = cli.request("POST", "/v1/internal/functions/scale", scale_one_body);
