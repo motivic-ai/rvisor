@@ -464,6 +464,7 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
         worker_addr: "127.0.0.1:45555".parse().unwrap(),
         region_id: 1,
         epoch: PlacementEpoch(7),
+        tenant_id: 7,
         network_id: 70,
         mesh_ids: MeshSet::EMPTY,
     };
@@ -1551,6 +1552,7 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         body.extend_from_slice(&45_000u16.to_le_bytes()); // port (wire bytes only, never bound)
         body.extend_from_slice(&1u16.to_le_bytes()); // region_id
         body.extend_from_slice(&1u64.to_le_bytes()); // epoch
+        body.extend_from_slice(&1u64.to_le_bytes()); // tenant_id
         body.extend_from_slice(&network_id.to_le_bytes());
         body.extend_from_slice(mesh_bytes);
         body.extend_from_slice(&5_000u64.to_le_bytes()); // remaining_ttl_ms
@@ -1588,10 +1590,10 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
 
     let m1 = MESH_ID_BIT | 1;
 
-    // 1. Count 9 (> MAX_MESH_MEMBERSHIPS)
-    let mut nine = vec![9u8];
-    for i in 0..9u64 {
-        nine.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
+    // 1. Count 5 (> MAX_MESH_MEMBERSHIPS)
+    let mut five = vec![5u8];
+    for i in 0..5u64 {
+        five.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
     }
     // 2. Duplicate mesh id
     let mut dup = vec![2u8];
@@ -1602,7 +1604,7 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
     no_bit.extend_from_slice(&99u64.to_le_bytes());
 
     let bad_sets = [
-        (&nine, "MAX_MESH_MEMBERSHIPS"),
+        (&five, "MAX_MESH_MEMBERSHIPS"),
         (&dup, "duplicate mesh id"),
         (&no_bit, "mesh id missing MESH_ID_BIT"),
     ];
@@ -1726,6 +1728,7 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
         worker_addr: remote_sock.local_addr().unwrap(),
         region_id: 1,
         epoch: PlacementEpoch(3),
+        tenant_id: 7,
         network_id: 30,
         mesh_ids: remote_meshes,
     };
@@ -1752,7 +1755,7 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
     let ip_a = old_switch
         .register_sandbox(SandboxRegistration {
             job_id: job_a,
-            tenant_id: 1,
+            tenant_id: 7,
             network_id: 10,
             epoch: PlacementEpoch(1),
             lease_deadline_ms: 1_000_000,
@@ -1767,7 +1770,7 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
     let ip_b = old_switch
         .register_sandbox(SandboxRegistration {
             job_id: job_b,
-            tenant_id: 2,
+            tenant_id: 7,
             network_id: 20,
             epoch: PlacementEpoch(1),
             lease_deadline_ms: 1_000_000,
@@ -1823,6 +1826,10 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
     assert_eq!(new_switch.mesh_memberships(job_a), Some(updated_a));
     assert_eq!(new_switch.mesh_memberships(job_b), Some(updated_b));
     assert_eq!(new_switch.cached_location(remote_job), Some(remote_loc));
+    assert_eq!(
+        new_switch.cached_location(remote_job).unwrap().tenant_id,
+        remote_loc.tenant_id
+    );
 
     // Verify forwarding over the post-prepare shared mesh (mesh_c) works after upgrade.
     let pkt = build_ipv6_udp_packet(ip_a, ip_b, 4000, 5000, b"mesh-after-upgrade");
@@ -1899,6 +1906,7 @@ fn run_tunnel_socket_handover_test(
         worker_addr: old_addr,
         region_id: 1,
         epoch: PlacementEpoch(1),
+        tenant_id: 7,
         network_id: 70,
         mesh_ids: MeshSet::EMPTY,
     });
@@ -2157,6 +2165,7 @@ fn abort_after_prepare_with_inherited_tunnel_preserves_active_switch_and_buffers
         worker_addr: old_addr,
         region_id: 1,
         epoch: PlacementEpoch(1),
+        tenant_id: 7,
         network_id: 70,
         mesh_ids: MeshSet::EMPTY,
     });
@@ -2292,9 +2301,9 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
         body
     };
 
-    // 2. Version 3 header rejected.
-    {
-        let wire = seal_prepare(3, &empty_prepare_body(0));
+    // 2. Version 3 and previous version (4) headers rejected.
+    for old_ver in [3u16, 4u16] {
+        let wire = seal_prepare(old_ver, &empty_prepare_body(0));
         let (tx, rx) = UnixStream::pair().unwrap();
         rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[]).unwrap();
         let err = StandbySwitch::recv_upgrade_prepare_inheriting_tunnel(
@@ -2308,8 +2317,8 @@ fn inheriting_tunnel_rejects_no_socket_transport_and_wire_mismatches() {
             DEFAULT_SPIN_ITERS,
         )
         .err()
-        .expect("v3 prepare must be rejected");
-        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(3)));
+        .unwrap_or_else(|| panic!("v{old_ver} prepare must be rejected"));
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(v) if v == old_ver));
     }
 
     // 3. Invalid tunnel socket flag byte (not 0 or 1) rejected.
@@ -2593,6 +2602,7 @@ fn supplied_transport_prepare_ignores_sent_socket_and_uses_supplied_addr() {
         worker_addr: supplied_addr,
         region_id: 1,
         epoch: PlacementEpoch(1),
+        tenant_id: 7,
         network_id: 70,
         mesh_ids: MeshSet::EMPTY,
     });
