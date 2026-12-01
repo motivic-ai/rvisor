@@ -18,7 +18,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -52,6 +52,7 @@ pub enum GpuWorkload {
     CudaPlain,
     CudaUvm,
     Torch,
+    CkptCycle,
 }
 
 impl GpuWorkload {
@@ -62,6 +63,7 @@ impl GpuWorkload {
             Self::CudaPlain => "cuda_plain",
             Self::CudaUvm => "cuda_uvm",
             Self::Torch => "torch_work",
+            Self::CkptCycle => "ckpt_cycle",
         }
     }
 
@@ -72,8 +74,9 @@ impl GpuWorkload {
             "cuda_plain" | "cuda-plain" => Ok(Self::CudaPlain),
             "cuda_uvm" | "cuda-uvm" => Ok(Self::CudaUvm),
             "torch" | "torch_work" | "torch-work" => Ok(Self::Torch),
+            "ckpt_cycle" | "ckpt-cycle" => Ok(Self::CkptCycle),
             other => Err(format!(
-                "unknown GPU workload `{other}` (expected: nvidia-smi, cuda_plain, cuda_uvm, torch)"
+                "unknown GPU workload `{other}` (expected: nvidia-smi, cuda_plain, cuda_uvm, torch, ckpt_cycle)"
             )),
         }
     }
@@ -756,6 +759,71 @@ pub fn verify_torch_output(stdout: &str) -> Result<(), String> {
     ))
 }
 
+pub fn verify_ckpt_cycle_output(stdout: &str) -> Result<(), String> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err("ckpt_cycle produced empty output".to_owned());
+    }
+
+    if let Some(fail_line) = extract_ckpt_cycle_fail_line(stdout) {
+        return Err(fail_line.to_owned());
+    }
+    for line in &lines {
+        if has_token(line, "FAIL") {
+            return Err(format!("ckpt_cycle failed: {line}"));
+        }
+    }
+
+    for line in &lines {
+        if let Some(val) = extract_kv_u64(line, "mismatches=")
+            && val != 0
+        {
+            return Err(format!("ckpt_cycle reported mismatches={val}: {line}"));
+        }
+    }
+
+    let Some(ok_line) = lines
+        .iter()
+        .rev()
+        .copied()
+        .find(|l| l.starts_with("ckpt_cycle: OK"))
+    else {
+        return Err(format!(
+            "ckpt_cycle output missing `ckpt_cycle: OK` line: {}",
+            lines.last().copied().unwrap_or("")
+        ));
+    };
+
+    let Some(quiesce_ms) = extract_kv_f64(ok_line, "quiesce_ms=") else {
+        return Err(format!("ckpt_cycle OK line missing quiesce_ms: {ok_line}"));
+    };
+    let Some(resume_ms) = extract_kv_f64(ok_line, "resume_ms=") else {
+        return Err(format!("ckpt_cycle OK line missing resume_ms: {ok_line}"));
+    };
+    if quiesce_ms < 0.0 || resume_ms < 0.0 {
+        return Err(format!("ckpt_cycle OK line has negative timing: {ok_line}"));
+    }
+    match extract_kv_u64(ok_line, "mismatches=") {
+        Some(0) => Ok(()),
+        Some(n) => Err(format!("ckpt_cycle reported mismatches={n}: {ok_line}")),
+        None => Err(format!(
+            "ckpt_cycle OK line missing mismatches=0: {ok_line}"
+        )),
+    }
+}
+
+fn extract_ckpt_cycle_fail_line(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| l.starts_with("ckpt_cycle: FAIL"))
+}
+
 /// Parse total device-ioctl time in milliseconds from `NVTRACE_STATS` / `RVISOR_NV_STATS`
 /// summary lines or inline telemetry.
 ///
@@ -884,6 +952,22 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         "torch_work: OK matmuls=300 threads=4 matmul_maxrel=1.20e-05 conv_maxrel=2.10e-05 threads_maxrel=1.30e-05 torch=2.11.0+cu128\n",
     )
     .map_err(|e| format!("self-test torch_work check failed: {e}"))?;
+
+    verify_ckpt_cycle_output(
+        "step=spawn_target ok pid=2 mib=64 ms=12.34\nckpt_cycle: OK quiesce_ms=41.20 resume_ms=33.10 mismatches=0\n",
+    )
+    .map_err(|e| format!("self-test ckpt_cycle pass check failed: {e}"))?;
+    if verify_ckpt_cycle_output("ckpt_cycle: FAIL step=quiesce exit=1 out=\"failed\"\n").is_ok() {
+        return Err("self-test ckpt_cycle failed to reject FAIL line".to_owned());
+    }
+    if verify_ckpt_cycle_output("ckpt_cycle: OK quiesce_ms=41.20 resume_ms=33.10 mismatches=2\n")
+        .is_ok()
+    {
+        return Err("self-test ckpt_cycle failed to reject non-zero mismatches".to_owned());
+    }
+    if verify_ckpt_cycle_output("step=spawn_target ok pid=2 mib=64 ms=12.34\n").is_ok() {
+        return Err("self-test ckpt_cycle failed to reject missing OK line".to_owned());
+    }
 
     // 3. Verify NVTRACE_STATS / RVISOR_NV_STATS parser.
     let sample_stats =
@@ -1212,12 +1296,16 @@ fn parse_ldd_output(stdout: &str, require_resolved: bool) -> Result<Vec<PathBuf>
     Ok(out)
 }
 
+const GUEST_CKPT_HELPER_PATH: &str = "/bench/rvisor-gpu-checkpoint";
+const CKPT_CYCLE_DEFAULT_MIB: &str = "64";
+
 fn guest_workload_path(workload: GpuWorkload) -> Option<&'static str> {
     match workload {
         GpuWorkload::NvidiaSmi => Some("/bench/nvidia-smi"),
         GpuWorkload::CudaPlain => Some("/bench/cuda_plain"),
         GpuWorkload::CudaUvm => Some("/bench/cuda_uvm"),
         GpuWorkload::Torch => None,
+        GpuWorkload::CkptCycle => Some("/bench/ckpt"),
     }
 }
 
@@ -1229,6 +1317,9 @@ fn map_host_argv_to_guest(workload: GpuWorkload, host_argv: &[String]) -> Option
     let mut out = Vec::with_capacity(host_argv.len());
     out.push(exe.to_owned());
     out.extend_from_slice(&host_argv[1..]);
+    if workload == GpuWorkload::CkptCycle && out.len() >= 3 {
+        out[2] = GUEST_CKPT_HELPER_PATH.to_owned();
+    }
     Some(out)
 }
 
@@ -1639,6 +1730,103 @@ fn find_nvcc() -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
+fn find_cuda_home() -> Option<PathBuf> {
+    if let Some(cuda_home) = env::var_os("CUDA_HOME") {
+        let dir = PathBuf::from(cuda_home);
+        if dir.join("include/cuda.h").is_file() {
+            return Some(dir);
+        }
+    }
+    if let Some(nvcc) = find_nvcc()
+        && let Some(home) = nvcc.parent().and_then(Path::parent)
+        && home.join("include/cuda.h").is_file()
+    {
+        return Some(home.to_path_buf());
+    }
+    let default = PathBuf::from("/usr/local/cuda");
+    default.join("include/cuda.h").is_file().then_some(default)
+}
+
+fn find_cc() -> Option<PathBuf> {
+    if let Some(cc_env) = env::var_os("CC") {
+        let p = PathBuf::from(&cc_env);
+        if p.is_file() {
+            return Some(p);
+        }
+        if let Some(s) = cc_env.to_str()
+            && let Some(found) = find_in_path(s)
+        {
+            return Some(found);
+        }
+    }
+    find_in_path("cc").or_else(|| find_in_path("gcc"))
+}
+
+fn find_cuda_stubs_dir(cuda_home: &Path) -> Option<PathBuf> {
+    for rel in ["lib64/stubs", "lib/stubs"] {
+        let cand = cuda_home.join(rel);
+        if cand.join("libcuda.so").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn build_ckpt_probe(
+    probe_src_dir: &Path,
+    out: &Path,
+    stop: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let src = probe_src_dir.join("ckpt.c");
+    if !src.is_file() {
+        return Err(format!("ckpt probe source not found at {}", src.display()));
+    }
+    let cc = find_cc().ok_or_else(|| "C compiler (cc/gcc) not found in PATH".to_owned())?;
+    let cuda_home = find_cuda_home()
+        .ok_or_else(|| "CUDA headers (include/cuda.h) not found in CUDA_HOME or PATH".to_owned())?;
+    let stubs = find_cuda_stubs_dir(&cuda_home)
+        .ok_or_else(|| format!("libcuda.so stub not found under {}", cuda_home.display()))?;
+    let inc = cuda_home.join("include");
+
+    let run_cc = |extra: Option<&str>| -> Result<PathBuf, String> {
+        let mut cmd = Command::new(&cc);
+        cmd.arg("-O2").arg("-I").arg(&inc).arg("-L").arg(&stubs);
+        if let Some(flag) = extra {
+            cmd.arg(flag);
+        }
+        cmd.arg("-o")
+            .arg(out)
+            .arg(&src)
+            .args(["-lcuda", "-ldl", "-lpthread"]);
+        match run_cmd_capture_both(cmd, Duration::from_secs(60), stop, false, || {}) {
+            Ok(_) if out.is_file() => Ok(out.to_path_buf()),
+            Ok(_) => Err(format!("cc did not produce {}", out.display())),
+            Err(e) => Err(format!("cc ckpt.c failed: {e}")),
+        }
+    };
+
+    match run_cc(None) {
+        Ok(p) => Ok(p),
+        Err(e) if stop.load(Ordering::Acquire) => Err(e),
+        Err(_) => run_cc(Some("-DNO_CUSTOM_STORAGE")),
+    }
+}
+
+fn resolve_ckpt_helper_bin(config: &GpuBenchConfig) -> Result<PathBuf, String> {
+    if let Some(p) = resolve_sibling_bin(None, "rvisor-gpu-checkpoint") {
+        return Ok(p);
+    }
+    if let Some(broker) = config.broker_bin.as_deref()
+        && let Some(dir) = broker.parent()
+    {
+        let cand = dir.join("rvisor-gpu-checkpoint");
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    Err("rvisor-gpu-checkpoint binary not found beside rvisor-bench".to_owned())
+}
+
 fn resolve_probe_src_dir() -> PathBuf {
     const REL: &str = "crates/rvisor-warden-gpu/tools/native_gpu_probe";
     let direct = PathBuf::from(REL);
@@ -1825,6 +2013,18 @@ fn assemble_guest_image(
             let host_path = Path::new(host_exe);
             copy_deref_to_rootfs(host_path, &rootfs, Path::new(guest_exe), true)?;
             ldd_inputs.push((host_path.to_path_buf(), true));
+            if w == GpuWorkload::CkptCycle
+                && let Some(host_helper) = argv.get(2)
+            {
+                let helper_path = Path::new(host_helper);
+                copy_deref_to_rootfs(
+                    helper_path,
+                    &rootfs,
+                    Path::new(GUEST_CKPT_HELPER_PATH),
+                    true,
+                )?;
+                ldd_inputs.push((helper_path.to_path_buf(), true));
+            }
             if first_guest_exe.is_none() {
                 first_guest_exe = Some(guest_exe);
             }
@@ -1977,6 +2177,14 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
                     Err("nvcc not found in PATH or CUDA_HOME".to_owned())
                 };
                 built_probes.insert(name, res);
+            }
+            GpuWorkload::CkptCycle => {
+                let ckpt_res = build_ckpt_probe(&probe_src_dir, &tmp.path().join("ckpt"), stop);
+                if stop.load(Ordering::Acquire) {
+                    return Err("interrupted by signal".to_owned());
+                }
+                built_probes.insert("ckpt", ckpt_res);
+                built_probes.insert("rvisor-gpu-checkpoint", resolve_ckpt_helper_bin(config));
             }
             GpuWorkload::NvidiaSmi | GpuWorkload::Torch => {}
         }
@@ -2414,6 +2622,24 @@ fn workload_argv(
                 script.display().to_string(),
             ])
         }
+        GpuWorkload::CkptCycle => {
+            let ckpt = match built_probes.get("ckpt") {
+                Some(Ok(path)) => path.display().to_string(),
+                Some(Err(reason)) => return Err(reason.clone()),
+                None => return Err("ckpt probe not prepared".to_owned()),
+            };
+            let helper = match built_probes.get("rvisor-gpu-checkpoint") {
+                Some(Ok(path)) => path.display().to_string(),
+                Some(Err(reason)) => return Err(reason.clone()),
+                None => return Err("rvisor-gpu-checkpoint not prepared".to_owned()),
+            };
+            Ok(vec![
+                ckpt,
+                "cycle".to_owned(),
+                helper,
+                CKPT_CYCLE_DEFAULT_MIB.to_owned(),
+            ])
+        }
     }
 }
 
@@ -2445,6 +2671,127 @@ fn verify_workload_output(
         }
         GpuWorkload::CudaPlain | GpuWorkload::CudaUvm => (verify_cuda_probe_output(stdout), None),
         GpuWorkload::Torch => (verify_torch_output(stdout), None),
+        GpuWorkload::CkptCycle => (verify_ckpt_cycle_output(stdout), None),
+    }
+}
+
+struct CmdOutcome {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+
+fn format_cmd_failure(workload: GpuWorkload, outcome: &CmdOutcome, use_sudo: bool) -> String {
+    if use_sudo && outcome.status.code() == Some(124) {
+        return format!("timed out after {WORKLOAD_TIMEOUT:?} (exit 124)");
+    }
+    if workload == GpuWorkload::CkptCycle
+        && let Some(fail_line) = extract_ckpt_cycle_fail_line(&outcome.stdout)
+    {
+        return fail_line.to_owned();
+    }
+    let why = if outcome.stderr.trim().is_empty() {
+        outcome.stdout.trim()
+    } else {
+        outcome.stderr.trim()
+    };
+    format!("exited with {}: {why}", outcome.status)
+}
+
+fn emit_ckpt_cycle_log(
+    column: &str,
+    round: usize,
+    warmup: usize,
+    iters: usize,
+    res: &Result<CmdOutcome, String>,
+) {
+    let phase = if round < warmup {
+        format!("warmup {}/{}", round + 1, warmup)
+    } else {
+        format!("iter {}/{}", round - warmup + 1, iters)
+    };
+    match res {
+        Ok(o) => {
+            if round < warmup && o.status.success() {
+                return;
+            }
+            eprintln!(
+                "--- ckpt_cycle [{column}] {phase} status={} wall_ms={:.2} ---",
+                o.status,
+                o.elapsed.as_secs_f64() * 1000.0
+            );
+            for line in o.stdout.lines() {
+                if !line.trim().is_empty() {
+                    eprintln!("  {line}");
+                }
+            }
+            if !o.stderr.trim().is_empty() {
+                eprintln!("  stderr:");
+                for line in o.stderr.lines() {
+                    if !line.trim().is_empty() {
+                        eprintln!("    {line}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("--- ckpt_cycle [{column}] {phase} error: {e} ---");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_column_run(
+    workload: GpuWorkload,
+    column: &str,
+    round: usize,
+    config: &GpuBenchConfig,
+    measured: bool,
+    res: Result<CmdOutcome, String>,
+    expected_guest_uuid: Option<&str>,
+    forbidden_host_uuid: Option<&str>,
+    expect_single_gpu: bool,
+    use_sudo: bool,
+    acc: &mut ColumnAccum,
+) {
+    if workload == GpuWorkload::CkptCycle {
+        emit_ckpt_cycle_log(column, round, config.warmup, config.iters, &res);
+    }
+    if !measured {
+        return;
+    }
+    match res {
+        Ok(outcome) if outcome.status.success() => {
+            let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+            let ioctl = parse_device_ioctl_ms(&combined);
+            let (verdict, iso) = verify_workload_output(
+                workload,
+                &outcome.stdout,
+                expected_guest_uuid,
+                forbidden_host_uuid,
+                expect_single_gpu,
+            );
+            acc.record(
+                Some(outcome.elapsed.as_secs_f64() * 1000.0),
+                ioctl,
+                verdict,
+                iso,
+            );
+        }
+        Ok(outcome) => {
+            let err = format_cmd_failure(workload, &outcome, use_sudo);
+            let iso = (matches!(workload, GpuWorkload::NvidiaSmi)
+                && (forbidden_host_uuid.is_some() || expected_guest_uuid.is_some()))
+            .then_some(false);
+            acc.record(None, None, Err(err), iso);
+        }
+        Err(e) => {
+            let iso = (matches!(workload, GpuWorkload::NvidiaSmi)
+                && (forbidden_host_uuid.is_some() || expected_guest_uuid.is_some()))
+            .then_some(false);
+            acc.record(None, None, Err(e), iso);
+        }
     }
 }
 
@@ -2507,21 +2854,23 @@ fn run_workload_row(
 
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).env("CUDA_CACHE_DISABLE", "1");
-        let res = run_cmd_capture_both(cmd, WORKLOAD_TIMEOUT, stop, false, || {});
+        let res = run_cmd_capture_raw(cmd, WORKLOAD_TIMEOUT, stop, false, || {});
         if stop.load(Ordering::Acquire) {
             return Err("interrupted by signal".to_owned());
         }
-        if measured {
-            match res {
-                Ok((out, err, dur)) => {
-                    let combined = format!("{out}\n{err}");
-                    let ioctl = parse_device_ioctl_ms(&combined);
-                    let (verdict, iso) = verify_workload_output(workload, &out, None, None, false);
-                    native_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
-                }
-                Err(e) => native_acc.record(None, None, Err(e), None),
-            }
-        }
+        record_column_run(
+            workload,
+            "native",
+            round,
+            config,
+            measured,
+            res,
+            None,
+            None,
+            false,
+            false,
+            &mut native_acc,
+        );
 
         if let Ok(rctx) = runsc_ctx {
             let res = run_one_runsc(
@@ -2537,18 +2886,19 @@ fn run_workload_row(
             if stop.load(Ordering::Acquire) {
                 return Err("interrupted by signal".to_owned());
             }
-            if measured {
-                match res {
-                    Ok((out, err, dur)) => {
-                        let combined = format!("{out}\n{err}");
-                        let ioctl = parse_device_ioctl_ms(&combined);
-                        let (verdict, iso) =
-                            verify_workload_output(workload, &out, None, None, false);
-                        runsc_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
-                    }
-                    Err(e) => runsc_acc.record(None, None, Err(e), None),
-                }
-            }
+            record_column_run(
+                workload,
+                "runsc",
+                round,
+                config,
+                measured,
+                res,
+                None,
+                None,
+                false,
+                rctx.use_sudo,
+                &mut runsc_acc,
+            );
 
             if measure_wrapper_here {
                 let wres = run_one_runsc_wrapper(rctx, stop);
@@ -2576,31 +2926,21 @@ fn run_workload_row(
             if stop.load(Ordering::Acquire) {
                 return Err("interrupted by signal".to_owned());
             }
-            if measured {
-                let forbidden_host = (config.guest_uuid.is_some()
-                    && !gpu0.host_uuid.trim().is_empty())
+            let forbidden_host = (config.guest_uuid.is_some() && !gpu0.host_uuid.trim().is_empty())
                 .then_some(gpu0.host_uuid.as_str());
-                match res {
-                    Ok((out, err, dur)) => {
-                        let combined = format!("{out}\n{err}");
-                        let ioctl = parse_device_ioctl_ms(&combined);
-                        let (verdict, iso) = verify_workload_output(
-                            workload,
-                            &out,
-                            config.guest_uuid.as_deref(),
-                            forbidden_host,
-                            true,
-                        );
-                        rvisor_acc.record(Some(dur.as_secs_f64() * 1000.0), ioctl, verdict, iso);
-                    }
-                    Err(e) => {
-                        let iso = (matches!(workload, GpuWorkload::NvidiaSmi)
-                            && (forbidden_host.is_some() || config.guest_uuid.is_some()))
-                        .then_some(false);
-                        rvisor_acc.record(None, None, Err(e), iso);
-                    }
-                }
-            }
+            record_column_run(
+                workload,
+                "rvisor",
+                round,
+                config,
+                measured,
+                res,
+                config.guest_uuid.as_deref(),
+                forbidden_host,
+                true,
+                false,
+                &mut rvisor_acc,
+            );
         }
     }
 
@@ -2653,7 +2993,7 @@ fn run_one_runsc(
     workload_tag: &str,
     round: usize,
     stop: &AtomicBool,
-) -> Result<(String, String, Duration), String> {
+) -> Result<CmdOutcome, String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let bundle = tmp_dir.join(format!("bundle-{workload_tag}-{round}-{seq}"));
@@ -2682,7 +3022,7 @@ fn run_one_runsc(
     }
     cmd.args(["run", "--bundle"]).arg(&bundle).arg(&cid);
 
-    let res = run_cmd_capture_both(cmd, outer_timeout, stop, ctx.use_sudo, || {
+    let res = run_cmd_capture_raw(cmd, outer_timeout, stop, ctx.use_sudo, || {
         guard.cleanup();
     });
     guard.cleanup();
@@ -2742,7 +3082,7 @@ fn run_one_rvisor(
     workload_tag: &str,
     round: usize,
     stop: &AtomicBool,
-) -> Result<(String, String, Duration), String> {
+) -> Result<CmdOutcome, String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let sock = tmp_dir.join(format!("broker-{workload_tag}-{round}-{seq}.sock"));
@@ -2820,19 +3160,47 @@ fn run_one_rvisor(
         }
     }
 
-    let res = run_cmd_capture_both(warden, WORKLOAD_TIMEOUT, stop, false, || {});
+    let res = run_cmd_capture_raw(warden, WORKLOAD_TIMEOUT, stop, false, || {});
     let total_elapsed = start.elapsed();
     broker_guard.kill_and_wait();
-    res.map(|(out, err, _)| (out, err, total_elapsed))
+    res.map(|mut o| {
+        o.elapsed = total_elapsed;
+        o
+    })
 }
 
 fn run_cmd_capture_both<F>(
+    cmd: Command,
+    timeout: Duration,
+    stop: &AtomicBool,
+    use_sudo: bool,
+    on_abort: F,
+) -> Result<(String, String, Duration), String>
+where
+    F: FnMut(),
+{
+    let outcome = run_cmd_capture_raw(cmd, timeout, stop, use_sudo, on_abort)?;
+    if !outcome.status.success() {
+        if use_sudo && outcome.status.code() == Some(124) {
+            return Err(format!("timed out after {WORKLOAD_TIMEOUT:?} (exit 124)"));
+        }
+        let why = if outcome.stderr.trim().is_empty() {
+            outcome.stdout.trim()
+        } else {
+            outcome.stderr.trim()
+        };
+        return Err(format!("exited with {}: {why}", outcome.status));
+    }
+    Ok((outcome.stdout, outcome.stderr, outcome.elapsed))
+}
+
+fn run_cmd_capture_raw<F>(
     mut cmd: Command,
     timeout: Duration,
     stop: &AtomicBool,
     use_sudo: bool,
     mut on_abort: F,
-) -> Result<(String, String, Duration), String>
+) -> Result<CmdOutcome, String>
 where
     F: FnMut(),
 {
@@ -2926,18 +3294,12 @@ where
     let elapsed = start.elapsed();
     let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
-    if !status.success() {
-        if use_sudo && status.code() == Some(124) {
-            return Err(format!("timed out after {WORKLOAD_TIMEOUT:?} (exit 124)"));
-        }
-        let why = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!("exited with {status}: {why}"));
-    }
-    Ok((stdout, stderr, elapsed))
+    Ok(CmdOutcome {
+        status,
+        stdout,
+        stderr,
+        elapsed,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3404,6 +3766,20 @@ mod tests {
             GpuWorkload::parse("torch_work").unwrap(),
             GpuWorkload::Torch
         );
+        assert_eq!(
+            GpuWorkload::parse("ckpt_cycle").unwrap(),
+            GpuWorkload::CkptCycle
+        );
+        assert_eq!(
+            GpuWorkload::parse("ckpt-cycle").unwrap(),
+            GpuWorkload::CkptCycle
+        );
+        assert_eq!(GpuWorkload::CkptCycle.as_str(), "ckpt_cycle");
+        assert!(
+            !GpuBenchConfig::default()
+                .workloads
+                .contains(&GpuWorkload::CkptCycle)
+        );
         assert!(GpuWorkload::parse("bogus").is_err());
     }
 
@@ -3468,6 +3844,32 @@ mod tests {
         assert!(verify_torch_output("torch_work: FAIL cuda not available\n").is_err());
         assert!(verify_torch_output("mismatches=2\n").is_err());
         assert!(verify_torch_output("random noise\n").is_err());
+
+        assert!(
+            verify_ckpt_cycle_output(
+                "step=spawn_target ok pid=2 mib=64 ms=10.50\n\
+                 step=quiesce exit=0 sig=0 timeout=0 ms=42.10 out=\"ok: quiesce 1 processes (pids=2)\"\n\
+                 ckpt_cycle: OK quiesce_ms=42.10 resume_ms=31.25 mismatches=0\n"
+            )
+            .is_ok()
+        );
+        let fail_err = verify_ckpt_cycle_output(
+            "step=spawn_target ok pid=2 mib=64 ms=10.50\n\
+             ckpt_cycle: FAIL step=quiesce exit=1 sig=0 timeout=0 ms=5.00 out=\"failed: pid 2 lock\"\n",
+        )
+        .unwrap_err();
+        assert!(fail_err.contains("step=quiesce"), "{fail_err}");
+        assert!(
+            verify_ckpt_cycle_output(
+                "ckpt_cycle: OK quiesce_ms=42.10 resume_ms=31.25 mismatches=4\n"
+            )
+            .is_err()
+        );
+        assert!(verify_ckpt_cycle_output("step=spawn_target ok pid=2 mib=64 ms=10.50\n").is_err());
+        assert!(
+            verify_ckpt_cycle_output("ckpt_cycle: OK quiesce_ms=42.10 mismatches=0\n").is_err()
+        );
+        assert!(verify_ckpt_cycle_output("").is_err());
     }
 
     #[test]
@@ -3536,6 +3938,40 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         let diff = compare_gpu_reports(&modified, &report);
         assert!(diff.contains("nvidia-smi"), "{diff}");
         assert!(diff.contains("+5.00 ms"), "{diff}");
+
+        let mut with_ckpt = report.clone();
+        with_ckpt.rows.push(WorkloadRow {
+            workload: GpuWorkload::CkptCycle,
+            native: ColumnStatus::Measured(ColumnMetrics {
+                runs: 3,
+                passed: 3,
+                wall_ms: LatencySummary::from_samples(&[500.0, 510.0, 520.0]),
+                device_ioctl_ms: None,
+                isolation_ok: None,
+                verdict: "PASS".to_owned(),
+            }),
+            runsc: ColumnStatus::Measured(ColumnMetrics {
+                runs: 3,
+                passed: 0,
+                wall_ms: None,
+                device_ioctl_ms: None,
+                isolation_ok: None,
+                verdict: "FAIL (ckpt_cycle: FAIL step=quiesce exit=1 out=\"failed\")".to_owned(),
+            }),
+            rvisor: ColumnStatus::empty("skipped"),
+        });
+        with_ckpt.all_measured_passed =
+            GpuScoreboardReport::compute_all_measured_passed(&with_ckpt.rows);
+        assert!(!with_ckpt.all_measured_passed);
+        let ckpt_table = with_ckpt.render_table();
+        assert!(ckpt_table.contains("`ckpt_cycle`"), "{ckpt_table}");
+        assert!(ckpt_table.contains("step=quiesce"), "{ckpt_table}");
+        let ckpt_parsed = GpuScoreboardReport::from_json(&with_ckpt.to_json()).unwrap();
+        assert_eq!(
+            ckpt_parsed.rows.last().unwrap().workload,
+            GpuWorkload::CkptCycle
+        );
+        assert!(!ckpt_parsed.all_measured_passed);
     }
 
     #[test]
@@ -3877,6 +4313,23 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         assert_eq!(
             map_host_argv_to_guest(GpuWorkload::Torch, &["/venv/bin/python".to_owned()]),
             None
+        );
+        assert_eq!(
+            map_host_argv_to_guest(
+                GpuWorkload::CkptCycle,
+                &[
+                    "/tmp/x/ckpt".to_owned(),
+                    "cycle".to_owned(),
+                    "/target/release/rvisor-gpu-checkpoint".to_owned(),
+                    "64".to_owned(),
+                ]
+            ),
+            Some(vec![
+                "/bench/ckpt".to_owned(),
+                "cycle".to_owned(),
+                "/bench/rvisor-gpu-checkpoint".to_owned(),
+                "64".to_owned(),
+            ])
         );
 
         let gdir = Path::new("/usr/lib/x86_64-linux-gnu");
