@@ -1108,6 +1108,22 @@ fn dispatch_request(req: &ParsedRequest, state_lock: &Arc<Mutex<SimState>>) -> R
         );
     }
 
+    if let Some(rest) = path.strip_prefix("/v1/snapshots/") {
+        if rest.is_empty() || rest.contains('/') {
+            return RawResponse::error(wants_json, 404, "Not Found", "not_found", "unknown route");
+        }
+        if req.method != "DELETE" {
+            return RawResponse::error(
+                wants_json,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use DELETE",
+            );
+        }
+        return handle_delete_snapshot(rest, &mut state, wants_json);
+    }
+
     if let Some(rest) = path.strip_prefix("/v1/sandboxes/") {
         if let Some((id_str, action)) = rest.split_once('/') {
             return match action {
@@ -2516,11 +2532,11 @@ fn handle_snapshot(
     };
 
     let (snapshot_id, manifest_digest) = state.alloc_snapshot(id, mode);
-    if mode == SnapshotMode::Stop
-        && let Some(sb) = state.sandboxes.get_mut(&id)
-        && sb.state == "running"
-    {
-        sb.state = "stopped".to_owned();
+    if let Some(sb) = state.sandboxes.get_mut(&id) {
+        sb.last_snapshot = Some(manifest_digest.clone());
+        if mode == SnapshotMode::Stop && sb.state == "running" {
+            sb.state = "stopped".to_owned();
+        }
     }
 
     let snap = SnapshotResponse {
@@ -2534,6 +2550,63 @@ fn handle_snapshot(
         RawResponse::json(200, "OK", &snap.to_json_value())
     } else {
         RawResponse::text(200, "OK", snap.to_kv_text())
+    }
+}
+
+fn handle_delete_snapshot(
+    manifest_hex: &str,
+    state: &mut SimState,
+    wants_json: bool,
+) -> RawResponse {
+    if state.strict_g1 {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "snapshot delete is not implemented in strict G1 mode (M3 feature)",
+        );
+    }
+    let digest = match parse_digest(manifest_hex) {
+        Ok(d) if d != [0u8; 32] => d,
+        Ok(_) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                "manifest_digest must be non-zero",
+            );
+        }
+        Err(e) => {
+            return RawResponse::error(
+                wants_json,
+                400,
+                "Bad Request",
+                "invalid_manifest_digest",
+                &e.to_string(),
+            );
+        }
+    };
+    let hex = encode_hex(&digest);
+    let before = state.snapshots.len();
+    state.snapshots.retain(|_, v| v != &hex);
+    if state.snapshots.len() == before {
+        return RawResponse::error(
+            wants_json,
+            404,
+            "Not Found",
+            "snapshot_not_found",
+            &format!("snapshot manifest `{hex}` not found"),
+        );
+    }
+    if wants_json {
+        let mut obj = JsonObject::new();
+        obj.insert("deleted".into(), JsonValue::from(true));
+        obj.insert("manifest_digest".into(), JsonValue::from(hex));
+        RawResponse::json(200, "OK", &JsonValue::Object(obj))
+    } else {
+        RawResponse::text(200, "OK", format!("deleted {hex}\n"))
     }
 }
 

@@ -783,20 +783,25 @@ impl PeerStreamClient {
                 "peer stream client timeout must be non-zero".into(),
             ));
         }
+        let deadline = Instant::now() + self.timeout;
         let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
         match &self.tls {
             Some((server_name, tls_config)) => {
                 let mut conn = ClientConnection::new(Arc::clone(tls_config), server_name.clone())
                     .map_err(|e| PagerError::Io(io::Error::other(e)))?;
-                complete_client_handshake(&mut conn, &mut stream)?;
+                complete_client_handshake(&mut conn, &mut stream, deadline)?;
+                stream.set_read_timeout(Some(self.timeout))?;
+                stream.set_write_timeout(Some(self.timeout))?;
                 Ok(PeerClientStream::Tls(Box::new(StreamOwned::new(
                     conn, stream,
                 ))))
             }
-            None => Ok(PeerClientStream::Plain(stream)),
+            None => {
+                stream.set_read_timeout(Some(self.timeout))?;
+                stream.set_write_timeout(Some(self.timeout))?;
+                Ok(PeerClientStream::Plain(stream))
+            }
         }
     }
 }
@@ -834,11 +839,38 @@ impl Write for PeerClientStream {
 fn complete_client_handshake(
     conn: &mut ClientConnection,
     stream: &mut TcpStream,
+    deadline: Instant,
 ) -> io::Result<()> {
     while conn.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer stream client TLS handshake timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(rem))?;
+        stream.set_write_timeout(Some(rem))?;
         match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF during peer stream client TLS handshake",
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("peer stream client TLS handshake timed out: {e}"),
+                ));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -848,12 +880,51 @@ fn complete_client_handshake(
 fn complete_server_handshake(
     conn: &mut ServerConnection,
     stream: &mut TcpStream,
+    deadline: Instant,
 ) -> io::Result<()> {
     while conn.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer stream server TLS handshake timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(rem))?;
+        stream.set_write_timeout(Some(rem))?;
         match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF during peer stream server TLS handshake",
+                ));
+            }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("peer stream server TLS handshake timed out: {e}"),
+                ));
+            }
+            Err(e) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1).min(rem)));
+                while conn.wants_write() {
+                    match conn.write_tls(stream) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(we) if we.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = stream.flush();
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -1014,7 +1085,13 @@ fn handle_connection(
             let Ok(mut conn) = ServerConnection::new(cfg) else {
                 return;
             };
-            if complete_server_handshake(&mut conn, &mut stream).is_err() {
+            let deadline = Instant::now() + timeout;
+            if complete_server_handshake(&mut conn, &mut stream, deadline).is_err() {
+                return;
+            }
+            if stream.set_read_timeout(Some(timeout)).is_err()
+                || stream.set_write_timeout(Some(timeout)).is_err()
+            {
                 return;
             }
             let mut tls_stream = StreamOwned::new(conn, stream);
