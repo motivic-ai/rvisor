@@ -66,6 +66,7 @@ pub(super) const KVM_CAP_READONLY_MEM: c_long = 81;
 pub(super) const KVM_CAP_IMMEDIATE_EXIT: c_long = 136;
 pub(super) const KVM_CAP_VCPU_ATTRIBUTES: c_long = 127;
 pub(super) const KVM_CAP_DIRTY_LOG_RING: c_long = 192;
+pub(super) const KVM_CAP_DIRTY_LOG_RING_ACQ_REL: c_long = 223;
 
 pub(super) const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 pub(super) const KVM_MEM_READONLY: u32 = 1 << 1;

@@ -16,6 +16,34 @@ use super::sys::{
 pub(super) struct RamMapping {
     base: *mut u8,
     len: usize,
+    written: Box<[AtomicU64]>,
+}
+
+impl RamMapping {
+    #[inline]
+    pub(super) fn len(&self) -> u64 {
+        self.len as u64
+    }
+
+    #[inline]
+    pub(super) fn userspace_addr(&self) -> u64 {
+        self.base as usize as u64
+    }
+
+    pub(crate) fn take_written(&self, mut f: impl FnMut(u64)) {
+        for (word_idx, word) in self.written.iter().enumerate() {
+            if word.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut bits = word.swap(0, Ordering::SeqCst);
+            let base_page = (word_idx as u64) * 64;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as u64;
+                f(base_page + bit);
+                bits &= bits - 1;
+            }
+        }
+    }
 }
 
 impl Drop for RamMapping {
@@ -124,10 +152,15 @@ impl GuestRam {
             return Err(errno_to_platform_error(last_errno()));
         }
 
+        let num_pages = len / page_size;
+        let num_words = num_pages.div_ceil(64);
+        let written: Box<[AtomicU64]> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+
         Ok(Self {
             mapping: Arc::new(RamMapping {
                 base: ptr.cast::<u8>(),
                 len,
+                written,
             }),
         })
     }
@@ -195,7 +228,40 @@ impl GuestRam {
                 AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
             }
         }
+        self.mark_written(off, data.len());
         Ok(())
+    }
+
+    // Unconditional SeqCst fetch_or (no pre-check, no tracking flag): testing a flag after storing
+    // data races with clearing it before reading data (store buffering) and can lose the mark.
+    fn mark_written(&self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let page_size = crate::sys::host_page_size();
+        let first_page = offset / page_size;
+        let last_page = (offset + len - 1) / page_size;
+        let first_word = first_page / 64;
+        let last_word = last_page / 64;
+        for word_idx in first_word..=last_word {
+            let lo = if word_idx == first_word {
+                first_page % 64
+            } else {
+                0
+            };
+            let hi = if word_idx == last_word {
+                last_page % 64
+            } else {
+                63
+            };
+            let count = hi - lo + 1;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << lo
+            };
+            self.mapping.written[word_idx].fetch_or(mask, Ordering::SeqCst);
+        }
     }
 
     #[inline]
@@ -246,6 +312,7 @@ impl GuestRam {
             AtomicU16::from_ptr(self.mapping.base.add(off).cast::<u16>())
                 .store(value.to_le(), order);
         }
+        self.mark_written(off, 2);
         Ok(())
     }
 
@@ -283,6 +350,7 @@ impl GuestRam {
             AtomicU32::from_ptr(self.mapping.base.add(off).cast::<u32>())
                 .store(value.to_le(), order);
         }
+        self.mark_written(off, 4);
         Ok(())
     }
 
@@ -320,12 +388,13 @@ impl GuestRam {
             AtomicU64::from_ptr(self.mapping.base.add(off).cast::<u64>())
                 .store(value.to_le(), order);
         }
+        self.mark_written(off, 8);
         Ok(())
     }
 
     #[inline]
     pub(super) fn userspace_addr(&self) -> u64 {
-        self.mapping.base as usize as u64
+        self.mapping.userspace_addr()
     }
 
     #[inline]
@@ -341,17 +410,44 @@ impl GuestRam {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::host::LinuxHost;
     use rvisor_kernel_core::Host;
+
+    use crate::host::LinuxHost;
+
+    use super::*;
 
     fn alloc_ram(pages: usize) -> (LinuxHost, rvisor_kernel_core::HostRegion, GuestRam) {
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
-        let len = pages * crate::sys::host_page_size();
-        let region = host.alloc_backing(len).expect("alloc_backing");
+        let region = host
+            .alloc_backing(pages * crate::sys::host_page_size())
+            .expect("alloc_backing");
         let ram = GuestRam::map(&registry, region.id).expect("GuestRam::map");
         (host, region, ram)
+    }
+
+    fn drain(ram: &GuestRam) -> Vec<u64> {
+        let mut out = Vec::new();
+        ram.mapping.take_written(|p| out.push(p));
+        out
+    }
+
+    #[test]
+    fn mark_written_first_and_last_page() {
+        let ps = crate::sys::host_page_size();
+        let (host, region, ram) = alloc_ram(10);
+
+        ram.mark_written(0, 1);
+        ram.mark_written(10 * ps - 1, 1);
+        assert_eq!(drain(&ram), vec![0, 9]);
+        assert!(drain(&ram).is_empty());
+
+        let mut buf = vec![0u8; 2 * ps];
+        ram.read(0, &mut buf).expect("read");
+        assert!(drain(&ram).is_empty());
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
     }
 
     #[test]
@@ -397,6 +493,81 @@ mod tests {
             ram.load_u64(len - 8, Ordering::Relaxed),
             Ok(0xcafe_babe_1122_3344)
         );
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn mark_written_range_over_64_pages() {
+        let ps = crate::sys::host_page_size();
+        let (host, region, ram) = alloc_ram(135);
+
+        ram.mark_written(3 * ps + 17, 130 * ps);
+        let expected: Vec<u64> = (3..=133).collect();
+        assert_eq!(drain(&ram), expected);
+        assert!(drain(&ram).is_empty());
+
+        ram.mark_written(0, 64 * ps);
+        assert_eq!(drain(&ram), (0..64).collect::<Vec<u64>>());
+
+        ram.mark_written(0, 65 * ps);
+        assert_eq!(drain(&ram), (0..65).collect::<Vec<u64>>());
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn mark_written_zero_length() {
+        let ps = crate::sys::host_page_size();
+        let (host, region, ram) = alloc_ram(4);
+
+        ram.mark_written(0, 0);
+        ram.mark_written(ps, 0);
+        ram.mark_written(4 * ps, 0);
+        ram.write(0, &[]).expect("empty write");
+        assert!(drain(&ram).is_empty());
+
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    }
+
+    #[test]
+    fn mark_written_non_multiple_of_64_pages() {
+        let ps = crate::sys::host_page_size();
+        for pages in [1usize, 5, 63, 65, 130] {
+            let (host, region, ram) = alloc_ram(pages);
+            ram.mark_written(0, pages * ps);
+            assert_eq!(drain(&ram), (0..pages as u64).collect::<Vec<u64>>());
+            assert!(drain(&ram).is_empty());
+
+            if pages >= 65 {
+                ram.mark_written(63 * ps + ps - 1, 2);
+                assert_eq!(drain(&ram), vec![63, 64]);
+            }
+
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+    }
+
+    #[test]
+    fn wide_atomic_stores_mark_their_page_written() {
+        let ps = crate::sys::host_page_size() as u64;
+        let (host, region, ram) = alloc_ram(4);
+
+        ram.store_u16(ps - 2, 1, Ordering::Relaxed).expect("u16");
+        ram.store_u32(2 * ps, 1, Ordering::Release).expect("u32");
+        ram.store_u64(4 * ps - 8, 1, Ordering::SeqCst).expect("u64");
+        assert_eq!(drain(&ram), vec![0, 2, 3]);
+
+        ram.load_u64(ps, Ordering::Relaxed).expect("load");
+        assert_eq!(
+            ram.store_u32(ps + 1, 1, Ordering::Relaxed),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert!(drain(&ram).is_empty());
 
         drop(ram);
         host.release_region(region.id).expect("release_region");
