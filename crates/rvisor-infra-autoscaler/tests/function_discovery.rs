@@ -195,6 +195,8 @@ fn fn_json(
         r#"{{
             "name": "{name}",
             "tenant_id": {tenant_id},
+            "revision": 1,
+            "current": true,
             "image": "ubuntu:24.04",
             "spec_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "queue_object_id": {queue_object_id},
@@ -690,6 +692,8 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
             {
                 "name": "minimal-fn",
                 "tenant_id": 11,
+                "revision": 1,
+                "current": true,
                 "image": null,
                 "queue_object_id": 202,
                 "shape_class": 1,
@@ -715,6 +719,8 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
             {
                 "name": "prefixed-digest-fn",
                 "tenant_id": 11,
+                "revision": 1,
+                "current": true,
                 "spec_digest": "sha256:abcd",
                 "queue_object_id": 202,
                 "shape_class": 1,
@@ -739,6 +745,8 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
             {
                 "name": "empty-digest-fn",
                 "tenant_id": 11,
+                "revision": 1,
+                "current": true,
                 "spec_digest": "",
                 "queue_object_id": 202,
                 "shape_class": 1,
@@ -763,6 +771,8 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
             {
                 "name": "whitespace-digest-fn",
                 "tenant_id": 11,
+                "revision": 1,
+                "current": true,
                 "spec_digest": "   ",
                 "queue_object_id": 202,
                 "shape_class": 1,
@@ -821,6 +831,8 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
             {
                 "name": "overflow-fn",
                 "tenant_id": 18446744073709551616,
+                "revision": 1,
+                "current": true,
                 "queue_object_id": 202,
                 "shape_class": 1,
                 "cpu_millis": 500,
@@ -847,6 +859,8 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
             {
                 "name": "neg-fn",
                 "tenant_id": -1,
+                "revision": 1,
+                "current": true,
                 "queue_object_id": 202,
                 "shape_class": 1,
                 "cpu_millis": 500,
@@ -963,8 +977,8 @@ fn autoscaler_error_conversion_maps_invalid_pool_config_to_invalid_input_with_po
 }
 
 #[test]
-fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_id() {
-    let rev1_no_field = fn_json("legacy-fn", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
+fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement() {
+    let single_rev = fn_json("single-fn", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
     let rev1_draining = r#"{
         "name": "infer",
         "tenant_id": 7,
@@ -1010,7 +1024,7 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
         "updated_at_unix_ms": 1700000001000
     }"#;
 
-    let body = format!(r#"{{"functions": [{rev1_no_field}, {rev2_current}, {rev1_draining}]}}"#);
+    let body = format!(r#"{{"functions": [{single_rev}, {rev2_current}, {rev1_draining}]}}"#);
     // Rollback: rev 1 becomes current with min/buffer=1, rev 2 drains with min/buffer=0.
     let rev1_current = rev1_draining
         .replace(r#""current": false"#, r#""current": true"#)
@@ -1021,9 +1035,9 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
         .replace(r#""min_replicas": 1"#, r#""min_replicas": 0"#)
         .replace(r#""buffer_replicas": 1"#, r#""buffer_replicas": 0"#);
     let body_after_rollback =
-        format!(r#"{{"functions": [{rev1_no_field}, {rev1_current}, {rev2_draining}]}}"#);
+        format!(r#"{{"functions": [{single_rev}, {rev1_current}, {rev2_draining}]}}"#);
     // Retire: rev 2 disappears from snapshot.
-    let body_after_retire = format!(r#"{{"functions": [{rev1_no_field}, {rev1_current}]}}"#);
+    let body_after_retire = format!(r#"{{"functions": [{single_rev}, {rev1_current}]}}"#);
 
     let server = MockApiServer::start(vec![
         http_ok_content_length(&body),
@@ -1046,7 +1060,7 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
         }
     );
 
-    let legacy_id = function_pool_id(7, "legacy-fn");
+    let single_id = function_pool_id(7, "single-fn");
     let rev1_id = function_pool_id(7, "infer");
     let rev2_id = function_revision_pool_id(7, "infer", 2);
     assert_eq!(rev1_id, function_revision_pool_id(7, "infer", 1));
@@ -1056,10 +1070,10 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
     let bindings = client.queue_bindings();
     assert_eq!(bindings.len(), 3);
 
-    // Item without `revision` defaults to revision 1, current=true, and keeps legacy pool id.
-    assert_eq!(bindings[&legacy_id].queue_object_id, 5001);
-    assert_eq!(bindings[&legacy_id].function.revision, 1);
-    assert!(bindings[&legacy_id].function.current);
+    // Revision 1 keeps `fn:<tenant_id>:<name>` pool id.
+    assert_eq!(bindings[&single_id].queue_object_id, 5001);
+    assert_eq!(bindings[&single_id].function.revision, 1);
+    assert!(bindings[&single_id].function.current);
 
     // Two revisions of `infer` yield two distinct pools and two queue bindings.
     assert_eq!(bindings[&rev1_id].queue_object_id, 6001);
@@ -1131,7 +1145,7 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
     );
     let bindings = client.queue_bindings();
     assert_eq!(bindings.len(), 2);
-    assert!(bindings.contains_key(&legacy_id));
+    assert!(bindings.contains_key(&single_id));
     assert!(bindings.contains_key(&rev1_id));
     assert!(!bindings.contains_key(&rev2_id));
 
@@ -1156,5 +1170,48 @@ fn multiple_revisions_produce_distinct_pools_and_default_revision_keeps_legacy_i
     assert!(matches!(
         parse_functions_snapshot(zero_body.as_bytes()),
         Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("revision")
+    ));
+}
+
+#[test]
+fn rejects_missing_or_null_revision_and_current() {
+    let valid = fn_json("infer", 7, 5001, 1, "spot", "rvisor", 2, 1, 8, 0);
+
+    let missing_revision = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""revision": 1,"#, "")
+    );
+    assert!(matches!(
+        parse_functions_snapshot(missing_revision.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg))
+            if msg.contains("revision") && msg.contains("required")
+    ));
+
+    let null_revision = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""revision": 1"#, r#""revision": null"#)
+    );
+    assert!(matches!(
+        parse_functions_snapshot(null_revision.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("revision")
+    ));
+
+    let missing_current = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""current": true,"#, "")
+    );
+    assert!(matches!(
+        parse_functions_snapshot(missing_current.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg))
+            if msg.contains("current") && msg.contains("required")
+    ));
+
+    let null_current = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""current": true"#, r#""current": null"#)
+    );
+    assert!(matches!(
+        parse_functions_snapshot(null_current.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("current")
     ));
 }

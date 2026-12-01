@@ -894,13 +894,13 @@ fn parse_discovered_function(
         )));
     }
     let tenant_id = req_u64(obj, "tenant_id", index)?;
-    let revision = opt_u64(obj, "revision", index)?.unwrap_or(1);
+    let revision = req_u64(obj, "revision", index)?;
     if revision == 0 {
         return Err(FunctionDiscoveryError::Parse(format!(
             "functions[{index}].revision must be >= 1"
         )));
     }
-    let current = opt_bool(obj, "current", index)?.unwrap_or(true);
+    let current = req_bool(obj, "current", index)?;
     let image = opt_string(obj, "image", index)?;
     let spec_digest = opt_string(obj, "spec_digest", index)?;
     if let Some(digest) = &spec_digest
@@ -1048,16 +1048,18 @@ fn opt_u64(
     }
 }
 
-fn opt_bool(
+fn req_bool(
     obj: &BTreeMap<String, ExactJson>,
     field: &str,
     index: usize,
-) -> Result<Option<bool>, FunctionDiscoveryError> {
+) -> Result<bool, FunctionDiscoveryError> {
     match obj.get(field) {
-        None | Some(ExactJson::Null) => Ok(None),
-        Some(ExactJson::Bool(b)) => Ok(Some(*b)),
+        Some(ExactJson::Bool(b)) => Ok(*b),
         Some(_) => Err(FunctionDiscoveryError::Parse(format!(
-            "functions[{index}].{field} must be a boolean or null"
+            "functions[{index}].{field} must be a boolean"
+        ))),
+        None => Err(FunctionDiscoveryError::Parse(format!(
+            "functions[{index}].{field} is required"
         ))),
     }
 }
