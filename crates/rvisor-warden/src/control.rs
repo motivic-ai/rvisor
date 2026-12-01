@@ -43,6 +43,7 @@ use crate::runtime::{
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::TtySize;
+use crate::volume::connect_volume_pager;
 
 /// Upper bound on how long the monitor loop sleeps between checking dynamic
 /// `LeaseFence` renewals and host termination signals.
@@ -253,6 +254,7 @@ where
                 stats: None,
                 live_frames_after_teardown: 0,
                 root_export: None,
+                volume_sync_error: None,
             });
             let _ = guest_tx.send(MonitorEvent::GuestDone(comp));
         }) {
@@ -390,6 +392,7 @@ where
                     stats: None,
                     live_frames_after_teardown: 0,
                     root_export: None,
+                    volume_sync_error: None,
                 };
             }
         }
@@ -506,6 +509,11 @@ fn start_sandbox_from_manifest(
             "lease fence expired before restore".into(),
         ));
     }
+    if !args.volumes.is_empty() {
+        return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+            "restoring a sandbox with mounted shared volumes is not supported yet".into(),
+        )));
+    }
     let base_store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&args.blob_dir)?);
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
@@ -570,9 +578,14 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let base_store: Arc<dyn BlobStore> = match &args.pager_socket {
-        Some(socket) => connect_pager_blob_store(req.job_id, socket)?,
-        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    let volume_pager = match &args.pager_socket {
+        Some(socket) if !args.volumes.is_empty() => Some(connect_volume_pager(req.job_id, socket)?),
+        _ => None,
+    };
+    let base_store: Arc<dyn BlobStore> = match (&volume_pager, &args.pager_socket) {
+        (Some(pager), _) => pager.clone(),
+        (None, Some(socket)) => connect_pager_blob_store(req.job_id, socket)?,
+        (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let boot = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
@@ -583,6 +596,9 @@ where
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         export_root_at_exit: args.export_root.is_some(),
+        volume_mounts: args.volumes.clone(),
+        volume_pager,
+        volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)
     };
     launcher(boot, fs)

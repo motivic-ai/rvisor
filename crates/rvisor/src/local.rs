@@ -893,7 +893,7 @@ impl LocalStack {
             eprintln!("[rvisor local] RVRP v2 sandbox lifecycle endpoint at {rpc_url}");
         }
         if let Some(ref data_url) = self.data_url {
-            eprintln!("[rvisor local] data service (RVDT v1) at {data_url}");
+            eprintln!("[rvisor local] data service (RVDT v2) at {data_url}");
         }
         if let Some(ref data_socket) = self.data_socket {
             eprintln!(
@@ -1170,7 +1170,7 @@ impl Drop for UnixSocketPathGuard {
 /// TCP listener at a host Unix socket path for `rvisor-worker --data-socket <path>`.
 ///
 /// Both host clients (`RVISOR_DATA_URL`, TCP) and sandboxes (`/run/rvisor/data` -> warden
-/// `--data-socket`, Unix stream) speak plain byte-stream RVDT v1 to the exact same
+/// `--data-socket`, Unix stream) speak plain byte-stream RVDT v2 to the exact same
 /// `rvisor-infra-data` instance.
 #[cfg(unix)]
 type BridgePeer = (

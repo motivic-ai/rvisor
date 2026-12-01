@@ -219,6 +219,11 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             if self.tasks.alive_tasks().is_empty() {
                 return Err(WardenError::SandboxExited);
             }
+            if self.fs_guard.has_volumes() {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                    "live snapshot refused: the sandbox has mounted shared volumes".into(),
+                )));
+            }
             let input = CaptureInput {
                 tasks: &self.tasks,
                 stw: &self.stw,
@@ -836,6 +841,72 @@ mod tests {
                 matches!(err_end, WardenError::SandboxExited),
                 "expected WardenError::SandboxExited, got {err_end:?}"
             );
+        });
+    }
+
+    #[test]
+    fn snapshot_live_refuses_volumes_before_stop_the_world() {
+        static HOST: std::sync::OnceLock<WardenUnitHost> = std::sync::OnceLock::new();
+        let host = HOST.get_or_init(|| WardenUnitHost {
+            next_id: AtomicU64::new(1),
+            regions: Mutex::new(HashMap::new()),
+        });
+        with_scoped_host(host, || {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+            let plat = Arc::new(DummyPlatform);
+            let mm = Arc::new(
+                MmManager::new(
+                    &ts,
+                    Arc::new(ExtentPool::new()),
+                    Arc::clone(&plat),
+                    MmConfig::default(),
+                )
+                .unwrap(),
+            );
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            // Spawn a live task that never enters a safepoint so entering STW would time out.
+            let _init = tasks
+                .spawn_init_process(&reg, rvisor_kernel_task::TaskHandleSet::default())
+                .unwrap();
+
+            let state = LiveSnapshotState {
+                tasks: Arc::clone(&tasks),
+                quiescence: Arc::clone(&q),
+                mm: Arc::downgrade(&mm),
+                kernel: Weak::new(),
+                as_raw_id: 1,
+                vcpus: rvisor_kernel_sys::VcpuRegistry::new(plat),
+                stw: StopTheWorldCoordinator::new(),
+                exited: Arc::new(AtomicBool::new(false)),
+                teardown_gate: Arc::new(RwLock::new(true)),
+                commit_gate: Arc::new(RwLock::new(())),
+                lineage: Mutex::new(SnapshotLineage::new()),
+                vdso: None,
+                profile_recorder: None,
+                backings: Vec::new(),
+                fs_guard: FsSnapshotGuard::detached_with_volumes(),
+                guest_cpu: None,
+            };
+
+            let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+            let mut opts = CaptureOptions::durable_full(JobId::new(1, 3), HostArch::Arm64);
+            opts.stw_timeout = std::time::Duration::from_millis(20);
+            let err = state
+                .snapshot_live(&store, opts)
+                .expect_err("snapshot_live must refuse volumes before STW");
+            assert!(
+                matches!(
+                    err,
+                    WardenError::Snapshot(SnapshotError::InvalidArgument(ref m))
+                        if m.contains("mounted shared volumes")
+                ),
+                "expected InvalidArgument for mounted shared volumes before STW, got {err:?}"
+            );
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
         });
     }
 }

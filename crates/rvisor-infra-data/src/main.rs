@@ -84,7 +84,7 @@ struct CliArgs {
 
 fn usage() -> &'static str {
     "Usage: rvisor-infra-data [OPTIONS]\n\n\
-     High-throughput binary RVDT v1 data primitives service.\n\n\
+     High-throughput binary RVDT v2 data primitives service.\n\n\
      Options:\n\
        --listen <addr|unix://path>      Client listen address (default: 127.0.0.1:0)\n\
        --state-dir <dir>                Persistent state directory (WAL, Raft log in <dir>/raft, blobs)\n\

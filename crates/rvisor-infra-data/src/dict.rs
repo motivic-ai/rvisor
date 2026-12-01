@@ -916,7 +916,7 @@ impl FrozenDict {
         self.estimated_bytes
     }
 
-    /// Encode this frozen dict into the canonical `RVDS` v2 dict body format.
+    /// Encode this frozen dict into the canonical `RVDS` v3 dict body format.
     pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
         w.write_u64(self.version);
         w.write_u64(self.last_hlc_ms);
