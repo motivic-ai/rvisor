@@ -8,18 +8,20 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
+use rvisor_kernel_abi::signal::SIG_SETMASK;
 use rvisor_kernel_core::PlatformError;
 
 use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
 use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
-    EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
-    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
-    KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD,
-    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RESET_DIRTY_RINGS, KVM_RUN_MIN_MMAP_SIZE,
-    KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap,
-    KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ,
-    PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno, mmap, unmap_ram,
+    EACCES, EINVAL, EIO, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION,
+    KVM_CAP_DIRTY_LOG_RING, KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU,
+    KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD,
+    KVM_IRQFD, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RESET_DIRTY_RINGS,
+    KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT,
+    KVM_SET_USER_MEMORY_REGION, KvmEnableCap, KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion,
+    MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno,
+    mmap, unmap_ram,
 };
 
 const O_RDWR: c_int = 2;
@@ -27,6 +29,25 @@ const O_CLOEXEC: c_int = 0x80000;
 
 unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum DirtyTrackingState {
+    #[default]
+    Off,
+    On,
+    Failed,
+}
+
+impl DirtyTrackingState {
+    #[inline]
+    pub(super) fn slot_flags(self, read_only: bool) -> u32 {
+        let mut flags = if read_only { KVM_MEM_READONLY } else { 0 };
+        if self == Self::On && !read_only {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
+        flags
+    }
 }
 
 pub(super) struct RamSlotEntry {
@@ -38,7 +59,35 @@ pub(super) struct RamSlotEntry {
 #[derive(Default)]
 pub(super) struct RamSlotsState {
     pub(super) slots: HashMap<u32, RamSlotEntry>,
-    pub(super) tracking: bool,
+    pub(super) tracking: DirtyTrackingState,
+}
+
+struct SignalBlockGuard {
+    old_mask: u64,
+}
+
+impl SignalBlockGuard {
+    fn block_all() -> Result<Self, PlatformError> {
+        let all_masked = !0u64;
+        let mut old_mask = 0u64;
+        crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))
+            .map_err(errno_to_platform_error)?;
+        Ok(Self { old_mask })
+    }
+}
+
+impl Drop for SignalBlockGuard {
+    fn drop(&mut self) {
+        let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.old_mask), None);
+    }
+}
+
+fn check_reset_dirty_rings_count(cleared: c_long, harvested: usize) -> Result<(), PlatformError> {
+    let cleared = usize::try_from(cleared).map_err(|_| PlatformError::Backend(EIO))?;
+    if cleared < harvested {
+        return Err(PlatformError::Backend(EIO));
+    }
+    Ok(())
 }
 
 pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
@@ -115,6 +164,9 @@ impl Vm {
     ///
     /// KVM accepts a second call on a live slot only for the same mapping (a
     /// move or a flags change); a slot cannot be given different backing.
+    ///
+    /// `slot` must fit in `u16`; the upper 16 bits of KVM's slot field hold an
+    /// address-space id, which this interface does not use.
     pub fn set_ram(
         &self,
         slot: u32,
@@ -124,7 +176,8 @@ impl Vm {
     ) -> Result<(), PlatformError> {
         let page_size = crate::sys::host_page_size() as u64;
         let mem_size = ram.len();
-        if mem_size == 0
+        if slot > u16::MAX as u32
+            || mem_size == 0
             || !mem_size.is_multiple_of(page_size)
             || !guest_addr.is_multiple_of(page_size)
             || guest_addr.checked_add(mem_size).is_none()
@@ -136,10 +189,7 @@ impl Vm {
             .ram_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut flags = if read_only { KVM_MEM_READONLY } else { 0 };
-        if state.tracking && !read_only {
-            flags |= KVM_MEM_LOG_DIRTY_PAGES;
-        }
+        let flags = state.tracking.slot_flags(read_only);
         let mem = KvmUserspaceMemoryRegion {
             slot,
             flags,
@@ -251,10 +301,17 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn reset_dirty_rings(&self) -> Result<(), PlatformError> {
-        kvm_ioctl(self.fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
+    // Block all signals around KVM_RESET_DIRTY_RINGS: the kernel stops early
+    // on a pending signal, returns the partial count as success, and can leave
+    // entries reset without re-write-protecting their pages, so retrying
+    // cannot recover them. A signal mask does not stop signal-mode task work
+    // (an io_uring owned by the calling thread, for one); the count check
+    // catches most such stops, not one after the last entry was counted.
+    pub(super) fn reset_dirty_rings(&self, harvested: usize) -> Result<(), PlatformError> {
+        let _sig_guard = SignalBlockGuard::block_all()?;
+        let cleared = kvm_ioctl(self.fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
             .map_err(errno_to_platform_error)?;
-        Ok(())
+        check_reset_dirty_rings_count(cleared, harvested)
     }
 
     /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
@@ -381,5 +438,40 @@ mod tests {
         ] {
             assert_eq!(RunPage::map(-1, invalid).err(), Some(EINVAL));
         }
+    }
+
+    #[test]
+    fn dirty_tracking_state_slot_flags() {
+        assert_eq!(DirtyTrackingState::Off.slot_flags(false), 0);
+        assert_eq!(DirtyTrackingState::Off.slot_flags(true), KVM_MEM_READONLY);
+        assert_eq!(
+            DirtyTrackingState::On.slot_flags(false),
+            KVM_MEM_LOG_DIRTY_PAGES
+        );
+        assert_eq!(DirtyTrackingState::On.slot_flags(true), KVM_MEM_READONLY);
+        assert_eq!(DirtyTrackingState::Failed.slot_flags(false), 0);
+        assert_eq!(
+            DirtyTrackingState::Failed.slot_flags(true),
+            KVM_MEM_READONLY
+        );
+    }
+
+    #[test]
+    fn reset_dirty_rings_count_requires_at_least_harvested() {
+        assert_eq!(check_reset_dirty_rings_count(0, 0), Ok(()));
+        assert_eq!(check_reset_dirty_rings_count(10, 10), Ok(()));
+        assert_eq!(check_reset_dirty_rings_count(12, 10), Ok(()));
+        assert_eq!(
+            check_reset_dirty_rings_count(9, 10),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(
+            check_reset_dirty_rings_count(0, 1),
+            Err(PlatformError::Backend(EIO))
+        );
+        assert_eq!(
+            check_reset_dirty_rings_count(-1, 0),
+            Err(PlatformError::Backend(EIO))
+        );
     }
 }
