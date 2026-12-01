@@ -45,7 +45,7 @@ from data_workloads.ports import (
     Rejected,
     RingLagged,
 )
-from data_workloads.rvisor_adapter import RvisorAdapter, _canonicalize_endpoint, _is_lock_wait_timeout
+from data_workloads.rvisor_adapter import RvisorAdapter, _canonicalize_endpoint
 from data_workloads.workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
@@ -858,19 +858,6 @@ class AmbiguousAndEdgeCaseTests(unittest.TestCase):
         self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
         self.assertLess(summary["workloads"][WORKLOAD_DICT_RW]["duration_s"], 1.0)
 
-    def test_lock_wait_timeout_matcher(self) -> None:
-        class _FakeTimeout(Exception):
-            def __init__(self, msg: str) -> None:
-                self.message = msg
-
-        self.assertTrue(
-            _is_lock_wait_timeout(
-                _FakeTimeout("timed out waiting 1500ms to acquire lock for 'rvisor-holder-1'")
-            )
-        )
-        self.assertFalse(_is_lock_wait_timeout(_FakeTimeout("raft proposal timed out")))
-        self.assertFalse(_is_lock_wait_timeout(_FakeTimeout("operation timed out")))
-
 
 class CliExitCodeTests(unittest.TestCase):
     """CLI `run` and `check` return 0 (clean), 1 (violation), 2 (bad input) and RESULT lines."""
@@ -1635,15 +1622,30 @@ class RvisorAdapterErrorMappingTests(unittest.TestCase):
         sdk, adapter = self._make_adapter()
         lk = adapter.open_lock("lk")
 
-        # Definite wait-deadline expiry -> returns None (not Ambiguous).
+        # Definite wait-deadline expiry now returns LockContended (status 7) -> returns None
+        # (not Ambiguous); generic error translation maps LockContendedError to Rejected.
         sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
-            sdk.DataTimeoutError("timed out waiting 50ms to acquire lock for 'rvisor-holder-1'")
+            sdk.LockContendedError("lock held by 'other-holder'")
         )
         self.assertIsNone(lk.acquire(0.2, 0.05))
+        translated = adapter._translate_error(
+            sdk.LockContendedError("lock held by 'other-holder'"),
+            used_idx=0,
+            sdk_may_retry_on_reused=False,
+        )
+        self.assertIsInstance(translated, Rejected)
 
-        # Raft proposal / commit timeout -> raises Ambiguous.
+        # Raft proposal / commit timeout (status 16) -> raises Ambiguous.
         sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
             sdk.DataTimeoutError("raft proposal timed out")
+        )
+        with self.assertRaises(Ambiguous):
+            lk.acquire(0.2, 0.05)
+
+        # Even if a DataTimeoutError carries the old wait-expiry text, status 16 is always
+        # Ambiguous (message-text matching is gone).
+        sdk.lock_acquire_fn = lambda oid, hid, mode, ttl_ms, wait_ms: (_ for _ in ()).throw(
+            sdk.DataTimeoutError("timed out waiting 50ms to acquire lock for 'rvisor-holder-1'")
         )
         with self.assertRaises(Ambiguous):
             lk.acquire(0.2, 0.05)
