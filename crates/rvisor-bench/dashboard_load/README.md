@@ -76,7 +76,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python/src python3 -m unittest discover -s 
 
 **Harness note:** List send lateness grows whenever a response takes longer than `--interval` (each viewer uses one connection) or when the harness is short of CPU. The `harness: cpu ... (% of one core)` line tells the two apart, since a single Python interpreter cannot use much more than one core. A row with harness CPU near 100% is harness-limited and must be rerun with fewer checked viewers (`--check-viewers C`, which parses and checks list bodies only on the first `C` viewers while the rest still time reads and count wire bytes).
 
-**Seeding concurrency note:** `--seed-concurrency` defaults to `16`. For large cells (high `--resources` or `--history`), use a lower value such as `--seed-concurrency 4` or `8` to avoid overwhelming the control-plane log during setup.
+**Seeding concurrency note:** `--seed-concurrency` defaults to `16`. A long seed at high concurrency has drawn HTTP 503 from a live control plane. Seeding retries those with backoff and counts them (`seed_retries`), and a lower value such as `--seed-concurrency 4` or `8` reduces them for large cells (high `--resources` or `--history`).
 
 **Capacity note:** Large cells need enough total null-worker capacity to hold all live sandboxes plus churn headroom (`workers * capacity >= N` plus peak concurrent creates). `rvisor local up` allows up to `--workers 16`, so raise `--capacity` accordingly for large cells (for example, `--workers 16 --capacity 8192` for `N = 100000`).
 
