@@ -53,6 +53,7 @@ use crate::cgroup::{
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::rootfs::RvimExtentImageSource;
 use crate::services::NicSource;
 use crate::tty::{TtyConsole, TtyHandle, TtySize};
 
@@ -194,6 +195,42 @@ pub enum RootSource {
     /// `ExtentFs` copy-up overlay over a read-only base image, e.g. storage's
     /// `RvimExtentImageSource` over an `RVIM` image (issue 221).
     Image(Arc<dyn ExtentImageSource>),
+    /// Content-addressed image whose overlay can be checkpointed.
+    Rvim(Arc<RvimExtentImageSource>),
+}
+
+impl RootSource {
+    fn rvim(&self) -> Option<Arc<RvimExtentImageSource>> {
+        match self {
+            Self::Rvim(image) => Some(Arc::clone(image)),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn mount_image_root(
+    vfs: &Arc<Vfs>,
+    thread: &RegisteredThread,
+    host: Arc<dyn FileContentHost>,
+    source: &RootSource,
+) -> Result<Option<Arc<ExtentFs>>, WardenError> {
+    let source: Arc<dyn ExtentImageSource> = match source {
+        RootSource::Rvim(source) => source.clone(),
+        RootSource::Image(source) => Arc::clone(source),
+        _ => return Ok(None),
+    };
+    let fs = ExtentFs::new(
+        Arc::clone(vfs.quiescence()),
+        thread,
+        source,
+        Arc::clone(vfs.extent_store()),
+        host,
+        ExtentFsConfig::default(),
+    )
+    .map_err(fs_err("create image root"))?;
+    vfs.mount_root(thread, fs.filesystem(), MountFlags::EMPTY)
+        .map_err(fs_err("mount image root"))?;
+    Ok(Some(Arc::new(fs)))
 }
 
 impl fmt::Debug for RootSource {
@@ -202,6 +239,7 @@ impl fmt::Debug for RootSource {
             Self::Empty => f.write_str("Empty"),
             Self::HostDir(dir) => f.debug_tuple("HostDir").field(dir).finish(),
             Self::Image(_) => f.write_str("Image(..)"),
+            Self::Rvim(image) => image.fmt(f),
         }
     }
 }
@@ -315,6 +353,7 @@ pub struct SandboxFs {
     fs_ctx: Handle<FsContext>,
     stdin_queue: Handle<WaitQueue>,
     extent_root: Option<Arc<ExtentFs>>,
+    rvim: Option<Arc<RvimExtentImageSource>>,
     tmpfs: Vec<Arc<TmpFs>>,
     processes: Arc<ProcProcessRegistry>,
     guestfs: Arc<GuestFs>,
@@ -341,36 +380,23 @@ impl SandboxFs {
         let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
         let quiescence = Arc::clone(vfs.quiescence());
 
-        let (extent_root, tmpfs_root) = match &config.root {
-            RootSource::Image(image) => {
-                let efs = ExtentFs::new(
-                    Arc::clone(&quiescence),
-                    thread,
-                    Arc::clone(image),
-                    Arc::clone(vfs.extent_store()),
-                    content_host,
-                    ExtentFsConfig::default(),
-                )
-                .map_err(fs_err("mount ExtentFs root"))?;
-                vfs.mount_root(thread, efs.filesystem(), MountFlags::EMPTY)
-                    .map_err(fs_err("mount ExtentFs root"))?;
-                (Some(Arc::new(efs)), None)
-            }
-            RootSource::Empty | RootSource::HostDir(_) => {
-                let root = TmpFs::new(
-                    Arc::clone(&quiescence),
-                    thread,
-                    TmpFsConfig {
-                        root_mode: 0o755,
-                        ..TmpFsConfig::with_limits(None, None)
-                    },
-                    Arc::clone(vfs.mem_store()),
-                )
-                .map_err(fs_err("create tmpfs root"))?;
-                vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
-                    .map_err(fs_err("mount tmpfs root"))?;
-                (None, Some(Arc::new(root)))
-            }
+        let extent_root = mount_image_root(&vfs, thread, content_host, &config.root)?;
+        let tmpfs_root = if extent_root.is_none() {
+            let root = TmpFs::new(
+                Arc::clone(&quiescence),
+                thread,
+                TmpFsConfig {
+                    root_mode: 0o755,
+                    ..TmpFsConfig::with_limits(None, None)
+                },
+                Arc::clone(vfs.mem_store()),
+            )
+            .map_err(fs_err("create tmpfs root"))?;
+            vfs.mount_root(thread, root.filesystem(), MountFlags::EMPTY)
+                .map_err(fs_err("mount tmpfs root"))?;
+            Some(Arc::new(root))
+        } else {
+            None
         };
 
         let fs_ctx = vfs
@@ -392,6 +418,7 @@ impl SandboxFs {
             fs_ctx,
             stdin_queue,
             extent_root,
+            rvim: config.root.rvim(),
             tmpfs: tmpfs_root.into_iter().collect(),
             processes,
             guestfs,
@@ -514,6 +541,33 @@ impl SandboxFs {
         init_fd_table_id: u32,
         console_fds: Option<&ConsoleFdSnapshot>,
     ) -> Result<(Self, RestoredVfsState), WardenError> {
+        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
+        let extent_root = mount_image_root(&vfs, thread, content_host, &config.root)?;
+        Self::restore_mounted_vfs(
+            thread,
+            tasks,
+            vfs,
+            extent_root,
+            config,
+            vfs_snapshot,
+            init_fs_ctx_id,
+            init_fd_table_id,
+            console_fds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_mounted_vfs(
+        thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
+        vfs: Arc<Vfs>,
+        extent_root: Option<Arc<ExtentFs>>,
+        config: SandboxFsConfig,
+        vfs_snapshot: &VfsSnapshot,
+        init_fs_ctx_id: u32,
+        init_fd_table_id: u32,
+        console_fds: Option<&ConsoleFdSnapshot>,
+    ) -> Result<(Self, RestoredVfsState), WardenError> {
         if config.data_socket.is_some() && config.data_worker_socket.is_some() {
             return Err(WardenError::Cli(
                 "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
@@ -533,7 +587,6 @@ impl SandboxFs {
             ));
         }
 
-        let vfs = Vfs::with_content_host(Arc::clone(tasks), Arc::clone(&content_host))?;
         let quiescence = Arc::clone(vfs.quiescence());
         let processes = Arc::clone(vfs.proc_processes());
         let stdin_queue = tasks.wait_table().create_queue(thread)?;
@@ -800,7 +853,8 @@ impl SandboxFs {
             fd_table: init_fd_table,
             fs_ctx: init_fs_ctx,
             stdin_queue,
-            extent_root: None,
+            extent_root,
+            rvim: config.root.rvim(),
             tmpfs: Vec::new(),
             processes,
             guestfs,
@@ -1422,6 +1476,11 @@ impl SandboxFs {
         FsSnapshotGuard {
             tty: self.tty.is_some(),
             root_is_tmpfs: self.extent_root.is_none(),
+            image: self
+                .extent_root
+                .as_ref()
+                .zip(self.rvim.as_ref())
+                .map(|(fs, src)| (Arc::downgrade(fs), Arc::clone(src))),
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
@@ -1727,6 +1786,7 @@ pub(crate) const RVPT_TABLE_NAME: &str = "task_tables_rvpt0001";
 pub(crate) const RVFS_MOUNT_PATH: &str = "/";
 /// Manifest `fs_roots` fs_kind for the `RVFS0001` `VfsSnapshot` blob.
 pub(crate) const RVFS_FS_KIND: &str = "vfs_rvfs0001";
+pub(crate) use rvisor_warden_snapshot::RVIM_FS_KIND;
 /// Manifest `fs_roots` mount path for saved warden console FDs (`RVCD0001`).
 pub(crate) const CONSOLE_FDS_MOUNT_PATH: &str = "/dev/console";
 /// Manifest `fs_roots` fs_kind for saved warden console FDs (`RVCD0001`).
@@ -1990,7 +2050,7 @@ pub(crate) struct CapturedVfsBlobs {
 ///
 /// Still fails closed cleanly on genuinely uncaptured state:
 /// - active guest PTY terminal (`--tty`)
-/// - `ExtentFs` (`RootSource::Image`) root filesystem
+/// - an image root without a durable RVIM source
 /// - `mmap`-promoted `TmpFs` files (`mem_store().ever_paged()`)
 /// - held advisory file locks (POSIX, OFD, or `flock`)
 /// - unsupported open FDs (sockets, PTYs, GPU device FDs, `/proc`/`/sys` FDs, etc.),
@@ -1999,6 +2059,7 @@ pub(crate) struct CapturedVfsBlobs {
 pub struct FsSnapshotGuard {
     tty: bool,
     root_is_tmpfs: bool,
+    image: Option<(Weak<ExtentFs>, Arc<RvimExtentImageSource>)>,
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
     base_ctx: Option<FsContextState>,
@@ -2012,6 +2073,25 @@ pub struct FsSnapshotGuard {
 }
 
 impl FsSnapshotGuard {
+    /// Export the image overlay while guest tasks are stopped. The returned index
+    /// directly references unchanged data in the base image.
+    pub(crate) fn export_image(
+        &self,
+        thread: &RegisteredThread,
+        store: &Arc<dyn rvisor_blob::BlobStore>,
+    ) -> Result<Option<(rvisor_blob::BlobId, rvisor_warden_snapshot::ImageFileInodes)>, SnapshotError>
+    {
+        let Some((fs, base)) = &self.image else {
+            return Ok(None);
+        };
+        let fs = fs
+            .upgrade()
+            .ok_or_else(|| SnapshotError::InvalidArgument("image filesystem is gone".into()))?;
+        crate::rootfs::checkpoint_image_root(&fs, thread, base, store)
+            .map(Some)
+            .map_err(|err| SnapshotError::InvalidArgument(format!("export image root: {err}")))
+    }
+
     /// Call with the guest stopped, checking memory-only snapshot invariants
     /// (no uncaptured open FD, `FsContext`, `TmpFs`, or advisory lock changes).
     pub fn check(&self) -> Result<(), SnapshotError> {
@@ -2028,7 +2108,7 @@ impl FsSnapshotGuard {
     /// - When `parts` includes [`SnapshotParts::FILESYSTEM`], mutable `TmpFs` trees,
     ///   `FsContext` state (`cwd`/`root`/`umask`), and supported open FDs are captured
     ///   into `RVFS0001` (`VfsSnapshot`), so only genuinely uncaptured state (`--tty`,
-    ///   `ExtentFs` root, `mmap`-promoted `TmpFs`, held advisory file locks) is rejected
+    ///   an image root without a durable source, `mmap`-promoted `TmpFs`, held advisory file locks) is rejected
     ///   here and unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
     /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], open FDs,
     ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
@@ -2091,8 +2171,13 @@ impl FsSnapshotGuard {
             None
         };
 
-        let vfs_snap =
-            VfsSnapshot::capture_filtered(&vfs, &thread, ctxs, tables, |table_id, fd, fh| {
+        let vfs_snap = VfsSnapshot::capture_with_image_root(
+            &vfs,
+            &thread,
+            ctxs,
+            tables,
+            self.image.is_some(),
+            |table_id, fd, fh| {
                 let pin = thread.pin();
                 let Some(meta) = vfs.file_table().meta_lockfree(&pin, fh) else {
                     return false;
@@ -2132,10 +2217,9 @@ impl FsSnapshotGuard {
                     return true;
                 }
                 false
-            })
-            .map_err(|err| {
-                SnapshotError::InvalidArgument(format!("live snapshot refused: {err}"))
-            })?;
+            },
+        )
+        .map_err(|err| SnapshotError::InvalidArgument(format!("live snapshot refused: {err}")))?;
 
         let mut proc_entries = Vec::with_capacity(live_tgids.len());
         let mut sorted_tgids = live_tgids.to_vec();
@@ -2269,7 +2353,7 @@ impl FsSnapshotGuard {
         if self.tty {
             return Some("the sandbox has a terminal");
         }
-        if !self.root_is_tmpfs {
+        if !(self.root_is_tmpfs || allow_fs_capture && self.image.is_some()) {
             return Some("the root filesystem is not captured");
         }
         let Some(vfs) = self.vfs.upgrade() else {
@@ -2339,6 +2423,7 @@ impl FsSnapshotGuard {
         Self {
             tty: false,
             root_is_tmpfs: true,
+            image: None,
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
             base_ctx: None,

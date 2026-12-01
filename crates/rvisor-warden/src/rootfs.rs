@@ -23,6 +23,7 @@ use rvisor_kernel_fs::{
     ExtentInodeChange, ImageBlobId, ImageDirEntry, ImageExtentDesc, ImageInodeInfo,
 };
 use rvisor_kernel_table::RegisteredThread;
+use rvisor_warden_snapshot::ImageFileInodes;
 
 use crate::error::WardenError;
 use crate::fs_mount::MOUNTPOINTS;
@@ -210,6 +211,70 @@ pub fn image_delta(
     base: &ImageReader,
     scaffold: &[&[u8]],
 ) -> Result<ImageDelta, WardenError> {
+    Ok(prepare_image_delta(efs, thread, base, scaffold, false)?.0)
+}
+
+/// Export files visible by pathname and the resulting image IDs of open or mapped
+/// inodes. An orphaned inode has no representation in this root.
+pub(crate) fn checkpoint_image_root(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &RvimExtentImageSource,
+    store: &Arc<dyn BlobStore>,
+) -> Result<(BlobId, ImageFileInodes), WardenError> {
+    let (delta, ids) = prepare_image_delta(efs, thread, base.reader(), &MOUNTPOINTS, true)?;
+    if !Arc::ptr_eq(&base.store, store) && store.head(&base.reader.image_id())?.is_none() {
+        for id in base
+            .reader
+            .refs()
+            .iter()
+            .chain(std::iter::once(&base.reader.image_id()))
+        {
+            if store.head(id)?.is_none() {
+                let bytes = base.store.get_verified(id)?;
+                store.put(id, &bytes)?;
+            }
+        }
+    }
+    let export = commit_image_delta(
+        store.as_ref(),
+        base.reader(),
+        &delta,
+        &IngestOptions::default(),
+    )?;
+    let mut files = ImageFileInodes::new();
+    for (fc, ino) in efs.snapshot_file_inodes() {
+        let id = ino
+            .and_then(|i| {
+                if ExtentFs::is_base_ino(i) {
+                    u32::try_from(i).ok()
+                } else {
+                    ids.get(&i).and_then(|k| {
+                        u32::try_from(base.reader.inode_count())
+                            .ok()?
+                            .checked_add(*k)?
+                            .checked_add(1)
+                    })
+                }
+            })
+            .filter(|id| {
+                export
+                    .reader
+                    .getattr(ImageInodeId(*id))
+                    .is_ok_and(|i| i.nlink > 0 && i.kind == InodeKind::Regular)
+            });
+        files.insert(fc, id);
+    }
+    Ok((export.image_id, files))
+}
+
+fn prepare_image_delta(
+    efs: &ExtentFs,
+    thread: &RegisteredThread,
+    base: &ImageReader,
+    scaffold: &[&[u8]],
+    strict: bool,
+) -> Result<(ImageDelta, BTreeMap<u64, u32>), WardenError> {
     let changes = efs.overlay_changes(thread).map_err(export_err)?;
     let inodes: BTreeMap<u64, ExtentInodeChange> =
         changes.inodes.into_iter().map(|i| (i.ino, i)).collect();
@@ -227,6 +292,9 @@ pub fn image_delta(
             }
             keep
         });
+        if strict && !skipped.is_empty() {
+            return Err(export_err(Errno::EOPNOTSUPP));
+        }
         d.removed.extend(skipped);
     }
 
@@ -346,7 +414,7 @@ pub fn image_delta(
         }
         delta.set_inode(n, DeltaInode { meta, content });
     }
-    Ok(delta)
+    Ok((delta, new_ids))
 }
 
 fn export_err(errno: Errno) -> WardenError {
