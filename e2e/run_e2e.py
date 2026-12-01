@@ -1273,8 +1273,37 @@ def run_m2_tier(*, strict: bool, ubuntu: bool = False) -> list[CaseResult]:
                 raise AssertionError(f"second exec lost sandbox state: {read}")
             return f"exit=23, separate streams, shared state on {sb.id}"
 
+    def case_exec_timeout() -> str:
+        with start() as sb:
+            short_timeout_ms = 300
+            try:
+                sb.exec("/bin/sleep", "10", timeout_ms=short_timeout_ms)
+            except rvisor.ExecTimeoutError as exc:
+                if not isinstance(exc, rvisor.ApiError) or not isinstance(exc, rvisor.TimeoutError):
+                    raise AssertionError(f"ExecTimeoutError has wrong base classes: {type(exc).__mro__}")
+                if exc.status != 408 or exc.code != "exec_timeout":
+                    raise AssertionError(
+                        f"unexpected ExecTimeoutError status/code: status={exc.status} code={exc.code!r}"
+                    )
+                if exc.timeout_ms != short_timeout_ms:
+                    raise AssertionError(
+                        f"expected echoed timeout_ms={short_timeout_ms}, got {exc.timeout_ms!r}"
+                    )
+            else:
+                raise AssertionError("expected ExecTimeoutError for sleep past timeout_ms")
+
+            followup = sb.exec("/bin/echo", "after-timeout", timeout_ms=10_000)
+            if followup.exit_code != 0 or followup.stdout != "after-timeout\n":
+                raise AssertionError(f"follow-up exec after timeout failed: {followup}")
+            if followup.timeout_ms != 10_000:
+                raise AssertionError(
+                    f"expected follow-up timeout_ms=10000, got {followup.timeout_ms!r}"
+                )
+            return f"timed out at {short_timeout_ms}ms and follow-up exec succeeded on {sb.id}"
+
     if ubuntu:
         results.append(_run_case("m2", "exec_guest_process", case_guest_exec, strict=strict))
+        results.append(_run_case("m2", "exec_timeout_and_recovery", case_exec_timeout, strict=strict))
 
     for name, fn in [
         ("exec_basic", case_exec_basic),

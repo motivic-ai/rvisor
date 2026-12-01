@@ -90,6 +90,10 @@ from .errors import (
     DataError,
     DataTimeoutError,
     DrainingError,
+    ExecBusyError,
+    ExecFailedError,
+    ExecLimitError,
+    ExecTimeoutError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -101,6 +105,7 @@ from .errors import (
     NotLeaderError,
     RingLaggedError,
     RvisorError,
+    SandboxNotRunningError,
     TimeoutError,
     TransportError,
     TxConflictError,
@@ -890,11 +895,13 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
         timeout: float | None = None,
+        timeout_ms: int | None = None,
         snapshot: bool = False,
     ) -> ExecResult:
-        """Execute a command inside this sandbox (M2+).
+        """Execute a command inside this sandbox (M2+, never retried).
 
         Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
+        Pass `timeout` (seconds) or `timeout_ms` (`int` in `1..=3_600_000`; server default 60 s).
         """
         if len(cmd) == 1 and isinstance(cmd[0], (list, tuple)):
             argv: list[str] = []
@@ -911,18 +918,21 @@ class Sandbox:
                     )
                 argv.append(part)
 
-        timeout_ms: int | None = None
+        if timeout is not None and timeout_ms is not None:
+            raise ValueError("pass either `timeout` or `timeout_ms`, not both")
+
+        resolved_timeout_ms: int | None = timeout_ms
         if timeout is not None:
             if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
                 raise ValueError(f"exec timeout must be positive and finite, got {timeout!r}")
-            timeout_ms = max(1, int(round(float(timeout) * 1000.0)))
+            resolved_timeout_ms = max(1, int(round(float(timeout) * 1000.0)))
 
         return self._client.exec_sandbox(
             self._info.job_id,
             argv,
             env=env,
             workdir=workdir,
-            timeout_ms=timeout_ms,
+            timeout_ms=resolved_timeout_ms,
             snapshot=snapshot,
         )
 
@@ -1746,6 +1756,11 @@ class _RvisorNamespace:
     NotFoundError = NotFoundError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
+    ExecTimeoutError = ExecTimeoutError
+    SandboxNotRunningError = SandboxNotRunningError
+    ExecLimitError = ExecLimitError
+    ExecFailedError = ExecFailedError
+    ExecBusyError = ExecBusyError
     DataError = DataError
     DataTimeoutError = DataTimeoutError
     DrainingError = DrainingError

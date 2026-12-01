@@ -50,6 +50,38 @@ class TimeoutError(RvisorError):
     """Timed out waiting for a sandbox state transition or operation."""
 
 
+class ExecTimeoutError(ApiError, TimeoutError):
+    """HTTP 408 `exec_timeout`: command exceeded its execution timeout."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = None,
+        body: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> None:
+        self.timeout_ms = timeout_ms
+        super().__init__(status, message, code=code, body=body)
+
+
+class SandboxNotRunningError(ApiError):
+    """HTTP 409: sandbox is not running or not placed on the targeted worker."""
+
+
+class ExecLimitError(ApiError):
+    """HTTP 413: exec input or output exceeded the API or warden size limit."""
+
+
+class ExecFailedError(ApiError):
+    """HTTP 422 `exec_failed`: guest could not start the exec command."""
+
+
+class ExecBusyError(ApiError):
+    """HTTP 503 `exec_busy`: worker or warden exec slots are temporarily saturated."""
+
+
 class DataError(RvisorError):
     """Error returned by the rvisor data service (`RVDT` v1 binary protocol)."""
 

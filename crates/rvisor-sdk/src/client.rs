@@ -48,6 +48,12 @@ use crate::workflows::{
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
+const EXEC_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(15);
+
+fn exec_read_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS))
+        .saturating_add(EXEC_READ_TIMEOUT_MARGIN)
+}
 
 /// Resolve the API base URL from an environment lookup function using canonical Issue #4 precedence:
 /// `RVISOR_API_URL`, then `RVISOR_GATEWAY_URL`, then `RVISOR_PLATFORM_GATEWAY_URL`.
@@ -771,14 +777,26 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; non-idempotent, never retried).
+    ///
+    /// Validates `req.timeout_ms` (`1..=MAX_EXEC_TIMEOUT_MS` when set) before sending and waits
+    /// for the resolved exec timeout (caller value or `DEFAULT_EXEC_TIMEOUT_MS`) plus a 15 s
+    /// read-timeout margin for this call only. Maps `408 exec_timeout` to [`Error::ExecTimeout`],
+    /// sandbox-not-running `409`s to [`Error::SandboxNotRunning`], `413` to [`Error::ExecLimit`],
+    /// `422 exec_failed` to [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`], and
+    /// `501` to [`Error::NotImplemented`].
     pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
         let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
-        let resp = self
-            .http()?
-            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
+        let read_timeout = exec_read_timeout(req.timeout_ms);
+        let resp = self.http()?.request_with_read_timeout(
+            "POST",
+            &path,
+            &headers,
+            Some(payload.as_bytes()),
+            read_timeout,
+        )?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         ExecResponse::from_json_value(&val)
@@ -1632,18 +1650,88 @@ fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
     }
 }
 
+fn is_sandbox_not_running_code(code: &str) -> bool {
+    matches!(
+        code,
+        "sandbox_exited"
+            | "sandbox_not_ready"
+            | "job_not_placed"
+            | "worker_job_not_found"
+            | "stale_placement"
+            | "not_running"
+            | "stale_term"
+    )
+}
+
 pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
     if ok_statuses.contains(&resp.status) {
         return Ok(());
     }
 
     let raw_body = String::from_utf8_lossy(&resp.body).trim().to_owned();
-    let (error_code, message) = extract_error_fields(&raw_body, resp.header("content-type"));
+    let (error_code, message, timeout_ms) =
+        extract_error_fields(&raw_body, resp.header("content-type"));
+
+    // Match by structured `error.code` first, then fall back to HTTP status.
+    if let Some(code) = error_code.as_deref() {
+        match code {
+            "exec_timeout" => {
+                return Err(Error::ExecTimeout {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    timeout_ms,
+                    body: raw_body,
+                });
+            }
+            c if is_sandbox_not_running_code(c) => {
+                return Err(Error::SandboxNotRunning {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "exec_limit" | "payload_too_large" => {
+                return Err(Error::ExecLimit {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            // The API reuses `exec_failed` on HTTP 500 for unexpected errnos; only 422 means
+            // the guest could not start the command.
+            "exec_failed" if resp.status == 422 => {
+                return Err(Error::ExecFailed {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "exec_busy" => {
+                return Err(Error::ExecBusy {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            _ => {}
+        }
+    }
 
     match resp.status {
         404 => Err(Error::NotFound {
             path: path.to_owned(),
             message,
+        }),
+        413 => Err(Error::ExecLimit {
+            status: 413,
+            code: error_code,
+            message,
+            body: raw_body,
         }),
         501 => Err(Error::NotImplemented {
             path: path.to_owned(),
@@ -1658,13 +1746,17 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
     }
 }
 
-fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<String>, String) {
+fn extract_error_fields(
+    body: &str,
+    _content_type: Option<&str>,
+) -> (Option<String>, String, Option<u64>) {
     if body.starts_with('{')
         && let Ok(val) = parse_json(body)
         && let Some(obj) = val.as_object()
     {
         let code = obj
             .get("error")
+            .or_else(|| obj.get("code"))
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
         let msg = obj
@@ -1674,14 +1766,32 @@ fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<Stri
             .and_then(JsonValue::as_str)
             .unwrap_or(body)
             .to_owned();
-        return (code, msg);
+        let timeout_ms = obj.get("timeout_ms").and_then(JsonValue::as_u64);
+        return (code, msg, timeout_ms);
     }
     if body.contains('=') {
         let kv = parse_kv_lines(body);
         if let Some(err) = kv.get("error") {
             let msg = kv.get("message").cloned().unwrap_or_else(|| err.clone());
-            return (Some(err.clone()), msg);
+            let timeout_ms = kv.get("timeout_ms").and_then(|v| v.parse::<u64>().ok());
+            return (Some(err.clone()), msg, timeout_ms);
         }
     }
-    (None, body.to_owned())
+    (None, body.to_owned(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_read_timeout_uses_default_and_adds_15s_margin() {
+        assert_eq!(exec_read_timeout(None), Duration::from_secs(75));
+        assert_eq!(exec_read_timeout(Some(1)), Duration::from_millis(15_001));
+        assert_eq!(exec_read_timeout(Some(5_000)), Duration::from_secs(20));
+        assert_eq!(
+            exec_read_timeout(Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS)),
+            Duration::from_secs(3_615)
+        );
+    }
 }

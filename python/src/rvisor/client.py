@@ -13,7 +13,12 @@ from .console import CONSOLE_PROTOCOL, ConsoleSession, SandboxOutput
 from .errors import (
     ApiError,
     ConfigurationError,
+    ExecBusyError,
+    ExecFailedError,
+    ExecLimitError,
+    ExecTimeoutError,
     NotFoundError,
+    SandboxNotRunningError,
     TimeoutError as RvisorTimeoutError,
     TransportError,
     UnsupportedOperationError,
@@ -39,6 +44,7 @@ from .types import (
     DeleteCronTriggerResponse,
     DeleteFunctionPoolResponse,
     DeleteIngressRouteResponse,
+    DEFAULT_EXEC_TIMEOUT_MS,
     ExecResult,
     FrontendQuotasResponse,
     FrontendSandboxResponse,
@@ -58,6 +64,7 @@ from .types import (
     JobTier,
     MAX_CRON_EXPR_LEN,
     MAX_CRON_TARGET_LEN,
+    MAX_EXEC_TIMEOUT_MS,
     MAX_SCALE_WINDOW_MS,
     MIN_DISK_MIB,
     MIN_RAM_MIB,
@@ -91,6 +98,18 @@ from .types import (
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
+_EXEC_READ_TIMEOUT_MARGIN_S = 15.0
+_SANDBOX_NOT_RUNNING_CODES = frozenset(
+    {
+        "sandbox_exited",
+        "sandbox_not_ready",
+        "job_not_placed",
+        "worker_job_not_found",
+        "stale_placement",
+        "not_running",
+        "stale_term",
+    }
+)
 
 
 ENV_API_URL_KEYS = (
@@ -338,6 +357,7 @@ class Client(WorkflowsMixin):
         raw_text = cls._decode_text(resp).strip()
         code: str | None = None
         message = raw_text or resp.reason
+        timeout_ms: int | None = None
         if raw_text.startswith("{"):
             try:
                 payload = json.loads(raw_text)
@@ -352,15 +372,47 @@ class Client(WorkflowsMixin):
                         message = payload["detail"]
                     elif code:
                         message = code
+                    raw_timeout = payload.get("timeout_ms")
+                    if (
+                        isinstance(raw_timeout, int)
+                        and not isinstance(raw_timeout, bool)
+                        and raw_timeout >= 0
+                    ):
+                        timeout_ms = raw_timeout
             except json.JSONDecodeError:
                 pass
         elif "=" in raw_text:
             kv = parse_kv_lines(raw_text)
             code = kv.get("error")
             message = kv.get("message", raw_text)
+            raw_timeout_s = kv.get("timeout_ms")
+            if raw_timeout_s is not None and raw_timeout_s.isdigit():
+                timeout_ms = int(raw_timeout_s)
+
+        # Match by structured `error.code` first, then fall back to HTTP status.
+        if code == "exec_timeout":
+            raise ExecTimeoutError(
+                resp.status,
+                message,
+                code=code,
+                body=raw_text,
+                timeout_ms=timeout_ms,
+            )
+        if code in _SANDBOX_NOT_RUNNING_CODES:
+            raise SandboxNotRunningError(resp.status, message, code=code, body=raw_text)
+        if code in ("exec_limit", "payload_too_large"):
+            raise ExecLimitError(resp.status, message, code=code, body=raw_text)
+        # The API reuses `exec_failed` on HTTP 500 for unexpected errnos; only 422 means
+        # the guest could not start the command.
+        if code == "exec_failed" and resp.status == 422:
+            raise ExecFailedError(resp.status, message, code=code, body=raw_text)
+        if code == "exec_busy":
+            raise ExecBusyError(resp.status, message, code=code, body=raw_text)
 
         if resp.status == 404:
             raise NotFoundError(resp.status, message, code=code, body=raw_text)
+        if resp.status == 413:
+            raise ExecLimitError(resp.status, message, code=code, body=raw_text)
         if resp.status == 501:
             raise UnsupportedOperationError(resp.status, message, code=code, body=raw_text)
         raise ApiError(resp.status, message, code=code, body=raw_text)
@@ -873,23 +925,40 @@ class Client(WorkflowsMixin):
         timeout_ms: int | None = None,
         snapshot: bool = False,
     ) -> ExecResult:
-        """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+)."""
+        """Run a command inside a sandbox via `POST /v1/sandboxes/<id>/exec` (M2+, never retried).
+
+        `timeout_ms`, when set, must be an `int` in `1..=3_600_000` (defaults server-side to
+        60 s). The HTTP read timeout for this call is the resolved exec timeout plus a 15 s
+        margin. Raises `ExecTimeoutError` (`408 exec_timeout`), `SandboxNotRunningError`
+        (`409` not-running/placement codes), `ExecLimitError` (`413`), `ExecFailedError`
+        (`422 exec_failed`), `ExecBusyError` (`503 exec_busy`), or `UnsupportedOperationError`
+        (`501`).
+        """
         jid = validate_job_id(job_id)
         if isinstance(cmd, (str, bytes)):
             raise TypeError("exec cmd must be a sequence of argv strings, not a bare string/bytes")
         cmd_list = [str(part) for part in cmd]
         if not cmd_list:
             raise ValueError("exec cmd must not be empty")
-        if timeout_ms is not None and (isinstance(timeout_ms, bool) or int(timeout_ms) <= 0):
-            raise ValueError(f"timeout_ms must be positive, got {timeout_ms!r}")
+        if timeout_ms is not None:
+            if (
+                not isinstance(timeout_ms, int)
+                or isinstance(timeout_ms, bool)
+                or timeout_ms < 1
+                or timeout_ms > MAX_EXEC_TIMEOUT_MS
+            ):
+                raise ValueError(
+                    f"timeout_ms must be an integer between 1 and {MAX_EXEC_TIMEOUT_MS}, got {timeout_ms!r}"
+                )
         payload: dict[str, Any] = {
             "cmd": cmd_list,
             "env": {str(k): str(v) for k, v in (env or {}).items()},
             "workdir": workdir,
-            "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
+            "timeout_ms": timeout_ms,
             "snapshot": bool(snapshot),
         }
-        req_timeout = (int(timeout_ms) / 1000.0 + 5.0) if timeout_ms is not None else None
+        effective_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        req_timeout = effective_timeout_ms / 1000.0 + _EXEC_READ_TIMEOUT_MARGIN_S
         resp = self._request(
             "POST",
             f"/v1/sandboxes/{jid}/exec",

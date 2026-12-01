@@ -59,8 +59,9 @@ pub use rvisor_protocol::constraints::{
     VERSION_ENDPOINT_PATH, X_RVISOR_BINARY_VERSION_HEADER,
 };
 pub use rvisor_protocol::{
-    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, Digest, ExitReason, JobId, JobRuntime, JobTier,
-    PlacementEpoch, PreemptionOutcome, RequestId, ShapeClassId, WorkerId,
+    Attempt, BINARY_VERSION, BINARY_VERSION_TAG, DEFAULT_EXEC_TIMEOUT_MS, Digest, ExitReason,
+    JobId, JobRuntime, JobTier, MAX_EXEC_TIMEOUT_MS, PlacementEpoch, PreemptionOutcome, RequestId,
+    ShapeClassId, WorkerId,
 };
 pub use rvisor_rpc::edge::{ExecStreamChunk, ExecStreamRequest};
 pub use types::{

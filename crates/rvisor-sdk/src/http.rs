@@ -218,6 +218,23 @@ impl HttpTransport {
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
+        self.request_with_read_timeout(
+            method,
+            path_and_query,
+            extra_headers,
+            body,
+            self.request_timeout,
+        )
+    }
+
+    pub(crate) fn request_with_read_timeout(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        read_timeout: Duration,
+    ) -> Result<HttpResponse> {
         if path_and_query
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -252,7 +269,7 @@ impl HttpTransport {
         if self.keep_alive
             && let Some(pooled) = self.take_pooled(!idempotent)
         {
-            match self.exchange(pooled, method, &req_bytes, idempotent) {
+            match self.exchange(pooled, method, &req_bytes, idempotent, read_timeout) {
                 Ok(resp) => return Ok(resp),
                 Err(ExchangeError::RetryableStale) => {
                     // Server closed the idle keep-alive socket before processing this request.
@@ -263,7 +280,7 @@ impl HttpTransport {
         }
 
         let fresh = self.connect_fresh()?;
-        match self.exchange(fresh, method, &req_bytes, false) {
+        match self.exchange(fresh, method, &req_bytes, false, read_timeout) {
             Ok(resp) => Ok(resp),
             Err(ExchangeError::RetryableStale) => Err(Error::Transport(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -444,6 +461,7 @@ impl HttpTransport {
         method: &str,
         req_bytes: &[u8],
         retryable: bool,
+        read_timeout: Duration,
     ) -> std::result::Result<HttpResponse, ExchangeError> {
         if let Err(err) = reader.get_mut().write_all(req_bytes) {
             if retryable && is_stale_socket_err(&err) {
@@ -452,8 +470,19 @@ impl HttpTransport {
             return Err(ExchangeError::Fatal(Error::Transport(err)));
         }
 
+        let restore_timeout = read_timeout != self.request_timeout;
+        if restore_timeout && let Err(err) = reader.get_ref().set_read_timeout(Some(read_timeout)) {
+            return Err(ExchangeError::Fatal(Error::Transport(err)));
+        }
+
         let (resp, can_reuse) = read_http_response(&mut reader, method, retryable)?;
-        if can_reuse {
+        if can_reuse
+            && (!restore_timeout
+                || reader
+                    .get_ref()
+                    .set_read_timeout(Some(self.request_timeout))
+                    .is_ok())
+        {
             self.return_pooled(reader);
         }
         Ok(resp)
