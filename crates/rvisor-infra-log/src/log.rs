@@ -1823,16 +1823,23 @@ impl ShardLog {
                         || open_move_intent.is_some()
                         || last_exit.is_some()
                         || exit_count != 0
+                        || result.is_some()
                     {
                         return Err(LogError::Corruption(
-                            "pending job in snapshot has placement, move intent, or exit".into(),
+                            "pending job in snapshot has placement, move intent, exit, or result"
+                                .into(),
                         ));
                     }
                 }
                 JobState::Placed | JobState::Running => {
-                    if current_placement.is_none() || last_exit.is_some() || exit_count != 0 {
+                    if current_placement.is_none()
+                        || last_exit.is_some()
+                        || exit_count != 0
+                        || result.is_some()
+                    {
                         return Err(LogError::Corruption(
-                            "placed/running job in snapshot missing placement or has exit".into(),
+                            "placed/running job in snapshot missing placement or has exit or result"
+                                .into(),
                         ));
                     }
                 }
@@ -2055,9 +2062,7 @@ impl ShardLog {
             entry.total_exits = entry.total_exits.saturating_add(1);
         }
         entry.last_exit = Some(record);
-        if result.is_some() {
-            entry.result = result;
-        }
+        entry.result = result;
         entry.exit_count = 1;
         entry.updated_log_index = log_index;
     }

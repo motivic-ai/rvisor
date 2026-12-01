@@ -1701,20 +1701,21 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
         .encode()
         .unwrap()
         .to_vec();
-        let bad_exit = exit_rec.encode().unwrap().to_vec();
+        let mut bad_exit = exit_rec.encode().unwrap().to_vec();
+        bad_exit.push(0);
         let wal = build_wal(
             shard,
             1,
             &[(1, 1, create_payload), (2, 2, place), (3, 3, bad_exit)],
         );
         fs::write(tmp.0.join("wal.log"), wal).unwrap();
-        assert!(
-            matches!(
-                ShardLog::open(&tmp.0, shard, term).err().unwrap(),
-                LogError::Corruption(_)
+        match ShardLog::open(&tmp.0, shard, term).err().unwrap() {
+            LogError::Corruption(msg) => assert!(
+                !msg.contains("payload"),
+                "WAL exit case {label} must fail in replay, not on its length: {msg}"
             ),
-            "expected Corruption for WAL exit case {label}"
-        );
+            other => panic!("expected Corruption for WAL exit case {label}, got {other:?}"),
+        }
     }
 }
 
@@ -3221,6 +3222,103 @@ fn append_exit_with_result_validation_stale_duplicate_and_non_terminal_moved() {
         ExitOutcome::Deduplicated { .. }
     ));
     assert_eq!(log.job(job_none).unwrap().result, None);
+}
+
+#[test]
+fn terminal_exit_that_cancels_a_stop_replaces_its_result() {
+    let shard = 5u16;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(shard, term);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r1 = BlobId::new(tag, [0x51; 32]);
+    let r2 = BlobId::new(tag, [0x52; 32]);
+
+    for (seed, cancel_reason, cancel_result) in [
+        (0xD1u8, ExitReason::Killed, None),
+        (0xD2u8, ExitReason::Exited, Some(r2)),
+    ] {
+        let job_id = log
+            .append_create(term, make_create([seed; 16], 50_000), 1_000)
+            .unwrap()
+            .job_id;
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        )
+        .unwrap();
+        let stop = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 1_500,
+        };
+        assert!(matches!(
+            log.append_exit_with_result(term, stop, Some(r1)).unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+        assert_eq!(log.job(job_id).unwrap().result, Some(r1));
+
+        let cancel = ExitRecord {
+            reason: cancel_reason,
+            exited_at_unix_ms: 1_600,
+            ..stop
+        };
+        assert!(matches!(
+            log.append_exit_with_result(term, cancel, cancel_result)
+                .unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+        let entry = log.job(job_id).unwrap();
+        assert_eq!(entry.last_exit.map(|e| e.reason), Some(cancel_reason));
+        assert_eq!(entry.result, cancel_result);
+    }
+}
+
+#[test]
+fn from_snapshot_rejects_a_result_on_a_job_that_has_not_exited() {
+    let shard = 2u16;
+    let jid = JobId::new(shard, 1);
+    let result = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x61; 32],
+    );
+    let placed = PlacementRecord::assigned(jid, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+
+    for (state, placement) in [(JobState::Pending, None), (JobState::Placed, Some(placed))] {
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+        p.extend_from_slice(&1u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&0u64.to_le_bytes()); // dedup entries
+        p.extend_from_slice(&1u64.to_le_bytes()); // jobs
+        p.extend_from_slice(&jid.to_le_bytes());
+        p.push(state as u8);
+        p.push(0x10 | u8::from(placement.is_some()));
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_epoch
+        p.extend_from_slice(&0u64.to_le_bytes()); // exit_count
+        p.extend_from_slice(&0u64.to_le_bytes()); // total_exits
+        p.extend_from_slice(&1u64.to_le_bytes()); // incarnation
+        p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+        p.extend_from_slice(&1u64.to_le_bytes()); // updated_log_index
+        p.extend_from_slice(&make_create([0x62; 16], 10_000).encode().unwrap());
+        if let Some(cp) = &placement {
+            p.extend_from_slice(&cp.encode().unwrap());
+        }
+        p.extend_from_slice(&result.to_bytes());
+
+        match ShardLog::from_snapshot(&build_snapshot(&p)).err().unwrap() {
+            LogError::Corruption(msg) => {
+                assert!(msg.contains("result"), "{state:?}: {msg}");
+            }
+            other => panic!("expected Corruption for {state:?}, got {other:?}"),
+        }
+    }
 }
 
 #[test]
