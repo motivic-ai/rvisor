@@ -997,6 +997,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
             max_held_connections_per_service: 16,
             max_held_connections_global: 64,
             max_held_bytes_global: 1024 * 1024,
+            ..ScaleFromZeroConfig::default()
         },
         wakeup.clone(),
     ));
@@ -1010,7 +1011,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
     .expect("start proxy tier server");
     let proxy_addr = proxy.local_addr();
 
-    // 3a. 4 concurrent TLS ClientHellos arrive at cold service -> held -> single coalesced
+    // 3a. 4 concurrent TLS ClientHellos arrive at cold service -> held -> doubling demand
     //     POST /v1/internal/ingress/wakeup -> directory invalidated & refreshed -> all 4 replay seamlessly!
     let t0 = Instant::now();
     let handles: Vec<_> = (0..4)

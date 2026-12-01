@@ -588,7 +588,7 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
     let domains =
         DomainConfig::new("rvisorapps.dev", "api.rvisor.dev", "console.rvisor.dev").unwrap();
 
-    // 3a. Cold-start hold & transparent replay across 4 concurrent clients (coalesced 1 wakeup).
+    // 3a. Cold-start hold & transparent replay across 4 concurrent clients (doubling demand wakeups).
     let dir = Arc::new(InMemoryIngressDirectory::new(domains.clone()));
     let cold_host = "cold--infer--acme.rvisorapps.dev";
     dir.register_service(ServiceSpec {
@@ -617,6 +617,7 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
             max_held_connections_per_service: 16,
             max_held_connections_global: 64,
             max_held_bytes_global: 1024 * 1024,
+            ..ScaleFromZeroConfig::default()
         },
         wakeup.clone(),
     ));
@@ -676,6 +677,7 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
             max_held_connections_per_service: 1,
             max_held_connections_global: 1,
             max_held_bytes_global: 1024 * 1024,
+            ..ScaleFromZeroConfig::default()
         },
         stall_wakeup,
     ));

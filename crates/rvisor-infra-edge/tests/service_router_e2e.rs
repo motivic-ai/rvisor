@@ -1258,7 +1258,7 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
         };
         let mut router = ServiceRouter::start(cfg, Arc::clone(&pool)).expect("start s0 router");
 
-        // Part A: 8 concurrent HTTP/2 streams on 1 connection at 0 replicas -> 1 coalesced wakeup!
+        // Part A: 8 concurrent HTTP/2 streams on 1 connection at 0 replicas -> doubling demand wakeups!
         let (sender, h2_conn) = connect_h2_tls(router.local_addr(), TEST_HOST, client_cfg)
             .await
             .expect("connect h2");
@@ -1298,7 +1298,7 @@ fn service_router_e2e_scale_from_zero_h2_and_h1_coalesced_hold_and_timeout() {
             .drain_and_shutdown_async(Duration::from_secs(1))
             .await;
 
-        // Part B: 4 concurrent HTTP/1.1 requests at 0 replicas -> 1 coalesced wakeup!
+        // Part B: 4 concurrent HTTP/1.1 requests at 0 replicas -> doubling demand wakeups!
         let pool_h1 = Arc::new(ServicePool::new(
             "svc-s0-h1".into(),
             12,

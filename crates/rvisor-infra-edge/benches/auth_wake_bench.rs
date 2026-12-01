@@ -127,7 +127,7 @@ fn router_child() -> BenchResult<()> {
             let s = router.signals();
             writeln!(
                 out,
-                "STATS wakeups={} rejected_auth={} rejected_503={} total_requests={} held_total={} held_served={} held_timed_out={} held_rejected={} held_wake_failed={}",
+                "STATS wakeups={} rejected_auth={} rejected_503={} total_requests={} held_total={} held_served={} held_timed_out={} held_rejected={} held_wake_failed={} held_abandoned={}",
                 wakeup.calls.load(Ordering::Acquire),
                 s.rejected_auth,
                 s.rejected_503,
@@ -136,7 +136,8 @@ fn router_child() -> BenchResult<()> {
                 s.held_served,
                 s.held_timed_out,
                 s.held_rejected,
-                s.held_wake_failed
+                s.held_wake_failed,
+                s.held_abandoned
             )
             .map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;

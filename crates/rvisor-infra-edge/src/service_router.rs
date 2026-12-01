@@ -1765,8 +1765,8 @@ struct HeldRequestGuard<'a> {
 
 impl Drop for HeldRequestGuard<'_> {
     fn drop(&mut self) {
+        self.outcome.fetch_add(1, Ordering::AcqRel);
         self.counter.fetch_sub(1, Ordering::AcqRel);
-        self.outcome.fetch_add(1, Ordering::Relaxed);
     }
 }
 

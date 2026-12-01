@@ -1741,6 +1741,7 @@ pub struct ScaleFromZeroConfig {
     pub max_held_connections_per_service: usize,
     pub max_held_connections_global: usize,
     pub max_held_bytes_global: usize,
+    pub max_in_flight_demand_updates: usize,
 }
 
 impl Default for ScaleFromZeroConfig {
@@ -1750,6 +1751,7 @@ impl Default for ScaleFromZeroConfig {
             max_held_connections_per_service: 128,
             max_held_connections_global: 4096,
             max_held_bytes_global: 64 * 1024 * 1024,
+            max_in_flight_demand_updates: 64,
         }
     }
 }
@@ -1763,20 +1765,43 @@ pub enum ScaleFromZeroError {
     WakeupFailed(String),
 }
 
+struct ServiceHoldState {
+    held: usize,
+    wake_gen: Option<u64>,
+    reported_depth: usize,
+    wake_error: Option<String>,
+}
+
 struct ScaleFromZeroState {
     global_held_conns: usize,
     global_held_bytes: usize,
-    per_service_held: HashMap<String, usize>,
-    wakeup_in_flight: HashSet<String>,
-    last_reported_depth: HashMap<String, usize>,
-    last_wakeup_error: HashMap<String, String>,
+    next_wake_gen: u64,
+    in_flight_demand_updates: usize,
+    services: HashMap<String, ServiceHoldState>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct DemandUpdateSlotGuard {
+    inner: Arc<ScaleFromZeroInner>,
+}
+
+impl Drop for DemandUpdateSlotGuard {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.in_flight_demand_updates = st.in_flight_demand_updates.saturating_sub(1);
+    }
+}
+
 enum WakeAction {
     None,
-    Initial(WakeDemand),
-    DemandUpdate(WakeDemand),
+    Initial {
+        demand: WakeDemand,
+        wake_gen: u64,
+    },
+    DemandUpdate {
+        demand: WakeDemand,
+        wake_gen: u64,
+        slot: DemandUpdateSlotGuard,
+    },
 }
 
 /// Snapshot of currently held scale-from-zero resources.
@@ -1791,24 +1816,57 @@ struct ScaleFromZeroInner {
     cv: Condvar,
     async_notify: tokio::sync::Notify,
     demand_update_failures: AtomicU64,
+    demand_updates_dropped: AtomicU64,
 }
 
 impl ScaleFromZeroInner {
     fn notify_replica_ready(&self, service_id: &str) {
         let mut st = self.state.lock().unwrap();
-        st.wakeup_in_flight.remove(service_id);
-        st.last_wakeup_error.remove(service_id);
+        let Some(entry) = st.services.get_mut(service_id) else {
+            return;
+        };
+        entry.wake_gen = None;
+        entry.wake_error = None;
         self.cv.notify_all();
         self.async_notify.notify_waiters();
     }
 
     fn notify_wakeup_failed(&self, service_id: &str, reason: impl Into<String>) {
         let mut st = self.state.lock().unwrap();
-        st.wakeup_in_flight.remove(service_id);
-        st.last_wakeup_error
-            .insert(service_id.to_owned(), reason.into());
+        let Some(entry) = st.services.get_mut(service_id) else {
+            return;
+        };
+        entry.wake_gen = None;
+        entry.wake_error = Some(reason.into());
         self.cv.notify_all();
         self.async_notify.notify_waiters();
+    }
+
+    fn notify_wakeup_failed_for_gen(
+        &self,
+        service_id: &str,
+        wake_gen: u64,
+        reason: impl Into<String>,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(entry) = st.services.get_mut(service_id) else {
+            return false;
+        };
+        if entry.wake_gen != Some(wake_gen) {
+            return false;
+        }
+        entry.wake_gen = None;
+        entry.wake_error = Some(reason.into());
+        self.cv.notify_all();
+        self.async_notify.notify_waiters();
+        true
+    }
+
+    fn is_wake_gen_active(&self, service_id: &str, wake_gen: u64) -> bool {
+        let st = self.state.lock().unwrap();
+        st.services
+            .get(service_id)
+            .is_some_and(|entry| entry.wake_gen == Some(wake_gen))
     }
 }
 
@@ -1828,14 +1886,14 @@ impl ScaleFromZeroCoordinator {
                 state: Mutex::new(ScaleFromZeroState {
                     global_held_conns: 0,
                     global_held_bytes: 0,
-                    per_service_held: HashMap::new(),
-                    wakeup_in_flight: HashSet::new(),
-                    last_reported_depth: HashMap::new(),
-                    last_wakeup_error: HashMap::new(),
+                    next_wake_gen: 1,
+                    in_flight_demand_updates: 0,
+                    services: HashMap::new(),
                 }),
                 cv: Condvar::new(),
                 async_notify: tokio::sync::Notify::new(),
                 demand_update_failures: AtomicU64::new(0),
+                demand_updates_dropped: AtomicU64::new(0),
             }),
         }
     }
@@ -1856,6 +1914,10 @@ impl ScaleFromZeroCoordinator {
         self.inner.demand_update_failures.load(Ordering::Acquire)
     }
 
+    pub fn demand_updates_dropped(&self) -> u64 {
+        self.inner.demand_updates_dropped.load(Ordering::Acquire)
+    }
+
     /// Notify waiters that at least one replica for `service_id` is now attached and ready.
     pub fn notify_replica_ready(&self, service_id: &str) {
         self.inner.notify_replica_ready(service_id);
@@ -1872,7 +1934,7 @@ impl ScaleFromZeroCoordinator {
         held_bytes_len: usize,
     ) -> Result<WakeAction, ScaleFromZeroError> {
         let mut st = self.inner.state.lock().unwrap();
-        let svc_held = st.per_service_held.get(service_id).copied().unwrap_or(0);
+        let svc_held = st.services.get(service_id).map_or(0, |s| s.held);
         if st.global_held_conns >= self.config.max_held_connections_global
             || svc_held >= self.config.max_held_connections_per_service
             || st.global_held_bytes.saturating_add(held_bytes_len)
@@ -1883,26 +1945,58 @@ impl ScaleFromZeroCoordinator {
         st.global_held_conns += 1;
         st.global_held_bytes += held_bytes_len;
         let new_held = svc_held + 1;
-        st.per_service_held.insert(service_id.to_owned(), new_held);
         let demand = WakeDemand {
             queued: new_held,
             wait: self.config.cold_start_timeout,
         };
-        // A wake is also due when an earlier one was satisfied and holds have piled up again.
-        if st.wakeup_in_flight.insert(service_id.to_owned()) {
-            st.last_wakeup_error.remove(service_id);
-            st.last_reported_depth
-                .insert(service_id.to_owned(), new_held);
-            return Ok(WakeAction::Initial(demand));
+
+        // A wake is due on the first hold or when an earlier one was satisfied/failed and holds remain.
+        let need_initial = st
+            .services
+            .get(service_id)
+            .is_none_or(|s| s.wake_gen.is_none());
+        if need_initial {
+            let wake_gen = st.next_wake_gen;
+            st.next_wake_gen = st.next_wake_gen.wrapping_add(1);
+            let entry = st
+                .services
+                .entry(service_id.to_owned())
+                .or_insert(ServiceHoldState {
+                    held: 0,
+                    wake_gen: None,
+                    reported_depth: 0,
+                    wake_error: None,
+                });
+            entry.held = new_held;
+            entry.wake_gen = Some(wake_gen);
+            entry.reported_depth = new_held;
+            entry.wake_error = None;
+            return Ok(WakeAction::Initial { demand, wake_gen });
         }
-        let last_reported = st.last_reported_depth.get(service_id).copied().unwrap_or(0);
-        if last_reported > 0
-            && !st.last_wakeup_error.contains_key(service_id)
-            && new_held >= last_reported.saturating_mul(2)
-        {
-            st.last_reported_depth
-                .insert(service_id.to_owned(), new_held);
-            Ok(WakeAction::DemandUpdate(demand))
+
+        let (wake_gen, should_update) = {
+            let entry = st.services.get_mut(service_id).unwrap();
+            entry.held = new_held;
+            let wake_gen = entry.wake_gen.unwrap();
+            let should_update = new_held >= entry.reported_depth.saturating_mul(2);
+            (wake_gen, should_update)
+        };
+        if should_update {
+            if st.in_flight_demand_updates >= self.config.max_in_flight_demand_updates {
+                self.inner
+                    .demand_updates_dropped
+                    .fetch_add(1, Ordering::AcqRel);
+                return Ok(WakeAction::None);
+            }
+            st.services.get_mut(service_id).unwrap().reported_depth = new_held;
+            st.in_flight_demand_updates += 1;
+            Ok(WakeAction::DemandUpdate {
+                demand,
+                wake_gen,
+                slot: DemandUpdateSlotGuard {
+                    inner: Arc::clone(&self.inner),
+                },
+            })
         } else {
             Ok(WakeAction::None)
         }
@@ -1937,20 +2031,31 @@ impl ScaleFromZeroCoordinator {
 
         match wake_action {
             WakeAction::None => {}
-            WakeAction::Initial(demand) => {
-                if let Err(err) = self.wakeup.ensure_replica(&service_id, demand) {
-                    self.notify_wakeup_failed(&service_id, err.0.clone());
+            WakeAction::Initial { demand, wake_gen } => {
+                if self.inner.is_wake_gen_active(&service_id, wake_gen)
+                    && let Err(err) = self.wakeup.ensure_replica(&service_id, demand)
+                    && self
+                        .inner
+                        .notify_wakeup_failed_for_gen(&service_id, wake_gen, err.0.clone())
+                {
                     return Err(ScaleFromZeroError::WakeupFailed(err.0));
                 }
             }
-            WakeAction::DemandUpdate(demand) => {
-                if self.wakeup.ensure_replica(&service_id, demand).is_err() {
-                    self.inner
-                        .demand_update_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.inner.cv.notify_all();
-                    self.inner.async_notify.notify_waiters();
+            WakeAction::DemandUpdate {
+                demand,
+                wake_gen,
+                slot,
+            } => {
+                let _slot = slot;
+                if self.inner.is_wake_gen_active(&service_id, wake_gen) {
+                    if self.wakeup.ensure_replica(&service_id, demand).is_err() {
+                        self.inner
+                            .demand_update_failures
+                            .fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        self.inner.cv.notify_all();
+                        self.inner.async_notify.notify_waiters();
+                    }
                 }
             }
         }
@@ -1958,13 +2063,19 @@ impl ScaleFromZeroCoordinator {
         let mut st = self.inner.state.lock().unwrap();
         loop {
             if let Some(lease) = pool.acquire_replica(ctx) {
-                if st.wakeup_in_flight.remove(&service_id) {
+                if let Some(entry) = st.services.get_mut(&service_id)
+                    && entry.wake_gen.take().is_some()
+                {
                     self.inner.cv.notify_all();
                     self.inner.async_notify.notify_waiters();
                 }
                 return Ok(lease);
             }
-            if let Some(err) = st.last_wakeup_error.get(&service_id) {
+            if let Some(err) = st
+                .services
+                .get(&service_id)
+                .and_then(|entry| entry.wake_error.as_ref())
+            {
                 return Err(ScaleFromZeroError::WakeupFailed(err.clone()));
             }
             let now = Instant::now();
@@ -2008,25 +2119,61 @@ impl ScaleFromZeroCoordinator {
             held_bytes_len,
         };
 
-        if let WakeAction::Initial(demand) | WakeAction::DemandUpdate(demand) = wake_action {
-            let initial = matches!(wake_action, WakeAction::Initial(_));
-            let wakeup = wakeup_override
-                .map(Arc::clone)
-                .unwrap_or_else(|| Arc::clone(&self.wakeup));
-            let inner_bg = Arc::clone(&self.inner);
-            let svc_bg = service_id.clone();
-            tokio::task::spawn_blocking(move || match wakeup.ensure_replica(&svc_bg, demand) {
-                Ok(()) => {
-                    inner_bg.cv.notify_all();
-                    inner_bg.async_notify.notify_waiters();
-                }
-                Err(err) if initial => inner_bg.notify_wakeup_failed(&svc_bg, err.0),
-                Err(_) => {
-                    inner_bg
-                        .demand_update_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            });
+        match wake_action {
+            WakeAction::None => {}
+            WakeAction::Initial { demand, wake_gen } => {
+                let wakeup = wakeup_override
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::clone(&self.wakeup));
+                let inner_bg = Arc::clone(&self.inner);
+                let svc_bg = service_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    if !inner_bg.is_wake_gen_active(&svc_bg, wake_gen) {
+                        return;
+                    }
+                    match wakeup.ensure_replica(&svc_bg, demand) {
+                        Ok(()) => {
+                            if inner_bg.is_wake_gen_active(&svc_bg, wake_gen) {
+                                inner_bg.cv.notify_all();
+                                inner_bg.async_notify.notify_waiters();
+                            }
+                        }
+                        Err(err) => {
+                            inner_bg.notify_wakeup_failed_for_gen(&svc_bg, wake_gen, err.0);
+                        }
+                    }
+                });
+            }
+            WakeAction::DemandUpdate {
+                demand,
+                wake_gen,
+                slot,
+            } => {
+                let wakeup = wakeup_override
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::clone(&self.wakeup));
+                let inner_bg = Arc::clone(&self.inner);
+                let svc_bg = service_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    if !inner_bg.is_wake_gen_active(&svc_bg, wake_gen) {
+                        return;
+                    }
+                    match wakeup.ensure_replica(&svc_bg, demand) {
+                        Ok(()) => {
+                            if inner_bg.is_wake_gen_active(&svc_bg, wake_gen) {
+                                inner_bg.cv.notify_all();
+                                inner_bg.async_notify.notify_waiters();
+                            }
+                        }
+                        Err(_) => {
+                            inner_bg
+                                .demand_update_failures
+                                .fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
         }
 
         let deadline = Instant::now() + self.config.cold_start_timeout;
@@ -2035,7 +2182,9 @@ impl ScaleFromZeroCoordinator {
             let notified = self.inner.async_notify.notified();
             if let Some(lease) = pool.acquire_replica_with_load_ttl(ctx, load_ttl) {
                 let mut st = self.inner.state.lock().unwrap();
-                if st.wakeup_in_flight.remove(&service_id) {
+                if let Some(entry) = st.services.get_mut(&service_id)
+                    && entry.wake_gen.take().is_some()
+                {
                     self.inner.cv.notify_all();
                     self.inner.async_notify.notify_waiters();
                 }
@@ -2043,7 +2192,11 @@ impl ScaleFromZeroCoordinator {
             }
             {
                 let st = self.inner.state.lock().unwrap();
-                if let Some(err) = st.last_wakeup_error.get(&service_id) {
+                if let Some(err) = st
+                    .services
+                    .get(&service_id)
+                    .and_then(|entry| entry.wake_error.as_ref())
+                {
                     return Err(ScaleFromZeroError::WakeupFailed(err.clone()));
                 }
             }
@@ -2070,13 +2223,10 @@ impl Drop for HoldBudgetGuard {
         let mut st = self.inner.state.lock().unwrap();
         st.global_held_conns = st.global_held_conns.saturating_sub(1);
         st.global_held_bytes = st.global_held_bytes.saturating_sub(self.held_bytes_len);
-        if let Some(c) = st.per_service_held.get_mut(&self.service_id) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                st.per_service_held.remove(&self.service_id);
-                st.wakeup_in_flight.remove(&self.service_id);
-                st.last_reported_depth.remove(&self.service_id);
-                st.last_wakeup_error.remove(&self.service_id);
+        if let Some(entry) = st.services.get_mut(&self.service_id) {
+            entry.held = entry.held.saturating_sub(1);
+            if entry.held == 0 {
+                st.services.remove(&self.service_id);
             }
         }
     }
@@ -3488,30 +3638,31 @@ mod tests {
         let wakeup = Arc::new(RecordingWakeup::new(false));
         let coord = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
-                cold_start_timeout: Duration::from_secs(2),
+                cold_start_timeout: Duration::from_secs(10),
                 ..ScaleFromZeroConfig::default()
             },
             Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
         ));
-        let hold = |n: usize| {
+        let hold = |n: usize, expected_calls: usize| {
             let pool_bg = Arc::clone(&pool);
             let coord_bg = Arc::clone(&coord);
             let h = thread::spawn(move || {
                 let ctx = RequestContext::from_client_addr("127.0.0.1:40010".parse().unwrap());
                 coord_bg.acquire_or_hold(&pool_bg, 64, &ctx)
             });
-            wait_until(Duration::from_secs(2), || {
+            wait_until(Duration::from_secs(10), || {
                 coord.hold_stats().global_held_conns == n
+                    && wakeup.recorded_queued().len() == expected_calls
             });
             h
         };
 
-        let mut handles = vec![hold(1), hold(2)];
+        let mut handles = vec![hold(1, 1), hold(2, 2)];
         assert_eq!(wakeup.recorded_queued(), vec![1, 2]);
 
         // The wake is reported satisfied, yet no replica can take the holds.
         coord.notify_replica_ready("svc-rewake");
-        handles.push(hold(3));
+        handles.push(hold(3, 3));
         assert_eq!(wakeup.recorded_queued(), vec![1, 2, 3]);
 
         pool.add_replica(JobId::new(1, 1), "127.0.0.1:41010".parse().unwrap());
@@ -3524,7 +3675,7 @@ mod tests {
 
     #[test]
     fn scale_from_zero_doubling_rule_sync() {
-        let cold_start_timeout = Duration::from_secs(2);
+        let cold_start_timeout = Duration::from_secs(10);
         let pool = Arc::new(ServicePool::new(
             "svc-sync-doubling".into(),
             1,
@@ -3543,15 +3694,20 @@ mod tests {
         ));
 
         let mut handles = Vec::new();
-        for expected_held in 1..=8 {
+        let mut expected_calls = 0usize;
+        for expected_held in 1usize..=8 {
+            if expected_held.is_power_of_two() {
+                expected_calls += 1;
+            }
             let pool_bg = Arc::clone(&pool);
             let coord_bg = Arc::clone(&coord);
             handles.push(thread::spawn(move || {
                 let ctx = RequestContext::from_client_addr("127.0.0.1:40000".parse().unwrap());
                 coord_bg.acquire_or_hold(&pool_bg, 64, &ctx)
             }));
-            wait_until(Duration::from_secs(2), || {
+            wait_until(Duration::from_secs(10), || {
                 coord.hold_stats().global_held_conns == expected_held
+                    && wakeup.recorded_queued().len() == expected_calls
             });
         }
 
@@ -3579,8 +3735,8 @@ mod tests {
             let ctx = RequestContext::from_client_addr("127.0.0.1:40001".parse().unwrap());
             coord2.acquire_or_hold(&pool2, 64, &ctx)
         });
-        wait_until(Duration::from_secs(2), || {
-            coord.hold_stats().global_held_conns == 1
+        wait_until(Duration::from_secs(10), || {
+            coord.hold_stats().global_held_conns == 1 && wakeup.recorded_queued().len() == 5
         });
         assert_eq!(wakeup.recorded_queued(), vec![1, 2, 4, 8, 1]);
         pool.add_replica(rep, addr);
@@ -3605,17 +3761,25 @@ mod tests {
             Arc::clone(&failing) as Arc<dyn ReplicaWakeup>,
         ));
         let mut err_handles = Vec::new();
-        for expected_held in 1..=4 {
+        let mut expected_err_calls = 0usize;
+        for expected_held in 1usize..=4 {
+            if expected_held.is_power_of_two() {
+                expected_err_calls += 1;
+            }
             let pool_bg = Arc::clone(&pool_err);
             let coord_bg = Arc::clone(&coord_err);
             err_handles.push(thread::spawn(move || {
                 let ctx = RequestContext::from_client_addr("127.0.0.1:40002".parse().unwrap());
                 coord_bg.acquire_or_hold(&pool_bg, 64, &ctx)
             }));
-            wait_until(Duration::from_secs(2), || {
+            wait_until(Duration::from_secs(10), || {
                 coord_err.hold_stats().global_held_conns == expected_held
+                    && failing.recorded_queued().len() == expected_err_calls
             });
         }
+        wait_until(Duration::from_secs(10), || {
+            coord_err.demand_update_failures() == 2
+        });
         assert_eq!(failing.recorded_queued(), vec![1, 2, 4]);
         assert_eq!(coord_err.demand_update_failures(), 2);
         assert_eq!(coord_err.hold_stats().global_held_conns, 4);
@@ -3635,7 +3799,7 @@ mod tests {
             .expect("build test tokio runtime");
 
         rt.block_on(async {
-            let cold_start_timeout = Duration::from_secs(2);
+            let cold_start_timeout = Duration::from_secs(10);
             let pool = Arc::new(ServicePool::new(
                 "svc-async-doubling".into(),
                 1,
@@ -3663,7 +3827,7 @@ mod tests {
                         .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
                         .await
                 }));
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 while coord.hold_stats().global_held_conns < expected_held {
                     assert!(
                         Instant::now() < deadline,
@@ -3673,7 +3837,7 @@ mod tests {
                 }
             }
 
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while wakeup.demands.lock().unwrap().len() < 5 {
                 assert!(Instant::now() < deadline, "timed out waiting for 5 wakeups");
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -3705,7 +3869,7 @@ mod tests {
                     .acquire_or_hold_async(&pool2, 64, &ctx, None, None)
                     .await
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while wakeup.demands.lock().unwrap().len() < 6 {
                 assert!(
                     Instant::now() < deadline,
@@ -3744,13 +3908,13 @@ mod tests {
                         .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
                         .await
                 }));
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 while coord_err.hold_stats().global_held_conns < expected_held {
                     assert!(Instant::now() < deadline, "timed out waiting for err hold");
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while coord_err.demand_update_failures() < 2 {
                 assert!(
                     Instant::now() < deadline,
@@ -3764,6 +3928,516 @@ mod tests {
             for t in err_tasks {
                 assert!(t.await.unwrap().is_ok());
             }
+        });
+    }
+
+    struct GatedWakeupState {
+        calls: Vec<(String, WakeDemand)>,
+        decisions: Vec<Option<Result<(), WakeupError>>>,
+        exited: Vec<bool>,
+        closed: bool,
+    }
+
+    struct GatedWakeup {
+        state: Mutex<GatedWakeupState>,
+        cv: Condvar,
+    }
+
+    impl GatedWakeup {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(GatedWakeupState {
+                    calls: Vec::new(),
+                    decisions: Vec::new(),
+                    exited: Vec::new(),
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn wait_entered(
+            &self,
+            expected_count: usize,
+            timeout: Duration,
+        ) -> Vec<(String, WakeDemand)> {
+            let deadline = Instant::now() + timeout;
+            let mut st = self.state.lock().unwrap();
+            while st.calls.len() < expected_count {
+                let now = Instant::now();
+                assert!(
+                    now < deadline,
+                    "timed out waiting for {expected_count} wake calls (got {:?})",
+                    st.calls
+                );
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap();
+                st = next;
+            }
+            st.calls.clone()
+        }
+
+        fn release(&self, call_idx: usize, result: Result<(), WakeupError>) {
+            let mut st = self.state.lock().unwrap();
+            assert!(call_idx < st.decisions.len(), "call {call_idx} not entered");
+            st.decisions[call_idx] = Some(result);
+            self.cv.notify_all();
+        }
+
+        fn wait_exited(&self, call_idx: usize, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut st = self.state.lock().unwrap();
+            while !st.exited.get(call_idx).copied().unwrap_or(false) {
+                let now = Instant::now();
+                assert!(
+                    now < deadline,
+                    "timed out waiting for wake call {call_idx} to exit"
+                );
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap();
+                st = next;
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, WakeDemand)> {
+            self.state.lock().unwrap().calls.clone()
+        }
+
+        fn close(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct CloseGatedWakeupGuard(Arc<GatedWakeup>);
+
+    impl Drop for CloseGatedWakeupGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    impl ReplicaWakeup for GatedWakeup {
+        fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
+            let mut st = self.state.lock().unwrap();
+            let idx = st.calls.len();
+            st.calls.push((service_id.to_owned(), demand));
+            st.decisions.push(None);
+            st.exited.push(false);
+            self.cv.notify_all();
+
+            let result = loop {
+                if let Some(res) = st.decisions[idx].take() {
+                    break res;
+                }
+                if st.closed {
+                    break Ok(());
+                }
+                st = self.cv.wait(st).unwrap();
+            };
+            st.exited[idx] = true;
+            self.cv.notify_all();
+            result
+        }
+    }
+
+    #[test]
+    fn scale_from_zero_late_failure_from_old_episode_does_not_fail_new_episode() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        rt.block_on(async {
+            let pool = Arc::new(ServicePool::new(
+                "svc-late-fail".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                true,
+            ));
+            let wakeup = Arc::new(GatedWakeup::new());
+            let _close = CloseGatedWakeupGuard(Arc::clone(&wakeup));
+            let coord = Arc::new(ScaleFromZeroCoordinator::new(
+                ScaleFromZeroConfig {
+                    cold_start_timeout: Duration::from_secs(10),
+                    ..ScaleFromZeroConfig::default()
+                },
+                Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+            ));
+
+            // Episode 1 starts and blocks inside its Initial wake hook (call 0).
+            let ep1 = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40100".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wakeup.wait_entered(1, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 1
+            });
+
+            // End episode 1 while its Initial wake hook is still in flight.
+            ep1.abort();
+            let _ = ep1.await;
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats() == HoldStats::default()
+            });
+
+            // Episode 2 starts with its own Initial wake (call 1) plus a second held waiter.
+            let ep2_a = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40101".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wakeup.wait_entered(2, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 1
+            });
+
+            let ep2_b = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40102".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wakeup.wait_entered(3, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 2
+            });
+
+            // Episode 1's Initial wake (call 0) now fails late.
+            wakeup.release(0, Err(WakeupError("stale ep1 failure".into())));
+            wakeup.wait_exited(0, Duration::from_secs(10));
+            // Wait for call 0's spawn_blocking closure to finish applying (or ignoring) its result:
+            // strong_count == 1 (local) + 1 (guard) + 1 (coord) + 2 (still-blocked calls 1 & 2) == 5.
+            wait_until(Duration::from_secs(10), || Arc::strong_count(&wakeup) == 5);
+
+            // Episode 2's holds must still be waiting and free of errors.
+            assert_eq!(coord.hold_stats().global_held_conns, 2);
+            {
+                let st = coord.inner.state.lock().unwrap();
+                let entry = st.services.get("svc-late-fail").expect("ep2 entry present");
+                assert_eq!(entry.held, 2);
+                assert!(entry.wake_gen.is_some());
+                assert!(entry.wake_error.is_none());
+            }
+
+            // A replica appears: both episode 2 holds are served.
+            pool.add_replica(JobId::new(1, 10), "127.0.0.1:41100".parse().unwrap());
+            coord.notify_replica_ready("svc-late-fail");
+            assert!(ep2_a.await.unwrap().is_ok());
+            assert!(ep2_b.await.unwrap().is_ok());
+
+            wakeup.release(1, Ok(()));
+            wakeup.release(2, Ok(()));
+            wakeup.wait_exited(1, Duration::from_secs(10));
+            wakeup.wait_exited(2, Duration::from_secs(10));
+            assert_eq!(coord.hold_stats(), HoldStats::default());
+        });
+    }
+
+    #[test]
+    fn scale_from_zero_late_failure_with_no_holds_leaves_no_state() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        rt.block_on(async {
+            let pool = Arc::new(ServicePool::new(
+                "svc-late-empty".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                true,
+            ));
+            let wakeup = Arc::new(GatedWakeup::new());
+            let _close = CloseGatedWakeupGuard(Arc::clone(&wakeup));
+            let coord = Arc::new(ScaleFromZeroCoordinator::new(
+                ScaleFromZeroConfig {
+                    cold_start_timeout: Duration::from_secs(10),
+                    ..ScaleFromZeroConfig::default()
+                },
+                Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+            ));
+
+            // Episode 1 starts and blocks inside call 0.
+            let ep1 = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40200".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wakeup.wait_entered(1, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 1
+            });
+
+            // End episode 1 before call 0 finishes.
+            ep1.abort();
+            let _ = ep1.await;
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats() == HoldStats::default()
+            });
+
+            // Public notify_wakeup_failed with no entry must also be a no-op.
+            coord.notify_wakeup_failed("svc-late-empty", "stray failure");
+            assert!(coord.inner.state.lock().unwrap().services.is_empty());
+
+            // Call 0 fails late with no active holds.
+            wakeup.release(0, Err(WakeupError("late empty failure".into())));
+            wakeup.wait_exited(0, Duration::from_secs(10));
+            // strong_count == 1 (local) + 1 (guard) + 1 (coord) == 3 once spawn_blocking finishes.
+            wait_until(Duration::from_secs(10), || Arc::strong_count(&wakeup) == 3);
+
+            assert_eq!(coord.hold_stats(), HoldStats::default());
+            assert!(coord.inner.state.lock().unwrap().services.is_empty());
+
+            // A following episode starts clean and succeeds when a replica appears.
+            let ep2 = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40201".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            let calls = wakeup.wait_entered(2, Duration::from_secs(10));
+            assert_eq!(calls[1].1.queued, 1);
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 1
+            });
+
+            pool.add_replica(JobId::new(1, 11), "127.0.0.1:41200".parse().unwrap());
+            coord.notify_replica_ready("svc-late-empty");
+            assert!(ep2.await.unwrap().is_ok());
+
+            wakeup.release(1, Ok(()));
+            wakeup.wait_exited(1, Duration::from_secs(10));
+            assert_eq!(coord.hold_stats(), HoldStats::default());
+            assert!(coord.inner.state.lock().unwrap().services.is_empty());
+        });
+    }
+
+    #[test]
+    fn scale_from_zero_stale_demand_update_is_skipped_after_episode_ends() {
+        // One blocking thread lets us hold the Initial wake inside the hook while a
+        // DemandUpdate closure sits queued behind it, then end the episode before releasing.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        rt.block_on(async {
+            let pool = Arc::new(ServicePool::new(
+                "svc-stale-update".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                true,
+            ));
+            let wakeup = Arc::new(GatedWakeup::new());
+            let _close = CloseGatedWakeupGuard(Arc::clone(&wakeup));
+            let coord = Arc::new(ScaleFromZeroCoordinator::new(
+                ScaleFromZeroConfig {
+                    cold_start_timeout: Duration::from_secs(10),
+                    ..ScaleFromZeroConfig::default()
+                },
+                Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+            ));
+
+            // Hold 1 starts Initial wake (call 0), occupying the sole blocking thread.
+            let h1 = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40300".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wakeup.wait_entered(1, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 1
+            });
+
+            // Hold 2 queues a DemandUpdate behind call 0 on the single blocking thread.
+            let h2 = {
+                let pool_bg = Arc::clone(&pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx = RequestContext::from_client_addr("127.0.0.1:40301".parse().unwrap());
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 2
+                    && coord.inner.state.lock().unwrap().in_flight_demand_updates == 1
+            });
+
+            // End episode 1 completely while the DemandUpdate is still queued.
+            pool.add_replica(JobId::new(1, 12), "127.0.0.1:41300".parse().unwrap());
+            coord.notify_replica_ready("svc-stale-update");
+            assert!(h1.await.unwrap().is_ok());
+            assert!(h2.await.unwrap().is_ok());
+            assert_eq!(coord.hold_stats(), HoldStats::default());
+
+            // Release call 0 so the queued DemandUpdate runs, observes stale gen, and skips.
+            wakeup.release(0, Ok(()));
+            wakeup.wait_exited(0, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.inner.state.lock().unwrap().in_flight_demand_updates == 0
+                    && Arc::strong_count(&wakeup) == 3
+            });
+
+            let calls = wakeup.calls();
+            assert_eq!(
+                calls.len(),
+                1,
+                "stale demand update after episode ended must be skipped, got {calls:?}"
+            );
+            assert_eq!(calls[0].1.queued, 1);
+        });
+    }
+
+    #[test]
+    fn scale_from_zero_bounds_concurrent_demand_updates() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        rt.block_on(async {
+            let pool_a = Arc::new(ServicePool::new(
+                "svc-bound-a".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                true,
+            ));
+            let pool_b = Arc::new(ServicePool::new(
+                "svc-bound-b".into(),
+                1,
+                1,
+                BalancingPolicy::LeastInFlight,
+                true,
+            ));
+            let wakeup = Arc::new(GatedWakeup::new());
+            let _close = CloseGatedWakeupGuard(Arc::clone(&wakeup));
+            let coord = Arc::new(ScaleFromZeroCoordinator::new(
+                ScaleFromZeroConfig {
+                    cold_start_timeout: Duration::from_secs(10),
+                    max_in_flight_demand_updates: 1,
+                    ..ScaleFromZeroConfig::default()
+                },
+                Arc::clone(&wakeup) as Arc<dyn ReplicaWakeup>,
+            ));
+
+            let spawn_hold = |pool: &Arc<ServicePool>, port: u16| {
+                let pool_bg = Arc::clone(pool);
+                let coord_bg = Arc::clone(&coord);
+                tokio::spawn(async move {
+                    let ctx =
+                        RequestContext::from_client_addr(SocketAddr::from(([127, 0, 0, 1], port)));
+                    coord_bg
+                        .acquire_or_hold_async(&pool_bg, 64, &ctx, None, None)
+                        .await
+                })
+            };
+
+            // svc-a hold 1: Initial wake (unbounded). Complete it so wake_gen remains active.
+            let a1 = spawn_hold(&pool_a, 40401);
+            wakeup.wait_entered(1, Duration::from_secs(10));
+            wakeup.release(0, Ok(()));
+            wakeup.wait_exited(0, Duration::from_secs(10));
+
+            // svc-a hold 2: DemandUpdate occupies the sole demand-update slot (call 1).
+            let a2 = spawn_hold(&pool_a, 40402);
+            let calls = wakeup.wait_entered(2, Duration::from_secs(10));
+            assert_eq!(calls[1].0, "svc-bound-a");
+            assert_eq!(calls[1].1.queued, 2);
+            assert_eq!(
+                coord.inner.state.lock().unwrap().in_flight_demand_updates,
+                1
+            );
+
+            // svc-b hold 1: Initial wake is never bounded even while the demand-update slot is full.
+            let b1 = spawn_hold(&pool_b, 40403);
+            let calls = wakeup.wait_entered(3, Duration::from_secs(10));
+            assert_eq!(calls[2].0, "svc-bound-b");
+            assert_eq!(calls[2].1.queued, 1);
+            wakeup.release(2, Ok(()));
+            wakeup.wait_exited(2, Duration::from_secs(10));
+
+            // svc-b hold 2: DemandUpdate is dropped and counted without advancing reported_depth.
+            let b2 = spawn_hold(&pool_b, 40404);
+            wait_until(Duration::from_secs(10), || {
+                coord.hold_stats().global_held_conns == 4
+            });
+            assert_eq!(coord.demand_updates_dropped(), 1);
+            assert_eq!(wakeup.calls().len(), 3);
+
+            // Release svc-a's DemandUpdate (call 1) so the slot is freed.
+            wakeup.release(1, Ok(()));
+            wakeup.wait_exited(1, Duration::from_secs(10));
+            wait_until(Duration::from_secs(10), || {
+                coord.inner.state.lock().unwrap().in_flight_demand_updates == 0
+            });
+
+            // svc-b hold 3: reported_depth remained 1, so queued=3 >= 2*1 now sends a DemandUpdate.
+            let b3 = spawn_hold(&pool_b, 40405);
+            let calls = wakeup.wait_entered(4, Duration::from_secs(10));
+            assert_eq!(calls[3].0, "svc-bound-b");
+            assert_eq!(calls[3].1.queued, 3);
+            wakeup.release(3, Ok(()));
+            wakeup.wait_exited(3, Duration::from_secs(10));
+
+            pool_a.add_replica(JobId::new(1, 20), "127.0.0.1:41400".parse().unwrap());
+            pool_b.add_replica(JobId::new(1, 21), "127.0.0.1:41401".parse().unwrap());
+            coord.notify_replica_ready("svc-bound-a");
+            coord.notify_replica_ready("svc-bound-b");
+            for h in [a1, a2, b1, b2, b3] {
+                assert!(h.await.unwrap().is_ok());
+            }
+            wait_until(Duration::from_secs(10), || {
+                coord.inner.state.lock().unwrap().in_flight_demand_updates == 0
+            });
+            assert_eq!(coord.hold_stats(), HoldStats::default());
+            assert_eq!(coord.demand_updates_dropped(), 1);
         });
     }
 }
