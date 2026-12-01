@@ -6,6 +6,7 @@
 //!   and exits 0.
 //! - `mutate2`: checks `/out/sub/created.txt` from step 1, writes `/out/step2.txt`, exits 0.
 //! - `verify <path> <expected>`: exits 0 iff `<path>` has bytes equal to `<expected>`.
+//! - `write <path> <content>`: writes `<content>` to `<path>` and exits 0.
 //! - `noop`: reads `/etc/patchme` without mutating `/` and exits 0.
 //! - `fail`: creates `/out_should_not_export` and exits 1.
 //! - `check-env <KEY=VALUE>...`: verifies every `KEY=VALUE` matches the guest environment.
@@ -95,6 +96,11 @@ fn main() {
                 );
                 process::exit(3);
             }
+        }
+        Some("write") => {
+            let path = args.get(2).expect("write requires <path>");
+            let content = args.get(3).expect("write requires <content>");
+            fs::write(path, content).unwrap();
         }
         Some("noop") => {
             let _ = fs::read("/etc/patchme").unwrap();

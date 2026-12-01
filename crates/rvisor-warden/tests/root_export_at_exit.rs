@@ -158,9 +158,11 @@ fn build_base_image_with_config(
     let elf = fs::read(&elf_path).expect("read compiled fixture");
 
     let root = tmp.0.join("rootfs");
-    for dir in ["bin", "etc", "data", "work"] {
+    for dir in ["bin", "etc", "data", "work", "tmp"] {
         fs::create_dir_all(root.join(dir)).expect("create rootfs dir");
     }
+    fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777)).expect("chmod tmp");
+    fs::write(root.join("tmp/base.txt"), b"from the base\n").expect("write tmp/base.txt");
     let probe_path = root.join("bin/probe");
     fs::write(&probe_path, &elf).expect("write probe");
     fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o755)).expect("chmod probe");
@@ -389,6 +391,82 @@ fn root_export_direct_image_untouched_root_exports_base_image_id() {
 
     let exported_id = read_exported_id(&export_file);
     assert_eq!(exported_id, base_id);
+}
+
+fn run_probe(image: &BlobId, blob_dir: &Path, export: Option<&Path>, probe: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+    cmd.arg("--image")
+        .arg(format_blob_id_hex(image))
+        .arg("--blob-dir")
+        .arg(blob_dir);
+    if let Some(path) = export {
+        cmd.arg("--export-root").arg(path);
+    }
+    cmd.args(["--", "/bin/probe"]).args(probe);
+    ChildGuard::spawn(&mut cmd).wait_output(GUEST_TIMEOUT)
+}
+
+#[test]
+fn root_export_keeps_tmp_on_the_root() {
+    let tmp = TempDir::new("tmp-on-root");
+    let (store, base_id, blob_dir) = build_base_image(&tmp);
+    let export_file = tmp.0.join("exported.id");
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let out = run_probe(
+        &base_id,
+        &blob_dir,
+        Some(&export_file),
+        &["verify", "/tmp/base.txt", "from the base\n"],
+    );
+    assert!(out.status.success(), "base /tmp hidden: {}", stderr(&out));
+
+    let out = run_probe(
+        &base_id,
+        &blob_dir,
+        Some(&export_file),
+        &["write", "/tmp/step1.txt", "one\n"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let step1_id = read_exported_id(&export_file);
+    let reader = ImageReader::load(store.as_ref(), &step1_id).expect("load exported image");
+    for (path, want) in [
+        ("/tmp/step1.txt", &b"one\n"[..]),
+        ("/tmp/base.txt", b"from the base\n"),
+    ] {
+        let ino = reader
+            .resolve_path(path)
+            .expect("resolve")
+            .unwrap_or_else(|| panic!("{path} missing from the export"));
+        assert_eq!(reader.read_file(store.as_ref(), ino).expect("read"), want);
+    }
+    let tmp_ino = reader.resolve_path("/tmp").expect("resolve").expect("/tmp");
+    assert_eq!(
+        reader.getattr(tmp_ino).expect("getattr").mode & 0o7777,
+        0o1777
+    );
+
+    let out = run_probe(
+        &step1_id,
+        &blob_dir,
+        Some(&export_file),
+        &["verify", "/tmp/step1.txt", "one\n"],
+    );
+    assert!(out.status.success(), "next step: {}", stderr(&out));
+    assert_eq!(read_exported_id(&export_file), step1_id);
+
+    let out = run_probe(
+        &step1_id,
+        &blob_dir,
+        None,
+        &["verify", "/tmp/step1.txt", "one\n"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "without --export-root /tmp is a fresh tmpfs: {}",
+        stderr(&out)
+    );
 }
 
 fn connect_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
