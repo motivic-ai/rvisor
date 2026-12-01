@@ -50,6 +50,8 @@ pub(super) const KVM_GET_VCPU_MMAP_SIZE: c_long = 0xae04;
 pub(super) const KVM_CREATE_VCPU: c_long = 0xae41;
 pub(super) const KVM_GET_DIRTY_LOG: c_long = 0x4010_ae42;
 pub(super) const KVM_SET_USER_MEMORY_REGION: c_long = 0x4020_ae46;
+pub(super) const KVM_IRQFD: c_long = 0x4020_ae76;
+pub(super) const KVM_IOEVENTFD: c_long = 0x4040_ae79;
 
 pub(super) const KVM_RUN: c_long = 0xae80;
 pub(super) const KVM_SET_DEVICE_ATTR: c_long = 0x4018_aee1;
@@ -77,10 +79,32 @@ pub(super) const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub(super) const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub(super) const KVM_EXIT_INTR: u32 = 10;
 pub(super) const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+pub(super) const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
 pub(super) const KVM_EXIT_DIRTY_RING_FULL: u32 = 31;
+
+pub(super) const KVM_EXIT_IO_IN: u8 = 0;
+pub(super) const KVM_EXIT_IO_OUT: u8 = 1;
+
+pub(super) const KVM_SYSTEM_EVENT_SHUTDOWN: u32 = 1;
+pub(super) const KVM_SYSTEM_EVENT_RESET: u32 = 2;
+pub(super) const KVM_SYSTEM_EVENT_CRASH: u32 = 3;
+pub(super) const KVM_SYSTEM_EVENT_SUSPEND: u32 = 5;
 
 pub(super) const KVM_RUN_OFF_IMMEDIATE_EXIT: usize = 1;
 pub(super) const KVM_RUN_OFF_EXIT_REASON: usize = 8;
+pub(super) const KVM_RUN_OFF_IO_DIRECTION: usize = 32;
+pub(super) const KVM_RUN_OFF_IO_SIZE: usize = 33;
+pub(super) const KVM_RUN_OFF_IO_PORT: usize = 34;
+pub(super) const KVM_RUN_OFF_IO_COUNT: usize = 36;
+pub(super) const KVM_RUN_OFF_IO_DATA_OFFSET: usize = 40;
+pub(super) const KVM_RUN_OFF_MMIO_PHYS_ADDR: usize = 32;
+pub(super) const KVM_RUN_OFF_MMIO_DATA: usize = 40;
+pub(super) const KVM_RUN_OFF_MMIO_LEN: usize = 48;
+pub(super) const KVM_RUN_OFF_MMIO_IS_WRITE: usize = 52;
+pub(super) const KVM_RUN_OFF_SYSTEM_EVENT_TYPE: usize = 32;
+pub(super) const KVM_RUN_OFF_FAIL_ENTRY_REASON: usize = 32;
+pub(super) const KVM_RUN_OFF_INTERNAL_SUBERROR: usize = 32;
+pub(super) const KVM_RUN_MIN_MMAP_SIZE: usize = KVM_RUN_OFF_MMIO_IS_WRITE + 1;
 
 // ---------------------------------------------------------------------------
 // KVM UAPI structures
@@ -129,11 +153,34 @@ pub(super) struct KvmDirtyGfn {
     pub(super) offset: u64,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(super) struct KvmIrqfd {
+    pub(super) fd: u32,
+    pub(super) gsi: u32,
+    pub(super) flags: u32,
+    pub(super) resamplefd: u32,
+    pub(super) pad: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(super) struct KvmIoeventfd {
+    pub(super) datamatch: u64,
+    pub(super) addr: u64,
+    pub(super) len: u32,
+    pub(super) fd: i32,
+    pub(super) flags: u32,
+    pub(super) pad: [u8; 36],
+}
+
 const _: () = {
     assert!(core::mem::size_of::<KvmUserspaceMemoryRegion>() == 32);
     assert!(core::mem::size_of::<KvmDirtyLog>() == 16);
     assert!(core::mem::size_of::<KvmEnableCap>() == 104);
     assert!(core::mem::size_of::<KvmDirtyGfn>() == 16);
+    assert!(core::mem::size_of::<KvmIrqfd>() == 32);
+    assert!(core::mem::size_of::<KvmIoeventfd>() == 64);
 };
 
 // ---------------------------------------------------------------------------
