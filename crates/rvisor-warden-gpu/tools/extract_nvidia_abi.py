@@ -64,9 +64,15 @@ VERSION_TREE: List[Tuple[str, Optional[str], str, str]] = [
     ("580.196.11", "570.133.07", "Supported", "580.196.11"),
     ("595.112.13", "580.196.11", "Supported", "595.112.13"),
     ("615.78.08", "595.112.13", "Supported", "615.78.08"),
+    ("615.71.09", "615.78.08", "Supported", "615.78.08"),
     ("620.51.00", "615.78.08", "Unqualified", "615.78.08"),
     ("620.70.10", "615.78.08", "Supported", "620.70.10"),
 ]
+
+# Supported version-tree nodes that reuse another tag's profile after zero-drift verification.
+VERIFIED_ALIAS_TAGS: Dict[str, str] = {
+    ver: ptag for (ver, _, status, ptag) in VERSION_TREE if status == "Supported" and ver != ptag
+}
 
 SPARSE_PATHS = [
     "kernel-open/common/inc/",
@@ -776,6 +782,7 @@ def prepare_tag_checkout(
     tag: str,
     headers_dir: Optional[Path],
     git_cache_dir: Optional[Path],
+    allow_direct: bool = True,
 ) -> Path:
     """Returns a directory containing the checked-out NVIDIA headers for `tag`."""
     if headers_dir is not None:
@@ -783,7 +790,7 @@ def prepare_tag_checkout(
         if candidate.is_dir():
             return candidate
         # Allow pointing directly at a single tag checkout when verifying one tag
-        if (headers_dir / "src" / "common" / "sdk" / "nvidia" / "inc" / "nvos.h").is_file():
+        if allow_direct and (headers_dir / "src" / "common" / "sdk" / "nvidia" / "inc" / "nvos.h").is_file():
             return headers_dir
         raise FileNotFoundError(
             f"Tag {tag} not found under --headers-dir {headers_dir} "
@@ -3022,15 +3029,66 @@ def format_rust_source(src: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def verify_zero_drift_alias(
+    alias_tag: str,
+    alias_extracted: Dict[str, Any],
+    profile_tag: str,
+    profile_extracted: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Asserts a Supported alias tag has zero ABI drift against its backing profile tag."""
+    drift = compute_drift_report(
+        [alias_tag, profile_tag],
+        {alias_tag: alias_extracted, profile_tag: profile_extracted},
+    )
+    if drift["drifted_structs"] or drift["drifted_constants"]:
+        raise RuntimeError(
+            f"Supported alias {alias_tag} drifted from profile {profile_tag}: "
+            f"structs={sorted(drift['drifted_structs'])}, "
+            f"constants={sorted(drift['drifted_constants'])}"
+        )
+    alias_body = {k: v for k, v in alias_extracted.items() if k != "tag"}
+    profile_body = {k: v for k, v in profile_extracted.items() if k != "tag"}
+    if alias_body != profile_body:
+        diff_keys = sorted(
+            k for k in set(alias_body) | set(profile_body) if alias_body.get(k) != profile_body.get(k)
+        )
+        raise RuntimeError(
+            f"Supported alias {alias_tag} differs from profile {profile_tag} in: {diff_keys}"
+        )
+    return {
+        "profile_tag": profile_tag,
+        "targets_verified": TARGET_TRIPLES,
+        "drifted_structs": 0,
+        "drifted_constants": 0,
+        "exact_release_match": True,
+    }
+
+
 def run_extraction(
-    tags: List[str], headers_dir: Optional[Path]
-) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    tags: List[str],
+    headers_dir: Optional[Path],
+    alias_tags: Optional[List[str]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    alias_list = list(alias_tags) if alias_tags is not None else []
+    allow_direct = len(tags) + len(alias_list) == 1
     extracted: Dict[str, Dict[str, Any]] = {}
+    alias_extracted: Dict[str, Dict[str, Any]] = {}
     with tempfile.TemporaryDirectory(prefix="rvisor_nvidia_abi_") as tmpdir:
         git_cache = Path(tmpdir) / "repo"
         for tag in tags:
-            checkout = prepare_tag_checkout(tag, headers_dir, git_cache)
+            checkout = prepare_tag_checkout(tag, headers_dir, git_cache, allow_direct=allow_direct)
             extracted[tag] = extract_tag(tag, checkout)
+        for atag in alias_list:
+            checkout = prepare_tag_checkout(atag, headers_dir, git_cache, allow_direct=allow_direct)
+            alias_extracted[atag] = extract_tag(atag, checkout)
+
+    verified_aliases: Dict[str, Dict[str, Any]] = {}
+    for atag in alias_list:
+        ptag = VERIFIED_ALIAS_TAGS[atag]
+        if ptag in extracted:
+            verified_aliases[atag] = verify_zero_drift_alias(
+                atag, alias_extracted[atag], ptag, extracted[ptag]
+            )
 
     drift_report = compute_drift_report(tags, extracted)
     snapshot = {
@@ -3049,10 +3107,11 @@ def run_extraction(
             for (v, p, s, pt) in VERSION_TREE
             if pt in extracted
         ],
+        "verified_aliases": verified_aliases,
         "drift_report": drift_report,
         "releases": {t: extracted[t] for t in tags},
     }
-    return snapshot, extracted
+    return snapshot, extracted, alias_extracted
 
 
 def run_audit_self_test() -> int:
@@ -3151,6 +3210,27 @@ typedef struct {
     )
     assert not a6["identity_fields"], f"CleanSameLineSimple falsely flagged: {a6}"
 
+    base_rel = {
+        "tag": "615.78.08",
+        "constants": {"C": 1},
+        "structs": {"S": {"size": 8, "align": 4, "codegen": False}},
+        "tables": {"frontend": [], "rm_alloc": [], "rm_control": [], "uvm": []},
+    }
+    alias_ok = dict(base_rel, tag="615.71.09")
+    proof = verify_zero_drift_alias("615.71.09", alias_ok, "615.78.08", base_rel)
+    assert proof["exact_release_match"] and proof["drifted_structs"] == 0 and proof["drifted_constants"] == 0
+    for bad in [
+        {**alias_ok, "constants": {"C": 2}},
+        {**alias_ok, "structs": {"S": {"size": 12, "align": 4, "codegen": False}}},
+        {**alias_ok, "tables": {"frontend": [{"number": 1}], "rm_alloc": [], "rm_control": [], "uvm": []}},
+    ]:
+        try:
+            verify_zero_drift_alias("615.71.09", bad, "615.78.08", base_rel)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"verify_zero_drift_alias accepted drifted payload: {bad}")
+
     print(
         "SELF-TEST PASSED: Clang AST fail-closed audit caught MacroUnnamedNvP64, "
         "SameLineUnnamedFd, FlexArrayNvP64, FlexArrayScalar, NestedUnionRawPtr, "
@@ -3202,20 +3282,33 @@ def main() -> int:
 
     script_dir = Path(__file__).resolve().parent
     out_dir = args.out_dir or (script_dir.parent / "src" / "abi")
-    tags = [t.strip() for t in args.tags.split(",")] if args.tags else list(RELEASE_TAGS)
+    known_tags = list(RELEASE_TAGS) + list(VERIFIED_ALIAS_TAGS)
+    if args.tags:
+        requested_tags = [t.strip() for t in args.tags.split(",")]
+        for t in requested_tags:
+            if t not in known_tags:
+                print(
+                    f"ERROR: unknown tag `{t}` (known: {', '.join(known_tags)})",
+                    file=sys.stderr,
+                )
+                return 2
+        tags = [t for t in requested_tags if t in RELEASE_TAGS]
+        alias_tags = [t for t in requested_tags if t in VERIFIED_ALIAS_TAGS]
+    else:
+        tags = list(RELEASE_TAGS)
+        alias_tags = list(VERIFIED_ALIAS_TAGS)
 
-    for t in tags:
-        if t not in RELEASE_TAGS:
-            print(f"ERROR: unknown tag `{t}` (known: {', '.join(RELEASE_TAGS)})", file=sys.stderr)
-            return 2
-
-    print(f"Extracting NVIDIA ABI for tags: {', '.join(tags)} (targets: {', '.join(TARGET_TRIPLES)})")
-    snapshot, extracted = run_extraction(tags, args.headers_dir)
+    all_requested = tags + alias_tags
+    print(
+        f"Extracting NVIDIA ABI for tags: {', '.join(all_requested)} "
+        f"(targets: {', '.join(TARGET_TRIPLES)})"
+    )
+    snapshot, extracted, alias_extracted = run_extraction(tags, args.headers_dir, alias_tags)
 
     snapshot_json = json.dumps(snapshot, indent=1, sort_keys=True) + "\n"
 
-    # Full codegen requires all 6 release tags
-    full_run = tags == RELEASE_TAGS
+    # Full codegen requires all release tags and all verified alias tags
+    full_run = tags == RELEASE_TAGS and set(alias_tags) == set(VERIFIED_ALIAS_TAGS)
     generated_files: Dict[Path, str] = {}
     if full_run:
         generated_files[out_dir / "spec_snapshot.json"] = snapshot_json
@@ -3230,7 +3323,10 @@ def main() -> int:
 
     if args.generate:
         if not full_run:
-            print("ERROR: --generate requires the full set of release tags", file=sys.stderr)
+            print(
+                "ERROR: --generate requires the full set of release and verified alias tags",
+                file=sys.stderr,
+            )
             return 2
         out_dir.mkdir(parents=True, exist_ok=True)
         for path, content in generated_files.items():
@@ -3239,8 +3335,8 @@ def main() -> int:
         drifted_s = len(snapshot["drift_report"]["drifted_structs"])
         drifted_c = len(snapshot["drift_report"]["drifted_constants"])
         print(
-            f"Generation complete: {len(tags)} tags verified on {TARGET_TRIPLES}, "
-            f"{drifted_s} drifted structs, {drifted_c} drifted constants, 0 audit violations."
+            f"Generation complete: {len(tags)} profiles + {len(alias_tags)} verified aliases on "
+            f"{TARGET_TRIPLES}, {drifted_s} drifted structs, {drifted_c} drifted constants, 0 audit violations."
         )
         return 0
 
@@ -3272,12 +3368,13 @@ def main() -> int:
         if mismatches > 0:
             return 1
         print(
-            f"VERIFY PASSED: all {len(tags)} tags match committed spec_snapshot.json and generated Rust modules "
-            f"across {TARGET_TRIPLES} (0 simple-ioctl pointer/FD violations, all payloads <= 1 MiB)."
+            f"VERIFY PASSED: all {len(tags)} profiles + {len(alias_tags)} verified aliases match "
+            f"committed spec_snapshot.json and generated Rust modules across {TARGET_TRIPLES} "
+            f"(0 simple-ioctl pointer/FD violations, all payloads <= 1 MiB)."
         )
         return 0
 
-    # Partial-tag verify (e.g. verifying a single tag in RVISOR_NVIDIA_HEADERS_DIR)
+    # Partial-tag verify (e.g. verifying a subset in RVISOR_NVIDIA_HEADERS_DIR)
     committed_path = out_dir / "spec_snapshot.json"
     committed = json.loads(committed_path.read_text(encoding="utf-8"))
     for t in tags:
@@ -3287,6 +3384,17 @@ def main() -> int:
             print(f"VERIFY FAILED: release {t} differs from committed spec_snapshot.json", file=sys.stderr)
             return 1
         print(f"  OK release {t} matches committed spec_snapshot.json on {TARGET_TRIPLES}")
+    for atag in alias_tags:
+        ptag = VERIFIED_ALIAS_TAGS[atag]
+        exp_rel = committed["releases"].get(ptag)
+        if exp_rel is None:
+            print(f"VERIFY FAILED: profile {ptag} missing from committed spec_snapshot.json", file=sys.stderr)
+            return 1
+        proof = verify_zero_drift_alias(atag, alias_extracted[atag], ptag, exp_rel)
+        if committed.get("verified_aliases", {}).get(atag) != proof:
+            print(f"VERIFY FAILED: verified_aliases[{atag}] differs from committed spec_snapshot.json", file=sys.stderr)
+            return 1
+        print(f"  OK verified alias {atag} matches profile {ptag} with zero drift on {TARGET_TRIPLES}")
     return 0
 
 
