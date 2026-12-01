@@ -1025,7 +1025,7 @@ impl SnapshotEngine {
                                         ))
                                     })?;
                                 let slice = restore_shared_anon_extent(
-                                    mm.pool(),
+                                    &mut shared_slice_guard,
                                     store.as_ref(),
                                     &tree,
                                     &cache,
@@ -1034,7 +1034,6 @@ impl SnapshotEngine {
                                     total_pages,
                                     &mut lineage,
                                 )?;
-                                shared_slice_guard.slices.push(slice);
                                 shared_anon_slices.insert(fc_desc.object_id, slice);
                                 lineage
                                     .shared_anon_extents
@@ -1150,51 +1149,16 @@ impl SnapshotEngine {
                                 mm.mmap_anonymous(
                                     thread, as_handle, vma.start, vma.len, prot, abi_flags,
                                 )?;
-                                let rel_page = u32::try_from(vma.file_offset / PAGE_SIZE_U64)
-                                    .map_err(|_| {
-                                        SnapshotError::InvalidManifest(
-                                            "shared_anon file_offset exceeds u32 pages".into(),
-                                        )
-                                    })?;
-                                let vma_pages =
-                                    u32::try_from(vma.len / PAGE_SIZE_U64).map_err(|_| {
-                                        SnapshotError::InvalidManifest(
-                                            "shared_anon VMA length exceeds u32 pages".into(),
-                                        )
-                                    })?;
-                                let sub = slice.subrange(rel_page, vma_pages)?;
+                                let sub = slice.subrange(
+                                    (vma.file_offset / PAGE_SIZE_U64) as u32,
+                                    (vma.len / PAGE_SIZE_U64) as u32,
+                                )?;
                                 mm.map_shared_anon_slice(as_handle, vma.start, sub)?;
                                 continue;
                             }
                             if vma.file_object_id.is_none() {
-                                if vma.len == 0
-                                    || !vma.start.is_multiple_of(PAGE_SIZE_U64)
-                                    || !vma.len.is_multiple_of(PAGE_SIZE_U64)
-                                {
-                                    return Err(SnapshotError::InvalidManifest(
-                                        "unaligned anonymous MAP_SHARED VMA".into(),
-                                    ));
-                                }
                                 mm.mmap_anonymous(
                                     thread, as_handle, vma.start, vma.len, prot, abi_flags,
-                                )?;
-                                let base_page = vma.start / PAGE_SIZE_U64;
-                                let vma_pages =
-                                    u32::try_from(vma.len / PAGE_SIZE_U64).map_err(|_| {
-                                        SnapshotError::InvalidManifest(
-                                            "anonymous MAP_SHARED VMA too large".into(),
-                                        )
-                                    })?;
-                                restore_legacy_shared_anon_runs(
-                                    mm,
-                                    as_handle,
-                                    space_desc.object_id,
-                                    base_page,
-                                    vma_pages,
-                                    &tree,
-                                    store.as_ref(),
-                                    &cache,
-                                    profile_recorder.as_deref(),
                                 )?;
                                 continue;
                             }
@@ -1544,10 +1508,9 @@ fn classify_shared_objects(
                     || !vma.file_offset.is_multiple_of(PAGE_SIZE_U64)
                     || !vma.len.is_multiple_of(PAGE_SIZE_U64)
                     || !fc_size.is_multiple_of(PAGE_SIZE_U64)
-                    || end > fc_size
                 {
                     return Err(SnapshotError::InvalidManifest(format!(
-                        "shared_anon VMA [{:#x}..{:#x}) has unaligned or out-of-bounds range [{:#x}..{:#x}) for size {fc_size:#x} (object_id {fid:#x})",
+                        "shared_anon VMA [{:#x}..{:#x}) has unaligned range [{:#x}..{:#x}) for size {fc_size:#x} (object_id {fid:#x})",
                         vma.start,
                         vma.start.saturating_add(vma.len),
                         vma.file_offset,
@@ -1572,7 +1535,7 @@ fn classify_shared_objects(
 
 #[allow(clippy::too_many_arguments)]
 fn restore_shared_anon_extent(
-    pool: &ExtentPool,
+    guard: &mut SharedSliceReleaseGuard<'_>,
     store: &dyn BlobStore,
     tree: &ExtentTreeReader,
     cache: &WarmPageCache,
@@ -1581,11 +1544,9 @@ fn restore_shared_anon_extent(
     total_pages: u32,
     lineage: &mut SnapshotLineage,
 ) -> Result<ExtentSlice, SnapshotError> {
+    let pool = guard.pool;
     let slice = pool.alloc_extent(total_pages)?;
-    let mut guard = SharedSliceReleaseGuard {
-        pool,
-        slices: vec![slice],
-    };
+    guard.slices.push(slice);
 
     let warm_runs = cache.take_contiguous_runs_in_range(oid, 0, u64::from(total_pages));
     let mut warm_intervals: Vec<(u64, u64)> = Vec::with_capacity(warm_runs.len());
@@ -1662,70 +1623,7 @@ fn restore_shared_anon_extent(
         }
     }
 
-    Ok(guard.slices.pop().unwrap())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn restore_legacy_shared_anon_runs<P: Platform>(
-    mm: &MmManager<P>,
-    as_handle: Handle<AddressSpace>,
-    space_oid: u64,
-    base_page: u64,
-    vma_pages: u32,
-    tree: &ExtentTreeReader,
-    store: &dyn BlobStore,
-    cache: &WarmPageCache,
-    recorder: Option<&BlobProfileRecorder>,
-) -> Result<(), SnapshotError> {
-    let entries = tree.lookup_range(space_oid, base_page, vma_pages)?;
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let pool = mm.pool();
-    for entry in entries {
-        match entry.backing {
-            ExtentBacking::Zero { .. } => {}
-            ExtentBacking::Peer { .. } => {
-                return Err(SnapshotError::InvalidExtentTree(
-                    "anonymous MAP_SHARED extent references a peer".into(),
-                ));
-            }
-            ExtentBacking::Blob {
-                blob_id,
-                blob_offset,
-                len,
-            } => {
-                let run_slice = pool.alloc_extent(entry.page_count)?;
-                let _guard = SharedSliceReleaseGuard {
-                    pool,
-                    slices: vec![run_slice],
-                };
-                let entry_end = entry.page_start + u64::from(entry.page_count);
-                let warm_runs =
-                    cache.take_contiguous_runs_in_range(space_oid, entry.page_start, entry_end);
-                if warm_runs.len() == 1
-                    && warm_runs[0].0 == entry.page_start
-                    && warm_runs[0].1.len() == entry.page_count as usize
-                {
-                    copy_warm_slices_to_extent(pool, run_slice.extent, 0, &warm_runs[0].1)?;
-                } else if len > 0 {
-                    let bytes = store.get_range(&blob_id, u64::from(blob_offset), len as usize)?;
-                    if bytes.len() != len as usize {
-                        return Err(SnapshotError::InvalidExtentTree(
-                            "short anonymous MAP_SHARED blob read".into(),
-                        ));
-                    }
-                    pool.copy_to_guest(run_slice.extent, 0, &bytes)
-                        .map_err(|_| SnapshotError::Mm(MmError::BackingIo))?;
-                }
-                if let Some(rec) = recorder {
-                    rec.record(space_oid, entry.page_start, entry.page_count);
-                }
-                mm.map_shared_anon_slice(as_handle, entry.page_start * PAGE_SIZE_U64, run_slice)?;
-            }
-        }
-    }
-    Ok(())
+    Ok(slice)
 }
 
 fn copy_warm_slices_to_extent(
