@@ -13,12 +13,13 @@ use rvisor_kernel_core::kind::FsContext;
 use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_frames::{ExtentPool, PAGE_SIZE};
 use rvisor_kernel_fs::{
-    DirChildSnapshot, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLLIN, EpollEvent,
-    EpollWaitOutcome, FD_CLOEXEC, FdTable, FileKind, InodePayload, InodeSnapshot, MountFlags,
-    MountFsKind, MountSnapshot, O_NONBLOCK, OpenFileSnapshot, OpenFileTarget, OpenFlags,
-    PipeSnapshot, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost, TmpFs,
-    TmpFsConfig, UtimeSpec, VFS_SNAPSHOT_MAGIC, VFS_SNAPSHOT_VERSION, Vfs, VfsSnapshot,
-    VfsSnapshotError,
+    DevFs, DevPtsFs, DirChildSnapshot, ECHO, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLLIN,
+    EpollEvent, EpollWaitOutcome, FD_CLOEXEC, FdTable, FileKind, ICANON, ISIG, InodePayload,
+    InodeSnapshot, MountFlags, MountFsKind, MountSnapshot, O_NONBLOCK, OpenFileSnapshot,
+    OpenFileTarget, OpenFlags, PipeSnapshot, PollEvents, PollFd, PtyIoctl, PtyIoctlResult,
+    S_ALLPERMS, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, SeekFrom, StandaloneFileContentHost,
+    TIOCPKT_DATA, TIOCPKT_FLUSHREAD, Termios, TmpFs, TmpFsConfig, UtimeSpec, VFS_SNAPSHOT_MAGIC,
+    VFS_SNAPSHOT_VERSION, Vfs, VfsSnapshot, VfsSnapshotError, Winsize,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::{ClockId, Deadline, TaskHandleSet, TaskTables};
@@ -919,6 +920,8 @@ fn synth_snapshot_with_inodes(inodes: Vec<InodeSnapshot>) -> VfsSnapshot {
         pipes: Vec::new(),
         eventfds: Vec::new(),
         epolls: Vec::new(),
+        pty_next_id: 1,
+        ptys: Vec::new(),
         open_files: Vec::new(),
         fd_tables: Vec::new(),
     }
@@ -1436,4 +1439,516 @@ fn m3_vfs_snapshot_mid_restore_failure_rolls_back_zero_f3_frame_leaks() {
     vfs1.unpin_fs_context(&thread1, ctx1);
     vfs1.release_file_contents(&thread1);
     assert_eq!(pool1.live_frames(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: PTY registry round-trip, /dev/tty, epoll, hang-up, index alloc & v1 reject
+// ---------------------------------------------------------------------------
+
+fn mount_dev_and_pts(vfs: &Arc<Vfs>, thread: &RegisteredThread, ctx: Handle<FsContext>) {
+    let _ = vfs.mkdir(thread, ctx, b"/dev", 0o755);
+    let devfs = DevFs::new(Arc::clone(vfs.quiescence()), thread).unwrap();
+    vfs.mount_at(thread, ctx, b"/dev", devfs.filesystem(), MountFlags::RDONLY)
+        .unwrap();
+    let devpts = DevPtsFs::new(Arc::clone(vfs.quiescence()), thread, vfs.pty_registry()).unwrap();
+    vfs.mount_at(
+        thread,
+        ctx,
+        b"/dev/pts",
+        devpts.filesystem(),
+        MountFlags::EMPTY,
+    )
+    .unwrap();
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_full_state_roundtrip_and_v1_rejection() {
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    mount_dev_and_pts(&vfs1, &thread1, ctx1);
+    let fds1 = FdTable::with_default_limit();
+
+    // Open and close index 0 first so the live ptys hold indices 1, 2, 3, and we
+    // verify restored indices are preserved and skipped by future allocations.
+    let tmp_m = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let m_a = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let m_b = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let m_closed = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let m_locked = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    vfs1.close(&thread1, &fds1, tmp_m).unwrap();
+
+    let PtyIoctlResult::U32(idx_a) = vfs1
+        .pty_ioctl(&thread1, &fds1, m_a, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    let PtyIoctlResult::U32(idx_b) = vfs1
+        .pty_ioctl(&thread1, &fds1, m_b, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    let PtyIoctlResult::U32(idx_closed) = vfs1
+        .pty_ioctl(&thread1, &fds1, m_closed, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    let PtyIoctlResult::U32(idx_locked) = vfs1
+        .pty_ioctl(&thread1, &fds1, m_locked, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    assert_eq!((idx_a, idx_b, idx_closed, idx_locked), (1, 2, 3, 4));
+
+    // Unlock A, B, closed; keep `m_locked` locked (`TIOCSPTLCK = 1`).
+    for m in [m_a, m_b, m_closed] {
+        vfs1.pty_ioctl(&thread1, &fds1, m, PtyIoctl::TiocSPtlck(false))
+            .unwrap();
+    }
+    vfs1.pty_ioctl(&thread1, &fds1, m_locked, PtyIoctl::TiocSPtlck(true))
+        .unwrap();
+
+    // Customize `/dev/pts/1` mode and uid/gid.
+    let pts_a_path = format!("/dev/pts/{idx_a}");
+    vfs1.chmod(&thread1, ctx1, pts_a_path.as_bytes(), 0o600)
+        .unwrap();
+    vfs1.chown(
+        &thread1,
+        ctx1,
+        pts_a_path.as_bytes(),
+        Some(1000),
+        Some(5),
+        true,
+    )
+    .unwrap();
+
+    // Open slaves for A, B, and closed.
+    let s_a = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            pts_a_path.as_bytes(),
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let s_b = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            format!("/dev/pts/{idx_b}").as_bytes(),
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let s_closed = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            format!("/dev/pts/{idx_closed}").as_bytes(),
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+
+    // PTY A: canonical mode, custom winsize, session + fg_pgrp, controlling tty + `/dev/tty` open,
+    // completed unread line + partial canonical line, queued master output, pending signal event.
+    let (pty_a_id, _) = vfs1.pty_of_fd(&thread1, &fds1, m_a).unwrap();
+    vfs1.pty_registry().set_session(pty_a_id, 42, 77).unwrap();
+    vfs1.set_controlling_tty(ctx1, Some(pty_a_id)).unwrap();
+    let dev_tty_fd = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds1,
+            b"/dev/tty",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let custom_ws = Winsize {
+        ws_row: 43,
+        ws_col: 132,
+        ws_xpixel: 800,
+        ws_ypixel: 600,
+    };
+    vfs1.pty_ioctl(&thread1, &fds1, m_a, PtyIoctl::TiocSWinsz(custom_ws))
+        .unwrap();
+    // Write completed line + partial line from master -> slave; echo queues on master_read_buf.
+    vfs1.write(&thread1, &fds1, m_a, b"first\npart").unwrap();
+    // Also queue slave -> master output.
+    vfs1.write(&thread1, &fds1, s_a, b"OUT\n").unwrap();
+
+    // PTY B: raw termios, packet mode with pending flush status, epoll watching slave.
+    let mut raw_t = Termios::default();
+    raw_t.c_lflag &= !(ICANON | ECHO | ISIG);
+    vfs1.pty_ioctl(&thread1, &fds1, s_b, PtyIoctl::TcSets(raw_t))
+        .unwrap();
+    vfs1.pty_ioctl(&thread1, &fds1, m_b, PtyIoctl::TiocPkt(true))
+        .unwrap();
+    // Trigger TCFLSH(TCIFLUSH=0) so pkt_status carries TIOCPKT_FLUSHREAD.
+    vfs1.pty_ioctl(&thread1, &fds1, s_b, PtyIoctl::TcFlush(0))
+        .unwrap();
+    vfs1.write(&thread1, &fds1, s_b, b"raw-out").unwrap();
+
+    let ep_fd = vfs1.epoll_create1(&thread1, &fds1, 0).unwrap();
+    vfs1.epoll_ctl(
+        &thread1,
+        &fds1,
+        ep_fd,
+        EPOLL_CTL_ADD,
+        s_b,
+        Some(EpollEvent {
+            events: EPOLLIN,
+            data: 0xBEEF,
+        }),
+    )
+    .unwrap();
+
+    // Close `m_closed` before snapshot so `s_closed` sees hang-up after restore.
+    vfs1.close(&thread1, &fds1, m_closed).unwrap();
+
+    // Capture, encode, decode, and verify old version 1 is rejected.
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    let encoded = snap.encode();
+    let mut v1_bytes = encoded.clone();
+    v1_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        VfsSnapshot::decode(&v1_bytes),
+        Err(VfsSnapshotError::Corrupt(_))
+    ));
+
+    let decoded = VfsSnapshot::decode(&encoded).unwrap();
+    assert_eq!(decoded, snap);
+
+    // Restore into a fresh VFS with `/dev` and `/dev/pts` mounted in `after_root`.
+    let q2 = QuiescenceDomain::new();
+    let tasks2 = Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap());
+    let vfs2 = Vfs::with_tasks(Arc::clone(&tasks2)).unwrap();
+    let mut thread2 = q2.register();
+    let restored = decoded
+        .restore_with_post_root(&vfs2, &thread2, |vfs, th| {
+            let rctx = vfs.create_root_fs_context(th, 0)?;
+            mount_dev_and_pts(vfs, th, rctx);
+            vfs.unpin_fs_context(th, rctx);
+            Ok(())
+        })
+        .unwrap();
+    let ctx2 = restored.fs_contexts[&1];
+    let fds2 = &restored.fd_tables[&1];
+    let spawned2 = tasks2
+        .spawn_init_process(&thread2, TaskHandleSet::default())
+        .unwrap();
+
+    // 1. Verify PTY indices and `/dev/pts/1` mode & ownership.
+    let PtyIoctlResult::U32(r_idx_a) = vfs2
+        .pty_ioctl(&thread2, fds2, m_a, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    let PtyIoctlResult::U32(r_idx_b) = vfs2
+        .pty_ioctl(&thread2, fds2, m_b, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    assert_eq!((r_idx_a, r_idx_b), (1, 2));
+    let st_a = vfs2.stat(&thread2, ctx2, pts_a_path.as_bytes()).unwrap();
+    assert_eq!(st_a.mode & S_ALLPERMS, 0o600);
+    assert_eq!((st_a.uid, st_a.gid), (1000, 5));
+
+    // 2. Verify winsize, session, fg_pgrp, controlling tty, and pending SIGWINCH event on PTY A.
+    let PtyIoctlResult::Winsize(ws2) = vfs2
+        .pty_ioctl(&thread2, fds2, s_a, PtyIoctl::TiocGWinsz)
+        .unwrap()
+    else {
+        panic!("expected TiocGWinsz");
+    };
+    assert_eq!(ws2, custom_ws);
+    assert_eq!(vfs2.pty_registry().session(pty_a_id), Some((42, 77)));
+    assert_eq!(vfs2.pty_registry().session_tty(42), Some(pty_a_id));
+    let PtyIoctlResult::I32(pgrp2) = vfs2
+        .pty_ioctl(&thread2, fds2, s_a, PtyIoctl::TiocGPgrp)
+        .unwrap()
+    else {
+        panic!("expected TiocGPgrp");
+    };
+    assert_eq!(pgrp2, 77);
+    assert_eq!(vfs2.controlling_tty(ctx2).unwrap(), Some(pty_a_id));
+    let drained_sigs = vfs2.pty_registry().get(pty_a_id).unwrap().take_signals();
+    assert!(
+        drained_sigs
+            .iter()
+            .any(|ev| ev.pty_index == idx_a && ev.pgrp == 77),
+        "expected restored pending SIGWINCH event, got {drained_sigs:?}"
+    );
+
+    // 3. Verify canonical completed line + partial line + `/dev/tty` + master output buffer.
+    let mut buf = [0u8; 64];
+    let n1 = vfs2.read(&thread2, fds2, s_a, &mut buf).unwrap();
+    assert_eq!(&buf[..n1], b"first\n");
+    // Partial line is not readable until newline arrives.
+    assert_eq!(vfs2.read(&thread2, fds2, s_a, &mut buf), Err(Errno::EAGAIN));
+    // Complete the partial line and read via `/dev/tty` fd!
+    vfs2.write(&thread2, fds2, m_a, b"ial\n").unwrap();
+    let n2 = vfs2.read(&thread2, fds2, dev_tty_fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"partial\n");
+    // Master buffer should contain the pre-snapshot echo + "OUT\r\n" + post-restore echo "ial\r\n".
+    let nm = vfs2.read(&thread2, fds2, m_a, &mut buf).unwrap();
+    assert_eq!(&buf[..nm], b"first\r\npartOUT\r\nial\r\n");
+
+    // 4. Verify PTY B raw termios, packet mode + pending TIOCPKT_FLUSHREAD, then data packet.
+    let PtyIoctlResult::Termios(t_b2) = vfs2
+        .pty_ioctl(&thread2, fds2, s_b, PtyIoctl::TcGets)
+        .unwrap()
+    else {
+        panic!("expected TcGets");
+    };
+    assert_eq!(t_b2, raw_t);
+    let PtyIoctlResult::U32(pkt2) = vfs2
+        .pty_ioctl(&thread2, fds2, m_b, PtyIoctl::TiocGPkt)
+        .unwrap()
+    else {
+        panic!("expected TiocGPkt");
+    };
+    assert_eq!(pkt2, 1);
+    // First master read returns pending status byte (TIOCPKT_FLUSHREAD).
+    let np1 = vfs2.read(&thread2, fds2, m_b, &mut buf).unwrap();
+    assert_eq!(&buf[..np1], &[TIOCPKT_FLUSHREAD]);
+    // Second master read returns TIOCPKT_DATA + "raw-out".
+    let np2 = vfs2.read(&thread2, fds2, m_b, &mut buf).unwrap();
+    assert_eq!(buf[0], TIOCPKT_DATA);
+    assert_eq!(&buf[1..np2], b"raw-out");
+
+    // 5. Verify epoll on PTY B slave fires after restore when master writes input.
+    let mut events = [EpollEvent::default(); 4];
+    assert_eq!(
+        vfs2.epoll_wait(
+            fds2,
+            ep_fd,
+            &mut events,
+            Some(Deadline::new(ClockId::Monotonic, 0)),
+            &spawned2.owner,
+            &mut thread2,
+        )
+        .unwrap(),
+        EpollWaitOutcome::TimedOut
+    );
+    vfs2.write(&thread2, fds2, m_b, b"xy").unwrap();
+    assert_eq!(
+        vfs2.epoll_wait(
+            fds2,
+            ep_fd,
+            &mut events,
+            Some(Deadline::new(ClockId::Monotonic, 0)),
+            &spawned2.owner,
+            &mut thread2,
+        )
+        .unwrap(),
+        EpollWaitOutcome::Ready(1)
+    );
+    assert_eq!(events[0].data, 0xBEEF);
+    assert!((events[0].events & EPOLLIN) != 0);
+    let nb = vfs2.read(&thread2, fds2, s_b, &mut buf).unwrap();
+    assert_eq!(&buf[..nb], b"xy");
+
+    // 6. Verify locked PTY stays locked.
+    assert_eq!(
+        vfs2.open(
+            &thread2,
+            ctx2,
+            fds2,
+            format!("/dev/pts/{idx_locked}").as_bytes(),
+            OpenFlags::RDWR,
+            0
+        ),
+        Err(Errno::EIO)
+    );
+
+    // 7. Verify PTY whose master was closed before snapshot stays hung up.
+    assert_eq!(vfs2.read(&thread2, fds2, s_closed, &mut buf), Ok(0));
+    let mut pfd = [PollFd {
+        fd: s_closed as i32,
+        events: PollEvents::IN.bits() as u16,
+        revents: 0,
+    }];
+    let _ = vfs2
+        .poll_fds(
+            fds2,
+            &mut pfd,
+            Some(Deadline::new(ClockId::Monotonic, 0)),
+            &spawned2.owner,
+            &mut thread2,
+        )
+        .unwrap();
+    assert!(
+        PollEvents(pfd[0].revents as u32).contains(PollEvents::HUP),
+        "expected POLLHUP on hung-up slave, got revents={:#x}",
+        pfd[0].revents
+    );
+
+    // 8. Verify index allocation after restore picks 0 first, then 5 (skipping restored 1, 2, 3, 4).
+    let new_m0 = vfs2
+        .open(
+            &thread2,
+            ctx2,
+            fds2,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let new_m5 = vfs2
+        .open(
+            &thread2,
+            ctx2,
+            fds2,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let PtyIoctlResult::U32(new_idx0) = vfs2
+        .pty_ioctl(&thread2, fds2, new_m0, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    let PtyIoctlResult::U32(new_idx5) = vfs2
+        .pty_ioctl(&thread2, fds2, new_m5, PtyIoctl::TiocGPtn)
+        .unwrap()
+    else {
+        panic!("expected TiocGPtn");
+    };
+    assert_eq!(new_idx0, 0);
+    assert_eq!(new_idx5, 5);
+
+    // Clean teardown and zero leaked PTYs.
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, ctx2);
+    assert_eq!(vfs2.pty_registry().active_count(), 0);
+
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    assert_eq!(vfs1.pty_registry().active_count(), 0);
+}
+
+#[test]
+fn m3_vfs_snapshot_pty_fail_closed_and_rollback() {
+    let (vfs1, thread1, ctx1) = new_vfs_with_root_tmpfs();
+    mount_dev_and_pts(&vfs1, &thread1, ctx1);
+    let fds_master = FdTable::with_default_limit();
+    let fds_slave = FdTable::with_default_limit();
+
+    let m = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds_master,
+            b"/dev/ptmx",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+    vfs1.pty_ioctl(&thread1, &fds_master, m, PtyIoctl::TiocSPtlck(false))
+        .unwrap();
+    let _s = vfs1
+        .open(
+            &thread1,
+            ctx1,
+            &fds_slave,
+            b"/dev/pts/0",
+            OpenFlags::RDWR | OpenFlags::NONBLOCK,
+            0,
+        )
+        .unwrap();
+
+    // Capturing only `fds_slave` omits the live master -> must fail closed.
+    assert!(matches!(
+        VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds_slave)]),
+        Err(VfsSnapshotError::UnsupportedFileKind {
+            kind: FileKind::PTY_MASTER,
+            ..
+        })
+    ));
+    // Capturing only `fds_master` omits the live slave -> must fail closed.
+    assert!(matches!(
+        VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds_master)]),
+        Err(VfsSnapshotError::UnsupportedFileKind {
+            kind: FileKind::PTY_SLAVE,
+            ..
+        })
+    ));
+
+    // Capturing both succeeds; verify rollback on a subsequent FsContext failure leaks 0 PTYs.
+    let mut snap = VfsSnapshot::capture(
+        &vfs1,
+        &thread1,
+        &[(1, ctx1)],
+        &[(1, &fds_master), (2, &fds_slave)],
+    )
+    .unwrap();
+    snap.fs_contexts[0].cwd_path = "/does_not_exist".to_owned();
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    assert!(snap.restore(&vfs2, &thread2).is_err());
+    assert_eq!(held_lock_count(), 0);
+    assert_eq!(vfs2.pty_registry().active_count(), 0);
+
+    vfs1.close_all_fds(&thread1, &fds_master);
+    vfs1.close_all_fds(&thread1, &fds_slave);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    assert_eq!(vfs1.pty_registry().active_count(), 0);
 }

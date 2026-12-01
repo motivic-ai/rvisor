@@ -1310,6 +1310,16 @@ impl RunningSandbox {
             }
             None => None,
         };
+        if restored
+            .manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
         let console_fds = match restored
             .manifest
             .fs_roots
@@ -1389,11 +1399,13 @@ impl RunningSandbox {
             }
             (fs, extra_tasks)
         } else {
+            let mut legacy_fs_cfg = fs_cfg;
+            legacy_fs_cfg.tty = None;
             let fs = match SandboxFs::build(
                 &setup_thread,
                 &tasks,
                 Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-                fs_cfg,
+                legacy_fs_cfg,
             ) {
                 Ok(fs) => fs,
                 Err(err) => {
@@ -1897,6 +1909,11 @@ impl RunningSandbox {
 
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its
     /// foreground process group gets `SIGWINCH`. Does nothing without a terminal.
+    /// Whether this sandbox has a warden-managed console terminal (`--tty`).
+    pub fn has_tty(&self) -> bool {
+        self.tty.is_some()
+    }
+
     pub fn resize_tty(&self, size: TtySize) {
         if let Some(tty) = &self.tty {
             tty.resize(size);

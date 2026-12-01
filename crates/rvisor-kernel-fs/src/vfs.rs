@@ -3052,6 +3052,79 @@ impl Vfs {
         }
     }
 
+    /// Re-attach a master descriptor to an already-restored live PTY (used by
+    /// the warden to rebuild `TtyConsole` over a restored console PTY without
+    /// allocating a new PTY).
+    pub fn open_restored_pty_master(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        pty_id: u64,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
+        let (pty_idx, master_open) = self.ptys.pty_console_state(pty_id).ok_or(Errno::ENOENT)?;
+        if !master_open {
+            return Err(Errno::EIO);
+        }
+        let cloexec = flags.contains(OpenFlags::CLOEXEC);
+        let status_flags = OpenFlags::from_bits(flags.status_bits() & !OpenFlags::PATH.bits());
+        let pinned_ptmx = self.try_pin_ptmx(thread);
+        let (mount, dentry, inode) = match pinned_ptmx {
+            Some(ref p) => (p.mount, p.dentry, p.inode),
+            None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+        };
+        let spec = FileDescSpec {
+            kind: FileKind::PTY_MASTER,
+            flags: status_flags,
+            mount,
+            dentry,
+            inode,
+            backend_id: pty_id,
+            backend_aux: pty_idx as u64,
+        };
+        let file_h = match self.files.alloc(thread, spec) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(p) = pinned_ptmx {
+                    self.unpin_path(thread, p);
+                }
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd_from(0, file_h, cloexec) {
+            Ok(new_fd) => Ok(new_fd),
+            Err(e) => {
+                self.unpin_file(thread, PinnedFile(file_h));
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn try_pin_ptmx(&self, thread: &RegisteredThread) -> Option<PinnedPath> {
+        if !self.mounts().root_mount().is_valid() {
+            return None;
+        }
+        let ctx = self.create_root_fs_context(thread, 0).ok()?;
+        let p = self
+            .lookup_path(thread, ctx, b"/dev/ptmx", LookupFlags::FOLLOW_LAST_SYMLINK)
+            .ok();
+        self.unpin_fs_context(thread, ctx);
+        let p = p?;
+        let matches = self
+            .mounts()
+            .get_fs_for_thread(thread, p.mount)
+            .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+            .is_some_and(|m| {
+                m.file_kind == FileKind::CHAR_DEV.raw() && m.backend_id == CHAR_DEV_PTMX
+            });
+        if matches {
+            Some(p)
+        } else {
+            self.unpin_path(thread, p);
+            None
+        }
+    }
+
     /// Task-aware blocking read across all file kinds (blocks in `WaitKind::Interruptible`
     /// for pipes, PTYs, and eventfds when `O_NONBLOCK` is not set; falls back to `FileOps::read`
     /// for immediately-ready file kinds).
