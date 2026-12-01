@@ -56,6 +56,7 @@ pub(super) const KVM_CAP_EXT_CPUID: c_long = 7;
 pub(super) const KVM_CAP_ADJUST_CLOCK: c_long = 39;
 pub(super) const KVM_CAP_XSAVE: c_long = 55;
 pub(super) const KVM_CAP_XCRS: c_long = 56;
+pub(super) const KVM_CAP_TSC_DEADLINE_TIMER: c_long = 72;
 pub(super) const KVM_CAP_SYNC_REGS: c_long = 74;
 pub(super) const KVM_CAP_XSAVE2: c_long = 208;
 

@@ -13,11 +13,12 @@ use super::machine_state::{
     decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save,
 };
 use super::uapi::{
-    KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS, KVM_PIT_SPEAKER_DUMMY,
-    KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS, KVM_SET_TSS_ADDR, KvmPitConfig,
-    KvmRegs, KvmSregs,
+    KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
+    KVM_PIT_SPEAKER_DUMMY, KVM_SET_IDENTITY_MAP_ADDR, KVM_SET_REGS, KVM_SET_SREGS,
+    KVM_SET_TSS_ADDR, KvmPitConfig, KvmRegs, KvmSregs,
 };
 
+const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
@@ -129,6 +130,12 @@ impl MachineArch for X86_64 {
         let mmap_size = kvm.vcpu_mmap_size()?;
         let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
         let save_msrs = query_save_msrs(kvm.as_raw_fd())?;
+        // KVM_GET_SUPPORTED_CPUID leaves this bit out because it depends on the in-kernel LAPIC.
+        let tsc_deadline = if kvm.check_extension(KVM_CAP_TSC_DEADLINE_TIMER) > 0 {
+            CPUID_1_ECX_TSC_DEADLINE
+        } else {
+            0
+        };
 
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
@@ -142,6 +149,7 @@ impl MachineArch for X86_64 {
                 match entry.function {
                     0x0000_0001 => {
                         entry.ebx = (entry.ebx & 0x00ff_ffff) | ((i & 0xff) << 24);
+                        entry.ecx |= tsc_deadline;
                     }
                     0x0000_000b | 0x0000_001f => {
                         entry.edx = i;

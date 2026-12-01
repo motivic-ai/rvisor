@@ -517,6 +517,10 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
 
     let (xsave_size, _) = vm_xsave_size(&m.vm)?;
     let decoded = decode_state(state, &m.config, xsave_size)?;
+    let saved_here = |&(index, _): &(u32, u64)| m.irqchip.save_msrs.contains(&index);
+    if !decoded.vcpus.iter().all(|v| v.msrs.iter().all(saved_here)) {
+        return Err(PlatformError::InvalidArgument);
+    }
 
     let vm_fd = m.vm.as_raw_fd();
     for chip in &decoded.irqchips {
@@ -559,6 +563,15 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
         kvm_ioctl(vcpu_fd, KVM_SET_XSAVE, vcpu_state.xsave.as_ptr() as c_long)
             .map_err(errno_to_platform_error)?;
 
+        // Before the MSRs: KVM drops IA32_TSC_DEADLINE unless the LAPIC timer
+        // is already in TSC-deadline mode.
+        kvm_ioctl(
+            vcpu_fd,
+            KVM_SET_LAPIC,
+            (&raw const vcpu_state.lapic) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+
         if !vcpu_state.msrs.is_empty() {
             let count = vcpu_state.msrs.len();
             let mut buf = vec![0u64; 1 + count * 2];
@@ -569,22 +582,10 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
             }
             let written = kvm_ioctl(vcpu_fd, KVM_SET_MSRS, buf.as_ptr() as c_long)
                 .map_err(errno_to_platform_error)?;
-            let written = usize::try_from(written).unwrap_or(0);
-            if written < count {
-                let failed_msr = vcpu_state.msrs[written].0;
-                eprintln!(
-                    "kvm x86_64: KVM_SET_MSRS short write ({written}/{count}), failed at MSR {failed_msr:#x}"
-                );
+            if usize::try_from(written).ok() != Some(count) {
                 return Err(PlatformError::Backend(EIO));
             }
         }
-
-        kvm_ioctl(
-            vcpu_fd,
-            KVM_SET_LAPIC,
-            (&raw const vcpu_state.lapic) as c_long,
-        )
-        .map_err(errno_to_platform_error)?;
 
         kvm_ioctl(
             vcpu_fd,

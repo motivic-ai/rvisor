@@ -1925,6 +1925,96 @@ fn machine_x86_64_save_restore_keeps_a_pending_timer_interrupt_source() {
     });
 }
 
+fn saved_msr(blob: &[u8], index: u32) -> Option<u64> {
+    let msrs = split_state_sections(blob)[14].1;
+    let count = u32::from_le_bytes(msrs[0..4].try_into().unwrap()) as usize;
+    (0..count).find_map(|i| {
+        let entry = &msrs[4 + i * 12..16 + i * 12];
+        (u32::from_le_bytes(entry[0..4].try_into().unwrap()) == index)
+            .then(|| u64::from_le_bytes(entry[4..12].try_into().unwrap()))
+    })
+}
+
+#[test]
+fn machine_x86_64_save_restore_keeps_an_armed_tsc_deadline_timer() {
+    const IA32_TSC_DEADLINE: u32 = 0x6e0;
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 2 * PAGE);
+        // Switch the LAPIC to x2APIC, enable it, put its timer in TSC-deadline
+        // mode and arm it 2^40 ticks ahead, far beyond the life of this test.
+        let code: &[u8] = &[
+            0x66, 0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, 0x1b (IA32_APICBASE)
+            0x0f, 0x32, // rdmsr
+            0x66, 0x0d, 0x00, 0x04, 0x00, 0x00, // or eax, 0x400 (x2APIC enable)
+            0x0f, 0x30, // wrmsr
+            0x66, 0xb9, 0x0f, 0x08, 0x00, 0x00, // mov ecx, 0x80f (spurious vector)
+            0x66, 0xb8, 0xff, 0x01, 0x00, 0x00, // mov eax, 0x1ff (software enable)
+            0x66, 0x31, 0xd2, // xor edx, edx
+            0x0f, 0x30, // wrmsr
+            0x66, 0xb9, 0x32, 0x08, 0x00, 0x00, // mov ecx, 0x832 (LVT timer)
+            0x66, 0xb8, 0xef, 0x00, 0x04,
+            0x00, // mov eax, 0x400ef (TSC-deadline, vector 0xef)
+            0x66, 0x31, 0xd2, // xor edx, edx
+            0x0f, 0x30, // wrmsr
+            0x0f, 0x31, // rdtsc
+            0x66, 0x81, 0xc2, 0x00, 0x01, 0x00, 0x00, // add edx, 0x100
+            0x66, 0xb9, 0xe0, 0x06, 0x00, 0x00, // mov ecx, 0x6e0 (IA32_TSC_DEADLINE)
+            0x0f, 0x30, // wrmsr
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        ram.write(0x1000, code).expect("ram.write");
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+            },
+        )
+        .expect("set_boot_state");
+
+        note("run until the timer is armed".into());
+        assert!(matches!(
+            machine.vcpus[0].run().expect("run"),
+            VmExit::Pio {
+                port: 0x80,
+                write: true,
+                ..
+            }
+        ));
+
+        note("settle and save".into());
+        assert_eq!(machine.vcpus[0].settle(), Ok(None));
+        let mut cfg_bytes = Vec::new();
+        X86_64::encode_config(&machine.config.0, &machine.config.1, &mut cfg_bytes);
+        let mut state = Vec::new();
+        X86_64::save(&machine, &mut state).expect("save");
+        let ram_bytes = copy_ram_bytes(&ram);
+        let deadline = saved_msr(&state, IA32_TSC_DEADLINE).expect("IA32_TSC_DEADLINE is saved");
+        assert_ne!(deadline, 0, "the guest could not arm a TSC-deadline timer");
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+
+        note("restore and save again".into());
+        let (host2, region2, ram2, machine2) =
+            build_from_encoded_config(&kvm, &cfg_bytes, &ram_bytes);
+        X86_64::restore(&machine2, &state).expect("restore");
+        let mut state2 = Vec::new();
+        X86_64::save(&machine2, &mut state2).expect("save restored");
+        assert_eq!(saved_msr(&state2, IA32_TSC_DEADLINE), Some(deadline));
+
+        drop(machine2);
+        drop(ram2);
+        host2.release_region(region2.id).expect("release_region");
+    });
+}
+
 #[test]
 fn machine_x86_64_restore_refuses_a_machine_that_has_run() {
     let Some(kvm) = try_kvm() else {
@@ -2137,6 +2227,17 @@ fn machine_x86_64_restore_refuses_malformed_state() {
                 "oversized length at section {boundary} should fail"
             );
         }
+
+        note("check an MSR this machine does not save".into());
+        let (msr_section, msr_payload) = sections[14];
+        assert!(msr_payload.len() >= 16, "no MSR is saved on this host");
+        let mut foreign_msr = state.clone();
+        // IA32_FEATURE_CONTROL, which a guest cannot write once locked.
+        foreign_msr[msr_section + 8..msr_section + 12].copy_from_slice(&0x3au32.to_le_bytes());
+        assert_eq!(
+            X86_64::restore(&dest, &foreign_msr),
+            Err(PlatformError::InvalidArgument)
+        );
 
         note("check trailing bytes".into());
         let mut trailing = state.clone();
