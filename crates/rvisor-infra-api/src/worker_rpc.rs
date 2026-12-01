@@ -197,11 +197,42 @@ fn sign(msg: &mut WorkerMessage, key: Option<&hmac::Key>) {
     }
 }
 
+/// Exec is non-idempotent. Never replay it after a disconnect.
+pub(crate) fn exec_on_worker(
+    addr: &str,
+    req: rvisor_protocol::WorkerExecRequest,
+    connect_timeout: Duration,
+    completion_timeout: Option<Duration>,
+    key: Option<&hmac::Key>,
+) -> Result<rvisor_protocol::WardenExecResult, WorkerRpcError> {
+    let job_id = req.job_id;
+    let (_, response) = call_with_read_timeout(
+        addr,
+        WorkerMessage::ExecRequest(req),
+        connect_timeout,
+        completion_timeout,
+        key,
+    )?;
+    match response {
+        WorkerMessage::ExecResponse(r) if r.job_id == job_id => Ok(r.result),
+        _ => Err(WorkerRpcError::Protocol("unexpected exec response".into())),
+    }
+}
+
 /// One request and its correlated reply on a fresh connection, which is returned too.
 fn call(
     listen_addr: &str,
+    msg: WorkerMessage,
+    timeout: Duration,
+    key: Option<&hmac::Key>,
+) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
+    call_with_read_timeout(listen_addr, msg, timeout, Some(timeout), key)
+}
+fn call_with_read_timeout(
+    listen_addr: &str,
     mut msg: WorkerMessage,
     timeout: Duration,
+    read_timeout: Option<Duration>,
     key: Option<&hmac::Key>,
 ) -> Result<(TcpStream, WorkerMessage), WorkerRpcError> {
     sign(&mut msg, key);
@@ -210,10 +241,11 @@ fn call(
 
     let mut stream = connect_with_timeout(listen_addr, timeout)?;
     let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(timeout))?;
+    stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(Some(timeout))?;
 
     let version = match msg {
+        WorkerMessage::ExecRequest(_) => rvisor_protocol::EXEC_PROTOCOL_VERSION,
         WorkerMessage::ConsoleAttachRequest(_) | WorkerMessage::ConsoleReadRequest(_) => {
             CONSOLE_PROTOCOL_VERSION
         }

@@ -365,6 +365,9 @@ pub(crate) fn dispatch_request(req: &HttpRequest, state: &ApiState) -> HttpRespo
                             "use POST",
                         );
                     }
+                    if action == "exec" {
+                        return crate::exec::handle(id_str, req, auth, state, wants_json);
+                    }
                     HttpResponse::error(
                         wants_json,
                         501,
@@ -1913,7 +1916,11 @@ pub(crate) const fn snapshot_mode_str(mode: SnapshotMode) -> &'static str {
     }
 }
 
-fn snapshot_error_response(job_id: JobId, err: SnapshotOpError, wants_json: bool) -> HttpResponse {
+pub(crate) fn snapshot_error_response(
+    job_id: JobId,
+    err: SnapshotOpError,
+    wants_json: bool,
+) -> HttpResponse {
     let id = format_job_id(job_id);
     match err {
         SnapshotOpError::NotFound => HttpResponse::error(

@@ -80,11 +80,11 @@ pub(crate) struct ConsoleUpgrade {
     _slot: AttachSlot,
 }
 
-struct Target {
-    listen_addr: String,
-    leader_term: LeaderTerm,
-    lease_term: LeaseTerm,
-    epoch: PlacementEpoch,
+pub(crate) struct Target {
+    pub(crate) listen_addr: String,
+    pub(crate) leader_term: LeaderTerm,
+    pub(crate) lease_term: LeaseTerm,
+    pub(crate) epoch: PlacementEpoch,
 }
 
 fn error(
@@ -133,11 +133,12 @@ fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
 
 /// Find the worker that holds `job_id`'s console, after the same ownership check as
 /// `GET /v1/sandboxes/<id>`.
-fn locate(
+pub(crate) fn locate(
     job_id: JobId,
     auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
+    require_running: bool,
 ) -> Result<Target, HttpResponse> {
     let status = state
         .backend
@@ -151,7 +152,42 @@ fn locate(
     {
         return Err(not_found(job_id, wants_json));
     }
-    let placement = match status.placement {
+    let placement = if require_running {
+        if status.exit.is_some() {
+            return Err(error(
+                wants_json,
+                409,
+                "Conflict",
+                "sandbox_exited",
+                "sandbox has exited",
+            ));
+        }
+        if status.ready {
+            status.placement
+        } else {
+            let ready = state
+                .backend
+                .wait_ready(job_id, state.default_wait_timeout_ms, &state.stop)
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?;
+            if !ready.ready {
+                return Err(error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "sandbox_not_ready",
+                    if ready.failed_message.is_empty() {
+                        "sandbox did not become ready"
+                    } else {
+                        &ready.failed_message
+                    },
+                ));
+            }
+            ready.placement
+        }
+    } else {
+        status.placement
+    };
+    let placement = match placement {
         Some(p) => p,
         None => match status.exit {
             Some(exit) => match placement_from_exit(exit) {
@@ -279,7 +315,7 @@ pub(crate) fn handle_output(
         Ok(o) => o,
         Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_request", &msg),
     };
-    let target = match locate(job_id, auth, state, wants_json) {
+    let target = match locate(job_id, auth, state, wants_json, false) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -351,7 +387,7 @@ pub(crate) fn handle_attach(
             );
         }
     };
-    let target = match locate(job_id, auth, state, wants_json) {
+    let target = match locate(job_id, auth, state, wants_json, false) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
