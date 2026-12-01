@@ -13,7 +13,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rvisor_infra_log::JobState;
 use rvisor_protocol::{
@@ -22,6 +24,10 @@ use rvisor_protocol::{
     RequestId, TenantId, TerminateStatus,
 };
 
+use crate::function_store::{
+    FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
+    MAX_FUNCTION_CAS_RETRIES, MemoryFunctionBacking, function_store_key, parse_function_store_key,
+};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
@@ -221,9 +227,19 @@ pub struct FunctionPoolUpdate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FunctionPoolError {
     InvalidInput(String),
-    AlreadyExists { tenant_id: TenantId, name: String },
-    RevisionConflict { expected: u64, actual: Option<u64> },
+    AlreadyExists {
+        tenant_id: TenantId,
+        name: String,
+    },
+    RevisionConflict {
+        expected: u64,
+        actual: Option<u64>,
+    },
     NotFound,
+    /// The backing store could not be reached.
+    Unavailable(String),
+    /// Compare-and-set retries were exhausted under concurrent writes.
+    Conflict(String),
 }
 
 impl fmt::Display for FunctionPoolError {
@@ -247,6 +263,8 @@ impl fmt::Display for FunctionPoolError {
                 ),
             },
             Self::NotFound => f.write_str("function pool not found"),
+            Self::Unavailable(msg) => write!(f, "function store unavailable: {msg}"),
+            Self::Conflict(msg) => write!(f, "function store write conflict: {msg}"),
         }
     }
 }
@@ -254,53 +272,77 @@ impl fmt::Display for FunctionPoolError {
 impl std::error::Error for FunctionPoolError {}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct TrackedReplica {
-    job_id: JobId,
-    stopping: bool,
+pub(crate) struct TrackedReplica {
+    pub(crate) job_id: JobId,
+    pub(crate) stopping: bool,
 }
 
 const REPLICA_REQ_ID_DOMAIN: &[u8] = b"rvisor-fn-replica-slot-v1\0";
 /// Extra iterations per spawn call for skipping exited-dedup or expired slots.
 const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
-#[derive(Clone, Debug)]
-struct StoredRevision {
-    meta: FunctionRevision,
-    replicas: Vec<TrackedReplica>,
-    desired_replicas: u32,
-    last_sample: Option<QueueSample>,
-    next_replica_slot: u64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredRevision {
+    pub(crate) meta: FunctionRevision,
+    pub(crate) replicas: Vec<TrackedReplica>,
+    pub(crate) desired_replicas: u32,
+    pub(crate) next_replica_slot: u64,
 }
 
 impl StoredRevision {
-    fn new(meta: FunctionRevision) -> Self {
+    pub(crate) fn new(meta: FunctionRevision) -> Self {
         Self {
             meta,
             replicas: Vec::new(),
             desired_replicas: 0,
-            last_sample: None,
             next_replica_slot: 0,
         }
     }
 }
 
-#[derive(Clone, Debug)]
-struct FunctionPoolEntry {
-    generation: u64,
-    current: FunctionPoolRecord,
-    highest_revision: u64,
-    revisions: BTreeMap<u64, StoredRevision>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FunctionPoolEntry {
+    pub(crate) generation: u64,
+    pub(crate) slot_seed: RequestId,
+    pub(crate) current: FunctionPoolRecord,
+    pub(crate) highest_revision: u64,
+    pub(crate) revisions: BTreeMap<u64, StoredRevision>,
 }
 
 type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
 
+struct FunctionCache {
+    entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
+    write_epoch: u64,
+    key_epochs: BTreeMap<(TenantId, String), u64>,
+    last_sync_ok: Instant,
+    degraded: bool,
+}
+
+impl FunctionCache {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            write_epoch: 0,
+            key_epochs: BTreeMap::new(),
+            last_sync_ok: Instant::now(),
+            degraded: false,
+        }
+    }
+}
+
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
 pub struct FunctionPoolStore {
-    records: RwLock<BTreeMap<(TenantId, String), FunctionPoolEntry>>,
+    backing: Arc<dyn FunctionStoreBacking>,
+    cache: Arc<RwLock<FunctionCache>>,
+    last_samples: RwLock<BTreeMap<(TenantId, String, u64), QueueSample>>,
     op_locks: Mutex<FunctionOpLockMap>,
+    #[cfg(test)]
     slot_seed: RequestId,
     next_pool_gen: AtomicU64,
+    poll_stop: Arc<(Mutex<bool>, Condvar)>,
+    poll_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for FunctionPoolStore {
@@ -309,24 +351,435 @@ impl Default for FunctionPoolStore {
     }
 }
 
+impl Drop for FunctionPoolStore {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl fmt::Debug for FunctionPoolStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.records.read().map(|g| g.len()).unwrap_or(0);
+        let count = self.cache.read().map(|g| g.entries.len()).unwrap_or(0);
         f.debug_struct("FunctionPoolStore")
             .field("pools", &count)
             .finish()
     }
 }
 
+fn sync_cache_from_backing(
+    backing: &dyn FunctionStoreBacking,
+    cache: &RwLock<FunctionCache>,
+) -> bool {
+    let start_epoch = cache.read().unwrap_or_else(|e| e.into_inner()).write_epoch;
+    match backing.load_all() {
+        Ok(items) => {
+            let mut loaded = BTreeMap::new();
+            for (raw_key, entry) in items {
+                if let Some((tid, name)) = parse_function_store_key(&raw_key) {
+                    loaded.insert((tid, name), entry);
+                }
+            }
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            let newer_keys: Vec<(TenantId, String)> = guard
+                .key_epochs
+                .iter()
+                .filter(|&(_, &epoch)| epoch > start_epoch)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in newer_keys {
+                match guard.entries.get(&k).cloned() {
+                    Some(local_entry) => {
+                        loaded.insert(k, local_entry);
+                    }
+                    None => {
+                        loaded.remove(&k);
+                    }
+                }
+            }
+            guard.entries = loaded;
+            guard.key_epochs.retain(|_, epoch| *epoch > start_epoch);
+            guard.last_sync_ok = Instant::now();
+            guard.degraded = false;
+            true
+        }
+        Err(_) => {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.degraded = true;
+            false
+        }
+    }
+}
+
+fn compute_replica_request_id(
+    slot_seed: RequestId,
+    pool_gen: u64,
+    tenant_id: TenantId,
+    name: &str,
+    revision: u64,
+    slot: u64,
+) -> RequestId {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(REPLICA_REQ_ID_DOMAIN);
+    ctx.update(&slot_seed);
+    ctx.update(&pool_gen.to_le_bytes());
+    ctx.update(&tenant_id.to_le_bytes());
+    ctx.update(&(name.len() as u64).to_le_bytes());
+    ctx.update(name.as_bytes());
+    ctx.update(&revision.to_le_bytes());
+    ctx.update(&slot.to_le_bytes());
+    let digest = ctx.finish();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
+}
+
+fn apply_update_to_entry(
+    entry: &FunctionPoolEntry,
+    patch: &FunctionPoolUpdate,
+) -> Result<FunctionPoolEntry, FunctionPoolError> {
+    let existing = &entry.current;
+    let mut candidate = existing.clone();
+    if let Some(ref image) = patch.image {
+        candidate.image = image.clone();
+        normalize_optional_string(&mut candidate.image);
+    }
+    if let Some(ref spec_digest) = patch.spec_digest {
+        candidate.spec_digest = spec_digest.clone();
+        normalize_optional_string(&mut candidate.spec_digest);
+    }
+    if let Some(v) = patch.queue_object_id {
+        candidate.queue_object_id = v;
+    }
+    if let Some(v) = patch.shape_class {
+        candidate.shape_class = v;
+    }
+    if let Some(v) = patch.cpu_millis {
+        candidate.cpu_millis = v;
+    }
+    if let Some(v) = patch.memory_mib {
+        candidate.memory_mib = v;
+    }
+    if let Some(v) = patch.tier {
+        candidate.tier = v;
+    }
+    if let Some(v) = patch.target_concurrency {
+        candidate.target_concurrency = v;
+        if patch.max_concurrency.is_none() {
+            candidate.max_concurrency = candidate.max_concurrency.max(v);
+        }
+    }
+    if let Some(v) = patch.max_concurrency {
+        candidate.max_concurrency = v;
+    }
+    if let Some(v) = patch.min_replicas {
+        candidate.min_replicas = v;
+    }
+    if let Some(v) = patch.max_replicas {
+        candidate.max_replicas = v;
+    }
+    if let Some(v) = patch.buffer_replicas {
+        candidate.buffer_replicas = v;
+    }
+    if let Some(v) = patch.scaleup_window_ms {
+        candidate.scaleup_window_ms = v;
+    }
+    if let Some(v) = patch.scaledown_window_ms {
+        candidate.scaledown_window_ms = v;
+    }
+    if let Some(v) = patch.stale_after_ms {
+        candidate.stale_after_ms = v;
+    }
+    if let Some(v) = patch.queue_age_target_ms {
+        candidate.queue_age_target_ms = v;
+    }
+
+    candidate.validate()?;
+
+    let creates_revision = candidate.image != existing.image
+        || candidate.spec_digest != existing.spec_digest
+        || candidate.queue_object_id != existing.queue_object_id;
+
+    let next_revision = entry
+        .highest_revision
+        .checked_add(1)
+        .ok_or_else(|| FunctionPoolError::InvalidInput("revision counter overflow".to_owned()))?;
+
+    if let Some(expected) = patch.expected_revision
+        && (!creates_revision || next_revision != expected)
+    {
+        return Err(FunctionPoolError::RevisionConflict {
+            expected,
+            actual: creates_revision.then_some(next_revision),
+        });
+    }
+
+    let mut updated = entry.clone();
+    if creates_revision {
+        if let Some(conflict) = updated
+            .revisions
+            .values()
+            .find(|rev| rev.meta.queue_object_id == candidate.queue_object_id)
+        {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "a new revision needs its own queue: `queue_object_id` {} is already used by revision {}",
+                candidate.queue_object_id, conflict.meta.revision
+            )));
+        }
+        if updated.revisions.len() >= MAX_FUNCTION_REVISIONS {
+            return Err(FunctionPoolError::InvalidInput(format!(
+                "function pool already has {MAX_FUNCTION_REVISIONS} retained revisions; retire a revision first"
+            )));
+        }
+        let now = now_unix_ms().max(existing.updated_at_unix_ms);
+        candidate.revision = next_revision;
+        candidate.updated_at_unix_ms = now;
+        updated.highest_revision = next_revision;
+        updated.revisions.insert(
+            next_revision,
+            StoredRevision::new(FunctionRevision {
+                revision: next_revision,
+                image: candidate.image.clone(),
+                spec_digest: candidate.spec_digest.clone(),
+                queue_object_id: candidate.queue_object_id,
+                created_at_unix_ms: now,
+            }),
+        );
+        updated.current = candidate;
+    } else {
+        candidate.updated_at_unix_ms = now_unix_ms().max(existing.updated_at_unix_ms);
+        updated.current = candidate;
+    }
+
+    Ok(updated)
+}
+
+fn apply_rollback_to_entry(
+    entry: &FunctionPoolEntry,
+    revision: u64,
+) -> Result<FunctionPoolEntry, FunctionPoolError> {
+    if revision == 0 {
+        return Err(FunctionPoolError::InvalidInput(
+            "`revision` must be >= 1".to_owned(),
+        ));
+    }
+    if entry.current.revision == revision {
+        return Ok(entry.clone());
+    }
+    let mut updated = entry.clone();
+    let Some(target_rev) = updated.revisions.get_mut(&revision) else {
+        return Err(FunctionPoolError::NotFound);
+    };
+    let target = target_rev.meta.clone();
+    if target_rev.desired_replicas < updated.current.min_replicas {
+        target_rev.desired_replicas = updated.current.min_replicas;
+    }
+    updated.current.revision = target.revision;
+    updated.current.image = target.image;
+    updated.current.spec_digest = target.spec_digest;
+    updated.current.queue_object_id = target.queue_object_id;
+    updated.current.updated_at_unix_ms = now_unix_ms().max(updated.current.updated_at_unix_ms);
+    Ok(updated)
+}
+
+fn apply_retire_to_entry(
+    entry: &FunctionPoolEntry,
+    revision: u64,
+) -> Result<FunctionPoolEntry, FunctionPoolError> {
+    if revision == 0 {
+        return Err(FunctionPoolError::InvalidInput(
+            "`revision` must be >= 1".to_owned(),
+        ));
+    }
+    if entry.current.revision == revision {
+        return Err(FunctionPoolError::InvalidInput(format!(
+            "cannot retire current revision {revision}"
+        )));
+    }
+    let mut updated = entry.clone();
+    if updated.revisions.remove(&revision).is_none() {
+        return Err(FunctionPoolError::NotFound);
+    }
+    Ok(updated)
+}
+
 impl FunctionPoolStore {
-    /// Create an empty function pool store.
+    /// Create an empty in-memory function pool store.
     pub fn new() -> Self {
+        Self::with_backing(Arc::new(MemoryFunctionBacking::new()), None)
+    }
+
+    /// Construct a store backed by `backing`, optionally polling `load_all` on `poll_interval`.
+    pub(crate) fn with_backing(
+        backing: Arc<dyn FunctionStoreBacking>,
+        poll_interval: Option<Duration>,
+    ) -> Self {
+        let cache = Arc::new(RwLock::new(FunctionCache::new()));
+        let _ = sync_cache_from_backing(backing.as_ref(), &cache);
+
+        let poll_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let poll_thread = poll_interval.and_then(|interval| {
+            let backing = Arc::clone(&backing);
+            let cache = Arc::clone(&cache);
+            let stop = Arc::clone(&poll_stop);
+            thread::Builder::new()
+                .name("rvisor-fn-store-poll".to_owned())
+                .spawn(move || {
+                    let (lock, cvar) = &*stop;
+                    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stopped {
+                        let (next, _) = cvar
+                            .wait_timeout(stopped, interval)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = next;
+                        if *stopped {
+                            break;
+                        }
+                        drop(stopped);
+                        let _ = sync_cache_from_backing(backing.as_ref(), &cache);
+                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                })
+                .ok()
+        });
+
         Self {
-            records: RwLock::new(BTreeMap::new()),
+            backing,
+            cache,
+            last_samples: RwLock::new(BTreeMap::new()),
             op_locks: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
             slot_seed: generate_request_id(),
             next_pool_gen: AtomicU64::new(1),
+            poll_stop,
+            poll_thread: Mutex::new(poll_thread),
         }
+    }
+
+    /// Stop the background cache poll thread, if one was started.
+    pub(crate) fn shutdown(&self) {
+        let (lock, cvar) = &*self.poll_stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *stopped {
+                return;
+            }
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self
+            .poll_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Refresh the in-process cache from the backing immediately.
+    #[cfg(test)]
+    pub(crate) fn poll_now(&self) -> bool {
+        sync_cache_from_backing(self.backing.as_ref(), &self.cache)
+    }
+
+    /// Cache age in milliseconds when the backing store is unreachable/degraded, else `None`.
+    #[cfg(test)]
+    pub(crate) fn stale_cache_age_ms(&self) -> Option<u64> {
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .degraded
+            .then(|| guard.last_sync_ok.elapsed().as_millis() as u64)
+    }
+
+    fn cache_apply_opt(&self, tenant_id: TenantId, name: &str, entry: Option<&FunctionPoolEntry>) {
+        let key = (tenant_id, name.to_owned());
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.write_epoch = guard.write_epoch.saturating_add(1);
+        let epoch = guard.write_epoch;
+        guard.key_epochs.insert(key.clone(), epoch);
+        match entry {
+            Some(e) => {
+                guard.entries.insert(key, e.clone());
+            }
+            None => {
+                guard.entries.remove(&key);
+            }
+        }
+    }
+
+    fn mark_degraded(&self) {
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.degraded = true;
+    }
+
+    fn load_entry_fresh(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<Option<FunctionPoolEntry>, FunctionPoolError> {
+        let raw_key = function_store_key(tenant_id, name);
+        match self.backing.get(&raw_key) {
+            Ok(opt) => {
+                self.cache_apply_opt(tenant_id, name, opt.as_ref());
+                Ok(opt)
+            }
+            Err(FunctionBackingError::Unavailable(msg)) => {
+                self.mark_degraded();
+                Err(FunctionPoolError::Unavailable(msg))
+            }
+            Err(FunctionBackingError::CasMismatch { .. }) => Err(FunctionPoolError::Unavailable(
+                "unexpected compare-and-set mismatch on read".to_owned(),
+            )),
+        }
+    }
+
+    fn cas_entry(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        expected: Option<&FunctionPoolEntry>,
+        new_value: Option<&FunctionPoolEntry>,
+    ) -> Result<(), FunctionBackingError> {
+        let raw_key = function_store_key(tenant_id, name);
+        match self.backing.cas(&raw_key, expected, new_value) {
+            Ok(()) => {
+                self.cache_apply_opt(tenant_id, name, new_value);
+                Ok(())
+            }
+            Err(FunctionBackingError::CasMismatch { current }) => {
+                self.cache_apply_opt(tenant_id, name, current.as_deref());
+                Err(FunctionBackingError::CasMismatch { current })
+            }
+            Err(FunctionBackingError::Unavailable(msg)) => {
+                self.mark_degraded();
+                Err(FunctionBackingError::Unavailable(msg))
+            }
+        }
+    }
+
+    fn get_last_sample(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Option<QueueSample> {
+        let guard = self.last_samples.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&(tenant_id, name.to_owned(), revision)).copied()
+    }
+
+    fn set_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64, sample: QueueSample) {
+        let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert((tenant_id, name.to_owned(), revision), sample);
+    }
+
+    fn remove_last_sample(&self, tenant_id: TenantId, name: &str, revision: u64) {
+        let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&(tenant_id, name.to_owned(), revision));
+    }
+
+    fn remove_all_last_samples(&self, tenant_id: TenantId, name: &str) {
+        let mut guard = self.last_samples.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(tid, n, _), _| !(*tid == tenant_id && n == name));
     }
 
     /// Validate and insert a new function pool record for `(record.tenant_id, record.name)`.
@@ -354,14 +807,6 @@ impl FunctionPoolStore {
             record.updated_at_unix_ms = record.created_at_unix_ms;
         }
 
-        let key = (record.tenant_id, record.name.clone());
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(&key) {
-            return Err(FunctionPoolError::AlreadyExists {
-                tenant_id: record.tenant_id,
-                name: record.name,
-            });
-        }
         let initial_rev = FunctionRevision {
             revision: 1,
             image: record.image.clone(),
@@ -369,63 +814,103 @@ impl FunctionPoolStore {
             queue_object_id: record.queue_object_id,
             created_at_unix_ms: record.created_at_unix_ms,
         };
+        let tenant_id = record.tenant_id;
+        let name = record.name.clone();
         let entry = FunctionPoolEntry {
             generation: self.next_pool_gen.fetch_add(1, Ordering::Relaxed),
+            slot_seed: generate_request_id(),
             current: record,
             highest_revision: 1,
             revisions: BTreeMap::from([(1, StoredRevision::new(initial_rev))]),
         };
-        guard.insert(key, entry.clone());
-        Ok(entry)
+
+        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
+            match self.cas_entry(tenant_id, &name, None, Some(&entry)) {
+                Ok(()) => return Ok(entry),
+                Err(FunctionBackingError::CasMismatch { current: Some(_) }) => {
+                    return Err(FunctionPoolError::AlreadyExists { tenant_id, name });
+                }
+                Err(FunctionBackingError::CasMismatch { current: None }) => continue,
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
+            }
+        }
+        Err(FunctionPoolError::Conflict(
+            "exhausted compare-and-set retries creating function pool".to_owned(),
+        ))
     }
 
     /// Look up one function pool owned by `tenant_id`.
     pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
-        self.get_entry(tenant_id, name).map(|e| e.current)
+        self.get_entry_cached(tenant_id, name).0.map(|e| e.current)
     }
 
-    fn get_entry(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolEntry> {
-        let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&(tenant_id, name.to_owned())).cloned()
+    fn get_entry_cached(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> (Option<FunctionPoolEntry>, Option<u64>) {
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let age = guard
+            .degraded
+            .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
+        let entry = guard.entries.get(&(tenant_id, name.to_owned())).cloned();
+        (entry, age)
     }
 
     /// Return all retained revisions for `(tenant_id, name)` sorted ascending by revision number.
     pub fn revisions(&self, tenant_id: TenantId, name: &str) -> Option<Vec<FunctionRevision>> {
-        let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         guard
+            .entries
             .get(&(tenant_id, name.to_owned()))
             .map(|e| e.revisions.values().map(|r| r.meta.clone()).collect())
     }
 
     /// List all function pools owned by `tenant_id`, sorted deterministically by name.
     pub fn list_for_tenant(&self, tenant_id: TenantId) -> Vec<FunctionPoolRecord> {
-        self.list_entries_for_tenant(tenant_id)
+        self.list_entries_for_tenant_cached(tenant_id)
+            .0
             .into_iter()
             .map(|e| e.current)
             .collect()
     }
 
-    fn list_entries_for_tenant(&self, tenant_id: TenantId) -> Vec<FunctionPoolEntry> {
-        let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
-        guard
+    fn list_entries_for_tenant_cached(
+        &self,
+        tenant_id: TenantId,
+    ) -> (Vec<FunctionPoolEntry>, Option<u64>) {
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let age = guard
+            .degraded
+            .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
+        let entries = guard
+            .entries
             .iter()
             .filter(|((tid, _), _)| *tid == tenant_id)
             .map(|(_, entry)| entry.clone())
-            .collect()
+            .collect();
+        (entries, age)
     }
 
     /// List all function pools across every tenant, sorted deterministically by
     /// `(tenant_id, name)`.
     pub fn list_all(&self) -> Vec<FunctionPoolRecord> {
-        self.list_all_entries()
+        self.list_all_entries_cached()
+            .0
             .into_iter()
             .map(|e| e.current)
             .collect()
     }
 
-    fn list_all_entries(&self) -> Vec<FunctionPoolEntry> {
-        let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
-        guard.values().cloned().collect()
+    fn list_all_entries_cached(&self) -> (Vec<FunctionPoolEntry>, Option<u64>) {
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let age = guard
+            .degraded
+            .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
+        let entries = guard.entries.values().cloned().collect();
+        (entries, age)
     }
 
     /// Atomically apply `patch` to `(tenant_id, name)`, re-validate all invariants, and bump
@@ -445,124 +930,25 @@ impl FunctionPoolStore {
         name: &str,
         patch: FunctionPoolUpdate,
     ) -> Result<FunctionPoolEntry, FunctionPoolError> {
-        let key = (tenant_id, name.to_owned());
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(&key) else {
-            return Err(FunctionPoolError::NotFound);
-        };
-
-        let existing = &entry.current;
-        let mut candidate = existing.clone();
-        if let Some(image) = patch.image {
-            candidate.image = image;
-            normalize_optional_string(&mut candidate.image);
-        }
-        if let Some(spec_digest) = patch.spec_digest {
-            candidate.spec_digest = spec_digest;
-            normalize_optional_string(&mut candidate.spec_digest);
-        }
-        if let Some(v) = patch.queue_object_id {
-            candidate.queue_object_id = v;
-        }
-        if let Some(v) = patch.shape_class {
-            candidate.shape_class = v;
-        }
-        if let Some(v) = patch.cpu_millis {
-            candidate.cpu_millis = v;
-        }
-        if let Some(v) = patch.memory_mib {
-            candidate.memory_mib = v;
-        }
-        if let Some(v) = patch.tier {
-            candidate.tier = v;
-        }
-        if let Some(v) = patch.target_concurrency {
-            candidate.target_concurrency = v;
-            if patch.max_concurrency.is_none() {
-                candidate.max_concurrency = candidate.max_concurrency.max(v);
+        let mut current = self.load_entry_fresh(tenant_id, name)?;
+        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
+            let Some(existing) = current else {
+                return Err(FunctionPoolError::NotFound);
+            };
+            let candidate = apply_update_to_entry(&existing, &patch)?;
+            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
+                Ok(()) => return Ok(candidate),
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    current = next.map(|b| *b);
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
             }
         }
-        if let Some(v) = patch.max_concurrency {
-            candidate.max_concurrency = v;
-        }
-        if let Some(v) = patch.min_replicas {
-            candidate.min_replicas = v;
-        }
-        if let Some(v) = patch.max_replicas {
-            candidate.max_replicas = v;
-        }
-        if let Some(v) = patch.buffer_replicas {
-            candidate.buffer_replicas = v;
-        }
-        if let Some(v) = patch.scaleup_window_ms {
-            candidate.scaleup_window_ms = v;
-        }
-        if let Some(v) = patch.scaledown_window_ms {
-            candidate.scaledown_window_ms = v;
-        }
-        if let Some(v) = patch.stale_after_ms {
-            candidate.stale_after_ms = v;
-        }
-        if let Some(v) = patch.queue_age_target_ms {
-            candidate.queue_age_target_ms = v;
-        }
-
-        candidate.validate()?;
-
-        let creates_revision = candidate.image != existing.image
-            || candidate.spec_digest != existing.spec_digest
-            || candidate.queue_object_id != existing.queue_object_id;
-
-        let next_revision = entry.highest_revision.checked_add(1).ok_or_else(|| {
-            FunctionPoolError::InvalidInput("revision counter overflow".to_owned())
-        })?;
-
-        if let Some(expected) = patch.expected_revision
-            && (!creates_revision || next_revision != expected)
-        {
-            return Err(FunctionPoolError::RevisionConflict {
-                expected,
-                actual: creates_revision.then_some(next_revision),
-            });
-        }
-
-        if creates_revision {
-            if let Some(conflict) = entry
-                .revisions
-                .values()
-                .find(|rev| rev.meta.queue_object_id == candidate.queue_object_id)
-            {
-                return Err(FunctionPoolError::InvalidInput(format!(
-                    "a new revision needs its own queue: `queue_object_id` {} is already used by revision {}",
-                    candidate.queue_object_id, conflict.meta.revision
-                )));
-            }
-            if entry.revisions.len() >= MAX_FUNCTION_REVISIONS {
-                return Err(FunctionPoolError::InvalidInput(format!(
-                    "function pool already has {MAX_FUNCTION_REVISIONS} retained revisions; retire a revision first"
-                )));
-            }
-            let now = now_unix_ms().max(existing.updated_at_unix_ms);
-            candidate.revision = next_revision;
-            candidate.updated_at_unix_ms = now;
-            entry.highest_revision = next_revision;
-            entry.revisions.insert(
-                next_revision,
-                StoredRevision::new(FunctionRevision {
-                    revision: next_revision,
-                    image: candidate.image.clone(),
-                    spec_digest: candidate.spec_digest.clone(),
-                    queue_object_id: candidate.queue_object_id,
-                    created_at_unix_ms: now,
-                }),
-            );
-            entry.current = candidate;
-        } else {
-            candidate.updated_at_unix_ms = now_unix_ms().max(existing.updated_at_unix_ms);
-            entry.current = candidate;
-        }
-
-        Ok(entry.clone())
+        Err(FunctionPoolError::Conflict(
+            "exhausted compare-and-set retries updating function pool".to_owned(),
+        ))
     }
 
     /// Roll `(tenant_id, name)` back to a remembered revision without creating a new revision.
@@ -591,27 +977,28 @@ impl FunctionPoolStore {
                 "`revision` must be >= 1".to_owned(),
             ));
         }
-        let key = (tenant_id, name.to_owned());
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(&key) else {
-            return Err(FunctionPoolError::NotFound);
-        };
-        if entry.current.revision == revision {
-            return Ok(entry.clone());
+        let mut current = self.load_entry_fresh(tenant_id, name)?;
+        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
+            let Some(existing) = current else {
+                return Err(FunctionPoolError::NotFound);
+            };
+            if existing.current.revision == revision {
+                return Ok(existing);
+            }
+            let candidate = apply_rollback_to_entry(&existing, revision)?;
+            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
+                Ok(()) => return Ok(candidate),
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    current = next.map(|b| *b);
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
+            }
         }
-        let Some(target_rev) = entry.revisions.get_mut(&revision) else {
-            return Err(FunctionPoolError::NotFound);
-        };
-        let target = target_rev.meta.clone();
-        if target_rev.desired_replicas < entry.current.min_replicas {
-            target_rev.desired_replicas = entry.current.min_replicas;
-        }
-        entry.current.revision = target.revision;
-        entry.current.image = target.image;
-        entry.current.spec_digest = target.spec_digest;
-        entry.current.queue_object_id = target.queue_object_id;
-        entry.current.updated_at_unix_ms = now_unix_ms().max(entry.current.updated_at_unix_ms);
-        Ok(entry.clone())
+        Err(FunctionPoolError::Conflict(
+            "exhausted compare-and-set retries rolling back function pool".to_owned(),
+        ))
     }
 
     /// Forget a remembered non-current revision of `(tenant_id, name)`.
@@ -626,26 +1013,57 @@ impl FunctionPoolStore {
                 "`revision` must be >= 1".to_owned(),
             ));
         }
-        let key = (tenant_id, name.to_owned());
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(&key) else {
-            return Err(FunctionPoolError::NotFound);
-        };
-        if entry.current.revision == revision {
-            return Err(FunctionPoolError::InvalidInput(format!(
-                "cannot retire current revision {revision}"
-            )));
+        let mut current = self.load_entry_fresh(tenant_id, name)?;
+        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
+            let Some(existing) = current else {
+                return Err(FunctionPoolError::NotFound);
+            };
+            let candidate = apply_retire_to_entry(&existing, revision)?;
+            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
+                Ok(()) => {
+                    self.remove_last_sample(tenant_id, name, revision);
+                    return Ok(());
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    current = next.map(|b| *b);
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
+            }
         }
-        if entry.revisions.remove(&revision).is_none() {
-            return Err(FunctionPoolError::NotFound);
-        }
-        Ok(())
+        Err(FunctionPoolError::Conflict(
+            "exhausted compare-and-set retries retiring function revision".to_owned(),
+        ))
     }
 
     /// Delete `(tenant_id, name)` and all its retained revisions. Returns `true` if removed.
     pub fn delete(&self, tenant_id: TenantId, name: &str) -> bool {
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&(tenant_id, name.to_owned())).is_some()
+        self.delete_entry(tenant_id, name).unwrap_or(false)
+    }
+
+    fn delete_entry(&self, tenant_id: TenantId, name: &str) -> Result<bool, FunctionPoolError> {
+        let mut current = self.load_entry_fresh(tenant_id, name)?;
+        for _ in 0..MAX_FUNCTION_CAS_RETRIES {
+            let Some(existing) = current else {
+                return Ok(false);
+            };
+            match self.cas_entry(tenant_id, name, Some(&existing), None) {
+                Ok(()) => {
+                    self.remove_all_last_samples(tenant_id, name);
+                    return Ok(true);
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    current = next.map(|b| *b);
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return Err(FunctionPoolError::Unavailable(msg));
+                }
+            }
+        }
+        Err(FunctionPoolError::Conflict(
+            "exhausted compare-and-set retries deleting function pool".to_owned(),
+        ))
     }
 
     fn lock_function(&self, tenant_id: TenantId, name: &str) -> Arc<Mutex<()>> {
@@ -660,22 +1078,7 @@ impl FunctionPoolStore {
         arc
     }
 
-    fn set_revision_replicas(
-        &self,
-        tenant_id: TenantId,
-        name: &str,
-        revision: u64,
-        replicas: Vec<TrackedReplica>,
-    ) {
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rev) = guard
-            .get_mut(&(tenant_id, name.to_owned()))
-            .and_then(|e| e.revisions.get_mut(&revision))
-        {
-            rev.replicas = replicas;
-        }
-    }
-
+    #[cfg(test)]
     fn replica_request_id(
         &self,
         pool_gen: u64,
@@ -684,54 +1087,10 @@ impl FunctionPoolStore {
         revision: u64,
         slot: u64,
     ) -> RequestId {
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        ctx.update(REPLICA_REQ_ID_DOMAIN);
-        ctx.update(&self.slot_seed);
-        ctx.update(&pool_gen.to_le_bytes());
-        ctx.update(&tenant_id.to_le_bytes());
-        ctx.update(&(name.len() as u64).to_le_bytes());
-        ctx.update(name.as_bytes());
-        ctx.update(&revision.to_le_bytes());
-        ctx.update(&slot.to_le_bytes());
-        let digest = ctx.finish();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&digest.as_ref()[..16]);
-        out
+        compute_replica_request_id(self.slot_seed, pool_gen, tenant_id, name, revision, slot)
     }
 
-    fn record_created_replica(
-        &self,
-        tenant_id: TenantId,
-        name: &str,
-        revision: u64,
-        job_id: JobId,
-    ) {
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rev) = guard
-            .get_mut(&(tenant_id, name.to_owned()))
-            .and_then(|e| e.revisions.get_mut(&revision))
-        {
-            if !rev.replicas.iter().any(|r| r.job_id == job_id) {
-                rev.replicas.push(TrackedReplica {
-                    job_id,
-                    stopping: false,
-                });
-            }
-            rev.next_replica_slot = rev.next_replica_slot.saturating_add(1);
-        }
-    }
-
-    fn advance_replica_slot(&self, tenant_id: TenantId, name: &str, revision: u64) {
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rev) = guard
-            .get_mut(&(tenant_id, name.to_owned()))
-            .and_then(|e| e.revisions.get_mut(&revision))
-        {
-            rev.next_replica_slot = rev.next_replica_slot.saturating_add(1);
-        }
-    }
-
-    fn prune_exited_replicas(
+    fn prune_exited_replicas_best_effort(
         &self,
         tenant_id: TenantId,
         name: &str,
@@ -741,30 +1100,29 @@ impl FunctionPoolStore {
         if exited.is_empty() {
             return;
         }
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rev) = guard
-            .get_mut(&(tenant_id, name.to_owned()))
-            .and_then(|e| e.revisions.get_mut(&revision))
-        {
+        let Ok(mut current) = self.load_entry_fresh(tenant_id, name) else {
+            return;
+        };
+        for _ in 0..4 {
+            let Some(existing) = current else {
+                return;
+            };
+            let mut candidate = existing.clone();
+            let Some(rev) = candidate.revisions.get_mut(&revision) else {
+                return;
+            };
+            let before = rev.replicas.len();
             rev.replicas.retain(|r| !exited.contains(&r.job_id));
-        }
-    }
-
-    fn record_scale_state(
-        &self,
-        tenant_id: TenantId,
-        name: &str,
-        revision: u64,
-        desired_replicas: u32,
-        sample: QueueSample,
-    ) {
-        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rev) = guard
-            .get_mut(&(tenant_id, name.to_owned()))
-            .and_then(|e| e.revisions.get_mut(&revision))
-        {
-            rev.desired_replicas = desired_replicas;
-            rev.last_sample = Some(sample);
+            if rev.replicas.len() == before {
+                return;
+            }
+            match self.cas_entry(tenant_id, name, Some(&existing), Some(&candidate)) {
+                Ok(()) => return,
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    current = next.map(|b| *b);
+                }
+                Err(FunctionBackingError::Unavailable(_)) => return,
+            }
         }
     }
 }
@@ -939,6 +1297,35 @@ pub(crate) fn dispatch_functions(
     }
 }
 
+fn attach_cache_age(resp: HttpResponse, cache_age_ms: Option<u64>) -> HttpResponse {
+    match cache_age_ms {
+        Some(age_ms) => resp.with_header(FUNCTION_CACHE_AGE_HEADER, age_ms.to_string()),
+        None => resp,
+    }
+}
+
+fn store_unavailable_response(msg: &str) -> HttpResponse {
+    HttpResponse::error(
+        true,
+        503,
+        "Service Unavailable",
+        "function_store_unavailable",
+        msg,
+    )
+    .with_header("Retry-After", "1")
+}
+
+fn store_conflict_response(msg: &str) -> HttpResponse {
+    HttpResponse::error(
+        true,
+        503,
+        "Service Unavailable",
+        "function_store_conflict",
+        msg,
+    )
+    .with_header("Retry-After", "1")
+}
+
 /// Admin-only `GET /v1/internal/functions` discovery handler for `rvisor-infra-autoscaler`.
 ///
 /// Caller has already been verified as `AuthIdentity::Admin` by
@@ -954,13 +1341,145 @@ pub(crate) fn handle_internal_list_functions(req: &HttpRequest, state: &ApiState
         )
         .with_header("Allow", "GET, HEAD");
     }
+    let (entries, cache_age_ms) = state.functions.list_all_entries_cached();
     let mut items = Vec::new();
-    for entry in state.functions.list_all_entries() {
+    for entry in entries {
         push_internal_entry_json(&entry, &mut items);
     }
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PendingSlotOutcome {
+    Created { job_id: JobId, is_ready: bool },
+    SkipSlot,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PendingSlotCreate {
+    generation: u64,
+    slot: u64,
+    outcome: PendingSlotOutcome,
+}
+
+fn spawn_one_replica_slot(
+    state: &ApiState,
+    pool: &FunctionPoolRecord,
+    slot_seed: RequestId,
+    pool_gen: u64,
+    revision: u64,
+    slot: u64,
+    spec_digest: Digest,
+) -> Result<PendingSlotOutcome, HttpResponse> {
+    let auth = if pool.tenant_id == OPERATOR_TENANT_ID {
+        AuthIdentity::Admin
+    } else {
+        AuthIdentity::Tenant(pool.tenant_id)
+    };
+    let now_ms = now_unix_ms();
+    let request_id = compute_replica_request_id(
+        slot_seed,
+        pool_gen,
+        pool.tenant_id,
+        &pool.name,
+        revision,
+        slot,
+    );
+    let job_req = build_function_replica_create(pool, spec_digest, request_id, now_ms);
+    let res = match submit_routed_create(
+        state,
+        auth,
+        job_req,
+        now_ms,
+        true,
+        None,
+        spec_digest,
+        |_, _, _, _, _| Ok(()),
+    ) {
+        Ok(res) => res,
+        Err(RoutedCreateError::RequestExpired(_)) => return Ok(PendingSlotOutcome::SkipSlot),
+        Err(RoutedCreateError::Response(resp)) => return Err(resp),
+    };
+    if res
+        .verified_dedup_status
+        .as_ref()
+        .is_some_and(|st| !st.found || st.state == JobState::Exited)
+    {
+        return Ok(PendingSlotOutcome::SkipSlot);
+    }
+    let is_ready = res
+        .verified_dedup_status
+        .is_some_and(|st| st.ready || st.state == JobState::Running);
+    Ok(PendingSlotOutcome::Created {
+        job_id: res.outcome.job_id,
+        is_ready,
+    })
+}
+
+fn cleanup_orphaned_pending_slot(state: &ApiState, pending: Option<PendingSlotCreate>) {
+    if let Some(PendingSlotCreate {
+        outcome: PendingSlotOutcome::Created { job_id, .. },
+        ..
+    }) = pending
+    {
+        let _ = execute_terminate(
+            job_id,
+            DEFAULT_TERMINATE_GRACE_MS,
+            AuthIdentity::Admin,
+            state,
+            None,
+        );
+    }
+}
+
+type LiveReplica = (TrackedReplica, Option<bool>);
+
+fn query_live_replicas(
+    state: &ApiState,
+    replicas: &[TrackedReplica],
+) -> Result<(Vec<LiveReplica>, Vec<JobId>), HttpResponse> {
+    let mut live = Vec::with_capacity(replicas.len());
+    let mut exited = Vec::new();
+    for &rep in replicas {
+        let status = state
+            .backend
+            .query_job(rep.job_id)
+            .map_err(|err| backend_unavailable_response(&err, true))?;
+        if !status.found || status.state == JobState::Exited {
+            exited.push(rep.job_id);
+            continue;
+        }
+        let is_ready = status.ready || status.state == JobState::Running;
+        live.push((rep, Some(is_ready)));
+    }
+    Ok((live, exited))
+}
+
+fn apply_terminated_map_to_live(
+    live: &mut Vec<LiveReplica>,
+    terminated_by_us: &BTreeMap<JobId, bool>,
+) -> bool {
+    let mut changed = false;
+    let mut i = live.len();
+    while i > 0 {
+        i -= 1;
+        let job_id = live[i].0.job_id;
+        if let Some(&exited_now) = terminated_by_us.get(&job_id) {
+            if exited_now {
+                live.remove(i);
+                changed = true;
+            } else if !live[i].0.stopping {
+                live[i].0.stopping = true;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Admin-only `POST /v1/internal/functions/scale` handler for `rvisor-infra-autoscaler`.
@@ -1015,95 +1534,343 @@ pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
-        return not_found("function pool not found");
-    };
-    let Some(stored_rev) = entry.revisions.get(&revision).cloned() else {
-        return not_found("function revision not found");
+    let mut current = match state.functions.load_entry_fresh(tenant_id, name) {
+        Ok(opt) => opt,
+        Err(err) => return map_store_error(err),
     };
 
-    let pool = &entry.current;
-    let is_current = pool.revision == revision;
-    let min_bound = if is_current { pool.min_replicas } else { 0 };
-    let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+    let mut pending_created: Option<PendingSlotCreate> = None;
+    let mut terminated_by_us: BTreeMap<JobId, bool> = BTreeMap::new();
+    let mut skipped_slots: u32 = 0;
+    let mut cas_conflicts: usize = 0;
 
-    let mut live =
-        match refresh_live_replicas(state, tenant_id, name, revision, stored_rev.replicas) {
-            Ok(live) => live,
-            Err(resp) => return resp,
+    loop {
+        let Some(entry) = current.clone() else {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function pool not found");
         };
-
-    let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
-
-    if clamped_desired > active_count {
-        let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
-            Ok(d) => d,
-            Err(resp) => return resp,
-        };
-        let missing = clamped_desired - active_count;
-        if let Err(resp) = spawn_revision_replicas(
-            state,
-            pool,
-            entry.generation,
-            revision,
-            stored_rev.next_replica_slot,
-            spec_digest,
-            missing,
-            &mut live,
-        ) {
-            return resp;
+        if let Some(pending) = pending_created
+            && pending.generation != entry.generation
+        {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function pool not found");
         }
-    } else if active_count > clamped_desired {
-        let mut to_stop = active_count - clamped_desired;
-        let mut idx = live.len();
-        while to_stop > 0 && idx > 0 {
-            idx -= 1;
-            if live[idx].0.stopping {
-                continue;
-            }
-            let job_id = live[idx].0.job_id;
-            match execute_terminate(
-                job_id,
-                DEFAULT_TERMINATE_GRACE_MS,
-                AuthIdentity::Admin,
-                state,
-                None,
-            ) {
-                Ok(success) => {
-                    let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
-                        || state
-                            .backend
-                            .query_job(job_id)
-                            .is_ok_and(|q| !q.found || q.state == JobState::Exited);
-                    if exited_now {
-                        live.remove(idx);
-                    } else {
-                        live[idx].0.stopping = true;
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function revision not found");
+        };
+
+        let pool = &entry.current;
+        let is_current = pool.revision == revision;
+        let min_bound = if is_current { pool.min_replicas } else { 0 };
+        let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+
+        let (mut live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        let mut durable_changed = !exited.is_empty();
+        if apply_terminated_map_to_live(&mut live, &terminated_by_us) {
+            durable_changed = true;
+        }
+
+        let mut next_slot = stored_rev.next_replica_slot;
+
+        // If we created a replica on a prior attempt whose CAS lost, reconcile it first
+        // before spawning or stopping anything else so no created job is ever left untracked.
+        if let Some(pending) = pending_created {
+            if next_slot > pending.slot {
+                // Another front raced on the same deterministic slot and already recorded it.
+                pending_created = None;
+            } else if next_slot == pending.slot {
+                if let PendingSlotOutcome::Created { job_id, is_ready } = pending.outcome
+                    && !live.iter().any(|(r, _)| r.job_id == job_id)
+                {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+                next_slot = next_slot.saturating_add(1);
+
+                let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                    rev_mut.next_replica_slot = next_slot;
+                    if active_after == clamped_desired {
+                        rev_mut.desired_replicas = clamped_desired;
                     }
-                    let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
+                }
+                match state
+                    .functions
+                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                {
+                    Ok(()) => {
+                        pending_created = None;
+                        if active_after == clamped_desired {
+                            state
+                                .functions
+                                .set_last_sample(tenant_id, name, revision, sample);
+                            return scale_ok_response(revision, clamped_desired, &live);
+                        }
+                        current = Some(candidate);
+                        continue;
+                    }
+                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                        cas_conflicts += 1;
+                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                            return store_conflict_response(
+                                "exhausted compare-and-set retries scaling function",
+                            );
+                        }
+                        current = next.map(|b| *b);
+                        continue;
+                    }
+                    Err(FunctionBackingError::Unavailable(msg)) => {
+                        return store_unavailable_response(&msg);
+                    }
+                }
+            }
+        }
+
+        let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+
+        if active_count == clamped_desired {
+            if !durable_changed && stored_rev.desired_replicas == clamped_desired {
+                // No durable state changed (only in-process queue sample is updated).
+                state
+                    .functions
+                    .set_last_sample(tenant_id, name, revision, sample);
+                return scale_ok_response(revision, clamped_desired, &live);
+            }
+            let mut candidate = entry.clone();
+            if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                rev_mut.desired_replicas = clamped_desired;
+            }
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            {
+                Ok(()) => {
                     state
                         .functions
-                        .set_revision_replicas(tenant_id, name, revision, kept);
-                    to_stop -= 1;
+                        .set_last_sample(tenant_id, name, revision, sample);
+                    return scale_ok_response(revision, clamped_desired, &live);
                 }
-                Err(TerminateOpError::NotFound) => {
-                    live.remove(idx);
-                    let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
-                    state
-                        .functions
-                        .set_revision_replicas(tenant_id, name, revision, kept);
-                    to_stop -= 1;
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        return store_conflict_response(
+                            "exhausted compare-and-set retries scaling function",
+                        );
+                    }
+                    current = next.map(|b| *b);
+                    continue;
                 }
-                Err(err) => return terminate_error_response(err, job_id, true),
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return store_unavailable_response(&msg);
+                }
+            }
+        }
+
+        if clamped_desired > active_count {
+            if durable_changed {
+                // Flush pruned/terminated changes before spawning a new replica.
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                }
+                match state
+                    .functions
+                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                {
+                    Ok(()) => {
+                        current = Some(candidate);
+                        continue;
+                    }
+                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                        cas_conflicts += 1;
+                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                            return store_conflict_response(
+                                "exhausted compare-and-set retries scaling function",
+                            );
+                        }
+                        current = next.map(|b| *b);
+                        continue;
+                    }
+                    Err(FunctionBackingError::Unavailable(msg)) => {
+                        return store_unavailable_response(&msg);
+                    }
+                }
+            }
+
+            let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
+                Ok(d) => d,
+                Err(resp) => return resp,
+            };
+            let outcome = match spawn_one_replica_slot(
+                state,
+                pool,
+                entry.slot_seed,
+                entry.generation,
+                revision,
+                next_slot,
+                spec_digest,
+            ) {
+                Ok(o) => o,
+                Err(resp) => return resp,
+            };
+            if matches!(outcome, PendingSlotOutcome::SkipSlot) {
+                skipped_slots = skipped_slots.saturating_add(1);
+                if skipped_slots > MAX_REPLICA_SLOT_SKIPS {
+                    return HttpResponse::error(
+                        true,
+                        503,
+                        "Service Unavailable",
+                        "replica_spawn_exhausted",
+                        "exceeded replica creation attempt limit after skipped slots",
+                    );
+                }
+            }
+            pending_created = Some(PendingSlotCreate {
+                generation: entry.generation,
+                slot: next_slot,
+                outcome,
+            });
+            if let PendingSlotOutcome::Created { job_id, is_ready } = outcome
+                && !live.iter().any(|(r, _)| r.job_id == job_id)
+            {
+                live.push((
+                    TrackedReplica {
+                        job_id,
+                        stopping: false,
+                    },
+                    Some(is_ready),
+                ));
+            }
+            let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            let mut candidate = entry.clone();
+            if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                rev_mut.next_replica_slot = next_slot.saturating_add(1);
+                if active_after == clamped_desired {
+                    rev_mut.desired_replicas = clamped_desired;
+                }
+            }
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            {
+                Ok(()) => {
+                    pending_created = None;
+                    if active_after == clamped_desired {
+                        state
+                            .functions
+                            .set_last_sample(tenant_id, name, revision, sample);
+                        return scale_ok_response(revision, clamped_desired, &live);
+                    }
+                    current = Some(candidate);
+                    continue;
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        return store_conflict_response(
+                            "exhausted compare-and-set retries scaling function",
+                        );
+                    }
+                    current = next.map(|b| *b);
+                    continue;
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return store_unavailable_response(&msg);
+                }
+            }
+        } else {
+            // active_count > clamped_desired: stop one non-stopping replica from the back.
+            let Some(idx) = live.iter().rposition(|(r, _)| !r.stopping) else {
+                // Defensive: all tracked replicas are already stopping.
+                continue;
+            };
+            let job_id = live[idx].0.job_id;
+            let exited_now = if let Some(&prev) = terminated_by_us.get(&job_id) {
+                prev
+            } else {
+                match execute_terminate(
+                    job_id,
+                    DEFAULT_TERMINATE_GRACE_MS,
+                    AuthIdentity::Admin,
+                    state,
+                    None,
+                ) {
+                    Ok(success) => {
+                        let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
+                            || state
+                                .backend
+                                .query_job(job_id)
+                                .is_ok_and(|q| !q.found || q.state == JobState::Exited);
+                        terminated_by_us.insert(job_id, exited_now);
+                        exited_now
+                    }
+                    Err(TerminateOpError::NotFound) => {
+                        terminated_by_us.insert(job_id, true);
+                        true
+                    }
+                    Err(err) => return terminate_error_response(err, job_id, true),
+                }
+            };
+            if exited_now {
+                live.remove(idx);
+            } else {
+                live[idx].0.stopping = true;
+            }
+            let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            let mut candidate = entry.clone();
+            if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                if active_after == clamped_desired {
+                    rev_mut.desired_replicas = clamped_desired;
+                }
+            }
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            {
+                Ok(()) => {
+                    if active_after == clamped_desired {
+                        state
+                            .functions
+                            .set_last_sample(tenant_id, name, revision, sample);
+                        return scale_ok_response(revision, clamped_desired, &live);
+                    }
+                    current = Some(candidate);
+                    continue;
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        return store_conflict_response(
+                            "exhausted compare-and-set retries scaling function",
+                        );
+                    }
+                    current = next.map(|b| *b);
+                    continue;
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return store_unavailable_response(&msg);
+                }
             }
         }
     }
+}
 
-    state
-        .functions
-        .record_scale_state(tenant_id, name, revision, clamped_desired, sample);
-
-    let (starting, ready, stopping) = count_replica_states(&live);
+fn scale_ok_response(revision: u64, clamped_desired: u32, live: &[LiveReplica]) -> HttpResponse {
+    let (starting, ready, stopping) = count_replica_states(live);
     let mut resp = JsonObject::new();
     resp.insert("revision".into(), JsonValue::from(revision));
     resp.insert("desired".into(), JsonValue::from(clamped_desired));
@@ -1159,129 +1926,6 @@ fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpRe
     Ok(digest)
 }
 
-fn refresh_live_replicas(
-    state: &ApiState,
-    tenant_id: TenantId,
-    name: &str,
-    revision: u64,
-    replicas: Vec<TrackedReplica>,
-) -> Result<Vec<(TrackedReplica, Option<bool>)>, HttpResponse> {
-    let mut live: Vec<(TrackedReplica, Option<bool>)> = Vec::with_capacity(replicas.len());
-    let mut pruned = false;
-    for rep in replicas {
-        let status = state
-            .backend
-            .query_job(rep.job_id)
-            .map_err(|err| backend_unavailable_response(&err, true))?;
-        if !status.found || status.state == JobState::Exited {
-            pruned = true;
-            continue;
-        }
-        let is_ready = status.ready || status.state == JobState::Running;
-        live.push((rep, Some(is_ready)));
-    }
-    if pruned {
-        let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
-        state
-            .functions
-            .set_revision_replicas(tenant_id, name, revision, kept);
-    }
-    Ok(live)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_revision_replicas(
-    state: &ApiState,
-    pool: &FunctionPoolRecord,
-    pool_gen: u64,
-    revision: u64,
-    mut next_slot: u64,
-    spec_digest: Digest,
-    count: u32,
-    live: &mut Vec<(TrackedReplica, Option<bool>)>,
-) -> Result<(), HttpResponse> {
-    if count == 0 {
-        return Ok(());
-    }
-    let auth = if pool.tenant_id == OPERATOR_TENANT_ID {
-        AuthIdentity::Admin
-    } else {
-        AuthIdentity::Tenant(pool.tenant_id)
-    };
-    let mut created = 0u32;
-    let max_attempts = count.saturating_add(MAX_REPLICA_SLOT_SKIPS);
-    for _ in 0..max_attempts {
-        let now_ms = now_unix_ms();
-        let request_id = state.functions.replica_request_id(
-            pool_gen,
-            pool.tenant_id,
-            &pool.name,
-            revision,
-            next_slot,
-        );
-        let job_req = build_function_replica_create(pool, spec_digest, request_id, now_ms);
-        let res = match submit_routed_create(
-            state,
-            auth,
-            job_req,
-            now_ms,
-            true,
-            None,
-            spec_digest,
-            |_, _, _, _, _| Ok(()),
-        ) {
-            Ok(res) => res,
-            Err(RoutedCreateError::RequestExpired(_)) => {
-                state
-                    .functions
-                    .advance_replica_slot(pool.tenant_id, &pool.name, revision);
-                next_slot = next_slot.saturating_add(1);
-                continue;
-            }
-            Err(RoutedCreateError::Response(resp)) => return Err(resp),
-        };
-        if res
-            .verified_dedup_status
-            .as_ref()
-            .is_some_and(|st| !st.found || st.state == JobState::Exited)
-        {
-            state
-                .functions
-                .advance_replica_slot(pool.tenant_id, &pool.name, revision);
-            next_slot = next_slot.saturating_add(1);
-            continue;
-        }
-        let job_id = res.outcome.job_id;
-        state
-            .functions
-            .record_created_replica(pool.tenant_id, &pool.name, revision, job_id);
-        next_slot = next_slot.saturating_add(1);
-        if !live.iter().any(|(r, _)| r.job_id == job_id) {
-            let is_ready = res
-                .verified_dedup_status
-                .is_some_and(|st| st.ready || st.state == JobState::Running);
-            live.push((
-                TrackedReplica {
-                    job_id,
-                    stopping: false,
-                },
-                Some(is_ready),
-            ));
-            created += 1;
-            if created == count {
-                return Ok(());
-            }
-        }
-    }
-    Err(HttpResponse::error(
-        true,
-        503,
-        "Service Unavailable",
-        "replica_spawn_exhausted",
-        "exceeded replica creation attempt limit after skipped slots",
-    ))
-}
-
 fn build_function_replica_create(
     pool: &FunctionPoolRecord,
     spec_digest: Digest,
@@ -1333,63 +1977,6 @@ fn count_replica_states(live: &[(TrackedReplica, Option<bool>)]) -> (u32, u32, u
         }
     }
     (starting, ready, stopping)
-}
-
-/// Stop every live tracked replica for one revision; on any error, persist progress made so
-/// far and return the error so the caller does not forget the revision or function.
-fn stop_revision_replicas(
-    tenant_id: TenantId,
-    name: &str,
-    revision: u64,
-    replicas: Vec<TrackedReplica>,
-    auth: AuthIdentity,
-    state: &ApiState,
-) -> Result<(), HttpResponse> {
-    if replicas.is_empty() {
-        return Ok(());
-    }
-    let mut tracked = replicas;
-    let mut i = tracked.len();
-    while i > 0 {
-        i -= 1;
-        let job_id = tracked[i].job_id;
-        let status = state
-            .backend
-            .query_job(job_id)
-            .map_err(|err| backend_unavailable_response(&err, true))?;
-        if !status.found || status.state == JobState::Exited {
-            tracked.remove(i);
-            state
-                .functions
-                .set_revision_replicas(tenant_id, name, revision, tracked.clone());
-            continue;
-        }
-        match execute_terminate(job_id, DEFAULT_TERMINATE_GRACE_MS, auth, state, None) {
-            Ok(success) => {
-                let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
-                    || state
-                        .backend
-                        .query_job(job_id)
-                        .is_ok_and(|q| !q.found || q.state == JobState::Exited);
-                if exited_now {
-                    tracked.remove(i);
-                } else {
-                    tracked[i].stopping = true;
-                }
-                state
-                    .functions
-                    .set_revision_replicas(tenant_id, name, revision, tracked.clone());
-            }
-            Err(TerminateOpError::NotFound) => {
-                tracked.remove(i);
-                state
-                    .functions
-                    .set_revision_replicas(tenant_id, name, revision, tracked.clone());
-            }
-            Err(err) => return Err(terminate_error_response(err, job_id, true)),
-        }
-    }
-    Ok(())
 }
 
 fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
@@ -1577,11 +2164,11 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
 }
 
 fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
-    let entries = match auth {
-        AuthIdentity::Tenant(tid) => state.functions.list_entries_for_tenant(tid),
+    let (entries, cache_age_ms) = match auth {
+        AuthIdentity::Tenant(tid) => state.functions.list_entries_for_tenant_cached(tid),
         AuthIdentity::Admin => match parse_optional_query_tenant_id(req) {
-            Ok(Some(tid)) => state.functions.list_entries_for_tenant(tid),
-            Ok(None) => state.functions.list_all_entries(),
+            Ok(Some(tid)) => state.functions.list_entries_for_tenant_cached(tid),
+            Ok(None) => state.functions.list_all_entries_cached(),
             Err(resp) => return resp,
         },
         AuthIdentity::Unauthenticated => {
@@ -1599,7 +2186,10 @@ fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState
     let items: Vec<JsonValue> = entries.iter().map(entry_to_json).collect();
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
 }
 
 fn handle_get_function(
@@ -1612,10 +2202,12 @@ fn handle_get_function(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    match state.functions.get_entry(tenant_id, name) {
+    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let resp = match entry_opt {
         Some(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
         None => not_found("function pool not found"),
-    }
+    };
+    attach_cache_age(resp, cache_age_ms)
 }
 
 fn handle_get_function_status(
@@ -1628,8 +2220,9 @@ fn handle_get_function_status(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
-        return not_found("function pool not found");
+    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let Some(entry) = entry_opt else {
+        return attach_cache_age(not_found("function pool not found"), cache_age_ms);
     };
 
     let mut rev_items = Vec::with_capacity(entry.revisions.len());
@@ -1648,9 +2241,12 @@ fn handle_get_function_status(
             let is_ready = status.ready || status.state == JobState::Running;
             live.push((rep, Some(is_ready)));
         }
-        state
-            .functions
-            .prune_exited_replicas(tenant_id, name, rev.meta.revision, &exited);
+        state.functions.prune_exited_replicas_best_effort(
+            tenant_id,
+            name,
+            rev.meta.revision,
+            &exited,
+        );
 
         let (starting, ready, stopping) = count_replica_states(&live);
         let mut item = JsonObject::new();
@@ -1663,7 +2259,10 @@ fn handle_get_function_status(
         item.insert("starting".into(), JsonValue::from(starting));
         item.insert("ready".into(), JsonValue::from(ready));
         item.insert("stopping".into(), JsonValue::from(stopping));
-        match rev.last_sample {
+        match state
+            .functions
+            .get_last_sample(tenant_id, name, rev.meta.revision)
+        {
             Some(s) => {
                 item.insert("queued".into(), JsonValue::from(s.queued));
                 item.insert("in_flight".into(), JsonValue::from(s.in_flight));
@@ -1689,7 +2288,10 @@ fn handle_get_function_status(
     let mut obj = JsonObject::new();
     obj.insert("name".into(), JsonValue::from(entry.current.name.as_str()));
     obj.insert("revisions".into(), JsonValue::Array(rev_items));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    attach_cache_age(
+        HttpResponse::json(200, "OK", &JsonValue::Object(obj)),
+        cache_age_ms,
+    )
 }
 
 fn handle_patch_function(
@@ -1844,6 +2446,20 @@ fn handle_patch_function(
     }
 }
 
+fn apply_handled_replicas(replicas: &mut Vec<TrackedReplica>, handled: &BTreeMap<JobId, bool>) {
+    let mut i = replicas.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(&exited) = handled.get(&replicas[i].job_id) {
+            if exited {
+                replicas.remove(i);
+            } else {
+                replicas[i].stopping = true;
+            }
+        }
+    }
+}
+
 fn handle_rollback_function(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1870,53 +2486,223 @@ fn handle_rollback_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
-        return not_found("function pool not found");
+    let mut current = match state.functions.load_entry_fresh(tenant_id, name) {
+        Ok(opt) => opt,
+        Err(err) => return map_store_error(err),
     };
-    if entry.current.revision == revision {
-        return HttpResponse::json(200, "OK", &entry_to_json(&entry));
-    }
-    let Some(stored_rev) = entry.revisions.get(&revision) else {
-        return not_found("function revision not found");
-    };
+    let mut pending_created: Option<PendingSlotCreate> = None;
+    let mut skipped_slots: u32 = 0;
+    let mut cas_conflicts: usize = 0;
 
-    if entry.current.min_replicas > 0 {
-        let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
-            Ok(d) => d,
-            Err(resp) => return resp,
+    loop {
+        let Some(entry) = current.clone() else {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function pool not found");
         };
-        let mut live = match refresh_live_replicas(
-            state,
-            tenant_id,
-            name,
-            revision,
-            stored_rev.replicas.clone(),
-        ) {
-            Ok(live) => live,
-            Err(resp) => return resp,
+        if let Some(pending) = pending_created
+            && pending.generation != entry.generation
+        {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function pool not found");
+        }
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            cleanup_orphaned_pending_slot(state, pending_created.take());
+            return not_found("function revision not found");
         };
-        let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
-        if entry.current.min_replicas > active_count {
-            let missing = entry.current.min_replicas - active_count;
-            // Replicas created before a failure stay tracked on the still-draining target revision.
-            if let Err(resp) = spawn_revision_replicas(
-                state,
-                &entry.current,
-                entry.generation,
-                revision,
-                stored_rev.next_replica_slot,
-                spec_digest,
-                missing,
-                &mut live,
-            ) {
-                return resp;
+
+        // Reconcile any pending slot create from a prior lost CAS first.
+        if let Some(pending) = pending_created {
+            if stored_rev.next_replica_slot > pending.slot {
+                pending_created = None;
+            } else if stored_rev.next_replica_slot == pending.slot {
+                let (mut live, _) = match query_live_replicas(state, &stored_rev.replicas) {
+                    Ok(pair) => pair,
+                    Err(resp) => return resp,
+                };
+                if let PendingSlotOutcome::Created { job_id, is_ready } = pending.outcome
+                    && !live.iter().any(|(r, _)| r.job_id == job_id)
+                {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+                let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                    rev_mut.next_replica_slot = stored_rev.next_replica_slot.saturating_add(1);
+                }
+                let will_finish = entry.current.revision == revision
+                    || active_after >= entry.current.min_replicas;
+                if will_finish && entry.current.revision != revision {
+                    candidate = match apply_rollback_to_entry(&candidate, revision) {
+                        Ok(c) => c,
+                        Err(err) => return map_store_error(err),
+                    };
+                }
+                match state
+                    .functions
+                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                {
+                    Ok(()) => {
+                        pending_created = None;
+                        if will_finish {
+                            return HttpResponse::json(200, "OK", &entry_to_json(&candidate));
+                        }
+                        current = Some(candidate);
+                        continue;
+                    }
+                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                        cas_conflicts += 1;
+                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                            return store_conflict_response(
+                                "exhausted compare-and-set retries rolling back function",
+                            );
+                        }
+                        current = next.map(|b| *b);
+                        continue;
+                    }
+                    Err(FunctionBackingError::Unavailable(msg)) => {
+                        return store_unavailable_response(&msg);
+                    }
+                }
             }
         }
-    }
 
-    match state.functions.rollback_entry(tenant_id, name, revision) {
-        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
-        Err(err) => map_store_error(err),
+        if entry.current.revision == revision {
+            return HttpResponse::json(200, "OK", &entry_to_json(&entry));
+        }
+
+        let mut pruned_replicas: Option<Vec<TrackedReplica>> = None;
+        if entry.current.min_replicas > 0 {
+            let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
+                Ok(d) => d,
+                Err(resp) => return resp,
+            };
+            let (mut live, exited) = match query_live_replicas(state, &stored_rev.replicas) {
+                Ok(pair) => pair,
+                Err(resp) => return resp,
+            };
+            let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+            if entry.current.min_replicas > active_count {
+                let slot = stored_rev.next_replica_slot;
+                let outcome = match spawn_one_replica_slot(
+                    state,
+                    &entry.current,
+                    entry.slot_seed,
+                    entry.generation,
+                    revision,
+                    slot,
+                    spec_digest,
+                ) {
+                    Ok(o) => o,
+                    Err(resp) => return resp,
+                };
+                if matches!(outcome, PendingSlotOutcome::SkipSlot) {
+                    skipped_slots = skipped_slots.saturating_add(1);
+                    if skipped_slots > MAX_REPLICA_SLOT_SKIPS {
+                        return HttpResponse::error(
+                            true,
+                            503,
+                            "Service Unavailable",
+                            "replica_spawn_exhausted",
+                            "exceeded replica creation attempt limit after skipped slots",
+                        );
+                    }
+                }
+                pending_created = Some(PendingSlotCreate {
+                    generation: entry.generation,
+                    slot,
+                    outcome,
+                });
+                if let PendingSlotOutcome::Created { job_id, is_ready } = outcome
+                    && !live.iter().any(|(r, _)| r.job_id == job_id)
+                {
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                        },
+                        Some(is_ready),
+                    ));
+                }
+                let active_after = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+                let mut candidate = entry.clone();
+                if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+                    rev_mut.replicas = live.iter().map(|(r, _)| *r).collect();
+                    rev_mut.next_replica_slot = slot.saturating_add(1);
+                }
+                let will_finish = active_after >= entry.current.min_replicas;
+                if will_finish {
+                    candidate = match apply_rollback_to_entry(&candidate, revision) {
+                        Ok(c) => c,
+                        Err(err) => return map_store_error(err),
+                    };
+                }
+                match state
+                    .functions
+                    .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+                {
+                    Ok(()) => {
+                        pending_created = None;
+                        if will_finish {
+                            return HttpResponse::json(200, "OK", &entry_to_json(&candidate));
+                        }
+                        current = Some(candidate);
+                        continue;
+                    }
+                    Err(FunctionBackingError::CasMismatch { current: next }) => {
+                        cas_conflicts += 1;
+                        if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                            return store_conflict_response(
+                                "exhausted compare-and-set retries rolling back function",
+                            );
+                        }
+                        current = next.map(|b| *b);
+                        continue;
+                    }
+                    Err(FunctionBackingError::Unavailable(msg)) => {
+                        return store_unavailable_response(&msg);
+                    }
+                }
+            }
+            if !exited.is_empty() {
+                pruned_replicas = Some(live.iter().map(|(r, _)| *r).collect());
+            }
+        }
+
+        let mut base = entry.clone();
+        if let Some(kept) = pruned_replicas
+            && let Some(rev_mut) = base.revisions.get_mut(&revision)
+        {
+            rev_mut.replicas = kept;
+        }
+        let candidate = match apply_rollback_to_entry(&base, revision) {
+            Ok(c) => c,
+            Err(err) => return map_store_error(err),
+        };
+        match state
+            .functions
+            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+        {
+            Ok(()) => return HttpResponse::json(200, "OK", &entry_to_json(&candidate)),
+            Err(FunctionBackingError::CasMismatch { current: next }) => {
+                cas_conflicts += 1;
+                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                    return store_conflict_response(
+                        "exhausted compare-and-set retries rolling back function",
+                    );
+                }
+                current = next.map(|b| *b);
+            }
+            Err(FunctionBackingError::Unavailable(msg)) => {
+                return store_unavailable_response(&msg);
+            }
+        }
     }
 }
 
@@ -1944,35 +2730,124 @@ fn handle_retire_revision(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
-        return not_found("function pool not found");
+    let mut current = match state.functions.load_entry_fresh(tenant_id, name) {
+        Ok(opt) => opt,
+        Err(err) => return map_store_error(err),
     };
-    if entry.current.revision == revision {
-        return bad_request(&format!("cannot retire current revision {revision}"));
-    }
-    let Some(stored_rev) = entry.revisions.get(&revision) else {
-        return not_found("function revision not found");
-    };
-    if let Err(resp) = stop_revision_replicas(
-        tenant_id,
-        name,
-        revision,
-        stored_rev.replicas.clone(),
-        auth,
-        state,
-    ) {
-        return resp;
-    }
+    let mut handled_by_us: BTreeMap<JobId, bool> = BTreeMap::new();
+    let mut cas_conflicts: usize = 0;
 
-    match state.functions.retire_revision(tenant_id, name, revision) {
-        Ok(()) => {
-            let mut obj = JsonObject::new();
-            obj.insert("deleted".into(), JsonValue::from(true));
-            obj.insert("name".into(), JsonValue::from(name));
-            obj.insert("revision".into(), JsonValue::from(revision));
-            HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+    loop {
+        let Some(entry) = current.clone() else {
+            return not_found("function pool not found");
+        };
+        if entry.current.revision == revision {
+            return bad_request(&format!("cannot retire current revision {revision}"));
         }
-        Err(err) => map_store_error(err),
+        let Some(stored_rev) = entry.revisions.get(&revision) else {
+            return not_found("function revision not found");
+        };
+
+        let next_rep = stored_rev
+            .replicas
+            .iter()
+            .rev()
+            .find(|r| !handled_by_us.contains_key(&r.job_id))
+            .copied();
+
+        if let Some(rep) = next_rep {
+            let status = match state.backend.query_job(rep.job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found || status.state == JobState::Exited {
+                handled_by_us.insert(rep.job_id, true);
+            } else {
+                match execute_terminate(rep.job_id, DEFAULT_TERMINATE_GRACE_MS, auth, state, None) {
+                    Ok(success) => {
+                        let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
+                            || state
+                                .backend
+                                .query_job(rep.job_id)
+                                .is_ok_and(|q| !q.found || q.state == JobState::Exited);
+                        handled_by_us.insert(rep.job_id, exited_now);
+                    }
+                    Err(TerminateOpError::NotFound) => {
+                        handled_by_us.insert(rep.job_id, true);
+                    }
+                    Err(err) => return terminate_error_response(err, rep.job_id, true),
+                }
+            }
+        }
+
+        let all_handled = stored_rev
+            .replicas
+            .iter()
+            .all(|r| handled_by_us.contains_key(&r.job_id));
+
+        if all_handled {
+            let candidate = match apply_retire_to_entry(&entry, revision) {
+                Ok(c) => c,
+                Err(err) => return map_store_error(err),
+            };
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+            {
+                Ok(()) => {
+                    state
+                        .functions
+                        .remove_last_sample(tenant_id, name, revision);
+                    let mut obj = JsonObject::new();
+                    obj.insert("deleted".into(), JsonValue::from(true));
+                    obj.insert("name".into(), JsonValue::from(name));
+                    obj.insert("revision".into(), JsonValue::from(revision));
+                    return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        return store_conflict_response(
+                            "exhausted compare-and-set retries retiring revision",
+                        );
+                    }
+                    current = next.map(|b| *b);
+                    continue;
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return store_unavailable_response(&msg);
+                }
+            }
+        }
+
+        // Persist stop progress made so far before moving to the next replica.
+        let mut candidate = entry.clone();
+        if let Some(rev_mut) = candidate.revisions.get_mut(&revision) {
+            apply_handled_replicas(&mut rev_mut.replicas, &handled_by_us);
+        }
+        if candidate == entry {
+            continue;
+        }
+        match state
+            .functions
+            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+        {
+            Ok(()) => {
+                current = Some(candidate);
+            }
+            Err(FunctionBackingError::CasMismatch { current: next }) => {
+                cas_conflicts += 1;
+                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                    return store_conflict_response(
+                        "exhausted compare-and-set retries retiring revision",
+                    );
+                }
+                current = next.map(|b| *b);
+            }
+            Err(FunctionBackingError::Unavailable(msg)) => {
+                return store_unavailable_response(&msg);
+            }
+        }
     }
 }
 
@@ -1986,6 +2861,8 @@ fn map_store_error(err: FunctionPoolError) -> HttpResponse {
         err @ FunctionPoolError::RevisionConflict { .. } => {
             HttpResponse::error(true, 409, "Conflict", "revision_conflict", &err.to_string())
         }
+        FunctionPoolError::Unavailable(msg) => store_unavailable_response(&msg),
+        FunctionPoolError::Conflict(msg) => store_conflict_response(&msg),
     }
 }
 
@@ -2003,29 +2880,116 @@ fn handle_delete_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
-        return not_found("function pool not found");
+    let mut current = match state.functions.load_entry_fresh(tenant_id, name) {
+        Ok(opt) => opt,
+        Err(err) => return map_store_error(err),
     };
-    for (&rev_num, stored_rev) in &entry.revisions {
-        if let Err(resp) = stop_revision_replicas(
-            tenant_id,
-            name,
-            rev_num,
-            stored_rev.replicas.clone(),
-            auth,
-            state,
-        ) {
-            return resp;
+    let mut handled_by_us: BTreeMap<JobId, bool> = BTreeMap::new();
+    let mut cas_conflicts: usize = 0;
+
+    loop {
+        let Some(entry) = current.clone() else {
+            return not_found("function pool not found");
+        };
+
+        let next_rep = entry.revisions.values().find_map(|stored_rev| {
+            stored_rev
+                .replicas
+                .iter()
+                .rev()
+                .find(|r| !handled_by_us.contains_key(&r.job_id))
+                .copied()
+        });
+
+        if let Some(rep) = next_rep {
+            let status = match state.backend.query_job(rep.job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found || status.state == JobState::Exited {
+                handled_by_us.insert(rep.job_id, true);
+            } else {
+                match execute_terminate(rep.job_id, DEFAULT_TERMINATE_GRACE_MS, auth, state, None) {
+                    Ok(success) => {
+                        let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
+                            || state
+                                .backend
+                                .query_job(rep.job_id)
+                                .is_ok_and(|q| !q.found || q.state == JobState::Exited);
+                        handled_by_us.insert(rep.job_id, exited_now);
+                    }
+                    Err(TerminateOpError::NotFound) => {
+                        handled_by_us.insert(rep.job_id, true);
+                    }
+                    Err(err) => return terminate_error_response(err, rep.job_id, true),
+                }
+            }
+        }
+
+        let all_handled = entry.revisions.values().all(|stored_rev| {
+            stored_rev
+                .replicas
+                .iter()
+                .all(|r| handled_by_us.contains_key(&r.job_id))
+        });
+
+        if all_handled {
+            match state
+                .functions
+                .cas_entry(tenant_id, name, Some(&entry), None)
+            {
+                Ok(()) => {
+                    state.functions.remove_all_last_samples(tenant_id, name);
+                    let mut obj = JsonObject::new();
+                    obj.insert("deleted".into(), JsonValue::from(true));
+                    obj.insert("name".into(), JsonValue::from(name));
+                    return HttpResponse::json(200, "OK", &JsonValue::Object(obj));
+                }
+                Err(FunctionBackingError::CasMismatch { current: next }) => {
+                    cas_conflicts += 1;
+                    if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                        return store_conflict_response(
+                            "exhausted compare-and-set retries deleting function",
+                        );
+                    }
+                    current = next.map(|b| *b);
+                    continue;
+                }
+                Err(FunctionBackingError::Unavailable(msg)) => {
+                    return store_unavailable_response(&msg);
+                }
+            }
+        }
+
+        // Persist stop progress across revisions before continuing.
+        let mut candidate = entry.clone();
+        for rev_mut in candidate.revisions.values_mut() {
+            apply_handled_replicas(&mut rev_mut.replicas, &handled_by_us);
+        }
+        if candidate == entry {
+            continue;
+        }
+        match state
+            .functions
+            .cas_entry(tenant_id, name, Some(&entry), Some(&candidate))
+        {
+            Ok(()) => {
+                current = Some(candidate);
+            }
+            Err(FunctionBackingError::CasMismatch { current: next }) => {
+                cas_conflicts += 1;
+                if cas_conflicts > MAX_FUNCTION_CAS_RETRIES {
+                    return store_conflict_response(
+                        "exhausted compare-and-set retries deleting function",
+                    );
+                }
+                current = next.map(|b| *b);
+            }
+            Err(FunctionBackingError::Unavailable(msg)) => {
+                return store_unavailable_response(&msg);
+            }
         }
     }
-
-    if !state.functions.delete(tenant_id, name) {
-        return not_found("function pool not found");
-    }
-    let mut obj = JsonObject::new();
-    obj.insert("deleted".into(), JsonValue::from(true));
-    obj.insert("name".into(), JsonValue::from(name));
-    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
 fn resolve_target_tenant(req: &HttpRequest, auth: AuthIdentity) -> Result<TenantId, HttpResponse> {

@@ -21,6 +21,7 @@ pub mod constraints;
 pub mod cron;
 mod cursor;
 pub mod directory;
+mod function_store;
 pub mod functions;
 mod http;
 pub mod internal_ingress;
@@ -60,6 +61,7 @@ pub use directory::{
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
     PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
+pub use function_store::{FUNCTION_CACHE_AGE_HEADER, FUNCTION_STORE_POLL_INTERVAL};
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
     MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
@@ -842,6 +844,7 @@ impl ApiServer {
                 break;
             }
         }
+        self.state.functions.shutdown();
         self.state.backend.shutdown();
     }
 }
