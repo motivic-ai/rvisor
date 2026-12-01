@@ -38,7 +38,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls_pki_types::{CertificateDer, ServerName};
 use rvisor_blob::split::WardenBuildTrustStore;
@@ -1753,21 +1753,60 @@ pub fn send_mtls_http_request(
         )));
     }
 
+    let deadline = Instant::now() + timeout;
     let stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
 
     let conn = rustls::ClientConnection::new(tls_config, server_name)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let mut tls_stream = rustls::StreamOwned::new(conn, stream);
 
     while tls_stream.conn.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "registry mTLS client handshake timed out",
+            )
+            .into());
+        }
+        tls_stream.sock.set_read_timeout(Some(rem))?;
+        tls_stream.sock.set_write_timeout(Some(rem))?;
         match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok((0, 0)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF during registry mTLS client handshake",
+                )
+                .into());
+            }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("registry mTLS client handshake timed out: {err}"),
+                )
+                .into());
+            }
             Err(err) => return Err(err.into()),
         }
     }
+
+    let io_rem = deadline.saturating_duration_since(Instant::now());
+    if io_rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "registry mTLS request timed out after handshake",
+        )
+        .into());
+    }
+    tls_stream.sock.set_read_timeout(Some(io_rem))?;
+    tls_stream.sock.set_write_timeout(Some(io_rem))?;
 
     let header = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2009,11 +2048,25 @@ fn handle_connection(
         return;
     };
     let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+    let handshake_deadline = Instant::now() + IO_TIMEOUT;
     while tls_stream.conn.is_handshaking() {
+        let rem = handshake_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        if tls_stream.sock.set_read_timeout(Some(rem)).is_err()
+            || tls_stream.sock.set_write_timeout(Some(rem)).is_err()
+        {
+            return;
+        }
         match tls_stream.conn.complete_io(&mut tls_stream.sock) {
+            Ok((0, 0)) => return,
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
+                let _ = tls_stream
+                    .sock
+                    .set_write_timeout(Some(Duration::from_secs(1).min(rem)));
                 while tls_stream.conn.wants_write() {
                     match tls_stream.conn.write_tls(&mut tls_stream.sock) {
                         Ok(0) => break,
@@ -2027,6 +2080,8 @@ fn handle_connection(
             }
         }
     }
+    let _ = tls_stream.sock.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = tls_stream.sock.set_write_timeout(Some(IO_TIMEOUT));
 
     let response = match read_http_request(&mut tls_stream) {
         Ok(req) => handler.handle(&req),
