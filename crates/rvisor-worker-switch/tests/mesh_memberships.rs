@@ -1235,15 +1235,33 @@ fn cached_address_after_removal_two_switches_stale_location_cache() {
     assert_eq!(sw2.stats().tunnel_rx_datagrams, 1);
     assert_eq!(sw2.stats().cross_tenant_drops, 0);
 
-    // Remove B's membership on sw2 ONLY; sw1's location cache and the directory entry it read
-    // are stale and still list `mesh`.
+    // Remove B's membership on sw2 and update the location directory immediately (no meshes);
+    // only sw1's location cache still holds the stale entry listing `mesh`.
     sw2.set_mesh_memberships(job_b, MeshSet::EMPTY).unwrap();
+    let updated_b = LocationEntry {
+        job_id: job_b,
+        worker_id: sw2.worker_id(),
+        worker_addr: sw2.local_tunnel_addr(),
+        region_id: sw2.region_id(),
+        epoch: PlacementEpoch(1),
+        tenant_id: 1,
+        network_id: 20,
+        mesh_ids: MeshSet::EMPTY,
+    };
+    assert!(cluster.locations.upsert(updated_b));
+    assert_eq!(
+        sw1.cached_location(job_b)
+            .expect("sw1 must still hold B's stale cached location")
+            .mesh_ids,
+        mesh
+    );
 
     // This is the bound on staleness: the destination check holds at once, while the source check
     // holds after the location cache entry's lifetime.
     //
-    // Phase 1 (stale source view): sw1 may forward into the tunnel, and sw2 drops immediately at
-    // destination re-validation and delivers nothing.
+    // Phase 1 (stale location cache despite updated directory): sw1 forwards into the tunnel only
+    // because of its cached entry, and sw2 drops immediately at destination re-validation and
+    // delivers nothing.
     send_udp_v6(&warden_a, ip_a, cached_ip_b, b"stale-cache-dest-drop");
     poll_until(
         "destination-side revalidation drop on sw2",
@@ -1257,20 +1275,8 @@ fn cached_address_after_removal_two_switches_stale_location_cache() {
     assert_eq!(sw2.stats().cross_tenant_drops, 1);
     assert!(recv_one(&warden_b).is_none());
 
-    // Phase 2 (after directory update and cache TTL expiry): update B's directory entry to have
-    // no meshes and advance the ManualClock past sw1's location cache TTL.
-    let updated_b = LocationEntry {
-        job_id: job_b,
-        worker_id: sw2.worker_id(),
-        worker_addr: sw2.local_tunnel_addr(),
-        region_id: sw2.region_id(),
-        epoch: PlacementEpoch(1),
-        tenant_id: 1,
-        network_id: 20,
-        mesh_ids: MeshSet::EMPTY,
-    };
-    assert!(cluster.locations.upsert(updated_b));
-
+    // Phase 2 (cache TTL expiry alone): advance the ManualClock by sw1's location cache lifetime;
+    // the stale cached entry expires without any further directory update.
     let ttl_ms = SwitchConfig::new(1, 1, cluster.inter_region_key, cluster.policy_token_key)
         .location_cache_ttl_ms;
     cluster.clock.advance_ms(ttl_ms);
@@ -1332,8 +1338,12 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
 
         cluster.aliases.set_alias(tenant_id, mesh_x, "db", job_c);
         cluster.aliases.set_alias(tenant_id, mesh_y, "db", job_b);
+        cluster
+            .aliases
+            .set_alias(tenant_id, mesh_y, "only-y", job_b);
 
-        // Positive DNS: A's `db` resolves to C; A resolves C's job-id; B's `db` resolves to B.
+        // Positive DNS: A's `db` resolves to C; A resolves C's job-id; B's `db` and `only-y`
+        // resolve to B.
         let resp_a_db = query_dns_aaaa(&sw, &warden_a, ip_a, 1, "db.rvisor.internal");
         assert_eq!(parse_single_aaaa_answer(&resp_a_db), ip_c);
 
@@ -1345,6 +1355,9 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
         let b_db_ip = parse_single_aaaa_answer(&resp_b_db);
         assert_eq!(b_db_ip, ip_b);
         assert_ne!(b_db_ip, ip_c);
+
+        let resp_b_only_y = query_dns_aaaa(&sw, &warden_b, ip_b, 4, "only-y.rvisor.internal");
+        assert_eq!(parse_single_aaaa_answer(&resp_b_only_y), ip_b);
 
         // Positive data path: A reaches C on X.
         send_udp_v6(&warden_a, ip_a, ip_c, b"env-one-sw-a-to-c");
@@ -1367,16 +1380,27 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
         assert_eq!(sw.stats().local_forwarded_frames, 1);
         assert_eq!(sw.stats().mesh_forwarded_frames, 1);
 
-        // Negative DNS: A's query for B's job-id name matches a nonexistent name.
+        // Negative DNS: A's queries for B's job-id name and for Y-only alias `only-y` match a
+        // nonexistent name.
         let job_b_name = format_sandbox_internal_name(job_b);
         let unknown_name = "does-not-exist.rvisor.internal";
         let (unknown_wire, unknown_msg) =
-            query_dns_aaaa_wire(&sw, &warden_a, ip_a, 4, unknown_name);
-        let (b_wire, b_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 5, &job_b_name);
+            query_dns_aaaa_wire(&sw, &warden_a, ip_a, 5, unknown_name);
+        let (b_wire, b_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 6, &job_b_name);
         assert_same_negative_dns_reply(
             &job_b_name,
             &b_wire,
             &b_msg,
+            unknown_name,
+            &unknown_wire,
+            &unknown_msg,
+        );
+        let only_y_name = "only-y.rvisor.internal";
+        let (only_y_wire, only_y_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 7, only_y_name);
+        assert_same_negative_dns_reply(
+            only_y_name,
+            &only_y_wire,
+            &only_y_msg,
             unknown_name,
             &unknown_wire,
             &unknown_msg,
@@ -1398,6 +1422,9 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
 
         cluster.aliases.set_alias(tenant_id, mesh_x, "db", job_c);
         cluster.aliases.set_alias(tenant_id, mesh_y, "db", job_b);
+        cluster
+            .aliases
+            .set_alias(tenant_id, mesh_y, "only-y", job_b);
 
         // Positive DNS across two switches.
         let resp_a_db = query_dns_aaaa(&sw1, &warden_a, ip_a, 1, "db.rvisor.internal");
@@ -1411,6 +1438,9 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
         let b_db_ip = parse_single_aaaa_answer(&resp_b_db);
         assert_eq!(b_db_ip, ip_b);
         assert_ne!(b_db_ip, ip_c);
+
+        let resp_b_only_y = query_dns_aaaa(&sw2, &warden_b, ip_b, 4, "only-y.rvisor.internal");
+        assert_eq!(parse_single_aaaa_answer(&resp_b_only_y), ip_b);
 
         // Positive two-switch data path: A on sw1 reaches C on sw2 via mesh X.
         send_udp_v6(&warden_a, ip_a, ip_c, b"env-two-sw-a-to-c");
@@ -1440,16 +1470,27 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
         assert_eq!(sw2.stats().cross_tenant_drops, 0);
         assert!(recv_one(&warden_b).is_none());
 
-        // Negative DNS on sw1: A's query for B's job-id name matches a nonexistent name.
+        // Negative DNS on sw1: A's queries for B's job-id name and for Y-only alias `only-y`
+        // match a nonexistent name.
         let job_b_name = format_sandbox_internal_name(job_b);
         let unknown_name = "does-not-exist.rvisor.internal";
         let (unknown_wire, unknown_msg) =
-            query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 4, unknown_name);
-        let (b_wire, b_msg) = query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 5, &job_b_name);
+            query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 5, unknown_name);
+        let (b_wire, b_msg) = query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 6, &job_b_name);
         assert_same_negative_dns_reply(
             &job_b_name,
             &b_wire,
             &b_msg,
+            unknown_name,
+            &unknown_wire,
+            &unknown_msg,
+        );
+        let only_y_name = "only-y.rvisor.internal";
+        let (only_y_wire, only_y_msg) = query_dns_aaaa_wire(&sw1, &warden_a, ip_a, 7, only_y_name);
+        assert_same_negative_dns_reply(
+            only_y_name,
+            &only_y_wire,
+            &only_y_msg,
             unknown_name,
             &unknown_wire,
             &unknown_msg,
@@ -1517,4 +1558,166 @@ fn same_mesh_name_in_two_environments_is_two_meshes() {
         assert_eq!(sw2.stats().cross_tenant_drops, 1);
         assert!(recv_one(&warden_b).is_none());
     }
+}
+
+#[test]
+fn partial_removal_keeps_the_remaining_mesh_and_hides_the_removed_meshs_alias() {
+    let cluster = MeshCluster::new();
+    let sw = cluster.spawn_switch(1, 1);
+
+    let tenant_id = 1u64;
+    let mesh_x = MESH_ID_BIT | 0x5001;
+    let mesh_y = MESH_ID_BIT | 0x5002;
+    let set_xy = MeshSet::new(&[mesh_x, mesh_y]).unwrap();
+    let set_x = MeshSet::new(&[mesh_x]).unwrap();
+    let set_y = MeshSet::new(&[mesh_y]).unwrap();
+
+    let job_a = JobId::new(6, 1);
+    let job_p = JobId::new(6, 2);
+    let job_q = JobId::new(6, 3);
+    let (ip_a, warden_a) = cluster.register(&sw, job_a, tenant_id, 10, set_xy);
+    let (ip_p, warden_p) = cluster.register(&sw, job_p, tenant_id, 20, set_x);
+    let (ip_q, warden_q) = cluster.register(&sw, job_q, tenant_id, 30, set_y);
+
+    cluster.aliases.set_alias(tenant_id, mesh_x, "px", job_p);
+    cluster.aliases.set_alias(tenant_id, mesh_y, "qy", job_q);
+
+    let job_p_name = format_sandbox_internal_name(job_p);
+    let job_q_name = format_sandbox_internal_name(job_q);
+
+    // Positive DNS: A resolves both aliases and both job-id names, caching P's and Q's addresses.
+    let cached_ip_p = parse_single_aaaa_answer(&query_dns_aaaa(
+        &sw,
+        &warden_a,
+        ip_a,
+        1,
+        "px.rvisor.internal",
+    ));
+    assert_eq!(cached_ip_p, ip_p);
+
+    let cached_ip_q = parse_single_aaaa_answer(&query_dns_aaaa(
+        &sw,
+        &warden_a,
+        ip_a,
+        2,
+        "qy.rvisor.internal",
+    ));
+    assert_eq!(cached_ip_q, ip_q);
+
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(&sw, &warden_a, ip_a, 3, &job_p_name)),
+        ip_p
+    );
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(&sw, &warden_a, ip_a, 4, &job_q_name)),
+        ip_q
+    );
+
+    // Positive data path: A <-> P on mesh X and A -> Q on mesh Y.
+    send_udp_v6(&warden_a, ip_a, cached_ip_p, b"partial-before-a-to-p");
+    let mut got_p = None;
+    poll_until("positive A->P delivery on mesh X", &[&sw], || {
+        got_p = recv_one(&warden_p);
+        got_p.is_some()
+    });
+    assert!(got_p.unwrap().payload.ends_with(b"partial-before-a-to-p"));
+
+    send_udp_v6(&warden_p, ip_p, ip_a, b"partial-before-p-to-a");
+    let mut got_a = None;
+    poll_until("positive P->A delivery on mesh X", &[&sw], || {
+        got_a = recv_one(&warden_a);
+        got_a.is_some()
+    });
+    assert!(got_a.unwrap().payload.ends_with(b"partial-before-p-to-a"));
+
+    send_udp_v6(&warden_a, ip_a, cached_ip_q, b"partial-before-a-to-q");
+    let mut got_q = None;
+    poll_until("positive A->Q delivery on mesh Y", &[&sw], || {
+        got_q = recv_one(&warden_q);
+        got_q.is_some()
+    });
+    assert!(got_q.unwrap().payload.ends_with(b"partial-before-a-to-q"));
+
+    let st = sw.stats();
+    assert_eq!(st.local_forwarded_frames, 3);
+    assert_eq!(st.mesh_forwarded_frames, 3);
+    assert_eq!(st.cross_tenant_drops, 0);
+
+    // Partial removal: remove mesh X from A while keeping mesh Y.
+    sw.set_mesh_memberships(job_a, set_y).unwrap();
+    assert_eq!(sw.mesh_memberships(job_a), Some(set_y));
+
+    // Remaining mesh Y still works: A reaches Q and resolves `qy` and Q's job-id name.
+    send_udp_v6(&warden_a, ip_a, cached_ip_q, b"partial-after-a-to-q");
+    let mut got_q_after = None;
+    poll_until("post-removal A->Q delivery on mesh Y", &[&sw], || {
+        got_q_after = recv_one(&warden_q);
+        got_q_after.is_some()
+    });
+    assert!(
+        got_q_after
+            .unwrap()
+            .payload
+            .ends_with(b"partial-after-a-to-q")
+    );
+    assert_eq!(sw.stats().local_forwarded_frames, 4);
+    assert_eq!(sw.stats().mesh_forwarded_frames, 4);
+    assert_eq!(sw.stats().cross_tenant_drops, 0);
+
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(
+            &sw,
+            &warden_a,
+            ip_a,
+            5,
+            "qy.rvisor.internal"
+        )),
+        ip_q
+    );
+    assert_eq!(
+        parse_single_aaaa_answer(&query_dns_aaaa(&sw, &warden_a, ip_a, 6, &job_q_name)),
+        ip_q
+    );
+
+    // Removed mesh X is blocked in both directions: A -> cached_ip_p and P -> A are dropped.
+    send_udp_v6(&warden_a, ip_a, cached_ip_p, b"partial-after-a-to-p-denied");
+    poll_until("post-removal A->P cross_tenant_drops", &[&sw], || {
+        sw.stats().cross_tenant_drops == 1
+    });
+    assert!(recv_one(&warden_p).is_none());
+
+    send_udp_v6(&warden_p, ip_p, ip_a, b"partial-after-p-to-a-denied");
+    poll_until("post-removal P->A cross_tenant_drops", &[&sw], || {
+        sw.stats().cross_tenant_drops == 2
+    });
+    assert!(recv_one(&warden_a).is_none());
+
+    let st = sw.stats();
+    assert_eq!(st.local_forwarded_frames, 4);
+    assert_eq!(st.mesh_forwarded_frames, 4);
+    assert_eq!(st.cross_tenant_drops, 2);
+
+    // Removed mesh X's alias `px` and P's job-id name match a nonexistent name byte-for-byte
+    // apart from txid and echoed question name.
+    let unknown_name = "does-not-exist.rvisor.internal";
+    let px_name = "px.rvisor.internal";
+    let (unknown_wire, unknown_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 7, unknown_name);
+    let (px_wire, px_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 8, px_name);
+    assert_same_negative_dns_reply(
+        px_name,
+        &px_wire,
+        &px_msg,
+        unknown_name,
+        &unknown_wire,
+        &unknown_msg,
+    );
+    let (p_id_wire, p_id_msg) = query_dns_aaaa_wire(&sw, &warden_a, ip_a, 9, &job_p_name);
+    assert_same_negative_dns_reply(
+        &job_p_name,
+        &p_id_wire,
+        &p_id_msg,
+        unknown_name,
+        &unknown_wire,
+        &unknown_msg,
+    );
 }
