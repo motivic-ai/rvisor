@@ -32,7 +32,7 @@ use rvisor_protocol::{JobId, TenantId};
 use crate::proxy_tier::{
     AcmeChallengeLookup, BalancingPolicy, ExposureMode, HashKeySource, IngressDirectory,
     IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
-    ServicePool, WakeupError, is_valid_acme_token, normalize_hostname,
+    ServicePool, WakeDemand, WakeupError, is_valid_acme_token, normalize_hostname,
 };
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
@@ -1006,11 +1006,16 @@ impl ApiReplicaWakeup {
     }
 
     /// Call `POST /v1/internal/ingress/wakeup` for `service_id` and parse the raw response.
-    pub fn wakeup_service(&self, service_id: &str) -> Result<WakeupResponse, ApiClientError> {
+    pub fn wakeup_service(
+        &self,
+        service_id: &str,
+        demand: WakeDemand,
+    ) -> Result<WakeupResponse, ApiClientError> {
         if service_id.trim().is_empty() {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
-        let timeout_ms = self.timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        let effective_timeout = self.timeout.min(demand.wait);
+        let timeout_ms = effective_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
         let mut obj = BTreeMap::new();
         obj.insert(
             "service_id".to_owned(),
@@ -1020,11 +1025,15 @@ impl ApiReplicaWakeup {
             "timeout_ms".to_owned(),
             json::JsonValue::Number(json::JsonNumber::Uint(timeout_ms)),
         );
+        obj.insert(
+            "queued".to_owned(),
+            json::JsonValue::Number(json::JsonNumber::Uint(demand.queued as u64)),
+        );
         let body = json::JsonValue::Object(obj).to_json_string();
         let io_timeout = self
             .config
             .io_timeout
-            .max(self.timeout.saturating_add(Duration::from_secs(1)));
+            .max(effective_timeout.saturating_add(Duration::from_secs(1)));
 
         let resp = self.client.request(
             "POST",
@@ -1078,9 +1087,9 @@ impl ApiReplicaWakeup {
 }
 
 impl ReplicaWakeup for ApiReplicaWakeup {
-    fn ensure_replica(&self, service_id: &str) -> Result<(), WakeupError> {
+    fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
         let resp = self
-            .wakeup_service(service_id)
+            .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
         // 1. Advance observed directory_version and invalidate cached hostname(s) for this service.

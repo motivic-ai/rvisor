@@ -1879,6 +1879,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             max_held_connections_per_service: 16,
             max_held_connections_global: 64,
             max_held_bytes_global: 1024 * 1024,
+            ..ScaleFromZeroConfig::default()
         },
         wakeup.clone(),
     ));
