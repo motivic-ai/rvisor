@@ -207,8 +207,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
     }
 
     /// Register or update an active file lease so it is re-presented on reconnect.
+    /// Never regresses an already-tracked newer lease epoch for the same inode.
     pub fn track_file_lease(&self, inode: InodeId, mode: LeaseMode, epoch: LeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::File(inode)),
+            Some(HeldLease::File { epoch: existing, .. }) if *existing > epoch
+        ) {
+            return;
+        }
         st.held_leases.insert(
             LeaseKey::File(inode),
             HeldLease::File { inode, mode, epoch },
@@ -221,20 +228,27 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::File(inode));
     }
 
-    /// Remove a file lease from reconnect re-presentation only if its tracked epoch matches `epoch`.
+    /// Remove a file lease from reconnect re-presentation if its tracked epoch is at most `epoch`.
     pub fn untrack_file_lease_epoch(&self, inode: InodeId, epoch: LeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             st.held_leases.get(&LeaseKey::File(inode)),
-            Some(HeldLease::File { epoch: e, .. }) if *e == epoch
+            Some(HeldLease::File { epoch: e, .. }) if *e <= epoch
         ) {
             st.held_leases.remove(&LeaseKey::File(inode));
         }
     }
 
     /// Register or update an active directory lease so it is re-presented on reconnect.
+    /// Never regresses an already-tracked newer lease epoch for the same directory.
     pub fn track_dir_lease(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.held_leases.get(&LeaseKey::Dir(dir_inode)),
+            Some(HeldLease::Dir { epoch: existing, .. }) if *existing > epoch
+        ) {
+            return;
+        }
         st.held_leases.insert(
             LeaseKey::Dir(dir_inode),
             HeldLease::Dir { dir_inode, epoch },
@@ -247,12 +261,12 @@ impl<T: VolumeTransport> VolumeSession<T> {
         st.held_leases.remove(&LeaseKey::Dir(dir_inode));
     }
 
-    /// Remove a directory lease from reconnect re-presentation only if its tracked epoch matches `epoch`.
+    /// Remove a directory lease from reconnect re-presentation if its tracked epoch is at most `epoch`.
     pub fn untrack_dir_lease_epoch(&self, dir_inode: InodeId, epoch: DirLeaseEpoch) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             st.held_leases.get(&LeaseKey::Dir(dir_inode)),
-            Some(HeldLease::Dir { epoch: e, .. }) if *e == epoch
+            Some(HeldLease::Dir { epoch: e, .. }) if *e <= epoch
         ) {
             st.held_leases.remove(&LeaseKey::Dir(dir_inode));
         }
