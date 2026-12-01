@@ -91,8 +91,9 @@ class Guest:
         checked(['/bin/mkdir', self.work])
         encoded = base64.b64encode(packed).decode()
         chunks = [encoded[i:i+48000] for i in range(0, len(encoded), 48000)]
-        for i in range(0, len(chunks), 6):
-            checked([GUEST_PYTHON, '-c', "import base64,sys;open('payload','ab').write(base64.b64decode(''.join(sys.argv[1:])))", *chunks[i:i+6]], self.work)
+        batch = 6 if self.rvisor else 1
+        for i in range(0, len(chunks), batch):
+            checked([GUEST_PYTHON, '-c', "import base64,sys;open('payload','ab').write(base64.b64decode(''.join(sys.argv[1:])))", *chunks[i:i+batch]], self.work)
         checked([GUEST_PYTHON, '-c', "import hashlib,tarfile,pathlib,sys;p=pathlib.Path('payload');assert hashlib.sha256(p.read_bytes()).hexdigest()==sys.argv[1];t=tarfile.open(p);t.extractall(filter='data');p.unlink()", hashlib.sha256(packed).hexdigest()], self.work)
 
     def run(self, argv):
