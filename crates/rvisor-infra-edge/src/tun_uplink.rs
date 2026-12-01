@@ -4,8 +4,10 @@
 //! and worker switches over RVTN v2 authenticated UDP tunnels using [`EdgeRouter`].
 //!
 //! **Zero per-flow state**: `EdgeTunNode` holds no connection table and no TCP/UDP flow state.
-//! Every inbound packet from the TUN device is routed solely by [`EdgeRouter::route_internet_packet_fast`]
-//! using its [`PortBlockLookup`] (e.g. `ReplicatedPortBlockLookup`) and [`LocationLookup`] directory.
+//! Every inbound packet from the TUN device is checked first by
+//! [`EdgeRouter::route_edge_ingress_packet_fast`] (when edge ingress is configured) and otherwise
+//! routed by [`EdgeRouter::route_internet_packet_fast`] using its [`PortBlockLookup`] (e.g.
+//! `ReplicatedPortBlockLookup`) and [`LocationLookup`] directory.
 //! Live-moving a sandbox from Worker A to Worker B requires updating only its location directory
 //! / `PlacementEpoch`; `EdgeTunNode` requires zero connection migration.
 
@@ -199,8 +201,9 @@ mod linux_impl {
     ///   IP packets directly to the TUN device.
     /// - **Inbound (`rvisor-edge-tun-in`)**: waits via `poll(2)` on the TUN device (`IFF_TUN |
     ///   IFF_NO_PI`) and shutdown `eventfd`, drains all available raw L3 IP packets, resolves
-    ///   destination sandbox and current worker via [`EdgeRouter::route_internet_packet_fast`],
-    ///   and transmits RVTN v2 HMAC-authenticated datagrams to the target worker switch.
+    ///   destination sandbox and current worker via [`EdgeRouter::route_edge_ingress_packet_fast`]
+    ///   first and then [`EdgeRouter::route_internet_packet_fast`], and transmits RVTN v2
+    ///   HMAC-authenticated datagrams to the target worker switch.
     ///
     /// Cleanly stops and joins both threads on [`Self::shutdown`] or [`Drop`].
     pub struct EdgeTunNode {
@@ -244,6 +247,9 @@ mod linux_impl {
             tun: Tun,
             config: EdgeTunConfig,
         ) -> io::Result<Self> {
+            router
+                .validate_config()
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
             tun.set_nonblocking(true)?;
             let tun_name = tun.name()?.name().to_string_lossy().into_owned();
 
@@ -344,6 +350,16 @@ mod linux_impl {
                                         }
                                     }
                                 }
+                                WorkerControlAction::EmitEdgeIngressReply { payload } => {
+                                    match write_tun_packet(&tun_bg, &payload) {
+                                        Ok(_) => {
+                                            stats_bg.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(_) => {
+                                            stats_bg.tun_tx_errors.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
                                 WorkerControlAction::MovedApplied {
                                     released_actions, ..
                                 } => {
@@ -405,11 +421,19 @@ mod linux_impl {
                                         let now = Instant::now();
                                         let outcome = {
                                             let mut guard = router_bg.lock().unwrap();
-                                            guard.route_internet_packet_fast(
-                                                &rx_buf[..n],
-                                                now,
-                                                &mut tx_buf,
-                                            )
+                                            guard
+                                                .route_edge_ingress_packet_fast(
+                                                    &rx_buf[..n],
+                                                    now,
+                                                    &mut tx_buf,
+                                                )
+                                                .unwrap_or_else(|| {
+                                                    guard.route_internet_packet_fast(
+                                                        &rx_buf[..n],
+                                                        now,
+                                                        &mut tx_buf,
+                                                    )
+                                                })
                                         };
                                         match outcome {
                                             FastRouteOutcome::ForwardToWorker {
