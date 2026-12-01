@@ -139,10 +139,12 @@ impl Drop for ScriptedApi {
     }
 }
 
+const MAX_MOCK_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
 fn read_head(conn: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
+    while !buf.ends_with(b"\r\n\r\n") && buf.len() < MAX_MOCK_HTTP_HEADER_BYTES {
         match conn.read(&mut byte) {
             Ok(1) => buf.push(byte[0]),
             _ => break,

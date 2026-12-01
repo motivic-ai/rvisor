@@ -177,13 +177,13 @@ impl VirtioDevice for EchoDevice {
         queues: &mut [Queue],
         mem: &GuestMemory,
         irq: &dyn Interrupt,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         {
             let mut st = self.stats.lock().expect("stats lock");
             st.notify_count += 1;
         }
         let Some(q) = queues.get_mut(queue) else {
-            return Ok(());
+            return Ok(false);
         };
         let q_size = usize::from(q.size());
         let mut pushed = false;
@@ -266,7 +266,7 @@ impl VirtioDevice for EchoDevice {
         if pushed && q.needs_notification(mem)? {
             irq.signal_used_queue();
         }
-        Ok(())
+        Ok(false)
     }
 
     fn reset(&mut self) {
@@ -3082,24 +3082,1022 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
 /// is handled by the device and answered with an interrupt the guest observes, while the thread
 /// that runs the vCPU sees no exit for either.
 #[test]
-#[ignore = "acceptance: V0 notification without exits"]
 fn queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid notification bypass test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_queue_notifications_and_interrupts_bypass_the_vcpu_thread();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod x86_64_machine_tests {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use rvisor_kernel_core::PlatformError;
+    use rvisor_kernel_platform::kvm::x86_64::{X86_64, X86_64VcpuConfig, X86_64VmConfig};
+    use rvisor_kernel_platform::{Kvm, MachineArch, SystemEvent, VmExit};
+    use rvisor_vivid::block::{Block, FileBlockBackend, VIRTIO_BLK_T_IN};
+    use rvisor_vivid::console::Console;
+    use rvisor_vivid::mmio::{
+        INTERRUPT_VRING, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_INTERRUPT_ACK,
+        REG_INTERRUPT_STATUS, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_HIGH,
+        REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW, REG_QUEUE_NOTIFY,
+        REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL, REG_STATUS, STATUS_ACKNOWLEDGE,
+        STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
+    };
+    use rvisor_vivid::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use rvisor_vivid::x86_64::layout::{IOAPIC_ADDR, LAPIC_ADDR, virtio_mmio_addr};
+    use rvisor_vivid::x86_64::{FatalExit, MachineConfig, MachineExit, X86_64Machine};
+    use rvisor_vivid::{EM_X86_64, Error};
+
+    use super::{TempDir, encode_blk_hdr};
+
+    const BOOT_DEADLINE: Duration = Duration::from_secs(30);
+    const RESET_DEADLINE: Duration = Duration::from_secs(30);
+    const FAULT_DEADLINE: Duration = Duration::from_secs(10);
+    const GUEST_RAM_BYTES: u64 = 256 * 1024 * 1024;
+    const MIN_RAM_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub(super) fn kvm_available() -> bool {
+        match Kvm::open() {
+            Ok(_) => true,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping Vivid KVM test: /dev/kvm is not available on this host");
+                false
+            }
+            Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+        }
+    }
+
+    pub(super) fn locate_fixture() -> Option<(PathBuf, PathBuf)> {
+        if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
+            let base = PathBuf::from(dir);
+            let vmlinux = base.join("vmlinux");
+            let rootfs = base.join("rootfs.ext4");
+            assert!(
+                vmlinux.is_file(),
+                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                vmlinux.display()
+            );
+            assert!(
+                rootfs.is_file(),
+                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                rootfs.display()
+            );
+            return Some((vmlinux, rootfs));
+        }
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid");
+        let vmlinux = base.join("vmlinux");
+        let rootfs = base.join("rootfs.ext4");
+        if vmlinux.is_file() && rootfs.is_file() {
+            Some((vmlinux, rootfs))
+        } else {
+            eprintln!(
+                "skipping Vivid boot test: RVISOR_VIVID_FIXTURE is unset and {} does not exist",
+                base.display()
+            );
+            None
+        }
+    }
+
+    fn copy_rootfs(fixture_rootfs: &Path, tag: &str) -> (TempDir, File) {
+        let dir = TempDir::new(tag);
+        let dst = dir.path().join("rootfs.ext4");
+        fs::copy(fixture_rootfs, &dst).expect("copy rootfs.ext4 into temp dir");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)
+            .expect("open private rootfs copy");
+        (dir, file)
+    }
+
+    struct ElfPhdrSpec {
+        p_offset: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+    }
+
+    fn build_elf64(entry: u64, phdrs: &[ElfPhdrSpec], payload: &[(usize, &[u8])]) -> Vec<u8> {
+        const EHDR_SIZE: usize = 64;
+        const PHDR_SIZE: usize = 56;
+        let mut len = EHDR_SIZE + phdrs.len() * PHDR_SIZE;
+        for &(off, bytes) in payload {
+            len = len.max(off + bytes.len());
+        }
+        let mut img = vec![0u8; len];
+        img[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[24..32].copy_from_slice(&entry.to_le_bytes());
+        img[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        img[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        img[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        img[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+
+        for (i, p) in phdrs.iter().enumerate() {
+            let base = EHDR_SIZE + i * PHDR_SIZE;
+            img[base..base + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            img[base + 8..base + 16].copy_from_slice(&p.p_offset.to_le_bytes());
+            img[base + 16..base + 24].copy_from_slice(&p.p_paddr.to_le_bytes());
+            img[base + 24..base + 32].copy_from_slice(&p.p_paddr.to_le_bytes());
+            img[base + 32..base + 40].copy_from_slice(&p.p_filesz.to_le_bytes());
+            img[base + 40..base + 48].copy_from_slice(&p.p_memsz.to_le_bytes());
+        }
+        for &(off, bytes) in payload {
+            img[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        img
+    }
+
+    struct Asm64(Vec<u8>);
+
+    impl Asm64 {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+
+        fn pos(&self) -> usize {
+            self.0.len()
+        }
+
+        fn push(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+
+        fn mov_rax_imm64(&mut self, val: u64) {
+            self.push(&[0x48, 0xb8]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_rcx_imm64(&mut self, val: u64) {
+            self.push(&[0x48, 0xb9]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_rdx_imm64(&mut self, val: u64) {
+            self.push(&[0x48, 0xba]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_rsi_imm64(&mut self, val: u64) {
+            self.push(&[0x48, 0xbe]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_cr3_rax(&mut self) {
+            self.push(&[0x0f, 0x22, 0xd8]);
+        }
+
+        fn lidt_rax(&mut self) {
+            self.push(&[0x0f, 0x01, 0x18]);
+        }
+
+        fn mov_dx_imm16(&mut self, val: u16) {
+            self.push(&[0x66, 0xba]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_al_imm8(&mut self, val: u8) {
+            self.push(&[0xb0, val]);
+        }
+
+        fn out_dx_al(&mut self) {
+            self.push(&[0xee]);
+        }
+
+        fn out_imm8_al(&mut self, port: u8) {
+            self.push(&[0xe6, port]);
+        }
+
+        fn emit_serial_byte(&mut self, byte: u8) {
+            self.mov_dx_imm16(0x3f8);
+            self.mov_al_imm8(byte);
+            self.out_dx_al();
+        }
+
+        fn mov_m32_rax_disp_imm32(&mut self, disp: u32, val: u32) {
+            self.push(&[0xc7, 0x80]);
+            self.push(&disp.to_le_bytes());
+            self.push(&val.to_le_bytes());
+        }
+
+        fn mov_eax_m32_rcx_disp(&mut self, disp: u32) {
+            self.push(&[0x8b, 0x81]);
+            self.push(&disp.to_le_bytes());
+        }
+
+        fn mov_m32_rcx_disp_eax(&mut self, disp: u32) {
+            self.push(&[0x89, 0x81]);
+            self.push(&disp.to_le_bytes());
+        }
+
+        fn mov_m32_rdx_eax(&mut self) {
+            self.push(&[0x89, 0x02]);
+        }
+
+        fn mov_m64_rdx_imm32(&mut self, val: u32) {
+            self.push(&[0x48, 0xc7, 0x02]);
+            self.push(&val.to_le_bytes());
+        }
+
+        fn cmp_m64_rdx_imm8(&mut self, val: u8) {
+            self.push(&[0x48, 0x83, 0x3a, val]);
+        }
+
+        fn cmp_m16_rax_imm8(&mut self, val: u8) {
+            self.push(&[0x66, 0x83, 0x38, val]);
+        }
+
+        fn cmp_m8_rax_imm8(&mut self, val: u8) {
+            self.push(&[0x80, 0x38, val]);
+        }
+
+        fn test_al_imm8(&mut self, mask: u8) {
+            self.push(&[0xa8, mask]);
+        }
+
+        fn mov_al_m8_rsi(&mut self) {
+            self.push(&[0x8a, 0x06]);
+        }
+
+        fn inc_rsi(&mut self) {
+            self.push(&[0x48, 0xff, 0xc6]);
+        }
+
+        fn dec_rcx(&mut self) {
+            self.push(&[0x48, 0xff, 0xc9]);
+        }
+
+        fn je_placeholder(&mut self) -> usize {
+            self.push(&[0x0f, 0x84, 0, 0, 0, 0]);
+            self.pos() - 4
+        }
+
+        fn jne_placeholder(&mut self) -> usize {
+            self.push(&[0x0f, 0x85, 0, 0, 0, 0]);
+            self.pos() - 4
+        }
+
+        fn jmp_placeholder(&mut self) -> usize {
+            self.push(&[0xe9, 0, 0, 0, 0]);
+            self.pos() - 4
+        }
+
+        fn jmp_back(&mut self, target: usize) {
+            self.push(&[0xe9]);
+            let next_pos = self.pos() + 4;
+            let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
+            self.push(&rel.to_le_bytes());
+        }
+
+        fn jne_back(&mut self, target: usize) {
+            self.push(&[0x0f, 0x85]);
+            let next_pos = self.pos() + 4;
+            let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
+            self.push(&rel.to_le_bytes());
+        }
+
+        fn patch(&mut self, fixup_pos: usize, target: usize) {
+            let next_pos = fixup_pos + 4;
+            let rel = i32::try_from(target as isize - next_pos as isize).expect("rel32");
+            self.0[fixup_pos..fixup_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+    }
+
+    pub(super) fn run_queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping Vivid KVM test: /dev/kvm is not available on this host");
+                return;
+            }
+            Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+        };
+
+        // Query the block device's IRQ line through `X86_64::irq_line` rather than hardcoding it.
+        let blk_irq_line = {
+            let probe = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig])
+                .expect("probe X86_64::build");
+            X86_64::irq_line(&probe.irqchip, 1).expect("block IRQ line for slot 1")
+        };
+        drop(kvm);
+
+        let blk_base = virtio_mmio_addr(1)
+            .expect("virtio-mmio address for block slot 1")
+            .raw();
+        let ioapic_base = u64::from(IOAPIC_ADDR);
+        let lapic_base = u64::from(LAPIC_ADDR);
+
+        // Create a small backing disk in a fresh temporary directory.
+        let tmp = TempDir::new("notify-bypass");
+        let disk_path = tmp.path().join("disk.img");
+        let payload = b"VIVID-IOEVENTFD-BLOCK-PAYLOAD-01";
+        let mut disk_contents = vec![0u8; 4096];
+        disk_contents[..payload.len()].copy_from_slice(payload);
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&disk_path)
+                .expect("create temp disk");
+            f.write_all(&disk_contents).expect("write temp disk");
+            f.sync_all().expect("sync temp disk");
+        }
+        let disk_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .expect("open temp disk");
+
+        // Guest image layout: one 48 KiB segment loaded at 0x20_0000.
+        const SEG_BASE: u64 = 0x20_0000;
+        const SEG_LEN: usize = 0x0c000;
+        const CODE_OFF: usize = 0x0000;
+        const ISR_OFF: usize = 0x1000;
+        const PML4_OFF: usize = 0x2000;
+        const PDPT_OFF: usize = 0x3000;
+        const PD0_OFF: usize = 0x4000;
+        const PD3_OFF: usize = 0x5000;
+        const IDT_OFF: usize = 0x6000;
+        const DATA_OFF: usize = 0x7000;
+        const VQ_DESC_OFF: usize = 0x8000;
+        const VQ_AVAIL_OFF: usize = 0x9000;
+        const VQ_USED_OFF: usize = 0xa000;
+        const BLK_BUF_OFF: usize = 0xb000;
+
+        const CODE_ADDR: u64 = SEG_BASE + CODE_OFF as u64;
+        const ISR_ADDR: u64 = SEG_BASE + ISR_OFF as u64;
+        const PML4_ADDR: u64 = SEG_BASE + PML4_OFF as u64;
+        const PDPT_ADDR: u64 = SEG_BASE + PDPT_OFF as u64;
+        const PD0_ADDR: u64 = SEG_BASE + PD0_OFF as u64;
+        const PD3_ADDR: u64 = SEG_BASE + PD3_OFF as u64;
+        const IDT_ADDR: u64 = SEG_BASE + IDT_OFF as u64;
+        const IDTR_ADDR: u64 = SEG_BASE + DATA_OFF as u64;
+        const IRQ_FLAG_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x10;
+        const IRQ_STATUS_ADDR: u64 = SEG_BASE + DATA_OFF as u64 + 0x18;
+        const VQ_DESC_ADDR: u64 = SEG_BASE + VQ_DESC_OFF as u64;
+        const VQ_AVAIL_ADDR: u64 = SEG_BASE + VQ_AVAIL_OFF as u64;
+        const VQ_USED_ADDR: u64 = SEG_BASE + VQ_USED_OFF as u64;
+        const BLK_REQ_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64;
+        const BLK_STATUS_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64 + 0x100;
+        const BLK_DATA_ADDR: u64 = SEG_BASE + BLK_BUF_OFF as u64 + 0x200;
+
+        const IRQ_VECTOR: u8 = 0x40;
+        const PAGE_PRESENT_RW: u64 = 0x3;
+        const PAGE_2M_RAM: u64 = 0x83; // PRESENT | RW | PSE
+        const PAGE_2M_MMIO: u64 = 0x93; // PRESENT | RW | PSE | PCD
+
+        let mut seg = vec![0u8; SEG_LEN];
+
+        // 1. Page tables: identity-map 0..1 GiB (RAM) and 3..4 GiB (virtio-mmio, IOAPIC, LAPIC).
+        seg[PML4_OFF..PML4_OFF + 8].copy_from_slice(&(PDPT_ADDR | PAGE_PRESENT_RW).to_le_bytes());
+        seg[PDPT_OFF..PDPT_OFF + 8].copy_from_slice(&(PD0_ADDR | PAGE_PRESENT_RW).to_le_bytes());
+        seg[PDPT_OFF + 3 * 8..PDPT_OFF + 4 * 8]
+            .copy_from_slice(&(PD3_ADDR | PAGE_PRESENT_RW).to_le_bytes());
+        for i in 0u64..512 {
+            let entry0 = (i * (2 * 1024 * 1024)) | PAGE_2M_RAM;
+            let off0 = PD0_OFF + (i as usize) * 8;
+            seg[off0..off0 + 8].copy_from_slice(&entry0.to_le_bytes());
+
+            let entry3 = (0xc000_0000u64 + i * (2 * 1024 * 1024)) | PAGE_2M_MMIO;
+            let off3 = PD3_OFF + (i as usize) * 8;
+            seg[off3..off3 + 8].copy_from_slice(&entry3.to_le_bytes());
+        }
+
+        // 2. 64-bit IDT entry for `IRQ_VECTOR` using Vivid's 64-bit code selector (0x10).
+        let idt_entry_off = IDT_OFF + usize::from(IRQ_VECTOR) * 16;
+        seg[idt_entry_off..idt_entry_off + 2].copy_from_slice(&(ISR_ADDR as u16).to_le_bytes());
+        seg[idt_entry_off + 2..idt_entry_off + 4].copy_from_slice(&0x0010u16.to_le_bytes());
+        seg[idt_entry_off + 4] = 0; // IST = 0
+        seg[idt_entry_off + 5] = 0x8e; // Present | DPL=0 | 64-bit Interrupt Gate
+        seg[idt_entry_off + 6..idt_entry_off + 8]
+            .copy_from_slice(&((ISR_ADDR >> 16) as u16).to_le_bytes());
+        seg[idt_entry_off + 8..idt_entry_off + 12]
+            .copy_from_slice(&((ISR_ADDR >> 32) as u32).to_le_bytes());
+
+        // IDTR descriptor: 2-byte limit + 8-byte base.
+        seg[DATA_OFF..DATA_OFF + 2].copy_from_slice(&((256 * 16 - 1) as u16).to_le_bytes());
+        seg[DATA_OFF + 2..DATA_OFF + 10].copy_from_slice(&IDT_ADDR.to_le_bytes());
+
+        // 3. Virtqueue 0 descriptor table + pre-published available ring entry for a sector-0 read.
+        let mut put_desc = |index: usize, addr: u64, len: u32, flags: u16, next: u16| {
+            let off = VQ_DESC_OFF + index * 16;
+            seg[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+            seg[off + 8..off + 12].copy_from_slice(&len.to_le_bytes());
+            seg[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
+            seg[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+        };
+        put_desc(0, BLK_REQ_ADDR, 16, VIRTQ_DESC_F_NEXT, 1);
+        put_desc(
+            1,
+            BLK_DATA_ADDR,
+            512,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            2,
+        );
+        put_desc(2, BLK_STATUS_ADDR, 1, VIRTQ_DESC_F_WRITE, 0);
+
+        // avail.flags = 0, avail.idx = 1, avail.ring[0] = 0.
+        seg[VQ_AVAIL_OFF + 2..VQ_AVAIL_OFF + 4].copy_from_slice(&1u16.to_le_bytes());
+        seg[VQ_AVAIL_OFF + 4..VQ_AVAIL_OFF + 6].copy_from_slice(&0u16.to_le_bytes());
+
+        // Request header (VIRTIO_BLK_T_IN at sector 0) and non-zero initial status byte.
+        seg[BLK_BUF_OFF..BLK_BUF_OFF + 16].copy_from_slice(&encode_blk_hdr(VIRTIO_BLK_T_IN, 0));
+        seg[BLK_BUF_OFF + 0x100] = 0xff;
+
+        // 4. Interrupt handler at `ISR_ADDR`: reads InterruptStatus, writes InterruptACK, sends
+        // LAPIC EOI, reports 'I' (or '!' if INTERRUPT_VRING was not set) on 8250, sets IRQ_FLAG.
+        let mut isr = Asm64::new();
+        isr.push(&[0x50, 0x51, 0x52]); // push rax; push rcx; push rdx
+        isr.mov_rcx_imm64(blk_base);
+        isr.mov_eax_m32_rcx_disp(REG_INTERRUPT_STATUS as u32);
+        isr.mov_rdx_imm64(IRQ_STATUS_ADDR);
+        isr.mov_m32_rdx_eax();
+        isr.mov_m32_rcx_disp_eax(REG_INTERRUPT_ACK as u32);
+        // Save InterruptStatus bit check before clobbering eax.
+        isr.test_al_imm8(INTERRUPT_VRING as u8);
+        let jz_bad_irq = isr.je_placeholder();
+        isr.emit_serial_byte(b'I');
+        let jmp_after_report = isr.jmp_placeholder();
+        let bad_irq_pos = isr.pos();
+        isr.patch(jz_bad_irq, bad_irq_pos);
+        isr.emit_serial_byte(b'!');
+        let after_report_pos = isr.pos();
+        isr.patch(jmp_after_report, after_report_pos);
+        isr.emit_serial_byte(b'\n');
+        // LAPIC EOI.
+        isr.mov_rax_imm64(lapic_base);
+        isr.mov_m32_rax_disp_imm32(0xb0, 0);
+        // Mark interrupt handled.
+        isr.mov_rdx_imm64(IRQ_FLAG_ADDR);
+        isr.mov_m64_rdx_imm32(1);
+        isr.push(&[0x5a, 0x59, 0x58, 0x48, 0xcf]); // pop rdx; pop rcx; pop rax; iretq
+        assert!(isr.0.len() <= 0x1000);
+        seg[ISR_OFF..ISR_OFF + isr.0.len()].copy_from_slice(&isr.0);
+
+        // 5. Main guest code at `CODE_ADDR`.
+        let mut code = Asm64::new();
+        // Switch CR3 to our 4-GiB-capable page tables and load our IDT.
+        code.mov_rax_imm64(PML4_ADDR);
+        code.mov_cr3_rax();
+        code.mov_rax_imm64(IDTR_ADDR);
+        code.lidt_rax();
+
+        // Mask master and slave 8259 PICs so only IOAPIC/LAPIC delivers interrupts.
+        code.mov_al_imm8(0xff);
+        code.out_imm8_al(0x21);
+        code.out_imm8_al(0xa1);
+
+        // Enable Local APIC (SVR = 0x1ff, TPR = 0).
+        code.mov_rax_imm64(lapic_base);
+        code.mov_m32_rax_disp_imm32(0xf0, 0x1ff);
+        code.mov_m32_rax_disp_imm32(0x80, 0);
+
+        // Route block device's GSI (`blk_irq_line`) in IOAPIC to `IRQ_VECTOR` on APIC ID 0.
+        let redtbl_lo = 0x10 + 2 * blk_irq_line;
+        let redtbl_hi = redtbl_lo + 1;
+        code.mov_rax_imm64(ioapic_base);
+        code.mov_m32_rax_disp_imm32(0x00, redtbl_hi);
+        code.mov_m32_rax_disp_imm32(0x10, 0);
+        code.mov_m32_rax_disp_imm32(0x00, redtbl_lo);
+        code.mov_m32_rax_disp_imm32(0x10, u32::from(IRQ_VECTOR));
+
+        // Bring up virtio-blk through its virtio-mmio registers.
+        code.mov_rax_imm64(blk_base);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE);
+        code.mov_m32_rax_disp_imm32(REG_STATUS as u32, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES_SEL as u32, 1);
+        code.mov_m32_rax_disp_imm32(REG_DRIVER_FEATURES as u32, 1); // VIRTIO_F_VERSION_1
+        code.mov_m32_rax_disp_imm32(
+            REG_STATUS as u32,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        );
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_SEL as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NUM as u32, 8);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_LOW as u32, VQ_DESC_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DESC_HIGH as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_LOW as u32, VQ_AVAIL_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DRIVER_HIGH as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_LOW as u32, VQ_USED_ADDR as u32);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_DEVICE_HIGH as u32, 0);
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_READY as u32, 1);
+        code.mov_m32_rax_disp_imm32(
+            REG_STATUS as u32,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        );
+
+        // 4-byte write to `REG_QUEUE_NOTIFY` — intercepted by `ioeventfd` with no vCPU exit.
+        code.mov_m32_rax_disp_imm32(REG_QUEUE_NOTIFY as u32, 0);
+
+        // Wait for the interrupt handler to run (race-free `cli; cmp; jne; sti; hlt; jmp`).
+        code.mov_rdx_imm64(IRQ_FLAG_ADDR);
+        let wait_loop = code.pos();
+        code.push(&[0xfa]); // cli
+        code.cmp_m64_rdx_imm8(0);
+        let jne_after_irq = code.jne_placeholder();
+        code.push(&[0xfb, 0xf4]); // sti; hlt
+        code.jmp_back(wait_loop);
+        let after_irq = code.pos();
+        code.patch(jne_after_irq, after_irq);
+        code.push(&[0xfa]); // cli
+
+        // Verify used.idx == 1 and block status == VIRTIO_BLK_S_OK (0).
+        code.mov_rax_imm64(VQ_USED_ADDR + 2);
+        code.cmp_m16_rax_imm8(1);
+        let jne_bad_used = code.jne_placeholder();
+
+        code.mov_rax_imm64(BLK_STATUS_ADDR);
+        code.cmp_m8_rax_imm8(0);
+        let jne_bad_status = code.jne_placeholder();
+
+        // Emit "D:" + payload bytes read from disk + "\n" on 8250.
+        code.emit_serial_byte(b'D');
+        code.emit_serial_byte(b':');
+        code.mov_rsi_imm64(BLK_DATA_ADDR);
+        code.mov_rcx_imm64(payload.len() as u64);
+        code.mov_dx_imm16(0x3f8);
+        let tx_loop = code.pos();
+        code.mov_al_m8_rsi();
+        code.out_dx_al();
+        code.inc_rsi();
+        code.dec_rcx();
+        code.jne_back(tx_loop);
+        code.emit_serial_byte(b'\n');
+        let jmp_reset = code.jmp_placeholder();
+
+        let bad_used_pos = code.pos();
+        code.patch(jne_bad_used, bad_used_pos);
+        code.emit_serial_byte(b'U');
+        code.emit_serial_byte(b'\n');
+        let jmp_reset2 = code.jmp_placeholder();
+
+        let bad_status_pos = code.pos();
+        code.patch(jne_bad_status, bad_status_pos);
+        code.emit_serial_byte(b'S');
+        code.emit_serial_byte(b'\n');
+
+        // Reset via keyboard controller port 0x64 = 0xfe.
+        let reset_pos = code.pos();
+        code.patch(jmp_reset, reset_pos);
+        code.patch(jmp_reset2, reset_pos);
+        code.mov_al_imm8(0xfe);
+        code.out_imm8_al(0x64);
+        code.push(&[0xf4]); // hlt
+        assert!(code.0.len() <= 0x1000);
+        seg[CODE_OFF..CODE_OFF + code.0.len()].copy_from_slice(&code.0);
+
+        let elf = build_elf64(
+            CODE_ADDR,
+            &[ElfPhdrSpec {
+                p_offset: 0x200,
+                p_paddr: SEG_BASE,
+                p_filesz: seg.len() as u64,
+                p_memsz: seg.len() as u64,
+            }],
+            &[(0x200, &seg)],
+        );
+
+        let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
+        let block = Block::new(backend, true, 64).expect("Block::new");
+        let console = Console::new(4096, 4096).expect("Console::new");
+
+        let deadline = Instant::now() + FAULT_DEADLINE;
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: MIN_RAM_BYTES,
+                vcpus: 1,
+                extra_cmdline: String::new(),
+                console,
+                root_disk: Some(block),
+                output_capacity: 0,
+            },
+            &mut Cursor::new(elf),
+        )
+        .expect("start notify-bypass guest");
+
+        // Read the expected payload directly from the backing disk file to compare against what
+        // the guest reported reading.
+        let mut expected_from_disk = vec![0u8; payload.len()];
+        {
+            let mut verify_file = File::open(&disk_path).expect("reopen temp disk");
+            verify_file
+                .seek(SeekFrom::Start(0))
+                .expect("seek temp disk");
+            verify_file
+                .read_exact(&mut expected_from_disk)
+                .expect("read temp disk");
+        }
+        let mut expected_data_report = Vec::with_capacity(2 + expected_from_disk.len() + 1);
+        expected_data_report.extend_from_slice(b"D:");
+        expected_data_report.extend_from_slice(&expected_from_disk);
+        expected_data_report.push(b'\n');
+
+        let saw_irq = machine.wait_serial(b"I\n", deadline);
+        let saw_data = machine.wait_serial(&expected_data_report, deadline);
+        let exit = machine.wait_exit(deadline);
+        let counters = machine.exit_counters();
+        let serial_snap = machine.serial_output().snapshot();
+
+        assert!(
+            saw_irq,
+            "guest did not report virtio-blk interrupt on 8250 (exit={exit:?}, serial={:?})",
+            String::from_utf8_lossy(&serial_snap)
+        );
+        assert!(
+            saw_data,
+            "guest did not report disk payload on 8250 (exit={exit:?}, serial={:?})",
+            String::from_utf8_lossy(&serial_snap)
+        );
+        assert_eq!(
+            exit,
+            Some(MachineExit::Reset),
+            "guest must end with MachineExit::Reset (serial={:?})",
+            String::from_utf8_lossy(&serial_snap)
+        );
+        assert_eq!(
+            counters.queue_notify_exits, 0,
+            "QueueNotify write must bypass vCPU thread via ioeventfd (counters={counters:?})"
+        );
+        assert!(
+            counters.mmio_exits > 0,
+            "virtio-mmio setup and InterruptACK must still produce MMIO exits (counters={counters:?})"
+        );
+    }
+
+    pub(super) fn run_linux_boots_to_user_space() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        // Boot 1: 256 MiB, 1 vCPU, wait for VIVID-FIXTURE-READY on the virtio console.
+        {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot");
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(backend, false, 256).expect("Block::new");
+            let console = Console::new(64 * 1024, 4096).expect("Console::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::from("init=/sbin/vivid-init"),
+                    console,
+                    root_disk: Some(block),
+                    output_capacity: 0,
+                },
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start");
+
+            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            let elapsed = t0.elapsed();
+            if !saw_ready {
+                let hvc =
+                    String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+                let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+                let exit = machine.stop();
+                panic!(
+                    "guest did not print VIVID-FIXTURE-READY on virtio console within \
+                     {BOOT_DEADLINE:?} (exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                );
+            }
+            eprintln!("vivid 1-vCPU boot to VIVID-FIXTURE-READY: {elapsed:?}");
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+            let counters = machine.exit_counters();
+            assert_eq!(
+                counters.queue_notify_exits, 0,
+                "Linux boot must have zero QueueNotify vCPU exits (counters={counters:?})"
+            );
+            assert!(
+                counters.mmio_exits > 0,
+                "Linux boot must have non-zero MMIO exits (counters={counters:?})"
+            );
+        }
+
+        // Boot 2: prove the root filesystem is the virtio block device via vivid.exit=reboot.
+        {
+            let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "boot-reboot");
+            let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+            let block = Block::new(backend, false, 256).expect("Block::new");
+            let console = Console::new(64 * 1024, 4096).expect("Console::new");
+            let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+            let t0 = Instant::now();
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: GUEST_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::from("init=/sbin/vivid-init vivid.exit=reboot"),
+                    console,
+                    root_disk: Some(block),
+                    output_capacity: 0,
+                },
+                &mut kernel,
+            )
+            .expect("X86_64Machine::start (reboot)");
+
+            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
+            if !saw_ready || exit != Some(MachineExit::Reset) {
+                let hvc =
+                    String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+                let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+                let _ = machine.stop();
+                panic!(
+                    "expected VIVID-FIXTURE-READY and MachineExit::Reset \
+                     (saw_ready={saw_ready}, exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+                );
+            }
+            let counters = machine.exit_counters();
+            assert_eq!(
+                counters.queue_notify_exits, 0,
+                "Linux boot+reboot must have zero QueueNotify vCPU exits (counters={counters:?})"
+            );
+            assert!(
+                counters.mmio_exits > 0,
+                "Linux boot+reboot must have non-zero MMIO exits (counters={counters:?})"
+            );
+            eprintln!("vivid 1-vCPU boot+reboot completed in {:?}", t0.elapsed());
+        }
+    }
+
+    pub(super) fn run_every_configured_vcpu_comes_online() {
+        if !kvm_available() {
+            return;
+        }
+        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+            return;
+        };
+
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "smp4");
+        let backend = FileBlockBackend::new(rootfs_file).expect("FileBlockBackend::new");
+        let block = Block::new(backend, false, 256).expect("Block::new");
+        let console = Console::new(64 * 1024, 4096).expect("Console::new");
+        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
+
+        let t0 = Instant::now();
+        let mut machine = X86_64Machine::start(
+            MachineConfig {
+                ram_bytes: GUEST_RAM_BYTES,
+                vcpus: 4,
+                extra_cmdline: String::from(
+                    "console=ttyS0 console=hvc0 init=/sbin/vivid-init vivid.exit=reboot",
+                ),
+                console,
+                root_disk: Some(block),
+                output_capacity: 0,
+            },
+            &mut kernel,
+        )
+        .expect("X86_64Machine::start (4 vCPUs)");
+
+        // Linux's virtio_console registers hvc0 after SMP bring-up and drops the printk replay
+        // because init_port_console calls hvc_alloc before adding the port to pdrvdata.consoles;
+        // capture early boot on the 8250 (ttyS0) while keeping hvc0 as /dev/console.
+        let saw_smp = machine.wait_serial(b"smp: Brought up 1 node, 4 CPUs", t0 + BOOT_DEADLINE);
+        let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+        let exit = machine.wait_exit(Instant::now() + RESET_DEADLINE);
+        if !saw_smp || !saw_ready || exit != Some(MachineExit::Reset) {
+            let hvc = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
+            let ser = String::from_utf8_lossy(&machine.serial_output().snapshot()).into_owned();
+            let _ = machine.stop();
+            panic!(
+                "4-vCPU guest check failed (saw_smp={saw_smp}, saw_ready={saw_ready}, \
+                 exit={exit:?})\n--- hvc0 ---\n{hvc}\n--- ttyS0 ---\n{ser}"
+            );
+        }
+        let counters = machine.exit_counters();
+        assert_eq!(
+            counters.queue_notify_exits, 0,
+            "4-vCPU Linux boot must have zero QueueNotify vCPU exits (counters={counters:?})"
+        );
+        assert!(
+            counters.mmio_exits > 0,
+            "4-vCPU Linux boot must have non-zero MMIO exits (counters={counters:?})"
+        );
+        eprintln!(
+            "vivid 4-vCPU boot+SMP+reboot completed in {:?}",
+            t0.elapsed()
+        );
+    }
+
+    pub(super) fn run_fatal_exit_and_malformed_images() {
+        if !kvm_available() {
+            return;
+        }
+
+        // 1. Hand-written image that immediately triple-faults (`ud2` with unpopulated IDT).
+        {
+            let code: [u8; 3] = [0x0f, 0x0b, 0xf4]; // ud2; hlt
+            let elf = build_elf64(
+                0x10_0000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x10_0000,
+                    p_filesz: code.len() as u64,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &code)],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let mut machine = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .expect("start triple-fault guest");
+
+            let exit = machine.wait_exit(Instant::now() + FAULT_DEADLINE);
+            assert_eq!(
+                exit,
+                Some(MachineExit::Error {
+                    vcpu: 0,
+                    exit: FatalExit::VmExit(VmExit::SystemEvent(SystemEvent::Crash)),
+                }),
+                "triple-faulting guest must end with a crash error on vCPU 0"
+            );
+        }
+
+        // 2. Segment outside guest RAM.
+        {
+            let elf = build_elf64(
+                MIN_RAM_BYTES,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: MIN_RAM_BYTES,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("segment outside RAM must fail before any vCPU runs");
+            assert_eq!(
+                err,
+                Error::OutOfRange {
+                    addr: MIN_RAM_BYTES,
+                    len: 0x1000,
+                }
+            );
+        }
+
+        // 3. Overlapping segments.
+        {
+            let elf = build_elf64(
+                0x10_0000,
+                &[
+                    ElfPhdrSpec {
+                        p_offset: 0x200,
+                        p_paddr: 0x10_0000,
+                        p_filesz: 4,
+                        p_memsz: 0x2000,
+                    },
+                    ElfPhdrSpec {
+                        p_offset: 0x200,
+                        p_paddr: 0x10_1000,
+                        p_filesz: 4,
+                        p_memsz: 0x2000,
+                    },
+                ],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("overlapping segments must fail before any vCPU runs");
+            assert_eq!(err, Error::ElfOverlappingSegments);
+        }
+
+        // 4. Segment below 1 MiB (overlapping boot data).
+        {
+            let elf = build_elf64(
+                0x7000,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: 0x7000,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("segment below 1 MiB must fail before any vCPU runs");
+            assert_eq!(
+                err,
+                Error::ElfSegmentBelowLowest {
+                    paddr: 0x7000,
+                    lowest: 0x10_0000,
+                }
+            );
+        }
+
+        // 5. Segment whose p_paddr + p_memsz overflows u64.
+        {
+            let elf = build_elf64(
+                u64::MAX - 0x100,
+                &[ElfPhdrSpec {
+                    p_offset: 0x200,
+                    p_paddr: u64::MAX - 0x100,
+                    p_filesz: 4,
+                    p_memsz: 0x1000,
+                }],
+                &[(0x200, &[0x90; 4])],
+            );
+            let console = Console::new(4096, 4096).expect("Console::new");
+            let err = X86_64Machine::start(
+                MachineConfig {
+                    ram_bytes: MIN_RAM_BYTES,
+                    vcpus: 1,
+                    extra_cmdline: String::new(),
+                    console,
+                    root_disk: None,
+                    output_capacity: 0,
+                },
+                &mut Cursor::new(elf),
+            )
+            .err()
+            .expect("overflowing segment address must fail before any vCPU runs");
+            assert_eq!(err, Error::ElfArithmeticOverflow);
+        }
+    }
 }
 
 /// The pinned guest kernel boots from an uncompressed image to user space on the virtio console,
 /// with the root filesystem on the virtio block device.
 #[test]
-#[ignore = "acceptance: V0 Linux direct boot"]
 fn linux_boots_to_user_space_with_its_root_on_virtio_block() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid boot test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_linux_boots_to_user_space();
 }
 
 /// With more than one vCPU configured, the guest reports every processor online.
 #[test]
-#[ignore = "acceptance: V0 multiprocessor guest"]
 fn every_configured_vcpu_comes_online_in_the_guest() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid SMP test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_every_configured_vcpu_comes_online();
 }
 
 /// A command sent over the agent channel runs in the guest; its output and exit status come back.
@@ -3121,9 +4119,11 @@ fn guest_reset_and_power_off_are_reported_distinctly() {
 /// error. So does a kernel image whose segments fall outside guest RAM, overlap each other or the
 /// boot data, or overflow an address: it is refused before any vCPU runs. Neither panics or hangs.
 #[test]
-#[ignore = "acceptance: V0 fatal guest exit and malformed image"]
 fn fatal_guest_exit_and_malformed_kernel_image_end_with_an_error() {
-    unimplemented!()
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    eprintln!("skipping x86-64 Vivid fatal-exit test on non-x86_64 Linux target");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    x86_64_machine_tests::run_fatal_exit_and_malformed_images();
 }
 
 /// After pause returns, the guest makes no progress and no device writes guest RAM: a counter the

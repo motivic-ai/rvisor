@@ -1398,6 +1398,7 @@ fn handle_ingress_set_acme(
 
 fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let Some(ch) = state.ingress.lookup_acme_http01(host, token) else {
         let mut obj = JsonObject::new();
         obj.insert("error".into(), JsonValue::from("not_found"));
@@ -1406,6 +1407,7 @@ fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> Http
             JsonValue::from("ACME HTTP-01 challenge not found or domain revoked"),
         );
         obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+        obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
         return HttpResponse::json(404, "Not Found", &JsonValue::Object(obj));
     };
     let mut obj = JsonObject::new();
@@ -1416,6 +1418,7 @@ fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> Http
         JsonValue::from(ch.key_authorization),
     );
     obj.insert("directory_version".into(), JsonValue::from(dir_ver));
+    obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
@@ -1662,12 +1665,13 @@ fn handle_ingress_lookup_inner(
         );
     };
 
+    let dir_epoch = state.ingress.directory_epoch_hex();
     match state.ingress.lookup(host) {
         IngressLookupOutcome::Resolved(mut rec) => {
             if let Some(scope) = scope
                 && !scope.allows_lookup(&rec)
             {
-                return router_scope_forbidden(Some(rec.directory_version));
+                return router_scope_forbidden(Some((rec.directory_version, &dir_epoch)));
             }
             if rec.domain_kind == DomainKind::PlatformWildcard
                 && rec.cert_tenant_id == PLATFORM_WILDCARD_TENANT_ID
@@ -1678,7 +1682,7 @@ fn handle_ingress_lookup_inner(
             {
                 rec.cert_id = active_cid;
             }
-            HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec))
+            HttpResponse::json(200, "OK", &ingress_lookup_to_json(&rec, &dir_epoch))
         }
         IngressLookupOutcome::InvalidHostname { directory_version } => {
             let mut obj = JsonObject::new();
@@ -1688,6 +1692,7 @@ fn handle_ingress_lookup_inner(
                 "directory_version".into(),
                 JsonValue::from(directory_version),
             );
+            obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(400, "Bad Request", &JsonValue::Object(obj))
         }
         IngressLookupOutcome::ReservedDomain {
@@ -1695,7 +1700,7 @@ fn handle_ingress_lookup_inner(
             directory_version,
         } => {
             if scope.is_some() {
-                return router_scope_forbidden(Some(directory_version));
+                return router_scope_forbidden(Some((directory_version, &dir_epoch)));
             }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("reserved_domain"));
@@ -1705,6 +1710,7 @@ fn handle_ingress_lookup_inner(
                 "directory_version".into(),
                 JsonValue::from(directory_version),
             );
+            obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
         }
         IngressLookupOutcome::BlockedUnverified {
@@ -1713,7 +1719,7 @@ fn handle_ingress_lookup_inner(
             reason,
         } => {
             if scope.is_some() {
-                return router_scope_forbidden(Some(directory_version));
+                return router_scope_forbidden(Some((directory_version, &dir_epoch)));
             }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_not_verified"));
@@ -1724,6 +1730,7 @@ fn handle_ingress_lookup_inner(
                 "directory_version".into(),
                 JsonValue::from(directory_version),
             );
+            obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
         }
         IngressLookupOutcome::BlockedRevoked {
@@ -1731,7 +1738,7 @@ fn handle_ingress_lookup_inner(
             directory_version,
         } => {
             if scope.is_some() {
-                return router_scope_forbidden(Some(directory_version));
+                return router_scope_forbidden(Some((directory_version, &dir_epoch)));
             }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("domain_revoked"));
@@ -1741,6 +1748,7 @@ fn handle_ingress_lookup_inner(
                 "directory_version".into(),
                 JsonValue::from(directory_version),
             );
+            obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(403, "Forbidden", &JsonValue::Object(obj))
         }
         IngressLookupOutcome::NotFound {
@@ -1748,7 +1756,7 @@ fn handle_ingress_lookup_inner(
             directory_version,
         } => {
             if scope.is_some() {
-                return router_scope_forbidden(Some(directory_version));
+                return router_scope_forbidden(Some((directory_version, &dir_epoch)));
             }
             let mut obj = JsonObject::new();
             obj.insert("error".into(), JsonValue::from("not_found"));
@@ -1758,6 +1766,7 @@ fn handle_ingress_lookup_inner(
                 "directory_version".into(),
                 JsonValue::from(directory_version),
             );
+            obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(404, "Not Found", &JsonValue::Object(obj))
         }
     }
@@ -2415,7 +2424,7 @@ fn ingress_route_to_json(rec: &IngressRouteRecord) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn ingress_lookup_to_json(rec: &IngressLookupRecord) -> JsonValue {
+fn ingress_lookup_to_json(rec: &IngressLookupRecord, directory_epoch: &str) -> JsonValue {
     let mut obj = JsonObject::new();
     obj.insert("routable".into(), JsonValue::from(true));
     obj.insert("hostname".into(), JsonValue::from(rec.hostname.as_str()));
@@ -2423,6 +2432,7 @@ fn ingress_lookup_to_json(rec: &IngressLookupRecord) -> JsonValue {
         "directory_version".into(),
         JsonValue::from(rec.directory_version),
     );
+    obj.insert("directory_epoch".into(), JsonValue::from(directory_epoch));
     obj.insert("tenant_id".into(), JsonValue::from(rec.tenant_id));
     obj.insert(
         "domain_kind".into(),

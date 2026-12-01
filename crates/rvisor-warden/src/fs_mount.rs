@@ -58,7 +58,7 @@ use crate::image::ResolvedColdBoot;
 use crate::pager_session::WardenPagerBlobStore;
 use crate::rootfs::RvimExtentImageSource;
 use crate::services::NicSource;
-use crate::tty::{TtyConsole, TtyHandle, TtySize};
+use crate::tty::{TtyConsole, TtyHandle, TtySize, TtySnapshotQuiesce};
 use crate::volume::{MountedVolumes, MountedVolumesInner, RecallPauseGuard};
 
 /// Guest-visible `/run/rvisor/data` backend installed on a sandbox.
@@ -622,7 +622,7 @@ impl SandboxFs {
     }
 
     /// Build a sandbox VFS from a captured `RVFS0001` [`VfsSnapshot`] (plus optional
-    /// `console_fds_v1` console FD descriptor table), mounting virtual filesystems
+    /// `console_fds_v2` console state), mounting virtual filesystems
     /// (`/dev`, `/dev/pts`, `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/rvisor`) right
     /// after `/` is mounted and before `/dev/shm`, `/tmp`, `CharDev`, and `FsContext`s
     /// are restored.
@@ -692,6 +692,21 @@ impl SandboxFs {
                 "`--data-namespace` requires `--data-socket` or `--data-worker-socket`".into(),
             ));
         }
+
+        let console_tty = console_fds
+            .map(|c| c.console_tty)
+            .unwrap_or(ConsoleTtyState::None);
+        let external_masters: &[u64] = match &console_tty {
+            ConsoleTtyState::Live(pty_id) => core::slice::from_ref(pty_id),
+            ConsoleTtyState::None | ConsoleTtyState::Closed => &[],
+        };
+        vfs_snapshot
+            .validate_external_master_ptys(external_masters)
+            .map_err(|err| {
+                WardenError::Snapshot(SnapshotError::InvalidManifest(format!(
+                    "console/VFS PTY master mismatch: {err}"
+                )))
+            })?;
 
         let (vfs, extent_root) = build_root_vfs(tasks, thread, content_host, image)?;
         let quiescence = Arc::clone(vfs.quiescence());
@@ -1013,6 +1028,29 @@ impl SandboxFs {
             volumes: volumes_out,
             live: true,
         };
+
+        // Rebuild `TtyConsole` solely from the manifest's console state (ignoring
+        // any disagreeing `config.tty` on the restore request).
+        let restored_tty = match console_tty {
+            ConsoleTtyState::None => None,
+            ConsoleTtyState::Live(pty_id) => {
+                match TtyConsole::restore(&sandbox.vfs, thread, pty_id) {
+                    Ok(t) => Some(t),
+                    Err(err) => {
+                        for (_, ctx_h) in restored.fs_contexts {
+                            sandbox.vfs.unpin_fs_context(thread, ctx_h);
+                        }
+                        for (_, ft) in restored.fd_tables {
+                            sandbox.vfs.close_all_fds(thread, &ft);
+                        }
+                        sandbox.teardown(thread);
+                        return Err(err);
+                    }
+                }
+            }
+            ConsoleTtyState::Closed => Some(TtyConsole::restore_closed()),
+        };
+        sandbox.tty = restored_tty;
 
         let data_file = if let Some(ref sock) = config.data_socket {
             let file = match validated_namespace {
@@ -1560,7 +1598,7 @@ impl SandboxFs {
             self.processes.upsert(tgid, info);
         }
         if let Some(tty) = &self.tty {
-            tty.attach_init(&self.vfs, init_tgid);
+            tty.attach_restored();
         }
     }
 
@@ -1630,6 +1668,8 @@ impl SandboxFs {
         };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
+            tty_pty_id: self.tty.as_ref().and_then(TtyConsole::pty_id),
+            tty_quiesce: self.tty.as_ref().map(TtyConsole::snapshot_quiesce),
             has_volumes: self.volumes.is_some(),
             volumes: self.volumes.as_ref().map(|v| Arc::downgrade(&v.shared())),
             root_is_tmpfs: self.extent_root.is_none(),
@@ -1957,21 +1997,32 @@ pub(crate) const RVFS_MOUNT_PATH: &str = "/";
 /// Manifest `fs_roots` fs_kind for the `RVFS0001` `VfsSnapshot` blob.
 pub(crate) const RVFS_FS_KIND: &str = "vfs_rvfs0001";
 pub(crate) use rvisor_warden_snapshot::RVIM_FS_KIND;
-/// Manifest `fs_roots` mount path for saved warden console FDs (`RVCD0001`).
+/// Manifest `fs_roots` mount path for saved warden console state (`RVCD0002`).
 pub(crate) const CONSOLE_FDS_MOUNT_PATH: &str = "/dev/console";
-/// Manifest `fs_roots` fs_kind for saved warden console FDs (`RVCD0001`).
-pub(crate) const CONSOLE_FDS_KIND: &str = "console_fds_v1";
+/// Manifest `fs_roots` fs_kind for saved warden console state (`RVCD0002`).
+pub(crate) const CONSOLE_FDS_KIND: &str = "console_fds_v2";
 /// Manifest `fs_roots` mount path for saved `/proc/<tgid>` process metadata (`RVPM0001`).
 pub(crate) const PROC_META_MOUNT_PATH: &str = "/proc";
 /// Manifest `fs_roots` fs_kind for saved `/proc/<tgid>` process metadata (`RVPM0001`).
 pub(crate) const PROC_META_KIND: &str = "proc_meta_v1";
 
-const CONSOLE_FD_MAGIC: [u8; 8] = *b"RVCD0001";
+const CONSOLE_FD_MAGIC: [u8; 8] = *b"RVCD0002";
 const PROC_META_MAGIC: [u8; 8] = *b"RVPM0001";
 const MAX_SAVED_CONSOLE_FDS: usize = 65_536;
 const MAX_SAVED_PROC_ENTRIES: usize = 65_536;
 const MAX_SAVED_CMDLINE_ARGS: usize = 65_536;
 const MAX_SAVED_STRING_LEN: usize = 1024 * 1024;
+
+/// Whether the snapshotted sandbox had a warden-managed console terminal (`--tty`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConsoleTtyState {
+    #[default]
+    None,
+    /// Console terminal attached to the live PTY with this `pty_id` in `VfsSnapshot::ptys`.
+    Live(u64),
+    /// `--tty` sandbox whose console PTY master was already closed before snapshot.
+    Closed,
+}
 
 /// Single saved warden console FD (`CONSOLE_KIND`) belonging to a captured `FdTable`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1984,16 +2035,25 @@ pub struct SavedConsoleFd {
     pub cloexec: bool,
 }
 
-/// Serialized warden console FDs carried alongside `RVFS0001` (`console_fds_v1`).
+/// Serialized warden console state carried alongside `RVFS0001` (`console_fds_v2`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConsoleFdSnapshot {
+    pub console_tty: ConsoleTtyState,
     pub entries: Vec<SavedConsoleFd>,
 }
 
 impl ConsoleFdSnapshot {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.entries.len() * 25);
+        let mut out = Vec::with_capacity(21 + self.entries.len() * 25);
         out.extend_from_slice(&CONSOLE_FD_MAGIC);
+        match self.console_tty {
+            ConsoleTtyState::None => out.push(0),
+            ConsoleTtyState::Live(pty_id) => {
+                out.push(1);
+                out.extend_from_slice(&pty_id.to_le_bytes());
+            }
+            ConsoleTtyState::Closed => out.push(2),
+        }
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.table_id.to_le_bytes());
@@ -2011,10 +2071,10 @@ impl ConsoleFdSnapshot {
         let take = |pos: &mut usize, n: usize| -> Result<&[u8], SnapshotError> {
             let end = pos
                 .checked_add(n)
-                .ok_or_else(|| SnapshotError::InvalidManifest("console_fds_v1 overflow".into()))?;
+                .ok_or_else(|| SnapshotError::InvalidManifest("console_fds_v2 overflow".into()))?;
             if end > bytes.len() {
                 return Err(SnapshotError::InvalidManifest(
-                    "truncated console_fds_v1 blob".into(),
+                    "truncated console_fds_v2 blob".into(),
                 ));
             }
             let slice = &bytes[*pos..end];
@@ -2023,15 +2083,33 @@ impl ConsoleFdSnapshot {
         };
         if take(&mut pos, 8)? != CONSOLE_FD_MAGIC {
             return Err(SnapshotError::InvalidManifest(
-                "invalid console_fds_v1 magic".into(),
+                "invalid console_fds_v2 magic".into(),
             ));
         }
+        let console_tty = match take(&mut pos, 1)?[0] {
+            0 => ConsoleTtyState::None,
+            1 => {
+                let pty_id = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+                if pty_id == 0 || pty_id == u64::MAX {
+                    return Err(SnapshotError::InvalidManifest(
+                        "console_fds_v2 live console pty_id must be in 1..u64::MAX".into(),
+                    ));
+                }
+                ConsoleTtyState::Live(pty_id)
+            }
+            2 => ConsoleTtyState::Closed,
+            _ => {
+                return Err(SnapshotError::InvalidManifest(
+                    "invalid console_tty tag in console_fds_v2".into(),
+                ));
+            }
+        };
         let count = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
         if count > MAX_SAVED_CONSOLE_FDS
             || bytes.len().saturating_sub(pos) < count.saturating_mul(25)
         {
             return Err(SnapshotError::InvalidManifest(
-                "console_fds_v1 count exceeds bounds".into(),
+                "console_fds_v2 count exceeds bounds".into(),
             ));
         }
         let mut entries = Vec::with_capacity(count);
@@ -2046,7 +2124,7 @@ impl ConsoleFdSnapshot {
                 1 => true,
                 _ => {
                     return Err(SnapshotError::InvalidManifest(
-                        "invalid cloexec flag in console_fds_v1".into(),
+                        "invalid cloexec flag in console_fds_v2".into(),
                     ));
                 }
             };
@@ -2061,10 +2139,13 @@ impl ConsoleFdSnapshot {
         }
         if pos != bytes.len() {
             return Err(SnapshotError::InvalidManifest(
-                "trailing bytes in console_fds_v1 blob".into(),
+                "trailing bytes in console_fds_v2 blob".into(),
             ));
         }
-        Ok(Self { entries })
+        Ok(Self {
+            console_tty,
+            entries,
+        })
     }
 }
 
@@ -2213,21 +2294,22 @@ pub(crate) struct CapturedVfsBlobs {
 /// Live snapshot guard & VFS/guestfs/proc capture handle.
 ///
 /// Mutable `TmpFs` mounts (`/`, `/tmp`, `/dev/shm`), `FsContext`s (`cwd`, `root`,
-/// `umask`), and open regular/pipe/eventfd/epoll/chardev FDs are captured into
-/// `RVFS0001` (`manifest.fs_roots`), console FDs into `console_fds_v1`, `/proc/<tgid>`
-/// metadata into `proc_meta_v1`, and `/run/rvisor/*` FDs/state into
-/// `SnapshotManifest::guestfs_state`.
+/// `umask`, controlling terminal), and open regular/pipe/eventfd/epoll/chardev/PTY FDs
+/// are captured into `RVFS0001` (`manifest.fs_roots`), console state into
+/// `console_fds_v2`, `/proc/<tgid>` metadata into `proc_meta_v1`, and `/run/rvisor/*`
+/// FDs/state into `SnapshotManifest::guestfs_state`.
 ///
 /// Still fails closed cleanly on genuinely uncaptured state:
-/// - active guest PTY terminal (`--tty`)
 /// - an image root without a durable RVIM source
 /// - `mmap`-promoted `TmpFs` files (`mem_store().ever_paged()`)
 /// - held advisory file locks (POSIX, OFD, or `flock`)
-/// - unsupported open FDs (sockets, PTYs, GPU device FDs, `/proc`/`/sys` FDs, etc.),
+/// - unsupported open FDs (sockets, GPU device FDs, `/proc`/`/sys` FDs, etc.),
 ///   caught fail-closed by `VfsSnapshot::capture_filtered`.
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
     tty: bool,
+    tty_pty_id: Option<u64>,
+    tty_quiesce: Option<TtySnapshotQuiesce>,
     has_volumes: bool,
     volumes: Option<Weak<MountedVolumesInner>>,
     root_is_tmpfs: bool,
@@ -2446,11 +2528,12 @@ impl FsSnapshotGuard {
     /// Call with the guest stopped, applying snapshot-parts-aware rules:
     ///
     /// - When `parts` includes [`SnapshotParts::FILESYSTEM`], mutable `TmpFs` trees,
-    ///   `FsContext` state (`cwd`/`root`/`umask`), and supported open FDs are captured
-    ///   into `RVFS0001` (`VfsSnapshot`), so only genuinely uncaptured state (`--tty`,
-    ///   an image root without a durable source, `mmap`-promoted `TmpFs`, held advisory file locks) is rejected
-    ///   here and unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
-    /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], open FDs,
+    ///   `FsContext` state (`cwd`/`root`/`umask`/ctty), PTYs (including `--tty`), and
+    ///   supported open FDs are captured into `RVFS0001` (`VfsSnapshot`), so only
+    ///   genuinely uncaptured state (an image root without a durable source,
+    ///   `mmap`-promoted `TmpFs`, held advisory file locks) is rejected here and
+    ///   unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
+    /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], `--tty`, open FDs,
     ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
     ///   exempting `/run/rvisor` and (when `parts` includes [`SnapshotParts::GPU`])
     ///   registered GPU device nodes installed in `/dev` for this sandbox.
@@ -2480,9 +2563,22 @@ impl FsSnapshotGuard {
         }
     }
 
-    /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v1`, and `proc_meta_v1` while
-    /// the guest is stopped under STW. Fails closed if any open FD is of an unsupported
-    /// kind (sockets, PTYs, non-exempted GPU device FDs, etc.).
+    /// Acquire the console pump's `io_lock` once under STW and apply any queued
+    /// resize before task (`RVPT0001`) and VFS (`RVFS0001`) capture so the pump
+    /// cannot mutate PTY state or queue signals between the two captures.
+    pub(crate) fn quiesce_tty_for_snapshot(
+        &self,
+        thread: &RegisteredThread,
+    ) -> Option<MutexGuard<'_, ()>> {
+        let quiesce = self.tty_quiesce.as_ref()?;
+        let vfs = self.vfs.upgrade();
+        Some(quiesce.lock_and_flush_resize(vfs.as_deref(), thread))
+    }
+
+    /// Capture `RVFS0001` (`VfsSnapshot`), `console_fds_v2`, and `proc_meta_v1` while
+    /// the guest is stopped under STW (with `quiesce_tty_for_snapshot` already held).
+    /// Fails closed if any open FD is of an unsupported kind (sockets, non-exempted
+    /// GPU device FDs, etc.).
     pub(crate) fn capture_vfs_and_proc_state(
         &self,
         fs_contexts: &[(u32, Handle<FsContext>)],
@@ -2526,12 +2622,32 @@ impl FsSnapshotGuard {
             None
         };
 
-        let vfs_snap = VfsSnapshot::capture_with_image_root(
+        // Caller holds `quiesce_tty_for_snapshot` across both task and VFS capture.
+        let mut external_master_ptys = Vec::new();
+        let console_tty = if self.tty {
+            match self.tty_pty_id.and_then(|id| {
+                vfs.pty_registry()
+                    .pty_console_state(id)
+                    .filter(|&(_, master_open)| master_open)
+                    .map(|_| id)
+            }) {
+                Some(id) => {
+                    external_master_ptys.push(id);
+                    ConsoleTtyState::Live(id)
+                }
+                None => ConsoleTtyState::Closed,
+            }
+        } else {
+            ConsoleTtyState::None
+        };
+
+        let vfs_snap = VfsSnapshot::capture_with_options(
             &vfs,
             &thread,
             ctxs,
             tables,
             self.image.is_some(),
+            &external_master_ptys,
             |table_id, fd, fh| {
                 let pin = thread.pin();
                 let Some(meta) = vfs.file_table().meta_lockfree(&pin, fh) else {
@@ -2595,6 +2711,7 @@ impl FsSnapshotGuard {
         Ok(Some(CapturedVfsBlobs {
             rvfs_bytes: vfs_snap.encode(),
             console_fds_bytes: ConsoleFdSnapshot {
+                console_tty,
                 entries: console_entries,
             }
             .encode(),
@@ -2706,7 +2823,7 @@ impl FsSnapshotGuard {
         allow_gpu_dev_fds: bool,
         allow_quiesced_volumes: bool,
     ) -> Option<&'static str> {
-        if self.tty {
+        if self.tty && !allow_fs_capture {
             return Some("the sandbox has a terminal");
         }
         if self.has_volumes && !allow_quiesced_volumes {
@@ -2781,6 +2898,8 @@ impl FsSnapshotGuard {
     pub(crate) fn detached() -> Self {
         Self {
             tty: false,
+            tty_pty_id: None,
+            tty_quiesce: None,
             has_volumes: false,
             volumes: None,
             root_is_tmpfs: true,
@@ -2789,6 +2908,35 @@ impl FsSnapshotGuard {
             fs_ctx: Handle::INVALID,
             base_ctx: None,
             fds: Weak::new(),
+            base_fds: Vec::new(),
+            devfs_mount: Handle::INVALID,
+            guestfs_mount: Handle::INVALID,
+            guestfs: Weak::new(),
+            gpu_file_kind: None,
+            tmpfs: Vec::new(),
+            scaffold: &MOUNTPOINTS,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tty_quiesce_for_test(
+        vfs: &Arc<Vfs>,
+        fs_ctx: Handle<FsContext>,
+        fds: &Arc<FdTable>,
+        tty_pty_id: u64,
+        tty_quiesce: TtySnapshotQuiesce,
+    ) -> Self {
+        Self {
+            tty: true,
+            tty_pty_id: Some(tty_pty_id),
+            tty_quiesce: Some(tty_quiesce),
+            has_volumes: false,
+            root_is_tmpfs: true,
+            image: None,
+            vfs: Arc::downgrade(vfs),
+            fs_ctx,
+            base_ctx: None,
+            fds: Arc::downgrade(fds),
             base_fds: Vec::new(),
             devfs_mount: Handle::INVALID,
             guestfs_mount: Handle::INVALID,
@@ -3172,13 +3320,241 @@ mod tests {
     };
 
     #[test]
-    fn live_snapshot_of_a_sandbox_with_a_terminal_is_refused() {
-        let guard = FsSnapshotGuard {
-            tty: true,
-            ..FsSnapshotGuard::detached()
-        };
+    fn live_snapshot_of_a_sandbox_with_a_terminal_requires_filesystem_part() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig {
+                tty: Some(crate::tty::TtySize::default()),
+                ..SandboxFsConfig::default()
+            },
+        )
+        .expect("build SandboxFs with tty");
+        let guard = fs.snapshot_guard();
+
         let err = guard.check().unwrap_err().to_string();
         assert!(err.contains("the sandbox has a terminal"), "{err}");
+        let mem_err = guard
+            .check_for_parts(SnapshotParts::MEMORY)
+            .unwrap_err()
+            .to_string();
+        assert!(mem_err.contains("the sandbox has a terminal"), "{mem_err}");
+        assert!(
+            guard.check_for_parts(SnapshotParts::FS_AND_MEMORY).is_ok(),
+            "FS_AND_MEMORY should allow a sandbox with a terminal"
+        );
+        assert!(
+            guard.check_for_parts(SnapshotParts::FILESYSTEM).is_ok(),
+            "FILESYSTEM should allow a sandbox with a terminal"
+        );
+
+        // Also verify `console_fds_v2` rejects the old `RVCD0001` format.
+        let mut legacy = b"RVCD0001".to_vec();
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        assert!(ConsoleFdSnapshot::decode(&legacy).is_err());
+
+        fs.teardown(&thread);
+    }
+
+    #[test]
+    fn restore_cross_checks_console_tty_against_vfs_snapshot_masters() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+
+        // Capture a real `--tty` sandbox snapshot (one live external-master console PTY).
+        let fs_tty = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig {
+                tty: Some(crate::tty::TtySize::default()),
+                ..SandboxFsConfig::default()
+            },
+        )
+        .expect("build tty SandboxFs");
+        let guard_tty = fs_tty.snapshot_guard();
+        let tty_io = guard_tty.quiesce_tty_for_snapshot(&thread);
+        let blobs_tty = guard_tty
+            .capture_vfs_and_proc_state(&[], &[], &[1], false)
+            .expect("capture tty VFS")
+            .expect("captured blobs");
+        drop(tty_io);
+        let live_vfs = VfsSnapshot::decode(&blobs_tty.rvfs_bytes).expect("decode live RVFS");
+        let live_console =
+            ConsoleFdSnapshot::decode(&blobs_tty.console_fds_bytes).expect("decode live console");
+        let ConsoleTtyState::Live(live_pty_id) = live_console.console_tty else {
+            panic!(
+                "expected Live console_tty, got {:?}",
+                live_console.console_tty
+            );
+        };
+        fs_tty.teardown(&thread);
+
+        // Capture a real non-tty sandbox with one guest-owned PTY pair (master + slave in guest FDs).
+        let fs_plain = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .expect("build plain SandboxFs");
+        let m_fd = fs_plain
+            .vfs()
+            .open(
+                &thread,
+                fs_plain.fs_ctx(),
+                fs_plain.fd_table(),
+                b"/dev/ptmx",
+                OpenFlags::RDWR | OpenFlags::NONBLOCK,
+                0,
+            )
+            .expect("open guest /dev/ptmx");
+        fs_plain
+            .vfs()
+            .pty_ioctl(
+                &thread,
+                fs_plain.fd_table(),
+                m_fd,
+                rvisor_kernel_fs::PtyIoctl::TiocSPtlck(false),
+            )
+            .expect("unlock guest pty");
+        let _s_fd = fs_plain
+            .vfs()
+            .open(
+                &thread,
+                fs_plain.fs_ctx(),
+                fs_plain.fd_table(),
+                b"/dev/pts/0",
+                OpenFlags::RDWR | OpenFlags::NONBLOCK,
+                0,
+            )
+            .expect("open guest /dev/pts/0");
+        let guard_plain = fs_plain.snapshot_guard();
+        let blobs_plain = guard_plain
+            .capture_vfs_and_proc_state(&[], &[], &[1], false)
+            .expect("capture plain VFS")
+            .expect("captured plain blobs");
+        let guest_pty_vfs =
+            VfsSnapshot::decode(&blobs_plain.rvfs_bytes).expect("decode plain RVFS");
+        let guest_pty_id = guest_pty_vfs.ptys[0].id;
+        let plain_console = ConsoleFdSnapshot::decode(&blobs_plain.console_fds_bytes)
+            .expect("decode plain console");
+        assert_eq!(plain_console.console_tty, ConsoleTtyState::None);
+        fs_plain.teardown(&thread);
+
+        // Build a valid closed-master PTY snapshot (master_open == false, slave FDs still open).
+        let mut closed_master_vfs = live_vfs.clone();
+        closed_master_vfs.ptys[0].master_open = false;
+        closed_master_vfs.ptys[0].hung_up = true;
+        closed_master_vfs.ptys[0].pts_unpublished = true;
+
+        // Build a snapshot with two open-master external PTYs (one matches Live(id), one orphaned).
+        let mut extra_orphan_vfs = live_vfs.clone();
+        let mut extra_pty = extra_orphan_vfs.ptys[0].clone();
+        extra_pty.id = live_pty_id + 10;
+        extra_pty.index = extra_orphan_vfs.ptys[0].index + 1;
+        extra_pty.session = 0;
+        extra_orphan_vfs.ptys.push(extra_pty);
+
+        let try_restore = |vfs_snap: &VfsSnapshot, console: Option<&ConsoleFdSnapshot>| {
+            let q = QuiescenceDomain::new();
+            let t = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+            let th = q.register();
+            SandboxFs::build_from_vfs_snapshot(
+                &th,
+                &t,
+                Arc::new(NoopContentHost),
+                SandboxFsConfig::default(),
+                vfs_snap,
+                1,
+                1,
+                console,
+            )
+            .map(|(sb, restored)| {
+                let has_tty = sb.tty.is_some();
+                for (_, ctx_h) in restored.fs_contexts {
+                    sb.vfs().unpin_fs_context(&th, ctx_h);
+                }
+                for (_, ft) in restored.fd_tables {
+                    sb.vfs().close_all_fds(&th, &ft);
+                }
+                sb.teardown(&th);
+                has_tty
+            })
+        };
+
+        let make_console = |state| ConsoleFdSnapshot {
+            console_tty: state,
+            entries: Vec::new(),
+        };
+
+        // Refused cases:
+        // 1. Live(id) naming a PTY missing from the VFS snapshot.
+        assert!(matches!(
+            try_restore(
+                &live_vfs,
+                Some(&make_console(ConsoleTtyState::Live(live_pty_id + 99)))
+            ),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        // 2. Live(id) naming a PTY whose master_open is false.
+        assert!(matches!(
+            try_restore(
+                &closed_master_vfs,
+                Some(&make_console(ConsoleTtyState::Live(live_pty_id)))
+            ),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        // 3. Live(id) whose PTY also has a guest PtyMaster description.
+        assert!(matches!(
+            try_restore(
+                &guest_pty_vfs,
+                Some(&make_console(ConsoleTtyState::Live(guest_pty_id)))
+            ),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        // 4. Orphaned open master with ConsoleTtyState::None (both explicit and absent console blob).
+        assert!(matches!(
+            try_restore(&live_vfs, Some(&make_console(ConsoleTtyState::None))),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        assert!(matches!(
+            try_restore(&live_vfs, None),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        // 5. Orphaned open master with ConsoleTtyState::Closed.
+        assert!(matches!(
+            try_restore(&live_vfs, Some(&make_console(ConsoleTtyState::Closed))),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+        // 6. Extra orphaned open master alongside a valid Live(id).
+        assert!(matches!(
+            try_restore(
+                &extra_orphan_vfs,
+                Some(&make_console(ConsoleTtyState::Live(live_pty_id)))
+            ),
+            Err(WardenError::Snapshot(SnapshotError::InvalidManifest(_)))
+        ));
+
+        // Accepted cases (all three shapes: None, Closed, Live):
+        assert!(
+            !try_restore(&guest_pty_vfs, Some(&plain_console)).expect("accept None with guest PTY")
+        );
+        assert!(
+            try_restore(
+                &closed_master_vfs,
+                Some(&make_console(ConsoleTtyState::Closed))
+            )
+            .expect("accept Closed with hung-up PTY")
+        );
+        assert!(try_restore(&live_vfs, Some(&live_console)).expect("accept Live console PTY"));
     }
 
     struct NoopContentHost;

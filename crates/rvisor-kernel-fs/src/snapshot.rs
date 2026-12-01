@@ -33,7 +33,7 @@ use crate::abi::{
     is_symlink,
 };
 use crate::devfs::{
-    CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_RANDOM, CHAR_DEV_URANDOM, CHAR_DEV_ZERO,
+    CHAR_DEV_FULL, CHAR_DEV_NULL, CHAR_DEV_RANDOM, CHAR_DEV_TTY, CHAR_DEV_URANDOM, CHAR_DEV_ZERO,
 };
 use crate::epoll::EpollEvent;
 use crate::eventfd::EVENTFD_MAX_COUNTER;
@@ -46,6 +46,10 @@ use crate::ops::FileKind;
 use crate::pipe::{
     MAX_PIPE_CAPACITY, MIN_PIPE_CAPACITY, PIPE_END_BOTH, PIPE_END_READ, PIPE_END_WRITE,
 };
+use crate::pty::{
+    CapturedPtyState, CapturedSlaveRecord, MAX_PENDING_SIGNAL_EVENTS, PTY_BUF_CAPACITY,
+    PTY_CANON_LINE_MAX, PtySignalEvent, TIOCPKT_FLUSHREAD, TIOCPKT_FLUSHWRITE, Termios, Winsize,
+};
 use crate::tmpfs::{TmpFs, TmpFsConfig};
 use crate::vfs::Vfs;
 use crate::walk::LookupFlags;
@@ -54,7 +58,7 @@ use crate::walk::LookupFlags;
 pub const VFS_SNAPSHOT_MAGIC: [u8; 8] = *b"RVFS0001";
 
 /// Current wire-format version for [`VfsSnapshot`].
-pub const VFS_SNAPSHOT_VERSION: u32 = 1;
+pub const VFS_SNAPSHOT_VERSION: u32 = 2;
 
 // Strict decode bounds preventing OOM / panics on corrupt or adversarial inputs.
 const MAX_MOUNTS: usize = 4_096;
@@ -68,6 +72,7 @@ const MAX_FS_CONTEXTS: usize = 65_536;
 const MAX_PIPES: usize = 65_536;
 const MAX_EVENTFDS: usize = 65_536;
 const MAX_EPOLLS: usize = 65_536;
+const MAX_PTYS: usize = 65_536;
 const MAX_EPOLL_INTERESTS: usize = 1_000_000;
 const MAX_OPEN_FILES: usize = 1_000_000;
 const MAX_FD_TABLES: usize = 65_536;
@@ -208,6 +213,59 @@ pub struct EpollSnapshot {
     pub interests: Vec<EpollInterestEntry>,
 }
 
+/// One queued record in a PTY's slave-side ready queue (`LineDiscipline::slave_ready`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PtySlaveRecordSnapshot {
+    Line(Vec<u8>),
+    Raw(Vec<u8>),
+    Eof,
+}
+
+/// One undelivered PTY signal event (`PtySignalEvent`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PtySignalEventSnapshot {
+    pub pty_index: u32,
+    pub pgrp: i32,
+    pub signo: i32,
+}
+
+/// Snapshot of one live Unix98 PTY in `PtyRegistry`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PtySnapshot {
+    pub id: u64,
+    pub index: u32,
+    pub locked: bool,
+    pub master_open: bool,
+    pub hung_up: bool,
+    pub pts_unpublished: bool,
+    pub slave_ever_opened: bool,
+    pub session: u32,
+    pub fg_pgrp: i32,
+    pub packet_mode: bool,
+    pub pkt_status: u8,
+    pub pts_mode: u32,
+    pub pts_uid: u32,
+    pub pts_gid: u32,
+    pub termios: [u8; 36],
+    pub winsize: [u8; 8],
+    pub out_col: u64,
+    pub canon_line: Vec<u8>,
+    pub slave_ready: Vec<PtySlaveRecordSnapshot>,
+    pub master_read_buf: Vec<u8>,
+    pub pending_signals: Vec<PtySignalEventSnapshot>,
+}
+
+/// How a PTY slave open file description was originally opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PtySlaveOrigin {
+    /// Opened via `/dev/pts/<index>`.
+    PtsNode = 0,
+    /// Opened via `/dev/tty` (controlling terminal alias).
+    DevTty = 1,
+    /// Opened via `TIOCGPTPEER` (no mount/dentry/inode pin).
+    Peer = 2,
+}
+
 /// Target object referenced by a deduplicated [`OpenFileSnapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OpenFileTarget {
@@ -233,6 +291,13 @@ pub enum OpenFileTarget {
     EventFd { eventfd_idx: u32 },
     /// `epoll` instance.
     Epoll { epoll_idx: u32 },
+    /// Master end of a live Unix98 PTY in `VfsSnapshot::ptys`.
+    PtyMaster { pty_idx: u32 },
+    /// Slave end of a live Unix98 PTY in `VfsSnapshot::ptys`.
+    PtySlave {
+        pty_idx: u32,
+        origin: PtySlaveOrigin,
+    },
 }
 
 /// Snapshot of one deduplicated `OpenFileDescription`.
@@ -260,7 +325,7 @@ pub struct FdTableSnapshot {
 }
 
 /// Complete deterministic snapshot of mutable VFS state, `FsContext`s, `FdTable`s,
-/// shared `OpenFileDescription`s, and IPC objects.
+/// shared `OpenFileDescription`s, PTYs, and IPC objects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VfsSnapshot {
     pub mounts: Vec<MountSnapshot>,
@@ -268,6 +333,8 @@ pub struct VfsSnapshot {
     pub pipes: Vec<PipeSnapshot>,
     pub eventfds: Vec<EventFdSnapshot>,
     pub epolls: Vec<EpollSnapshot>,
+    pub pty_next_id: u64,
+    pub ptys: Vec<PtySnapshot>,
     pub open_files: Vec<OpenFileSnapshot>,
     pub fd_tables: Vec<FdTableSnapshot>,
 }
@@ -319,6 +386,29 @@ impl VfsSnapshot {
         fs_contexts: &[(u32, Handle<FsContext>)],
         fd_tables: &[(u32, &FdTable)],
         image_root: bool,
+        skip_fd: impl FnMut(u32, u32, Handle<FileDescription>) -> bool,
+    ) -> Result<Self, VfsSnapshotError> {
+        Self::capture_with_options(
+            vfs,
+            thread,
+            fs_contexts,
+            fd_tables,
+            image_root,
+            &[],
+            skip_fd,
+        )
+    }
+
+    /// Capture VFS state with optional ExtentFs image root support and a list of
+    /// live PTY ids whose master end is owned outside guest `fd_tables` (such as
+    /// the warden's `--tty` console pty).
+    pub fn capture_with_options(
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        fs_contexts: &[(u32, Handle<FsContext>)],
+        fd_tables: &[(u32, &FdTable)],
+        image_root: bool,
+        external_master_ptys: &[u64],
         mut skip_fd: impl FnMut(u32, u32, Handle<FileDescription>) -> bool,
     ) -> Result<Self, VfsSnapshotError> {
         assert_eq!(
@@ -415,6 +505,15 @@ impl VfsSnapshot {
                 ctty_pty_id: st.ctty_pty_id,
             });
         }
+
+        // 2b. Snapshot all live PTYs from `PtyRegistry` in deterministic `id` order.
+        let (pty_next_id, mut captured_ptys) = vfs.pty_registry().snapshot_all(thread);
+        let mut pty_id_to_idx: HashMap<u64, u32> = HashMap::with_capacity(captured_ptys.len());
+        for (i, p) in captured_ptys.iter().enumerate() {
+            pty_id_to_idx.insert(p.id, i as u32);
+        }
+        let mut pty_master_ofds = vec![0u32; captured_ptys.len()];
+        let mut pty_slave_ofds = vec![0u32; captured_ptys.len()];
 
         // 3. Capture FdTables + deduplicated OpenFileDescriptions + IPC objects.
         let mut sorted_tables: Vec<(u32, &FdTable)> = fd_tables.to_vec();
@@ -657,6 +756,77 @@ impl VfsSnapshot {
                                 };
                             OpenFileTarget::Epoll { epoll_idx }
                         }
+                        FileKind::PTY_MASTER => {
+                            if status_flags.contains(OpenFlags::PATH) {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: "O_PATH PTY master descriptor is not supported"
+                                        .to_owned(),
+                                });
+                            }
+                            let Some(&pty_idx) = pty_id_to_idx.get(&meta.backend_id) else {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: format!(
+                                        "PTY master references missing pty_id {}",
+                                        meta.backend_id
+                                    ),
+                                });
+                            };
+                            pty_master_ofds[pty_idx as usize] =
+                                pty_master_ofds[pty_idx as usize].saturating_add(1);
+                            OpenFileTarget::PtyMaster { pty_idx }
+                        }
+                        FileKind::PTY_SLAVE => {
+                            if status_flags.contains(OpenFlags::PATH) {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: "O_PATH PTY slave descriptor is not supported"
+                                        .to_owned(),
+                                });
+                            }
+                            let Some(&pty_idx) = pty_id_to_idx.get(&meta.backend_id) else {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: format!(
+                                        "PTY slave references missing pty_id {}",
+                                        meta.backend_id
+                                    ),
+                                });
+                            };
+                            let origin = if !meta.mount.is_valid() || !meta.inode.is_valid() {
+                                PtySlaveOrigin::Peer
+                            } else if let Some(fs) =
+                                vfs.mounts().get_fs_for_thread(thread, meta.mount)
+                                && let Ok(ino_meta) = fs.read_inode_meta(meta.inode)
+                            {
+                                if ino_meta.file_kind == FileKind::CHAR_DEV.raw()
+                                    && ino_meta.backend_id == CHAR_DEV_TTY
+                                {
+                                    PtySlaveOrigin::DevTty
+                                } else {
+                                    // Preserve chmod/chown from an unlinked `/dev/pts/<n>` inode.
+                                    if captured_ptys[pty_idx as usize].pts_unpublished
+                                        && let Ok(st) = fs.stat_inode(meta.inode)
+                                    {
+                                        captured_ptys[pty_idx as usize].pts_mode =
+                                            st.mode & S_ALLPERMS;
+                                        captured_ptys[pty_idx as usize].pts_uid = st.uid;
+                                        captured_ptys[pty_idx as usize].pts_gid = st.gid;
+                                    }
+                                    PtySlaveOrigin::PtsNode
+                                }
+                            } else {
+                                PtySlaveOrigin::PtsNode
+                            };
+                            pty_slave_ofds[pty_idx as usize] =
+                                pty_slave_ofds[pty_idx as usize].saturating_add(1);
+                            OpenFileTarget::PtySlave { pty_idx, origin }
+                        }
                         other => {
                             return Err(VfsSnapshotError::UnsupportedFileKind {
                                 kind: other,
@@ -718,6 +888,85 @@ impl VfsSnapshot {
             epolls.push(EpollSnapshot { interests });
         }
 
+        // 4b. Verify every live PTY's master/slave ownership is fully accounted for.
+        let mut ptys = Vec::with_capacity(captured_ptys.len());
+        for (i, p) in captured_ptys.into_iter().enumerate() {
+            let is_external = external_master_ptys.contains(&p.id);
+            let master_count = pty_master_ofds[i];
+            let slave_count = pty_slave_ofds[i];
+            if p.master_open {
+                let expected_master = u32::from(!is_external);
+                if master_count != expected_master {
+                    return Err(VfsSnapshotError::UnsupportedFileKind {
+                        kind: FileKind::PTY_MASTER,
+                        fd: None,
+                        detail: format!(
+                            "live PTY {} (/dev/pts/{}) has uncaptured or duplicate master descriptor (captured {master_count}, expected {expected_master})",
+                            p.id, p.index
+                        ),
+                    });
+                }
+            } else if master_count != 0 {
+                return Err(VfsSnapshotError::UnsupportedFileKind {
+                    kind: FileKind::PTY_MASTER,
+                    fd: None,
+                    detail: format!(
+                        "closed PTY {} (/dev/pts/{}) still referenced by {master_count} master descriptor(s)",
+                        p.id, p.index
+                    ),
+                });
+            }
+            if slave_count != p.slave_open_count {
+                return Err(VfsSnapshotError::UnsupportedFileKind {
+                    kind: FileKind::PTY_SLAVE,
+                    fd: None,
+                    detail: format!(
+                        "live PTY {} (/dev/pts/{}) has uncaptured slave descriptors (captured {slave_count}, live {})",
+                        p.id, p.index, p.slave_open_count
+                    ),
+                });
+            }
+            ptys.push(PtySnapshot {
+                id: p.id,
+                index: p.index,
+                locked: p.locked,
+                master_open: p.master_open,
+                hung_up: p.hung_up,
+                pts_unpublished: p.pts_unpublished,
+                slave_ever_opened: p.slave_ever_opened,
+                session: p.session,
+                fg_pgrp: p.fg_pgrp,
+                packet_mode: p.packet_mode,
+                pkt_status: p.pkt_status,
+                pts_mode: p.pts_mode & S_ALLPERMS,
+                pts_uid: p.pts_uid,
+                pts_gid: p.pts_gid,
+                termios: p.termios.to_linux_bytes(),
+                winsize: p.winsize.to_linux_bytes(),
+                out_col: p.out_col as u64,
+                canon_line: p.canon_line,
+                slave_ready: p
+                    .slave_ready
+                    .into_iter()
+                    .map(|rec| match rec {
+                        CapturedSlaveRecord::Line(v) => PtySlaveRecordSnapshot::Line(v),
+                        CapturedSlaveRecord::Raw(v) => PtySlaveRecordSnapshot::Raw(v),
+                        CapturedSlaveRecord::Eof => PtySlaveRecordSnapshot::Eof,
+                    })
+                    .collect(),
+                master_read_buf: p.master_read_buf,
+                pending_signals: p
+                    .pending_signals
+                    .into_iter()
+                    .map(|ev| PtySignalEventSnapshot {
+                        pty_index: ev.pty_index,
+                        pgrp: ev.pgrp,
+                        signo: ev.signo,
+                    })
+                    .collect(),
+            });
+        }
+
         // 5. Finalize sorted mount snapshots.
         let mut mounts = Vec::with_capacity(mount_headers.len());
         for (hdr, ino_map) in mount_headers.into_iter().zip(mount_inodes) {
@@ -738,6 +987,8 @@ impl VfsSnapshot {
             pipes,
             eventfds,
             epolls,
+            pty_next_id,
+            ptys,
             open_files,
             fd_tables: captured_fd_tables,
         })
@@ -919,6 +1170,7 @@ struct RestoreRollbackGuard<'a> {
     restored_pipe_ids: Vec<u64>,
     restored_efd_ids: Vec<u64>,
     restored_epoll_ids: Vec<u64>,
+    restored_pty_ids: Vec<u64>,
     restored_ofds: Vec<Handle<FileDescription>>,
     fd_tables: HashMap<u32, Arc<FdTable>>,
     fs_contexts: HashMap<u32, Handle<FsContext>>,
@@ -937,6 +1189,7 @@ impl<'a> RestoreRollbackGuard<'a> {
             restored_pipe_ids: Vec::with_capacity(snap.pipes.len()),
             restored_efd_ids: Vec::with_capacity(snap.eventfds.len()),
             restored_epoll_ids: Vec::with_capacity(snap.epolls.len()),
+            restored_pty_ids: Vec::with_capacity(snap.ptys.len()),
             restored_ofds: Vec::with_capacity(snap.open_files.len()),
             fd_tables: HashMap::with_capacity(snap.fd_tables.len()),
             fs_contexts: HashMap::with_capacity(snap.fs_contexts.len()),
@@ -986,6 +1239,9 @@ impl Drop for RestoreRollbackGuard<'_> {
         }
         for pipe_id in self.restored_pipe_ids.drain(..) {
             self.vfs.pipe_store().destroy_pipe(pipe_id, self.thread);
+        }
+        for pty_id in self.restored_pty_ids.drain(..) {
+            self.vfs.pty_registry().rollback_pty(pty_id, self.thread);
         }
         if let Some(ctx) = self.temp_root_ctx.take() {
             self.vfs.unpin_fs_context(self.thread, ctx);
@@ -1202,6 +1458,68 @@ impl VfsSnapshot {
             guard.restored_epoll_ids.push(id);
         }
 
+        // 4b. Restore live PTYs with their exact ids and `/dev/pts/<index>` numbers.
+        let mut min_next_id = self.pty_next_id.max(1);
+        for ctx in &self.fs_contexts {
+            if ctx.ctty_pty_id != 0 {
+                let next = ctx
+                    .ctty_pty_id
+                    .checked_add(1)
+                    .ok_or(VfsSnapshotError::Errno(Errno::ENOSPC))?;
+                min_next_id = min_next_id.max(next);
+            }
+        }
+        for psnap in &self.ptys {
+            let next = psnap
+                .id
+                .checked_add(1)
+                .ok_or(VfsSnapshotError::Errno(Errno::ENOSPC))?;
+            min_next_id = min_next_id.max(next);
+            let state = CapturedPtyState {
+                id: psnap.id,
+                index: psnap.index,
+                locked: psnap.locked,
+                master_open: psnap.master_open,
+                hung_up: psnap.hung_up,
+                pts_unpublished: psnap.pts_unpublished,
+                slave_open_count: 0,
+                slave_ever_opened: psnap.slave_ever_opened,
+                session: psnap.session,
+                fg_pgrp: psnap.fg_pgrp,
+                packet_mode: psnap.packet_mode,
+                pkt_status: psnap.pkt_status,
+                pts_mode: psnap.pts_mode & S_ALLPERMS,
+                pts_uid: psnap.pts_uid,
+                pts_gid: psnap.pts_gid,
+                termios: Termios::from_linux_bytes(&psnap.termios),
+                winsize: Winsize::from_linux_bytes(&psnap.winsize),
+                out_col: psnap.out_col as usize,
+                canon_line: psnap.canon_line.clone(),
+                slave_ready: psnap
+                    .slave_ready
+                    .iter()
+                    .map(|rec| match rec {
+                        PtySlaveRecordSnapshot::Line(v) => CapturedSlaveRecord::Line(v.clone()),
+                        PtySlaveRecordSnapshot::Raw(v) => CapturedSlaveRecord::Raw(v.clone()),
+                        PtySlaveRecordSnapshot::Eof => CapturedSlaveRecord::Eof,
+                    })
+                    .collect(),
+                master_read_buf: psnap.master_read_buf.clone(),
+                pending_signals: psnap
+                    .pending_signals
+                    .iter()
+                    .map(|ev| PtySignalEvent {
+                        pty_index: ev.pty_index,
+                        pgrp: ev.pgrp,
+                        signo: ev.signo,
+                    })
+                    .collect(),
+            };
+            vfs.pty_registry().restore_pty(thread, state)?;
+            guard.restored_pty_ids.push(psnap.id);
+        }
+        vfs.pty_registry().advance_next_id(min_next_id);
+
         // 5. Restore deduplicated OpenFileDescriptions (each starts with external_pins = 1).
         for ofd in &self.open_files {
             let flags = OpenFlags::from_bits(ofd.status_flags);
@@ -1232,7 +1550,7 @@ impl VfsSnapshot {
                 guard.restored_ofds.push(fh);
                 continue;
             }
-            let (spec, pinned_path) = match &ofd.target {
+            let (spec, pinned_path, attached_pty_slave) = match &ofd.target {
                 OpenFileTarget::ImagePath { .. } => unreachable!("image opened above"),
                 OpenFileTarget::MountInode {
                     mount_idx,
@@ -1266,7 +1584,7 @@ impl VfsSnapshot {
                         backend_id: ino_meta.backend_id,
                         backend_aux: 0,
                     };
-                    (spec, Some(pinned))
+                    (spec, Some(pinned), None)
                 }
                 OpenFileTarget::CharDev { path, char_dev_tag } => {
                     let mut mount = Handle::INVALID;
@@ -1305,7 +1623,7 @@ impl VfsSnapshot {
                         backend_id: *char_dev_tag,
                         backend_aux: 0,
                     };
-                    (spec, pinned_opt)
+                    (spec, pinned_opt, None)
                 }
                 OpenFileTarget::Pipe {
                     pipe_idx,
@@ -1344,7 +1662,7 @@ impl VfsSnapshot {
                         backend_id: guard.restored_pipe_ids[*pipe_idx as usize],
                         backend_aux: *backend_aux,
                     };
-                    (spec, pinned_opt)
+                    (spec, pinned_opt, None)
                 }
                 OpenFileTarget::EventFd { eventfd_idx } => (
                     FileDescSpec {
@@ -1356,6 +1674,7 @@ impl VfsSnapshot {
                         backend_id: guard.restored_efd_ids[*eventfd_idx as usize],
                         backend_aux: 0,
                     },
+                    None,
                     None,
                 ),
                 OpenFileTarget::Epoll { epoll_idx } => (
@@ -1369,12 +1688,116 @@ impl VfsSnapshot {
                         backend_aux: 0,
                     },
                     None,
+                    None,
                 ),
+                OpenFileTarget::PtyMaster { pty_idx } => {
+                    let psnap = &self.ptys[*pty_idx as usize];
+                    let pinned = vfs.try_pin_ptmx(thread);
+                    let (mount, dentry, inode) = match pinned {
+                        Some(ref p) => (p.mount, p.dentry, p.inode),
+                        None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+                    };
+                    (
+                        FileDescSpec {
+                            kind: FileKind::PTY_MASTER,
+                            flags,
+                            mount,
+                            dentry,
+                            inode,
+                            backend_id: psnap.id,
+                            backend_aux: psnap.index as u64,
+                        },
+                        pinned,
+                        None,
+                    )
+                }
+                OpenFileTarget::PtySlave { pty_idx, origin } => {
+                    let psnap = &self.ptys[*pty_idx as usize];
+                    let pinned = match (origin, guard.temp_root_ctx) {
+                        (PtySlaveOrigin::PtsNode, Some(rctx)) => {
+                            let path = format!("/dev/pts/{}", psnap.index);
+                            vfs.lookup_path(
+                                thread,
+                                rctx,
+                                path.as_bytes(),
+                                LookupFlags::FOLLOW_LAST_SYMLINK,
+                            )
+                            .ok()
+                            .and_then(|p| {
+                                let ok = vfs
+                                    .mounts()
+                                    .get_fs_for_thread(thread, p.mount)
+                                    .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+                                    .is_some_and(|m| {
+                                        m.file_kind == FileKind::PTY_SLAVE.raw()
+                                            && m.backend_id == psnap.id
+                                    });
+                                if ok {
+                                    Some(p)
+                                } else {
+                                    vfs.unpin_path(thread, p);
+                                    None
+                                }
+                            })
+                        }
+                        (PtySlaveOrigin::DevTty, Some(rctx)) => vfs
+                            .lookup_path(
+                                thread,
+                                rctx,
+                                b"/dev/tty",
+                                LookupFlags::FOLLOW_LAST_SYMLINK,
+                            )
+                            .ok()
+                            .and_then(|p| {
+                                let ok = vfs
+                                    .mounts()
+                                    .get_fs_for_thread(thread, p.mount)
+                                    .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+                                    .is_some_and(|m| {
+                                        m.file_kind == FileKind::CHAR_DEV.raw()
+                                            && m.backend_id == CHAR_DEV_TTY
+                                    });
+                                if ok {
+                                    Some(p)
+                                } else {
+                                    vfs.unpin_path(thread, p);
+                                    None
+                                }
+                            }),
+                        _ => None,
+                    };
+                    if let Err(e) = vfs.pty_registry().attach_restored_slave(psnap.id) {
+                        if let Some(p) = pinned {
+                            vfs.unpin_path(thread, p);
+                        }
+                        return Err(e.into());
+                    }
+                    let (mount, dentry, inode) = match pinned {
+                        Some(ref p) => (p.mount, p.dentry, p.inode),
+                        None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+                    };
+                    (
+                        FileDescSpec {
+                            kind: FileKind::PTY_SLAVE,
+                            flags,
+                            mount,
+                            dentry,
+                            inode,
+                            backend_id: psnap.id,
+                            backend_aux: psnap.index as u64,
+                        },
+                        pinned,
+                        Some(psnap.id),
+                    )
+                }
             };
 
             let fh = match vfs.file_table().alloc(thread, spec) {
                 Ok(fh) => fh,
                 Err(e) => {
+                    if let Some(pty_id) = attached_pty_slave {
+                        vfs.pty_registry().detach_restored_slave(pty_id);
+                    }
                     if let Some(p) = pinned_path {
                         vfs.unpin_path(thread, p);
                     }
@@ -1956,6 +2379,12 @@ impl VfsSnapshot {
                     "invalid FsContext path".to_owned(),
                 ));
             }
+            if c.ctty_pty_id == u64::MAX {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "FsContext {} ctty_pty_id must be < u64::MAX",
+                    c.context_id
+                )));
+            }
         }
 
         if self.pipes.len() > MAX_PIPES {
@@ -2006,9 +2435,86 @@ impl VfsSnapshot {
             }
         }
 
+        if self.ptys.len() > MAX_PTYS {
+            return Err(VfsSnapshotError::Corrupt("too many ptys".to_owned()));
+        }
+        if self.pty_next_id == 0 {
+            return Err(VfsSnapshotError::Corrupt("pty_next_id is 0".to_owned()));
+        }
+        let mut seen_pty_ids = HashSet::with_capacity(self.ptys.len());
+        let mut seen_pty_indices = HashSet::with_capacity(self.ptys.len());
+        for (i, p) in self.ptys.iter().enumerate() {
+            if p.id == 0 || p.id == u64::MAX || !seen_pty_ids.insert(p.id) {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} invalid or duplicate id {}",
+                    p.id
+                )));
+            }
+            if !seen_pty_indices.insert(p.index) {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} duplicate index {}",
+                    p.index
+                )));
+            }
+            if p.fg_pgrp < 0 {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} negative fg_pgrp {}",
+                    p.fg_pgrp
+                )));
+            }
+            if (p.pkt_status & !(TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE)) != 0 {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} invalid pkt_status {:#x}",
+                    p.pkt_status
+                )));
+            }
+            if p.canon_line.len() > PTY_CANON_LINE_MAX {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} canon_line exceeds maximum"
+                )));
+            }
+            if p.master_read_buf.len() > PTY_BUF_CAPACITY {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} master_read_buf exceeds capacity"
+                )));
+            }
+            if p.slave_ready.len() > PTY_BUF_CAPACITY {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} slave_ready record count exceeds bound"
+                )));
+            }
+            let mut ready_bytes = 0usize;
+            for rec in &p.slave_ready {
+                let len = match rec {
+                    PtySlaveRecordSnapshot::Line(v) | PtySlaveRecordSnapshot::Raw(v) => {
+                        if v.is_empty() {
+                            return Err(VfsSnapshotError::Corrupt(format!(
+                                "pty {i} empty slave_ready data record"
+                            )));
+                        }
+                        v.len()
+                    }
+                    PtySlaveRecordSnapshot::Eof => 0,
+                };
+                ready_bytes = ready_bytes.saturating_add(len);
+                if ready_bytes > PTY_BUF_CAPACITY {
+                    return Err(VfsSnapshotError::Corrupt(format!(
+                        "pty {i} slave_ready bytes exceed capacity"
+                    )));
+                }
+            }
+            if p.pending_signals.len() > MAX_PENDING_SIGNAL_EVENTS {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} pending_signals exceeds bound"
+                )));
+            }
+        }
+
         if self.open_files.len() > MAX_OPEN_FILES {
             return Err(VfsSnapshotError::Corrupt("too many open files".to_owned()));
         }
+        let mut pty_master_counts = vec![0u32; self.ptys.len()];
+        let mut pty_slave_counts = vec![0u32; self.ptys.len()];
         for (i, ofd) in self.open_files.iter().enumerate() {
             match &ofd.target {
                 OpenFileTarget::MountInode {
@@ -2111,6 +2617,51 @@ impl VfsSnapshot {
                         )));
                     }
                 }
+                OpenFileTarget::PtyMaster { pty_idx } => {
+                    if OpenFlags::from_bits(ofd.status_flags).contains(OpenFlags::PATH) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} PTY master must not have O_PATH"
+                        )));
+                    }
+                    let Some(p) = self.ptys.get(*pty_idx as usize) else {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid pty_idx {pty_idx}"
+                        )));
+                    };
+                    if !p.master_open {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} references closed PTY master {pty_idx}"
+                        )));
+                    }
+                    let count = &mut pty_master_counts[*pty_idx as usize];
+                    *count = count.saturating_add(1);
+                    if *count > 1 {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "duplicate PTY master OFD for pty_idx {pty_idx}"
+                        )));
+                    }
+                }
+                OpenFileTarget::PtySlave { pty_idx, .. } => {
+                    if OpenFlags::from_bits(ofd.status_flags).contains(OpenFlags::PATH) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} PTY slave must not have O_PATH"
+                        )));
+                    }
+                    if (*pty_idx as usize) >= self.ptys.len() {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid pty_idx {pty_idx}"
+                        )));
+                    }
+                    pty_slave_counts[*pty_idx as usize] =
+                        pty_slave_counts[*pty_idx as usize].saturating_add(1);
+                }
+            }
+        }
+        for (i, p) in self.ptys.iter().enumerate() {
+            if !p.master_open && pty_slave_counts[i] == 0 {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {i} has closed master and zero open slave descriptors"
+                )));
             }
         }
 
@@ -2190,10 +2741,63 @@ impl VfsSnapshot {
 
         Ok(())
     }
+
+    /// Cross-check externally owned PTY master ids (the restore-side mirror of
+    /// `external_master_ptys` on capture) against this snapshot's PTYs and guest
+    /// `PtyMaster` open file descriptions.
+    pub fn validate_external_master_ptys(
+        &self,
+        external_master_ptys: &[u64],
+    ) -> Result<(), VfsSnapshotError> {
+        let mut has_guest_master = vec![false; self.ptys.len()];
+        for (i, ofd) in self.open_files.iter().enumerate() {
+            if let OpenFileTarget::PtyMaster { pty_idx } = ofd.target {
+                let Some(slot) = has_guest_master.get_mut(pty_idx as usize) else {
+                    return Err(VfsSnapshotError::Corrupt(format!(
+                        "ofd {i} invalid pty_idx {pty_idx}"
+                    )));
+                };
+                *slot = true;
+            }
+        }
+        let mut has_external_master = vec![false; self.ptys.len()];
+        for &ext_id in external_master_ptys {
+            let Some(pty_idx) = self.ptys.iter().position(|p| p.id == ext_id) else {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} missing from VFS snapshot"
+                )));
+            };
+            if !self.ptys[pty_idx].master_open {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} references closed PTY master"
+                )));
+            }
+            if has_guest_master[pty_idx] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "external PTY master {ext_id} conflicts with guest PTY master description"
+                )));
+            }
+            if has_external_master[pty_idx] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "duplicate external PTY master {ext_id}"
+                )));
+            }
+            has_external_master[pty_idx] = true;
+        }
+        for (i, p) in self.ptys.iter().enumerate() {
+            if p.master_open && !has_guest_master[i] && !has_external_master[i] {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "pty {} has open master without guest or external owner",
+                    p.id
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Binary Wire Format Codec (`RVFS0001`, version 1)
+// Binary Wire Format Codec (`RVFS0001`, version 2)
 // ---------------------------------------------------------------------------
 
 struct Encoder {
@@ -2430,6 +3034,53 @@ impl VfsSnapshot {
             }
         }
 
+        // 5b. PTYs
+        e.u64(self.pty_next_id);
+        e.u32(self.ptys.len() as u32);
+        for p in &self.ptys {
+            e.u64(p.id);
+            e.u32(p.index);
+            e.bool(p.locked);
+            e.bool(p.master_open);
+            e.bool(p.hung_up);
+            e.bool(p.pts_unpublished);
+            e.bool(p.slave_ever_opened);
+            e.bool(p.packet_mode);
+            e.u8(p.pkt_status);
+            e.u32(p.session);
+            e.u32(p.fg_pgrp as u32);
+            e.u32(p.pts_mode);
+            e.u32(p.pts_uid);
+            e.u32(p.pts_gid);
+            e.buf.extend_from_slice(&p.termios);
+            e.buf.extend_from_slice(&p.winsize);
+            e.u64(p.out_col);
+            e.bytes(&p.canon_line);
+            e.u32(p.slave_ready.len() as u32);
+            for rec in &p.slave_ready {
+                match rec {
+                    PtySlaveRecordSnapshot::Line(v) => {
+                        e.u8(1);
+                        e.bytes(v);
+                    }
+                    PtySlaveRecordSnapshot::Raw(v) => {
+                        e.u8(2);
+                        e.bytes(v);
+                    }
+                    PtySlaveRecordSnapshot::Eof => {
+                        e.u8(3);
+                    }
+                }
+            }
+            e.bytes(&p.master_read_buf);
+            e.u32(p.pending_signals.len() as u32);
+            for ev in &p.pending_signals {
+                e.u32(ev.pty_index);
+                e.u32(ev.pgrp as u32);
+                e.u32(ev.signo as u32);
+            }
+        }
+
         // 6. OpenFileDescriptions
         e.u32(self.open_files.len() as u32);
         for ofd in &self.open_files {
@@ -2480,6 +3131,15 @@ impl VfsSnapshot {
                 OpenFileTarget::Epoll { epoll_idx } => {
                     e.u8(5);
                     e.u32(*epoll_idx);
+                }
+                OpenFileTarget::PtyMaster { pty_idx } => {
+                    e.u8(7);
+                    e.u32(*pty_idx);
+                }
+                OpenFileTarget::PtySlave { pty_idx, origin } => {
+                    e.u8(8);
+                    e.u32(*pty_idx);
+                    e.u8(*origin as u8);
                 }
             }
         }
@@ -2675,6 +3335,92 @@ impl VfsSnapshot {
             epolls.push(EpollSnapshot { interests });
         }
 
+        // 5b. PTYs
+        let pty_next_id = d.u64()?;
+        let pty_count = d.count(MAX_PTYS, "ptys")?;
+        let mut ptys = Vec::with_capacity(pty_count.min(64));
+        for _ in 0..pty_count {
+            let id = d.u64()?;
+            let index = d.u32()?;
+            let locked = d.bool()?;
+            let master_open = d.bool()?;
+            let hung_up = d.bool()?;
+            let pts_unpublished = d.bool()?;
+            let slave_ever_opened = d.bool()?;
+            let packet_mode = d.bool()?;
+            let pkt_status = d.u8()?;
+            let session = d.u32()?;
+            let fg_pgrp = d.u32()? as i32;
+            let pts_mode = d.u32()?;
+            let pts_uid = d.u32()?;
+            let pts_gid = d.u32()?;
+            let termios: [u8; 36] = d.read_exact(36)?.try_into().unwrap();
+            let winsize: [u8; 8] = d.read_exact(8)?.try_into().unwrap();
+            let out_col = d.u64()?;
+            let canon_line = d.bytes(PTY_CANON_LINE_MAX, "pty canon_line")?;
+            let rec_count = d.count(PTY_BUF_CAPACITY, "pty slave_ready")?;
+            let mut slave_ready = Vec::with_capacity(rec_count.min(256));
+            let mut ready_bytes = 0usize;
+            for _ in 0..rec_count {
+                let remaining = PTY_BUF_CAPACITY - ready_bytes;
+                let rec = match d.u8()? {
+                    1 => {
+                        let v = d.bytes(remaining, "pty slave_ready line")?;
+                        ready_bytes += v.len();
+                        PtySlaveRecordSnapshot::Line(v)
+                    }
+                    2 => {
+                        let v = d.bytes(remaining, "pty slave_ready raw")?;
+                        ready_bytes += v.len();
+                        PtySlaveRecordSnapshot::Raw(v)
+                    }
+                    3 => PtySlaveRecordSnapshot::Eof,
+                    t => {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "invalid pty slave_ready tag {t}"
+                        )));
+                    }
+                };
+                slave_ready.push(rec);
+            }
+            let master_read_buf = d.bytes(PTY_BUF_CAPACITY, "pty master_read_buf")?;
+            let sig_count = d.count(MAX_PENDING_SIGNAL_EVENTS, "pty pending_signals")?;
+            let mut pending_signals = Vec::with_capacity(sig_count);
+            for _ in 0..sig_count {
+                let pty_index = d.u32()?;
+                let pgrp = d.u32()? as i32;
+                let signo = d.u32()? as i32;
+                pending_signals.push(PtySignalEventSnapshot {
+                    pty_index,
+                    pgrp,
+                    signo,
+                });
+            }
+            ptys.push(PtySnapshot {
+                id,
+                index,
+                locked,
+                master_open,
+                hung_up,
+                pts_unpublished,
+                slave_ever_opened,
+                session,
+                fg_pgrp,
+                packet_mode,
+                pkt_status,
+                pts_mode,
+                pts_uid,
+                pts_gid,
+                termios,
+                winsize,
+                out_col,
+                canon_line,
+                slave_ready,
+                master_read_buf,
+                pending_signals,
+            });
+        }
+
         // 6. OpenFileDescriptions
         let ofd_count = d.count(MAX_OPEN_FILES, "open_files")?;
         let mut open_files = Vec::with_capacity(ofd_count.min(256));
@@ -2719,6 +3465,21 @@ impl VfsSnapshot {
                 5 => OpenFileTarget::Epoll {
                     epoll_idx: d.u32()?,
                 },
+                7 => OpenFileTarget::PtyMaster { pty_idx: d.u32()? },
+                8 => {
+                    let pty_idx = d.u32()?;
+                    let origin = match d.u8()? {
+                        0 => PtySlaveOrigin::PtsNode,
+                        1 => PtySlaveOrigin::DevTty,
+                        2 => PtySlaveOrigin::Peer,
+                        t => {
+                            return Err(VfsSnapshotError::Corrupt(format!(
+                                "invalid pty slave origin tag {t}"
+                            )));
+                        }
+                    };
+                    OpenFileTarget::PtySlave { pty_idx, origin }
+                }
                 t => {
                     return Err(VfsSnapshotError::Corrupt(format!(
                         "invalid open_file target tag {t}"
@@ -2770,6 +3531,8 @@ impl VfsSnapshot {
             pipes,
             eventfds,
             epolls,
+            pty_next_id,
+            ptys,
             open_files,
             fd_tables,
         };

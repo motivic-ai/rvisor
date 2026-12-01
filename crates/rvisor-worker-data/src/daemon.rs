@@ -26,8 +26,7 @@ use rvisor_ring::{
 use crate::error::{StatusCode, WorkerDataError};
 use crate::mtls::{
     DEFAULT_DATA_SVID_SHARD, DEFAULT_DATA_TLS_SERVER_NAME, DEFAULT_SVID_RELOAD_INTERVAL_MS,
-    build_data_upstream_client_tls, fingerprint_pem_files, map_pem_svid_error, parse_server_name,
-    spawn_tls_reloader,
+    build_data_upstream_client_tls, map_pem_svid_error, parse_server_name, spawn_tls_reloader,
 };
 use crate::proto::{
     DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
@@ -1963,7 +1962,6 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
                 &tls.trust_bundle_path,
                 &tls.trust_domain,
             );
-            let initial_fp = fingerprint_pem_files(&paths).ok();
             let loaded =
                 load_svid_from_pem_files(&paths).map_err(|e| map_pem_svid_error(&paths, e))?;
             let reloader = PemSvidReloader::from_loaded(paths, &loaded);
@@ -1980,7 +1978,6 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
             _tls_reloader = Some(spawn_tls_reloader(
                 reloader,
                 Arc::clone(&relay),
-                initial_fp,
                 tls.reload_interval_ms,
             )?);
             daemon = daemon.with_upstream_relay(relay);

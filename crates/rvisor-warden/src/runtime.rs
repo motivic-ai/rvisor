@@ -44,8 +44,9 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::error::WardenError;
 use crate::fs_mount::{
-    CONSOLE_FDS_KIND, ConsoleFdSnapshot, PROC_META_KIND, ProcMetaSnapshot, RVFS_FS_KIND,
-    RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile, WeakMmHost,
+    CONSOLE_FDS_KIND, ConsoleFdSnapshot, ConsoleTtyState, PROC_META_KIND, ProcMetaSnapshot,
+    RVFS_FS_KIND, RVPT_TABLE_NAME, RootSource, SandboxFs, SandboxFsConfig, WardenDataFile,
+    WeakMmHost,
 };
 use crate::guestfs_bridge::{
     ForkTxHandler, WardenGuestSignalSink, WardenGuestTxBackend, WardenGuestTxHandle,
@@ -1323,7 +1324,7 @@ impl RunningSandbox {
             )
         };
 
-        // 2. Load optional `/proc` metadata and `console_fds_v1` blobs from `manifest.fs_roots`.
+        // 2. Load optional `/proc` metadata and `console_fds_v2` blobs from `manifest.fs_roots`.
         let proc_meta = match restored
             .manifest
             .fs_roots
@@ -1338,6 +1339,16 @@ impl RunningSandbox {
             }
             None => None,
         };
+        if restored
+            .manifest
+            .fs_roots
+            .iter()
+            .any(|r| r.fs_kind == "console_fds_v1")
+        {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                "unsupported console_fds_v1 blob (expected console_fds_v2)".into(),
+            )));
+        }
         let console_fds = match restored
             .manifest
             .fs_roots
@@ -1424,11 +1435,22 @@ impl RunningSandbox {
             }
             (fs, extra_tasks)
         } else {
+            if let Some(cfds) = console_fds.as_ref()
+                && !matches!(cfds.console_tty, ConsoleTtyState::None)
+            {
+                cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
+                drop(mm);
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "console_fds_v2 requires RVFS0001 when console_tty is Live or Closed".into(),
+                )));
+            }
+            let mut legacy_fs_cfg = fs_cfg;
+            legacy_fs_cfg.tty = None;
             let fs = match SandboxFs::build(
                 &setup_thread,
                 &tasks,
                 Arc::new(WeakMmHost(Arc::downgrade(&mm))),
-                fs_cfg,
+                legacy_fs_cfg,
             ) {
                 Ok(fs) => fs,
                 Err(err) => {
@@ -1904,6 +1926,10 @@ impl RunningSandbox {
             backings,
             fs_guard,
             guest_cpu: recorded_guest_cpu,
+            #[cfg(test)]
+            test_on_task_capture: None,
+            #[cfg(test)]
+            test_after_vfs_capture: None,
         });
         let mut sandbox = Self {
             quiescence,
@@ -1929,6 +1955,11 @@ impl RunningSandbox {
             sandbox.attach_lease_guardian(guardian)?;
         }
         Ok(sandbox)
+    }
+
+    /// Whether this sandbox has a warden-managed console terminal (`--tty`).
+    pub fn has_tty(&self) -> bool {
+        self.tty.is_some()
     }
 
     /// Set the window size of the sandbox's terminal (`SandboxFsConfig::tty`); its

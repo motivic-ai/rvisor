@@ -350,6 +350,7 @@ fn run_full_edge_switch_e2e_suite(intra_region_key: Option<[u8; 32]>) {
         sandbox_id,
         PlacementEpoch(2),
         network_id,
+        0,
         MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )

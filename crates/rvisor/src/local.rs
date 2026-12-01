@@ -1526,6 +1526,7 @@ fn seed_fixture_blobs(blob_dir: &Path, fixtures_dir: &Path) -> Result<LocalGuest
             argv: vec![name.clone()],
             env: Vec::new(),
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = store
             .put_cold_boot_spec(&spec)
@@ -1626,6 +1627,7 @@ pub fn seed_ubuntu_shell_blob(
         argv: vec!["/bin/bash".to_owned()],
         env: default_env,
         tty: true,
+        options: Default::default(),
     };
     let (spec_id, _) = store
         .put_cold_boot_spec(&spec)

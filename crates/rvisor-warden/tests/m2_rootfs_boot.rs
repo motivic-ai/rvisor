@@ -472,6 +472,7 @@ impl ControlWarden {
                 argv,
                 env: vec![],
                 tty: false,
+                options: Default::default(),
             })
             .unwrap();
 

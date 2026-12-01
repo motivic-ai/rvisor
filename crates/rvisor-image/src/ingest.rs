@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
@@ -700,7 +701,7 @@ pub fn ingest_single_binary<S: BlobStore + ?Sized>(
         mtime_nsec: 0,
         rdev_major: 0,
         rdev_minor: 0,
-        body: NodeBody::Regular(FileContent::InMemory(bytes.to_vec())),
+        body: NodeBody::Regular(FileContent::InMemory(Arc::new(bytes.to_vec()))),
         xattrs: Vec::new(),
     })?;
     tree.insert_entry(parent_id, file_name.clone(), node_id, 1)?;
@@ -1267,18 +1268,27 @@ impl<R: Read> Read for MaybeGzipReader<R> {
 // Mutable Filesystem Tree State (Multi-Layer OCI Semantics)
 // ---------------------------------------------------------------------------
 
-const ROOT_NODE_IDX: usize = 0;
+pub(crate) const ROOT_NODE_IDX: usize = 0;
 
+#[derive(Clone)]
 pub(crate) enum FileContent {
-    InMemory(Vec<u8>),
-    Stored { size: u64, slices: Vec<BlobSlice> },
+    InMemory(Arc<Vec<u8>>),
+    Stored {
+        size: u64,
+        slices: Vec<BlobSlice>,
+    },
+    /// Whole file already stored as a single `BlobClass::Data` blob in the store.
+    DataBlob {
+        size: u64,
+        blob_id: BlobId,
+    },
 }
 
 impl FileContent {
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         match self {
             Self::InMemory(bytes) => bytes.len() as u64,
-            Self::Stored { size, .. } => *size,
+            Self::Stored { size, .. } | Self::DataBlob { size, .. } => *size,
         }
     }
 }
@@ -1868,6 +1878,8 @@ impl TreeState {
             vec![Vec::new(); ordered_nodes.len()];
         let mut small_dedupe: HashMap<&[u8], usize> = HashMap::new();
         let mut split_dedupe: HashMap<&[u8], Vec<BlobSlice>> = HashMap::new();
+        let mut small_blob_dedupe: HashMap<BlobId, usize> = HashMap::new();
+        let mut split_blob_dedupe: HashMap<BlobId, Vec<BlobSlice>> = HashMap::new();
         let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
         let effective_pack_limit = opts
@@ -1914,6 +1926,58 @@ impl TreeState {
                 }
                 FileContent::Stored { slices, .. } => {
                     file_extents_by_ino[ino_idx] = slices_to_resolved_extents(slices);
+                }
+                FileContent::DataBlob { size, blob_id } => {
+                    let size = *size;
+                    if size == 0 {
+                        continue;
+                    }
+                    if opts.pack_small_files && size <= effective_pack_limit as u64 {
+                        let run_idx = match small_blob_dedupe.get(blob_id) {
+                            Some(&existing) => existing,
+                            None => {
+                                let bytes = store.get(blob_id)?;
+                                if bytes.len() as u64 != size {
+                                    return Err(ImageError::Blob(BlobError::LengthMismatch {
+                                        expected: size,
+                                        actual: bytes.len() as u64,
+                                    }));
+                                }
+                                let run = packer.push(&bytes)?;
+                                small_blob_dedupe.insert(*blob_id, run);
+                                run
+                            }
+                        };
+                        small_file_runs.push((ino_idx, run_idx));
+                    } else if let Some(existing_slices) = split_blob_dedupe.get(blob_id) {
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
+                    } else if size <= opts.blob_cap as u64 {
+                        let slices = vec![BlobSlice {
+                            blob_id: *blob_id,
+                            offset: 0,
+                            len: size as u32,
+                        }];
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_blob_dedupe.insert(*blob_id, slices);
+                    } else {
+                        let cap_u64 = opts.blob_cap as u64;
+                        let chunk_count = usize::try_from(size.div_ceil(cap_u64)).unwrap_or(0);
+                        let mut slices = Vec::with_capacity(chunk_count);
+                        let mut offset = 0u64;
+                        while offset < size {
+                            let chunk_len = (size - offset).min(opts.blob_cap as u64) as usize;
+                            let chunk = store.get_range(blob_id, offset, chunk_len)?;
+                            let (chunk_id, _) = store.put_data(&chunk)?;
+                            slices.push(BlobSlice {
+                                blob_id: chunk_id,
+                                offset: 0,
+                                len: chunk_len as u32,
+                            });
+                            offset += chunk_len as u64;
+                        }
+                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
+                        split_blob_dedupe.insert(*blob_id, slices);
+                    }
                 }
             }
         }
@@ -2351,7 +2415,7 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                                 slices: Vec::new(),
                             });
                         } else {
-                            let content_key = (size, Sha256::digest(&bytes).into());
+                            let content_key = (size, Sha256::digest(bytes.as_slice()).into());
                             if opts.pack_small_files && bytes.len() <= effective_pack_limit {
                                 let run_idx = match small_dedupe.get(&content_key) {
                                     Some(&existing) => existing,
@@ -2399,6 +2463,9 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                             size,
                             slices,
                         });
+                    }
+                    FileContent::DataBlob { .. } => {
+                        unreachable!("read_tar_file_content only returns InMemory or Stored")
                     }
                 }
             }
@@ -2742,7 +2809,7 @@ fn extract_tar_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<TarMeta, I
     })
 }
 
-fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
+pub(crate) fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -2783,6 +2850,80 @@ fn parse_pax_timestamp(raw: &str) -> Option<(i64, u32)> {
     }
 }
 
+/// Strict PAX timestamp parser for build-context uploads.
+///
+/// Unlike [`parse_pax_timestamp`], rejects leading/trailing whitespace, empty integer or
+/// fractional parts, and out-of-range values; accepts `i64::MIN` (`"-9223372036854775808"`) and
+/// floors negative fractional timestamps toward negative infinity (e.g. `"-10.25"` -> `(-11,
+/// 750_000_000)`, matching POSIX `tv_sec`).
+pub(crate) fn parse_pax_timestamp_strict(raw: &str) -> Option<(i64, u32)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let (sec_str, frac_str) = match rest.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sec_mag = sec_str.parse::<u64>().ok()?;
+    let (nsec_raw, has_nonzero_frac) = match frac_str {
+        Some(f) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut nsec = 0u32;
+            let mut place = 100_000_000u32;
+            for b in f.bytes().take(9) {
+                nsec += u32::from(b - b'0') * place;
+                place /= 10;
+            }
+            let any_nonzero = f.bytes().any(|b| b != b'0');
+            (nsec, any_nonzero)
+        }
+        None => (0u32, false),
+    };
+
+    if !negative {
+        let sec = i64::try_from(sec_mag).ok()?;
+        return Some((sec, nsec_raw));
+    }
+
+    let min_abs = i64::MIN.unsigned_abs();
+    if !has_nonzero_frac {
+        if sec_mag > min_abs {
+            return None;
+        }
+        let sec = if sec_mag == min_abs {
+            i64::MIN
+        } else {
+            -(sec_mag as i64)
+        };
+        Some((sec, 0))
+    } else {
+        let floored_abs = sec_mag.checked_add(1)?;
+        if floored_abs > min_abs {
+            return None;
+        }
+        let sec = if floored_abs == min_abs {
+            i64::MIN
+        } else {
+            -(floored_abs as i64)
+        };
+        let nsec = if nsec_raw == 0 {
+            999_999_999
+        } else {
+            1_000_000_000 - nsec_raw
+        };
+        Some((sec, nsec))
+    }
+}
+
 fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
     store: &S,
     entry: &mut tar::Entry<'_, R>,
@@ -2793,7 +2934,7 @@ fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
         // Cap initial capacity so a forged tar header cannot pre-allocate past a small budget.
         let mut bytes = Vec::with_capacity((declared_size as usize).min(64 * 1024));
         entry.read_to_end(&mut bytes)?;
-        return Ok(FileContent::InMemory(bytes));
+        return Ok(FileContent::InMemory(Arc::new(bytes)));
     }
 
     let mut slices = Vec::new();
@@ -2818,7 +2959,7 @@ fn read_tar_file_content<S: BlobStore + ?Sized, R: Read>(
     })
 }
 
-fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
@@ -3136,7 +3277,7 @@ pub(crate) fn read_host_file_content<S: BlobStore + ?Sized>(
             .read_to_end(&mut bytes)
             .map_err(|e| budget.map_io(e))?;
         *layer_bytes = reader.bytes_read();
-        return Ok(FileContent::InMemory(bytes));
+        return Ok(FileContent::InMemory(Arc::new(bytes)));
     }
     let mut slices = Vec::new();
     let mut total_size = 0u64;

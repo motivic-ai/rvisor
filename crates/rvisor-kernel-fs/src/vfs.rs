@@ -2411,10 +2411,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2451,10 +2460,19 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 m.mode = (m.mode & S_IFMT) | (mode_perms & S_ALLPERMS);
                 m.ctime_ns = now;
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
@@ -2498,7 +2516,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(target.inode, |m| {
+            let updated_pts = fs.update_inode_meta(target.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2509,7 +2527,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(thread, Some(target.dentry), target.inode);
             Ok(())
         })();
@@ -2546,7 +2573,7 @@ impl Vfs {
                 )?;
             }
             let now = host().realtime_nanos();
-            fs.update_inode_meta(meta.inode, |m| {
+            let updated_pts = fs.update_inode_meta(meta.inode, |m| {
                 if let Some(u) = uid {
                     m.uid = u;
                 }
@@ -2557,7 +2584,16 @@ impl Vfs {
                     m.mode = clear_suid_sgid_bits(m.mode);
                     m.ctime_ns = now;
                 }
+                (m.file_kind == FileKind::PTY_SLAVE.raw()).then_some((
+                    m.backend_id,
+                    m.mode & S_ALLPERMS,
+                    m.uid,
+                    m.gid,
+                ))
             })?;
+            if let Some((pty_id, mode, uid, gid)) = updated_pts {
+                self.ptys.set_pts_metadata(pty_id, mode, uid, gid);
+            }
             fs.notify_metadata_changed(
                 thread,
                 meta.dentry.is_valid().then_some(meta.dentry),
@@ -3049,6 +3085,79 @@ impl Vfs {
                 self.unpin_file(thread, PinnedFile(file_h));
                 Err(e)
             }
+        }
+    }
+
+    /// Re-attach a master descriptor to an already-restored live PTY (used by
+    /// the warden to rebuild `TtyConsole` over a restored console PTY without
+    /// allocating a new PTY).
+    pub fn open_restored_pty_master(
+        &self,
+        thread: &RegisteredThread,
+        fd_table: &FdTable,
+        pty_id: u64,
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
+        let (pty_idx, master_open) = self.ptys.pty_console_state(pty_id).ok_or(Errno::ENOENT)?;
+        if !master_open {
+            return Err(Errno::EIO);
+        }
+        let cloexec = flags.contains(OpenFlags::CLOEXEC);
+        let status_flags = OpenFlags::from_bits(flags.status_bits() & !OpenFlags::PATH.bits());
+        let pinned_ptmx = self.try_pin_ptmx(thread);
+        let (mount, dentry, inode) = match pinned_ptmx {
+            Some(ref p) => (p.mount, p.dentry, p.inode),
+            None => (Handle::INVALID, Handle::INVALID, Handle::INVALID),
+        };
+        let spec = FileDescSpec {
+            kind: FileKind::PTY_MASTER,
+            flags: status_flags,
+            mount,
+            dentry,
+            inode,
+            backend_id: pty_id,
+            backend_aux: pty_idx as u64,
+        };
+        let file_h = match self.files.alloc(thread, spec) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(p) = pinned_ptmx {
+                    self.unpin_path(thread, p);
+                }
+                return Err(e);
+            }
+        };
+        match fd_table.alloc_fd_from(0, file_h, cloexec) {
+            Ok(new_fd) => Ok(new_fd),
+            Err(e) => {
+                self.unpin_file(thread, PinnedFile(file_h));
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn try_pin_ptmx(&self, thread: &RegisteredThread) -> Option<PinnedPath> {
+        if !self.mounts().root_mount().is_valid() {
+            return None;
+        }
+        let ctx = self.create_root_fs_context(thread, 0).ok()?;
+        let p = self
+            .lookup_path(thread, ctx, b"/dev/ptmx", LookupFlags::FOLLOW_LAST_SYMLINK)
+            .ok();
+        self.unpin_fs_context(thread, ctx);
+        let p = p?;
+        let matches = self
+            .mounts()
+            .get_fs_for_thread(thread, p.mount)
+            .and_then(|fs| fs.read_inode_meta(p.inode).ok())
+            .is_some_and(|m| {
+                m.file_kind == FileKind::CHAR_DEV.raw() && m.backend_id == CHAR_DEV_PTMX
+            });
+        if matches {
+            Some(p)
+        } else {
+            self.unpin_path(thread, p);
+            None
         }
     }
 
