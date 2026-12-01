@@ -6,8 +6,10 @@
 //!   isolation and provides a `(network_id, alias) -> JobId` lookup seam for
 //!   `rvisor-worker-switch`'s internal DNS proxy.
 //! - [`IngressDirectory`] keys routes by normalized lowercase SNI hostname with a
-//!   strictly monotonic `directory_version: u64` for edge cache invalidation and
-//!   negative TTLs:
+//!   strictly monotonic `directory_version: u64` and a constant random `directory_epoch: u64`
+//!   (16 lower-case hex digits on the wire) drawn once from the OS CSPRNG at construction.
+//!   Versions compare only within one epoch; each API process has its own in-memory directory,
+//!   counter, and epoch:
 //!   - Strictly separates the platform apps wildcard domain (`<label>.<apps-domain>`,
 //!     single ASCII DNS label `<= 63` bytes) from reserved control-plane domains
 //!     (`api.*`, `console.*` are always rejected for tenant registration).
@@ -800,11 +802,29 @@ fn index_route(
     }
 }
 
+/// Format a `directory_epoch` as 16 zero-padded lower-case hex digits.
+pub(crate) fn format_directory_epoch(epoch: u64) -> String {
+    format!("{epoch:016x}")
+}
+
+/// Strictly parse 16 lower-case hex digits into a `directory_epoch`.
+pub(crate) fn parse_directory_epoch(raw: &str) -> Result<u64, String> {
+    if raw.len() != 16 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "invalid `epoch` query parameter `{raw}`: expected 16 lower-case hex digits"
+        ));
+    }
+    u64::from_str_radix(raw, 16).map_err(|_| {
+        format!("invalid `epoch` query parameter `{raw}`: expected 16 lower-case hex digits")
+    })
+}
+
 /// Thread-safe shared-address ingress name & service directory (Issue #105).
 #[derive(Clone)]
 pub struct IngressDirectory {
     inner: Arc<RwLock<IngressDirectoryInner>>,
     version_signal: Arc<VersionSignal>,
+    directory_epoch: u64,
 }
 
 impl Default for IngressDirectory {
@@ -829,6 +849,10 @@ impl fmt::Debug for IngressDirectory {
             .unwrap_or_default();
         f.debug_struct("IngressDirectory")
             .field("apps_domain", &apps)
+            .field(
+                "directory_epoch",
+                &format_directory_epoch(self.directory_epoch),
+            )
             .field("directory_version", &ver)
             .field("routes", &routes)
             .field("custom_domains", &domains)
@@ -837,8 +861,17 @@ impl fmt::Debug for IngressDirectory {
 }
 
 impl IngressDirectory {
-    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`.
+    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`
+    /// with a random `directory_epoch` drawn once from the OS random source.
     pub fn new(apps_domain: &str) -> Result<Self, DirectoryError> {
+        let mut bytes = [0u8; 8];
+        fill_random_bytes(&mut bytes).map_err(DirectoryError::RngFailed)?;
+        Self::with_epoch(apps_domain, u64::from_be_bytes(bytes))
+    }
+
+    /// Construct a new ingress directory serving platform wildcard apps under `apps_domain`
+    /// with a caller-supplied `directory_epoch` (for deterministic tests).
+    pub fn with_epoch(apps_domain: &str, directory_epoch: u64) -> Result<Self, DirectoryError> {
         let normalized = normalize_hostname(apps_domain)?;
         if !normalized.contains('.') {
             return Err(DirectoryError::InvalidHostname(
@@ -871,6 +904,7 @@ impl IngressDirectory {
                 released: ReleasedLabels::default(),
             })),
             version_signal: Arc::new(VersionSignal::new(1)),
+            directory_epoch,
         })
     }
 
@@ -881,6 +915,16 @@ impl IngressDirectory {
             .unwrap_or_else(|e| e.into_inner())
             .apps_domain
             .clone()
+    }
+
+    /// Return the constant random epoch identifying this directory instance.
+    pub fn directory_epoch(&self) -> u64 {
+        self.directory_epoch
+    }
+
+    /// Return [`Self::directory_epoch`] formatted as 16 zero-padded lower-case hex digits.
+    pub fn directory_epoch_hex(&self) -> String {
+        format_directory_epoch(self.directory_epoch)
     }
 
     /// Return the current strictly monotonic directory version.
