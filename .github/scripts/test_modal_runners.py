@@ -365,6 +365,21 @@ class ModalPilot(unittest.TestCase):
         pool = self.serve(scan, future, heartbeat=Mock())
         self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [81, 82])
 
+    def test_a_running_job_is_reattached_before_an_older_queued_one_and_a_job_without_a_time_does_not_stop_the_scan(self):
+        def offer(job_id, status, created_at):
+            return dict(self.jobs[0], id=job_id, status=status, created_at=created_at), "arm64", self.jobs[0]["labels"][0]
+        scans = []
+        def scan(*args):
+            scans.append(1)
+            if len(scans) == 2:
+                raise KeyboardInterrupt
+            return [offer(83, "queued", "2026-12-01T14:27:00Z"), offer(81, "queued", "2026-12-01T12:49:39Z"),
+                    offer(85, "queued", None), offer(84, "in_progress", "2026-12-01T15:00:00Z")], None
+        future = Mock()
+        future.done.return_value = False
+        pool = self.serve(scan, future, heartbeat=Mock())
+        self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [84, 85])
+
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
         beats = []
         def scan(*args):
