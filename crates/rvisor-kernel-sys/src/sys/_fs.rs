@@ -5,7 +5,7 @@
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::fcntl::AT_FDCWD;
-use rvisor_kernel_abi::signal::{SIGXFSZ, SigInfo};
+use rvisor_kernel_abi::signal::{SI_USER, SIGXFSZ};
 use rvisor_kernel_abi::time::Timespec;
 use rvisor_kernel_arch::ArchKind;
 use rvisor_kernel_core::kind::FsContext;
@@ -489,12 +489,10 @@ pub(crate) fn clamp_write_rlimit_fsize(
         vfs.lseek(ctx.thread, fd_table, fd, SeekFrom::Current(0))?
     };
     if start_offset >= limit {
-        let _ = ctx.tasks.queue_task_signal(
-            ctx.owner.handle(),
-            SIGXFSZ,
-            SigInfo::default(),
-            ctx.thread,
-        );
+        let info = crate::sys::_task::user_siginfo(ctx, SIGXFSZ, SI_USER);
+        let _ = ctx
+            .tasks
+            .queue_task_signal(ctx.owner.handle(), SIGXFSZ, info, ctx.thread);
         return Err(Errno::EFBIG);
     }
     let allowed = usize::try_from(limit - start_offset).unwrap_or(usize::MAX);
