@@ -35,7 +35,9 @@ use rvisor_warden_gpu::abi::structs::{
     NvVaspaceAllocationParametersV580, Nvos54Parameters, UvmCreateRangeGroupParams, UvmFreeParams,
     UvmFreeParamsV595, UvmUnregisterChannelParams, UvmUnregisterChannelParamsV595,
 };
-use rvisor_warden_gpu::abi::{DriverAbi, DriverVersion, NvHandle, NvUuid};
+use rvisor_warden_gpu::abi::{
+    AbiProfile, DriverAbi, DriverSupportStatus, DriverVersion, NvHandle, NvUuid,
+};
 use rvisor_warden_gpu::passthrough::{CapabilityMask, PassthroughError};
 
 const ALL_BRANCHES: &[&str] = &[
@@ -44,6 +46,7 @@ const ALL_BRANCHES: &[&str] = &[
     "580.196.11",
     "595.112.13",
     "615.78.08",
+    "615.71.09",
     "620.70.10",
 ];
 
@@ -68,6 +71,18 @@ fn uvm_ioctl(rig: &Rig, cmd: u32, payload: &[u8]) -> Result<Vec<u8>, Passthrough
     let ret = rig.ioctl(&rig.uvm, u64::from(cmd), payload.len())?;
     assert_eq!(ret, 0);
     Ok(rig.get(A, payload.len()))
+}
+
+#[test]
+fn driver_615_71_09_resolves_supported_r615_profile_and_builds_proxy() {
+    let ver = DriverVersion::parse("615.71.09").unwrap();
+    let abi = DriverAbi::for_version(ver, false).expect("615.71.09 must be Supported");
+    assert_eq!(abi.version(), ver);
+    assert_eq!(abi.status(), DriverSupportStatus::Supported);
+    assert_eq!(abi.profile(), AbiProfile::R615);
+
+    let rig = Rig::with(CapabilityMask::DEFAULT_COMPUTE, "615.71.09");
+    assert_eq!(rig.proxy.driver_abi(), Some(abi));
 }
 
 #[test]
