@@ -44,7 +44,7 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::NicFrameMeta as RingNicMeta;
 use rvisor_worker_switch::{
     AliasDirectory, CaptureEgressSink, EgressBlock, EgressPolicy, InMemoryAliasDirectory,
-    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock,
+    InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup, ManualClock, MeshSet,
     MockUpstreamResolver, MonotonicClock, NicFrame, NicFrameFlags, NicPort, RateLimits,
     SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport,
     UpstreamResolver, WardenShmNicHandle, build_ipv4_tcp_packet, tcp_flags,
@@ -222,6 +222,7 @@ fn attach_node(
         region_id: sw.region_id(),
         epoch: PlacementEpoch(1),
         network_id,
+        mesh_ids: MeshSet::EMPTY,
     });
     let stack = NetStack::new(
         SandboxNetworkIdentity::new_default(to_net_job_id(job_id)),

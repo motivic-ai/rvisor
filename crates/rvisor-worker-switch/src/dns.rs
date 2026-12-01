@@ -19,6 +19,7 @@ use crate::address::{
     build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, parse_job_id_label,
     tcp_flags,
 };
+use crate::location::MeshSet;
 use crate::policy::{EgressPolicy, LearnedAllowance, normalize_domain};
 
 /// DNS RR type A (IPv4 address).
@@ -751,7 +752,7 @@ pub struct DnsProxy<'a> {
 impl<'a> DnsProxy<'a> {
     /// Process a raw DNS query wire message on behalf of a sandbox.
     ///
-    /// `resolve_sandbox_network` maps an internal `JobId` to its `network_id`
+    /// `resolve_sandbox_network` maps an internal `JobId` to its `(network_id, mesh_ids)`
     /// so `<shard>-<seq>.rvisor.internal` never leaks cross-tenant sandboxes.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_query<F>(
@@ -759,12 +760,13 @@ impl<'a> DnsProxy<'a> {
         query_wire: &[u8],
         tenant_id: TenantId,
         network_id: u64,
+        mesh_ids: MeshSet,
         policy: &EgressPolicy,
         now_ms: u64,
         resolve_sandbox_network: F,
     ) -> DnsProxyOutcome
     where
-        F: Fn(JobId) -> Option<u64>,
+        F: Fn(JobId) -> Option<(u64, MeshSet)>,
     {
         let Ok(mut req) = DnsMessage::parse(query_wire) else {
             return DnsProxyOutcome {
@@ -786,17 +788,24 @@ impl<'a> DnsProxy<'a> {
         let suffix_dot = format!(".{INTERNAL_DNS_SUFFIX}");
         if let Some(label) = qname.strip_suffix(&suffix_dot) {
             let target_id = if let Some(id) = parse_job_id_label(label) {
-                // Enforce cross-tenant isolation: only resolve if same network or explicitly allowed.
                 match resolve_sandbox_network(id) {
-                    Some(dst_net)
-                        if dst_net == network_id || policy.allows_cross_network(dst_net) =>
+                    Some((dst_net, dst_meshes))
+                        if dst_net == network_id
+                            || policy.allows_cross_network(dst_net)
+                            || mesh_ids.first_shared(&dst_meshes).is_some() =>
                     {
                         Some(id)
                     }
                     _ => None,
                 }
             } else {
-                self.aliases.resolve_alias(tenant_id, network_id, label)
+                self.aliases
+                    .resolve_alias(tenant_id, network_id, label)
+                    .or_else(|| {
+                        mesh_ids.iter().find_map(|mesh_id| {
+                            self.aliases.resolve_alias(tenant_id, mesh_id, label)
+                        })
+                    })
             };
 
             return match target_id {
@@ -1028,12 +1037,13 @@ impl TcpDnsTable {
         proxy: &DnsProxy<'_>,
         tenant_id: TenantId,
         network_id: u64,
+        mesh_ids: MeshSet,
         policy: &EgressPolicy,
         now_ms: u64,
         resolve_sandbox_network: F,
     ) -> (Vec<Vec<u8>>, Vec<LearnedAllowance>)
     where
-        F: Fn(JobId) -> Option<u64>,
+        F: Fn(JobId) -> Option<(u64, MeshSet)>,
     {
         let TransportMeta::Tcp {
             src_port,
@@ -1112,6 +1122,7 @@ impl TcpDnsTable {
                     &query_wire,
                     tenant_id,
                     network_id,
+                    mesh_ids,
                     policy,
                     now_ms,
                     &resolve_sandbox_network,
@@ -1220,7 +1231,7 @@ mod tests {
 
         // Tenant 1 resolves its own alias "api.rvisor.internal" -> sb_a's IPv6!
         let q = build_dns_query(1, "api.rvisor.internal", DNS_TYPE_AAAA);
-        let out = proxy.handle_query(&q, 1, 10, &policy, 1000, |_| None);
+        let out = proxy.handle_query(&q, 1, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
         let resp = DnsMessage::parse(&out.response_wire).unwrap();
         assert_eq!(resp.rcode(), RCODE_NOERROR);
         assert_eq!(resp.answers.len(), 1);
@@ -1228,12 +1239,95 @@ mod tests {
 
         // Tenant 1 resolves sb_b by ID -> different network -> NXDOMAIN (no oracle)!
         let q_cross = build_dns_query(2, "2-99.rvisor.internal", DNS_TYPE_AAAA);
-        let out_cross = proxy.handle_query(&q_cross, 1, 10, &policy, 1000, |id| {
-            if id == sb_b { Some(20) } else { None }
+        let out_cross = proxy.handle_query(&q_cross, 1, 10, MeshSet::EMPTY, &policy, 1000, |id| {
+            if id == sb_b {
+                Some((20, MeshSet::EMPTY))
+            } else {
+                None
+            }
         });
         let resp_cross = DnsMessage::parse(&out_cross.response_wire).unwrap();
         assert_eq!(resp_cross.rcode(), RCODE_NXDOMAIN);
         assert!(resp_cross.answers.is_empty());
+    }
+
+    #[test]
+    fn internal_dns_resolves_shared_mesh_job_id_and_alias_precedence() {
+        use crate::location::MESH_ID_BIT;
+
+        let addr_cfg = AddressConfig::default();
+        let aliases = InMemoryAliasDirectory::new();
+        let upstream = MockUpstreamResolver::new();
+        let mesh_a = MESH_ID_BIT | 1;
+        let mesh_b = MESH_ID_BIT | 2;
+        let sb_home = JobId::new(1, 10);
+        let sb_ma = JobId::new(1, 20);
+        let sb_mb = JobId::new(1, 30);
+
+        aliases.set_alias(1, 10, "svc", sb_home);
+        aliases.set_alias(1, mesh_a, "svc", sb_ma);
+        aliases.set_alias(1, mesh_a, "mesh-svc", sb_ma);
+        aliases.set_alias(1, mesh_b, "mesh-svc", sb_mb);
+
+        let proxy = DnsProxy {
+            address_config: &addr_cfg,
+            aliases: &aliases,
+            upstream: &upstream,
+        };
+        let policy = EgressPolicy::deny_all();
+        let meshes_ab = MeshSet::new(&[mesh_a, mesh_b]).unwrap();
+        let meshes_ba = MeshSet::new(&[mesh_b, mesh_a]).unwrap();
+
+        // Home network alias wins over mesh alias.
+        let q = build_dns_query(1, "svc.rvisor.internal", DNS_TYPE_AAAA);
+        let out = proxy.handle_query(&q, 1, 10, meshes_ab, &policy, 1000, |_| None);
+        let resp = DnsMessage::parse(&out.response_wire).unwrap();
+        assert_eq!(resp.rcode(), RCODE_NOERROR);
+        assert_eq!(
+            resp.answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_home).octets()
+        );
+
+        // Mesh alias follows asker's mesh order (first hit wins).
+        let q_m = build_dns_query(2, "mesh-svc.rvisor.internal", DNS_TYPE_AAAA);
+        let out_ab = proxy.handle_query(&q_m, 1, 10, meshes_ab, &policy, 1000, |_| None);
+        let resp_ab = DnsMessage::parse(&out_ab.response_wire).unwrap();
+        assert_eq!(resp_ab.rcode(), RCODE_NOERROR);
+        assert_eq!(
+            resp_ab.answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_ma).octets()
+        );
+
+        let out_ba = proxy.handle_query(&q_m, 1, 10, meshes_ba, &policy, 1000, |_| None);
+        let resp_ba = DnsMessage::parse(&out_ba.response_wire).unwrap();
+        assert_eq!(resp_ba.rcode(), RCODE_NOERROR);
+        assert_eq!(
+            resp_ba.answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_mb).octets()
+        );
+
+        // Non-member gets NXDOMAIN for mesh alias.
+        let out_none = proxy.handle_query(&q_m, 1, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
+        assert_eq!(
+            DnsMessage::parse(&out_none.response_wire).unwrap().rcode(),
+            RCODE_NXDOMAIN
+        );
+
+        // Job-id resolves across different home networks when a mesh is shared.
+        let q_id = build_dns_query(3, "1-30.rvisor.internal", DNS_TYPE_AAAA);
+        let out_id = proxy.handle_query(&q_id, 1, 10, meshes_ab, &policy, 1000, |id| {
+            if id == sb_mb {
+                Some((99, MeshSet::new(&[mesh_b]).unwrap()))
+            } else {
+                None
+            }
+        });
+        let resp_id = DnsMessage::parse(&out_id.response_wire).unwrap();
+        assert_eq!(resp_id.rcode(), RCODE_NOERROR);
+        assert_eq!(
+            resp_id.answers[0].rdata,
+            addr_cfg.sandbox_ipv6(sb_mb).octets()
+        );
     }
 
     #[test]
@@ -1276,14 +1370,15 @@ mod tests {
 
         // Query HTTPS record -> ECH param (key=5) must be stripped while ALPN/IPv4Hint survive!
         let q_https = build_dns_query(10, "api.example.com", DNS_TYPE_HTTPS);
-        let out_https = proxy.handle_query(&q_https, 1, 10, &policy, 1000, |_| None);
+        let out_https =
+            proxy.handle_query(&q_https, 1, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
         let resp_https = DnsMessage::parse(&out_https.response_wire).unwrap();
         assert_eq!(resp_https.answers.len(), 1);
         assert!(!svcb_rdata_has_ech(&resp_https.answers[0].rdata));
 
         // Query A record -> learns (93.184.216.34, "api.example.com", expiry) and advertises EDNS0 1232!
         let q_a = build_dns_query(11, "api.example.com", DNS_TYPE_A);
-        let out_a = proxy.handle_query(&q_a, 1, 10, &policy, 1000, |_| None);
+        let out_a = proxy.handle_query(&q_a, 1, 10, MeshSet::EMPTY, &policy, 1000, |_| None);
         assert_eq!(out_a.learned_allowances.len(), 1);
         assert_eq!(out_a.learned_allowances[0].dst_ip, IpAddr::V4(ip));
         assert_eq!(out_a.learned_allowances[0].domain, "api.example.com");
