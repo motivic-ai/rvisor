@@ -135,7 +135,13 @@ impl InProcessVolumeServer {
     fn create_shared_file(&self, name: &str) -> u64 {
         let (sid, _, _) = self
             .service
-            .open_session(self.volume_id, JobId::new(1, 1), PlacementEpoch(1), vec![])
+            .open_session(
+                self.volume_id,
+                0,
+                JobId::new(1, 1),
+                PlacementEpoch(1),
+                vec![],
+            )
             .expect("open admin session");
         match self
             .service

@@ -2571,3 +2571,197 @@ backends:       native, systrap, ptrace, kvm
 ### What was decided
 
 Nothing. This section records the committed baseline against which subsequent changes for issues #1416 and #1483 will be measured. The measurement host is a shared Amazon EC2 virtual machine (`c8i.48xlarge`) with nested virtualisation, so the `kvm` column is not a bare-metal number and run-to-run spread on all columns is as measured above.
+
+---
+
+## Task Thread Pool Comparison (`process_churn`, issue #1416)
+
+Compares the two `WardenSpawner` modes on `process_churn` (`N ∈ {0, 200, 800}`, 1 warm-up + 5 timed runs per `(column, N)` per invocation) selected via `--pool <off|default>` (`RVISOR_TASK_POOL`):
+- `off`: baseline behaviour — no parking, a fresh host thread and vCPU per guest task, both destroyed on exit.
+- `default`: park up to `MAX_IDLE_TASK_THREADS` (`8`) finished worker threads (dropping `Arc<Kernel>` and `RegisteredThread` before parking) across every backend; each task still gets a fresh vCPU that is destroyed before the thread parks.
+
+- **Command:** `cargo xtask fixtures --arch x86_64`, then 3 interleaved rounds (`off`, `default` × 3) in one session:
+  ```text
+  for round in 1 2 3; do
+    for mode in off default; do
+      cargo bench -p rvisor-warden --bench process_churn -- --pool "$mode"
+    done
+  done
+  ```
+- **Commit:** `525ca1e8a72135187a815a8c1cb1f55a2f49dd4d` (measured on this tree before it was committed; the branch was cut from `2290cb97dde8b12a1d4e20eb22a792655249232f`)
+- **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` profile (`optimized`, `rvisor-warden v1` built alongside the bench target)
+- **Machine:** Intel(R) Xeon(R) 6975P-C (192 logical CPUs, `x86_64`, 64-byte cache lines, 4 KiB pages), 371 GiB RAM, virtual machine with nested `/dev/kvm`, Linux `7.0.0-1017-aws`
+- **Host load (1m / 5m / 15m):** shared machine; Round 1 before `2.41 2.14 3.26` / after `2.88 2.27 3.14`; Round 2 before `2.88 2.27 3.14` / after `1.60 2.10 2.96`; Round 3 before `1.60 2.10 2.96` / after `1.46 1.97 2.80`
+- **Exit status:** `0` across all 6 invocations
+- **Not verified here:** `arm64`, bare-metal Linux (non-nested KVM), and an unshared/idle host.
+
+### Three-Round Interleaved Slope Summary (`(median(800) - median(0)) / 800`, us/iter)
+
+| Column | Variant | R1 (us/iter) | R2 (us/iter) | R3 (us/iter) | Median (us/iter) | Min..Max (us/iter) | Spread | Delta vs `off` (median) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `native` | `off` | `276.3` | `272.6` | `280.8` | `276.3` | `272.6..280.8` | `8.2` | — |
+| `native` | `default` | `291.9` | `276.2` | `279.6` | `279.6` | `276.2..291.9` | `15.7` | `+3.3` (`+1.2%`, overlaps; control) |
+| `systrap` | `off` | `3501.6` | `3596.9` | `3453.1` | `3501.6` | `3453.1..3596.9` | `143.8` | — |
+| `systrap` | `default` | `3308.9` | `3259.5` | `3412.7` | `3308.9` | `3259.5..3412.7` | `153.2` | `-192.7` (`-5.5%`, no overlap between rounds) |
+| `ptrace` | `off` | `3606.3` | `3608.3` | `3613.4` | `3608.3` | `3606.3..3613.4` | `7.1` | — |
+| `ptrace` | `default` | `3411.6` | `3544.4` | `3685.4` | `3544.4` | `3411.6..3685.4` | `273.8` | `-63.9` (`-1.8%`, overlaps; undecided) |
+| `kvm` | `off` | `4206.1` | `4296.5` | `4236.4` | `4236.4` | `4206.1..4296.5` | `90.4` | — |
+| `kvm` | `default` | `4033.5` | `3953.9` | `3978.5` | `3978.5` | `3953.9..4033.5` | `79.6` | `-257.9` (`-6.1%`, no overlap between rounds) |
+
+### Raw Output (Rounds 1–3, Interleaved `off` / `default`)
+
+```text
+=== ROUND 1 LOADAVG_BEFORE: 2.41 2.14 3.26 2/2903 2973696 ===
+=== ROUND 1 MODE off ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      off
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=3.15 after=1.90
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.48 (1.41..1.90) | 9.15 (7.79..10.60) | 7.52 (7.10..8.15) | 31.76 (25.50..33.48) |
+| Wall time (N=200), ms | 58.53 (56.39..60.07) | 708.59 (696.97..774.57) | 718.69 (713.22..722.15) | 885.48 (877.37..933.17) |
+| Wall time (N=800), ms | 222.48 (217.89..244.39) | 2810.46 (2565.13..3117.32) | 2892.55 (2883.52..2922.21) | 3396.65 (3332.89..3616.00) |
+| Slope (0..800), us/iter | 276.3 | 3501.6 | 3606.3 | 4206.1 |
+| Slope ratio vs native | 1.00x | 12.68x | 13.05x | 15.23x |
+
+=== ROUND 1 MODE default ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=1.90 after=2.88
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.41 (1.26..1.81) | 9.13 (8.15..9.85) | 7.77 (7.41..8.55) | 32.20 (29.10..37.28) |
+| Wall time (N=200), ms | 66.83 (60.61..70.99) | 657.11 (653.50..716.02) | 700.45 (651.19..743.61) | 798.63 (782.69..844.20) |
+| Wall time (N=800), ms | 234.97 (223.35..245.29) | 2656.28 (2612.50..2702.07) | 2737.08 (2638.59..2970.56) | 3258.99 (3207.46..3350.36) |
+| Slope (0..800), us/iter | 291.9 | 3308.9 | 3411.6 | 4033.5 |
+| Slope ratio vs native | 1.00x | 11.33x | 11.69x | 13.82x |
+=== ROUND 1 LOADAVG_AFTER: 2.88 2.27 3.14 4/3034 3106537 ===
+
+=== ROUND 2 LOADAVG_BEFORE: 2.88 2.27 3.14 6/3034 3106538 ===
+=== ROUND 2 MODE off ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      off
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=2.88 after=2.37
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.43 (1.13..1.50) | 9.04 (8.37..11.81) | 8.10 (7.25..8.75) | 31.00 (27.44..39.46) |
+| Wall time (N=200), ms | 59.35 (56.04..62.86) | 711.20 (678.09..755.89) | 723.32 (701.75..730.10) | 911.98 (880.01..928.16) |
+| Wall time (N=800), ms | 219.55 (214.84..226.76) | 2886.52 (2811.31..3024.51) | 2894.74 (2743.97..2929.14) | 3468.18 (3352.53..3503.25) |
+| Slope (0..800), us/iter | 272.6 | 3596.9 | 3608.3 | 4296.5 |
+| Slope ratio vs native | 1.00x | 13.19x | 13.23x | 15.76x |
+
+=== ROUND 2 MODE default ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=2.37 after=1.60
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.40 (1.29..1.86) | 8.21 (7.87..8.82) | 7.78 (6.96..8.25) | 29.73 (27.84..35.46) |
+| Wall time (N=200), ms | 57.48 (55.75..60.43) | 687.68 (586.77..777.49) | 695.54 (660.85..746.71) | 845.64 (789.80..851.48) |
+| Wall time (N=800), ms | 222.34 (215.45..244.02) | 2615.84 (2574.77..2787.47) | 2843.30 (2817.18..3062.36) | 3192.83 (3086.83..3207.23) |
+| Slope (0..800), us/iter | 276.2 | 3259.5 | 3544.4 | 3953.9 |
+| Slope ratio vs native | 1.00x | 11.80x | 12.83x | 14.32x |
+=== ROUND 2 LOADAVG_AFTER: 1.60 2.10 2.96 2/2919 3237781 ===
+
+=== ROUND 3 LOADAVG_BEFORE: 1.60 2.10 2.96 4/2919 3237782 ===
+=== ROUND 3 MODE off ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      off
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=1.60 after=1.78
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.41 (1.31..1.66) | 8.62 (7.98..9.89) | 7.46 (7.37..7.69) | 32.59 (26.84..35.98) |
+| Wall time (N=200), ms | 59.13 (56.92..61.72) | 729.55 (621.39..751.72) | 715.97 (666.23..746.64) | 889.81 (877.64..933.69) |
+| Wall time (N=800), ms | 226.03 (221.45..245.55) | 2771.07 (2653.91..2857.83) | 2898.19 (2882.58..3041.64) | 3421.68 (3326.36..3475.37) |
+| Slope (0..800), us/iter | 280.8 | 3453.1 | 3613.4 | 4236.4 |
+| Slope ratio vs native | 1.00x | 12.30x | 12.87x | 15.09x |
+
+=== ROUND 3 MODE default ===
+=== process_churn: BusyBox fork + execve + exit + wait4 ===
+workload:       /bin/sh -c 'i=0; while [ $i -lt N ]; do /bin/true; i=$((i+1)); done'
+iters:          0, 200, 800  (warmup=1, runs=5)
+warden_version: rvisor-warden v1
+task_pool:      default
+build_profile:  bench/release (optimised)
+arch:           x86_64
+kernel:         7.0.0-1017-aws
+cpu:            Intel(R) Xeon(R) 6975P-C
+logical_cpus:   192
+virtualization: yes (hypervisor flag; Amazon EC2 c8i.48xlarge)
+loadavg_1m:     before=1.78 after=1.46
+backends:       native, systrap, ptrace, kvm
+
+| Metric | native | systrap | ptrace | kvm |
+|---|---:|---:|---:|---:|
+| Start-up (N=0), ms | 1.46 (1.30..1.53) | 9.09 (7.66..10.05) | 7.80 (7.31..8.29) | 28.99 (27.25..32.98) |
+| Wall time (N=200), ms | 65.52 (58.46..70.84) | 666.81 (657.27..671.22) | 741.87 (641.61..743.82) | 793.77 (789.05..857.02) |
+| Wall time (N=800), ms | 225.12 (220.42..250.24) | 2739.26 (2634.46..3127.57) | 2956.16 (2612.99..3020.54) | 3211.82 (3161.11..3217.10) |
+| Slope (0..800), us/iter | 279.6 | 3412.7 | 3685.4 | 3978.5 |
+| Slope ratio vs native | 1.00x | 12.21x | 13.18x | 14.23x |
+=== ROUND 3 LOADAVG_AFTER: 1.46 1.97 2.80 2/2912 3368092 ===
+```
+
+### What was decided
+
+**Adopted: bounded task-thread pool (`MAX_IDLE_TASK_THREADS = 8`) enabled by default on every backend, with per-task vCPU create/destroy.**
+
+- **`kvm` (nested x86-64):** No overlap between rounds (`3953.9..4033.5` vs `4206.1..4296.5 us/iter`), with a median reduction of `-257.9 us/iter` (`-6.1%`) and a `172.6 us/iter` min-to-max separation that exceeds both spreads (`79.6` and `90.4 us/iter`).
+- **`systrap` (x86-64):** No overlap between rounds (`3259.5..3412.7` vs `3453.1..3596.9 us/iter`), with a median reduction of `-192.7 us/iter` (`-5.5%`); the min-to-max separation (`40.4 us/iter`) is smaller than either spread (`153.2` and `143.8 us/iter`).
+- **`ptrace` (x86-64):** Ranges overlap (`3411.6..3685.4` vs `3606.3..3613.4 us/iter`, median `-63.9 us/iter`, `default` spread `273.8 us/iter`), so `ptrace` is undecided on this shared host.
+- **vCPU reuse deferred:** Keeping the vCPU as well measured about 0.74 ms less per iteration on nested KVM in an earlier version of this pull request and was removed because of the defect in #1693.
+- **Pool bound (`MAX_IDLE_TASK_THREADS = 8`):** Serial process creation needs 1 parked thread for 100% reuse; capping at 8 covers typical short shell pipelines and small thread bursts while keeping idle overhead bounded to 8 host threads, 0 live vCPUs, and 0 `QuiescenceDomain` slots.

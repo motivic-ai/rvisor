@@ -496,6 +496,7 @@ impl MockVolumeServer {
         // OpenSession does not require an existing session_id.
         if let VolumeRequest::OpenSession {
             volume_id,
+            tenant_id: _,
             job_id,
             placement_epoch,
             held_leases,
@@ -2681,6 +2682,7 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
     );
+    assert_eq!(negotiate_volume_version(1, 1), None);
     assert_eq!(negotiate_volume_version(5, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
@@ -2691,11 +2693,11 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
 
     let messages = vec![
         VolumeMessage::Hello {
-            min_version: 1,
-            max_version: 1,
+            min_version: MIN_VOLUME_PROTO_VERSION,
+            max_version: VOLUME_PROTO_VERSION,
         },
         VolumeMessage::HelloAck {
-            negotiated_version: 1,
+            negotiated_version: VOLUME_PROTO_VERSION,
         },
         VolumeMessage::Recall(RecallNotice::FileRecall {
             volume_id: 7,
@@ -2895,7 +2897,10 @@ fn ring_volume_transport_hot_swap_after_relay_restart() {
         }) {}
     });
 
-    assert_eq!(transport.handshake().unwrap(), 1);
+    assert_eq!(
+        transport.handshake().unwrap(),
+        rvisor_warden_volume::VOLUME_PROTO_VERSION
+    );
     let mount = SharedVolumeMount::mount(
         MountConfig::new(12, JobId::new(0, 500), PlacementEpoch(1)),
         Arc::clone(&transport),
@@ -2923,7 +2928,10 @@ fn ring_volume_transport_hot_swap_after_relay_restart() {
     });
 
     transport.replace_endpoint(client_ep_2);
-    assert_eq!(transport.handshake().unwrap(), 1);
+    assert_eq!(
+        transport.handshake().unwrap(),
+        rvisor_warden_volume::VOLUME_PROTO_VERSION
+    );
     let rec = mount.reconnect(PlacementEpoch(2)).unwrap();
     assert!(rec.revoked_leases.is_empty());
 

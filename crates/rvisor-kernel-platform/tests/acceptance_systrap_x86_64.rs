@@ -3273,6 +3273,34 @@ fn systrap_x86_64_mt_destroy_address_space_with_live_vcpus() {
 /// One MM thread plus one vCPU thread per concurrently running vCPU, tids taken from the
 /// kernel, every thread under seccomp (the MM thread with one filter, vCPU threads with
 /// the inherited MM-thread filter plus their own), and idle threads reused.
+/// What a `vfork` child that calls `execve` does to its parent's stub: its vCPU runs in the
+/// parent's space, gets a new FP image, runs in another space and is destroyed.
+#[test]
+fn systrap_x86_64_vcpu_that_leaves_a_space_releases_its_thread_there() {
+    let plat = systrap_mt();
+    let parent = mt::Env::new(Arc::clone(&plat));
+    let image = mt::Env::new(Arc::clone(&plat));
+    for _ in 0..4 {
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let mut fp = vec![0u8; FP_BUF];
+        plat.get_fp_state(vcpu, &mut fp).expect("get_fp_state");
+        plat.set_fp_state(vcpu, &fp).expect("set_fp_state");
+        let mut r = parent.regs(mt::GETPID);
+        assert_eq!(plat.run(vcpu, parent.space, &mut r), Ok(Exit::Syscall));
+        plat.set_fp_state(vcpu, &fp)
+            .expect("set_fp_state at execve");
+        let mut r = image.regs(mt::GETPID);
+        assert_eq!(plat.run(vcpu, image.space, &mut r), Ok(Exit::Syscall));
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+    }
+    let threads = plat.debug_vcpu_threads(parent.space);
+    assert_eq!(
+        threads.len(),
+        1,
+        "sequential children reuse one thread of the parent's stub: {threads:?}"
+    );
+}
+
 #[test]
 fn systrap_x86_64_mt_per_thread_tids_filters_and_reuse() {
     let plat = systrap_mt();

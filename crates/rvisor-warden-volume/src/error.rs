@@ -221,10 +221,15 @@ impl VolumeClientError {
     /// [`VolumeClientError`].
     pub fn from_wire_error(err: WireVolumeError) -> Self {
         match err.code {
-            wire_code::NO_SUCH_VOLUME => Self::Remote {
-                code: err.code,
-                message: err.message,
-            },
+            wire_code::NO_SUCH_VOLUME => {
+                let vol_id = err
+                    .message
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .find(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<VolumeId>().ok())
+                    .unwrap_or(0);
+                Self::NoSuchVolume(vol_id)
+            }
             wire_code::NOT_FOUND => Self::NotFound(err.message),
             wire_code::ALREADY_EXISTS => Self::AlreadyExists(err.message),
             wire_code::NOT_DIR => Self::NotDir(0),
