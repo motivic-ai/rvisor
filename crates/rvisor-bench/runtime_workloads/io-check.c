@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/statfs.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +36,36 @@ static int direct_probe(const char *path, unsigned char *buf) {
     return 0;
 }
 
+/* Count cache residency exposed by mincore without touching the file mapping. */
+static long resident_pages(int fd, size_t total) {
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -1;
+    size_t n = (total + (size_t)page - 1) / (size_t)page;
+    unsigned char *vec = malloc(n);
+    if (!vec) return -1;
+    void *mapping = mmap(NULL, total, PROT_READ, MAP_SHARED, fd, 0);
+    long resident = -1;
+    if (mapping != MAP_FAILED) {
+        if (mincore(mapping, total, vec) == 0) {
+            resident = 0;
+            for (size_t i = 0; i < n; i++) resident += vec[i] & 1U;
+        }
+        munmap(mapping, total);
+    }
+    free(vec);
+    return resident;
+}
+
+static int verify_read(int fd, unsigned char *buf, unsigned char *expected, size_t block, size_t total) {
+    for (size_t off = 0; off < total; off += block) {
+        memcpy(expected, &off, sizeof(off));
+        if (pread(fd, buf, block, off) != (ssize_t)block || memcmp(buf, expected, block)) {
+            fprintf(stderr, "read failed verification at offset %zu\n", off); return 1;
+        }
+    }
+    return 0;
+}
+
 static int verify_io(const char *path, unsigned char *buf) {
     const size_t block = 128 * 1024, total = 64 * 1024 * 1024;
     unsigned char *expected = malloc(block);
@@ -54,15 +85,20 @@ static int verify_io(const char *path, unsigned char *buf) {
     double written = seconds();
     if (fdatasync(fd)) { perror("fdatasync"); return 1; }
     double synced = seconds();
-    for (size_t off = 0; off < total; off += block) {
-        memcpy(expected, &off, sizeof(off));
-        if (pread(fd, buf, block, off) != (ssize_t)block || memcmp(buf, expected, block)) {
-            fprintf(stderr, "read failed verification at offset %zu\n", off); return 1;
-        }
-    }
+    if (verify_read(fd, buf, expected, block, total)) return 1;
     double read = seconds();
+    long warm = resident_pages(fd, total);
+    int advice = posix_fadvise(fd, 0, total, POSIX_FADV_DONTNEED);
+    long after = resident_pages(fd, total);
+    double advised = seconds();
+    if (verify_read(fd, buf, expected, block, total)) return 1;
+    double reread = seconds();
     if (close(fd) || unlink(path)) { perror("cleanup"); return 1; }
-    printf("{\"bytes\":%zu,\"write_mib_s\":%.2f,\"read_verify_mib_s\":%.2f,\"fdatasync_ms\":%.4f}\n", total, 64.0/(written-start), 64.0/(read-synced), 1000*(synced-written));
+    printf("{\"bytes\":%zu,\"write_mib_s\":%.2f,\"read_verify_mib_s\":%.2f,\"fdatasync_ms\":%.4f,"
+           "\"warm_read_ms\":%.3f,\"advised_read_ms\":%.3f,\"advised_read_mib_s\":%.2f,"
+           "\"advice_errno\":%d,\"warm_resident_pages\":%ld,\"advised_resident_pages\":%ld}\n",
+           total, 64.0/(written-start), 64.0/(read-synced), 1000*(synced-written),
+           1000*(read-synced), 1000*(reread-advised), 64.0/(reread-advised), advice, warm, after);
     free(expected);
     return 0;
 }

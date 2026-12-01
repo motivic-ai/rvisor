@@ -17,6 +17,8 @@ ROWS = [
     ('fio_direct', 'read_mib_s', 'fio direct-requested verification read (MiB/s)'),
     ('posix_seq', 'write_mib_s', 'POSIX buffered write (MiB/s)'),
     ('posix_seq', 'read_verify_mib_s', 'POSIX warm verified read (MiB/s)'),
+    ('posix_seq', 'warm_read_ms', 'POSIX 64 MiB warm read + verify (ms)'),
+    ('posix_seq', 'advised_read_ms', 'POSIX 64 MiB read + verify after DONTNEED (ms)'),
     ('posix_seq', 'fdatasync_ms', 'POSIX fdatasync (ms)'),
 ]
 
