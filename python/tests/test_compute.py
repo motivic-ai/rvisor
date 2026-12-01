@@ -2,7 +2,7 @@
 
 Exercises `Function`, `Workflow`, `Step`, `Cron`, `JobTier.BATCH` + `within`,
 `ServiceSpec` / `@app.server`, and `ImageBuildRecipe` against an in-process binary
-`RVDT` v1 server (`_MockRvdtServer`) so tests are 100% hermetic and fast.
+`RVDT` v2 server (`_MockRvdtServer`) so tests are 100% hermetic and fast.
 """
 
 from __future__ import annotations

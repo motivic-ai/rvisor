@@ -1779,7 +1779,7 @@ class _RvisorNamespace:
         timeout: float = 30.0,
         pool_size: int = 32,
     ) -> DataClient:
-        """Create an explicit binary `RVDT` v1 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
+        """Create an explicit binary `RVDT` v2 `DataClient` targeting `url` (or `RVISOR_DATA_URL`)."""
         return DataClient(url=url, timeout=timeout, pool_size=pool_size)
 
     @staticmethod

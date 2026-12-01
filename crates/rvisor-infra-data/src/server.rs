@@ -1,4 +1,4 @@
-//! High-throughput pipelined binary `RVDT` v1 TCP/Unix server, background reaper/sync worker,
+//! High-throughput pipelined binary `RVDT` v2 TCP/Unix server, background reaper/sync worker,
 //! and drop-draining [`DataServerHandle`].
 
 use std::fmt;
@@ -176,7 +176,7 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
     }
 }
 
-/// Pipelined binary `RVDT` v1 server exposing a [`DataService`] over TCP or Unix domain sockets.
+/// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
 ///
 /// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
 /// with `Draining`, requests already running are answered, every connection is told with a
