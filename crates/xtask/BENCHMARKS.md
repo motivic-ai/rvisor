@@ -403,25 +403,25 @@ What it is: Linux 6.1.193 built from `allnoconfig` plus `fixtures/vivid/x86_64.c
 
 Why this is recorded: how long the builder takes decides whether it can run inside an ordinary test step. Nothing else is decided from these numbers.
 
-- Commit: `3343a323`. `xtask` dev profile; the kernel build is `make -j96`.
-- Toolchain: `rustc 1.100.0`, `gcc 13.3.0`, GNU ld 2.42, `mke2fs 1.47.0`.
-- Machine: x86-64 cloud VM, Intel Xeon 6975P-C, 96 cores online, Ubuntu 24.04.5, Linux 7.0. Shared host: load average 6.7 before the first cold run and 15.5 before the second.
+- Commit: `c0cbf7f2`. `xtask` dev profile; the kernel build is `make -j96`.
+- Toolchain: `rustc 1.100.0`, `gcc 13.3.0`, GNU ld 2.42, `mke2fs` and `debugfs` 1.47.0.
+- Machine: x86-64 cloud VM, Intel Xeon 6975P-C, 96 cores online, Ubuntu 24.04.5, Linux 7.0. Shared host: load average 9.1 before the first cold run and 10.3 before the second.
 
 ```sh
 rm -rf target/fixtures/downloads/linux-6.1.193.tar.xz target/fixtures/build/linux-6.1.193 \
-       target/fixtures/build/x86_64-vivid-kernel target/fixtures/x86_64-vivid
+       target/fixtures/build/x86_64-vivid-kernel* target/fixtures/x86_64-vivid
 /usr/bin/time -p cargo xtask fixtures --vivid --arch x86_64    # cold: download, extract, configure, build, mke2fs
-/usr/bin/time -p cargo xtask fixtures --vivid --arch x86_64    # warm: stamp unchanged
+/usr/bin/time -p cargo xtask fixtures --vivid --arch x86_64    # warm: stamp and artifact digests verified
 ```
 
 ```text
-cold 1: real 19.53  user 252.35  sys 54.00
-cold 2: real 22.35  user 252.52  sys 55.12
-warm:   real 0.08
+cold 1: real 20.01  user 252.94  sys 54.14
+cold 2: real 20.70  user 252.88  sys 55.19
+warm:   real 0.14
 ```
 
-Both cold builds gave the same kernel: `vmlinux` `4153ee05...9ddc` (18,724,856 bytes), `bzImage` `359d7cf0...f5f6` (2,950,144 bytes). The banner carries `rvisor@fixture` and a fixed date, no host or user name. `rootfs.ext4` is not byte-for-byte reproducible with `mke2fs 1.47.0`: it copies inode change times from the staging tree, which an unprivileged process cannot set.
+Both cold builds gave the same artifacts: `vmlinux` `4153ee05...9ddc` (18,724,856 bytes), `bzImage` `359d7cf0...f5f6` (2,950,144 bytes), `rootfs.ext4` `11a4acc7...887e` (67,108,864 bytes). The kernel banner carries `rvisor@fixture` and a fixed date, no host or user name. The root filesystem is reproducible because the builder sets owner and all four inode times with `debugfs` after `mke2fs -d`, which on its own copies the build user's ids and the staging tree's change times.
 
-Decided: about four CPU-minutes cold and nothing warm, so the builder is cheap enough to cache by the digest of its pins and fragment, and too slow on a small runner to rebuild in every test step. It stays out of the default test step (#1388).
+Decided: about four CPU-minutes cold and a seventh of a second warm (hashing the artifacts against the stamp), so the builder is cheap enough to cache by the digest of its pins and fragment, and too slow on a small runner to rebuild in every test step. It stays out of the default test step (#1388).
 
 Not run: a host with fewer cores (the cold wall time here is with 96), arm64 (`--vivid --arch arm64` fails without building; that fixture is not written), macOS.
