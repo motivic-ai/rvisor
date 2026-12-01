@@ -554,23 +554,37 @@ mod tests {
     }
 
     #[test]
-    fn builtin_filter_refuses_image_build_function_and_workflow_job_kinds() {
+    fn builtin_filter_admits_function_and_refuses_image_build_and_workflow_job_kinds() {
         let now = Instant::now();
         let probe = base_probe(HostArch::X86_64, false);
-        for kind in [JobKind::ImageBuild, JobKind::Function, JobKind::Workflow] {
+        let make_candidate = || PlacementCandidate {
+            worker_id: 1,
+            probe: &probe,
+            connected: true,
+            draining: false,
+            lease_expires_at: now + Duration::from_secs(30),
+            free_cpu_millis: 4000,
+            free_memory_mib: 8192,
+            active_jobs: 0,
+        };
+
+        let mut fn_req = base_request(JobTier::OnDemand, 500, 256);
+        fn_req.kind = JobKind::Function;
+        let candidate = make_candidate();
+        assert_eq!(
+            filter_candidate(&candidate, &fn_req, &HashSet::new(), now),
+            Ok(())
+        );
+        assert_eq!(
+            select_worker(vec![candidate], &fn_req, &HashSet::new(), now),
+            Some(1)
+        );
+
+        for kind in [JobKind::ImageBuild, JobKind::Workflow] {
             let mut req = base_request(JobTier::OnDemand, 500, 256);
             req.kind = kind;
 
-            let candidate = PlacementCandidate {
-                worker_id: 1,
-                probe: &probe,
-                connected: true,
-                draining: false,
-                lease_expires_at: now + Duration::from_secs(30),
-                free_cpu_millis: 4000,
-                free_memory_mib: 8192,
-                active_jobs: 0,
-            };
+            let candidate = make_candidate();
             assert_eq!(
                 filter_candidate(&candidate, &req, &HashSet::new(), now),
                 Err(FilterReject::UnsupportedJobKind)

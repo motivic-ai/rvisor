@@ -651,6 +651,10 @@ pub(crate) fn dispatch_internal_admin(
         return crate::functions::handle_internal_list_functions(req, state);
     }
 
+    if req.path == "/v1/internal/functions/scale" {
+        return crate::functions::handle_internal_scale_function(req, state);
+    }
+
     if req.path == "/v1/internal/workflows" {
         return crate::workflows::dispatch_internal_workflows(req, state);
     }
