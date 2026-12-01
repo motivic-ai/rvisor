@@ -75,7 +75,7 @@ pub(crate) fn spawn_tunnel_watcher(
                     break;
                 }
                 let (guard, _) = cv
-                    .wait_timeout(guard, interval)
+                    .wait_timeout_while(guard, interval, |stopped| !*stopped)
                     .unwrap_or_else(|e| e.into_inner());
                 if *guard || state.stop.load(Ordering::Acquire) {
                     break;

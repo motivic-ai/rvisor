@@ -1001,7 +1001,7 @@ mod tests {
         assert!(store.issue(8, ServiceTokenScope::Workspace, "").is_ok());
         let last = last.unwrap();
         assert!(store.revoke(7, &ServiceTokenScope::Workspace, &last.metadata.token_id));
-        assert!(store.issue(7, ServiceTokenScope::Workspace, "").is_ok());
+        let refilled = store.issue(7, ServiceTokenScope::Workspace, "").unwrap();
 
         // Derived tokens neither need room under the limit nor take any.
         let derived = format_service_token("tn_a_1", &"ab".repeat(32));
@@ -1009,6 +1009,12 @@ mod tests {
             .set_derived_service_token(7, "tunnel-a", "tn_a_1", &derived, "tunnel")
             .unwrap();
         assert!(store.verify(7, "tunnel-a", &derived).is_some());
+        assert!(store.revoke(
+            7,
+            &ServiceTokenScope::Workspace,
+            &refilled.metadata.token_id
+        ));
+        assert!(store.issue(7, ServiceTokenScope::Workspace, "").is_ok());
         assert_eq!(
             store.issue(7, ServiceTokenScope::Workspace, ""),
             Err(ServiceAuthError::TooManyTokens(7))

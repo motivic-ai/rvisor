@@ -1083,6 +1083,7 @@ fn tunnel_rotate_idempotency_errors_and_verification() {
             bad.body
         );
         assert_eq!(extract_json_u64(&bad.body, "generation"), Some(3));
+        assert!(bad.body.contains(r#""current":{"#), "{}", bad.body);
     }
 
     // Stale tunnel_id -> 404 not_found.
