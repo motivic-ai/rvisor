@@ -557,7 +557,8 @@ pub struct ServiceRouterConfig {
     /// dispatch require the directory to resolve the hostname to this `service_id` and
     /// `tenant_id`, and fail closed on unknown, unverified and revoked hosts. In production
     /// this is [`crate::api_client::ApiIngressDirectory`], so the router's view is the API's
-    /// `/v1/ingress/lookup` answer and cannot disagree with it.
+    /// `/v1/ingress/lookup` answer and cannot disagree with it. The resolved pool's hold
+    /// timeout and queue bound are copied onto the router's pool on every request.
     pub service_hosts: Option<Arc<dyn IngressDirectory>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,

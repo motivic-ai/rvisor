@@ -538,7 +538,9 @@ impl ReplicaWakeup for PoolReconcilingWakeup {
             .observe_directory_version(resp.directory_version);
         let invalidated_hosts = self.directory.invalidate_service(service_id);
         for host in &invalidated_hosts {
-            if let Ok(resolved) = self.directory.resolve_hostname(host) {
+            if let Ok(resolved) = self.directory.resolve_hostname(host)
+                && resolved.service_id == service_id
+            {
                 self.pool
                     .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
             }

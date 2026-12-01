@@ -959,7 +959,7 @@ fn per_service_hold_timeout_fires_before_edge_default() {
             BalancingPolicy::LeastInFlight,
             true,
         ));
-        pool.set_hold_settings(Some(Duration::from_millis(200)), None);
+        pool.set_hold_settings(Some(Duration::from_millis(500)), None);
 
         let wakeup = Arc::new(RecordingDemandWakeup::new(
             WakeBehavior::NeverReady,
@@ -998,8 +998,8 @@ fn per_service_hold_timeout_fires_before_edge_default() {
         let elapsed = t0.elapsed();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            elapsed >= Duration::from_millis(150),
-            "expected 503 to wait near 200ms (not zero deadline), elapsed={elapsed:?}"
+            elapsed >= Duration::from_millis(400),
+            "expected 503 to wait near 500ms (not zero deadline), elapsed={elapsed:?}"
         );
         assert!(
             elapsed < Duration::from_secs(5),
@@ -1013,7 +1013,7 @@ fn per_service_hold_timeout_fires_before_edge_default() {
         .await;
         let demands = wakeup.snapshot_demands();
         assert_eq!(demands.len(), 1);
-        assert_eq!(demands[0].wait, Duration::from_millis(200));
+        assert_eq!(demands[0].wait, Duration::from_millis(500));
 
         let sig = wait_router_idle(&router, &coord).await;
         assert_hold_invariant(&sig);
@@ -1647,16 +1647,16 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
             .drain_and_shutdown_async(Duration::from_secs(1))
             .await;
 
-        // Part B: fresh ServiceRouter built the same way enforces lookup `hold_timeout_ms = 200`
+        // Part B: fresh ServiceRouter built the same way enforces lookup `hold_timeout_ms = 500`
         // on its very first cold request (well before the 30 s edge default).
         let host_b = "cli-timeout.apps.rvisor.test";
         let api_b = MockHoldApi::spawn(MockHoldApiState {
             host: host_b.to_owned(),
             service_id: "svc-cli-timeout".to_owned(),
             tenant_id: 8,
-            hold_timeout_ms: 200,
+            hold_timeout_ms: 500,
             max_held: 2,
-            post_wake_hold_timeout_ms: 200,
+            post_wake_hold_timeout_ms: 500,
             post_wake_max_held: 2,
             replica_endpoint: None,
             woken: AtomicBool::new(false),
@@ -1715,14 +1715,14 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         let elapsed_b = t0.elapsed();
         assert_eq!(status_b, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
-            elapsed_b >= Duration::from_millis(150),
-            "expected 503 to wait near 200ms (not zero deadline), elapsed={elapsed_b:?}"
+            elapsed_b >= Duration::from_millis(400),
+            "expected 503 to wait near 500ms (not zero deadline), elapsed={elapsed_b:?}"
         );
         assert!(
             elapsed_b < Duration::from_secs(5),
             "expected 503 well before 30s edge default, elapsed={elapsed_b:?}"
         );
-        assert_eq!(pool_b.hold_timeout(), Some(Duration::from_millis(200)));
+        assert_eq!(pool_b.hold_timeout(), Some(Duration::from_millis(500)));
         assert_eq!(pool_b.max_held(), Some(2));
 
         wait_until(
@@ -1732,8 +1732,8 @@ fn service_router_enforces_api_directory_hold_settings_on_first_cold_requests() 
         .await;
         let bodies_b = api_b.wake_bodies();
         assert!(
-            bodies_b[0].contains("\"timeout_ms\":200"),
-            "expected timeout_ms=200 from lookup, got {}",
+            bodies_b[0].contains("\"timeout_ms\":500"),
+            "expected timeout_ms=500 from lookup, got {}",
             bodies_b[0]
         );
 

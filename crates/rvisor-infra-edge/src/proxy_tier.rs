@@ -1205,9 +1205,14 @@ impl ServicePool {
             Some(d) if !d.is_zero() => u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1),
             _ => 0,
         };
-        self.hold_timeout_ms.store(timeout_ms, Ordering::Release);
-        self.max_held
-            .store(max_held.unwrap_or(0), Ordering::Release);
+        let max_held = max_held.unwrap_or(0);
+        // Called per request by the router: leave the cache line clean when nothing changed.
+        if self.hold_timeout_ms.load(Ordering::Relaxed) != timeout_ms {
+            self.hold_timeout_ms.store(timeout_ms, Ordering::Release);
+        }
+        if self.max_held.load(Ordering::Relaxed) != max_held {
+            self.max_held.store(max_held, Ordering::Release);
+        }
     }
 
     /// Add or update an active healthy replica in the pool.
