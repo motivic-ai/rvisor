@@ -1943,6 +1943,28 @@ fn parse_ingress_target_json(
                 Some(v) => parse_json_u32(v, "drain_timeout_ms")?,
                 None => 10_000,
             };
+            let hold_timeout_ms = match get_non_null(target_obj, "hold_timeout_ms") {
+                Some(v) => {
+                    let ms = v.as_u64().ok_or_else(|| {
+                        "`hold_timeout_ms` must be a positive unsigned integer".to_owned()
+                    })?;
+                    if ms == 0 {
+                        return Err("`hold_timeout_ms` must be greater than zero".to_owned());
+                    }
+                    Some(ms)
+                }
+                None => None,
+            };
+            let max_held = match get_non_null(target_obj, "max_held") {
+                Some(v) => {
+                    let n = parse_json_u32(v, "max_held")?;
+                    if n == 0 {
+                        return Err("`max_held` must be greater than zero".to_owned());
+                    }
+                    Some(n)
+                }
+                None => None,
+            };
             let mut replicas = Vec::new();
             if let Some(arr) = get_non_null(target_obj, "replicas") {
                 let items = arr
@@ -1983,6 +2005,8 @@ fn parse_ingress_target_json(
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
+                hold_timeout_ms,
+                max_held,
                 replicas,
                 auth_mode,
             })
@@ -2201,6 +2225,8 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
             balancing_policy,
             scale_from_zero,
             drain_timeout_ms,
+            hold_timeout_ms,
+            max_held,
             replicas,
             auth_mode,
         } => {
@@ -2221,6 +2247,12 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
                 "drain_timeout_ms".into(),
                 JsonValue::from(*drain_timeout_ms),
             );
+            if let Some(ms) = hold_timeout_ms {
+                obj.insert("hold_timeout_ms".into(), JsonValue::from(*ms));
+            }
+            if let Some(max) = max_held {
+                obj.insert("max_held".into(), JsonValue::from(*max));
+            }
             let reps: Vec<JsonValue> = replicas
                 .iter()
                 .map(|r| {

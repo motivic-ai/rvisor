@@ -504,6 +504,10 @@ pub enum IngressTarget {
         balancing_policy: BalancingPolicy,
         scale_from_zero: bool,
         drain_timeout_ms: u32,
+        /// Optional per-service hold timeout (ms) advertised to the edge (`> 0` when set).
+        hold_timeout_ms: Option<u64>,
+        /// Optional per-service maximum held requests advertised to the edge (`> 0` when set).
+        max_held: Option<u32>,
         replicas: Vec<ReplicaEndpoint>,
         auth_mode: ServiceAuthMode,
     },
@@ -1096,6 +1100,8 @@ impl IngressDirectory {
         if let IngressTarget::ReplicaPool {
             tenant_id: pool_tid,
             service_id,
+            hold_timeout_ms,
+            max_held,
             ..
         } = &mut target
         {
@@ -1111,6 +1117,16 @@ impl IngressDirectory {
             if *pool_tid != tenant_id {
                 return Err(DirectoryError::Forbidden(
                     "replica_pool target tenant_id does not match route owner".to_owned(),
+                ));
+            }
+            if matches!(hold_timeout_ms, Some(0)) {
+                return Err(DirectoryError::InvalidInput(
+                    "`hold_timeout_ms` must be greater than zero".to_owned(),
+                ));
+            }
+            if matches!(max_held, Some(0)) {
+                return Err(DirectoryError::InvalidInput(
+                    "`max_held` must be greater than zero".to_owned(),
                 ));
             }
         }
@@ -2125,6 +2141,8 @@ mod tests {
                 },
                 scale_from_zero: true,
                 drain_timeout_ms: 15_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(1, 2),
@@ -2383,6 +2401,8 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 1),
@@ -2413,6 +2433,8 @@ mod tests {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(0, 99),
@@ -2440,6 +2462,8 @@ mod tests {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 2),

@@ -79,6 +79,8 @@ fn directory_with(routes: usize) -> IngressDirectory {
             balancing_policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             drain_timeout_ms: 1_000,
+            hold_timeout_ms: None,
+            max_held: None,
             replicas: vec![],
             auth_mode: ServiceAuthMode::BearerToken,
         },

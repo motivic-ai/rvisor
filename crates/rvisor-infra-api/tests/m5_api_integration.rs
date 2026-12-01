@@ -3031,6 +3031,8 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                         balancing_policy: BalancingPolicy::LeastInFlight,
                         scale_from_zero: true,
                         drain_timeout_ms: 5_000,
+                        hold_timeout_ms: None,
+                        max_held: None,
                         auth_mode: Default::default(),
                         replicas: vec![ReplicaEndpoint {
                             job_id: self.woken_job_id,
@@ -3156,6 +3158,8 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![ReplicaEndpoint {
                     job_id: JobId::new(0, 7),
@@ -3603,6 +3607,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::LeastInFlight,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![
                     ReplicaEndpoint {
@@ -3643,6 +3649,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -3664,6 +3672,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 5_000,
+                hold_timeout_ms: None,
+                max_held: None,
                 auth_mode: Default::default(),
                 replicas: vec![],
             },
@@ -3795,6 +3805,8 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
+                    hold_timeout_ms: None,
+                    max_held: None,
                     auth_mode: Default::default(),
                     replicas: vec![ReplicaEndpoint {
                         job_id: JobId::new(2, 9),

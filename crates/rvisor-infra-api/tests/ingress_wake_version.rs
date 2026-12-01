@@ -451,3 +451,110 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
     assert!(recorder.take_scaled().is_empty());
     assert!(api2.wake_demand("svc-nosfz").is_none());
 }
+
+#[test]
+fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_zero() {
+    let (api, _) = start_api(None);
+    let addr = api.local_addr();
+
+    // 1. Route created without hold_timeout_ms / max_held omits both fields in lookup JSON.
+    let r_unset = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"unset.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-unset","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(r_unset.status, 201, "body={}", r_unset.body);
+    assert!(!r_unset.body.contains("hold_timeout_ms"));
+    assert!(!r_unset.body.contains("max_held"));
+
+    let l_unset = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=unset.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(l_unset.status, 200, "body={}", l_unset.body);
+    assert!(!l_unset.body.contains("hold_timeout_ms"));
+    assert!(!l_unset.body.contains("max_held"));
+
+    // 2. Route created with both hold_timeout_ms and max_held surfaces both in lookup JSON.
+    let r_set = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"held.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-held","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":12500,"max_held":32,"replicas":[]}}"#,
+    );
+    assert_eq!(r_set.status, 201, "body={}", r_set.body);
+    assert_eq!(json_u64(&r_set.body, "hold_timeout_ms"), Some(12_500));
+    assert_eq!(json_u64(&r_set.body, "max_held"), Some(32));
+
+    let l_set = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(l_set.status, 200, "body={}", l_set.body);
+    assert_eq!(json_u64(&l_set.body, "hold_timeout_ms"), Some(12_500));
+    assert_eq!(json_u64(&l_set.body, "max_held"), Some(32));
+
+    // 3. Updating via PUT with only one setting keeps that one and omits the other.
+    let r_one = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"held.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-held","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":7500,"replicas":[]}}"#,
+    );
+    assert_eq!(r_one.status, 201, "body={}", r_one.body);
+    let l_one = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(l_one.status, 200, "body={}", l_one.body);
+    assert_eq!(json_u64(&l_one.body, "hold_timeout_ms"), Some(7_500));
+    assert!(!l_one.body.contains("max_held"), "body={}", l_one.body);
+
+    // 4. Zero, negative, or non-integer values are refused with 400 on both POST and PUT,
+    //    leaving the existing stored route untouched.
+    for method in ["POST", "PUT"] {
+        for bad_target in [
+            r#""hold_timeout_ms":0"#,
+            r#""max_held":0"#,
+            r#""hold_timeout_ms":-5"#,
+            r#""max_held":-1"#,
+            r#""hold_timeout_ms":"5000""#,
+            r#""max_held":"16""#,
+        ] {
+            let body = format!(
+                r#"{{"hostname":"held.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-held","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,{bad_target},"replicas":[]}}}}"#
+            );
+            let bad = http_req(addr, Some(ADMIN_KEY), method, "/v1/ingress/routes", &body);
+            assert_eq!(
+                bad.status, 400,
+                "method={method} field={bad_target} resp={}",
+                bad.body
+            );
+        }
+    }
+
+    // Stored record remains intact after rejected updates.
+    let l_after = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        "/v1/ingress/lookup?host=held.apps.rvisor.local",
+        "",
+    );
+    assert_eq!(l_after.status, 200, "body={}", l_after.body);
+    assert_eq!(json_u64(&l_after.body, "hold_timeout_ms"), Some(7_500));
+    assert!(!l_after.body.contains("max_held"));
+}
