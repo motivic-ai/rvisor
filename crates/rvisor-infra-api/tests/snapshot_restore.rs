@@ -1323,50 +1323,11 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
     assert!(body.contains(&manifest_hex()), "{body}");
     assert_eq!(stack.log.query_job(job).state, JobState::Running);
 
-    // Repeat while the log still shows the job at this placement and the worker reports its
-    // exit: retriable, without fabricating an exit in the log.
+    // A repeat before the worker's exit report lands is refused by the worker, as before; the
+    // API fabricates no exit.
     stack.worker.set_status(SnapshotStatus::AlreadyExited);
-    let (status, headers, body) = http_with_headers(
-        stack.api.local_addr(),
-        None,
-        "POST",
-        &path,
-        r#"{"mode":"stop"}"#,
-    );
-    assert_eq!(status, 503, "{body}");
-    assert!(
-        headers.to_ascii_lowercase().contains("retry-after:"),
-        "missing Retry-After: {headers}"
-    );
-    assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
-    assert!(body.contains(&id), "{body}");
-    assert_eq!(stack.log.query_job(job).state, JobState::Running);
-
-    // A worker that does not know the sandbox says nothing about an exit: refused, as before.
-    stack.worker.set_status(SnapshotStatus::NotFound);
     let (status, body) = http(stack.api.local_addr(), "POST", &path, r#"{"mode":"stop"}"#);
     assert_eq!(status, 409, "{body}");
-    assert!(!body.contains("stop_unconfirmed"), "{body}");
-
-    stack.worker.set_status(SnapshotStatus::AlreadyExited);
-    let conn = ClientConn::connect(
-        stack.api.rpc_addr().unwrap(),
-        ClientConnectConfig::default(),
-    )
-    .expect("connect RVRP");
-    let client = EdgeServiceClient::new(conn);
-    let rpc_err = client
-        .snapshot_sandbox(
-            &SnapshotSandboxRequest {
-                job_shard: job.shard,
-                job_seq: job.sequence,
-                mode: RpcSnapshotMode::Stop,
-            },
-            &CallOptions::default().with_deadline(Duration::from_secs(5)),
-        )
-        .unwrap_err();
-    assert_eq!(rpc_err.code, StatusCode::Unavailable, "{rpc_err:?}");
-    assert!(rpc_err.message.contains(&id), "{rpc_err:?}");
     assert_eq!(stack.log.query_job(job).state, JobState::Running);
 
     // Once the worker's own Moved exit lands in the log, a later stop returns the same manifest

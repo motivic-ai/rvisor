@@ -2100,23 +2100,6 @@ pub(crate) fn execute_snapshot(
     )
     .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
-        if mode == SnapshotMode::Stop
-            && resp.status == SnapshotStatus::AlreadyExited
-            && q.last_snapshot.is_some()
-        {
-            // A stop whose exit append failed leaves a recorded snapshot and a worker exit on
-            // its way to the log; once that lands a repeat is answered from the log. A job
-            // the log has moved on from is refused.
-            let superseded = state.backend.query_job(job_id).is_ok_and(|after| {
-                after.state != JobState::Exited && after.placement != Some(placement)
-            });
-            if !superseded {
-                return Err(SnapshotOpError::StopUnconfirmed(format!(
-                    "sandbox {} exited on its worker but the log has not recorded it yet",
-                    format_job_id(job_id)
-                )));
-            }
-        }
         return Err(SnapshotOpError::Refused(resp.status, resp.message));
     }
     if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
