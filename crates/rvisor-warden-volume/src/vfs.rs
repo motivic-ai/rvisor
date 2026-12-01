@@ -27,8 +27,18 @@
 //!     with `EPERM` before any entry is created and nothing is recorded.
 //! - **Directory `fsync(2)`:** Regular files dispatch `Vfs::fsync` (`fsync(2)` /
 //!   `fdatasync(2)`) through [`FileOps::fsync`] on [`VOLUME_FILE_KIND`]. Directories use the
-//!   built-in `FileKind::DIRECTORY`; callers needing an explicit directory-lease batch flush
-//!   may invoke [`VolumeFs::sync_dir`] or [`VolumeFs::sync_mount`].
+//!   built-in `FileKind::DIRECTORY`; callers needing an explicit flush may invoke
+//!   [`VolumeFs::sync_dir`] or [`VolumeFs::sync_mount`].
+//!
+//! # Exit error reporting
+//!
+//! At sandbox teardown, [`VolumeFs::take_last_error`] (and [`VolumeFs::last_error`]) report
+//! only unrecoverable losses or broken invariants — unpublished data discarded by the mount
+//! (for example a directory-lease batch dropped on revocation) or a local VFS mapping
+//! inconsistency (`VolumeClientError::InconsistentState`). Transient `close` publish failures
+//! leave dirty pages in the mount cache (where a later guest write/close can repair them, or
+//! [`VolumeFs::sync_mount`] retries and reports whatever still remains unpublished at exit),
+//! and a failed idle lease release with nothing dirty is not recorded.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
@@ -269,6 +279,9 @@ trait VolumeMountOps: Send + Sync {
     fn close(&self, handle: OpenHandle) -> Result<(), VolumeClientError>;
     fn fsync_file(&self, inode: InodeId) -> Result<(), VolumeClientError>;
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError>;
+    fn sync_mount(&self) -> Result<u32, VolumeClientError>;
+    fn discarded_data_error(&self) -> Option<VolumeClientError>;
+    fn take_discarded_data_error(&self) -> Option<VolumeClientError>;
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError>;
     fn dirty_bytes(&self, inode: InodeId) -> u64;
     fn is_unpublished_dir_file(&self, inode: InodeId) -> bool;
@@ -402,6 +415,18 @@ where
 
     fn fsync_dir(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
         SharedVolumeMount::fsync_dir(self, dir_inode)
+    }
+
+    fn sync_mount(&self) -> Result<u32, VolumeClientError> {
+        SharedVolumeMount::sync_mount(self)
+    }
+
+    fn discarded_data_error(&self) -> Option<VolumeClientError> {
+        SharedVolumeMount::discarded_data_error(self)
+    }
+
+    fn take_discarded_data_error(&self) -> Option<VolumeClientError> {
+        SharedVolumeMount::take_discarded_data_error(self)
     }
 
     fn publish_dirty(&self, inode: InodeId) -> Result<u64, VolumeClientError> {
@@ -1065,9 +1090,13 @@ impl FileOps for VolumeFsRegistry {
         if let Some(open) = open {
             let io_lock = open.state.inode_io_lock(open.vol_ino);
             let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = open.close_once() {
-                open.state.record_error(err);
-            }
+            // Do not record `close` errors in `last_error`:
+            // - Failed publishes leave dirty pages in `SharedVolumeMount::cache`, so a later
+            //   guest close can repair them or `sync_mount()` will retry and report them.
+            // - Failed idle lease releases have no dirty data to lose.
+            // - Any directory batch discarded on revocation is recorded stickily on the mount
+            //   and surfaced by `last_error()` / `take_last_error()`.
+            let _ = open.close_once();
         }
     }
 
@@ -1932,7 +1961,11 @@ impl VolumeFsHandle {
         self.volume_fs.export_mount_state()
     }
 
-    /// Return and clear the most recent error recorded by a void `FsBacking` hook, if any.
+    /// Return and clear any recorded data-loss or invariant-violation error for this mount.
+    ///
+    /// Returns `Some` only when unpublished bytes or batched operations were discarded by the
+    /// mount or a local VFS invariant was broken; transient `close` publish failures remain in
+    /// the cache for [`VolumeFs::sync_mount`] to retry and report.
     pub fn take_last_error(&self) -> Option<VolumeClientError> {
         self.volume_fs.take_last_error()
     }
@@ -2125,9 +2158,13 @@ impl VolumeFs {
         self.state.mount.fsync_dir(dir_inode)
     }
 
-    /// Flush pending directory-lease operations on the volume root directory.
+    /// Publish everything this mount still holds unpublished: every pending directory-lease
+    /// batch and every inode that still has dirty data.
+    ///
+    /// Attempts all pending batches and dirty inodes and returns the first error if anything
+    /// still remains unpublished (or was discarded during this sync).
     pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
-        self.state.mount.fsync_dir(ROOT_INODE)
+        self.state.mount.sync_mount()
     }
 
     /// Drain pushed recall notices (and optionally poll the volume service) and handle them.
@@ -2143,22 +2180,45 @@ impl VolumeFs {
         self.state.mount.export_mount_state()
     }
 
-    /// Return the most recent error recorded inside a void `FsBacking` hook, if any.
+    /// Return any recorded data-loss or invariant-violation error for this mount, if any.
+    ///
+    /// An error here means unpublished bytes or batched operations were discarded by the mount
+    /// or a local VFS invariant was broken (`VolumeClientError::InconsistentState`). Transient
+    /// `close` publish failures leave dirty data in the cache for [`Self::sync_mount`] to retry
+    /// and report, and failed idle lease releases with nothing dirty are not recorded.
     pub fn last_error(&self) -> Option<VolumeClientError> {
-        self.state
+        let state_err = self
+            .state
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        if state_err.is_some() {
+            return state_err;
+        }
+        self.state.mount.discarded_data_error()
     }
 
-    /// Take and clear the most recent error recorded inside a void `FsBacking` hook.
+    /// Return and clear any recorded data-loss or invariant-violation error for this mount.
+    ///
+    /// An error here means unpublished bytes or batched operations were discarded by the mount
+    /// or a local VFS invariant was broken (`VolumeClientError::InconsistentState`). Transient
+    /// `close` publish failures leave dirty data in the cache for [`Self::sync_mount`] to retry
+    /// and report, and failed idle lease releases with nothing dirty are not recorded.
     pub fn take_last_error(&self) -> Option<VolumeClientError> {
-        self.state
+        let state_err = self
+            .state
             .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take();
+        let discarded_err = self.state.mount.take_discarded_data_error();
+        match (state_err, discarded_err) {
+            (Some(a), Some(b)) => Some(VolumeClientError::InconsistentState(format!("{a}; {b}"))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Unmount this filesystem from `vfs` at `mount_path`.

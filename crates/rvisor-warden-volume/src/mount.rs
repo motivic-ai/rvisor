@@ -835,6 +835,105 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         Ok(applied)
     }
 
+    /// Publish everything this mount still holds unpublished: every active directory lease's
+    /// pending batch, then every cached inode that still has dirty data.
+    ///
+    /// Attempts all pending batches and dirty inodes without holding any internal mutex across
+    /// an RPC or blob upload. Returns the total number of applied directory-batch operations if
+    /// nothing remains unpublished (and nothing was discarded during this sync), or the first
+    /// error annotated with how many dirty inodes or batched operations remain.
+    pub fn sync_mount(&self) -> Result<u32, VolumeClientError> {
+        let discarded_before = self.dir_leases.discarded_ops_total();
+        let mut total_applied = 0u32;
+        let mut first_err: Option<VolumeClientError> = None;
+        let mut failed_dir_roots: HashSet<InodeId> = HashSet::new();
+
+        for root_dir in self.dir_leases.pending_batch_roots() {
+            match self.flush_dir_batch(root_dir) {
+                Ok(applied) => {
+                    total_applied = total_applied.saturating_add(applied);
+                }
+                Err(err) => {
+                    failed_dir_roots.insert(root_dir);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let dirty_inodes: Vec<InodeId> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<InodeId> = cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        for inode in dirty_inodes {
+            if let Some(root_dir) = self.dir_leases.unpublished_file_root(inode)
+                && failed_dir_roots.contains(&root_dir)
+            {
+                continue;
+            }
+            if let Err(err) = self.publish_inode_internal(inode, usize::MAX, false)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+
+        let remaining_dir_ops = self.dir_leases.total_pending_ops();
+        let remaining_dirty_candidates: Vec<InodeId> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inodes
+                .iter()
+                .filter_map(|(&ino, entry)| entry.has_dirty_data().then_some(ino))
+                .collect()
+        };
+        let remaining_inodes = remaining_dirty_candidates
+            .into_iter()
+            .filter(|&ino| self.dir_leases.unpublished_file_root(ino).is_none())
+            .count();
+        let discarded_during_sync = self
+            .dir_leases
+            .discarded_ops_total()
+            .saturating_sub(discarded_before);
+
+        if remaining_inodes > 0 || remaining_dir_ops > 0 || discarded_during_sync > 0 {
+            let err = first_err.unwrap_or_else(|| {
+                VolumeClientError::InconsistentState("unpublished data remains after sync".into())
+            });
+            return Err(annotate_sync_mount_error(
+                err,
+                remaining_inodes,
+                remaining_dir_ops,
+                discarded_during_sync,
+            ));
+        }
+
+        if self.config.fsync_mode == VolumeFsyncMode::RemoteDurable {
+            self.uploader.sync_durable()?;
+        }
+
+        Ok(total_applied)
+    }
+
+    /// Return an error describing unpublished data discarded by this mount (for example
+    /// pending directory-batch operations dropped after directory lease revocation), if any.
+    pub fn discarded_data_error(&self) -> Option<VolumeClientError> {
+        self.dir_leases.discarded_error()
+    }
+
+    /// Return and clear any recorded error for unpublished data discarded by this mount.
+    pub fn take_discarded_data_error(&self) -> Option<VolumeClientError> {
+        self.dir_leases.take_discarded_error()
+    }
+
     /// Handle a directory lease recall by flushing all pending ops and releasing the lease.
     pub fn handle_dir_recall(
         &self,
@@ -2810,6 +2909,67 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
         }
         Ok(())
+    }
+}
+
+fn format_unpublished_summary(
+    remaining_inodes: usize,
+    remaining_dir_ops: usize,
+    discarded_during_sync: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if remaining_inodes > 0 {
+        parts.push(format!(
+            "{remaining_inodes} dirty inode(s) still unpublished"
+        ));
+    }
+    if remaining_dir_ops > 0 {
+        parts.push(format!(
+            "{remaining_dir_ops} batched dir op(s) still unpublished"
+        ));
+    }
+    if discarded_during_sync > 0 {
+        parts.push(format!(
+            "{discarded_during_sync} batched dir op(s) discarded"
+        ));
+    }
+    parts.join(", ")
+}
+
+fn annotate_sync_mount_error(
+    first_err: VolumeClientError,
+    remaining_inodes: usize,
+    remaining_dir_ops: usize,
+    discarded_during_sync: usize,
+) -> VolumeClientError {
+    let summary =
+        format_unpublished_summary(remaining_inodes, remaining_dir_ops, discarded_during_sync);
+    match first_err {
+        VolumeClientError::Disconnected(msg) => {
+            VolumeClientError::Disconnected(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::BlobIo(msg) => VolumeClientError::BlobIo(format!("{summary}: {msg}")),
+        VolumeClientError::QuotaExceeded(msg) => {
+            VolumeClientError::QuotaExceeded(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::PermissionDenied(msg) => {
+            VolumeClientError::PermissionDenied(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::InconsistentState(msg) => {
+            VolumeClientError::InconsistentState(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::NotLeader(msg) => {
+            VolumeClientError::NotLeader(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::Ring(msg) => VolumeClientError::Ring(format!("{summary}: {msg}")),
+        VolumeClientError::NotFound(msg) => {
+            VolumeClientError::NotFound(format!("{summary}: {msg}"))
+        }
+        VolumeClientError::Remote { code, message } => VolumeClientError::Remote {
+            code,
+            message: format!("{summary}: {message}"),
+        },
+        other => VolumeClientError::InconsistentState(format!("{summary}: {other}")),
     }
 }
 
