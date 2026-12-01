@@ -48,6 +48,9 @@ impl LookupFlags {
     pub const SCOPED_BENEATH: Self = Self(1 << 2);
     /// `RESOLVE_IN_ROOT`: clamp `/` and `..` to the starting root; return `EAGAIN` on race.
     pub const SCOPED_IN_ROOT: Self = Self(1 << 3);
+    /// Enforce DAC directory search (`MAY_EXEC`) on every traversed directory (caller
+    /// lacks both `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`).
+    pub const CHECK_DAC_SEARCH: Self = Self(1 << 4);
 
     #[inline]
     pub const fn empty() -> Self {
@@ -128,21 +131,24 @@ pub fn lookup_path(
         flags
     };
 
-    for _attempt in 0..MAX_LOCKFREE_ATTEMPTS {
-        match lookup_path_lockfree(mounts, thread, effective_root, start, path, effective_flags) {
-            LockfreeWalkOutcome::Done(res) => {
-                if let Some(st) = stats {
-                    st.lockfree_succeeded.fetch_add(1, Ordering::Relaxed);
+    if !effective_flags.contains(LookupFlags::CHECK_DAC_SEARCH) {
+        for _attempt in 0..MAX_LOCKFREE_ATTEMPTS {
+            match lookup_path_lockfree(mounts, thread, effective_root, start, path, effective_flags)
+            {
+                LockfreeWalkOutcome::Done(res) => {
+                    if let Some(st) = stats {
+                        st.lockfree_succeeded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return res;
                 }
-                return res;
-            }
-            LockfreeWalkOutcome::Retry => {
-                if effective_flags.is_scoped() {
-                    return Err(Errno::EAGAIN);
+                LockfreeWalkOutcome::Retry => {
+                    if effective_flags.is_scoped() {
+                        return Err(Errno::EAGAIN);
+                    }
                 }
-            }
-            LockfreeWalkOutcome::NeedFallback => {
-                break;
+                LockfreeWalkOutcome::NeedFallback => {
+                    break;
+                }
             }
         }
     }
@@ -160,6 +166,21 @@ pub fn lookup_parent(
     root: PathHandle,
     start: PathHandle,
     path: &[u8],
+    stats: Option<&WalkStats>,
+) -> Result<ResolvedParent, Errno> {
+    lookup_parent_with_flags(mounts, thread, root, start, path, LookupFlags::EMPTY, stats)
+}
+
+/// Resolve the parent directory and final component name of `path`, propagating
+/// `extra_flags` (such as [`LookupFlags::CHECK_DAC_SEARCH`]) to the directory walk
+/// and checking search permission on the resolved parent directory itself.
+pub fn lookup_parent_with_flags(
+    mounts: &MountTable,
+    thread: &RegisteredThread,
+    root: PathHandle,
+    start: PathHandle,
+    path: &[u8],
+    extra_flags: LookupFlags,
     stats: Option<&WalkStats>,
 ) -> Result<ResolvedParent, Errno> {
     validate_raw_path(path)?;
@@ -192,7 +213,7 @@ pub fn lookup_parent(
             root,
             start,
             p,
-            LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR,
+            LookupFlags::FOLLOW_LAST_SYMLINK | LookupFlags::MUST_BE_DIR | extra_flags,
             stats,
         )?,
         None => {
@@ -213,6 +234,25 @@ pub fn lookup_parent(
             pinned
         }
     };
+
+    if extra_flags.contains(LookupFlags::CHECK_DAC_SEARCH) {
+        let ok = mounts
+            .get_fs_for_thread(thread, parent.mount)
+            .ok_or(Errno::ENOENT)
+            .and_then(|fs| fs.read_inode_meta(parent.inode))
+            .and_then(|m| {
+                crate::perm::DacCred::NO_DAC_CAPS.check_inode(
+                    m.mode,
+                    m.uid,
+                    m.gid,
+                    crate::perm::MAY_EXEC,
+                )
+            });
+        if let Err(e) = ok {
+            mounts.unpin_path(thread, parent);
+            return Err(e);
+        }
+    }
 
     Ok(ResolvedParent {
         parent,
@@ -1479,6 +1519,22 @@ fn lookup_path_pinned(
                 scoped.as_ref(),
                 Errno::ENOTDIR,
             ));
+        }
+        if flags.contains(LookupFlags::CHECK_DAC_SEARCH) {
+            let meta = match cur.fs.read_inode_meta(cur.inode) {
+                Ok(m) => m,
+                Err(e) => {
+                    return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
+                }
+            };
+            if let Err(e) = crate::perm::DacCred::NO_DAC_CAPS.check_inode(
+                meta.mode,
+                meta.uid,
+                meta.gid,
+                crate::perm::MAY_EXEC,
+            ) {
+                return Err(finish_pinned_err(mounts, thread, cur, scoped.as_ref(), e));
+            }
         }
 
         if comp == b"." {

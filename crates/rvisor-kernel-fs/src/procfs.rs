@@ -806,6 +806,8 @@ pub struct ProcFsConfig {
     pub vfs: Option<Weak<Vfs>>,
     /// Optional callback overriding thread-local [`current_proc_tgid`] for `/proc/self`.
     pub current_tgid_fn: Option<CurrentTgidFn>,
+    /// Shared `fs.nr_open` sysctl (`/proc/sys/fs/nr_open`, auto-wired by [`Vfs::mount_procfs`]).
+    pub nr_open: Option<Arc<AtomicU64>>,
 }
 
 impl Default for ProcFsConfig {
@@ -827,6 +829,7 @@ impl Default for ProcFsConfig {
             process_registry: None,
             vfs: None,
             current_tgid_fn: None,
+            nr_open: None,
         }
     }
 }
@@ -2531,6 +2534,32 @@ impl FsBacking for ProcFsBacking {
     }
 }
 
+struct NrOpenAttr {
+    nr_open: Arc<AtomicU64>,
+}
+
+impl AttrOps for NrOpenAttr {
+    fn mode(&self) -> u32 {
+        0o644
+    }
+
+    fn show(&self, _ctx: &AttrContext, out: &mut Vec<u8>) -> Result<(), Errno> {
+        let val = self.nr_open.load(Ordering::Relaxed);
+        out.extend_from_slice(format!("{val}\n").as_bytes());
+        Ok(())
+    }
+
+    fn store(&self, _ctx: &AttrContext, data: &[u8]) -> Result<usize, Errno> {
+        let s = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+        let val: u64 = s.trim().parse().map_err(|_| Errno::EINVAL)?;
+        if !(8..=u64::from(crate::fd_table::MAX_FD_LIMIT)).contains(&val) {
+            return Err(Errno::EINVAL);
+        }
+        self.nr_open.store(val, Ordering::Relaxed);
+        Ok(data.len())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public `ProcFs` mountable filesystem façade
 // ---------------------------------------------------------------------------
@@ -2776,6 +2805,42 @@ impl ProcFs {
                 Ok(())
             }),
         )?;
+
+        // Install `/proc/sys/fs/nr_open` sysctl backed by the shared `AtomicU64`.
+        let nr_open = config
+            .nr_open
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(rvisor_kernel_task::NR_OPEN_MAX)));
+        let dir_spec = CreateInodeSpec {
+            mode: S_IFDIR | 0o555,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: FileKind::DIRECTORY,
+            backend_id: 0,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(false),
+            explicit_ino: None,
+            content: Handle::INVALID,
+        };
+        let (sys_dir, _) = fs.create_entry(thread, root, b"sys", &dir_spec, false)?;
+        let (sys_fs_dir, _) = fs.create_entry(thread, sys_dir, b"fs", &dir_spec, false)?;
+        let nr_open_attr: Arc<dyn AttrOps> = Arc::new(NrOpenAttr { nr_open });
+        let nr_open_node = backing.register_static_node(Arc::clone(&nr_open_attr));
+        let nr_open_spec = CreateInodeSpec {
+            mode: S_IFREG | (nr_open_attr.mode() & 0o777),
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            file_kind: FileKind::ATTR,
+            backend_id: nr_open_node,
+            size: 0,
+            symlink_target: None,
+            evictable: Some(false),
+            explicit_ino: None,
+            content: Handle::INVALID,
+        };
+        let _ = fs.create_entry(thread, sys_fs_dir, b"nr_open", &nr_open_spec, false)?;
 
         Ok(Self {
             fs,
