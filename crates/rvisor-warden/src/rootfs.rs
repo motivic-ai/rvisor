@@ -570,15 +570,29 @@ pub(crate) fn layer_export_store(
     }
 }
 
-/// Remove a stale `--export-root <file>` before launching a sandbox, ignoring `NotFound`.
+/// Remove a stale `--export-root <file>` before launch and require its directory to exist.
 pub(crate) fn remove_stale_export_file(path: &Path) -> Result<(), WardenError> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(WardenError::Io {
-            context: "remove stale root export file",
-            source,
-        }),
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(WardenError::Io {
+                context: "remove stale root export file",
+                source,
+            });
+        }
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent.is_dir() {
+        Ok(())
+    } else {
+        Err(WardenError::Cli(format!(
+            "`--export-root` directory `{}` does not exist",
+            parent.display()
+        )))
     }
 }
 

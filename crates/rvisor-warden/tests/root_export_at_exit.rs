@@ -818,7 +818,7 @@ fn root_export_direct_exit_status_codes() {
     );
     assert!(!export_file.exists());
 
-    // 3. Warden failure: missing parent directory for --export-root fails after guest exit 0 -> 125.
+    // 3. Warden failure: a missing directory for --export-root is refused before the guest runs -> 125.
     let bad_export = tmp.0.join("no-such-parent").join("exported.id");
     let out_fail_export = ChildGuard::spawn(
         Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
@@ -834,6 +834,11 @@ fn root_export_direct_exit_status_codes() {
     assert_eq!(
         out_fail_export.status.code(),
         Some(DIRECT_WARDEN_FAILURE_EXIT_CODE),
+        "stderr={}",
+        String::from_utf8_lossy(&out_fail_export.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_fail_export.stderr).contains("does not exist"),
         "stderr={}",
         String::from_utf8_lossy(&out_fail_export.stderr)
     );

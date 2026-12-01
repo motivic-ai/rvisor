@@ -1766,7 +1766,7 @@ impl RunningSandbox {
                     });
                     drop(vcpu_guard);
                     // Init's death SIGKILLs every other task; wait for them all.
-                    join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
+                    let leaked_tasks = join_tasks(&kernel, &spawner, run_res.is_err(), &mut thread);
                     thread.while_offline(|| net.shutdown());
 
                     let result = run_res.map(|exit| kernel.init_exit().unwrap_or(exit));
@@ -1781,7 +1781,11 @@ impl RunningSandbox {
                     let root_export = if fs.export_root_at_exit()
                         && matches!(result, Ok(TaskExit::Exited(0) | TaskExit::GroupExited(0)))
                     {
-                        Some(export_sandbox_root(&fs, &mut thread).map_err(|e| e.to_string()))
+                        Some(if leaked_tasks == 0 {
+                            export_sandbox_root(&fs, &mut thread).map_err(|e| e.to_string())
+                        } else {
+                            Err(format!("{leaked_tasks} guest task thread(s) still running"))
+                        })
                     } else {
                         None
                     };
@@ -2485,13 +2489,13 @@ fn join_tasks<P: Platform + 'static>(
     spawner: &WardenSpawner<P>,
     init_failed: bool,
     thread: &mut RegisteredThread,
-) {
+) -> usize {
     let mut deadline: Option<std::time::Instant> = None;
     let mut killed_again = false;
     loop {
         let left = thread.while_offline(|| spawner.join_all(Duration::from_millis(500)));
         if left == 0 {
-            return;
+            return 0;
         }
         if !init_failed && kernel.init_exit().is_none() {
             continue;
@@ -2508,7 +2512,7 @@ fn join_tasks<P: Platform + 'static>(
             continue;
         }
         eprintln!("rvisor-warden: {left} guest task thread(s) did not exit after SIGKILL");
-        return;
+        return left;
     }
 }
 
