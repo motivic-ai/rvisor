@@ -421,35 +421,6 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 #[test]
-fn exec_returns_the_status_and_separate_output_from_the_placed_worker() {
-    let stack = Stack::start(Mode::Echo, None);
-    let id = stack.create_placed(None);
-    let log = stack.log.clone();
-    let ready = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        log.report_ready(rvisor_infra_log::ReadyReport {
-            job_id: id,
-            attempt: Attempt(1),
-            epoch: EPOCH,
-            ready: true,
-            control_endpoint: "local".into(),
-            error_code: 0,
-            error_message: String::new(),
-        });
-    });
-    let mut stream = connect(stack.addr());
-    let body = r#"{"cmd":["/bin/echo","two words"],"env":{"FLAG":"x=y"},"workdir":"/tmp","timeout_ms":100}"#;
-    write!(stream,"POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
-    let (status, headers) = read_head(&mut stream);
-    let result = read_body(&mut stream, &headers);
-    ready.join().unwrap();
-    assert_eq!(status, 200, "{result}");
-    assert!(result.contains(r#""stdout":"stdout\n""#));
-    assert!(result.contains(r#""stderr":"stderr\n""#));
-    assert!(result.contains(r#""exit_code":7"#));
-}
-
-#[test]
 fn attach_upgrades_and_relays_bytes_unchanged_both_ways() {
     let stack = Stack::start(Mode::Echo, None);
     let job_id = stack.create_placed(None);
@@ -866,4 +837,33 @@ fn pre_placement_exit_returns_job_not_placed() {
     let seen = stack.worker.seen.lock().unwrap();
     assert!(seen.reads.is_empty());
     assert!(seen.attaches.is_empty());
+}
+
+#[test]
+fn exec_returns_the_status_and_separate_output_from_the_placed_worker() {
+    let stack = Stack::start(Mode::Echo, None);
+    let id = stack.create_placed(None);
+    let log = stack.log.clone();
+    let ready = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        log.report_ready(rvisor_infra_log::ReadyReport {
+            job_id: id,
+            attempt: Attempt(1),
+            epoch: EPOCH,
+            ready: true,
+            control_endpoint: "local".into(),
+            error_code: 0,
+            error_message: String::new(),
+        });
+    });
+    let mut stream = connect(stack.addr());
+    let body = r#"{"cmd":["/bin/echo","two words"],"env":{"FLAG":"x=y"},"workdir":"/tmp","timeout_ms":100}"#;
+    write!(stream,"POST /v1/sandboxes/0:1/exec HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    let (status, headers) = read_head(&mut stream);
+    let result = read_body(&mut stream, &headers);
+    ready.join().unwrap();
+    assert_eq!(status, 200, "{result}");
+    assert!(result.contains(r#""stdout":"stdout\n""#));
+    assert!(result.contains(r#""stderr":"stderr\n""#));
+    assert!(result.contains(r#""exit_code":7"#));
 }

@@ -133,7 +133,16 @@ fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
 
 /// Find the worker that holds `job_id`'s console, after the same ownership check as
 /// `GET /v1/sandboxes/<id>`.
-pub(crate) fn locate(
+fn locate(
+    job_id: JobId,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+) -> Result<Target, HttpResponse> {
+    locate_worker(job_id, auth, state, wants_json, false)
+}
+
+pub(crate) fn locate_worker(
     job_id: JobId,
     auth: AuthIdentity,
     state: &ApiState,
@@ -315,7 +324,7 @@ pub(crate) fn handle_output(
         Ok(o) => o,
         Err(msg) => return error(wants_json, 400, "Bad Request", "invalid_request", &msg),
     };
-    let target = match locate(job_id, auth, state, wants_json, false) {
+    let target = match locate(job_id, auth, state, wants_json) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
@@ -387,7 +396,7 @@ pub(crate) fn handle_attach(
             );
         }
     };
-    let target = match locate(job_id, auth, state, wants_json, false) {
+    let target = match locate(job_id, auth, state, wants_json) {
         Ok(t) => t,
         Err(resp) => return resp,
     };

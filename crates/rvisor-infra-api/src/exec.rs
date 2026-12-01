@@ -1,5 +1,5 @@
 //! Execute an argv in a placed sandbox through its authenticated worker.
-use crate::console::locate;
+use crate::console::locate_worker;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
@@ -67,7 +67,7 @@ pub(crate) fn handle(
         Ok(v) => v,
         Err(e) => return invalid(&e),
     };
-    let target = match locate(job_id, auth, state, json, true) {
+    let target = match locate_worker(job_id, auth, state, json, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
