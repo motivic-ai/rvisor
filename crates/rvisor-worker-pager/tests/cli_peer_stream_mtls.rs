@@ -671,6 +671,7 @@ mod sighup_tests {
     struct MockMtlsVolumeServer {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
+        handshakes: Arc<AtomicU64>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -680,7 +681,9 @@ mod sighup_tests {
             let addr = listener.local_addr().expect("mock volume local_addr");
             listener.set_nonblocking(true).expect("set nonblocking");
             let stop = Arc::new(AtomicBool::new(false));
+            let handshakes = Arc::new(AtomicU64::new(0));
             let stop_bg = Arc::clone(&stop);
+            let handshakes_bg = Arc::clone(&handshakes);
             let join = thread::spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -690,6 +693,7 @@ mod sighup_tests {
                             let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
                             let cfg = Arc::clone(&tls_cfg);
                             let stop_conn = Arc::clone(&stop_bg);
+                            let handshakes_conn = Arc::clone(&handshakes_bg);
                             thread::spawn(move || {
                                 let Ok(mut conn) = ServerConnection::new(cfg) else {
                                     return;
@@ -713,7 +717,11 @@ mod sighup_tests {
                                         Err(_) => return,
                                     }
                                 }
+                                handshakes_conn.fetch_add(1, Ordering::Release);
                                 let mut stream = StreamOwned::new(conn, tcp);
+                                // Serve a single request per connection and close cleanly so every
+                                // subsequent volume relay RPC forces a fresh mTLS handshake against
+                                // the current server & client SVID credentials.
                                 while !stop_conn.load(Ordering::Relaxed) {
                                     let mut hdr_buf = [0u8; VolumeFrameHeader::WIRE_LEN];
                                     match stream.read_exact(&mut hdr_buf) {
@@ -742,6 +750,11 @@ mod sighup_tests {
                                         return;
                                     };
                                     let reply = match msg {
+                                        VolumeMessage::Hello { max_version, .. } => {
+                                            VolumeMessage::HelloAck {
+                                                negotiated_version: max_version,
+                                            }
+                                        }
                                         VolumeMessage::Request(VolumeRequestEnvelope {
                                             request: VolumeRequest::OpenSession { .. },
                                             ..
@@ -765,6 +778,9 @@ mod sighup_tests {
                                     {
                                         return;
                                     }
+                                    stream.conn.send_close_notify();
+                                    let _ = stream.conn.complete_io(&mut stream.sock);
+                                    return;
                                 }
                             });
                         }
@@ -778,8 +794,13 @@ mod sighup_tests {
             Self {
                 addr,
                 stop,
+                handshakes,
                 join: Some(join),
             }
+        }
+
+        fn handshakes(&self) -> u64 {
+            self.handshakes.load(Ordering::Acquire)
         }
     }
 
@@ -953,6 +974,11 @@ mod sighup_tests {
             msg_g1,
             VolumeMessage::Response(Ok(VolumeResponse::SessionOpened { session_id: 42, .. }))
         ));
+        assert_eq!(
+            vol_srv.handshakes(),
+            1,
+            "initial G1 volume relay RPC must complete 1 mTLS handshake"
+        );
 
         // 2. Rotate Root CA + issue G2 leaves + retire G1 root.
         authority
@@ -1029,14 +1055,30 @@ mod sighup_tests {
             "retired G1 peer client must be rejected after SIGHUP rotation to G2"
         );
 
-        let open_reply_g2 = pager_cli
-            .volume_relay_call(77, 2, &encode_open_session_frame(2, 77, job_id))
+        let hello_frame = |corr_id: u64| -> Vec<u8> {
+            VolumeMessage::Hello {
+                min_version: 2,
+                max_version: 2,
+            }
+            .encode_frame(corr_id)
+            .expect("encode Hello frame")
+        };
+
+        let hello_reply_g2 = pager_cli
+            .volume_relay_call(77, 2, &hello_frame(2))
             .expect("G2 outbound volume relay must succeed after SIGHUP");
-        let (_, msg_g2) = VolumeMessage::decode_frame(&open_reply_g2).expect("decode G2 reply");
+        let (_, msg_g2) = VolumeMessage::decode_frame(&hello_reply_g2).expect("decode G2 reply");
         assert!(matches!(
             msg_g2,
-            VolumeMessage::Response(Ok(VolumeResponse::SessionOpened { session_id: 42, .. }))
+            VolumeMessage::HelloAck {
+                negotiated_version: 2
+            }
         ));
+        assert_eq!(
+            vol_srv.handshakes(),
+            2,
+            "post-SIGHUP volume relay RPC must complete a fresh G2 mTLS handshake"
+        );
 
         // 3. Corrupt PEM + SIGHUP -> stays alive, logs failure, keeps G2 active.
         let saved_g2_key = fs::read_to_string(&key_pem).unwrap();
@@ -1066,10 +1108,13 @@ mod sighup_tests {
             Err(PagerError::Unauthorized(_))
         ));
         assert!(
-            pager_cli
-                .volume_relay_call(77, 3, &encode_open_session_frame(3, 77, job_id))
-                .is_ok(),
+            pager_cli.volume_relay_call(77, 3, &hello_frame(3)).is_ok(),
             "outbound G2 volume relay must keep working after corrupt PEM SIGHUP"
+        );
+        assert_eq!(
+            vol_srv.handshakes(),
+            3,
+            "volume relay RPC after corrupt PEM SIGHUP must complete a fresh G2 mTLS handshake"
         );
         atomic_write_pem(&key_pem, &saved_g2_key);
 
@@ -1106,10 +1151,13 @@ mod sighup_tests {
             Err(PagerError::Unauthorized(_))
         ));
         assert!(
-            pager_cli
-                .volume_relay_call(77, 4, &encode_open_session_frame(4, 77, job_id))
-                .is_ok(),
+            pager_cli.volume_relay_call(77, 4, &hello_frame(4)).is_ok(),
             "outbound G2 volume relay must keep working after wrong-SPIFFE-ID SIGHUP"
+        );
+        assert_eq!(
+            vol_srv.handshakes(),
+            4,
+            "volume relay RPC after wrong-SPIFFE-ID SIGHUP must complete a fresh G2 mTLS handshake"
         );
     }
 }
