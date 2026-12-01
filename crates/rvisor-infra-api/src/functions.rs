@@ -26,9 +26,9 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TERMINATE_GRACE_MS, OPERATOR_TENANT_ID, TerminateOpError, backend_unavailable_response,
-    execute_terminate, generate_request_id, get_non_null, now_unix_ms, parse_digest,
-    parse_json_u32, submit_routed_create, terminate_error_response,
+    DEFAULT_TERMINATE_GRACE_MS, OPERATOR_TENANT_ID, RoutedCreateError, TerminateOpError,
+    backend_unavailable_response, execute_terminate, generate_request_id, get_non_null,
+    now_unix_ms, parse_digest, parse_json_u32, submit_routed_create, terminate_error_response,
 };
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
 use crate::tenancy::AuthIdentity;
@@ -260,6 +260,8 @@ struct TrackedReplica {
 }
 
 const REPLICA_REQ_ID_DOMAIN: &[u8] = b"rvisor-fn-replica-slot-v1\0";
+/// Extra iterations per spawn call for skipping exited-dedup or expired slots.
+const MAX_REPLICA_SLOT_SKIPS: u32 = 8;
 
 #[derive(Clone, Debug)]
 struct StoredRevision {
@@ -597,9 +599,13 @@ impl FunctionPoolStore {
         if entry.current.revision == revision {
             return Ok(entry.clone());
         }
-        let Some(target) = entry.revisions.get(&revision).map(|r| r.meta.clone()) else {
+        let Some(target_rev) = entry.revisions.get_mut(&revision) else {
             return Err(FunctionPoolError::NotFound);
         };
+        let target = target_rev.meta.clone();
+        if target_rev.desired_replicas < entry.current.min_replicas {
+            target_rev.desired_replicas = entry.current.min_replicas;
+        }
         entry.current.revision = target.revision;
         entry.current.image = target.image;
         entry.current.spec_digest = target.spec_digest;
@@ -715,19 +721,13 @@ impl FunctionPoolStore {
         }
     }
 
-    fn set_revision_desired(
-        &self,
-        tenant_id: TenantId,
-        name: &str,
-        revision: u64,
-        desired_replicas: u32,
-    ) {
+    fn advance_replica_slot(&self, tenant_id: TenantId, name: &str, revision: u64) {
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         if let Some(rev) = guard
             .get_mut(&(tenant_id, name.to_owned()))
             .and_then(|e| e.revisions.get_mut(&revision))
         {
-            rev.desired_replicas = desired_replicas;
+            rev.next_replica_slot = rev.next_replica_slot.saturating_add(1);
         }
     }
 
@@ -1200,12 +1200,17 @@ fn spawn_revision_replicas(
     count: u32,
     live: &mut Vec<(TrackedReplica, Option<bool>)>,
 ) -> Result<(), HttpResponse> {
+    if count == 0 {
+        return Ok(());
+    }
     let auth = if pool.tenant_id == OPERATOR_TENANT_ID {
         AuthIdentity::Admin
     } else {
         AuthIdentity::Tenant(pool.tenant_id)
     };
-    for _ in 0..count {
+    let mut created = 0u32;
+    let max_attempts = count.saturating_add(MAX_REPLICA_SLOT_SKIPS);
+    for _ in 0..max_attempts {
         let now_ms = now_unix_ms();
         let request_id = state.functions.replica_request_id(
             pool_gen,
@@ -1215,7 +1220,7 @@ fn spawn_revision_replicas(
             next_slot,
         );
         let job_req = build_function_replica_create(pool, spec_digest, request_id, now_ms);
-        let res = submit_routed_create(
+        let res = match submit_routed_create(
             state,
             auth,
             job_req,
@@ -1224,7 +1229,28 @@ fn spawn_revision_replicas(
             None,
             spec_digest,
             |_, _, _, _, _| Ok(()),
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(RoutedCreateError::RequestExpired(_)) => {
+                state
+                    .functions
+                    .advance_replica_slot(pool.tenant_id, &pool.name, revision);
+                next_slot = next_slot.saturating_add(1);
+                continue;
+            }
+            Err(RoutedCreateError::Response(resp)) => return Err(resp),
+        };
+        if res
+            .verified_dedup_status
+            .as_ref()
+            .is_some_and(|st| !st.found || st.state == JobState::Exited)
+        {
+            state
+                .functions
+                .advance_replica_slot(pool.tenant_id, &pool.name, revision);
+            next_slot = next_slot.saturating_add(1);
+            continue;
+        }
         let job_id = res.outcome.job_id;
         state
             .functions
@@ -1241,9 +1267,19 @@ fn spawn_revision_replicas(
                 },
                 Some(is_ready),
             ));
+            created += 1;
+            if created == count {
+                return Ok(());
+            }
         }
     }
-    Ok(())
+    Err(HttpResponse::error(
+        true,
+        503,
+        "Service Unavailable",
+        "replica_spawn_exhausted",
+        "exceeded replica creation attempt limit after skipped slots",
+    ))
 }
 
 fn build_function_replica_create(
@@ -1834,17 +1870,21 @@ fn handle_rollback_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let updated = match state.functions.rollback_entry(tenant_id, name, revision) {
-        Ok(entry) => entry,
-        Err(err) => return map_store_error(err),
+    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
+        return not_found("function pool not found");
+    };
+    if entry.current.revision == revision {
+        return HttpResponse::json(200, "OK", &entry_to_json(&entry));
+    }
+    let Some(stored_rev) = entry.revisions.get(&revision) else {
+        return not_found("function revision not found");
     };
 
-    // Restore min_replicas immediately when rolling back a runnable revision so a preceding
-    // scale-to-0 cannot leave the newly-current revision below its floor.
-    if updated.current.min_replicas > 0
-        && let Some(stored_rev) = updated.revisions.get(&revision)
-        && let Ok(spec_digest) = resolve_revision_spec_digest(&stored_rev.meta)
-    {
+    if entry.current.min_replicas > 0 {
+        let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
+            Ok(d) => d,
+            Err(resp) => return resp,
+        };
         let mut live = match refresh_live_replicas(
             state,
             tenant_id,
@@ -1856,12 +1896,13 @@ fn handle_rollback_function(
             Err(resp) => return resp,
         };
         let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
-        if updated.current.min_replicas > active_count {
-            let missing = updated.current.min_replicas - active_count;
+        if entry.current.min_replicas > active_count {
+            let missing = entry.current.min_replicas - active_count;
+            // Replicas created before a failure stay tracked on the still-draining target revision.
             if let Err(resp) = spawn_revision_replicas(
                 state,
-                &updated.current,
-                updated.generation,
+                &entry.current,
+                entry.generation,
                 revision,
                 stored_rev.next_replica_slot,
                 spec_digest,
@@ -1871,17 +1912,12 @@ fn handle_rollback_function(
                 return resp;
             }
         }
-        if stored_rev.desired_replicas < updated.current.min_replicas {
-            state.functions.set_revision_desired(
-                tenant_id,
-                name,
-                revision,
-                updated.current.min_replicas,
-            );
-        }
     }
 
-    HttpResponse::json(200, "OK", &entry_to_json(&updated))
+    match state.functions.rollback_entry(tenant_id, name, revision) {
+        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+        Err(err) => map_store_error(err),
+    }
 }
 
 fn handle_retire_revision(

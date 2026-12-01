@@ -1046,6 +1046,19 @@ pub(crate) struct RoutedCreateResult {
     pub(crate) verified_dedup_status: Option<JobQueryStatus>,
 }
 
+pub(crate) enum RoutedCreateError {
+    RequestExpired(HttpResponse),
+    Response(HttpResponse),
+}
+
+impl RoutedCreateError {
+    pub(crate) fn into_response(self) -> HttpResponse {
+        match self {
+            Self::RequestExpired(resp) | Self::Response(resp) => resp,
+        }
+    }
+}
+
 fn ensure_batch_tier_enabled(
     state: &ApiState,
     tier: JobTier,
@@ -1076,7 +1089,7 @@ pub(crate) fn submit_routed_create<F>(
     accept_ns: Option<u64>,
     mut requested_spec_digest: Digest,
     before_append: F,
-) -> Result<RoutedCreateResult, HttpResponse>
+) -> Result<RoutedCreateResult, RoutedCreateError>
 where
     F: FnOnce(
         ShardId,
@@ -1087,15 +1100,15 @@ where
     ) -> Result<(), HttpResponse>,
 {
     let tier = job_req.flags.tier().map_err(|_| {
-        HttpResponse::error(
+        RoutedCreateError::Response(HttpResponse::error(
             wants_json,
             400,
             "Bad Request",
             "invalid_request",
             "invalid job tier",
-        )
+        ))
     })?;
-    ensure_batch_tier_enabled(state, tier, wants_json)?;
+    ensure_batch_tier_enabled(state, tier, wants_json).map_err(RoutedCreateError::Response)?;
 
     let effective_tenant_id = job_req.tenant_id;
     let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
@@ -1123,7 +1136,9 @@ where
             || state.backend.list_jobs_for_shard(target_shard).ok(),
             |jid| state.backend.query_job(jid).ok(),
         )
-        .map_err(|denial| quota_denial_response(&denial, wants_json))?;
+        .map_err(|denial| {
+            RoutedCreateError::Response(quota_denial_response(&denial, wants_json))
+        })?;
 
     before_append(
         target_shard,
@@ -1131,7 +1146,8 @@ where
         &reservation,
         &mut job_req,
         &mut requested_spec_digest,
-    )?;
+    )
+    .map_err(RoutedCreateError::Response)?;
 
     match state
         .backend
@@ -1147,10 +1163,9 @@ where
             }
             // Verify fail-closed on dedup before committing known_requests or replying.
             let dedup_status = if out.deduplicated {
-                let queried = state
-                    .backend
-                    .query_job(out.job_id)
-                    .map_err(|err| backend_unavailable_response(&err, wants_json))?;
+                let queried = state.backend.query_job(out.job_id).map_err(|err| {
+                    RoutedCreateError::Response(backend_unavailable_response(&err, wants_json))
+                })?;
                 let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
                     if !queried.found
                         || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
@@ -1159,7 +1174,7 @@ where
                         && names_other_spec(r.spec_digest, requested_spec_digest)
                 });
                 if other_tenant || other_spec {
-                    return Err(request_id_conflict(wants_json));
+                    return Err(RoutedCreateError::Response(request_id_conflict(wants_json)));
                 }
                 Some(queried)
             } else {
@@ -1171,8 +1186,17 @@ where
                 verified_dedup_status: dedup_status,
             })
         }
-        Ok(Err(log_msg)) => Err(map_log_create_error(&log_msg, wants_json)),
-        Err(err) => Err(backend_unavailable_response(&err, wants_json)),
+        Ok(Err(log_msg)) => {
+            let resp = map_log_create_error(&log_msg, wants_json);
+            if log_msg.starts_with("request expired:") {
+                Err(RoutedCreateError::RequestExpired(resp))
+            } else {
+                Err(RoutedCreateError::Response(resp))
+            }
+        }
+        Err(err) => Err(RoutedCreateError::Response(backend_unavailable_response(
+            &err, wants_json,
+        ))),
     }
 }
 
@@ -1458,7 +1482,7 @@ fn handle_create_sandbox(
         },
     ) {
         Ok(res) => res,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 

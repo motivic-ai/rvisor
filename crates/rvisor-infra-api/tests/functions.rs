@@ -6,13 +6,13 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use rvisor_infra_api::{
-    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
+    ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry, TierQuota,
 };
 use rvisor_infra_log::rpc::{
     ControlMessage, RpcError, WorkerSummary, read_control_frame, write_control_frame,
@@ -598,16 +598,17 @@ fn revisions_lifecycle_rollback_retire_discovery_cap_and_isolation() {
         "POST",
         "/v1/functions",
         Some(&key_a),
-        Some(
-            r#"{
+        Some(&format!(
+            r#"{{
                 "name":"rev-fn",
                 "image":"registry.local/rev:v1",
+                "spec_digest":"{SPEC_HEX_A}",
                 "queue_object_id":1001,
                 "min_replicas":2,
                 "max_replicas":10,
                 "buffer_replicas":1
-            }"#,
-        ),
+            }}"#
+        )),
     );
     assert_eq!(st, 201, "body={body}");
     assert!(body.contains(r#""revision":1"#), "body={body}");
@@ -2335,6 +2336,9 @@ struct DropCreateReplyProxy {
     addr: SocketAddr,
     drop_create_reply: Arc<AtomicBool>,
     dropped_replies: Arc<AtomicUsize>,
+    create_attempts: Arc<AtomicUsize>,
+    shorten_next_deadline: Arc<AtomicBool>,
+    expire_all_creates: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -2346,10 +2350,17 @@ impl DropCreateReplyProxy {
         let addr = listener.local_addr().unwrap();
         let drop_create_reply = Arc::new(AtomicBool::new(false));
         let dropped_replies = Arc::new(AtomicUsize::new(0));
+        let create_attempts = Arc::new(AtomicUsize::new(0));
+        let shorten_next_deadline = Arc::new(AtomicBool::new(false));
+        let expire_all_creates = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         let drop_bg = Arc::clone(&drop_create_reply);
         let count_bg = Arc::clone(&dropped_replies);
+        let attempts_bg = Arc::clone(&create_attempts);
+        let shorten_bg = Arc::clone(&shorten_next_deadline);
+        let expired_after_bg = Arc::new(AtomicU64::new(0));
+        let expire_all_bg = Arc::clone(&expire_all_creates);
         let stop_bg = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
@@ -2359,6 +2370,10 @@ impl DropCreateReplyProxy {
                     Ok((mut client, _)) => {
                         let drop_c = Arc::clone(&drop_bg);
                         let count_c = Arc::clone(&count_bg);
+                        let attempts_c = Arc::clone(&attempts_bg);
+                        let shorten_c = Arc::clone(&shorten_bg);
+                        let expired_after_c = Arc::clone(&expired_after_bg);
+                        let expire_all_c = Arc::clone(&expire_all_bg);
                         let stop_c = Arc::clone(&stop_bg);
                         conns.push(thread::spawn(move || {
                             let Ok(mut up) = TcpStream::connect(upstream) else {
@@ -2369,7 +2384,7 @@ impl DropCreateReplyProxy {
                             let _ = client.set_read_timeout(Some(Duration::from_millis(200)));
                             let _ = up.set_read_timeout(Some(Duration::from_secs(5)));
                             while !stop_c.load(Ordering::Acquire) {
-                                let (hdr, msg) = match read_control_frame(&mut client) {
+                                let (hdr, mut msg) = match read_control_frame(&mut client) {
                                     Ok(pair) => pair,
                                     Err(RpcError::Io(e))
                                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -2380,6 +2395,26 @@ impl DropCreateReplyProxy {
                                     Err(_) => break,
                                 };
                                 let is_create = matches!(msg, ControlMessage::AppendCreate { .. });
+                                if let ControlMessage::AppendCreate {
+                                    ref mut request,
+                                    ref mut now_unix_ms,
+                                    ..
+                                } = msg
+                                {
+                                    attempts_c.fetch_add(1, Ordering::AcqRel);
+                                    if expire_all_c.load(Ordering::Acquire) {
+                                        *now_unix_ms = request.deadline_unix_ms.saturating_add(1);
+                                    } else if shorten_c.swap(false, Ordering::AcqRel) {
+                                        request.deadline_unix_ms = *now_unix_ms;
+                                        expired_after_c.store(*now_unix_ms, Ordering::Release);
+                                    } else {
+                                        let saved = expired_after_c.load(Ordering::Acquire);
+                                        if saved > 0 {
+                                            *now_unix_ms =
+                                                (*now_unix_ms).max(saved.saturating_add(1));
+                                        }
+                                    }
+                                }
                                 if write_control_frame(&mut up, hdr.correlation_id, &msg).is_err() {
                                     break;
                                 }
@@ -2413,6 +2448,9 @@ impl DropCreateReplyProxy {
             addr,
             drop_create_reply,
             dropped_replies,
+            create_attempts,
+            shorten_next_deadline,
+            expire_all_creates,
             stop,
             handle: Some(handle),
         }
@@ -2544,4 +2582,596 @@ fn retried_scale_after_dropped_log_reply_deduplicates_and_tracks_job() {
     );
     assert_eq!(st, 200, "scale_two body={two_body}");
     assert_eq!(log.list_jobs().len(), 2);
+}
+
+#[test]
+fn rollback_does_not_switch_on_quota_full_log_failure_or_missing_spec() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = DropCreateReplyProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    let mut rec_a = TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard);
+    rec_a.spot = TierQuota::new(2, 100, 131_072);
+    tenants.create_tenant(rec_a).unwrap();
+    let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    // 1. Quota full: rev 2 holds 1 live job out of max_concurrent_jobs=2; rolling back to rev 1
+    //    with min_replicas=2 creates 1 replica then hits 403 quota_exceeded and leaves rev 2 current.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"quota-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":951,"min_replicas":2,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/quota-rb",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":952}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    // Fill 1 of 2 quota slots on rev 2 (using desired=1 clamped to min_replicas=2 would hit 2,
+    // so temporarily set min_replicas=1, start 1 on rev 2, then raise min_replicas=2).
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/quota-rb",
+        Some(&key_a),
+        Some(r#"{"min_replicas":1}"#),
+    );
+    assert_eq!(st, 200);
+    let scale_rev2 = r#"{"tenant_id":1,"name":"quota-rb","revision":2,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":5,"sampled_at_unix_ms":1700000010000}}"#;
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_rev2),
+    );
+    assert_eq!(st, 200, "body={body}");
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/quota-rb",
+        Some(&key_a),
+        Some(r#"{"min_replicas":2}"#),
+    );
+    assert_eq!(st, 200);
+
+    let (st, rb_err) = send(
+        addr,
+        "POST",
+        "/v1/functions/quota-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 403, "expected quota error: {rb_err}");
+    assert!(rb_err.contains("quota_exceeded"), "body={rb_err}");
+    let (st, get_body) = send(addr, "GET", "/v1/functions/quota-rb", Some(&key_a), None);
+    assert_eq!(st, 200, "body={get_body}");
+    assert!(
+        get_body.contains(r#""revision":2"#),
+        "previous revision must remain current: {get_body}"
+    );
+    let (st, status_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/quota-rb/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_body}");
+    let rev1_status = status_revision_item(&status_body, 1);
+    assert!(rev1_status.contains(r#""current":false"#), "{rev1_status}");
+    assert_eq!(extract_u64_field(rev1_status, "desired"), 0);
+    assert_eq!(extract_u64_field(rev1_status, "starting"), 1);
+
+    // A second rollback with quota completely full (2/2 used) fails immediately and keeps rev 2.
+    let (st, rb_err2) = send(
+        addr,
+        "POST",
+        "/v1/functions/quota-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 403, "expected quota error: {rb_err2}");
+    assert!(rb_err2.contains("quota_exceeded"), "body={rb_err2}");
+    let (st, get_body) = send(addr, "GET", "/v1/functions/quota-rb", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(get_body.contains(r#""revision":2"#), "body={get_body}");
+
+    // Free the two live jobs so subsequent sub-cases have quota headroom.
+    for j in log.list_jobs() {
+        log.append_placement(
+            LeaderTerm(1),
+            PlacementRecord::assigned(j.job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+        )
+        .unwrap();
+        log.append_exit(
+            LeaderTerm(1),
+            ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: j.job_id,
+                reason: ExitReason::Exited,
+                worker_id: 42,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_700_000_010_500,
+            },
+        )
+        .unwrap();
+    }
+
+    // 2. Log create failure: proxy drops create replies -> 503 and rev 2 remains current.
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/quota-rb",
+        Some(&key_a),
+        Some(r#"{"min_replicas":1}"#),
+    );
+    assert_eq!(st, 200);
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, log_err) = send(
+        addr,
+        "POST",
+        "/v1/functions/quota-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 503, "expected log failure: {log_err}");
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, get_body) = send(addr, "GET", "/v1/functions/quota-rb", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(
+        get_body.contains(r#""revision":2"#),
+        "previous revision must remain current after log failure: {get_body}"
+    );
+
+    // 3. Missing spec_digest: min_replicas=1 returns 409 without switching; min_replicas=0 succeeds.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(
+            r#"{"name":"nospec-rb","image":"registry.local/nospec:v1","queue_object_id":953,"min_replicas":1,"max_replicas":4}"#,
+        ),
+    );
+    assert_eq!(st, 201, "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/nospec-rb",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":954}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    let (st, err_409) = send(
+        addr,
+        "POST",
+        "/v1/functions/nospec-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 409, "expected 409 missing_spec_digest: {err_409}");
+    assert!(err_409.contains("missing_spec_digest"), "body={err_409}");
+    let (st, get_body) = send(addr, "GET", "/v1/functions/nospec-rb", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(
+        get_body.contains(r#""revision":2"#),
+        "rev 2 must remain current after 409: {get_body}"
+    );
+
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/nospec-rb",
+        Some(&key_a),
+        Some(r#"{"min_replicas":0}"#),
+    );
+    assert_eq!(st, 200);
+    let (st, ok_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/nospec-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "body={ok_body}");
+    assert!(ok_body.contains(r#""revision":1"#), "body={ok_body}");
+    let (st, get_body) = send(addr, "GET", "/v1/functions/nospec-rb", Some(&key_a), None);
+    assert_eq!(st, 200);
+    assert!(get_body.contains(r#""revision":1"#), "body={get_body}");
+}
+
+#[test]
+fn dedup_to_exited_replica_advances_slot_and_creates_live_replacement() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = DropCreateReplyProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"exited-dedup","spec_digest":"{SPEC_HEX_A}","queue_object_id":961,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let scale_one = r#"{"tenant_id":1,"name":"exited-dedup","revision":1,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000020000}}"#;
+
+    // First create commits job 0:1 in the log, then the proxy drops the reply.
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, err_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 503, "expected dropped-reply 503: {err_body}");
+    assert_eq!(log.list_jobs().len(), 1);
+    let exited_job = log.list_jobs()[0].job_id;
+
+    // The committed job exits before the retry arrives.
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(exited_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+    )
+    .unwrap();
+    log.append_exit(
+        LeaderTerm(1),
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: exited_job,
+            reason: ExitReason::Exited,
+            worker_id: 42,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_700_000_020_100,
+        },
+    )
+    .unwrap();
+
+    // Retry hits dedup on the exited job, skips that slot, and spawns a fresh live job.
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, ok_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 200, "retry body={ok_body}");
+    assert_eq!(extract_u64_field(&ok_body, "starting"), 1, "body={ok_body}");
+    assert_eq!(extract_u64_field(&ok_body, "ready"), 0, "body={ok_body}");
+
+    let jobs = log.list_jobs();
+    assert_eq!(jobs.len(), 2, "expected exited job + fresh replacement");
+    let live_job = jobs[1].job_id;
+    assert_ne!(live_job, exited_job);
+
+    // Confirm the single tracked replica is the replacement job.
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(live_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+    )
+    .unwrap();
+    log.report_ready(ReadyReport {
+        job_id: live_job,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: "unix:///tmp/fn-exited-dedup-0-2.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    let (st, status_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/exited-dedup/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_body}");
+    let rev1 = status_revision_item(&status_body, 1);
+    assert_eq!(extract_u64_field(rev1, "starting"), 0);
+    assert_eq!(extract_u64_field(rev1, "ready"), 1);
+}
+
+#[test]
+fn expired_slot_request_id_advances_slot_and_bounds_retries() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = DropCreateReplyProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"expired-slot","spec_digest":"{SPEC_HEX_A}","queue_object_id":965,"min_replicas":0,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    let scale_one = r#"{"tenant_id":1,"name":"expired-slot","revision":1,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000030000}}"#;
+
+    // Commit slot 0 with deadline == now_unix_ms and drop the reply so the retry expires in ShardLog.
+    proxy.shorten_next_deadline.store(true, Ordering::Release);
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, err_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 503, "expected dropped-reply 503: {err_body}");
+    assert_eq!(log.list_jobs().len(), 1);
+    let expired_job = log.list_jobs()[0].job_id;
+
+    // Retry: proxy advances now_unix_ms past slot 0's deadline, so ShardLog answers RequestExpired
+    // for slot 0 and accepts slot 1 with a fresh request id.
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, ok_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_one),
+    );
+    assert_eq!(st, 200, "retry after expiry must succeed: {ok_body}");
+    assert_eq!(extract_u64_field(&ok_body, "starting"), 1, "body={ok_body}");
+    let jobs = log.list_jobs();
+    assert_eq!(jobs.len(), 2);
+    let fresh_job = jobs[1].job_id;
+    assert_ne!(fresh_job, expired_job);
+
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(fresh_job, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+    )
+    .unwrap();
+    log.report_ready(ReadyReport {
+        job_id: fresh_job,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: "unix:///tmp/fn-expired-0-2.sock".into(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    let (st, status_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/expired-slot/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status_body}");
+    let rev1 = status_revision_item(&status_body, 1);
+    assert_eq!(extract_u64_field(rev1, "starting"), 0);
+    assert_eq!(extract_u64_field(rev1, "ready"), 1);
+
+    // Pathological continuous expiry stops at count + MAX_REPLICA_SLOT_SKIPS (1 + 8 = 9) with 503.
+    let attempts_before = proxy.create_attempts.load(Ordering::Acquire);
+    proxy.expire_all_creates.store(true, Ordering::Release);
+    let scale_two = r#"{"tenant_id":1,"name":"expired-slot","revision":1,"desired_replicas":2,"sample":{"queued":2,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000031000}}"#;
+    let (st, bound_body) = send(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(scale_two),
+    );
+    assert_eq!(st, 503, "expected bounded 503: {bound_body}");
+    assert!(
+        bound_body.contains("replica_spawn_exhausted"),
+        "body={bound_body}"
+    );
+    assert_eq!(
+        proxy.create_attempts.load(Ordering::Acquire) - attempts_before,
+        9,
+        "expected exactly count(1) + MAX_REPLICA_SLOT_SKIPS(8) attempts"
+    );
+}
+
+#[test]
+fn rollback_composes_with_exited_dedup_and_expired_slot() {
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", log.clone()).expect("bind log server");
+    let proxy = DropCreateReplyProxy::start(log_server.local_addr());
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+        .unwrap();
+    let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+
+    let cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(proxy.addr),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants);
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    // Create rev 1 (min_replicas=1) and deploy rev 2.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"name":"compose-rb","spec_digest":"{SPEC_HEX_A}","queue_object_id":971,"min_replicas":1,"max_replicas":4}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/compose-rb",
+        Some(&key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":972}}"#
+        )),
+    );
+    assert_eq!(st, 200, "body={body}");
+
+    // Drop rev 1 slot 0 reply on a failed rollback, then exit that committed job.
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/compose-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 503);
+    assert_eq!(log.list_jobs().len(), 1);
+    let rev1_exited = log.list_jobs()[0].job_id;
+    log.append_placement(
+        LeaderTerm(1),
+        PlacementRecord::assigned(rev1_exited, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+    )
+    .unwrap();
+    log.append_exit(
+        LeaderTerm(1),
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: rev1_exited,
+            reason: ExitReason::Exited,
+            worker_id: 42,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_700_000_040_000,
+        },
+    )
+    .unwrap();
+
+    // Retrying rollback to rev 1 skips the exited dedup slot, creates a live job, and switches.
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, rb1_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/compose-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200, "rb1 body={rb1_body}");
+    assert!(rb1_body.contains(r#""revision":1"#), "body={rb1_body}");
+    assert_eq!(log.list_jobs().len(), 2);
+    let rev1_live = log.list_jobs()[1].job_id;
+    assert_ne!(rev1_live, rev1_exited);
+    let (st, status1) = send(
+        addr,
+        "GET",
+        "/v1/functions/compose-rb/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status1}");
+    let r1 = status_revision_item(&status1, 1);
+    assert!(r1.contains(r#""current":true"#), "{r1}");
+    assert_eq!(extract_u64_field(r1, "starting"), 1);
+
+    // Drop rev 2 slot 0 with shortened deadline, then retry rollback to rev 2 after expiry.
+    proxy.shorten_next_deadline.store(true, Ordering::Release);
+    proxy.drop_create_reply.store(true, Ordering::Release);
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/compose-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":2}"#),
+    );
+    assert_eq!(st, 503);
+    assert_eq!(log.list_jobs().len(), 3);
+    let rev2_expired = log.list_jobs()[2].job_id;
+
+    proxy.drop_create_reply.store(false, Ordering::Release);
+    let (st, rb2_body) = send(
+        addr,
+        "POST",
+        "/v1/functions/compose-rb/rollback",
+        Some(&key_a),
+        Some(r#"{"revision":2}"#),
+    );
+    assert_eq!(st, 200, "rb2 body={rb2_body}");
+    assert!(rb2_body.contains(r#""revision":2"#), "body={rb2_body}");
+    assert_eq!(log.list_jobs().len(), 4);
+    let rev2_live = log.list_jobs()[3].job_id;
+    assert_ne!(rev2_live, rev2_expired);
+    let (st, status2) = send(
+        addr,
+        "GET",
+        "/v1/functions/compose-rb/status",
+        Some(&key_a),
+        None,
+    );
+    assert_eq!(st, 200, "status={status2}");
+    let r2 = status_revision_item(&status2, 2);
+    assert!(r2.contains(r#""current":true"#), "{r2}");
+    assert_eq!(extract_u64_field(r2, "starting"), 1);
 }
