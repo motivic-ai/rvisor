@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_autoscaler::{
     AutoscalerError, ClassSignals, FleetSignals, FunctionDiscoveryClient, FunctionDiscoveryConfig,
     FunctionDiscoveryError, FunctionSyncReport, PoolAutoscaler, PoolLoad, PoolReason,
-    PoolScalerConfig, PoolSignals, PoolSpec, function_pool_id, function_revision_pool_id,
-    parse_functions_snapshot,
+    PoolScalerConfig, PoolSignals, PoolSpec, function_pool_id, parse_functions_snapshot,
 };
 use rvisor_protocol::{JobRuntime, JobTier};
 
@@ -310,9 +309,9 @@ fn initial_sync_discovers_multi_tenant_functions_verifies_auth_and_queue_binding
     );
 
     // Verify managed_functions and queue_bindings expose exact IDs, tiers, and runtimes.
-    let id_resize = function_pool_id(7, "resize-thumb");
-    let id_transcode = function_pool_id(big_tenant, "transcode");
-    let id_etl = function_pool_id(42, "nightly-etl");
+    let id_resize = function_pool_id(7, "resize-thumb", 1);
+    let id_transcode = function_pool_id(big_tenant, "transcode", 1);
+    let id_etl = function_pool_id(42, "nightly-etl", 1);
 
     let bindings = client.queue_bindings();
     assert_eq!(bindings.len(), 3);
@@ -402,8 +401,8 @@ fn live_update_preserves_history_and_deletion_leaves_unrelated_service_pools_unt
     assert_eq!(r1.added, 2);
     assert_eq!(r1.removed, 0);
 
-    let id_resize = function_pool_id(7, "resize-thumb");
-    let id_ephemeral = function_pool_id(7, "ephemeral-fn");
+    let id_resize = function_pool_id(7, "resize-thumb", 1);
+    let id_ephemeral = function_pool_id(7, "ephemeral-fn", 1);
 
     // Seed PoolScaler history on resize-thumb at t0 (scaleup_window = 10s, ready = 1, queued = 8).
     // At t0, demand > current, so it is held by the 10s scaleup window.
@@ -529,7 +528,7 @@ fn fail_safe_on_errors_never_wipes_previously_synced_pools() {
         FunctionDiscoveryClient::new(make_config(server.addr(), Some("tok"))).expect("valid");
     let mut autoscaler = PoolAutoscaler::new();
 
-    let id_resize = function_pool_id(7, "resize-thumb");
+    let id_resize = function_pool_id(7, "resize-thumb", 1);
 
     // 1. Successful initial sync.
     assert_eq!(client.reconcile(&mut autoscaler).unwrap().added, 1);
@@ -965,14 +964,14 @@ fn rejects_strict_http_header_violations_and_oversized_chunked_trailers() {
 #[test]
 fn autoscaler_error_conversion_maps_invalid_pool_config_to_invalid_input_with_pool_id() {
     let err = FunctionDiscoveryError::InvalidPoolConfig {
-        pool_id: "fn:7:resize".to_owned(),
+        pool_id: "fn:7:resize:r1".to_owned(),
         message: "min_replicas must be <= max_replicas".to_owned(),
     };
     let converted = AutoscalerError::from(err);
     assert!(matches!(
         converted,
         AutoscalerError::InvalidInput(msg)
-            if msg.contains("fn:7:resize") && msg.contains("min_replicas must be <= max_replicas")
+            if msg.contains("fn:7:resize:r1") && msg.contains("min_replicas must be <= max_replicas")
     ));
 }
 
@@ -1060,17 +1059,15 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
         }
     );
 
-    let single_id = function_pool_id(7, "single-fn");
-    let rev1_id = function_pool_id(7, "infer");
-    let rev2_id = function_revision_pool_id(7, "infer", 2);
-    assert_eq!(rev1_id, function_revision_pool_id(7, "infer", 1));
-    assert_ne!(rev1_id, rev2_id);
-    assert_ne!(function_revision_pool_id(7, "infer", 0), rev1_id);
+    let single_id = function_pool_id(7, "single-fn", 1);
+    let rev1_id = function_pool_id(7, "infer", 1);
+    let rev2_id = function_pool_id(7, "infer", 2);
+    assert_eq!(rev1_id, "fn:7:infer:r1");
+    assert_eq!(rev2_id, "fn:7:infer:r2");
 
     let bindings = client.queue_bindings();
     assert_eq!(bindings.len(), 3);
 
-    // Revision 1 keeps `fn:<tenant_id>:<name>` pool id.
     assert_eq!(bindings[&single_id].queue_object_id, 5001);
     assert_eq!(bindings[&single_id].function.revision, 1);
     assert!(bindings[&single_id].function.current);

@@ -91,7 +91,7 @@ pub use function_discovery::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_RESPONSE_BYTES, DiscoveredFunction,
     FUNCTIONS_DISCOVERY_PATH, FunctionDiscoveryClient, FunctionDiscoveryConfig,
     FunctionDiscoveryError, FunctionSyncReport, QueueBinding, function_pool_id,
-    function_revision_pool_id, parse_functions_snapshot,
+    parse_functions_snapshot,
 };
 pub use gcp_spot::{
     DEFAULT_AZURE_PREEMPT_NOTICE_MS, DEFAULT_GCP_ENDPOINT, DEFAULT_GCP_NAME_PATTERN,

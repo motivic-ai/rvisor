@@ -10,7 +10,7 @@
 //!   malformed JSON, unknown `tier`/`runtime`, duplicate `(tenant_id, name, revision)`, or
 //!   invalid [`PoolScalerConfig`] aborts the sync and leaves `PoolAutoscaler` and
 //!   the client's managed-pool set completely untouched.
-//! - Only pools created by this client (`fn:<tenant_id>:<name>`) are tracked and
+//! - Only pools created by this client (`fn:<tenant_id>:<name>:r<revision>`) are tracked and
 //!   eligible for removal; unrelated service pools or manually registered pools in
 //!   [`PoolAutoscaler`] are never modified or deleted.
 
@@ -46,26 +46,14 @@ const MAX_JSON_DEPTH: usize = 32;
 /// Maximum length of the response-body preview included in `UnexpectedStatus` errors.
 const ERROR_BODY_PREVIEW_BYTES: usize = 256;
 
-/// Deterministically derive the [`PoolAutoscaler`] pool ID for a function (revision 1).
+/// Deterministically derive the [`PoolAutoscaler`] pool ID for one revision of a function.
 ///
-/// Because `tenant_id` formats strictly as ASCII decimal digits (never containing `:`),
-/// the mapping `(tenant_id, name) -> "fn:{tenant_id}:{name}"` is injective and
+/// `tenant_id` and `revision` format as ASCII decimal digits and function names are
+/// restricted to `[a-z0-9-]`, so none contains `:` and the mapping
+/// `(tenant_id, name, revision) -> "fn:{tenant_id}:{name}:r{revision}"` is injective and
 /// disjoint from service pool identifiers.
-pub fn function_pool_id(tenant_id: TenantId, name: &str) -> String {
-    format!("fn:{tenant_id}:{name}")
-}
-
-/// Deterministically derive the [`PoolAutoscaler`] pool ID for a specific function revision.
-///
-/// Revision 1 keeps [`function_pool_id`] unchanged (`fn:<tenant_id>:<name>`); other revisions
-/// append `:r<revision>`. Function names are restricted to `[a-z0-9-]` (never containing `:`),
-/// so the revision suffix cannot collide with another function's pool ID.
-pub fn function_revision_pool_id(tenant_id: TenantId, name: &str, revision: u64) -> String {
-    if revision == 1 {
-        function_pool_id(tenant_id, name)
-    } else {
-        format!("fn:{tenant_id}:{name}:r{revision}")
-    }
+pub fn function_pool_id(tenant_id: TenantId, name: &str, revision: u64) -> String {
+    format!("fn:{tenant_id}:{name}:r{revision}")
 }
 
 /// Configuration for [`FunctionDiscoveryClient`].
@@ -241,7 +229,7 @@ pub struct DiscoveredFunction {
 impl DiscoveredFunction {
     /// Deterministic [`PoolAutoscaler`] pool identifier for this function revision.
     pub fn pool_id(&self) -> String {
-        function_revision_pool_id(self.tenant_id, &self.name, self.revision)
+        function_pool_id(self.tenant_id, &self.name, self.revision)
     }
 
     /// Build the [`PoolScalerConfig`] corresponding to this function's scaling parameters.
