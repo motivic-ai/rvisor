@@ -5085,6 +5085,12 @@ fn machine_x86_64_long_mode_entry_runs_64_bit_code_with_rsi() {
             0x8c, 0x4f, 0x10, // mov word ptr [rdi + 0x10], cs
             0x8c, 0x5f, 0x12, // mov word ptr [rdi + 0x12], ds
             0x8c, 0x57, 0x14, // mov word ptr [rdi + 0x14], ss
+            0x8c, 0x47, 0x16, // mov word ptr [rdi + 0x16], es
+            0xb8, 0x18, 0x00, 0x00, 0x00, // mov eax, 0x18
+            0x8e, 0xc0, // mov es, ax
+            0x9c, // pushfq
+            0x58, // pop rax
+            0x48, 0x89, 0x47, 0x28, // mov [rdi + 0x28], rax
             0x48, 0xbb, 0xde, 0xc0, 0x37, 0x13, 0xef, 0xbe, 0xad,
             0xde, // mov rbx, 0xdeadbeef1337c0de
             0x53, // push rbx
@@ -5137,11 +5143,18 @@ fn machine_x86_64_long_mode_entry_runs_64_bit_code_with_rsi() {
         ram.read(0x0814, &mut buf2).expect("read ss");
         assert_eq!(u16::from_le_bytes(buf2), 0x18);
 
+        ram.read(0x0816, &mut buf2).expect("read es");
+        assert_eq!(u16::from_le_bytes(buf2), 0x18);
+
         ram.read(0x0818, &mut buf8).expect("read popped");
         assert_eq!(u64::from_le_bytes(buf8), expected_stack_val);
 
         ram.read(0x0820, &mut buf8).expect("read rsp");
         assert_eq!(u64::from_le_bytes(buf8), LONG_MODE_STACK_TOP);
+
+        ram.read(0x0828, &mut buf8).expect("read rflags");
+        let rflags = u64::from_le_bytes(buf8);
+        assert_eq!(rflags & (1 << 9), 0, "RFLAGS.IF must be clear: {rflags:#x}");
 
         ram.read(LONG_MODE_STACK_TOP - 8, &mut buf8)
             .expect("read stack slot");
@@ -5349,6 +5362,423 @@ fn machine_x86_64_set_boot_state_long_mode_follows_the_same_rules() {
             X86_64::set_boot_state(&machine, &boot),
             Err(PlatformError::InvalidArgument)
         );
+
+        drop(machine);
+        drop(ram);
+        host.release_region(region.id).expect("release_region");
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_refuses_cr3_outside_ram_or_unaligned() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let code: &[u8] = &[
+            0xb0, 0x5a, // mov al, 0x5a
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let expected_exit = VmExit::Pio {
+            port: 0x80,
+            size: 1,
+            write: true,
+            data: [0x5a, 0, 0, 0],
+        };
+
+        note("unaligned cr3 inside RAM".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code).expect("ram.write code");
+
+            for bad_cr3 in [LONG_MODE_PML4_GPA + 1, LONG_MODE_PML4_GPA + 0xfff] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after unaligned refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("aligned cr3 past end of RAM".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code).expect("ram.write code");
+
+            for bad_cr3 in [(8 * PAGE) as u64, u64::MAX - (PAGE as u64 - 1)] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after past-end refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("aligned cr3 in hole between two RAM slots".into());
+        {
+            let registry = Arc::new(BackingRegistry::new());
+            let host = LinuxHost::with_registry(Arc::clone(&registry));
+            let region0 = host.alloc_backing(8 * PAGE).expect("alloc slot 0");
+            let region1 = host.alloc_backing(PAGE).expect("alloc slot 1");
+            let ram0 = GuestRam::map(&registry, region0.id).expect("map slot 0");
+            let ram1 = GuestRam::map(&registry, region1.id).expect("map slot 1");
+
+            let machine =
+                X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).expect("X86_64::build");
+            machine
+                .vm
+                .set_ram(0, 0, &ram0, false)
+                .expect("set_ram slot 0");
+            machine
+                .vm
+                .set_ram(1, 0xa000, &ram1, false)
+                .expect("set_ram slot 1");
+
+            let long_mode = write_long_mode_tables(&ram0);
+            ram0.write(0x1000, code).expect("ram0.write code");
+
+            for bad_cr3 in [0x8000u64, 0x9000u64] {
+                let mut bad = long_mode;
+                bad.cr3 = bad_cr3;
+                assert_eq!(
+                    X86_64::set_boot_state(
+                        &machine,
+                        &X86_64BootState {
+                            rip: 0x1000,
+                            rsi: 0,
+                            long_mode: Some(bad),
+                        },
+                    ),
+                    Err(PlatformError::InvalidArgument)
+                );
+            }
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: 0,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("valid set_boot_state after hole refusal");
+            assert_eq!(machine.vcpus[0].run().expect("run"), expected_exit);
+
+            drop(machine);
+            drop(ram1);
+            drop(ram0);
+            host.release_region(region1.id).expect("release region1");
+            host.release_region(region0.id).expect("release region0");
+        }
+    });
+}
+
+#[test]
+fn machine_x86_64_set_boot_state_is_single_shot() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        let expected_rsi: u64 = 0x1122_3344_5566_7788;
+        let code64: &[u8] = &[
+            0xbf, 0x00, 0x08, 0x00, 0x00, // mov edi, 0x0800
+            0x48, 0x89, 0x37, // mov [rdi], rsi
+            0xb0, 0x64, // mov al, 0x64
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let code16: &[u8] = &[
+            0xbc, 0x00, 0x09, // mov sp, 0x0900
+            0x06, // push es
+            0x07, // pop es
+            0xb0, 0x16, // mov al, 0x16
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+        let alt_code: &[u8] = &[
+            0xb0, 0x99, // mov al, 0x99
+            0xe6, 0x80, // out 0x80, al
+            0xf4, // hlt
+        ];
+
+        note("Some then None".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1800, code16).expect("write code16");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: expected_rsi,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("first set_boot_state (Some)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1800,
+                        rsi: 0,
+                        long_mode: None,
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x64, 0, 0, 0],
+                }
+            );
+            let mut buf8 = [0u8; 8];
+            ram.read(0x0800, &mut buf8).expect("read rsi");
+            assert_eq!(u64::from_le_bytes(buf8), expected_rsi);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("None then Some".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1800, code16).expect("write code16");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1800,
+                    rsi: 0,
+                    long_mode: None,
+                },
+            )
+            .expect("first set_boot_state (None)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1000,
+                        rsi: expected_rsi,
+                        long_mode: Some(long_mode),
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x16, 0, 0, 0],
+                }
+            );
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("None then None".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            ram.write(0x1800, code16).expect("write code16");
+            ram.write(0x1900, alt_code).expect("write alt_code");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1800,
+                    rsi: 0,
+                    long_mode: None,
+                },
+            )
+            .expect("first set_boot_state (None)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1900,
+                        rsi: 0,
+                        long_mode: None,
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x16, 0, 0, 0],
+                }
+            );
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+
+        note("Some then Some".into());
+        {
+            let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+            let long_mode = write_long_mode_tables(&ram);
+            ram.write(0x1000, code64).expect("write code64");
+            ram.write(0x1900, alt_code).expect("write alt_code");
+
+            X86_64::set_boot_state(
+                &machine,
+                &X86_64BootState {
+                    rip: 0x1000,
+                    rsi: expected_rsi,
+                    long_mode: Some(long_mode),
+                },
+            )
+            .expect("first set_boot_state (Some)");
+            assert_eq!(
+                X86_64::set_boot_state(
+                    &machine,
+                    &X86_64BootState {
+                        rip: 0x1900,
+                        rsi: 0x9999,
+                        long_mode: Some(long_mode),
+                    },
+                ),
+                Err(PlatformError::InvalidArgument)
+            );
+            assert_eq!(
+                machine.vcpus[0].run().expect("run"),
+                VmExit::Pio {
+                    port: 0x80,
+                    size: 1,
+                    write: true,
+                    data: [0x64, 0, 0, 0],
+                }
+            );
+            let mut buf8 = [0u8; 8];
+            ram.read(0x0800, &mut buf8).expect("read rsi");
+            assert_eq!(u64::from_le_bytes(buf8), expected_rsi);
+
+            drop(machine);
+            drop(ram);
+            host.release_region(region.id).expect("release_region");
+        }
+    });
+}
+
+#[test]
+fn machine_x86_64_long_mode_fault_loop_ends_on_kick() {
+    let Some(kvm) = try_kvm() else {
+        return;
+    };
+    run_bounded(Duration::from_secs(10), move |note| {
+        note("build".into());
+        let (host, region, ram, machine) = build_single_vcpu_with_ram(&kvm, 8 * PAGE);
+        let long_mode = write_long_mode_tables(&ram);
+        let unmapped_pdpt_entry: u64 = 0x4000_0000 | 0x3;
+        ram.write(LONG_MODE_PML4_GPA, &unmapped_pdpt_entry.to_le_bytes())
+            .expect("write unmapped pml4[0]");
+        ram.write(0x1000, &[0xf4]).expect("write hlt"); // hlt
+
+        X86_64::set_boot_state(
+            &machine,
+            &X86_64BootState {
+                rip: 0x1000,
+                rsi: 0,
+                long_mode: Some(long_mode),
+            },
+        )
+        .expect("set_boot_state");
+
+        let kicker = machine.vcpus[0].kicker();
+        let kick_delay = Duration::from_millis(20);
+        let exit = std::thread::scope(|s| {
+            note("spawn faulting vcpu".into());
+            let runner = s.spawn(|| machine.vcpus[0].run());
+            let _kick_guard = KickOnDrop(kicker.clone());
+
+            let start_deadline = Instant::now() + Duration::from_secs(5);
+            while !machine.vcpus[0].is_running()
+                && !runner.is_finished()
+                && Instant::now() < start_deadline
+            {
+                std::thread::yield_now();
+            }
+            assert!(
+                machine.vcpus[0].is_running(),
+                "faulting vcpu exited before kick"
+            );
+
+            std::thread::sleep(kick_delay);
+            assert!(
+                machine.vcpus[0].is_running(),
+                "faulting vcpu exited before kick"
+            );
+
+            note("kick faulting vcpu".into());
+            kicker.kick();
+            runner.join().expect("vcpu thread panicked").expect("run")
+        });
+        assert_eq!(exit, VmExit::Interrupted);
 
         drop(machine);
         drop(ram);
