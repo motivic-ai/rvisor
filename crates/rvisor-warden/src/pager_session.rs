@@ -548,19 +548,21 @@ impl WardenPagerBlobStore {
 
     /// Forward an opaque `RVVM` volume RPC frame through the pager daemon's volume relay.
     ///
-    /// Acquires only `self.client` (preserving `client -> state` lock order). Never resends
-    /// a `VolumeRelay` frame on transport error: reconnects the pager session for subsequent
-    /// blob reads and returns [`PagerError::Closed`] so `VolumeSession` reopens and replays
-    /// with its original `seq`.
+    /// Acquires only `self.client` (preserving `client -> state` lock order) and returns
+    /// `(reply, reconnect_gen)` where `reconnect_gen` is the reconnect count observed under
+    /// `self.client` when the frame was sent. Never resends a `VolumeRelay` frame on transport
+    /// error: reconnects the pager session for subsequent blob reads and returns
+    /// [`PagerError::Closed`] so `VolumeSession` reopens and replays with its original `seq`.
     pub fn volume_relay_call(
         &self,
         volume_id: u64,
         seq: u64,
         payload: &[u8],
-    ) -> Result<Vec<u8>, PagerError> {
+    ) -> Result<(Vec<u8>, u64), PagerError> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let reconnect_gen = self.reconnects.load(Ordering::Acquire);
         match client.volume_relay_call(volume_id, seq, payload) {
-            Ok(reply) => Ok(reply),
+            Ok(reply) => Ok((reply, reconnect_gen)),
             Err(err) if is_transport_error(&err) => {
                 // Never resend a VolumeRelay frame: OpenSession/PollRecalls are not idempotent.
                 if self.reconnect.max_reconnect_attempts > 0 {
@@ -1133,6 +1135,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn volume_relay_call_reconnects_without_resending_on_transport_error() {
+        use std::path::PathBuf;
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
 
@@ -1161,12 +1164,20 @@ mod tests {
             }
         }
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "rvisor-warden-ps-relay-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        let _dir_guard = TempDirGuard(dir.clone());
         let blob_dir = dir.join("blobs");
         let cache_dir = dir.join("cache");
         let sock = dir.join("pager.sock");
@@ -1204,8 +1215,9 @@ mod tests {
         )
         .unwrap();
 
-        let ok1 = store.volume_relay_call(vol_id, 1, b"first").unwrap();
+        let (ok1, gen1) = store.volume_relay_call(vol_id, 1, b"first").unwrap();
         assert_eq!(ok1, b"first");
+        assert_eq!(gen1, 0);
         assert_eq!(calls1.load(Ordering::SeqCst), 1);
         assert_eq!(store.reconnect_count(), 0);
 
@@ -1246,12 +1258,12 @@ mod tests {
         );
 
         // Subsequent call uses the reconnected session cleanly.
-        let ok2 = store.volume_relay_call(vol_id, 3, b"reopen").unwrap();
+        let (ok2, gen2) = store.volume_relay_call(vol_id, 3, b"reopen").unwrap();
         assert_eq!(ok2, b"reopen");
+        assert_eq!(gen2, 1);
         assert_eq!(calls2.load(Ordering::SeqCst), 1);
 
         drop(store);
         daemon2.shutdown();
-        let _ = fs::remove_dir_all(&dir);
     }
 }

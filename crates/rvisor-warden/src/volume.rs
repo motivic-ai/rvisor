@@ -8,7 +8,6 @@
 //! [`PagerVolumeBridge`] once `rvisor-worker-pager` exports a public bridge).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -20,9 +19,9 @@ use rvisor_kernel_fs::{MountFlags, S_IFDIR, S_IFLNK, S_IFMT, Vfs};
 use rvisor_kernel_table::{Handle, RegisteredThread};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_warden_volume::{
-    BlobReader, BlobUploader, MountConfig, RelayVolumeTransport, SharedVolumeMount,
+    BlobReader, BlobUploader, MountConfig, RelayVolumeTransport, SessionId, SharedVolumeMount,
     VolumeClientError, VolumeFs, VolumeFsConfig, VolumeFsHandle, VolumeFsRegistry, VolumeMessage,
-    VolumeRequest, VolumeRequestEnvelope,
+    VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
 };
 use rvisor_worker_pager::PagerError;
 
@@ -228,7 +227,7 @@ trait VolumeRelayClient: Send + Sync {
         volume_id: u64,
         seq: u64,
         payload: &[u8],
-    ) -> Result<Vec<u8>, PagerError>;
+    ) -> Result<(Vec<u8>, u64), PagerError>;
 
     fn reconnect_count(&self) -> u64;
 }
@@ -239,7 +238,7 @@ impl VolumeRelayClient for Arc<WardenPagerBlobStore> {
         volume_id: u64,
         seq: u64,
         payload: &[u8],
-    ) -> Result<Vec<u8>, PagerError> {
+    ) -> Result<(Vec<u8>, u64), PagerError> {
         WardenPagerBlobStore::volume_relay_call(self, volume_id, seq, payload)
     }
 
@@ -248,58 +247,105 @@ impl VolumeRelayClient for Arc<WardenPagerBlobStore> {
     }
 }
 
-/// Requests that `SocketVolumeRelayBackend` authorizes without checking session ownership;
-/// succeeding on them after a pager restart does not mean the volume session was reopened.
-fn is_sessionless_volume_request(frame: &[u8]) -> bool {
-    matches!(
-        VolumeMessage::decode_frame(frame),
+enum OutboundVolumeFrame {
+    OpenSession,
+    SessionOp(SessionId),
+    Other,
+}
+
+fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
+    match VolumeMessage::decode_frame(frame) {
         Ok((
             _,
             VolumeMessage::Request(VolumeRequestEnvelope {
-                request: VolumeRequest::PollRecalls { .. } | VolumeRequest::AnnouncePause { .. },
+                session_id,
+                request,
                 ..
-            })
-        ))
-    )
+            }),
+        )) => match request {
+            VolumeRequest::OpenSession { .. } => OutboundVolumeFrame::OpenSession,
+            VolumeRequest::PollRecalls { .. } | VolumeRequest::AnnouncePause { .. } => {
+                OutboundVolumeFrame::Other
+            }
+            VolumeRequest::Lookup { .. }
+            | VolumeRequest::Readdir { .. }
+            | VolumeRequest::Getattr { .. }
+            | VolumeRequest::Setattr { .. }
+            | VolumeRequest::Create { .. }
+            | VolumeRequest::Mkdir { .. }
+            | VolumeRequest::Unlink { .. }
+            | VolumeRequest::Rename { .. }
+            | VolumeRequest::Truncate { .. }
+            | VolumeRequest::AcquireLease { .. }
+            | VolumeRequest::ReleaseLease { .. }
+            | VolumeRequest::Publish { .. }
+            | VolumeRequest::Lock { .. }
+            | VolumeRequest::HandoverLocks { .. }
+            | VolumeRequest::AcquireDirLease { .. }
+            | VolumeRequest::ReleaseDirLease { .. }
+            | VolumeRequest::PublishDirBatch { .. }
+            | VolumeRequest::ReportRecallProgress { .. }
+            | VolumeRequest::CheckWritableSharedMmap { .. } => {
+                OutboundVolumeFrame::SessionOp(session_id)
+            }
+        },
+        _ => OutboundVolumeFrame::Other,
+    }
 }
 
-/// Tracks pager reconnects so an `Unauthorized` answer from a restarted pager (which dropped
-/// in-memory `session_id` bindings) triggers one `VolumeSession` reopen instead of wedging on `EACCES`.
+fn decode_session_opened(reply: &[u8]) -> Option<SessionId> {
+    match VolumeMessage::decode_frame(reply) {
+        Ok((_, VolumeMessage::Response(Ok(VolumeResponse::SessionOpened { session_id, .. })))) => {
+            Some(session_id)
+        }
+        _ => None,
+    }
+}
+
+/// Tracks the last confirmed `(reconnect_gen, session_id)` so stale `SessionOp` frames
+/// rejected with `Unauthorized` after a pager restart trigger `VolumeSession` reopen.
 struct ReconnectAwareRelay<C> {
     client: C,
-    last_ok_reconnects: AtomicU64,
+    confirmed: Mutex<Option<(u64, SessionId)>>,
 }
 
 impl<C: VolumeRelayClient> ReconnectAwareRelay<C> {
     fn new(client: C) -> Self {
-        let initial = client.reconnect_count();
         Self {
             client,
-            last_ok_reconnects: AtomicU64::new(initial),
+            confirmed: Mutex::new(None),
         }
     }
 
     fn call(&self, volume_id: u64, seq: u64, frame: &[u8]) -> Result<Vec<u8>, VolumeClientError> {
-        let reconnects_before = self.client.reconnect_count();
         match self.client.volume_relay_call(volume_id, seq, frame) {
-            Ok(reply) => {
-                if reconnects_before != self.last_ok_reconnects.load(Ordering::Acquire)
-                    && !is_sessionless_volume_request(frame)
+            Ok((reply, sent_gen)) => {
+                if matches!(
+                    classify_outbound_frame(frame),
+                    OutboundVolumeFrame::OpenSession
+                ) && let Some(session_id) = decode_session_opened(&reply)
                 {
-                    self.last_ok_reconnects
-                        .store(reconnects_before, Ordering::Release);
+                    let mut confirmed = self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+                    if confirmed.is_none_or(|(prev_gen, _)| sent_gen >= prev_gen) {
+                        *confirmed = Some((sent_gen, session_id));
+                    }
                 }
                 Ok(reply)
             }
-            Err(PagerError::Unauthorized(msg)) => {
-                let current = self.client.reconnect_count();
-                let prev = self.last_ok_reconnects.swap(current, Ordering::AcqRel);
-                if current != prev {
-                    Err(VolumeClientError::Disconnected(msg))
-                } else {
+            Err(PagerError::Unauthorized(msg)) => match classify_outbound_frame(frame) {
+                OutboundVolumeFrame::SessionOp(session_id) => {
+                    let current_gen = self.client.reconnect_count();
+                    let confirmed = *self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+                    if confirmed == Some((current_gen, session_id)) {
+                        Err(VolumeClientError::PermissionDenied(msg))
+                    } else {
+                        Err(VolumeClientError::Disconnected(msg))
+                    }
+                }
+                OutboundVolumeFrame::OpenSession | OutboundVolumeFrame::Other => {
                     Err(VolumeClientError::PermissionDenied(msg))
                 }
-            }
+            },
             Err(other) => Err(map_relay_error(other)),
         }
     }
@@ -549,12 +595,13 @@ fn recall_loop(mounts: Vec<Arc<VolumeFs>>, stop: Arc<(Mutex<bool>, Condvar)>) {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use rvisor_kernel_fs::{FdTable, OpenFlags, TmpFs, TmpFsConfig};
     use rvisor_kernel_table::QuiescenceDomain;
     use rvisor_kernel_task::TaskTables;
-    use rvisor_warden_volume::VOLUME_PROTO_VERSION;
+    use rvisor_protocol::LeaderTerm;
+    use rvisor_warden_volume::{VOLUME_PROTO_VERSION, WireVolumeError, wire_code};
 
     fn make_test_vfs(
         q: &Arc<QuiescenceDomain>,
@@ -578,18 +625,38 @@ mod tests {
         (vfs, fs_ctx)
     }
 
+    struct FakeRelayStep {
+        bump_before: bool,
+        bump_after: bool,
+        result: Result<Vec<u8>, PagerError>,
+    }
+
+    impl FakeRelayStep {
+        fn reply(result: Result<Vec<u8>, PagerError>) -> Self {
+            Self {
+                bump_before: false,
+                bump_after: false,
+                result,
+            }
+        }
+    }
+
     struct FakeRelayClient {
         reconnects: AtomicU64,
         calls: AtomicUsize,
-        responses: Mutex<VecDeque<Result<Vec<u8>, PagerError>>>,
+        responses: Mutex<VecDeque<FakeRelayStep>>,
     }
 
     impl FakeRelayClient {
         fn new(responses: Vec<Result<Vec<u8>, PagerError>>) -> Arc<Self> {
+            Self::with_steps(responses.into_iter().map(FakeRelayStep::reply).collect())
+        }
+
+        fn with_steps(steps: Vec<FakeRelayStep>) -> Arc<Self> {
             Arc::new(Self {
                 reconnects: AtomicU64::new(0),
                 calls: AtomicUsize::new(0),
-                responses: Mutex::new(responses.into()),
+                responses: Mutex::new(steps.into()),
             })
         }
 
@@ -608,13 +675,22 @@ mod tests {
             _volume_id: u64,
             _seq: u64,
             _payload: &[u8],
-        ) -> Result<Vec<u8>, PagerError> {
+        ) -> Result<(Vec<u8>, u64), PagerError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.responses
+            let step = self
+                .responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("unexpected extra relay call")
+                .expect("unexpected extra relay call");
+            if step.bump_before {
+                self.bump_reconnect();
+            }
+            let sent_gen = self.reconnect_count();
+            if step.bump_after {
+                self.bump_reconnect();
+            }
+            step.result.map(|reply| (reply, sent_gen))
         }
 
         fn reconnect_count(&self) -> u64 {
@@ -622,82 +698,339 @@ mod tests {
         }
     }
 
-    fn encode_request_frame(req: VolumeRequest) -> Vec<u8> {
+    fn encode_request_frame(session_id: SessionId, seq: u64, req: VolumeRequest) -> Vec<u8> {
         VolumeMessage::Request(VolumeRequestEnvelope {
-            session_id: 7,
-            seq: 1,
+            session_id,
+            seq,
             request: req,
         })
         .encode_frame_version(VOLUME_PROTO_VERSION, 1)
         .unwrap()
     }
 
+    fn encode_open_session_frame() -> Vec<u8> {
+        encode_request_frame(
+            0,
+            0,
+            VolumeRequest::OpenSession {
+                volume_id: 1,
+                job_id: JobId::new(1, 1),
+                placement_epoch: PlacementEpoch(1),
+                held_leases: Vec::new(),
+            },
+        )
+    }
+
+    fn encode_session_op_frame(session_id: SessionId, seq: u64) -> Vec<u8> {
+        encode_request_frame(session_id, seq, VolumeRequest::Getattr { inode: 1 })
+    }
+
+    fn encode_session_opened_reply(session_id: SessionId) -> Vec<u8> {
+        VolumeMessage::Response(Ok(VolumeResponse::SessionOpened {
+            session_id,
+            leader_term: LeaderTerm(1),
+            revoked_leases: Vec::new(),
+        }))
+        .encode_frame_version(VOLUME_PROTO_VERSION, 1)
+        .unwrap()
+    }
+
+    fn encode_unit_reply() -> Vec<u8> {
+        VolumeMessage::Response(Ok(VolumeResponse::Unit))
+            .encode_frame_version(VOLUME_PROTO_VERSION, 1)
+            .unwrap()
+    }
+
+    fn encode_error_reply(code: u16, msg: &str) -> Vec<u8> {
+        VolumeMessage::Response(Err(WireVolumeError {
+            code,
+            message: msg.into(),
+        }))
+        .encode_frame_version(VOLUME_PROTO_VERSION, 1)
+        .unwrap()
+    }
+
     #[test]
-    fn reconnect_aware_relay_handles_transport_and_unauthorized_correctly() {
+    fn reconnect_aware_relay_concurrent_stale_callers_both_get_disconnected() {
+        let open_frame = encode_open_session_frame();
+        let s1_op = encode_session_op_frame(11, 1);
+        let s2_op = encode_session_op_frame(22, 2);
+        let s3_op = encode_session_op_frame(33, 3);
+
+        // Scenario 1a: both stale callers hit Unauthorized before OpenSession succeeds.
         let fake = FakeRelayClient::new(vec![
+            Ok(encode_session_opened_reply(11)),
             Err(PagerError::Closed),
-            Err(PagerError::Unauthorized("denied initially".into())),
-            Err(PagerError::Unauthorized(
-                "stale session after blob reconnect".into(),
-            )),
-            Err(PagerError::Unauthorized(
-                "genuinely denied on reopen".into(),
-            )),
-            Ok(b"poll-ok".to_vec()),
-            Err(PagerError::Unauthorized("stale session after poll".into())),
-            Ok(b"open-ok".to_vec()),
-            Err(PagerError::Unauthorized("denied after reopen".into())),
+            Err(PagerError::Unauthorized("caller 1 stale S1".into())),
+            Err(PagerError::Unauthorized("caller 2 stale S1".into())),
+            Ok(encode_session_opened_reply(22)),
+            Err(PagerError::Unauthorized("denied on confirmed S2".into())),
+            // Scenario 1b: caller 1 triggers reopen to S3 first, then caller 2 sends stale S2.
+            Err(PagerError::Unauthorized("caller 1 stale S2".into())),
+            Ok(encode_session_opened_reply(33)),
+            Err(PagerError::Unauthorized("caller 2 stale S2".into())),
+            Err(PagerError::Unauthorized("denied on confirmed S3".into())),
         ]);
         let relay = ReconnectAwareRelay::new(Arc::clone(&fake));
 
-        // 1. Transport error is not resent and surfaces Disconnected.
-        let err = relay.call(1, 1, b"frame").unwrap_err();
-        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
-        assert_eq!(fake.calls(), 1);
+        assert!(relay.call(1, 0, &open_frame).is_ok());
 
-        // 2. Unauthorized without a counted reconnect stays PermissionDenied.
-        let err = relay.call(1, 2, b"frame").unwrap_err();
+        // Transport error is not resent and surfaces Disconnected.
+        let err = relay.call(1, 1, &s1_op).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+        assert_eq!(fake.calls(), 2);
+
+        // Reconnect 0 -> 1: both callers holding S1 get Disconnected before OpenSession runs.
+        fake.bump_reconnect();
+        let err1 = relay.call(1, 1, &s1_op).unwrap_err();
+        let err2 = relay.call(1, 1, &s1_op).unwrap_err();
+        assert!(
+            matches!(err1, VolumeClientError::Disconnected(_)),
+            "{err1:?}"
+        );
+        assert!(
+            matches!(err2, VolumeClientError::Disconnected(_)),
+            "{err2:?}"
+        );
+
+        // OpenSession confirms (1, 22); Unauthorized on (1, 22) is PermissionDenied.
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        let err = relay.call(1, 2, &s2_op).unwrap_err();
         assert!(
             matches!(err, VolumeClientError::PermissionDenied(_)),
             "{err:?}"
         );
-        assert_eq!(fake.calls(), 2);
 
-        // 3. Unauthorized after a counted reconnect is Disconnected once, then PermissionDenied.
+        // Reconnect 1 -> 2: caller 1 reopens (2, 33) before caller 2 sends stale S2.
         fake.bump_reconnect();
-        let err = relay.call(1, 3, b"frame").unwrap_err();
+        let err1 = relay.call(1, 2, &s2_op).unwrap_err();
+        assert!(
+            matches!(err1, VolumeClientError::Disconnected(_)),
+            "{err1:?}"
+        );
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        let err2 = relay.call(1, 2, &s2_op).unwrap_err();
+        assert!(
+            matches!(err2, VolumeClientError::Disconnected(_)),
+            "{err2:?}"
+        );
+        let err_confirmed = relay.call(1, 3, &s3_op).unwrap_err();
+        assert!(
+            matches!(err_confirmed, VolumeClientError::PermissionDenied(_)),
+            "{err_confirmed:?}"
+        );
+        assert_eq!(fake.calls(), 10);
+    }
+
+    #[test]
+    fn reconnect_aware_relay_failed_open_session_keeps_stale_ops_disconnected() {
+        let open_frame = encode_open_session_frame();
+        let s1_op = encode_session_op_frame(11, 1);
+        let s2_op = encode_session_op_frame(22, 2);
+
+        let fake = FakeRelayClient::new(vec![
+            Ok(encode_session_opened_reply(11)),
+            Ok(encode_error_reply(wire_code::NOT_LEADER, "not leader")),
+            Err(PagerError::Unauthorized("still stale after error".into())),
+            Err(PagerError::Closed),
+            Err(PagerError::Unauthorized(
+                "still stale after transport error".into(),
+            )),
+            Ok(encode_session_opened_reply(22)),
+            Err(PagerError::Unauthorized("denied on new session".into())),
+        ]);
+        let relay = ReconnectAwareRelay::new(Arc::clone(&fake));
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        fake.bump_reconnect();
+
+        // Error response to OpenSession does not confirm the new generation.
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        let err = relay.call(1, 1, &s1_op).unwrap_err();
         assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
-        let err = relay.call(1, 4, b"frame").unwrap_err();
+
+        // Transport error on OpenSession does not confirm the new generation.
+        let err = relay.call(1, 0, &open_frame).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+        let err = relay.call(1, 1, &s1_op).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+
+        // Later successful OpenSession confirms S2; Unauthorized on S2 is PermissionDenied.
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        let err = relay.call(1, 2, &s2_op).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::PermissionDenied(_)),
+            "{err:?}"
+        );
+        assert_eq!(fake.calls(), 7);
+    }
+
+    #[test]
+    fn reconnect_aware_relay_unauthorized_on_open_and_sessionless_is_permission_denied() {
+        let open_frame = encode_open_session_frame();
+        let hello_frame = VolumeMessage::Hello {
+            min_version: VOLUME_PROTO_VERSION,
+            max_version: VOLUME_PROTO_VERSION,
+        }
+        .encode_frame_version(VOLUME_PROTO_VERSION, 1)
+        .unwrap();
+        let poll_frame = encode_request_frame(
+            11,
+            1,
+            VolumeRequest::PollRecalls {
+                volume_id: 1,
+                job_id: JobId::new(1, 1),
+            },
+        );
+        let pause_frame = encode_request_frame(
+            11,
+            2,
+            VolumeRequest::AnnouncePause {
+                job_id: JobId::new(1, 1),
+                until_unix_ms: 1000,
+            },
+        );
+
+        let fake = FakeRelayClient::new(vec![
+            Err(PagerError::Unauthorized("open denied gen 0".into())),
+            Err(PagerError::Unauthorized("open denied gen 1".into())),
+            Ok(encode_session_opened_reply(11)),
+            Err(PagerError::Unauthorized("open denied gen 2".into())),
+            Err(PagerError::Unauthorized("hello denied".into())),
+            Err(PagerError::Unauthorized("poll denied".into())),
+            Err(PagerError::Unauthorized("pause denied".into())),
+        ]);
+        let relay = ReconnectAwareRelay::new(Arc::clone(&fake));
+
+        let err = relay.call(1, 0, &open_frame).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::PermissionDenied(_)),
+            "{err:?}"
+        );
+
+        fake.bump_reconnect();
+        let err = relay.call(1, 0, &open_frame).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::PermissionDenied(_)),
+            "{err:?}"
+        );
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        fake.bump_reconnect();
+        for (seq, frame) in [
+            (0, &open_frame),
+            (0, &hello_frame),
+            (1, &poll_frame),
+            (2, &pause_frame),
+        ] {
+            let err = relay.call(1, seq, frame).unwrap_err();
+            assert!(
+                matches!(err, VolumeClientError::PermissionDenied(_)),
+                "{err:?}"
+            );
+        }
+        assert_eq!(fake.calls(), 7);
+    }
+
+    #[test]
+    fn reconnect_aware_relay_non_open_replies_never_update_confirmed_session() {
+        let open_frame = encode_open_session_frame();
+        let s1_op = encode_session_op_frame(11, 1);
+        let poll_frame = encode_request_frame(
+            11,
+            2,
+            VolumeRequest::PollRecalls {
+                volume_id: 1,
+                job_id: JobId::new(1, 1),
+            },
+        );
+        let pause_frame = encode_request_frame(
+            11,
+            3,
+            VolumeRequest::AnnouncePause {
+                job_id: JobId::new(1, 1),
+                until_unix_ms: 1000,
+            },
+        );
+        let recalls_reply = VolumeMessage::Response(Ok(VolumeResponse::Recalls {
+            notices: Vec::new(),
+        }))
+        .encode_frame_version(VOLUME_PROTO_VERSION, 1)
+        .unwrap();
+
+        let fake = FakeRelayClient::new(vec![
+            Ok(encode_session_opened_reply(11)),
+            Ok(recalls_reply),
+            Ok(encode_unit_reply()),
+            Ok(encode_session_opened_reply(11)),
+            Ok(encode_unit_reply()),
+            Err(PagerError::Unauthorized(
+                "stale after non-open replies".into(),
+            )),
+        ]);
+        let relay = ReconnectAwareRelay::new(Arc::clone(&fake));
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        fake.bump_reconnect();
+
+        assert!(relay.call(1, 2, &poll_frame).is_ok());
+        assert!(relay.call(1, 1, &s1_op).is_ok());
+        assert!(relay.call(1, 1, &s1_op).is_ok());
+        assert!(relay.call(1, 3, &pause_frame).is_ok());
+
+        let err = relay.call(1, 1, &s1_op).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+        assert_eq!(fake.calls(), 6);
+    }
+
+    #[test]
+    fn reconnect_aware_relay_blob_reconnect_during_open_session_keeps_send_generation() {
+        let open_frame = encode_open_session_frame();
+        let s1_op = encode_session_op_frame(11, 1);
+        let s2_op = encode_session_op_frame(22, 2);
+
+        // Interleaving pinned:
+        // 1) OpenSession runs on gen 0 (sent_gen = 0) and returns SessionOpened(11), while a
+        //    concurrent blob-read reconnect bumps reconnect_count 0 -> 1 before confirmed is stored.
+        //    Confirmed must record (0, 11), so S1 hitting Unauthorized on gen 1 is Disconnected.
+        // 2) Next OpenSession waits behind a blob-read reconnect (1 -> 2) before acquiring the
+        //    client lock, so it runs on sent_gen = 2 and confirms (2, 22); Unauthorized on S2 at
+        //    gen 2 is then PermissionDenied.
+        let fake = FakeRelayClient::with_steps(vec![
+            FakeRelayStep {
+                bump_before: false,
+                bump_after: true,
+                result: Ok(encode_session_opened_reply(11)),
+            },
+            FakeRelayStep::reply(Err(PagerError::Unauthorized(
+                "S1 lost on gen 1 after blob reconnect".into(),
+            ))),
+            FakeRelayStep {
+                bump_before: true,
+                bump_after: false,
+                result: Ok(encode_session_opened_reply(22)),
+            },
+            FakeRelayStep::reply(Err(PagerError::Unauthorized(
+                "genuinely denied on confirmed (2, 22)".into(),
+            ))),
+        ]);
+        let relay = ReconnectAwareRelay::new(Arc::clone(&fake));
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        assert_eq!(fake.reconnect_count(), 1);
+
+        let err = relay.call(1, 1, &s1_op).unwrap_err();
+        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
+
+        assert!(relay.call(1, 0, &open_frame).is_ok());
+        assert_eq!(fake.reconnect_count(), 2);
+
+        let err = relay.call(1, 2, &s2_op).unwrap_err();
         assert!(
             matches!(err, VolumeClientError::PermissionDenied(_)),
             "{err:?}"
         );
         assert_eq!(fake.calls(), 4);
-
-        // 4. PollRecalls succeeding after a reconnect must not clear the pending reconnect for SessionOp.
-        fake.bump_reconnect();
-        let poll_frame = encode_request_frame(VolumeRequest::PollRecalls {
-            volume_id: 1,
-            job_id: JobId::new(1, 1),
-        });
-        assert_eq!(relay.call(1, 5, &poll_frame).unwrap(), b"poll-ok");
-        let err = relay.call(1, 6, b"session-op").unwrap_err();
-        assert!(matches!(err, VolumeClientError::Disconnected(_)), "{err:?}");
-
-        // 5. Successful OpenSession / SessionOp advances the remembered counter, so later Unauthorized is PermissionDenied.
-        let open_frame = encode_request_frame(VolumeRequest::OpenSession {
-            volume_id: 1,
-            job_id: JobId::new(1, 1),
-            placement_epoch: PlacementEpoch(1),
-            held_leases: Vec::new(),
-        });
-        assert_eq!(relay.call(1, 0, &open_frame).unwrap(), b"open-ok");
-        let err = relay.call(1, 7, b"session-op").unwrap_err();
-        assert!(
-            matches!(err, VolumeClientError::PermissionDenied(_)),
-            "{err:?}"
-        );
-        assert_eq!(fake.calls(), 8);
     }
 
     #[test]
@@ -776,8 +1109,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn mount_all_rejects_overlapping_paths() {
+        use std::path::PathBuf;
+
         use rvisor_blob::LocalDirStore;
         use rvisor_worker_pager::{PagerConfig, PagerDaemon, SandboxRegistration};
+
+        struct TestDaemonGuard {
+            daemon: Option<PagerDaemon>,
+            dir: PathBuf,
+        }
+
+        impl Drop for TestDaemonGuard {
+            fn drop(&mut self) {
+                if let Some(daemon) = self.daemon.take() {
+                    daemon.shutdown();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -785,6 +1134,10 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        let mut guard = TestDaemonGuard {
+            daemon: None,
+            dir: dir.clone(),
+        };
         let blob_dir = dir.join("blobs");
         let cache_dir = dir.join("cache");
         let sock = dir.join("pager.sock");
@@ -796,6 +1149,7 @@ mod tests {
             .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
             .unwrap();
         daemon.bind_unix(&sock).unwrap();
+        guard.daemon = Some(daemon);
 
         let pager = Arc::new(
             WardenPagerBlobStore::connect_unix(
@@ -838,7 +1192,6 @@ mod tests {
 
         vfs.unpin_fs_context(&thread, fs_ctx);
         drop(pager);
-        daemon.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(guard);
     }
 }
