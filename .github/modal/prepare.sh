@@ -18,7 +18,7 @@ apt-get -o Acquire::Retries=3 update
 apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   build-essential ca-certificates curl file git clang lld cmake pkg-config libssl-dev \
   libicu74 libkrb5-3 musl-tools python3 sudo jq unzip zip zstd xz-utils rsync strace \
-  iproute2 iputils-ping openssl procps time
+  iproute2 iputils-ping openssl procps time tini
 rm -rf /var/lib/apt/lists/*
 useradd --create-home --shell /bin/bash runner
 echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
