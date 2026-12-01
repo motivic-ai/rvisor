@@ -42,7 +42,7 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 4;
+pub const SWITCH_UPGRADE_VERSION: u16 = 5;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -611,6 +611,7 @@ fn write_location_entries(
         write_socket_addr(out, entry.worker_addr);
         out.extend_from_slice(&entry.region_id.to_le_bytes());
         out.extend_from_slice(&entry.epoch.0.to_le_bytes());
+        out.extend_from_slice(&entry.tenant_id.to_le_bytes());
         out.extend_from_slice(&entry.network_id.to_le_bytes());
         write_mesh_set(out, entry.mesh_ids);
         out.extend_from_slice(&remaining_ttl_ms.to_le_bytes());
@@ -634,6 +635,7 @@ fn read_location_entries(
         let worker_addr = r.read_socket_addr()?;
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
+        let tenant_id: TenantId = r.read_u64()?;
         let network_id = r.read_u64()?;
         if (network_id & MESH_ID_BIT) != 0 {
             return Err(SwitchUpgradeError::InvalidWire(
@@ -649,6 +651,7 @@ fn read_location_entries(
                 worker_addr,
                 region_id,
                 epoch,
+                tenant_id,
                 network_id,
                 mesh_ids,
             },
@@ -1420,9 +1423,9 @@ mod tests {
         assert_eq!(read_mesh_set(&mut r_empty).unwrap(), MeshSet::EMPTY);
         r_empty.finish().unwrap();
 
-        // Count above bound (9) rejected.
-        let mut too_many = vec![9u8];
-        for i in 0..9u64 {
+        // Count above bound (5) rejected.
+        let mut too_many = vec![5u8];
+        for i in 0..5u64 {
             too_many.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
         }
         let mut r_many = WireReader::new(&too_many);
@@ -1491,6 +1494,22 @@ mod tests {
     }
 
     #[test]
+    fn open_envelope_rejects_version_4() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&4u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(4)));
+    }
+
+    #[test]
     fn decode_prepare_body_validates_tunnel_socket_flag() {
         let key = [0x44; 32];
         for (flag, expected) in [(0u8, false), (1u8, true)] {
@@ -1526,6 +1545,7 @@ mod tests {
             worker_addr: "127.0.0.1:45000".parse().unwrap(),
             region_id: 2,
             epoch: PlacementEpoch(4),
+            tenant_id: 42,
             network_id: 55,
             mesh_ids: meshes,
         };
