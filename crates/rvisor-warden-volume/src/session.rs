@@ -48,6 +48,15 @@ pub struct SessionInfo {
     pub leader_term: LeaderTerm,
 }
 
+/// Outcome of replaying an unacknowledged lease acquire during [`VolumeSession::reconnect`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReplayedAcquireOutcome {
+    GrantedFile(InodeId),
+    GrantedDir(InodeId),
+    PossibleOrphanFile(InodeId),
+    PossibleOrphanDir(InodeId),
+}
+
 /// Outcome of an explicit [`VolumeSession::reconnect`] call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReconnectOutcome {
@@ -459,6 +468,14 @@ impl<T: VolumeTransport> VolumeSession<T> {
         &self,
         new_epoch: PlacementEpoch,
     ) -> Result<ReconnectOutcome, VolumeClientError> {
+        self.reconnect_with_acquire_outcomes(new_epoch)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn reconnect_with_acquire_outcomes(
+        &self,
+        new_epoch: PlacementEpoch,
+    ) -> Result<(ReconnectOutcome, Vec<ReplayedAcquireOutcome>), VolumeClientError> {
         let held_leases = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if new_epoch < st.placement_epoch {
@@ -509,6 +526,7 @@ impl<T: VolumeTransport> VolumeSession<T> {
 
         // Replay unacknowledged calls in ascending sequence order with their exact original `seq`.
         let mut replayed = Vec::with_capacity(pending_to_replay.len());
+        let mut acquire_outcomes = Vec::new();
         for (seq, req) in pending_to_replay {
             let replay_res = self.transport.send_request(VolumeRequestEnvelope {
                 session_id: new_session_id,
@@ -538,6 +556,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
                                     },
                                 );
                             }
+                            acquire_outcomes.push(ReplayedAcquireOutcome::GrantedFile(*inode));
+                        }
+                        (
+                            VolumeRequest::AcquireLease { .. },
+                            VolumeResponse::LeasePendingRecall { .. },
+                        ) => {}
+                        (VolumeRequest::AcquireLease { inode, .. }, _) => {
+                            acquire_outcomes
+                                .push(ReplayedAcquireOutcome::PossibleOrphanFile(*inode));
                         }
                         (
                             VolumeRequest::AcquireDirLease { dir_inode, .. },
@@ -557,6 +584,15 @@ impl<T: VolumeTransport> VolumeSession<T> {
                                     },
                                 );
                             }
+                            acquire_outcomes.push(ReplayedAcquireOutcome::GrantedDir(*dir_inode));
+                        }
+                        (
+                            VolumeRequest::AcquireDirLease { .. },
+                            VolumeResponse::DirLeasePendingRecall { .. },
+                        ) => {}
+                        (VolumeRequest::AcquireDirLease { dir_inode, .. }, _) => {
+                            acquire_outcomes
+                                .push(ReplayedAcquireOutcome::PossibleOrphanDir(*dir_inode));
                         }
                         _ => {}
                     }
@@ -564,6 +600,19 @@ impl<T: VolumeTransport> VolumeSession<T> {
                 Err(err) if !err.is_transient_disconnect() => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_unacked.remove(&seq);
+                    if err.acquire_may_have_been_applied() {
+                        match &req {
+                            VolumeRequest::AcquireLease { inode, .. } => {
+                                acquire_outcomes
+                                    .push(ReplayedAcquireOutcome::PossibleOrphanFile(*inode));
+                            }
+                            VolumeRequest::AcquireDirLease { dir_inode, .. } => {
+                                acquire_outcomes
+                                    .push(ReplayedAcquireOutcome::PossibleOrphanDir(*dir_inode));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Err(_) => {
                     // Transient disconnect during replay: leave unacked for next reconnect.
@@ -572,13 +621,16 @@ impl<T: VolumeTransport> VolumeSession<T> {
             replayed.push((seq, replay_res));
         }
 
-        Ok(ReconnectOutcome {
-            session_id: new_session_id,
-            placement_epoch: new_epoch,
-            leader_term: new_leader_term,
-            revoked_leases,
-            replayed,
-        })
+        Ok((
+            ReconnectOutcome {
+                session_id: new_session_id,
+                placement_epoch: new_epoch,
+                leader_term: new_leader_term,
+                revoked_leases,
+                replayed,
+            },
+            acquire_outcomes,
+        ))
     }
 
     /// Announce a planned pause (e.g. snapshot or live migration freeze) so the volume
