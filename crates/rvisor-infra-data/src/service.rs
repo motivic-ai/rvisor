@@ -14,7 +14,8 @@ use rvisor_infra_log::raft::{NodeId, RaftNode, ReplicatedLog};
 use rvisor_protocol::{JobId, LeaderTerm};
 
 use crate::auth::{
-    Caller, authorize, authorize_reserved, can_read_reserved, is_reserved_namespace,
+    Caller, authorize, authorize_blob_roots, authorize_reserved, authorize_reserved_write,
+    can_read_reserved, is_reserved_namespace,
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, ObjectMeta, SessionTable,
@@ -1564,14 +1565,17 @@ impl DataService {
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
-        let entry = self.lookup_object_unchecked(object_id)?;
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        };
         if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
             if can_read_reserved(caller) {
                 return Err(unauth);
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
-        Ok(entry)
+        Ok(Arc::clone(entry))
     }
 
     fn lookup_object_kind(
@@ -1605,47 +1609,6 @@ impl DataService {
             )));
         }
         Ok(entry)
-    }
-
-    /// Returns `true` if `session_id` currently owns any ephemeral object or held lock in a
-    /// reserved (`rvisor.*`) namespace. Acquires `catalog` before `sessions` to match the global
-    /// lock order.
-    fn session_owns_reserved_object(&self, session_id: u64) -> bool {
-        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = sessions.get(session_id) else {
-            return false;
-        };
-        entry
-            .ephemeral_objects
-            .iter()
-            .chain(entry.held_locks.keys().map(|(oid, _)| oid))
-            .any(|oid| {
-                cat.by_id
-                    .get(oid)
-                    .is_some_and(|e| e.meta.reserved_namespace)
-            })
-    }
-
-    /// Returns `true` if any active session that `SessionOpenFenced(job_id, placement_epoch)`
-    /// would revoke currently owns an ephemeral object or held lock in a reserved namespace.
-    fn superseded_sessions_own_reserved_object(&self, job_id: JobId, placement_epoch: u64) -> bool {
-        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
-            .superseded_sessions(job_id, placement_epoch)
-            .into_iter()
-            .any(|entry| {
-                entry
-                    .ephemeral_objects
-                    .iter()
-                    .chain(entry.held_locks.keys().map(|(oid, _)| oid))
-                    .any(|oid| {
-                        cat.by_id
-                            .get(oid)
-                            .is_some_and(|e| e.meta.reserved_namespace)
-                    })
-            })
     }
 
     /// Register a cancellable stream guard scoped to `(conn_id, stream_id)`.
@@ -1778,6 +1741,12 @@ impl DataService {
                 Ok(e) => e,
                 Err(e) => return Ok(Err(e)),
             };
+        if !reader_id.is_empty()
+            && let Err(e) =
+                authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)
+        {
+            return Ok(Err(e));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(Ok(TryRingFetch::FallbackToWorker));
         }
@@ -1981,14 +1950,15 @@ impl DataService {
             Opcode::Hello => self.handle_hello(&req_payload, out),
             Opcode::Ping => self.handle_ping(&req_payload, out),
             Opcode::OpenSession => self.handle_open_session(&req_payload, out),
-            Opcode::SessionOpenFenced => self.handle_session_open_fenced(caller, &req_payload, out),
+            Opcode::SessionOpenFenced => self.handle_session_open_fenced(&req_payload, out),
             Opcode::HeartbeatSession => self.handle_heartbeat_session(&req_payload, out),
-            Opcode::CloseSession => self.handle_close_session(caller, &req_payload, out),
+            Opcode::CloseSession => self.handle_close_session(&req_payload, out),
             Opcode::CreateOrOpenObject => self.handle_create_or_open(caller, &req_payload, out),
             Opcode::DeleteObject => self.handle_delete_object(caller, &req_payload, out),
             Opcode::ListObjects => self.handle_list_objects(caller, &req_payload, out),
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
-            Opcode::BlobRoots => self.handle_blob_roots(&req_payload, out),
+            Opcode::BlobRoots => authorize_blob_roots(caller)
+                .and_then(|()| self.handle_blob_roots(&req_payload, out)),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -2954,7 +2924,6 @@ impl DataService {
 
     fn handle_session_open_fenced(
         &self,
-        caller: Caller,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -2974,9 +2943,6 @@ impl DataService {
             .fenced_session_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.superseded_sessions_own_reserved_object(job_id, placement_epoch) {
-            authorize_reserved(caller, true, Opcode::DeleteObject)?;
-        }
         let now_ms = self.clock.now_ms();
         let (sid, eff_ttl_ms, exp) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -3100,24 +3066,10 @@ impl DataService {
         Ok(())
     }
 
-    fn handle_close_session(
-        &self,
-        caller: Caller,
-        payload: &[u8],
-        out: &mut BinWriter,
-    ) -> Result<(), DataError> {
+    fn handle_close_session(&self, payload: &[u8], out: &mut BinWriter) -> Result<(), DataError> {
         let mut r = BinReader::new(payload);
         let session_id = r.read_u64()?;
         r.finish()?;
-        if self.session_owns_reserved_object(session_id)
-            && let Err(unauth) = authorize_reserved(caller, true, Opcode::DeleteObject)
-        {
-            if can_read_reserved(caller) {
-                return Err(unauth);
-            }
-            out.write_u32(0);
-            return Ok(());
-        }
         let reaped = self.close_session(session_id)?;
         out.write_u32(reaped);
         Ok(())
@@ -3214,6 +3166,11 @@ impl DataService {
         }
 
         let ephemeral = req.name.is_empty();
+        if ephemeral && is_reserved_namespace(&req.namespace) {
+            return Err(DataError::InvalidArgument(
+                "ephemeral objects are not permitted in reserved namespaces".into(),
+            ));
+        }
         if req.home_region.is_empty() {
             req.home_region = self.cfg.region_name.clone();
         }
@@ -3418,25 +3375,23 @@ impl DataService {
         let object_id = r.read_u64()?;
         r.finish()?;
 
-        let maybe_entry = {
+        let entry = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id.get(&object_id).cloned()
-        };
-
-        let Some(entry) = maybe_entry else {
-            out.write_u8(0);
-            return Ok(());
-        };
-
-        if let Err(unauth) =
-            authorize_reserved(caller, entry.meta.reserved_namespace, Opcode::DeleteObject)
-        {
-            if can_read_reserved(caller) {
-                return Err(unauth);
+            let Some(entry) = cat.by_id.get(&object_id) else {
+                out.write_u8(0);
+                return Ok(());
+            };
+            if let Err(unauth) =
+                authorize_reserved(caller, entry.meta.reserved_namespace, Opcode::DeleteObject)
+            {
+                if can_read_reserved(caller) {
+                    return Err(unauth);
+                }
+                out.write_u8(0);
+                return Ok(());
             }
-            out.write_u8(0);
-            return Ok(());
-        }
+            Arc::clone(entry)
+        };
 
         // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
         // BEFORE removing locally!
@@ -3773,6 +3728,9 @@ impl DataService {
 
         let entry =
             self.lookup_object_kind(caller, object_id, ObjectKind::Ring, Opcode::RingFetch)?;
+        if !reader_id.is_empty() {
+            authorize_reserved_write(caller, entry.meta.reserved_namespace, Opcode::RingFetch)?;
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::RingFetch, flags, payload)?;
             out.write_raw(&resp);
@@ -4998,6 +4956,12 @@ impl DataService {
         r.finish()?;
 
         let entry = self.lookup_lock_object(caller, object_id, Opcode::LockAcquire)?;
+        let holder_session_id = parse_session_holder_id(holder_id);
+        if entry.meta.reserved_namespace && holder_session_id.is_some() {
+            return Err(DataError::InvalidArgument(
+                "session-bound lock holders are not permitted in reserved namespaces".into(),
+            ));
+        }
         if entry.is_remote_global(&self.cfg.region_name) {
             let resp = self.forward_object_op(&entry, Opcode::LockAcquire, flags, payload)?;
             out.write_raw(&resp);
@@ -5026,7 +4990,6 @@ impl DataService {
         // holders) and `durable_gate` ONLY during session validation + preview + WAL commit +
         // commit_acquire + attach_lock, NEVER while parked waiting for contention to clear!
         // Lock order: `fenced_session_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
-        let holder_session_id = parse_session_holder_id(holder_id);
         let resp = loop {
             let _fenced_gate = holder_session_id.map(|_| {
                 self.fenced_session_gate
@@ -7536,5 +7499,172 @@ mod tests {
         drop(restored_srv);
         drop(cli);
         drop(server);
+    }
+
+    #[test]
+    fn try_ring_fetch_or_park_enforces_reserved_role_and_reader_id_rules() {
+        use crate::ring::RingWaiterHandle;
+        use rvisor_infra_svid::SvidRoleKind;
+
+        struct NoopWaiter;
+        impl RingWaiterHandle for NoopWaiter {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn complete(self: Box<Self>, _res: Result<Vec<u8>, DataError>) {}
+        }
+
+        let encode_fetch = |object_id: u64,
+                            reader_id: &str,
+                            from_seq: u64,
+                            max_items: u32,
+                            max_bytes: u32,
+                            wait_ms: u32| {
+            let mut w = BinWriter::with_capacity(64);
+            w.write_u64(object_id);
+            w.write_str(reader_id);
+            w.write_u64(from_seq);
+            w.write_u32(max_items);
+            w.write_u32(max_bytes);
+            w.write_u32(wait_ms);
+            w.into_vec()
+        };
+
+        let svc = DataService::in_memory();
+        let ring = svc
+            .create_or_open_internal(CreateOrOpenReq::named(
+                ObjectKind::Ring,
+                "rvisor.control",
+                "ctrl-ring",
+            ))
+            .expect("create reserved ring");
+
+        let mut out = BinWriter::with_capacity(256);
+
+        let call_must_not_park = |caller: Caller, payload: &[u8], out: &mut BinWriter| {
+            let mut parked = false;
+            let res = svc
+                .try_ring_fetch_or_park::<_, ()>(
+                    caller,
+                    0,
+                    payload,
+                    out,
+                    |reader_id, from_seq, start_seq, item_limit, byte_budget, deadline, spiller| {
+                        parked = true;
+                        Ok(AsyncRingWaiter {
+                            conn_id: 1,
+                            stream_id: 1,
+                            reader_id,
+                            from_seq,
+                            start_seq,
+                            item_limit,
+                            byte_budget,
+                            deadline,
+                            spiller,
+                            handle: Box::new(NoopWaiter),
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(!parked, "refused or ready call must not park a waiter");
+            res
+        };
+
+        let expect_refused = |res: Result<TryRingFetch, DataError>, ctx: &str| match res {
+            Err(e) => e,
+            Ok(_) => panic!("{ctx}: expected refusal, got Ok"),
+        };
+
+        // Empty ring with wait_ms = 5_000: refused callers must fail immediately without parking.
+        for reader_id in ["", "w-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 5_000);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+        let named_wait = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 5_000);
+        let err = expect_refused(
+            call_must_not_park(
+                Caller::Role(SvidRoleKind::Autoscaler),
+                &named_wait,
+                &mut out,
+            ),
+            "autoscaler named try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+        let msg = err.to_string();
+        assert!(msg.contains("autoscaler") && msg.contains("reserved"));
+
+        // Append two entries and let `api` advance `"api-cur"` to seq 1.
+        let mut append_req = BinWriter::with_capacity(32);
+        append_req.write_u64(ring.object_id);
+        append_req.write_u32(2);
+        append_req.write_bytes(b"e0");
+        append_req.write_bytes(b"e1");
+        let (res, _) = svc.dispatch_frame_for_caller(
+            1,
+            Caller::Role(SvidRoleKind::Api),
+            Opcode::RingAppend,
+            0,
+            1,
+            append_req.into_vec(),
+            &mut out,
+        );
+        res.expect("api append");
+
+        let api_fetch_one = encode_fetch(ring.object_id, "api-cur", u64::MAX, 1, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_one, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+
+        // Non-empty ring: worker still gets NotFound; autoscaler with reader_id gets Unauthorized;
+        // autoscaler with empty reader_id and explicit from_seq reads without moving api's cursor.
+        for reader_id in ["", "api-cur"] {
+            let payload = encode_fetch(ring.object_id, reader_id, 0, 10, 4096, 0);
+            let err = expect_refused(
+                call_must_not_park(Caller::Role(SvidRoleKind::Worker), &payload, &mut out),
+                "worker non-empty try_ring_fetch_or_park",
+            );
+            assert_eq!(err.status_code(), StatusCode::NotFound);
+        }
+
+        let as_named = encode_fetch(ring.object_id, "api-cur", 0, 10, 4096, 0);
+        let err = expect_refused(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_named, &mut out),
+            "autoscaler named non-empty try_ring_fetch_or_park",
+        );
+        assert_eq!(err.status_code(), StatusCode::Unauthorized);
+
+        let as_anon = encode_fetch(ring.object_id, "", 0, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Autoscaler), &as_anon, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 0);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e0");
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
+
+        // `api`'s cursor for `"api-cur"` must still be at seq 1.
+        let api_fetch_next = encode_fetch(ring.object_id, "api-cur", u64::MAX, 10, 4096, 0);
+        assert!(matches!(
+            call_must_not_park(Caller::Role(SvidRoleKind::Api), &api_fetch_next, &mut out),
+            Ok(TryRingFetch::Ready)
+        ));
+        let mut r = BinReader::new(out.as_slice());
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
+        r.finish().unwrap();
     }
 }

@@ -566,18 +566,6 @@ impl SessionTable {
         self.sessions.contains_key(&session_id)
     }
 
-    pub fn get(&self, session_id: u64) -> Option<&SessionEntry> {
-        self.sessions.get(&session_id)
-    }
-
-    /// Return all active sessions that would be revoked for `(job_id, new_epoch)`.
-    pub fn superseded_sessions(&self, job_id: JobId, new_epoch: u64) -> Vec<&SessionEntry> {
-        self.sessions
-            .values()
-            .filter(|entry| matches!(entry.fencing, Some((j, ep)) if j == job_id && ep < new_epoch))
-            .collect()
-    }
-
     pub fn next_session_id(&self) -> u64 {
         self.next_session_id
     }

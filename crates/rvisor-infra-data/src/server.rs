@@ -26,8 +26,8 @@ use crate::proto::{
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
 use crate::tls::{
-    BufferedConn, DEFAULT_DATA_SVID_SHARD, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite,
-    complete_server_handshake, shutdown_server_tls,
+    BufferedConn, DEFAULT_TLS_HANDSHAKE_TIMEOUT, PendingWrite, complete_server_handshake,
+    shutdown_server_tls,
 };
 
 /// Default upper bound on concurrent accepted client connections.
@@ -178,19 +178,10 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct TlsPeerIdentityConfig {
     trust_domain: Option<String>,
-    expected_shard: String,
-}
-
-impl Default for TlsPeerIdentityConfig {
-    fn default() -> Self {
-        Self {
-            trust_domain: None,
-            expected_shard: DEFAULT_DATA_SVID_SHARD.to_owned(),
-        }
-    }
+    expected_shard: Option<String>,
 }
 
 /// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
@@ -279,6 +270,9 @@ impl DataServer {
 
     /// Configure the SPIFFE trust domain and `SvidRole::Log` shard used to recognize peer
     /// `rvisor-infra-data` nodes on accepted mTLS connections.
+    ///
+    /// Without this call, no peer is classified as [`Caller::DataNode`] (every `SvidRole::Log`
+    /// peer is treated as `Caller::Role(Log)` and refused on reserved namespaces).
     pub fn with_tls_peer_identity(
         mut self,
         trust_domain: impl Into<String>,
@@ -286,7 +280,7 @@ impl DataServer {
     ) -> Self {
         self.tls_peer_identity = TlsPeerIdentityConfig {
             trust_domain: Some(trust_domain.into()),
-            expected_shard: expected_shard.into(),
+            expected_shard: Some(expected_shard.into()),
         };
         self
     }
@@ -895,7 +889,7 @@ fn handle_connection(
         let Ok(caller) = Caller::from_verified_svid(
             &peer_svid,
             tls_peer_identity.trust_domain.as_deref(),
-            &tls_peer_identity.expected_shard,
+            tls_peer_identity.expected_shard.as_deref(),
         ) else {
             return;
         };

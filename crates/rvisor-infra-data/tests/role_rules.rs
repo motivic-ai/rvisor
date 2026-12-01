@@ -16,11 +16,13 @@ use rvisor_infra_data::{
     BinWriter, BoundAddress, Consistency, CounterDeltaSlot, CreateOrOpenReq,
     DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD, DataClient, DataError,
     DataRaftPeerMtlsConfig, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
-    DataServiceConfig, DictDeltaEntry, DictTxWrite, DurabilityMode, FLAG_DURABLE, ListenEndpoint,
-    LocalWalDataLog, LockMode, ObjectKind, Opcode, RaftDataLog, StatusCode, SystemClock,
+    DataServiceConfig, DictDeltaEntry, DictTxWrite, DurabilityMode, FLAG_DURABLE, JobId,
+    ListenEndpoint, LocalWalDataLog, LockMode, ObjectKind, Opcode, RaftDataLog, StatusCode,
+    SystemClock,
 };
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
+    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, RaftPeerMtlsConfig, ReplicatedLog,
+    WalDurability,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, PeerPolicy,
@@ -138,8 +140,16 @@ fn assert_not_found(err: &DataError) {
     );
 }
 
+fn assert_invalid_argument(err: &DataError) {
+    assert_eq!(
+        err.status_code(),
+        StatusCode::InvalidArgument,
+        "expected InvalidArgument (status 2), got {err:?}"
+    );
+}
+
 #[test]
-fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
+fn mtls_reserved_namespace_role_rules_all_primitives() {
     let authority = new_authority();
     let srv_cfg = make_server_cfg(
         &authority,
@@ -165,8 +175,8 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
     let mut other_log =
         DataClient::connect_tcp_tls_default_name(addr, other_log_cfg).expect("connect other_log");
 
-    // 1. `api` creates one object of each kind in `rvisor.control`, plus one ephemeral object
-    //    attached to an `api` session, and one ordinary object in `tenant.app`.
+    // 1. `api` creates one named object of each kind in `rvisor.control`, and one ordinary object
+    //    in `tenant.app`.
     let ring = api
         .create_or_open(&CreateOrOpenReq::named(
             ObjectKind::Ring,
@@ -225,13 +235,6 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
             "ctrl-future",
         ))
         .expect("api create future");
-
-    let (api_sid, _) = api.open_session(60_000, "api-sess").expect("api session");
-    let mut eph_req = CreateOrOpenReq::ephemeral(ObjectKind::Dict, RESERVED_NS, api_sid);
-    eph_req.durable_default = false;
-    let eph_dict = api.create_or_open(&eph_req).expect("api create ephemeral");
-    api.dict_put(eph_dict.object_id, &[("eph", "alive")], false)
-        .expect("api eph put");
 
     let ordinary_dict = api
         .create_or_open(&CreateOrOpenReq::named(
@@ -494,15 +497,6 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
             .expect("worker delete reserved must look identical to missing")
     );
 
-    // CloseSession by worker on `api_sid` (which holds a reserved ephemeral object) returns 0
-    // and does NOT reap `eph_dict`.
-    assert_eq!(
-        worker
-            .close_session(api_sid)
-            .expect("worker close api session"),
-        0
-    );
-
     // Pipelined durable-burst path: worker and autoscaler send 2 back-to-back FLAG_DURABLE
     // CounterAdd frames on the reserved counter so `dispatch_durable_burst` triggers.
     let mut b1 = BinWriter::with_capacity(16);
@@ -554,25 +548,22 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
             .expect_err("non-data log shard dict get"),
     );
 
-    // 4. `autoscaler` CAN run every read opcode on `rvisor.control`, and is refused with
-    //    `Unauthorized` on every write opcode.
+    // 4. `autoscaler` CAN run every pure read opcode on `rvisor.control`, and is refused with
+    //    `Unauthorized` on every modifying opcode (including `RingSeek` and named `RingFetch`).
     let as_list = autoscaler
         .list_objects(RESERVED_NS, None)
         .expect("autoscaler list reserved");
-    assert_eq!(as_list.len(), 7, "autoscaler sees all 7 reserved objects");
+    assert_eq!(as_list.len(), 6, "autoscaler sees all 6 reserved objects");
     let as_all = autoscaler
         .list_objects("", None)
         .expect("autoscaler list all");
-    assert_eq!(as_all.len(), 8);
+    assert_eq!(as_all.len(), 7);
 
     let rf = autoscaler
-        .ring_fetch(ring.object_id, "as", 0, 10, 4096, 0)
-        .expect("autoscaler ring fetch");
+        .ring_fetch(ring.object_id, "", 0, 10, 4096, 0)
+        .expect("autoscaler anonymous ring fetch");
     assert_eq!(rf.items.len(), 1);
     assert_eq!(rf.items[0].payload, b"r0");
-    autoscaler
-        .ring_seek(ring.object_id, "as", 0)
-        .expect("autoscaler ring seek");
     let rs = autoscaler
         .ring_stats(ring.object_id)
         .expect("autoscaler ring stats");
@@ -638,6 +629,20 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
         &autoscaler
             .ring_append_batch(ring.object_id, &[b"nope"], false)
             .expect_err("autoscaler ring append"),
+        "autoscaler",
+        "",
+    );
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_seek(ring.object_id, "as", 0)
+            .expect_err("autoscaler ring seek"),
+        "autoscaler",
+        "",
+    );
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_fetch(ring.object_id, "as", 0, 10, 4096, 0)
+            .expect_err("autoscaler named ring fetch"),
         "autoscaler",
         "",
     );
@@ -800,13 +805,6 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
         "autoscaler",
         "ctrl-counter",
     );
-    assert_unauthorized_for_role(
-        &autoscaler
-            .close_session(api_sid)
-            .expect_err("autoscaler close api session"),
-        "autoscaler",
-        "",
-    );
 
     // 5. Read every reserved object back as `api` to verify ZERO state change.
     assert_eq!(api.ring_stats(ring.object_id).unwrap().len, 1);
@@ -826,8 +824,6 @@ fn mtls_reserved_namespace_role_rules_all_primitives_and_sessions() {
             .unwrap()
             .resolved
     );
-    let got_eph = api.dict_get(eph_dict.object_id, &["eph"], false).unwrap();
-    assert_eq!(got_eph[0].as_ref().unwrap().value, b"alive");
 
     // 6. Ordinary namespaces (`tenant.app`, `rvisor`, `rvisor_other`) behave as before for all 3.
     for (label, client) in [
@@ -983,6 +979,16 @@ fn mtls_waiting_calls_by_refused_caller_answer_immediately() {
     );
     assert!(t0.elapsed() < max_wait, "autoscaler LockAcquire parked");
 
+    let t0 = Instant::now();
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_fetch(ring.object_id, "as", 0, 1, 4096, 5_000)
+            .expect_err("autoscaler named ring_fetch wait"),
+        "autoscaler",
+        "",
+    );
+    assert!(t0.elapsed() < max_wait, "autoscaler named RingFetch parked");
+
     drop(worker);
     drop(autoscaler);
     drop(api);
@@ -991,8 +997,10 @@ fn mtls_waiting_calls_by_refused_caller_answer_immediately() {
 
 struct RaftReplica {
     raft: Arc<RaftNode<DataRaftStateMachine>>,
+    raft_log: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
     server: Option<DataServerHandle>,
     client_addr: SocketAddr,
+    raft_addr: SocketAddr,
 }
 
 impl Drop for RaftReplica {
@@ -1004,8 +1012,44 @@ impl Drop for RaftReplica {
     }
 }
 
+fn wait_for_raft_leader(
+    replicas: &HashMap<NodeId, RaftReplica>,
+    timeout: Duration,
+    exclude: Option<NodeId>,
+) -> NodeId {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let best = replicas
+            .iter()
+            .filter(|&(&id, r)| Some(id) != exclude && !r.raft.is_stopped() && r.raft.is_leader())
+            .max_by_key(|(_, r)| r.raft.leader_term())
+            .map(|(&id, _)| id);
+        if let Some(lid) = best
+            && replicas[&lid].raft.read_index().is_ok()
+        {
+            return lid;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("timed out waiting for Raft leader (exclude={exclude:?})");
+}
+
+fn wait_node_applied(raft: &RaftNode<DataRaftStateMachine>, target: u64, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if raft.applied_index() >= target {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!(
+        "timed out waiting for applied_index >= {target} (got {})",
+        raft.applied_index()
+    );
+}
+
 #[test]
-fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
+fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_and_failover() {
     let authority = new_authority();
     let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-raft"));
     let auto_cfg = make_client_cfg(&authority, &SvidRole::autoscaler(REGION_US, "as-raft"));
@@ -1015,6 +1059,7 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
     let mut bounds = Vec::with_capacity(3);
     let mut raft_addrs = Vec::with_capacity(3);
     let mut rvdt_cfgs = HashMap::new();
+    let mut peer_mtls_cfgs: HashMap<NodeId, RaftPeerMtlsConfig> = HashMap::new();
 
     for &id in &ids {
         let role = SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, format!("node-{id}"));
@@ -1040,16 +1085,17 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
         let bound = BoundRaftNode::bind_ephemeral_with_mtls(peer_mtls.clone())
             .expect("bind_ephemeral_with_mtls");
         raft_addrs.push((id, bound.addr));
+        peer_mtls_cfgs.insert(id, peer_mtls.clone());
         bounds.push((id, bound, peer_mtls));
         rvdt_cfgs.insert(id, rvdt_cfg);
     }
 
-    let cluster_cfg = ClusterConfig::voters_only(raft_addrs);
+    let cluster_cfg = ClusterConfig::voters_only(raft_addrs.clone());
     let mut replicas: HashMap<NodeId, RaftReplica> = HashMap::new();
-    let mut raft_logs = HashMap::new();
     let mut client_addrs = HashMap::new();
 
     for (id, bound, peer_mtls) in bounds {
+        let raft_addr = bound.addr;
         let mut rcfg = RaftConfig::new(id, cluster_cfg.clone(), WalDurability::InMemory, None);
         rcfg.heartbeat_interval_ms = 25;
         rcfg.election_timeout_min_ms = 120;
@@ -1083,34 +1129,24 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
             .spawn();
         let client_addr = tcp_addr(server.bound_addr());
         client_addrs.insert(id, client_addr.to_string());
-        raft_logs.insert(id, raft_log);
         replicas.insert(
             id,
             RaftReplica {
                 raft,
+                raft_log,
                 server: Some(server),
                 client_addr,
+                raft_addr,
             },
         );
     }
-    for rl in raft_logs.values() {
+    for rep in replicas.values() {
         for (&pid, addr) in &client_addrs {
-            rl.set_peer_addr(pid, addr.clone());
+            rep.raft_log.set_peer_addr(pid, addr.clone());
         }
     }
 
-    // Wait for a stable leader.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let leader_id = loop {
-        if let Some(&id) = ids.iter().find(|&&id| replicas[&id].raft.is_leader()) {
-            break id;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for Raft leader"
-        );
-        thread::sleep(Duration::from_millis(20));
-    };
+    let leader_id = wait_for_raft_leader(&replicas, Duration::from_secs(15), None);
     let follower_id = ids.into_iter().find(|&id| id != leader_id).unwrap();
 
     let leader_addr = replicas[&leader_id].client_addr;
@@ -1148,21 +1184,8 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
         .counter_add(counter.object_id, 7, true)
         .expect("api add reserved counter");
 
-    let (api_sid, _) = api_leader
-        .open_session(60_000, "raft-api-sess")
-        .expect("api session");
-    let eph = api_leader
-        .create_or_open(&CreateOrOpenReq::ephemeral(
-            ObjectKind::Dict,
-            RESERVED_NS,
-            api_sid,
-        ))
-        .expect("api ephemeral");
-    api_leader
-        .dict_put(eph.object_id, &[("ep", "1")], true)
-        .expect("api eph put");
-
     let commit_before = replicas[&leader_id].raft.commit_index();
+    let last_before = replicas[&leader_id].raft.last_index();
     let ver_before = api_leader
         .dict_get(dict.object_id, &["fn1"], false)
         .unwrap()[0]
@@ -1194,7 +1217,6 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
             .expect_err("worker counter_add"),
     );
     assert!(!worker_leader.delete_object(dict.object_id).unwrap());
-    assert_eq!(worker_leader.close_session(api_sid).unwrap(), 0);
 
     assert_unauthorized_for_role(
         &auto_leader
@@ -1217,18 +1239,16 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
         "autoscaler",
         "",
     );
-    assert_unauthorized_for_role(
-        &auto_leader
-            .close_session(api_sid)
-            .expect_err("autoscaler close_session"),
-        "autoscaler",
-        "",
-    );
 
-    let commit_after = replicas[&leader_id].raft.commit_index();
     assert_eq!(
-        commit_after, commit_before,
-        "refused calls must not propose any Raft log entry"
+        replicas[&leader_id].raft.commit_index(),
+        commit_before,
+        "refused calls must not advance commit_index"
+    );
+    assert_eq!(
+        replicas[&leader_id].raft.last_index(),
+        last_before,
+        "refused calls must not advance last_index"
     );
     let got_after = api_leader
         .dict_get(dict.object_id, &["fn1"], false)
@@ -1239,13 +1259,16 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
         api_leader.counter_get(counter.object_id, false).unwrap(),
         cnt_before
     );
+    // One legitimate write lands at commit_before + 1, confirming no uncommitted entry was appended.
+    api_leader
+        .dict_put(dict.object_id, &[("probe", "ok")], true)
+        .expect("probe write");
     assert_eq!(
-        api_leader.dict_get(eph.object_id, &["ep"], false).unwrap()[0]
-            .as_ref()
-            .unwrap()
-            .value,
-        b"1"
+        replicas[&leader_id].raft.commit_index(),
+        commit_before + 1,
+        "next valid write must occupy commit_before + 1"
     );
+    let commit_after_probe = replicas[&leader_id].raft.commit_index();
 
     // Follower behaviour: mutations and linearizable reads answer `NotLeader` identically for
     // allowed (`api`) and refused (`worker`, `autoscaler`) callers without depending on timing.
@@ -1271,16 +1294,11 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
         assert_eq!(err.status_code(), StatusCode::NotLeader);
     }
 
-    // Wait for follower to catch up to `commit_before`, then verify `FLAG_STALE_OK`
-    // reads on the follower still enforce the role rules.
-    let sync_deadline = Instant::now() + Duration::from_secs(5);
-    while replicas[&follower_id].raft.commit_index() < commit_before {
-        assert!(
-            Instant::now() < sync_deadline,
-            "follower failed to catch up"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_node_applied(
+        &replicas[&follower_id].raft,
+        commit_after_probe,
+        Duration::from_secs(10),
+    );
     assert_not_found(
         &worker_follower
             .dict_get(dict.object_id, &["fn1"], true)
@@ -1299,9 +1317,231 @@ fn mtls_three_node_raft_refuses_before_proposal_and_follower_behaviour() {
     drop(api_follower);
     drop(worker_follower);
     drop(auto_follower);
+
+    // Stop the follower, advance and compact the leader's log, write tail entries, then restart
+    // the follower fresh so it MUST catch up via InstallSnapshot over mTLS.
+    if let Some(rep) = replicas.get_mut(&follower_id) {
+        if let Some(srv) = rep.server.take() {
+            srv.shutdown();
+        }
+        rep.raft.kill();
+    }
+
+    for i in 0..16u32 {
+        let k = format!("snap-k-{i:02}");
+        let v = format!("snap-v-{i:02}");
+        api_leader
+            .dict_put(dict.object_id, &[(k.as_str(), v.as_str())], true)
+            .expect("dict_put before compaction");
+    }
+    let compact_idx = replicas[&leader_id].raft.applied_index();
+    replicas[&leader_id]
+        .raft
+        .compact_up_to(compact_idx)
+        .expect("compact_up_to on leader");
+    assert!(
+        replicas[&leader_id].raft.snapshot_index() >= compact_idx,
+        "leader snapshot_index must advance to >= {compact_idx}"
+    );
+
+    for i in 0..3u32 {
+        let k = format!("tail-k-{i}");
+        let v = format!("tail-v-{i}");
+        api_leader
+            .dict_put(dict.object_id, &[(k.as_str(), v.as_str())], true)
+            .expect("dict_put tail after compaction");
+    }
+    let tail_idx = replicas[&leader_id].raft.applied_index();
+
+    // Restart the lagging follower with fresh in-memory state at the same Raft address.
+    let lagging_raft_addr = replicas[&follower_id].raft_addr;
+    let peer_mtls = peer_mtls_cfgs[&follower_id].clone();
+    let rebound = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match BoundRaftNode::<DataRaftStateMachine>::bind_with_mtls(
+                lagging_raft_addr,
+                peer_mtls.clone(),
+            ) {
+                Ok(b) => break b,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("rebind follower {follower_id} at {lagging_raft_addr}: {e}"),
+            }
+        }
+    };
+    let mut rcfg = RaftConfig::new(
+        follower_id,
+        cluster_cfg.clone(),
+        WalDurability::InMemory,
+        None,
+    );
+    rcfg.heartbeat_interval_ms = 25;
+    rcfg.election_timeout_min_ms = 120;
+    rcfg.election_timeout_max_ms = 240;
+    rcfg.check_quorum_timeout_ms = 500;
+    rcfg.default_timeout = Duration::from_secs(10);
+    rcfg.lease_reads = true;
+    rcfg = rcfg.with_peer_mtls(peer_mtls);
+
+    let new_raft = Arc::new(
+        RaftNode::spawn(rcfg, DataRaftStateMachine::new(REGION_US, 1), Some(rebound))
+            .expect("respawn lagging follower"),
+    );
+    let new_raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&new_raft)));
+    let new_svc = Arc::new(
+        DataService::with_raft_log(
+            DataServiceConfig {
+                region_name: REGION_US.into(),
+                region_id: 1,
+                ..DataServiceConfig::default()
+            },
+            Arc::clone(&new_raft_log),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("reopen follower DataService"),
+    );
+    let new_server =
+        DataServer::bind_tcp_tls("127.0.0.1:0", new_svc, Arc::clone(&rvdt_cfgs[&follower_id]))
+            .expect("rebind follower rvdt")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let installed_follower_addr = tcp_addr(new_server.bound_addr());
+    client_addrs.insert(follower_id, installed_follower_addr.to_string());
+    replicas.insert(
+        follower_id,
+        RaftReplica {
+            raft: new_raft,
+            raft_log: new_raft_log,
+            server: Some(new_server),
+            client_addr: installed_follower_addr,
+            raft_addr: lagging_raft_addr,
+        },
+    );
+    for rep in replicas.values() {
+        for (&pid, addr) in &client_addrs {
+            rep.raft_log.set_peer_addr(pid, addr.clone());
+        }
+    }
+
+    // Wait by condition for snapshot install and tail catch-up on the restarted follower.
+    let snap_deadline = Instant::now() + Duration::from_secs(20);
+    while replicas[&follower_id].raft.snapshot_index() < compact_idx
+        || replicas[&follower_id].raft.applied_index() < tail_idx
+    {
+        assert!(
+            Instant::now() < snap_deadline,
+            "restarted follower did not install snapshot and apply tail (snap={}, applied={}, want snap>={compact_idx}, applied>={tail_idx})",
+            replicas[&follower_id].raft.snapshot_index(),
+            replicas[&follower_id].raft.applied_index()
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Installed follower under FLAG_STALE_OK must still refuse worker and allow autoscaler.
+    let mut worker_installed =
+        DataClient::connect_tcp_tls_default_name(installed_follower_addr, Arc::clone(&worker_cfg))
+            .expect("worker installed follower");
+    let mut auto_installed =
+        DataClient::connect_tcp_tls_default_name(installed_follower_addr, Arc::clone(&auto_cfg))
+            .expect("autoscaler installed follower");
+    assert_not_found(
+        &worker_installed
+            .dict_get(dict.object_id, &["snap-k-15"], true)
+            .expect_err("installed follower stale read by worker must be NotFound"),
+    );
+    assert_eq!(
+        auto_installed
+            .dict_get(dict.object_id, &["snap-k-15"], true)
+            .expect("installed follower stale read by autoscaler")[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        b"snap-v-15"
+    );
+    drop(worker_installed);
+    drop(auto_installed);
     drop(api_leader);
     drop(worker_leader);
     drop(auto_leader);
+
+    // Transfer leadership to the snapshot-installed follower.
+    replicas[&leader_id]
+        .raft
+        .transfer_leadership(Some(follower_id), Duration::from_secs(15))
+        .expect("transfer_leadership to snapshot-installed follower");
+    let new_leader_id = wait_for_raft_leader(&replicas, Duration::from_secs(15), Some(leader_id));
+    assert_eq!(
+        new_leader_id, follower_id,
+        "planned transfer should promote the snapshot-installed follower"
+    );
+
+    let new_leader_addr = replicas[&new_leader_id].client_addr;
+    let mut api_new =
+        DataClient::connect_tcp_tls_default_name(new_leader_addr, Arc::clone(&api_cfg))
+            .expect("api new leader");
+    let mut worker_new =
+        DataClient::connect_tcp_tls_default_name(new_leader_addr, Arc::clone(&worker_cfg))
+            .expect("worker new leader");
+    let mut auto_new =
+        DataClient::connect_tcp_tls_default_name(new_leader_addr, Arc::clone(&auto_cfg))
+            .expect("autoscaler new leader");
+
+    let commit_new_before = replicas[&new_leader_id].raft.commit_index();
+    let last_new_before = replicas[&new_leader_id].raft.last_index();
+
+    assert_not_found(
+        &worker_new
+            .dict_get(dict.object_id, &["tail-k-2"], false)
+            .expect_err("new leader worker dict_get"),
+    );
+    assert_not_found(
+        &worker_new
+            .dict_put(dict.object_id, &[("tail-k-2", "bad")], true)
+            .expect_err("new leader worker dict_put"),
+    );
+    assert!(!worker_new.delete_object(dict.object_id).unwrap());
+    assert_unauthorized_for_role(
+        &auto_new
+            .dict_put(dict.object_id, &[("tail-k-2", "bad-as")], true)
+            .expect_err("new leader autoscaler dict_put"),
+        "autoscaler",
+        "",
+    );
+
+    assert_eq!(
+        replicas[&new_leader_id].raft.commit_index(),
+        commit_new_before,
+        "refusals on new leader must not move commit_index"
+    );
+    assert_eq!(
+        replicas[&new_leader_id].raft.last_index(),
+        last_new_before,
+        "refusals on new leader must not move last_index"
+    );
+
+    // Next valid write on the new leader occupies commit_new_before + 1.
+    api_new
+        .dict_put(dict.object_id, &[("post-failover", "ok")], true)
+        .expect("api write on new leader");
+    assert_eq!(
+        replicas[&new_leader_id].raft.commit_index(),
+        commit_new_before + 1,
+        "first valid write on new leader must land at commit_new_before + 1"
+    );
+    assert_eq!(
+        api_new
+            .dict_get(dict.object_id, &["tail-k-2", "post-failover"], false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.unwrap().value)
+            .collect::<Vec<_>>(),
+        vec![b"tail-v-2".to_vec(), b"ok".to_vec()]
+    );
+
+    drop(api_new);
+    drop(worker_new);
+    drop(auto_new);
     drop(replicas);
 }
 
@@ -1627,4 +1867,614 @@ fn plaintext_tcp_and_unix_allow_reserved_namespace() {
         drop(c_unix);
         unix_handle.shutdown();
     }
+}
+
+#[test]
+fn ephemeral_create_in_reserved_namespace_refused_for_every_caller() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-eph"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-eph"));
+    let peer_cfg = make_client_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "peer-eph"),
+    );
+    let worker_cfg = make_client_cfg(&authority, &SvidRole::worker(REGION_US, "w-eph"));
+
+    let svc = Arc::new(DataService::in_memory());
+    let tls_handle = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), srv_cfg)
+        .expect("bind_tcp_tls")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .spawn();
+    let plain_handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .expect("bind plain")
+        .spawn();
+
+    let tls_addr = tcp_addr(tls_handle.bound_addr());
+    let mut api = DataClient::connect_tcp_tls_default_name(tls_addr, api_cfg).expect("api");
+    let mut peer = DataClient::connect_tcp_tls_default_name(tls_addr, peer_cfg).expect("peer");
+    let mut worker =
+        DataClient::connect_tcp_tls_default_name(tls_addr, worker_cfg).expect("worker");
+    let mut plain = DataClient::connect(plain_handle.bound_addr()).expect("plain");
+
+    let (sid, _) = api.open_session(60_000, "eph-test").expect("open session");
+
+    for (label, client) in [
+        ("api", &mut api),
+        ("peer-data-node", &mut peer),
+        ("plaintext", &mut plain),
+    ] {
+        for session_id in [sid, 0] {
+            let err = client
+                .create_or_open(&CreateOrOpenReq::ephemeral(
+                    ObjectKind::Dict,
+                    RESERVED_NS,
+                    session_id,
+                ))
+                .expect_err(&format!(
+                    "{label} ephemeral create (sid={session_id}) must fail"
+                ));
+            assert_invalid_argument(&err);
+        }
+    }
+
+    // Role rule runs before the ephemeral rule: worker gets Unauthorized.
+    for session_id in [sid, 0] {
+        assert_unauthorized_for_role(
+            &worker
+                .create_or_open(&CreateOrOpenReq::ephemeral(
+                    ObjectKind::Dict,
+                    RESERVED_NS,
+                    session_id,
+                ))
+                .expect_err("worker ephemeral create must be Unauthorized"),
+            "worker",
+            "",
+        );
+    }
+
+    // Named create in reserved namespace still works, and ephemeral create in an ordinary
+    // namespace still works.
+    let named = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "named-ok",
+        ))
+        .expect("named reserved create");
+    assert!(named.created);
+    let ord_eph = api
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Dict,
+            "tenant.app",
+            sid,
+        ))
+        .expect("ordinary ephemeral create");
+    assert!(ord_eph.created);
+
+    drop(plain);
+    drop(worker);
+    drop(peer);
+    drop(api);
+    plain_handle.shutdown();
+    tls_handle.shutdown();
+}
+
+#[test]
+fn session_bound_lock_holder_in_reserved_namespace_refused_for_every_caller() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-lock"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-lock"));
+    let auto_cfg = make_client_cfg(&authority, &SvidRole::autoscaler(REGION_US, "as-lock"));
+    let peer_cfg = make_client_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "peer-lock"),
+    );
+    let worker_cfg = make_client_cfg(&authority, &SvidRole::worker(REGION_US, "w-lock"));
+
+    let svc = Arc::new(DataService::in_memory());
+    let tls_handle = DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), srv_cfg)
+        .expect("bind_tcp_tls")
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .spawn();
+    let plain_handle = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .expect("bind plain")
+        .spawn();
+
+    let tls_addr = tcp_addr(tls_handle.bound_addr());
+    let mut api = DataClient::connect_tcp_tls_default_name(tls_addr, api_cfg).expect("api");
+    let mut autoscaler =
+        DataClient::connect_tcp_tls_default_name(tls_addr, auto_cfg).expect("autoscaler");
+    let mut peer = DataClient::connect_tcp_tls_default_name(tls_addr, peer_cfg).expect("peer");
+    let mut worker =
+        DataClient::connect_tcp_tls_default_name(tls_addr, worker_cfg).expect("worker");
+    let mut plain = DataClient::connect(plain_handle.bound_addr()).expect("plain");
+
+    let (sid, _) = api.open_session(60_000, "lock-test").expect("open session");
+    let res_lock = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            RESERVED_NS,
+            "res-lock",
+        ))
+        .expect("create reserved lock");
+    let res_rlock = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::RLock,
+            RESERVED_NS,
+            "res-rlock",
+        ))
+        .expect("create reserved rlock");
+    let ord_lock = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            "tenant.app",
+            "ord-lock",
+        ))
+        .expect("create ordinary lock");
+
+    let bare_holder = format!("session:{sid}");
+    let suffixed_holder = format!("session:{sid}:x");
+
+    for (label, client) in [
+        ("api", &mut api),
+        ("peer-data-node", &mut peer),
+        ("plaintext", &mut plain),
+    ] {
+        for holder in [&bare_holder, &suffixed_holder] {
+            for lock_id in [res_lock.object_id, res_rlock.object_id] {
+                let err = client
+                    .lock_acquire(lock_id, holder, LockMode::Exclusive, 30_000, 0)
+                    .expect_err(&format!(
+                        "{label} session-bound acquire ({holder}) on reserved lock must fail"
+                    ));
+                assert_invalid_argument(&err);
+            }
+        }
+    }
+
+    // Role rule runs before the session-bound holder check.
+    assert_not_found(
+        &worker
+            .lock_acquire(
+                res_lock.object_id,
+                &bare_holder,
+                LockMode::Exclusive,
+                30_000,
+                0,
+            )
+            .expect_err("worker lock acquire must be NotFound"),
+    );
+    assert_unauthorized_for_role(
+        &autoscaler
+            .lock_acquire(
+                res_lock.object_id,
+                &bare_holder,
+                LockMode::Exclusive,
+                30_000,
+                0,
+            )
+            .expect_err("autoscaler lock acquire must be Unauthorized"),
+        "autoscaler",
+        "",
+    );
+
+    // Ordinary holder_id on reserved lock works.
+    let grant = api
+        .lock_acquire(
+            res_lock.object_id,
+            "controller-1",
+            LockMode::Exclusive,
+            30_000,
+            0,
+        )
+        .expect("ordinary holder on reserved lock");
+    assert_eq!(
+        api.lock_release(res_lock.object_id, "controller-1", grant.fencing_token)
+            .expect("release reserved lock"),
+        0
+    );
+
+    // Session-bound holders still work in an ordinary namespace.
+    let g1 = api
+        .lock_acquire(
+            ord_lock.object_id,
+            &bare_holder,
+            LockMode::Exclusive,
+            30_000,
+            0,
+        )
+        .expect("bare session holder on ordinary lock");
+    assert_eq!(
+        api.lock_release(ord_lock.object_id, &bare_holder, g1.fencing_token)
+            .expect("release bare session holder"),
+        0
+    );
+    let g2 = api
+        .lock_acquire(
+            ord_lock.object_id,
+            &suffixed_holder,
+            LockMode::Exclusive,
+            30_000,
+            0,
+        )
+        .expect("suffixed session holder on ordinary lock");
+    assert_eq!(
+        api.lock_release(ord_lock.object_id, &suffixed_holder, g2.fencing_token)
+            .expect("release suffixed session holder"),
+        0
+    );
+
+    drop(plain);
+    drop(worker);
+    drop(peer);
+    drop(autoscaler);
+    drop(api);
+    plain_handle.shutdown();
+    tls_handle.shutdown();
+}
+
+#[test]
+fn worker_session_heartbeat_attach_close_and_fenced_supersede_leave_reserved_objects_unchanged() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-sess"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-sess"));
+    let worker_cfg = make_client_cfg(&authority, &SvidRole::worker(REGION_US, "w-sess"));
+
+    let handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let mut api = DataClient::connect_tcp_tls_default_name(addr, api_cfg).expect("api");
+    let mut worker = DataClient::connect_tcp_tls_default_name(addr, worker_cfg).expect("worker");
+
+    let job_id = JobId {
+        shard: 1,
+        sequence: 42,
+    };
+    let (api_sid, _) = api.open_session(60_000, "api-plain").expect("api session");
+    let (api_fenced_sid, _) = api
+        .session_open_fenced(60_000, job_id, 1)
+        .expect("api fenced session");
+
+    let dict = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "state",
+        ))
+        .expect("create reserved dict");
+    api.dict_put(dict.object_id, &[("k1", "v1"), ("k2", "v2")], false)
+        .expect("dict put");
+    let dict_before = api
+        .dict_get(dict.object_id, &["k1", "k2"], false)
+        .expect("dict get before");
+
+    let counter = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            RESERVED_NS,
+            "seq",
+        ))
+        .expect("create reserved counter");
+    api.counter_add(counter.object_id, 123, false)
+        .expect("counter add");
+
+    let lock = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Lock,
+            RESERVED_NS,
+            "leader",
+        ))
+        .expect("create reserved lock");
+    let lock_grant = api
+        .lock_acquire(lock.object_id, "api-owner", LockMode::Exclusive, 60_000, 0)
+        .expect("acquire reserved lock");
+    let lock_before = api
+        .lock_check(lock.object_id, "api-owner", lock_grant.fencing_token)
+        .expect("lock check before");
+
+    // Worker exercises every session operation against api's sessions.
+    let _ = worker
+        .heartbeat_session(api_sid, u64::MAX / 2)
+        .expect("worker heartbeat api session");
+    let ord_eph = worker
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Dict,
+            "tenant.app",
+            api_sid,
+        ))
+        .expect("worker attach ordinary ephemeral to api session");
+    assert_eq!(
+        worker
+            .close_session(api_sid)
+            .expect("worker close api session"),
+        1,
+        "only the ordinary ephemeral object is reaped"
+    );
+    assert_not_found(
+        &worker
+            .dict_get(ord_eph.object_id, &["x"], false)
+            .expect_err("ordinary ephemeral reaped on close"),
+    );
+
+    let _ = worker
+        .session_open_fenced(60_000, job_id, 2)
+        .expect("worker fenced-supersede api session");
+    let _ = worker.close_session(api_fenced_sid);
+
+    let dict_after = api
+        .dict_get(dict.object_id, &["k1", "k2"], false)
+        .expect("dict get after");
+    assert_eq!(dict_after.len(), dict_before.len());
+    for (a, b) in dict_after.iter().zip(dict_before.iter()) {
+        let a = a.as_ref().expect("entry after");
+        let b = b.as_ref().expect("entry before");
+        assert_eq!(a.value, b.value);
+        assert_eq!(a.version, b.version);
+    }
+    assert_eq!(
+        api.counter_get(counter.object_id, false)
+            .expect("counter after"),
+        123
+    );
+    let lock_after = api
+        .lock_check(lock.object_id, "api-owner", lock_grant.fencing_token)
+        .expect("lock check after");
+    assert_eq!(lock_after.fencing_token, lock_before.fencing_token);
+    assert_eq!(lock_after.expires_at_ms, lock_before.expires_at_ms);
+    assert_eq!(lock_after.reentrant_depth, lock_before.reentrant_depth);
+
+    drop(worker);
+    drop(api);
+    handle.shutdown();
+}
+
+#[test]
+fn bind_tcp_tls_fails_closed_without_with_tls_peer_identity() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-default"),
+    );
+    let log_data_cfg = make_client_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "peer-shard-data"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-default"));
+
+    // 1. Without `with_tls_peer_identity`: a `log` peer on shard `"data"` is NOT classified as
+    //    a data node and is refused on `rvisor.control`.
+    let handle_closed = DataServer::bind_tcp_tls(
+        "127.0.0.1:0",
+        Arc::new(DataService::in_memory()),
+        Arc::clone(&srv_cfg),
+    )
+    .expect("bind_tcp_tls without with_tls_peer_identity")
+    .spawn();
+    let closed_addr = tcp_addr(handle_closed.bound_addr());
+
+    let mut api_closed =
+        DataClient::connect_tcp_tls_default_name(closed_addr, Arc::clone(&api_cfg))
+            .expect("api closed");
+    let mut log_closed =
+        DataClient::connect_tcp_tls_default_name(closed_addr, Arc::clone(&log_data_cfg))
+            .expect("log closed");
+
+    let dict = api_closed
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "closed-dict",
+        ))
+        .expect("api create on closed server");
+    assert_unauthorized_for_role(
+        &log_closed
+            .create_or_open(&CreateOrOpenReq::named(
+                ObjectKind::Dict,
+                RESERVED_NS,
+                "blocked",
+            ))
+            .expect_err("log peer on shard data must be refused without with_tls_peer_identity"),
+        "log",
+        "blocked",
+    );
+    assert_not_found(
+        &log_closed
+            .dict_get(dict.object_id, &["k"], false)
+            .expect_err("log peer by id must get NotFound without with_tls_peer_identity"),
+    );
+
+    drop(log_closed);
+    drop(api_closed);
+    handle_closed.shutdown();
+
+    // 2. With `with_tls_peer_identity`: the same `log` peer on shard `"data"` IS a data node.
+    let handle_open =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls with with_tls_peer_identity")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let open_addr = tcp_addr(handle_open.bound_addr());
+    let mut log_open =
+        DataClient::connect_tcp_tls_default_name(open_addr, log_data_cfg).expect("log open");
+    let peer_dict = log_open
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            RESERVED_NS,
+            "peer-ok",
+        ))
+        .expect("configured data-node peer can create in reserved ns");
+    log_open
+        .dict_put(peer_dict.object_id, &[("p", "1")], false)
+        .expect("configured data-node peer can write in reserved ns");
+
+    drop(log_open);
+    handle_open.shutdown();
+}
+
+#[test]
+fn autoscaler_cannot_move_reserved_ring_cursors_but_anonymous_fetch_works() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-ring"),
+    );
+    let api_cfg = make_client_cfg(&authority, &SvidRole::api(REGION_US, "api-ring"));
+    let auto_cfg = make_client_cfg(&authority, &SvidRole::autoscaler(REGION_US, "as-ring"));
+
+    let handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+
+    let mut api = DataClient::connect_tcp_tls_default_name(addr, api_cfg).expect("api");
+    let mut autoscaler =
+        DataClient::connect_tcp_tls_default_name(addr, auto_cfg).expect("autoscaler");
+
+    let ring = api
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Ring,
+            RESERVED_NS,
+            "events",
+        ))
+        .expect("create reserved ring");
+    api.ring_append_batch(ring.object_id, &[b"e0", b"e1", b"e2", b"e3"], false)
+        .expect("append 4 entries");
+
+    // `api` advances reader "ctrl" past the first entry (seq 0 -> cursor moves to 1).
+    let first = api
+        .ring_fetch(ring.object_id, "ctrl", u64::MAX, 1, 4096, 0)
+        .expect("api initial fetch");
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].payload, b"e0");
+
+    // `autoscaler` cannot seek or fetch with any non-empty reader_id.
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_seek(ring.object_id, "ctrl", 3)
+            .expect_err("autoscaler ring_seek must be Unauthorized"),
+        "autoscaler",
+        "",
+    );
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_fetch(ring.object_id, "ctrl", u64::MAX, 10, 4096, 0)
+            .expect_err("autoscaler named ring_fetch must be Unauthorized"),
+        "autoscaler",
+        "",
+    );
+    assert_unauthorized_for_role(
+        &autoscaler
+            .ring_fetch(ring.object_id, "as-own-cursor", 0, 10, 4096, 0)
+            .expect_err("autoscaler own reader_id ring_fetch must be Unauthorized"),
+        "autoscaler",
+        "",
+    );
+
+    // `autoscaler` CAN read with an empty reader_id and explicit from_seq (and from_seq = u64::MAX).
+    let anon = autoscaler
+        .ring_fetch(ring.object_id, "", 1, 2, 4096, 0)
+        .expect("autoscaler anonymous ring_fetch explicit from_seq");
+    assert_eq!(
+        anon.items
+            .iter()
+            .map(|i| i.payload.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"e1".as_slice(), b"e2".as_slice()]
+    );
+    let anon_all = autoscaler
+        .ring_fetch(ring.object_id, "", u64::MAX, 10, 4096, 0)
+        .expect("autoscaler anonymous ring_fetch u64::MAX");
+    assert_eq!(anon_all.items.len(), 4);
+    assert_eq!(anon_all.items[0].payload, b"e0");
+
+    // `api`'s cursor for "ctrl" is completely unchanged: its next fetch starts at e1.
+    let next = api
+        .ring_fetch(ring.object_id, "ctrl", u64::MAX, 2, 4096, 0)
+        .expect("api follow-up fetch");
+    assert_eq!(
+        next.items
+            .iter()
+            .map(|i| i.payload.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"e1".as_slice(), b"e2".as_slice()]
+    );
+
+    drop(autoscaler);
+    drop(api);
+    handle.shutdown();
+}
+
+#[test]
+fn blob_roots_answers_api_and_data_nodes_only_on_mtls() {
+    let authority = new_authority();
+    let srv_cfg = make_server_cfg(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-roots"),
+    );
+    let handle =
+        DataServer::bind_tcp_tls("127.0.0.1:0", Arc::new(DataService::in_memory()), srv_cfg)
+            .expect("bind_tcp_tls")
+            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+            .spawn();
+    let addr = tcp_addr(handle.bound_addr());
+    let connect = |role: &SvidRole| {
+        DataClient::connect_tcp_tls_default_name(addr, make_client_cfg(&authority, role))
+            .expect("connect")
+    };
+
+    connect(&SvidRole::api(REGION_US, "api-roots"))
+        .blob_roots(16)
+        .expect("api may list blob roots");
+    connect(&SvidRole::log(
+        REGION_US,
+        DEFAULT_DATA_SVID_SHARD,
+        "peer-roots",
+    ))
+    .blob_roots(16)
+    .expect("a peer data node may list blob roots");
+
+    for (role, name) in [
+        (SvidRole::worker(REGION_US, "w-roots"), "worker"),
+        (SvidRole::autoscaler(REGION_US, "as-roots"), "autoscaler"),
+        (SvidRole::log(REGION_US, "0", "log-roots"), "log"),
+    ] {
+        let err = connect(&role)
+            .blob_roots(16)
+            .expect_err("BlobRoots must be refused");
+        assert_eq!(
+            err.status_code(),
+            StatusCode::Unauthorized,
+            "{name}: {err:?}"
+        );
+        assert!(err.to_string().contains(name), "{name}: {err}");
+    }
+
+    handle.shutdown();
+
+    let plain = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .expect("bind plain")
+    .spawn();
+    DataClient::connect(plain.bound_addr())
+        .expect("connect plain")
+        .blob_roots(16)
+        .expect("a listener without TLS applies no check");
+    plain.shutdown();
 }

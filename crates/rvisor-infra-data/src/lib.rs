@@ -31,7 +31,8 @@ pub use rvisor_protocol::{JobId, PlacementEpoch, WireError};
 
 pub use auth::{
     Caller, RESERVED_NAMESPACE_PREFIX, RESERVED_ROLE_RULES, ReservedAccess, authorize,
-    authorize_reserved, can_read_reserved, is_read_opcode, is_reserved_namespace, role_name,
+    authorize_blob_roots, authorize_reserved, authorize_reserved_write, can_read_reserved,
+    is_read_opcode, is_reserved_namespace, role_name,
 };
 pub use catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, ObjectMeta, StoredValue, parse_session_holder_id,

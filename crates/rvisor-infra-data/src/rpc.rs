@@ -559,6 +559,9 @@ thread_local! {
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1 << 32);
 
 /// [`RpcHandler`] exposing a [`DataService`] over `RVRP` v2.
+///
+/// Carries no peer identity (`Caller::None`) and applies no mTLS role rules on reserved
+/// namespaces, so it must not be served on a listener that tenants or workers can reach.
 pub struct DataRpcHandler {
     service: Arc<DataService>,
     durable_on_worker: bool,

@@ -29,15 +29,17 @@ pub enum Caller {
 impl Caller {
     /// Classify a verified client [`SvidId`] after the mTLS handshake.
     ///
-    /// A peer presenting `SvidRole::Log` on `expected_shard` (and matching
+    /// A peer presenting `SvidRole::Log` on `expected_shard` (when `Some`, and matching
     /// `expected_trust_domain` when supplied; the TLS verifier also enforces the trust domain)
-    /// is classified as [`Caller::DataNode`]. This matches [`crate::DataPeerShardServerVerifier`]
-    /// so cross-region data peers can sync and forward `Global` operations while non-data `Log`
-    /// shards (such as `rvisor-infra-log` shard `"0"`) remain classified as `Caller::Role(Log)`.
+    /// is classified as [`Caller::DataNode`]. When `expected_shard` is `None`, no peer is
+    /// classified as a data node (fail closed) and `SvidRole::Log` remains `Caller::Role(Log)`.
+    /// This matches [`crate::DataPeerShardServerVerifier`] so cross-region data peers can sync
+    /// and forward `Global` operations while non-data `Log` shards (such as `rvisor-infra-log`
+    /// shard `"0"`) remain classified as `Caller::Role(Log)`.
     pub fn from_verified_svid(
         svid: &SvidId,
         expected_trust_domain: Option<&str>,
-        expected_shard: &str,
+        expected_shard: Option<&str>,
     ) -> Result<Self, DataError> {
         if let Some(td) = expected_trust_domain
             && svid.trust_domain != td
@@ -51,7 +53,9 @@ impl Caller {
             DataError::Unauthorized(format!("failed to parse verified peer SVID role: {e}"))
         })?;
         Ok(match role {
-            SvidRole::Log { ref shard, .. } if shard == expected_shard => Self::DataNode,
+            SvidRole::Log { ref shard, .. } if expected_shard == Some(shard.as_str()) => {
+                Self::DataNode
+            }
             other => Self::Role(other.kind()),
         })
     }
@@ -122,17 +126,18 @@ pub const fn can_read_reserved(caller: Caller) -> bool {
     }
 }
 
-/// Returns `true` for the read opcodes listed in section 6 of `WIRE_PROTOCOL.md` (served after
-/// a `ReadIndex` round in Raft mode).
+/// Returns `true` for the pure read opcodes allowed to a read-only role on reserved namespaces.
+///
+/// `RingSeek` mutates server-stored reader cursors and is intentionally excluded; `RingFetch`
+/// with a non-empty `reader_id` is additionally gated by [`authorize_reserved_write`].
 ///
 /// Exhaustive over every [`Opcode`] variant so adding a new opcode to `proto.rs` without
 /// classifying it fails to compile.
 pub const fn is_read_opcode(opcode: Opcode) -> bool {
     match opcode {
-        // Section 6 read opcodes
+        // Pure read opcodes
         Opcode::ListObjects
         | Opcode::RingFetch
-        | Opcode::RingSeek
         | Opcode::RingStats
         | Opcode::QueueStatsV2
         | Opcode::DictGet
@@ -142,7 +147,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::LockCheck
         | Opcode::FutureAwait => true,
 
-        // Non-read opcodes (mutations, sync, and connection/session control)
+        // Non-read opcodes (mutations, cursor seeks, sync, and connection/session control)
         Opcode::Hello
         | Opcode::Ping
         | Opcode::OpenSession
@@ -154,6 +159,7 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
         | Opcode::BlobRoots
         | Opcode::SessionOpenFenced
         | Opcode::RingAppend
+        | Opcode::RingSeek
         | Opcode::QueuePut
         | Opcode::QueueGet
         | Opcode::QueueAck
@@ -196,6 +202,37 @@ pub fn authorize_reserved(
     authorize_reserved_slow(caller, opcode)
 }
 
+/// Check whether `caller` may modify state in a reserved namespace (used when a read opcode
+/// takes parameters that mutate state, such as `RingFetch` with a non-empty `reader_id`).
+#[inline]
+pub fn authorize_reserved_write(
+    caller: Caller,
+    is_reserved: bool,
+    opcode: Opcode,
+) -> Result<(), DataError> {
+    if !is_reserved {
+        return Ok(());
+    }
+    authorize_reserved_write_slow(caller, opcode)
+}
+
+/// `BlobRoots` lists the content hash of every spilled value in every namespace, so on an mTLS
+/// listener it answers only callers that may modify reserved namespaces (the collector presents
+/// an `api` identity).
+pub fn authorize_blob_roots(caller: Caller) -> Result<(), DataError> {
+    let role = match caller {
+        Caller::None | Caller::DataNode => return Ok(()),
+        Caller::Role(role) => role,
+    };
+    if matches!(reserved_access_for_role(role), ReservedAccess::ReadWrite) {
+        return Ok(());
+    }
+    Err(DataError::Unauthorized(format!(
+        "role '{}' is not permitted to run BlobRoots",
+        role_name(role)
+    )))
+}
+
 #[cold]
 fn authorize_reserved_slow(caller: Caller, opcode: Opcode) -> Result<(), DataError> {
     let role = match caller {
@@ -212,6 +249,22 @@ fn authorize_reserved_slow(caller: Caller, opcode: Opcode) -> Result<(), DataErr
     }
     Err(DataError::Unauthorized(format!(
         "role '{}' is not permitted to run {:?} on a reserved namespace",
+        role_name(role),
+        opcode
+    )))
+}
+
+#[cold]
+fn authorize_reserved_write_slow(caller: Caller, opcode: Opcode) -> Result<(), DataError> {
+    let role = match caller {
+        Caller::None | Caller::DataNode => return Ok(()),
+        Caller::Role(role) => role,
+    };
+    if matches!(reserved_access_for_role(role), ReservedAccess::ReadWrite) {
+        return Ok(());
+    }
+    Err(DataError::Unauthorized(format!(
+        "role '{}' is not permitted to modify reserved namespace state via {:?}",
         role_name(role),
         opcode
     )))
@@ -243,7 +296,7 @@ mod tests {
             // Ring (0x01xx)
             (Opcode::RingAppend, false),
             (Opcode::RingFetch, true),
-            (Opcode::RingSeek, true),
+            (Opcode::RingSeek, false),
             (Opcode::RingStats, true),
             // Queue (0x02xx)
             (Opcode::QueuePut, false),
@@ -378,6 +431,7 @@ mod tests {
     #[test]
     fn caller_from_verified_svid_classifies_data_nodes_and_roles() {
         let td = "rvisor.test";
+        let shard = Some(DEFAULT_DATA_SVID_SHARD);
         let same_region_data =
             SvidId::from_role(td, &SvidRole::log("us-west", DEFAULT_DATA_SVID_SHARD, "n1"))
                 .unwrap();
@@ -391,36 +445,68 @@ mod tests {
         let worker = SvidId::from_role(td, &SvidRole::worker("us-west", "w-1")).unwrap();
 
         assert_eq!(
-            Caller::from_verified_svid(&same_region_data, Some(td), DEFAULT_DATA_SVID_SHARD)
-                .unwrap(),
+            Caller::from_verified_svid(&same_region_data, Some(td), shard).unwrap(),
             Caller::DataNode
         );
         assert_eq!(
-            Caller::from_verified_svid(&cross_region_data, Some(td), DEFAULT_DATA_SVID_SHARD)
-                .unwrap(),
+            Caller::from_verified_svid(&cross_region_data, Some(td), shard).unwrap(),
             Caller::DataNode
         );
         assert_eq!(
-            Caller::from_verified_svid(&other_log_shard, Some(td), DEFAULT_DATA_SVID_SHARD)
-                .unwrap(),
+            Caller::from_verified_svid(&same_region_data, Some(td), None).unwrap(),
             Caller::Role(SvidRoleKind::Log)
         );
         assert_eq!(
-            Caller::from_verified_svid(&api, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::from_verified_svid(&other_log_shard, Some(td), shard).unwrap(),
+            Caller::Role(SvidRoleKind::Log)
+        );
+        assert_eq!(
+            Caller::from_verified_svid(&api, Some(td), shard).unwrap(),
             Caller::Role(SvidRoleKind::Api)
         );
         assert_eq!(
-            Caller::from_verified_svid(&autoscaler, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::from_verified_svid(&autoscaler, Some(td), shard).unwrap(),
             Caller::Role(SvidRoleKind::Autoscaler)
         );
         assert_eq!(
-            Caller::from_verified_svid(&worker, Some(td), DEFAULT_DATA_SVID_SHARD).unwrap(),
+            Caller::from_verified_svid(&worker, Some(td), shard).unwrap(),
             Caller::Role(SvidRoleKind::Worker)
         );
 
         let wrong_td = SvidId::from_role("other.td", &SvidRole::api("us-west", "api-1")).unwrap();
         assert_eq!(
-            Caller::from_verified_svid(&wrong_td, Some(td), DEFAULT_DATA_SVID_SHARD)
+            Caller::from_verified_svid(&wrong_td, Some(td), shard)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::Unauthorized
+        );
+
+        assert!(authorize_reserved_write(Caller::None, true, Opcode::RingFetch).is_ok());
+        assert!(authorize_reserved_write(Caller::DataNode, true, Opcode::RingFetch).is_ok());
+        assert!(
+            authorize_reserved_write(Caller::Role(SvidRoleKind::Api), true, Opcode::RingFetch)
+                .is_ok()
+        );
+        assert!(
+            authorize_reserved_write(
+                Caller::Role(SvidRoleKind::Autoscaler),
+                false,
+                Opcode::RingFetch
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            authorize_reserved_write(
+                Caller::Role(SvidRoleKind::Autoscaler),
+                true,
+                Opcode::RingFetch
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::Unauthorized
+        );
+        assert_eq!(
+            authorize_reserved_write(Caller::Role(SvidRoleKind::Worker), true, Opcode::RingFetch)
                 .unwrap_err()
                 .status_code(),
             StatusCode::Unauthorized
