@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Runs this crate's arm64 tests against KVM from an x86-64 Linux host: cross-builds them for
+# aarch64 musl, boots an arm64 Linux guest under QEMU TCG with emulated EL2 and a GICv3, and runs
+# them in that guest. For correctness only: nothing timed here is a benchmark number.
+#
+#   bash crates/rvisor-kernel-platform/tests/arm64_el2.sh [cargo test selectors]
+#
+# The selectors default to `--test acceptance_kvm_arm64`. Needs curl, cpio, python3, and either
+# qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+target=aarch64-unknown-linux-musl
+kernel_url=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot-3.21.10/vmlinuz-virt
+kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
+kernel=$PWD/target/el2/vmlinuz-virt
+busybox=target/fixtures/aarch64-linux-musl/busybox
+[ $# -gt 0 ] || set -- --test acceptance_kvm_arm64
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if ! echo "$kernel_sha256  $kernel" | sha256sum --check --status 2>/dev/null; then
+    mkdir -p "$(dirname "$kernel")"
+    curl -fsSL -o "$kernel" "$kernel_url"
+    echo "$kernel_sha256  $kernel" | sha256sum --check --quiet
+fi
+[ -x "$busybox" ] || cargo xtask fixtures --arch arm64
+
+root=$work/root
+mkdir -p "$root"/{bin,dev,proc,sys,tmp,tests}
+cp "$busybox" "$root/bin/busybox"
+cargo test -p rvisor-kernel-platform --target "$target" --no-run --message-format=json "$@" |
+    python3 -c '
+import json, shutil, sys
+for line in sys.stdin:
+    exe = json.loads(line).get("executable") if line.startswith("{") else None
+    if exe:
+        shutil.copy(exe, sys.argv[1])
+' "$root/tests"
+cat > "$root/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs dev /dev
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sys /sys
+/bin/busybox mount -t tmpfs tmp /tmp
+/bin/busybox uname -srm
+rc=0
+for t in /tests/*; do
+    "$t" --test-threads=1 --nocapture || rc=1
+done
+echo "el2-exit=$rc"
+/bin/busybox poweroff -f
+EOF
+chmod +x "$root/init"
+(cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) > "$work/initramfs.gz"
+
+qemu=(qemu-system-aarch64)
+if ! command -v qemu-system-aarch64 > /dev/null; then
+    qemu=(docker run --rm -i -v "$work:$work:ro" -v "$kernel:$kernel:ro" "${EL2_QEMU_IMAGE:-alpine:3.21}"
+        sh -c 'apk add -q qemu-system-aarch64 > /dev/null && exec qemu-system-aarch64 "$@"' qemu)
+fi
+"${qemu[@]}" --version | head -n 1
+timeout "${EL2_TIMEOUT:-900}" "${qemu[@]}" \
+    -machine virt,virtualization=on,gic-version=3 -cpu max -smp 2 -m 1024 \
+    -nographic -no-reboot -kernel "$kernel" -initrd "$work/initramfs.gz" \
+    -append "console=ttyAMA0 quiet panic=-1" < /dev/null | tee "$work/console.log"
+grep -q '^el2-exit=0' "$work/console.log"
