@@ -23,6 +23,7 @@ mod cursor;
 pub mod directory;
 pub mod functions;
 mod http;
+pub mod image_build_contexts;
 pub mod image_builds;
 pub mod internal_ingress;
 mod json;
@@ -65,6 +66,9 @@ pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
     MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
     validate_function_name,
+};
+pub use image_build_contexts::{
+    ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES, DEFAULT_MAX_CONTEXT_ENTRIES,
 };
 pub use image_builds::{
     DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_DEADLINE_OFFSET_MS, DEFAULT_BUILD_MEMORY_MIB,
@@ -176,6 +180,8 @@ pub struct ApiConfig {
     pub workflows: WorkflowStore,
     /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
     pub image_builds: ImageBuildStore,
+    /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
+    pub context_upload_limits: ContextUploadLimits,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -263,6 +269,7 @@ impl fmt::Debug for ApiConfig {
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
             .field("image_builds", &self.image_builds)
+            .field("context_upload_limits", &self.context_upload_limits)
             .field(
                 "spec_store",
                 &self.spec_store.as_ref().map(SpecStore::image_alias_count),
@@ -305,6 +312,7 @@ impl ApiConfig {
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
             image_builds: ImageBuildStore::new(),
+            context_upload_limits: ContextUploadLimits::default(),
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -438,6 +446,19 @@ impl ApiConfig {
     /// Override the unreferenced context expiry grace on [`Self::image_builds`].
     pub fn with_image_build_context_grace(mut self, grace: Duration) -> Self {
         self.image_builds = self.image_builds.with_context_grace(grace);
+        self
+    }
+
+    /// Override the streaming byte and entry budgets on `POST /v1/image-builds/contexts`.
+    pub fn with_context_upload_limits(
+        mut self,
+        max_uncompressed_bytes: u64,
+        max_entries: usize,
+    ) -> Self {
+        self.context_upload_limits = ContextUploadLimits {
+            max_uncompressed_bytes,
+            max_entries,
+        };
         self
     }
 
@@ -620,6 +641,7 @@ impl ApiServer {
             functions: Arc::new(FunctionPoolStore::default()),
             workflows: config.workflows,
             image_builds: config.image_builds,
+            context_upload_limits: config.context_upload_limits,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
@@ -715,6 +737,14 @@ impl ApiServer {
                                             &client_stop,
                                             request_read_timeout,
                                             |req| dispatch_request(req, &client_state),
+                                            image_build_contexts::is_context_upload_route,
+                                            |req, body| {
+                                                image_build_contexts::handle_upload_context(
+                                                    req,
+                                                    body,
+                                                    &client_state,
+                                                )
+                                            },
                                         )
                                     {
                                         console::relay(*upgrade, stream, buffered, &client_state);
