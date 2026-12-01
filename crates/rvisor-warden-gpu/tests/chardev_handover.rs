@@ -31,10 +31,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_abi::mm::{MAP_FIXED, MAP_SHARED, PROT_READ, PROT_WRITE};
 use rvisor_kernel_core::{ExtentRun, Prot};
 use rvisor_kernel_fs::{
     CreateInodeSpec, FdTable, FileOpContext, FileOps, Filesystem, GuestMemoryIo, IoctlFileContext,
-    MemFs, MountFlags, OpenFlags, Vfs, makedev,
+    MemFs, MmapRequest, MountFlags, OpenFlags, Vfs, makedev,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_warden_gpu::abi::constants as c;
@@ -45,15 +46,17 @@ use rvisor_warden_gpu::abi::structs::{
 use rvisor_warden_gpu::abi::{NvHandle, NvP64};
 use rvisor_warden_gpu::broker_transport::{GpuioBrokerTransport, NESTED_ARENA_ALIGN};
 use rvisor_warden_gpu::chardev::{
-    NVIDIA_CTL_MINOR, NVIDIA_FILE_KIND, NVIDIA_MAJOR, NVIDIA_UVM_MAJOR, NvidiaChardevHandoverState,
-    NvidiaDeviceFile, install_nvidia_devices, install_nvidia_devices_from_handover,
+    DeviceRegistry, NVIDIA_CTL_MINOR, NVIDIA_FILE_KIND, NVIDIA_MAJOR, NVIDIA_UVM_MAJOR,
+    NvidiaChardevHandoverState, NvidiaDeviceFile, install_nvidia_devices,
+    install_nvidia_devices_from_handover, install_nvidia_devices_mappable,
 };
 use rvisor_warden_gpu::nvidia::{
     GpuUuid, HostGpuConfig, NV01_ROOT_CLIENT, NvidiaProxy, VIRTUAL_GPU_ID_BASE,
 };
+use rvisor_warden_gpu::object_tree::NonCheckpointableReason;
 use rvisor_warden_gpu::passthrough::{
     BrokerFdId, BrokerTransport, CapabilityMask, GuestPin, PassthroughError, PollNotifier,
-    StagedIoctl, TransientMapId, TransientMapping,
+    StagedIoctl, TransientMapId, TransientMapping, VirtualDeviceKind,
 };
 use rvisor_warden_gpuio::{
     BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor, IoctlExecutor,
@@ -1035,4 +1038,157 @@ fn standby_install_rolls_back_dev_nodes_on_duplicate_file_ops_registration() {
 
     // Resume and clean up Warden A.
     file_a.resume_after_aborted_handover();
+}
+
+struct NoopRegistry(AtomicU32);
+
+impl DeviceRegistry for NoopRegistry {
+    fn register(&self, _fd: OwnedFd) -> Result<u32, Errno> {
+        Ok(self.0.fetch_add(1, Ordering::Relaxed))
+    }
+    fn unregister(&self, _device_id: u32) {}
+}
+
+#[test]
+fn handover_with_mapped_uvm_descriptor_refuses_checkpoint_until_closed() {
+    let uvm_req = |addr: u64, len: u64| MmapRequest {
+        addr,
+        len,
+        prot: PROT_READ | PROT_WRITE,
+        flags: MAP_SHARED | MAP_FIXED,
+        offset: addr,
+        page_size: 4096,
+    };
+
+    for (tag, add_managed) in [("uvm-plain", false), ("uvm-managed", true)] {
+        let dir = TempDir::new(tag);
+        let broker = InProcessBroker::start(&dir);
+
+        let env_a = host_vfs();
+        let (t_a, _) = CountingGpuioTransport::new(
+            GpuioBrokerTransport::attach_active(&broker.socket_path).unwrap(),
+        );
+        let proxy_a = Arc::new(
+            NvidiaProxy::with_driver_version_str(
+                t_a,
+                vec![host_gpu_config()],
+                CapabilityMask::DEFAULT_COMPUTE,
+                DRIVER_VERSION,
+                false,
+            )
+            .unwrap()
+            .with_dev_dir(broker.dev_dir.to_str().unwrap()),
+        );
+        let file_a = install_nvidia_devices_mappable(
+            &env_a.vfs,
+            &env_a.thread,
+            &env_a.dev,
+            proxy_a,
+            Arc::new(NoopRegistry(AtomicU32::new(1))),
+        )
+        .unwrap();
+
+        let uvm_fd = env_a
+            .vfs
+            .open(
+                &env_a.thread,
+                env_a.fs_ctx,
+                &env_a.fds,
+                b"/dev/nvidia-uvm",
+                OpenFlags::RDWR,
+                0,
+            )
+            .unwrap();
+        let uvm_gfd = file_a
+            .proxy()
+            .passthrough()
+            .open_fds()
+            .into_iter()
+            .find(|f| f.device_kind == VirtualDeviceKind::NvidiaUvm)
+            .unwrap()
+            .guest_fd;
+
+        let plain_map = env_a
+            .vfs
+            .mmap_device(
+                &env_a.thread,
+                &env_a.fds,
+                uvm_fd,
+                &uvm_req(0x3000_0000, 2 << 20),
+            )
+            .unwrap();
+        let managed_map = add_managed.then(|| {
+            env_a
+                .vfs
+                .mmap_device(
+                    &env_a.thread,
+                    &env_a.fds,
+                    uvm_fd,
+                    &uvm_req(0x3200_0000, 64 << 20),
+                )
+                .unwrap()
+        });
+        if add_managed {
+            assert_eq!(
+                file_a.proxy().check_checkpointable().unwrap_err(),
+                vec![NonCheckpointableReason::UvmMappings {
+                    guest_fd: uvm_gfd,
+                    count: 2,
+                    bytes: 66 << 20,
+                }]
+            );
+        } else {
+            assert!(file_a.proxy().check_checkpointable().is_ok());
+        }
+
+        let wire = file_a
+            .quiesce_and_export_handover(Duration::from_secs(2))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let decoded = NvidiaChardevHandoverState::decode(&wire).unwrap();
+
+        let env_b = host_vfs();
+        let (t_b, _) = CountingGpuioTransport::new(
+            GpuioBrokerTransport::attach_standby(&broker.socket_path).unwrap(),
+        );
+        let file_b = install_nvidia_devices_from_handover(
+            &env_b.vfs,
+            &env_b.thread,
+            Some(&env_b.dev),
+            t_b,
+            decoded,
+            Some(Arc::new(NoopRegistry(AtomicU32::new(1)))),
+            |pe| Ok(GuestPin::new(pe.extent, pe.address_space, || {})),
+        )
+        .unwrap();
+        file_b
+            .proxy()
+            .passthrough()
+            .broker()
+            .inner()
+            .commit_active()
+            .unwrap();
+        file_b.commit_active();
+
+        file_a.mark_handed_over();
+        drop(managed_map);
+        drop(plain_map);
+        drop(env_a);
+        drop(file_a);
+
+        assert_eq!(
+            file_b.proxy().check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade { guest_fd: uvm_gfd }]
+        );
+
+        let off = AtomicU64::new(0);
+        file_b.release(&synthetic_release_ctx(
+            &env_b.thread,
+            &off,
+            u64::from(uvm_gfd.0),
+            u64::MAX - 1,
+        ));
+        assert!(file_b.proxy().check_checkpointable().is_ok());
+    }
 }
