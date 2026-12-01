@@ -31,7 +31,7 @@ Shared contract between `rvisor-infra-data` (Rust server/client), `rvisor-worker
 
 ## 3. Status Codes (`u16`)
 
-The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). A read changes nothing whatever its status.
+The outcome column says what a response with that status means for a mutating request: the request was **applied**, **not applied**, or its outcome is **unknown** (it may have been applied, now or after the server restarts). `Timeout` is the only status whose outcome is unknown. A read changes nothing whatever its status.
 
 | code | status | payload | outcome | what a client may do |
 |---:|---|---|---|---|
@@ -42,7 +42,7 @@ The outcome column says what a response with that status means for a mutating re
 | `4` | `KindMismatch` | `msg: str` | not applied | |
 | `5` | `AlreadyExists` | `msg: str` | not applied | |
 | `6` | `RingLagged` | `requested_seq: u64, earliest_seq: u64, tail_seq: u64, msg: str` | not applied (a read) | seek forward and fetch again |
-| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later |
+| `7` | `LockContended` | `current_token: u64, expires_at_ms: u64, msg: str` | not applied | acquire again later; also the answer when `wait_ms` ran out |
 | `8` | `LockExpired` | `expired_at_ms: u64, last_token: u64, msg: str` | not applied | |
 | `9` | `LockTaken` | `current_token: u64, current_holder: str, msg: str` | not applied | |
 | `10` | `LockNotHeld` | `msg: str` | not applied | |
@@ -60,7 +60,7 @@ The outcome column says what a response with that status means for a mutating re
 
 A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
 
-`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a `LockAcquire` whose `wait_ms` ran out granted nothing, and a server that timed out reading a request never ran it. The unknown causes:
+`Timeout` is unknown in every case so that one rule is enough, although one of its causes is definite: a server that timed out reading a request never ran it. A `LockAcquire` whose `wait_ms` ran out granted nothing and answers `LockContended`, never `Timeout`. The unknown causes:
 
 - **Raft mode:** a proposal that failed after it reached Raft (section 6).
 - **Local WAL (`--durability fdatasync`):** a write or `fdatasync` of the WAL failed and the batch could not be removed from the file. The server first truncates the file back to the length of its last successful sync and syncs that; when both succeed, the batch can never be replayed and its writers get `InternalError` (not applied). Only when that repair fails too do they get `Timeout`: their records may still be in the file, and a restart replays whatever of them is there. A page Linux failed to write back may be marked clean and stay readable from the page cache without being on disk, so a restart within the same boot can replay a batch that a power loss would then drop. Treat a state directory that produced this `Timeout` as suspect until its device has been checked.
@@ -200,7 +200,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 ### Lock / RLock / RWLock (`0x05xx`)
 - `0x0501` `LockAcquire`:
   - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
-  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended` / `Timeout`; `Cancelled` if the lock goes away during the wait)
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended`, at once when `wait_ms` is `0` and otherwise when it ran out; `Cancelled` if the lock goes away during the wait; `Timeout` only when the grant's commit failed and may still apply)
 - `0x0502` `LockRelease`:
   - Req: `object_id: u64, holder_id: str, fencing_token: u64`
   - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)

@@ -1528,14 +1528,11 @@ def _acquire_with_timeout(
                 wait_ms=chunk_ms,
             )
             return res.fencing_token, res.expires_at_ms, res.reentrant_depth
-        except DataTimeoutError:
-            if deadline is None:
-                continue
-            if time.monotonic() >= deadline:
-                raise
-        except LockContendedError:
+        except LockContendedError as exc:
             if deadline is not None and time.monotonic() >= deadline:
-                raise
+                raise DataTimeoutError(
+                    f"timed out after {timeout}s waiting to acquire lock"
+                ) from exc
             time.sleep(0.005)
 
 
@@ -1738,7 +1735,7 @@ class Lock(_DataObject):
                 ttl_ms=ttl_ms,
                 wait_ms=0,
             )
-        except (LockContendedError, DataTimeoutError):
+        except LockContendedError:
             return None
         return self._make_handle(
             state, res.fencing_token, res.expires_at_ms, res.reentrant_depth
@@ -2052,7 +2049,7 @@ class RWLock(_DataObject):
                 ttl_ms=ttl_ms,
                 wait_ms=0,
             )
-        except (LockContendedError, DataTimeoutError):
+        except LockContendedError:
             return None
         return self._make_rw_handle(
             holder_id=hid,

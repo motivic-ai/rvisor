@@ -1128,7 +1128,7 @@ class _MockRvdtServer:
                         w.write_u32(granted.depth)
                         return int(StatusCode.OK), w.to_bytes()
 
-                    if wait_ms == 0:
+                    if wait_ms == 0 or time.monotonic() >= deadline:
                         cur_tok = (
                             ls.exclusive.fencing_token
                             if ls.exclusive is not None
@@ -1145,8 +1145,8 @@ class _MockRvdtServer:
                         w.write_str("lock is held by another holder")
                         return int(StatusCode.LOCK_CONTENDED), w.to_bytes()
 
-                    if time.monotonic() >= deadline or self._stop.is_set():
-                        return self._err_str(StatusCode.TIMEOUT, "timed out waiting for lock")
+                    if self._stop.is_set():
+                        return self._err_str(StatusCode.DRAINING, "server is shutting down")
                     self._cond.wait(timeout=min(0.05, max(0.005, deadline - time.monotonic())))
 
             if opcode == Opcode.LOCK_RELEASE:
@@ -1898,6 +1898,112 @@ class TestDataPrimitives(unittest.TestCase):
             s2.release()
         finally:
             s1.delete()
+
+    def test_lock_wait_expiry_status_and_sdk_behavior(self) -> None:
+        # Low-level DataClient surfaces wire status 7 (LockContendedError, non-ambiguous)
+        # when wait_ms expires, while high-level Lock/RLock/RWLock.acquire(timeout=...)
+        # still raises DataTimeoutError (rvisor.TimeoutError) to callers.
+        lk1 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        lk2 = rvisor.Lock("wait-status-lk", ttl=5.0)
+        rl1 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rl2 = rvisor.RLock("wait-status-rlk", ttl=5.0)
+        rw = rvisor.RWLock("wait-status-rw", ttl=5.0)
+        try:
+            with lk1:
+                t1 = lk1.fencing_token
+                assert t1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as raw_cm:
+                    lk2._client.lock_acquire(
+                        lk2.object_id,
+                        lk2.holder_id,
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(raw_cm.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(raw_cm.exception.current_token, t1)
+                self.assertGreater(raw_cm.exception.expires_at_ms, 0)
+
+                with self.assertRaises(rvisor.LockContendedError):
+                    lk2.acquire(timeout=0)
+                with self.assertRaises(rvisor.DataTimeoutError) as to_cm:
+                    lk2.acquire(timeout=0.04)
+                self.assertIsInstance(to_cm.exception, rvisor.TimeoutError)
+                self.assertIsNone(lk2.try_acquire())
+
+            with rl1:
+                rt1 = rl1.fencing_token
+                assert rt1 is not None
+                with self.assertRaises(rvisor.LockContendedError) as r_raw:
+                    rl2._client.lock_acquire(
+                        rl2.object_id,
+                        rl2.holder_id,
+                        LockMode.REENTRANT,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(r_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(r_raw.exception.current_token, rt1)
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    rl2.acquire(timeout=0.04)
+
+            with rw.read_lock() as rh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-writer",
+                        LockMode.EXCLUSIVE,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_raw.exception.current_token, rh.fencing_token)
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    rw.acquire_write(timeout=0.04)
+
+            with rw.write_lock() as wh:
+                with self.assertRaises(rvisor.LockContendedError) as rw_read_raw:
+                    rw._client.lock_acquire(
+                        rw.object_id,
+                        "raw-reader",
+                        LockMode.SHARED,
+                        ttl_ms=5_000,
+                        wait_ms=25,
+                    )
+                self.assertEqual(rw_read_raw.exception.status_code, int(StatusCode.LOCK_CONTENDED))
+                self.assertEqual(rw_read_raw.exception.current_token, wh.fencing_token)
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    rw.acquire_read(timeout=0.04)
+
+            # Ambiguous status-16 DataTimeoutError (e.g., Raft proposal timeout) must NEVER
+            # be retried by Lock.acquire(timeout=None) or swallowed by try_acquire().
+            calls = 0
+
+            def _raise_proposal_timeout(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                raise rvisor.DataTimeoutError("raft proposal timed out")
+
+            orig_acquire = lk2._client.lock_acquire
+            lk2._client.lock_acquire = _raise_proposal_timeout  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    lk2.acquire(timeout=None)
+                self.assertEqual(calls, 1)
+
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    lk2.acquire(timeout=0.5)
+                self.assertEqual(calls, 2)
+
+                with self.assertRaises(rvisor.DataTimeoutError):
+                    lk2.try_acquire()
+                self.assertEqual(calls, 3)
+            finally:
+                lk2._client.lock_acquire = orig_acquire  # type: ignore[method-assign]
+        finally:
+            lk1.delete()
+            rl1.delete()
+            rw.delete()
 
     def test_future_sync_asyncio_serialize_pickle_error_and_fanout(self) -> None:
         handle, control = rvisor.Future()
