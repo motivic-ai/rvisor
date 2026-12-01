@@ -198,6 +198,7 @@ fn b0_cold_boot_spec_is_index_blob_listing_image_ref() {
         argv: vec!["/bin/spinloop".into(), "--graceful".into()],
         env: vec!["PATH=/bin".into(), "RVISOR_GATE=G1".into()],
         tty: false,
+        options: Default::default(),
     };
 
     let (spec_id, _) = store

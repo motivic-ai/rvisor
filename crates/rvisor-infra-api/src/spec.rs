@@ -198,6 +198,7 @@ impl SpecStore {
             argv: inline.argv,
             env: inline.env,
             tty: inline.tty,
+            options: Default::default(),
         }
         .encode()
         .map_err(|e| ComposeError::Invalid(e.to_string()))?;
