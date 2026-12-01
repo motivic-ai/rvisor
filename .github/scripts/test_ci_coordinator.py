@@ -15,6 +15,16 @@ from heartbeat import CoordinatorHeartbeat
 
 
 class CoordinatorTests(unittest.TestCase):
+    def test_the_job_vm_and_the_shard_vms_get_the_same_machine_settings(self):
+        wanted = ["chgrp runner /dev/net/tun", "chmod g+rw /dev/net/tun",
+                  "sysctl -q -w net.ipv4.tcp_mem='92568 123424 185136'"]
+        start = (GITHUB / "modal/start.sh").read_text().splitlines()
+        self.assertEqual([line for line in start if line in wanted], wanted)
+        self.assertLess(start.index(wanted[-1]), next(i for i, line in enumerate(start) if "Runner.Listener" in line))
+        shards = (GITHUB / "modal/shard_bench.py").read_text().split("def devices(sb):")[1].split("\ndef ")[0]
+        self.assertEqual([line for line in wanted if line in shards], wanted)
+        self.assertIn("login=False", shards)  # as root, like start.sh
+
     def test_hosted_gate_uses_bounded_numeric_lease(self):
         workflow = (GITHUB / "workflows/ci-coordinator.yml").read_text()
         gate = textwrap.dedent(workflow.split("        run: |\n")[1])
