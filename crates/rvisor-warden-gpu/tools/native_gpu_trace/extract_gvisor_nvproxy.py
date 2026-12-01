@@ -178,53 +178,75 @@ def clean_handler(expr: str) -> str:
     return expr.strip().replace("nvgpu.", "")
 
 
-def split_top_level_comma(s: str, path: Path, text: str, offset: int) -> Tuple[str, str]:
+def skip_go_literal(text: str, pos: int, end: int) -> int:
+    quote = text[pos]
+    i = pos + 1
+    if quote == "`":
+        close = text.find("`", i, end)
+        return end if close == -1 else close + 1
+    while i < end:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return end
+
+
+def iter_top_level(text: str, start: int, end: int):
     depth = 0
-    for i, ch in enumerate(s):
-        if ch in "([":
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch in ('"', "`", "'"):
+            i = skip_go_literal(text, i, end)
+            continue
+        if ch in "({[":
             depth += 1
-        elif ch in ")]":
+        elif ch in ")}]":
+            if depth == 0:
+                yield i
+                return
             depth -= 1
-        elif ch == "," and depth == 0:
-            return s[:i].strip(), s[i + 1 :].strip()
-    raise parse_err(path, text, offset, f"cannot split handler args: {s!r}")
+        elif depth == 0:
+            yield i
+        i += 1
 
 
 def find_matching(text: str, start: int, open_ch: str, close_ch: str, path: Path) -> int:
-    depth = 0
-    quote: Optional[str] = None
-    esc = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if quote is not None:
-            if quote == "`":
-                if ch == "`":
-                    quote = None
-                continue
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "`", "'"):
-            quote = ch
-        elif ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return i
+    for i in iter_top_level(text, start + 1, len(text)):
+        if text[i] == close_ch:
+            return i
     raise parse_err(path, text, start, f"unmatched {open_ch!r}")
+
+
+def split_top_level_args(text: str, start: int, end: int) -> List[Tuple[int, str]]:
+    args: List[Tuple[int, str]] = []
+    arg_start = start
+    for i in iter_top_level(text, start, end):
+        if text[i] == ",":
+            raw = text[arg_start:i]
+            lead = len(raw) - len(raw.lstrip())
+            args.append((arg_start + lead, raw.strip()))
+            arg_start = i + 1
+    raw = text[arg_start:end]
+    if raw.strip():
+        lead = len(raw) - len(raw.lstrip())
+        args.append((arg_start + lead, raw.strip()))
+    return args
 
 
 def parse_handler_call(call_expr: str, path: Path, text: str, offset: int) -> Tuple[str, str]:
     m = re.match(r"^(?:fe|ctrl|alloc|uvm)Handler\((.*)\)$", call_expr.strip(), re.S)
     if not m:
         raise parse_err(path, text, offset, f"unexpected handler expression: {call_expr!r}")
-    fn_expr, cap_expr = split_top_level_comma(m.group(1), path, text, offset)
-    return clean_handler(fn_expr), parse_caps(cap_expr, path, text, offset)
+    inner = m.group(1)
+    args = split_top_level_args(inner, 0, len(inner))
+    if len(args) != 2:
+        raise parse_err(path, text, offset, f"cannot split handler args: {inner!r}")
+    return clean_handler(args[0][1]), parse_caps(args[1][1], path, text, offset)
 
 
 def skip_ws(text: str, pos: int, end: int, extra: str = "") -> int:
@@ -356,43 +378,6 @@ def parse_abi_body(text: str, body_start: int, body_end: int, path: Path) -> Tup
     return parent, ops
 
 
-def split_top_level_args(text: str, start: int, end: int) -> List[Tuple[int, str]]:
-    args: List[Tuple[int, str]] = []
-    depth = 0
-    quote: Optional[str] = None
-    esc = False
-    arg_start = start
-    for i in range(start, end):
-        ch = text[i]
-        if quote is not None:
-            if quote == "`":
-                if ch == "`":
-                    quote = None
-                continue
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "`", "'"):
-            quote = ch
-        elif ch in "({[":
-            depth += 1
-        elif ch in ")}]":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            raw = text[arg_start:i]
-            lead = len(raw) - len(raw.lstrip())
-            args.append((arg_start + lead, raw.strip()))
-            arg_start = i + 1
-    raw = text[arg_start:end]
-    lead = len(raw) - len(raw.lstrip())
-    args.append((arg_start + lead, raw.strip()))
-    return args
-
-
 def parse_version_go(version_go: Path) -> Tuple[Dict[str, Tuple], Dict[str, Tuple]]:
     """Returns (by_var, by_version) mapping to either ('alias', parent_var) or ('body', parent, ops)."""
     text = strip_go_comments(version_go.read_text())
@@ -499,93 +484,23 @@ def scan_switch_cases(
 ) -> List[Tuple[int, List[str], str]]:
     """Scans top-level `case` clauses of a switch body, tracking brace depth."""
     markers: List[Tuple[str, int, str, int]] = []
-    depth = 0
-    pdepth = 0
-    quote: Optional[str] = None
-    esc = False
-    i = sw_start + 1
-    while i < sw_end:
-        ch = text[i]
-        if quote is not None:
-            if quote == "`":
-                if ch == "`":
-                    quote = None
-                i += 1
-                continue
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == quote:
-                quote = None
-            i += 1
+    skip_until = 0
+    for i in iter_top_level(text, sw_start + 1, sw_end):
+        if i < skip_until:
             continue
-        if ch in ('"', "`", "'"):
-            quote = ch
-            i += 1
+        if i > sw_start + 1 and (text[i - 1].isalnum() or text[i - 1] == "_"):
             continue
-        if ch == "{":
-            depth += 1
-            i += 1
+        if text.startswith("case", i) and i + 4 < sw_end and not (text[i + 4].isalnum() or text[i + 4] == "_"):
+            colon = next((j for j in iter_top_level(text, i + 4, sw_end) if text[j] == ":"), -1)
+            if colon == -1:
+                raise parse_err(path, text, i, "unterminated case clause in switch")
+            markers.append(("case", i, text[i + 4 : colon].strip(), colon + 1))
+            skip_until = colon + 1
             continue
-        if ch == "}":
-            depth -= 1
-            i += 1
-            continue
-        if ch in "([":
-            pdepth += 1
-            i += 1
-            continue
-        if ch in ")]":
-            pdepth -= 1
-            i += 1
-            continue
-        if depth == 0 and pdepth == 0:
-            prev_word = i > sw_start + 1 and (text[i - 1].isalnum() or text[i - 1] == "_")
-            if not prev_word and text.startswith("case", i) and i + 4 < sw_end and not (text[i + 4].isalnum() or text[i + 4] == "_"):
-                j = i + 4
-                cp = 0
-                cq: Optional[str] = None
-                ce = False
-                colon = -1
-                while j < sw_end:
-                    c2 = text[j]
-                    if cq is not None:
-                        if cq == "`":
-                            if c2 == "`":
-                                cq = None
-                            j += 1
-                            continue
-                        if ce:
-                            ce = False
-                        elif c2 == "\\":
-                            ce = True
-                        elif c2 == cq:
-                            cq = None
-                        j += 1
-                        continue
-                    if c2 in ('"', "`", "'"):
-                        cq = c2
-                    elif c2 in "([{":
-                        cp += 1
-                    elif c2 in ")]}":
-                        cp -= 1
-                    elif c2 == ":" and cp == 0:
-                        colon = j
-                        break
-                    j += 1
-                if colon == -1:
-                    raise parse_err(path, text, i, "unterminated case clause in switch")
-                markers.append(("case", i, text[i + 4 : colon].strip(), colon + 1))
-                i = colon + 1
-                continue
-            if not prev_word:
-                dm = re.match(r"default\s*:", text[i:sw_end])
-                if dm:
-                    markers.append(("default", i, "", i + dm.end()))
-                    i += dm.end()
-                    continue
-        i += 1
+        dm = re.match(r"default\s*:", text[i:sw_end])
+        if dm:
+            markers.append(("default", i, "", i + dm.end()))
+            skip_until = i + dm.end()
 
     out: List[Tuple[int, List[str], str]] = []
     for idx, (kind, pos, expr_str, body_start) in enumerate(markers):
@@ -730,7 +645,10 @@ def run_self_test() -> int:
             "\t\t\tabi := v535()\n"
             "\t\t\t// Delete then re-add CMD_A; add then delete CMD_B.\n"
             "\t\t\tdelete(abi.controlCmd, nvgpu.CMD_A)\n"
-            "\t\t\tabi.controlCmd[nvgpu.CMD_A] = ctrlHandler(rmControlV2, nvconf.CapGraphics|nvconf.CapFabricIMEXManagement)\n"
+            "\t\t\tabi.controlCmd[nvgpu.CMD_A] = ctrlHandler(\n"
+            "\t\t\t\trmControlV2,\n"
+            "\t\t\t\tnvconf.CapGraphics|nvconf.CapFabricIMEXManagement,\n"
+            "\t\t\t)\n"
             "\t\t\tabi.controlCmd[nvgpu.CMD_B] = ctrlHandler(rmControlSimple, compUtil)\n"
             "\t\t\tdelete(abi.controlCmd, nvgpu.CMD_B)\n"
             "\t\t\tabi.frontendIoctl[nvgpu.NV_ESC_RM_VID_HEAP_CONTROL] = feHandler(rmVidHeapControlWithOSDescriptor, compUtil)\n"
@@ -738,7 +656,14 @@ def run_self_test() -> int:
             "\t\t\tabi.getInfo = func() *DriverABIInfo { return prevGetInfo() }\n"
             "\t\t\treturn abi\n"
             "\t\t}\n"
-            "\t\t_ = addDriverABI(580, 2, 3, \"a\", \"b\", helper)\n"
+            "\t\t_ = addDriverABI(\n"
+            "\t\t\t580,\n"
+            "\t\t\t2,\n"
+            "\t\t\t3,\n"
+            "\t\t\t\"a\",\n"
+            "\t\t\t\"b\",\n"
+            "\t\t\thelper,\n"
+            "\t\t)\n"
             "\t})\n"
             "}\n"
         )

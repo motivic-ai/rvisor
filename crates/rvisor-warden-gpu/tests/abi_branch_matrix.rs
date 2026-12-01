@@ -781,36 +781,7 @@ fn all_six_branches_refuse_intentional_step5_isolation_denials_before_driver() {
         let client = rig.client();
         let dev = 0x2001;
         let sub = 0x3001;
-        assert_eq!(
-            rig.alloc(
-                client,
-                client,
-                dev,
-                c::NV01_DEVICE_0.raw(),
-                Some(
-                    &Nv0080AllocParameters {
-                        h_client_share: NvHandle(client),
-                        ..Default::default()
-                    }
-                    .to_bytes()
-                ),
-            )
-            .out
-            .status,
-            0
-        );
-        assert_eq!(
-            rig.alloc(
-                client,
-                dev,
-                sub,
-                c::NV20_SUBDEVICE_0.raw(),
-                Some(&Nv2080AllocParameters::default().to_bytes()),
-            )
-            .out
-            .status,
-            0
-        );
+        alloc_device_and_subdevice(&rig, client, dev, sub);
 
         let before = rig.dispatched();
 
@@ -910,6 +881,36 @@ fn all_six_branches_refuse_intentional_step5_isolation_denials_before_driver() {
             rig.dispatched(),
             before,
             "branch {ver}: no intentional Step 5 denial may reach the host driver"
+        );
+
+        // NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS requires GRAPHICS in DriverAbi;
+        // verify the by-name refusal still rejects it when GRAPHICS is granted.
+        let grig = Rig::with(
+            CapabilityMask::DEFAULT_COMPUTE.union(CapabilityMask::GRAPHICS),
+            ver,
+        );
+        let gclient = grig.client();
+        let gbefore = grig.dispatched();
+        let gsync_size = abi
+            .rm_control(c::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS)
+            .unwrap()
+            .max_payload as usize;
+        let gsync_resp = grig.control(
+            gclient,
+            gclient,
+            c::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS,
+            &vec![0u8; gsync_size],
+        );
+        assert_eq!(gsync_resp.ret, Ok(0), "branch {ver} graphics GSYNC");
+        assert_eq!(
+            gsync_resp.out.status,
+            c::NV_ERR_NOT_SUPPORTED,
+            "branch {ver} GSYNC_GET_ATTACHED_IDS must stay refused with GRAPHICS"
+        );
+        assert_eq!(
+            grig.dispatched(),
+            gbefore,
+            "branch {ver}: GSYNC_GET_ATTACHED_IDS must not reach the driver with GRAPHICS"
         );
     }
 }
