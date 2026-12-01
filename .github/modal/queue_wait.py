@@ -10,7 +10,8 @@ import sys
 def summarise(lines):
     first = {}
     for line in lines:
-        found = re.match(r"Job (\d+): (merge queue|ordinary) job waited (\d+) s for a slot$", line.strip())
+        # A supervisor may put a timestamp in front of the line.
+        found = re.search(r"(?:^|\s)Job (\d+): (merge queue|ordinary) job waited (\d+) s for a slot$", line.strip())
         if found:  # a job whose runner failed is offered again; its first slot is the wait
             first.setdefault(found[1], (found[2], int(found[3])))
     rows = []

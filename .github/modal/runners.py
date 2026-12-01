@@ -355,7 +355,10 @@ def queued(repo, run_id, workflow_id, seen=None):
             ours = job["status"] == "in_progress" and job.get("runner_name") == f"rvisor-modal-{job['id']}"
             if ((job["status"] == "queued" or ours) and job["name"] == f"Linux ({arch})"
                     and job["labels"] == [label] and authorized(repo, run, default_modal)):
-                merge_queue = run["event"] == "merge_group" or (run.get("head_branch") or "").startswith("trunk-merge/")
+                # The branch name counts only in this repository: a fork can name a branch anything.
+                merge_queue = run["event"] == "merge_group" or (
+                    (run.get("head_branch") or "").startswith("trunk-merge/")
+                    and (run.get("head_repository") or {}).get("full_name") == repo)
                 jobs.append(({**job, "merge_queue": merge_queue}, arch, label))
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
@@ -460,7 +463,8 @@ def serve(args, app):
                 if job["id"] not in active and len(active) < args.max_runners:
                     if job["status"] == "queued":
                         kind = "merge queue" if job.get("merge_queue") else "ordinary"
-                        print(f"Job {job['id']}: {kind} job waited {waited(job, now):.0f} s for a slot", flush=True)
+                        # This clock may be behind GitHub's by a little.
+                        print(f"Job {job['id']}: {kind} job waited {max(0.0, waited(job, now)):.0f} s for a slot", flush=True)
                     active[job["id"]] = pool.submit(provision, args.repo, app, images, job, arch, label, arch in memory_arches, args.shards)
             time.sleep(10)
 

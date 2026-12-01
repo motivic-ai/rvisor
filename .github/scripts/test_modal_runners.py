@@ -326,9 +326,10 @@ class ModalPilot(unittest.TestCase):
             return [offer(81, "queued"), offer(82, "queued"), offer(83, "in_progress"), offer(84, "in_progress")], None
         future = Mock()
         future.done.return_value = False
-        with patch.object(runners, "provision") as provision:
+        with patch.object(runners, "provision") as provision, patch("builtins.print") as said:
             pool = self.serve(scan, future, heartbeat=Mock())  # with a heartbeat the scan goes on when the slots are full
         self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [83, 84])
+        said.assert_not_called()  # a job that already has its runner did not wait for a slot here
         self.assertIs(pool.submit.call_args.args[0], provision)
 
     def test_a_coordinator_started_while_github_refuses_calls_waits_and_asks_for_the_workflow_once(self):
@@ -403,13 +404,17 @@ class ModalPilot(unittest.TestCase):
 
     def test_an_ordinary_job_that_has_waited_thirty_minutes_is_ordered_with_the_merge_queue_entries(self):
         offers = [(81, "2026-12-01T14:30:00Z", False), (82, "2026-12-01T14:55:00Z", True), (83, "2026-12-01T14:50:00Z", True)]
-        self.assertEqual(self.started(offers)[0], [81, 83])
+        ids, said = self.started(offers)
+        self.assertEqual(ids, [81, 83])
+        self.assertEqual(said[0], "Job 81: ordinary job waited 1800 s for a slot")  # ordered with the entries, still ordinary
         self.assertEqual(self.started(offers, now="2026-12-01T14:59:59Z")[0], [83, 82])  # one second short of the limit
 
     def test_with_no_merge_queue_entry_waiting_ordinary_jobs_take_the_slots_oldest_first(self):
         ids, said = self.started([(82, "2026-12-01T14:55:00Z", False), (81, "2026-12-01T14:50:00Z", False)])
         self.assertEqual(ids, [81, 82])
         self.assertEqual(said[0], "Job 81: ordinary job waited 600 s for a slot")
+        ids, said = self.started([(81, "2026-12-01T15:00:02Z", False)])  # GitHub's clock is ahead of this one
+        self.assertEqual(said, ["Job 81: ordinary job waited 0 s for a slot"])
 
     def test_a_job_is_marked_as_a_merge_queue_entry_by_its_run(self):
         self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
@@ -420,6 +425,10 @@ class ModalPilot(unittest.TestCase):
         self.run["head_branch"] = "devex/trunk-merge/not-an-entry"
         self.assertEqual(marks(), [False])
         self.run["head_branch"] = "trunk-merge/pr-7/0000"
+        self.assertEqual(marks(), [False])  # no head repository: not known to be ours
+        self.run["head_repository"] = {"full_name": "fork/repo", "owner": {"login": "fork"}}
+        self.assertEqual(marks(), [False])
+        self.run["head_repository"] = {"full_name": "org/repo", "owner": {"login": "org"}}
         self.assertEqual(marks(), [True])
         self.run.update(event="merge_group", head_branch="gh-readonly-queue/main/pr-7")
         self.assertEqual(marks(), [True])
