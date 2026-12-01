@@ -5321,6 +5321,177 @@ fn proc_uptime_and_stat_reflect_clock_rebase() {
     assert_eq!(held_lock_count(), 0);
 }
 
+#[test]
+fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
+    use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP, SigInfo};
+    use rvisor_kernel_task::WaitKind;
+
+    let mut env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o755)
+        .unwrap();
+    let _proc = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+
+    let parse_stat_state = |s: &str| -> char {
+        let after_comm = s.rsplit_once(") ").expect("stat comm").1;
+        after_comm.chars().next().expect("state char")
+    };
+    let parse_status_state = |s: &str| -> String {
+        s.lines()
+            .find_map(|l| l.strip_prefix("State:\t"))
+            .expect("State line")
+            .to_string()
+    };
+
+    let init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    let sibling = env
+        .tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &env.thread)
+        .unwrap();
+    let child = env
+        .tasks
+        .fork_process(&init.owner, ForkOptions::default(), &env.thread)
+        .unwrap();
+
+    let init_stat = format!("/proc/{}/stat", init.tid);
+    let init_status = format!("/proc/{}/status", init.tid);
+    let sib_stat = format!("/proc/{}/task/{}/stat", init.tid, sibling.tid);
+    let sib_status = format!("/proc/{}/task/{}/status", init.tid, sibling.tid);
+    let child_stat = format!("/proc/{}/stat", child.tid);
+    let child_status = format!("/proc/{}/status", child.tid);
+
+    // 1. Running ('R') for both leader and sibling.
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(init_stat.as_bytes()).unwrap()),
+        'R'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(init_status.as_bytes()).unwrap()),
+        "R (running)"
+    );
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(sib_stat.as_bytes()).unwrap()),
+        'R'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(sib_status.as_bytes()).unwrap()),
+        "R (running)"
+    );
+
+    // 2. Sibling enters interruptible wait -> sibling shows 'S' while leader remains 'R'.
+    let tasks_for_sib = Arc::clone(&env.tasks);
+    let quiescence_for_sib = Arc::clone(&env.quiescence);
+    let sib_handle = sibling.task;
+    let sib_owner = sibling.owner;
+    let sib_join = thread::spawn(move || {
+        let mut t = quiescence_for_sib.register();
+        let ticket = tasks_for_sib.prepare_wait(sib_handle);
+        let _ = tasks_for_sib.wait_with_ticket(
+            &sib_owner,
+            &mut t,
+            ticket,
+            WaitKind::Interruptible,
+            None,
+        );
+        (sib_owner, t)
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !env.tasks.waiters().is_in_interruptible_wait(sib_handle) {
+        assert!(
+            Instant::now() < wait_deadline,
+            "sibling did not enter interruptible wait"
+        );
+        thread::yield_now();
+    }
+
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(sib_stat.as_bytes()).unwrap()),
+        'S'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(sib_status.as_bytes()).unwrap()),
+        "S (sleeping)"
+    );
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(init_stat.as_bytes()).unwrap()),
+        'R'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(init_status.as_bytes()).unwrap()),
+        "R (running)"
+    );
+
+    // Wake sibling -> transitions back to 'R'.
+    assert!(env.tasks.waiters().wake_event(sib_handle));
+    let (sib_owner, _sib_thread) = sib_join.join().unwrap();
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(sib_stat.as_bytes()).unwrap()),
+        'R'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(sib_status.as_bytes()).unwrap()),
+        "R (running)"
+    );
+
+    // 3. Job-control stop ('T') takes precedence over 'R'/'S', and SIGCONT restores 'R'.
+    env.tasks
+        .notify_group_stopped(child.thread_group, SIGSTOP, &env.thread);
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(child_stat.as_bytes()).unwrap()),
+        'T'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(child_status.as_bytes()).unwrap()),
+        "T (stopped)"
+    );
+
+    env.tasks
+        .queue_group_signal(child.thread_group, SIGCONT, SigInfo::default(), &env.thread)
+        .unwrap();
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(child_stat.as_bytes()).unwrap()),
+        'R'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(child_status.as_bytes()).unwrap()),
+        "R (running)"
+    );
+
+    // 4. Exited unreaped child shows 'Z' (zombie).
+    assert!(env.tasks.exit_task(child.owner, 0, &env.thread));
+    assert_eq!(
+        parse_stat_state(&env.read_to_string(child_stat.as_bytes()).unwrap()),
+        'Z'
+    );
+    assert_eq!(
+        parse_status_state(&env.read_to_string(child_status.as_bytes()).unwrap()),
+        "Z (zombie)"
+    );
+
+    let mut deferred = DeferredList::new();
+    let reaped = env
+        .tasks
+        .wait_for_child(
+            &init.owner,
+            child.tid as i32,
+            WNOHANG,
+            &mut env.thread,
+            &mut deferred,
+        )
+        .unwrap();
+    assert!(reaped.is_some());
+    assert!(!env.tasks.exit_task(sib_owner, 0, &env.thread));
+    assert!(env.tasks.exit_task(init.owner, 0, &env.thread));
+    assert_eq!(held_lock_count(), 0);
+}
+
 // Keep `S_IFLNK` / `S_IFREG` verified in scope.
 #[allow(dead_code)]
 const _SANITY_MODES: (u32, u32) = (S_IFREG, S_IFLNK);
