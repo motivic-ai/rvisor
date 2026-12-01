@@ -100,4 +100,8 @@ pub use probe::{
 pub use telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
 };
-pub use worker::{JoinTrace, ReclaimDrainReport, WorkerShared, join_request_frame_version};
+pub use worker::{
+    DEFAULT_DATA_NAMESPACE_PREFIX, JoinTrace, MAX_DATA_NAMESPACE_PREFIX_LEN, ReclaimDrainReport,
+    WardenDataConfig, WardenDataEndpoint, WorkerShared, format_data_namespace,
+    join_request_frame_version, validate_data_namespace_prefix, warden_data_args,
+};
