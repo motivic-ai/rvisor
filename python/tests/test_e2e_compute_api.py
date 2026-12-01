@@ -189,6 +189,27 @@ class E2EComputeApiTests(unittest.TestCase):
             self.assertEqual(parsed["RVISOR_SPEC_DIGEST"], "a" * 64)
             self.assertNotIn("UNRELATED_KEY", parsed)
 
+    def test_client_env_keeps_distinct_default_and_shell_specs(self) -> None:
+        default, shell = "a" * 64, "b" * 64
+        with tempfile.TemporaryDirectory(prefix="rvisor-e2e-client-env-") as tmpdir:
+            env_path = Path(tmpdir) / "client.env"
+            env_path.write_text(
+                f"RVISOR_API_URL=http://127.0.0.1:8080\n"
+                f"RVISOR_SPEC_DIGEST={default}\n"
+                f"RVISOR_SHELL_SPEC_DIGEST={shell}\n",
+                encoding="utf-8",
+            )
+            parsed = self.e2e._read_client_env(str(env_path))
+        self.assertEqual(parsed["RVISOR_SPEC_DIGEST"], default)
+        self.assertEqual(parsed["RVISOR_SHELL_SPEC_DIGEST"], shell)
+        pick = self.e2e._shell_spec_digest
+        self.assertEqual(pick(None, None, parsed, {}), shell)
+        self.assertEqual(pick(None, None, {"RVISOR_SPEC_DIGEST": default}, {}), default)
+        self.assertEqual(pick(None, None, parsed, {"RVISOR_SHELL_SPEC_DIGEST": "c" * 64}), shell)
+        self.assertEqual(pick(None, "d" * 64, parsed, {}), "d" * 64)
+        self.assertEqual(pick("e" * 64, "d" * 64, parsed, {}), "e" * 64)
+        self.assertIsNone(pick(None, None, {}, {}))
+
     def test_binary_version_in_banner_and_json_summary(self) -> None:
         self.assertEqual(self.e2e._BINARY_VERSION, "v1")
         json_buf = io.StringIO()
