@@ -364,6 +364,7 @@ fn sample_sandbox_record(dir: &Path, job_id: JobId, epoch: PlacementEpoch) -> Ac
         control_socket_path: dir.join(format!("warden-{}-{}.sock", job_id.shard, job_id.sequence)),
         exit_journal_path: dir.join(format!("warden-{}-{}.exit", job_id.shard, job_id.sequence)),
         runtime: JobRuntime::Rvisor,
+        is_image_build: false,
     }
 }
 
