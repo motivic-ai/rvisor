@@ -26,7 +26,7 @@ pub enum BrokerErrorCode {
     ArenaOutOfBounds = 6,
     /// Device path is outside the broker's allowed prefixes or failed path validation.
     PathNotAllowed = 7,
-    /// Negotiated protocol version is outside the supported `[N - 1, N]` window.
+    /// Peer presented a protocol version other than [`crate::PROTOCOL_VERSION`].
     UnsupportedVersion = 8,
     /// Wire framing or message decoding error.
     ProtocolError = 9,
@@ -99,13 +99,8 @@ pub enum BrokerError {
     },
     /// Device path is disallowed by the broker's prefix policy or contains invalid components.
     PathNotAllowed(String),
-    /// Protocol version negotiation failed.
-    UnsupportedVersion {
-        client_min: u16,
-        client_max: u16,
-        server_min: u16,
-        server_max: u16,
-    },
+    /// Peer presented a protocol version other than [`crate::PROTOCOL_VERSION`].
+    UnsupportedVersion { found: u16, expected: u16 },
     /// Wire framing or codec error.
     Protocol(String),
     /// A standby warden is already attached to this broker.
@@ -199,10 +194,8 @@ impl BrokerError {
             },
             BrokerErrorCode::PathNotAllowed => Self::PathNotAllowed(detail),
             BrokerErrorCode::UnsupportedVersion => Self::UnsupportedVersion {
-                client_min: 0,
-                client_max: 0,
-                server_min: crate::protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-                server_max: crate::protocol::PROTOCOL_VERSION,
+                found: errno as u16,
+                expected: crate::protocol::PROTOCOL_VERSION,
             },
             BrokerErrorCode::ProtocolError => Self::Protocol(detail),
             BrokerErrorCode::StandbyAlreadyAttached => Self::StandbyAlreadyAttached,
@@ -227,6 +220,7 @@ impl BrokerError {
             Self::Os { errno, .. } => *errno,
             Self::InvalidFd(fd) => *fd as i32,
             Self::ParamTooLarge { len, .. } => *len as i32,
+            Self::UnsupportedVersion { found, .. } => i32::from(*found),
             Self::MappingNotFound(id) => (*id as u32) as i32,
             _ => 0,
         };
@@ -262,14 +256,9 @@ impl fmt::Display for BrokerError {
                 "arena range [{offset}, + {len}) out of bounds (arena_size={arena_size})"
             ),
             Self::PathNotAllowed(p) => write!(f, "device path not allowed: {p}"),
-            Self::UnsupportedVersion {
-                client_min,
-                client_max,
-                server_min,
-                server_max,
-            } => write!(
+            Self::UnsupportedVersion { found, expected } => write!(
                 f,
-                "unsupported protocol version range [{client_min}, {client_max}] (supported: [{server_min}, {server_max}])"
+                "unsupported protocol version {found} (expected {expected})"
             ),
             Self::Protocol(msg) => write!(f, "broker protocol error: {msg}"),
             Self::StandbyAlreadyAttached => write!(f, "a standby warden is already attached"),
