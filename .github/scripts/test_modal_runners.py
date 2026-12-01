@@ -479,6 +479,45 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(sandbox.poll.call_count, 2)
         self.assertEqual(api.call_args.kwargs["method"], "DELETE")
 
+    def lost(self, ended, answer=None, exited=None):
+        sandbox = Mock()
+        sandbox.poll.return_value = exited
+        asked = Mock()
+        asked.stdout.read.return_value = "x" * 3000 + " MemAvailable: 12 kB"
+        sandbox.exec.side_effect = answer or [asked]
+        api = Mock(side_effect=[{"runners": []}, {"runner": {"id": 22}, "encoded_jit_config": "once"},
+                                dict(ended, status="completed"), {"busy": False}, None])
+        with patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sandbox), patch("time.sleep"), \
+             patch("builtins.print") as said:
+            runners.provision("org/repo", None, {"arm64": "im-abc"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+        self.assertEqual(sandbox.terminate.call_count, exited is None)
+        return sandbox, [call.args[0] for call in said.call_args_list if "lost the runner" in call.args[0]]
+
+    def test_a_job_whose_runner_github_lost_leaves_the_state_of_its_vm_in_the_log(self):
+        steps = [{"name": "Checkout", "conclusion": "success"}, {"name": "Tests", "conclusion": None}]
+        sandbox, said = self.lost({"conclusion": "failure", "steps": steps})
+        self.assertEqual(sandbox.exec.call_args.args[:2], ("sh", "-c"))
+        self.assertEqual(sandbox.exec.call_args.kwargs, {"timeout": 20})
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith("Job 81: GitHub lost the runner; the VM says:\n"))
+        self.assertTrue(said[0].endswith(" MemAvailable: 12 kB"))
+        self.assertLess(len(said[0]), 2100)  # a VM cannot flood the coordinator's log
+        sandbox, said = self.lost({"conclusion": "failure", "steps": steps}, answer=TimeoutError("no reply"))
+        self.assertEqual(said, ["Job 81: GitHub lost the runner; the VM says:\nno answer from the VM: no reply"])
+
+    def test_a_job_that_failed_or_passed_with_its_runner_alive_is_not_asked(self):
+        done = [{"name": "Tests", "conclusion": "failure"}, {"name": "Post", "conclusion": "skipped"}]
+        for ended in ({"conclusion": "failure", "steps": done}, {"conclusion": "success", "steps": done},
+                      {"conclusion": "cancelled", "steps": [{"name": "Tests", "conclusion": None}]}, {"conclusion": "failure"}, {}):
+            with self.subTest(ended=ended):
+                sandbox, said = self.lost(ended)
+                sandbox.exec.assert_not_called()
+                self.assertEqual(said, [])
+        lost = {"conclusion": "failure", "steps": [{"name": "Tests", "conclusion": None}]}
+        sandbox, said = self.lost(lost, exited=137)  # nothing is left to ask
+        sandbox.exec.assert_not_called()
+        self.assertEqual(said, [])
+
     def test_vm_loss_reports_exit_and_leaves_busy_registration_to_github(self):
         sandbox = Mock()
         sandbox.poll.return_value = 137
