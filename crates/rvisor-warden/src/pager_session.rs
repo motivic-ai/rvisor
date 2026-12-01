@@ -529,6 +529,11 @@ impl WardenPagerBlobStore {
         }
     }
 
+    /// Number of successful reconnects to a restarted pager daemon.
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnects.load(Ordering::Acquire)
+    }
+
     /// Forward asynchronous prefetch hints to the connected `PagerDaemon`, transparently
     /// reconnecting and re-declaring pins if the daemon restarted.
     pub fn prefetch(&self, targets: &[PrefetchRange]) -> Result<(), PagerError> {
@@ -539,6 +544,48 @@ impl WardenPagerBlobStore {
             .fetch_add(targets.len() as u64, Ordering::Relaxed);
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
         self.call_with_reconnect_locked(&mut client, |c| c.prefetch(targets))
+    }
+
+    /// Forward an opaque `RVVM` volume RPC frame through the pager daemon's volume relay.
+    ///
+    /// Acquires only `self.client` (preserving `client -> state` lock order) and returns
+    /// `(reply, reconnect_gen)` where `reconnect_gen` is the reconnect count observed under
+    /// `self.client` when the frame was sent. Never resends a `VolumeRelay` frame on transport
+    /// error: reconnects the pager session for subsequent blob reads and returns
+    /// [`PagerError::Closed`] so `VolumeSession` reopens and replays with its original `seq`.
+    pub fn volume_relay_call(
+        &self,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, u64), PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let reconnect_gen = self.reconnects.load(Ordering::Acquire);
+        match client.volume_relay_call(volume_id, seq, payload) {
+            Ok(reply) => Ok((reply, reconnect_gen)),
+            Err(err) if is_transport_error(&err) => {
+                // Never resend a VolumeRelay frame: OpenSession/PollRecalls are not idempotent.
+                if self.reconnect.max_reconnect_attempts > 0 {
+                    let _ = self.reconnect_and_redeclare_locked(&mut client);
+                }
+                Err(PagerError::Closed)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Upload a `BlobClass::Data` payload through the connected `PagerDaemon` and return its
+    /// content-addressed [`BlobId`] and [`BlobMeta`].
+    pub fn put_data_blob(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), PagerError> {
+        let mut temp_file = create_unlinked_upload_file()?;
+        if !data.is_empty() {
+            temp_file.write_all(data)?;
+        }
+        self.pager_puts.fetch_add(1, Ordering::Relaxed);
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.put_fd(BlobClass::Data, temp_file.as_fd(), 0, data.len() as u64)
+        })
     }
 
     /// Unpin `blob_id` at the pager daemon and evict any locally cached open FD for it.
@@ -595,7 +642,7 @@ impl WardenPagerBlobStore {
             match client.reconnect_and_redeclare() {
                 Ok(()) => {
                     let redeclared = client.held_pins().len();
-                    self.reconnects.fetch_add(1, Ordering::Relaxed);
+                    self.reconnects.fetch_add(1, Ordering::Release);
                     self.pins_redeclared
                         .fetch_add(redeclared as u64, Ordering::Relaxed);
                     return Ok(redeclared);
@@ -1083,5 +1130,140 @@ mod tests {
         assert_eq!(st.resident_bytes, 4096);
         assert!(!st.remove_pin_and_fd(&a));
         assert_eq!(st.resident_bytes, 4096);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn volume_relay_call_reconnects_without_resending_on_transport_error() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use rvisor_blob::LocalDirStore;
+        use rvisor_protocol::{PlacementEpoch, TenantId};
+        use rvisor_worker_pager::{
+            PagerConfig, PagerDaemon, SandboxRegistration, VolumeRelayBackend,
+        };
+
+        struct CountingRelay {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl VolumeRelayBackend for CountingRelay {
+            fn forward(
+                &self,
+                _job_id: JobId,
+                _tenant_id: TenantId,
+                _epoch: PlacementEpoch,
+                _volume_id: u64,
+                _seq: u64,
+                payload: &[u8],
+            ) -> Result<Vec<u8>, PagerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(payload.to_vec())
+            }
+        }
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-warden-ps-relay-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _dir_guard = TempDirGuard(dir.clone());
+        let blob_dir = dir.join("blobs");
+        let cache_dir = dir.join("cache");
+        let sock = dir.join("pager.sock");
+        fs::create_dir_all(&blob_dir).unwrap();
+        let backing = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+        let job = JobId::new(1, 9001);
+        let vol_id = 77;
+
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let daemon1 = PagerDaemon::new(
+            PagerConfig::new(&cache_dir),
+            Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
+        )
+        .unwrap()
+        .with_volume_relay(Arc::new(CountingRelay {
+            calls: Arc::clone(&calls1),
+        }));
+        daemon1
+            .register_sandbox(
+                SandboxRegistration::new(job, 1, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![vol_id]),
+            )
+            .unwrap();
+        daemon1.bind_unix(&sock).unwrap();
+
+        let store = WardenPagerBlobStore::connect_unix(
+            job,
+            &sock,
+            WardenPagerBudget::default(),
+            WardenPagerReconnectConfig {
+                max_reconnect_attempts: 20,
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+
+        let (ok1, gen1) = store.volume_relay_call(vol_id, 1, b"first").unwrap();
+        assert_eq!(ok1, b"first");
+        assert_eq!(gen1, 0);
+        assert_eq!(calls1.load(Ordering::SeqCst), 1);
+        assert_eq!(store.reconnect_count(), 0);
+
+        // Restart the pager daemon on the same socket.
+        daemon1.shutdown();
+        drop(daemon1);
+
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let daemon2 = PagerDaemon::new(
+            PagerConfig::new(&cache_dir),
+            Arc::clone(&backing) as Arc<dyn PagerBlobStore>,
+        )
+        .unwrap()
+        .with_volume_relay(Arc::new(CountingRelay {
+            calls: Arc::clone(&calls2),
+        }));
+        daemon2
+            .register_sandbox(
+                SandboxRegistration::new(job, 1, PlacementEpoch(1))
+                    .with_volume_allowlist(vec![vol_id]),
+            )
+            .unwrap();
+        daemon2.bind_unix(&sock).unwrap();
+
+        // Transport error must reconnect without resending the frame to daemon2.
+        let err = store
+            .volume_relay_call(vol_id, 2, b"non-idempotent")
+            .unwrap_err();
+        assert!(
+            matches!(err, PagerError::Closed),
+            "expected PagerError::Closed, got {err:?}"
+        );
+        assert_eq!(store.reconnect_count(), 1);
+        assert_eq!(
+            calls2.load(Ordering::SeqCst),
+            0,
+            "volume_relay_call must not resend frame after reconnect"
+        );
+
+        // Subsequent call uses the reconnected session cleanly.
+        let (ok2, gen2) = store.volume_relay_call(vol_id, 3, b"reopen").unwrap();
+        assert_eq!(ok2, b"reopen");
+        assert_eq!(gen2, 1);
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+
+        drop(store);
+        daemon2.shutdown();
     }
 }
