@@ -2665,6 +2665,7 @@ impl FsSnapshotGuard {
             guestfs: Weak::new(),
             gpu_file_kind: None,
             tmpfs: Vec::new(),
+            scaffold: &MOUNTPOINTS,
         }
     }
 }
