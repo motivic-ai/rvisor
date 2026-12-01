@@ -519,7 +519,7 @@ enum PendingRead {
 struct VcpuState {
     pending_read: Option<PendingRead>,
     settled: bool,
-    // The last exit was `VmExit::Nisv` and nothing has entered KVM since.
+    // The last exit was `VmExit::Nisv` and neither `run`, `settle` nor an injection has followed it.
     #[cfg(target_arch = "aarch64")]
     nisv: bool,
 }

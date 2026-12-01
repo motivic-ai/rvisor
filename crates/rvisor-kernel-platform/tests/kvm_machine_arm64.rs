@@ -2644,6 +2644,11 @@ fn machine_arm64_nisv_inject_external_data_abort() {
             } => u64::from_le_bytes(data),
             other => panic!("expected ESR_EL1 MMIO write at MMIO_A, got {other:?}"),
         };
+        assert_eq!(
+            Arm64::inject_external_data_abort(&machine.vcpus[0]),
+            Err(PlatformError::InvalidArgument),
+            "an MMIO exit is not a fault to answer"
+        );
         let ec = (esr_el1 >> 26) & 0x3f;
         let dfsc = esr_el1 & 0x3f;
         assert_eq!(
