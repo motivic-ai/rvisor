@@ -65,9 +65,6 @@ impl OutputState {
             return;
         }
         self.total_written = self.total_written.saturating_add(bytes.len() as u64);
-        if self.cap == 0 {
-            return;
-        }
         if bytes.len() >= self.cap {
             self.buf.clear();
             let start = bytes.len() - self.cap;
@@ -180,14 +177,9 @@ impl ConsoleOutput {
 /// Fatal vCPU exit or platform error that ended an [`X86_64Machine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FatalExit {
-    /// Guest system event (`Crash`, `Shutdown`, or `Suspend`).
-    SystemEvent(SystemEvent),
-    /// Hardware VM-entry failure (`KVM_EXIT_FAIL_ENTRY`).
-    FailEntry(u64),
-    /// KVM internal error (`KVM_EXIT_INTERNAL_ERROR`).
-    InternalError(u32),
-    /// Unexpected non-recoverable KVM exit (`Halt` or `DirtyRingFull`).
-    UnexpectedExit(VmExit),
+    /// A vCPU exit the machine does not continue from: a system event other than reset, a
+    /// failed entry, a KVM internal error, `Halt` or `DirtyRingFull`.
+    VmExit(VmExit),
     /// Platform error returned by `VcpuFd::run` or `VcpuFd::complete_read`.
     Platform(PlatformError),
 }
@@ -415,7 +407,7 @@ impl SharedState {
             let mut end = lock_unpoison(&self.end_lock);
             if end.result.is_none() {
                 end.result = Some(outcome);
-                self.stop_flag.store(true, Ordering::Release);
+                self.stop_flag.store(true, Ordering::SeqCst);
                 true
             } else {
                 false
@@ -634,7 +626,7 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
         return;
     };
 
-    while !shared.stop_flag.load(Ordering::Acquire) {
+    while !shared.stop_flag.load(Ordering::SeqCst) {
         let exit = match vcpu.run() {
             Ok(exit) => exit,
             Err(err) => {
@@ -647,11 +639,7 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
         };
 
         match exit {
-            VmExit::Interrupted => {
-                if shared.stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-            }
+            VmExit::Interrupted => {}
             VmExit::Mmio {
                 addr,
                 len,
@@ -686,31 +674,10 @@ fn vcpu_loop(shared: Arc<SharedState>, vcpu_idx: usize) {
                 shared.request_end(MachineExit::Reset);
                 break;
             }
-            VmExit::SystemEvent(ev) => {
-                shared.request_end(MachineExit::Error {
-                    vcpu: vcpu_id,
-                    exit: FatalExit::SystemEvent(ev),
-                });
-                break;
-            }
-            VmExit::FailEntry(reason) => {
-                shared.request_end(MachineExit::Error {
-                    vcpu: vcpu_id,
-                    exit: FatalExit::FailEntry(reason),
-                });
-                break;
-            }
-            VmExit::InternalError(suberror) => {
-                shared.request_end(MachineExit::Error {
-                    vcpu: vcpu_id,
-                    exit: FatalExit::InternalError(suberror),
-                });
-                break;
-            }
             other => {
                 shared.request_end(MachineExit::Error {
                     vcpu: vcpu_id,
-                    exit: FatalExit::UnexpectedExit(other),
+                    exit: FatalExit::VmExit(other),
                 });
                 break;
             }
@@ -724,24 +691,6 @@ pub struct PreparedMachine {
 }
 
 impl PreparedMachine {
-    /// Returns the composed kernel command line written into guest memory.
-    #[inline]
-    pub fn cmdline(&self) -> &str {
-        &self.shared.cmdline
-    }
-
-    /// Returns a handle to the bounded virtio console output capture buffer.
-    #[inline]
-    pub fn console_output(&self) -> ConsoleOutput {
-        self.shared.console_output.clone()
-    }
-
-    /// Returns a handle to the bounded 8250 serial output capture buffer.
-    #[inline]
-    pub fn serial_output(&self) -> ConsoleOutput {
-        self.shared.serial_output.clone()
-    }
-
     /// Spawns one host thread per vCPU and starts executing the guest.
     pub fn start(self) -> Result<X86_64Machine, Error> {
         let vcpu_count = self.shared.machine.vcpus.len();
