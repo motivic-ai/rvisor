@@ -15,23 +15,31 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobId, BlobStore, LocalDirStore, VolumeMountSpec, hex_encode};
+use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, LocalDirStore, VolumeMountSpec, hex_encode};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_infra_volume::{VolumeClient, VolumeConfig, VolumeRequest, VolumeResponse};
-use rvisor_protocol::{HostArch, JobId, PlacementEpoch};
+use rvisor_kernel_abi::signal::SIGTERM;
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, PlacementEpoch, SnapshotMode,
+    SnapshotParts as ProtoSnapshotParts, SpawnMode, WardenControlMessage, WardenSnapshot,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+};
+use rvisor_warden::error::warden_error_codes;
 use rvisor_warden::fs_mount::SandboxFsConfig;
 use rvisor_warden::image::resolve_image_boot;
 use rvisor_warden::pager_session::{
     WardenPagerBlobStore, WardenPagerBudget, WardenPagerReconnectConfig,
 };
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
+use rvisor_warden_control::ExitJournal;
 use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotError, SnapshotParts};
 use rvisor_worker_pager::{
     PagerBlobStore, PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
@@ -371,6 +379,23 @@ impl TestCluster {
     fn run_guest(&self, job: JobId, volume_spec: &str, guest_args: &[&str]) -> Output {
         ChildGuard::spawn_piped(self.warden_cmd(job, volume_spec, guest_args))
             .wait_output(CHILD_TIMEOUT)
+    }
+
+    fn put_spec(&self, guest_args: &[&str]) -> BlobId {
+        let mut argv = Vec::with_capacity(guest_args.len() + 1);
+        argv.push("/bin/volume-io".to_owned());
+        argv.extend(guest_args.iter().map(|s| (*s).to_owned()));
+        let spec = ColdBootSpec {
+            image: self.image_id,
+            argv,
+            env: vec![],
+            tty: false,
+        };
+        let (spec_id, _) = self
+            .store
+            .put_cold_boot_spec(&spec)
+            .expect("put cold boot spec");
+        spec_id
     }
 }
 
@@ -934,4 +959,455 @@ fn restore_with_fs_refuses_non_empty_volume_mounts() {
         .recv_completion_timeout(Duration::from_secs(10))
         .expect("sandbox exited after SIGKILL");
     assert_eq!(comp.live_frames_after_teardown, 0);
+}
+
+fn connect_control_with_retry(sock: &Path, timeout: Duration) -> UnixStream {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(s) => {
+                s.set_read_timeout(Some(CHILD_TIMEOUT)).unwrap();
+                s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                return s;
+            }
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Err(e) => panic!("connect {} timed out: {e}", sock.display()),
+        }
+    }
+}
+
+fn read_control_frame(stream: &mut UnixStream) -> (FrameHeader, WardenControlMessage) {
+    let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+    stream.read_exact(&mut hdr_buf).expect("read frame header");
+    let hdr = FrameHeader::decode(&hdr_buf).expect("decode frame header");
+    let mut full = Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+    full.extend_from_slice(&hdr_buf);
+    if hdr.payload_len > 0 {
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream.read_exact(&mut payload).expect("read frame payload");
+        full.extend_from_slice(&payload);
+    }
+    WardenControlMessage::decode_frame(&full).expect("decode warden frame")
+}
+
+struct ControlWarden {
+    child: ChildGuard,
+    conn: Option<UnixStream>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr_thread: Option<JoinHandle<String>>,
+    exit_journal: PathBuf,
+}
+
+impl ControlWarden {
+    fn spawn(cluster: &TestCluster, tag: &str, volume_spec: &str) -> Self {
+        let dir = cluster._tmp.path().join(format!("ctl-{tag}"));
+        fs::create_dir_all(&dir).expect("create control job dir");
+        let sock = dir.join("warden.sock");
+        let exit_journal = dir.join("exit.journal");
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .args([
+                "--control-socket",
+                sock.to_str().unwrap(),
+                "--blob-dir",
+                cluster.blob_dir.to_str().unwrap(),
+                "--exit-journal",
+                exit_journal.to_str().unwrap(),
+                "--pager-socket",
+                cluster.pager_sock.to_str().unwrap(),
+                "--volume",
+                volume_spec,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn control-socket rvisor-warden");
+
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stderr_thread = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+        let guard = ChildGuard::new(child);
+        let conn = connect_control_with_retry(&sock, Duration::from_secs(10));
+
+        Self {
+            child: guard,
+            conn: Some(conn),
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr_thread: Some(stderr_thread),
+            exit_journal,
+        }
+    }
+
+    fn send(&mut self, msg: &WardenControlMessage, corr: u64) {
+        let frame = msg.encode_frame(corr).expect("encode control frame");
+        self.conn
+            .as_mut()
+            .expect("control socket open")
+            .write_all(&frame)
+            .expect("write control frame");
+    }
+
+    fn recv(&mut self) -> (FrameHeader, WardenControlMessage) {
+        read_control_frame(self.conn.as_mut().expect("control socket open"))
+    }
+
+    fn start_cold_boot(&mut self, job_id: JobId, spec_blob: BlobId, corr: u64) {
+        self.send(
+            &WardenControlMessage::StartColdBoot(WardenStartColdBoot {
+                job_id,
+                worker_id: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                spec_blob,
+                lease_deadline_ms: 60_000,
+            }),
+            corr,
+        );
+        let (hdr, reply) = self.recv();
+        assert_eq!(hdr.correlation_id, corr);
+        assert_eq!(reply, WardenControlMessage::Ready);
+    }
+
+    fn wait_guest_ready_line(&mut self) {
+        let mut line = String::new();
+        self.stdout
+            .as_mut()
+            .expect("stdout available")
+            .read_line(&mut line)
+            .expect("read guest ready line");
+        assert_eq!(line.trim(), "ready");
+    }
+
+    fn send_stdin_go_and_close(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"go\n");
+        }
+    }
+
+    fn recv_exited_and_verify_journal(&mut self) -> ExitRecord {
+        let (_, msg) = self.recv();
+        let rec = match msg {
+            WardenControlMessage::Exited(rec) => rec,
+            other => panic!("expected Exited, got {other:?}"),
+        };
+        // Read the journal while the control socket is still connected to prove it was
+        // persisted before Exited was emitted.
+        let journal = ExitJournal::read_file(&self.exit_journal)
+            .expect("exit journal must exist before Exited is observed");
+        assert_eq!(journal, rec);
+        rec
+    }
+
+    fn finish(mut self) -> (ExitStatus, String, String) {
+        self.conn.take();
+        self.stdin.take();
+        let stdout_thread = self.stdout.take().map(|mut reader| {
+            thread::spawn(move || {
+                let mut s = String::new();
+                let _ = reader.read_to_string(&mut s);
+                s
+            })
+        });
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        let status = loop {
+            if let Some(st) = self
+                .child
+                .0
+                .as_mut()
+                .expect("child running")
+                .try_wait()
+                .expect("try_wait")
+            {
+                let _ = self.child.0.take();
+                break st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "control-socket warden timed out after {CHILD_TIMEOUT:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let stdout = stdout_thread
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (status, stdout, stderr)
+    }
+}
+
+impl Drop for ControlWarden {
+    fn drop(&mut self) {
+        self.conn.take();
+        self.stdin.take();
+        self.child.kill_and_reap();
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn control_socket_write_read_and_readonly_volume() {
+    let cluster = TestCluster::start("ctl-rw-ro", 51);
+    let job_a = JobId::new(1, 1001);
+    let job_b = JobId::new(1, 1002);
+    let job_c = JobId::new(1, 1003);
+    for job in [job_a, job_b, job_c] {
+        cluster.register_job(job, true);
+    }
+
+    let rw_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let ro_spec = format!("{},/mnt/vol,ro", cluster.volume_id);
+    let len_str = PATTERN_LEN.to_string();
+
+    // Warden A writes a multi-extent pattern over control-socket mode and exits 0.
+    let spec_a = cluster.put_spec(&["write-pattern", "/mnt/vol/sub", "big.bin", &len_str]);
+    let mut wa = ControlWarden::spawn(&cluster, "write", &rw_spec);
+    wa.start_cold_boot(job_a, spec_a, 1);
+    let rec_a = wa.recv_exited_and_verify_journal();
+    assert_eq!(rec_a.job_id, job_a);
+    assert_eq!((rec_a.reason, rec_a.exit_code), (ExitReason::Exited, 0));
+    let (st_a, out_a, err_a) = wa.finish();
+    assert!(
+        st_a.success(),
+        "warden A failed: stdout={out_a:?} stderr={err_a:?}"
+    );
+
+    // Warden B (different job id, control-socket mode) reads the pattern back byte-exact.
+    let spec_b = cluster.put_spec(&["verify-pattern", "/mnt/vol/sub", "big.bin", &len_str]);
+    let mut wb = ControlWarden::spawn(&cluster, "verify", &rw_spec);
+    wb.start_cold_boot(job_b, spec_b, 1);
+    let rec_b = wb.recv_exited_and_verify_journal();
+    assert_eq!(rec_b.job_id, job_b);
+    assert_eq!((rec_b.reason, rec_b.exit_code), (ExitReason::Exited, 0));
+    let (st_b, out_b, err_b) = wb.finish();
+    assert!(
+        st_b.success(),
+        "warden B failed: stdout={out_b:?} stderr={err_b:?}"
+    );
+
+    // Warden C mounts read-only in control-socket mode and confirms writes fail with EROFS.
+    let spec_c = cluster.put_spec(&["check-ro", "/mnt/vol/sub/big.bin", "/mnt/vol/sub/nope.bin"]);
+    let mut wc = ControlWarden::spawn(&cluster, "ro", &ro_spec);
+    wc.start_cold_boot(job_c, spec_c, 1);
+    let rec_c = wc.recv_exited_and_verify_journal();
+    assert_eq!(rec_c.job_id, job_c);
+    assert_eq!((rec_c.reason, rec_c.exit_code), (ExitReason::Exited, 0));
+    let (st_c, out_c, err_c) = wc.finish();
+    assert!(
+        st_c.success(),
+        "warden C failed: stdout={out_c:?} stderr={err_c:?}"
+    );
+}
+
+#[test]
+fn control_socket_failed_final_publish_reports_failed_minus_one() {
+    let mut cluster = TestCluster::start("ctl-pub-fail", 52);
+    let job = JobId::new(1, 1101);
+    cluster.register_job(job, true);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let boot_spec = cluster.put_spec(&["write-unclosed-wait", "/mnt/vol/unclosed.bin"]);
+    let mut warden = ControlWarden::spawn(&cluster, "pub-fail", &spec);
+    warden.start_cold_boot(job, boot_spec, 1);
+    warden.wait_guest_ready_line();
+    assert!(
+        !warden.exit_journal.exists(),
+        "exit journal must not exist while guest is running"
+    );
+
+    // Kill the volume service while the guest holds dirty unpublished data, then let it exit 0.
+    cluster.volume_proc.kill_and_reap();
+    warden.send_stdin_go_and_close();
+
+    let rec = warden.recv_exited_and_verify_journal();
+    assert_eq!(rec.job_id, job);
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Failed, -1));
+
+    let (status, _stdout, stderr) = warden.finish();
+    assert!(
+        status.success(),
+        "control warden exited {status}; stderr={stderr:?}"
+    );
+    let vol_tag = format!("volume {} (/mnt/vol)", cluster.volume_id);
+    assert!(
+        stderr.contains(&vol_tag) && (stderr.contains("publish") || stderr.contains("sync_mount")),
+        "expected stderr naming {vol_tag:?} and publish failure, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn control_socket_signaled_guest_with_publish_failure_reports_signaled() {
+    let mut cluster = TestCluster::start("ctl-sig-pub-fail", 53);
+    let job = JobId::new(1, 1201);
+    cluster.register_job(job, true);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let boot_spec = cluster.put_spec(&["write-unclosed-wait", "/mnt/vol/unclosed.bin"]);
+    let mut warden = ControlWarden::spawn(&cluster, "sig-pub-fail", &spec);
+    warden.start_cold_boot(job, boot_spec, 1);
+    warden.wait_guest_ready_line();
+
+    // Kill the volume service while the guest holds dirty unpublished data, then send SIGTERM
+    // via Terminate with non-zero grace so the guest dies by signal while teardown publish fails.
+    cluster.volume_proc.kill_and_reap();
+    warden.send(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 5_000 }),
+        2,
+    );
+
+    let rec = warden.recv_exited_and_verify_journal();
+    assert_eq!(rec.job_id, job);
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Signaled, SIGTERM));
+
+    let (status, _stdout, stderr) = warden.finish();
+    assert!(
+        status.success(),
+        "control warden exited {status}; stderr={stderr:?}"
+    );
+    let vol_tag = format!("volume {} (/mnt/vol)", cluster.volume_id);
+    assert!(
+        stderr.contains(&vol_tag) && (stderr.contains("publish") || stderr.contains("sync_mount")),
+        "expected publish failure diagnostic naming {vol_tag:?} on stderr, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn control_socket_refuses_manifest_restore_and_live_snapshot_with_volume() {
+    let cluster = TestCluster::start("ctl-snap-restore", 54);
+    let job_snap = JobId::new(1, 1301);
+    let job_vol = JobId::new(1, 1302);
+    let job_verify = JobId::new(1, 1303);
+    for job in [job_snap, job_vol, job_verify] {
+        cluster.register_job(job, true);
+    }
+
+    // Capture a real manifest from a non-volume sandbox so StartFromManifest fails on volume
+    // refusal rather than missing manifest.
+    let store: Arc<dyn BlobStore> = Arc::clone(&cluster.store) as Arc<dyn BlobStore>;
+    let boot = resolve_image_boot(
+        &store,
+        &cluster.image_id,
+        vec!["/bin/volume-io".into(), "ready-sleep".into()],
+        &[],
+    )
+    .expect("resolve image boot");
+    let mut seed_sandbox = RunningSandbox::launch_with_fs(
+        PlatformBackend::Auto,
+        boot,
+        SandboxFsConfig::for_job(job_snap),
+    )
+    .expect("launch seed sandbox");
+    let arch = if cfg!(target_arch = "x86_64") {
+        HostArch::X86_64
+    } else {
+        HostArch::Arm64
+    };
+    let snap = seed_sandbox
+        .snapshot_live(&store, CaptureOptions::durable_full(job_snap, arch))
+        .expect("capture seed snapshot");
+    let _ = seed_sandbox.send_sigkill();
+    let comp = seed_sandbox
+        .recv_completion_timeout(Duration::from_secs(10))
+        .expect("seed sandbox exited");
+    assert_eq!(comp.live_frames_after_teardown, 0);
+
+    let vol_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let mut warden = ControlWarden::spawn(&cluster, "snap-restore", &vol_spec);
+
+    // 1. StartFromManifest with --volume is refused and leaves the warden Idle.
+    warden.send(
+        &WardenControlMessage::StartFromManifest(WardenStartFromManifest {
+            job_id: job_snap,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            manifest: snap.manifest_id,
+            spec_blob: BlobId::ZERO,
+            mode: SpawnMode::Resume,
+            lease_deadline_ms: 60_000,
+        }),
+        1,
+    );
+    let (hdr, reply) = warden.recv();
+    assert_eq!(hdr.correlation_id, 1);
+    match reply {
+        WardenControlMessage::Error { code, message } => {
+            assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+            assert!(
+                message.contains("mounted shared volumes"),
+                "unexpected restore refusal: {message:?}"
+            );
+        }
+        other => panic!("expected Error for StartFromManifest with volume, got {other:?}"),
+    }
+
+    warden.send(&WardenControlMessage::QueryStatus, 2);
+    let (hdr, status) = warden.recv();
+    assert_eq!(hdr.correlation_id, 2);
+    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Idle));
+
+    // 2. Cold boot with --volume, then refuse live snapshots (Fork and Stop) while running.
+    let boot_spec = cluster.put_spec(&["write-unclosed-wait", "/mnt/vol/alive.bin"]);
+    warden.start_cold_boot(job_vol, boot_spec, 3);
+    warden.wait_guest_ready_line();
+
+    for (corr, mode) in [(4, SnapshotMode::Fork), (5, SnapshotMode::Stop)] {
+        warden.send(
+            &WardenControlMessage::Snapshot(WardenSnapshot {
+                epoch: PlacementEpoch(1),
+                mode,
+                parts: ProtoSnapshotParts::FS_AND_MEMORY,
+            }),
+            corr,
+        );
+        let (hdr, reply) = warden.recv();
+        assert_eq!(hdr.correlation_id, corr);
+        match reply {
+            WardenControlMessage::Error { code, message } => {
+                assert_eq!(code, warden_error_codes::SNAPSHOT_FAILED);
+                assert!(
+                    message.contains("the sandbox has mounted shared volumes"),
+                    "unexpected snapshot refusal for mode={mode:?}: {message:?}"
+                );
+            }
+            other => panic!("expected snapshot refusal Error for mode={mode:?}, got {other:?}"),
+        }
+    }
+
+    // Sandbox stays Running and completes normally after the refused snapshots.
+    warden.send(&WardenControlMessage::QueryStatus, 6);
+    let (hdr, status) = warden.recv();
+    assert_eq!(hdr.correlation_id, 6);
+    assert_eq!(status, WardenControlMessage::Status(WardenStatus::Running));
+
+    warden.send_stdin_go_and_close();
+    let rec = warden.recv_exited_and_verify_journal();
+    assert_eq!(rec.job_id, job_vol);
+    assert_eq!((rec.reason, rec.exit_code), (ExitReason::Exited, 0));
+
+    let (status, out, err) = warden.finish();
+    assert!(
+        status.success(),
+        "warden failed: stdout={out:?} stderr={err:?}"
+    );
+
+    let out_verify = cluster.run_guest(
+        job_verify,
+        &vol_spec,
+        &["verify-pattern", "/mnt/vol", "alive.bin", "8192"],
+    );
+    assert_ok("verify alive.bin after refused snapshots", &out_verify);
 }
