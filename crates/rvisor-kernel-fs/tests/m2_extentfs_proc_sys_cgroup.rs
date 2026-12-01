@@ -5323,10 +5323,10 @@ fn proc_uptime_and_stat_reflect_clock_rebase() {
 
 #[test]
 fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
-    use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP};
+    use rvisor_kernel_abi::signal::{SIGCONT, SIGSTOP, SigInfo};
     use rvisor_kernel_task::WaitKind;
 
-    let env = TestEnv::new();
+    let mut env = TestEnv::new();
     env.vfs
         .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o755)
         .unwrap();
@@ -5348,33 +5348,23 @@ fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
 
     let init = env
         .tasks
-        .spawn_init(TaskHandleSet::EMPTY, &env.thread)
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
         .unwrap();
     let sibling = env
         .tasks
-        .clone_thread(
-            &init.owner,
-            ThreadCloneOptions::default(),
-            TaskHandleSet::EMPTY,
-            &env.thread,
-        )
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &env.thread)
         .unwrap();
     let child = env
         .tasks
-        .fork_process(
-            &init.owner,
-            ForkOptions::default(),
-            TaskHandleSet::EMPTY,
-            &env.thread,
-        )
+        .fork_process(&init.owner, ForkOptions::default(), &env.thread)
         .unwrap();
 
-    let init_stat = format!("/proc/{}/stat", init.pid);
-    let init_status = format!("/proc/{}/status", init.pid);
-    let sib_stat = format!("/proc/{}/task/{}/stat", init.pid, sibling.tid);
-    let sib_status = format!("/proc/{}/task/{}/status", init.pid, sibling.tid);
-    let child_stat = format!("/proc/{}/stat", child.pid);
-    let child_status = format!("/proc/{}/status", child.pid);
+    let init_stat = format!("/proc/{}/stat", init.tid);
+    let init_status = format!("/proc/{}/status", init.tid);
+    let sib_stat = format!("/proc/{}/task/{}/stat", init.tid, sibling.tid);
+    let sib_status = format!("/proc/{}/task/{}/status", init.tid, sibling.tid);
+    let child_stat = format!("/proc/{}/stat", child.tid);
+    let child_status = format!("/proc/{}/status", child.tid);
 
     // 1. Running ('R') for both leader and sibling.
     assert_eq!(
@@ -5463,7 +5453,7 @@ fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
     );
 
     env.tasks
-        .send_signal_to_group(child.thread_group, SIGCONT, None, &env.thread)
+        .queue_group_signal(child.thread_group, SIGCONT, SigInfo::default(), &env.thread)
         .unwrap();
     assert_eq!(
         parse_stat_state(&env.read_to_string(child_stat.as_bytes()).unwrap()),
@@ -5485,13 +5475,15 @@ fn proc_task_stat_and_status_reflect_running_sleeping_stopped_and_zombie() {
         "Z (zombie)"
     );
 
+    let mut deferred = DeferredList::new();
     let reaped = env
         .tasks
-        .try_wait_child(
-            init.thread_group,
-            rvisor_kernel_task::WaitTarget::Pid(child.pid),
+        .wait_for_child(
+            &init.owner,
+            child.tid as i32,
             WNOHANG,
-            &env.thread,
+            &mut env.thread,
+            &mut deferred,
         )
         .unwrap();
     assert!(reaped.is_some());
