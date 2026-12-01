@@ -304,6 +304,8 @@ pub struct JobEntry {
     /// [`ShardLog::record_manifest_owner`], cleared if ownership is removed via
     /// [`ShardLog::remove_manifest_owner`].
     pub last_snapshot: Option<Digest>,
+    /// Incarnation that recorded `last_snapshot` (`0` when `last_snapshot` is `None`).
+    pub last_snapshot_incarnation: u64,
     /// Result blob recorded with the current incarnation's exit via
     /// [`ShardLog::append_exit_with_result`], cleared when a resume starts a new incarnation.
     pub result: Option<BlobId>,
@@ -760,6 +762,7 @@ impl ShardLog {
         let tenant_id = entry.create_request.tenant_id;
         if self.manifest_owners.contains(&(tenant_id, manifest))
             && entry.last_snapshot == Some(manifest)
+            && entry.last_snapshot_incarnation == entry.incarnation
         {
             return Ok(false);
         }
@@ -781,6 +784,7 @@ impl ShardLog {
         self.manifest_owners.insert((tenant_id, manifest));
         if let Some(entry) = self.jobs.get_mut(&job_id.sequence) {
             entry.last_snapshot = Some(manifest);
+            entry.last_snapshot_incarnation = entry.incarnation;
         }
         Ok(true)
     }
@@ -840,6 +844,7 @@ impl ShardLog {
             if entry.create_request.tenant_id == tenant_id && entry.last_snapshot == Some(manifest)
             {
                 entry.last_snapshot = None;
+                entry.last_snapshot_incarnation = 0;
             }
         }
     }
@@ -957,6 +962,7 @@ impl ShardLog {
                                 created_log_index: next_index,
                                 updated_log_index: next_index,
                                 last_snapshot: None,
+                                last_snapshot_incarnation: 0,
                                 result: None,
                             },
                         );
@@ -1792,7 +1798,7 @@ impl ShardLog {
             } else {
                 None
             };
-            let last_snapshot = if flags & 0x08 != 0 {
+            let (last_snapshot, last_snapshot_incarnation) = if flags & 0x08 != 0 {
                 let digest = cur.get_array::<32>()?;
                 if digest == [0u8; 32] {
                     return Err(LogError::Corruption(format!(
@@ -1800,9 +1806,16 @@ impl ShardLog {
                         job_id
                     )));
                 }
-                Some(digest)
+                let snap_inc = cur.get_u64()?;
+                if snap_inc == 0 || snap_inc > incarnation {
+                    return Err(LogError::Corruption(format!(
+                        "invalid last_snapshot_incarnation {snap_inc} in snapshot for job {:?} (incarnation={incarnation})",
+                        job_id
+                    )));
+                }
+                (Some(digest), snap_inc)
             } else {
-                None
+                (None, 0)
             };
             let result = if flags & 0x10 != 0 {
                 let id = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
@@ -1879,6 +1892,7 @@ impl ShardLog {
                     created_log_index,
                     updated_log_index,
                     last_snapshot,
+                    last_snapshot_incarnation,
                     result,
                 },
             );
@@ -1972,6 +1986,7 @@ impl ShardLog {
                         created_log_index: log_index,
                         updated_log_index: log_index,
                         last_snapshot: None,
+                        last_snapshot_incarnation: 0,
                         result: None,
                     },
                 );
@@ -2320,6 +2335,7 @@ impl ShardLog {
                     && let Some(entry) = self.jobs.get_mut(&jid.sequence)
                 {
                     entry.last_snapshot = Some(manifest);
+                    entry.last_snapshot_incarnation = entry.incarnation;
                 }
             }
             WalPayload::RemoveManifestOwner {
@@ -2409,6 +2425,7 @@ impl ShardLog {
             }
             if let Some(snap) = &entry.last_snapshot {
                 out.extend_from_slice(snap);
+                out.extend_from_slice(&entry.last_snapshot_incarnation.to_le_bytes());
             }
             if let Some(result) = &entry.result {
                 out.extend_from_slice(&result.to_bytes());

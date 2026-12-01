@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 
 use rvisor_kernel_core::PlatformError;
 
+use super::super::dirty_ring::VcpuDirtyRing;
 use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
 use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
@@ -107,6 +108,7 @@ impl MachineArch for X86_64 {
             return Err(PlatformError::Unsupported);
         }
         let vm = kvm.create_vm(0)?;
+        let dirty_ring_bytes = vm.enable_dirty_ring().ok_or(PlatformError::Unsupported)?;
         super::ensure_kick_signal_handler()?;
 
         kvm_ioctl(vm.as_raw_fd(), KVM_SET_TSS_ADDR, TSS_ADDR as c_long)
@@ -143,6 +145,8 @@ impl MachineArch for X86_64 {
             let vcpu_fd = vm.create_vcpu(i).map_err(errno_to_platform_error)?;
             let run =
                 RunPage::map(vcpu_fd.as_raw_fd(), mmap_size).map_err(errno_to_platform_error)?;
+            let dirty_ring = VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), dirty_ring_bytes)
+                .map_err(errno_to_platform_error)?;
 
             let mut cpuid = supported_cpuid.clone();
             for entry in &mut cpuid {
@@ -159,7 +163,13 @@ impl MachineArch for X86_64 {
             }
             set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid)?;
 
-            vcpu_fds.push(VcpuFd::new(vcpu_fd, i, run, vm.ram_slots_handle()));
+            vcpu_fds.push(VcpuFd::new(
+                vcpu_fd,
+                i,
+                run,
+                dirty_ring,
+                vm.ram_slots_handle(),
+            ));
         }
 
         Ok(Machine {
@@ -256,6 +266,10 @@ mod tests {
             Err(e) => panic!("unexpected Kvm::open() error: {e:?}"),
         };
         let vm = kvm.create_vm(0).expect("create_vm");
+        let Some(ring_bytes) = vm.enable_dirty_ring() else {
+            eprintln!("skipping KVM test: dirty ring not available on this host");
+            return;
+        };
         let registry = Arc::new(BackingRegistry::new());
         let host = LinuxHost::with_registry(Arc::clone(&registry));
         let region = host.alloc_backing(8192).expect("alloc_backing");
@@ -266,7 +280,9 @@ mod tests {
         let mmap_size = kvm.vcpu_mmap_size().expect("vcpu_mmap_size");
         let raw_vcpu = vm.create_vcpu(0).expect("create_vcpu");
         let run = RunPage::map(raw_vcpu.as_raw_fd(), mmap_size).expect("RunPage::map");
-        let vcpu = VcpuFd::new(raw_vcpu, 0, run, vm.ram_slots_handle());
+        let dirty_ring =
+            VcpuDirtyRing::map(raw_vcpu.as_raw_fd(), ring_bytes).expect("VcpuDirtyRing::map");
+        let vcpu = VcpuFd::new(raw_vcpu, 0, run, dirty_ring, vm.ram_slots_handle());
         set_vcpu_boot_state(
             &vcpu,
             &X86_64BootState {

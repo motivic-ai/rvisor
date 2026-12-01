@@ -1,7 +1,7 @@
 # Control Swath Roadmap (`docs/roadmap/control.md`)
 
 **Swath crates:** `rvisor-protocol` (shared contract: `[contract]` PRs, merged by the orchestrator), `rvisor-infra-log`, `rvisor-infra-membership`, `rvisor-infra-scheduler`, `rvisor-infra-api`, `rvisor-infra-autoscaler`, `rvisor-infra-svid`, `rvisor-infra-ami`, `rvisor-worker`.
-**Refreshed at:** `origin/main` `ebf37b02` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
+**Refreshed at:** `origin/main` `6e20c24f` (2026-12-01). `docs/swaths/control.md` is the handbook other swaths read.
 
 ---
 
@@ -93,6 +93,7 @@ Phase 3B wires the library machinery into the runnable binaries. Done on `main`:
 - **3B.1** `rvisor-infra-svid::pem` (`#1314`): `load_svid_from_pem_files`, `PemSvidReloader`, an atomic writer, Unix `spawn_sighup_reloader[_with_hook]`.
 - **3B.2** `rvisor-infra-autoscaler` daemon CLI (`#1318`): `--driver static|aws-fleet|gcp|azure|burst`, `--shadow`, status and spot-notice listeners, `--max-ticks`.
 - **3B.3, TLS half** (`#1327`, `#1328`): `rvisor-infra-membership` and `rvisor-infra-log` binaries take `--tls-cert`, `--tls-key`, `--tls-trust-bundle`, `--tls-trust-domain`, `--tls-region` (the log also accepts an optional `--tls-shard`), fail closed on a partial set of the five, and rotate on `SIGHUP`.
+- **`PemSvidReloader` hardening** (`#1493`, closes `#1414`): reloads are serialized, a reload happens only on change, one spawner serves `SIGHUP` and the interval, and a validation callback runs before either store is touched.
 
 Still to do, one pull request each:
 
@@ -100,7 +101,6 @@ Still to do, one pull request each:
 2. **3B.4 scheduler**: `--tls-*` and `SIGHUP` into `SchedulerMtlsListener`, and `LogClient::connect_with_mtls` for a remote `--log`. Verify: `cargo xtask test rvisor-infra-scheduler`.
 3. **3B.4 worker**: `--tls-*` and `SIGHUP` into `WorkerMtlsConnector` and `WorkerMtlsListener`, plus `--upgrade-handover-sock`, with a live `log <-> scheduler <-> worker` rotation test. Verify: `cargo xtask test rvisor-worker`.
 4. **3B.5 API**: `--tls-*` and `SIGHUP` for `ApiMtlsConnector` to the log shards and the worker RPCs. These flags are the SVID mesh and must not reuse `--rpc-tls-*`, which is the public `RVRP` edge. Verify: `cargo xtask test rvisor-infra-api`.
-5. **`PemSvidReloader`** (`#1414`): serialize reloads, reload only on change, one spawner for `SIGHUP` plus an interval, and a validation callback before either store is touched.
 
 Until 3B.4 and 3B.5 land, a worker's `--listen` port is protected only by the `peer_auth` MAC.
 
@@ -112,17 +112,18 @@ The owner's standing rule for this period (root `AGENTS.md`, `#1430`): one curre
 
 | Lane | What control owes | Where |
 |---|---|---|
-| Image build admission | `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); a per-job result record and GC root in the shard log; scheduler admission and placement by architecture; worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1407`); `POST /v1/image-builds`, context upload and named cache with project and environment checks | `#1366` |
-| Function pools | One queue per revision with rollback (`#1408`, merged); admission of `JobKind::Function` replicas; cold admission (`POST /v1/functions/<name>/admissions`), pool status, `max_concurrency`; the autoscaler posts decisions and retires drained revisions | `#1384`, `#1369` |
+| Image build admission | Merged: `SpawnSource::ImageBuild` and a result blob on `ExitReport` (`#1405`); the result kept with the exit and exposed as a GC root in the shard log (`#1464`); scheduler admission and worker dispatch to `ImageBuildJobRunner` reporting storage's build receipt (`#1599`). Not started: wiring storage's step sandbox (`#1454`) so `RUN` steps run. Approved by the owner and not started: structured submission on `POST /v1/image-builds` and polling by job id. Project and environment checks on context and named cache follow `#1379`; transport and cache defaults follow the comparison storage and devex own | `#1366`, `#1477` |
+| Function pools | Merged: one queue per revision with rollback (`#1408`); replicas as `JobKind::Function` jobs with a scale route, pool status and `max_concurrency` (`#1505`); the autoscaler daemon posts decisions and retires drained revisions (`#1574`). Not started: cold admission (`POST /v1/functions/<name>/admissions`), Function definitions in the data service so they survive an API restart and are shared by two API processes (`#1555`), Server pools on the same pool record (`#1375`) | `#1384`, `#1369`, `#1555` |
 | Access | Organization, project, environment; "tenant" retired; grants per user, environment, resource and action; `environment_id` in the create record's reserved bytes; the rename series | `#1379` |
-| Dashboard reads | Cursor and watermark paging of the job list (`#1442`), then the range read pushed into the shard log, then project-scoped routes | `#1364`, `#1379` |
-| Network | Bounded read of the spec's `net_policy` section in the worker before NIC attach; `"wait": false` on the ingress wake; a long-poll on `directory_version`; per-service hold settings on `ReplicaPool` | `#1374`, `#1375`, `#1378` |
-| Cross-host dataplane | One tunnel key per cluster from the scheduler (today every join gets its own); `tunnel_addr` in `JoinRequest`; `GET /v1/internal/locations/<job_id>` | `#1421` |
+| Dashboard reads | Merged: cursor and watermark paging of the job list (`#1442`). Not started: the range read pushed into the shard log (a page still reads every job), retention for exited jobs, group commit in the single-node log so reads do not wait on per-record sync (`#1588`), a CPU and memory series per job attempt in the worker (`#1543`), then project-scoped routes | `#1364`, `#1379`, `#1543`, `#1588` |
+| Network | Merged: `"wait": false` on the ingress wake, a long-poll on the directory version and hold settings (`#1530`). In progress: tunnels owned by a job (`#1478`). Not started: bounded read of the spec's `net_policy` section in the worker before NIC attach (after storage's `#1447`), mesh ids in the create record (`#1479`) | `#1374`, `#1375`, `#1378`, `#1478`, `#1479` |
+| Cross-host dataplane | Merged: one tunnel key per scheduler (`#1519`). Not started: `tunnel_addr` in `JoinRequest`; `GET /v1/internal/locations/<job_id>` | `#1421`, `#1557` |
 | Worker frame codec | One layout: remove the per-feature version constants, the version range and every branch on a negotiated version (about 400 uses in 13 crates) | `#1430`, `#1405` |
-| Live exec | Review of the kernel-authored contract; the worker side needs a replay guard before it queues | `#1350` |
+| Live exec | Reviewed and approved by control at `7d2911b4` (replay guard, API and per-job slot caps, exec under `PROTOCOL_VERSION`). Control's follow-ups after it merges: one shared budget for long-held API requests, and the replay cache's share per job | `#1350` |
+| Usage metering | Proposal stage: attribution record, cumulative usage points from the worker with a local spool, attempt totals in the exit record, allocation intervals written by the log, and a benchmark with failure runs before any rollup code | `#1571` |
 | Vivid | Review the runtime byte when platform-x86 proposes it; worker dispatch for the new runtime | `#1381` |
 
-Known flaky test owned by control: `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`).
+The flaky `placed_job_terminal::terminate_right_after_a_failing_create_ends_in_one_exit_record` (`#1409`) was fixed in `#1492`; control knows of no flaky test of its own at `6e20c24f`.
 
 ---
 
