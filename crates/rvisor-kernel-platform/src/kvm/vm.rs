@@ -8,20 +8,18 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
-use rvisor_kernel_abi::signal::SIG_SETMASK;
 use rvisor_kernel_core::PlatformError;
 
 use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
 use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
-    EACCES, EINVAL, EIO, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION,
-    KVM_CAP_DIRTY_LOG_RING, KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU,
-    KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD,
-    KVM_IRQFD, KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RESET_DIRTY_RINGS,
-    KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT,
-    KVM_SET_USER_MEMORY_REGION, KvmEnableCap, KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion,
-    MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno,
-    mmap, unmap_ram,
+    EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
+    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
+    KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD,
+    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE, KVM_RUN_OFF_EXIT_REASON,
+    KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap, KvmIoeventfd, KvmIrqfd,
+    KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
+    errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings, unmap_ram,
 };
 
 const O_RDWR: c_int = 2;
@@ -61,26 +59,6 @@ pub(super) struct RamSlotsState {
     pub(super) slots: HashMap<u32, RamSlotEntry>,
     pub(super) tracking: DirtyTrackingState,
     pub(super) pending_reset: usize,
-}
-
-struct SignalBlockGuard {
-    old_mask: u64,
-}
-
-impl SignalBlockGuard {
-    fn block_all() -> Result<Self, PlatformError> {
-        let all_masked = !0u64;
-        let mut old_mask = 0u64;
-        crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))
-            .map_err(errno_to_platform_error)?;
-        Ok(Self { old_mask })
-    }
-}
-
-impl Drop for SignalBlockGuard {
-    fn drop(&mut self) {
-        let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.old_mask), None);
-    }
 }
 
 pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
@@ -294,17 +272,12 @@ impl Vm {
         Ok(())
     }
 
-    // Block all signals around KVM_RESET_DIRTY_RINGS: the kernel stops early
-    // on a pending signal, returns the partial count as success, and can leave
-    // entries reset without re-write-protecting their pages, so retrying
-    // cannot recover them. A signal mask does not stop signal-mode task work
-    // (an io_uring owned by the calling thread, for one); the caller's count
-    // check catches most such stops, not one after the last entry was counted.
+    // The signal mask `reset_dirty_rings` holds does not stop signal-mode task
+    // work (an io_uring owned by the calling thread, for one); the caller's
+    // count check catches most such early stops, not one after the last entry
+    // was counted.
     pub(super) fn reset_dirty_rings(&self) -> Result<usize, PlatformError> {
-        let _sig_guard = SignalBlockGuard::block_all()?;
-        let cleared = kvm_ioctl(self.fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
-            .map_err(errno_to_platform_error)?;
-        usize::try_from(cleared).map_err(|_| PlatformError::Backend(EIO))
+        reset_dirty_rings(self.fd.as_raw_fd()).map_err(errno_to_platform_error)
     }
 
     /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
