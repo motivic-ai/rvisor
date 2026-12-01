@@ -1062,35 +1062,58 @@ impl Drop for ChildGuard {
     }
 }
 
-fn read_schedstat_ns(path: &str) -> u64 {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+fn parse_schedstat_ns(path: &Path, text: &str) -> io::Result<u64> {
     text.split_whitespace()
         .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("empty {}", path.display()),
+            )
+        })?
+        .parse::<u64>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("parse {}: {e}", path.display()),
+            )
+        })
+}
+
+fn read_schedstat_ns(path: &Path) -> io::Result<u64> {
+    let text = fs::read_to_string(path)?;
+    parse_schedstat_ns(path, &text)
 }
 
 fn thread_cpu_ns() -> u64 {
-    read_schedstat_ns("/proc/thread-self/schedstat")
+    let path = Path::new("/proc/thread-self/schedstat");
+    read_schedstat_ns(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn process_cpu_ns(pid: u32) -> u64 {
+fn process_cpu_ns(pid: u32) -> io::Result<u64> {
     let dir = format!("/proc/{pid}/task");
     let mut sum = 0u64;
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path().join("schedstat");
-            if let Ok(text) = fs::read_to_string(&path)
-                && let Some(ns) = text
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-            {
+    let mut read_any = false;
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path().join("schedstat");
+        match read_schedstat_ns(&path) {
+            Ok(ns) => {
                 sum = sum.saturating_add(ns);
+                read_any = true;
             }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            }
+            Err(e) => return Err(e),
         }
     }
-    sum
+    if !read_any {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no live threads in {dir}"),
+        ));
+    }
+    Ok(sum)
 }
 
 fn parse_u64_list(raw: &str) -> Vec<u64> {
@@ -1149,17 +1172,13 @@ fn run_clock_cost() {
     }
 }
 
-fn spawn_fn_broker(socket: &Path, workers: usize) -> ChildGuard {
+fn spawn_ready_child(args: &[&str]) -> ChildGuard {
     let exe = std::env::current_exe().expect("current_exe");
     let child = Command::new(exe)
-        .args([
-            "--fn-broker-child",
-            &socket.to_string_lossy(),
-            &workers.to_string(),
-        ])
+        .args(args)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn fn broker");
+        .unwrap_or_else(|e| panic!("spawn {:?}: {e}", args.first().copied().unwrap_or("")));
     let mut guard = ChildGuard(Some(child));
     let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
     let mut line = String::new();
@@ -1168,9 +1187,39 @@ fn spawn_fn_broker(socket: &Path, workers: usize) -> ChildGuard {
         .expect("read READY");
     assert!(
         line.starts_with("READY"),
-        "fn broker failed to start: {line:?}"
+        "child {:?} failed to start: {line:?}",
+        args.first().copied().unwrap_or("")
     );
     guard
+}
+
+fn for_each_spin_case(
+    budgets_us: &[u64],
+    mut build_args: impl FnMut(&str, Option<u64>) -> Vec<String>,
+) {
+    let exe = std::env::current_exe().expect("current_exe");
+    let cases = std::iter::once(("iters=256".to_string(), None)).chain(
+        budgets_us
+            .iter()
+            .map(|&us| (format!("{us}us"), Some(us * 1000))),
+    );
+    for (label, ns) in cases {
+        let args = build_args(&label, ns);
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .env_remove("RVISOR_GPUIO_SPIN")
+            .env_remove("RVISOR_GPUIO_SPIN_NS");
+        match ns {
+            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
+            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
+        };
+        let status = cmd.status().expect("run spin child");
+        assert!(
+            status.success(),
+            "{} failed for {label}",
+            args.first().map(String::as_str).unwrap_or("child")
+        );
+    }
 }
 
 fn run_fn_broker_child(socket: &str, workers: usize) {
@@ -1200,7 +1249,8 @@ fn run_fn_broker_child(socket: &str, workers: usize) {
 fn run_ring_bench_child(label: &str) {
     let dir = TempDir::new("ring-bench").expect("tempdir");
     let socket = dir.0.join("broker.sock");
-    let _broker = spawn_fn_broker(&socket, 8);
+    let socket_str = socket.to_string_lossy();
+    let _broker = spawn_ready_child(&["--fn-broker-child", &socket_str, "8"]);
     let client = BrokerClient::connect(&socket).expect("connect broker");
     let (r, _w) = io::pipe().expect("pipe");
     let r = OwnedFd::from(r);
@@ -1257,26 +1307,9 @@ fn run_spin_sweep(budgets_us: &[u64]) {
         "{:<12} {:>7} {:>10} {:>10} {:>10} {:>10}",
         "budget", "work", "p50_us", "p95_us", "p99_us", "ops/s"
     );
-    let exe = std::env::current_exe().expect("current_exe");
-    let cases: Vec<(String, Option<u64>)> = std::iter::once(("iters=256".to_string(), None))
-        .chain(
-            budgets_us
-                .iter()
-                .map(|&us| (format!("{us}us"), Some(us * 1000))),
-        )
-        .collect();
-    for (label, ns) in cases {
-        let mut cmd = Command::new(&exe);
-        cmd.args(["--ring-bench-child", &label])
-            .env_remove("RVISOR_GPUIO_SPIN")
-            .env_remove("RVISOR_GPUIO_SPIN_NS");
-        match ns {
-            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
-            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
-        };
-        let status = cmd.status().expect("run ring-bench-child");
-        assert!(status.success(), "ring-bench-child failed for {label}");
-    }
+    for_each_spin_case(budgets_us, |label, _| {
+        vec!["--ring-bench-child".to_string(), label.to_string()]
+    });
 }
 
 fn run_broker_idle_child(socket: &str) {
@@ -1369,20 +1402,9 @@ fn run_idle_cost_child(label: &str, budget_ns: u64, waits: usize, idle_ms: u64) 
     // 3. Idle 8-worker broker process CPU time over `idle_ms` after warmup and settle.
     let dir = TempDir::new("idle-broker").expect("tempdir");
     let socket = dir.0.join("broker.sock");
-    let exe = std::env::current_exe().expect("current_exe");
-    let child = Command::new(exe)
-        .args(["--broker-idle-child", &socket.to_string_lossy()])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn idle broker");
-    let mut guard = ChildGuard(Some(child));
+    let socket_str = socket.to_string_lossy();
+    let mut guard = spawn_ready_child(&["--broker-idle-child", &socket_str]);
     let broker_pid = guard.0.as_ref().unwrap().id();
-    let stdout = guard.0.as_mut().unwrap().stdout.take().unwrap();
-    let mut line = String::new();
-    BufReader::new(stdout)
-        .read_line(&mut line)
-        .expect("read READY");
-    assert!(line.starts_with("READY"), "idle broker failed: {line:?}");
 
     let client = BrokerClient::connect(&socket).expect("connect idle broker");
     let (r, mut w) = io::pipe().expect("pipe");
@@ -1397,9 +1419,18 @@ fn run_idle_cost_child(label: &str, budget_ns: u64, waits: usize, idle_ms: u64) 
             .expect("warmup fionread");
     }
     thread::sleep(Duration::from_millis(50));
-    let b0 = process_cpu_ns(broker_pid);
+    let b0 = process_cpu_ns(broker_pid).expect("read broker cpu before idle");
     thread::sleep(Duration::from_millis(idle_ms));
-    let b1 = process_cpu_ns(broker_pid);
+    if let Some(status) = guard
+        .0
+        .as_mut()
+        .unwrap()
+        .try_wait()
+        .expect("try_wait idle broker")
+    {
+        panic!("idle broker exited during idle interval: {status}");
+    }
+    let b1 = process_cpu_ns(broker_pid).expect("read broker cpu after idle");
     drop(lease);
     drop(client);
     drop(guard);
@@ -1418,32 +1449,15 @@ fn run_idle_cost(budgets_us: &[u64], waits: usize, idle_ms: u64) {
         "{:<12} {:>16} {:>16} {:>15} {:>10}",
         "budget", "worker_cpu_us", "client_cpu_us", "idle_cpu_us", "idle_cpu%"
     );
-    let exe = std::env::current_exe().expect("current_exe");
-    let cases: Vec<(String, Option<u64>)> = std::iter::once(("iters=256".to_string(), None))
-        .chain(
-            budgets_us
-                .iter()
-                .map(|&us| (format!("{us}us"), Some(us * 1000))),
-        )
-        .collect();
-    for (label, ns) in cases {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--idle-cost-child",
-            &label,
-            &ns.unwrap_or(0).to_string(),
-            &waits.to_string(),
-            &idle_ms.to_string(),
-        ])
-        .env_remove("RVISOR_GPUIO_SPIN")
-        .env_remove("RVISOR_GPUIO_SPIN_NS");
-        match ns {
-            None => cmd.env("RVISOR_GPUIO_SPIN", "256"),
-            Some(v) => cmd.env("RVISOR_GPUIO_SPIN_NS", v.to_string()),
-        };
-        let status = cmd.status().expect("run idle-cost-child");
-        assert!(status.success(), "idle-cost-child failed for {label}");
-    }
+    for_each_spin_case(budgets_us, |label, ns| {
+        vec![
+            "--idle-cost-child".to_string(),
+            label.to_string(),
+            ns.unwrap_or(0).to_string(),
+            waits.to_string(),
+            idle_ms.to_string(),
+        ]
+    });
 }
 
 pub(crate) fn run() {
