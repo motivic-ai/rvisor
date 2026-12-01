@@ -95,7 +95,7 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
         self.assertEqual(api.call_count,4)  # the job at 0, 21 and 50 simulated seconds, then the runner
 
-    def decide(self, offers, held=0.0, limit=60, published=None, reattached=False, vm=None, dies=False):
+    def decide(self, offers, held=0.0, limit=60, published=None, reattached=False, vm=None):
         # One job whose shard decision meets `offers`, seen `held` seconds after its assignment.
         sb, live, pool, now, nap = Mock(), Mock(), Mock(), [0.0], time.sleep
         sb.poll.return_value = None
@@ -105,8 +105,6 @@ class ModalPilot(unittest.TestCase):
         live.offer.side_effect = offers
         live.publish_offer.side_effect = published
         live.claim.return_value = False
-        if dies:
-            sb.poll.side_effect = lambda: 137 if live.offer.called else None
         running = {"status": "in_progress", "runner_id": 22}
         age = Mock(return_value=held)
 
@@ -212,11 +210,22 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(bounded.call_args_list[0].args[0], 60)
         self.assertIn("Job 81: released 0 s after assignment", said)
 
-    def test_a_vm_that_exits_ends_the_retries_of_its_shard_decision(self):
-        offer = Mock(side_effect=runners.GitHubUnavailable("GitHub timed out"))
-        with self.assertRaisesRegex(RuntimeError, "exited with status 137"):
-            self.decide(offer, limit=3, dies=True)
-        self.assertEqual(offer.call_count, 1)
+    def test_a_decision_that_fails_after_the_job_was_released_says_nothing(self):
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+
+        def offer(*args):
+            stuck.wait(10)
+            raise runners.GitHubUnavailable("GitHub timed out")
+
+        before = set(threading.enumerate())
+        with patch("builtins.print") as late:
+            live, said, released = self.decide(offer, limit=0.2)
+            self.assertEqual(released, self.WITHDRAWN)
+            stuck.set()
+            for thread in set(threading.enumerate()) - before:
+                thread.join(5)
+        late.assert_not_called()
 
     def test_a_release_the_vm_never_answers_fails_the_attempt_instead_of_holding_it(self):
         stuck, answered, silent = threading.Event(), Mock(), Mock()

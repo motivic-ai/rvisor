@@ -284,7 +284,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                                 try:
                                     return decide()
                                 except transient as error:
-                                    if gave_up.is_set() or sb.poll() is not None:
+                                    if gave_up.is_set():
                                         raise
                                     print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
                                     if gave_up.wait(2):
