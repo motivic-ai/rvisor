@@ -1623,7 +1623,7 @@ fn stop_snapshot_incarnation_2_without_manifest_does_not_return_incarnation_1_ma
         ),
     );
     assert_eq!(status, 400, "{body}");
-    assert!(body.contains("recorded no manifest"), "{body}");
+    assert!(body.contains("no current snapshot"), "{body}");
     assert_eq!(stack.log.query_job(job).incarnation, 2);
     let (status, body) = http(
         stack.api.local_addr(),

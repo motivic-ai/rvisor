@@ -1391,7 +1391,7 @@ fn handle_create_sandbox(
                     400,
                     "Bad Request",
                     "invalid_request",
-                    "manifest_digest is required to resume a stopped sandbox whose last stop recorded no manifest",
+                    "manifest_digest is required to resume a stopped sandbox with no current snapshot",
                 );
             }
         }
