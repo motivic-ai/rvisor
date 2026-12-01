@@ -25,10 +25,9 @@ pub mod tls;
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 
 pub use envelope::{
-    COLD_BOOT_SPEC_VERSION, COLD_BOOT_SPEC_VERSION_FLAGS, COLD_BOOT_SPEC_VERSION_OPTIONS,
-    ColdBootOptions, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope, IndexKind,
-    MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES, MAX_SPEC_VOLUME_MOUNTS,
-    VolumeMountSpec,
+    COLD_BOOT_SPEC_VERSION, ColdBootOptions, ColdBootSpec, ENVELOPE_HEADER_LEN, IndexEnvelope,
+    IndexKind, MAX_SPEC_NET_POLICY_BYTES, MAX_SPEC_PATH_BYTES, MAX_SPEC_USER_BYTES,
+    MAX_SPEC_VOLUME_MOUNTS, VolumeMountSpec,
 };
 pub use error::BlobError;
 pub use external::{

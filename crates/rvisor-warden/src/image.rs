@@ -47,6 +47,13 @@ pub fn resolve_cold_boot_from_store(
     spec_blob: &BlobId,
 ) -> Result<ResolvedColdBoot, WardenError> {
     let spec = store.get_cold_boot_spec(spec_blob)?;
+    let unapplied = spec.options.set_names();
+    if !unapplied.is_empty() {
+        return Err(WardenError::ImageResolve(format!(
+            "cold-boot spec sets options this warden cannot apply: {}",
+            unapplied.join(", ")
+        )));
+    }
 
     match spec.image.tag.class() {
         BlobClass::Data => {
@@ -323,7 +330,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rvisor_blob::{ColdBootSpec, LocalDirStore};
+    use rvisor_blob::{ColdBootOptions, ColdBootSpec, LocalDirStore, VolumeMountSpec};
     use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
 
     use super::*;
@@ -361,6 +368,7 @@ mod tests {
             argv: vec!["/bin/spinloop".into(), "--flag".into()],
             env: vec!["A=1".into()],
             tty: true,
+            options: Default::default(),
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
@@ -373,6 +381,40 @@ mod tests {
         assert_eq!(resolved.envp, vec![b"A=1".to_vec()]);
         assert_eq!(resolved.execfn, b"/bin/spinloop".to_vec());
         assert!(resolved.tty);
+    }
+
+    #[test]
+    fn refuses_a_spec_that_sets_options() {
+        let tmp = TempDir::new("options");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+
+        let (elf_id, _) = store.put_data(b"\x7fELF-raw-payload").unwrap();
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                cwd: Some("/work".into()),
+                volume_mounts: vec![VolumeMountSpec {
+                    volume_id: 7,
+                    path: "/data".into(),
+                    read_only: false,
+                }],
+                ..Default::default()
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+
+        let Err(WardenError::ImageResolve(message)) =
+            resolve_cold_boot_from_store(&store, &spec_id)
+        else {
+            panic!("a spec with options must be refused");
+        };
+        assert!(
+            message.ends_with("cannot apply: cwd, volume_mounts"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -403,6 +445,7 @@ mod tests {
             argv: vec![],
             env: vec!["FOO=from_spec".into(), "BAR=2".into()],
             tty: true,
+            options: Default::default(),
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
         let resolved_default = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
@@ -429,6 +472,7 @@ mod tests {
             argv: vec!["app".into(), "arg1".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
         let resolved_bare = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
@@ -442,6 +486,7 @@ mod tests {
             argv: vec!["/bin/does-not-exist".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
         let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
@@ -474,6 +519,7 @@ mod tests {
             argv: vec!["app".into()],
             env: vec!["PATH=/usr/bin/app:bin".into(), "DUP=override".into()],
             tty: false,
+            options: Default::default(),
         };
         let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
         let resolved_rel = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
