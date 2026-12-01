@@ -901,12 +901,12 @@ impl RunningSandbox {
         };
         let content_host: Arc<dyn rvisor_kernel_fs::FileContentHost> =
             Arc::new(WeakMmHost(Arc::downgrade(&mm)));
-        let vfs = rvisor_kernel_fs::Vfs::with_content_host(
-            Arc::clone(&tasks),
+        let image_root = crate::fs_mount::PreparedImageRoot::new(
+            &quiescence,
+            &setup_thread,
             Arc::clone(&content_host),
+            &root,
         )?;
-        let extent_root =
-            crate::fs_mount::mount_image_root(&vfs, &setup_thread, content_host, &root)?;
         let restored = SnapshotEngine::restore_with_image_files(
             store,
             manifest_id,
@@ -914,10 +914,11 @@ impl RunningSandbox {
             options,
             &mut restore_input,
             |ino, map| {
-                let image = extent_root.as_ref().ok_or_else(|| {
+                let image = image_root.as_ref().ok_or_else(|| {
                     SnapshotError::InvalidManifest("image mapping requires image root".into())
                 })?;
                 image
+                    .fs
                     .with_image_file(&setup_thread, u64::from(ino), map)
                     .map_err(|e| {
                         SnapshotError::InvalidManifest(format!(
@@ -1320,11 +1321,11 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
-            let (fs, restored_vfs) = SandboxFs::restore_mounted_vfs(
+            let (fs, restored_vfs) = SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
-                vfs,
-                extent_root,
+                content_host,
+                image_root,
                 fs_cfg,
                 &vfs_snap,
                 init_resources.fs_context_id.max(1),

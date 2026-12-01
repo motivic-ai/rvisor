@@ -810,6 +810,7 @@ mod live {
             return;
         }
         let committed = capture.unwrap();
+        assert_eq!(committed.manifest.format_version, 3);
         assert!(
             committed
                 .manifest
