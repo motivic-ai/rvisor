@@ -58,8 +58,8 @@ mod linux_e2e {
     use rvisor_worker_switch::{
         AliasDirectory, EgressBlock as SwitchEgressBlock, EgressPolicy, ImportedSandboxState,
         InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationEntry, LocationLookup,
-        ManualClock, MockUpstreamResolver, MonotonicClock, NicFrame, NicFrameFlags, NicPort,
-        RateLimits, SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig,
+        ManualClock, MeshSet, MockUpstreamResolver, MonotonicClock, NicFrame, NicFrameFlags,
+        NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, Switch, SwitchConfig,
         UdpTunnelTransport, UpstreamResolver, WardenShmNicHandle,
     };
 
@@ -842,6 +842,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(1),
                     network_id,
+                    mesh_ids: MeshSet::EMPTY,
                 });
                 edge_dir.set_location(
                     job_a,
@@ -1177,6 +1178,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(1),
                     network_id,
+                    mesh_ids: MeshSet::EMPTY,
                 });
                 edge_dir.set_location(
                     job_a,
@@ -1259,6 +1261,7 @@ mod linux_e2e {
                     job_a,
                     PlacementEpoch(2),
                     network_id,
+                    MeshSet::EMPTY,
                     Some(sw_a.local_tunnel_addr()),
                 )
                 .expect("prepare_move_in on Worker B");
@@ -1316,6 +1319,7 @@ mod linux_e2e {
                     region_id,
                     epoch: PlacementEpoch(2),
                     network_id,
+                    mesh_ids: MeshSet::EMPTY,
                 });
                 edge_dir.set_location(job_a, LookupResult::Found(new_loc.clone()));
                 assert!(edge.update_location_cache(new_loc));

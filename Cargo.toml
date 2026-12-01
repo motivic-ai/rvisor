@@ -76,6 +76,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tar = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+# External dependencies (storage swath: dev-only leaf codec benchmark in rvisor-blob, 0 proc-macros)
+snap = { version = "1", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 # External dependencies (network swath: TLS 1.3 AEAD/HKDF/X25519/Ed25519/ECDSA; 0 proc-macros, no CMake)
 ring = "0.17"

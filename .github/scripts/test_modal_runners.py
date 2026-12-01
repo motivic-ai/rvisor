@@ -278,7 +278,7 @@ class ModalPilot(unittest.TestCase):
             self.assertEqual(scan(),([],0))
             self.assertEqual(seen,{})
 
-    def serve(self, scan, future=None, heartbeat=None):
+    def serve(self, scan, future=None, heartbeat=None, api=None):
         args = Mock(repo="org/repo", run=None, heartbeat=heartbeat is not None, restore="filesystem", max_runners=2, shards=False)
         args.images.stat.return_value.st_mtime_ns = 1
         pool = Mock()
@@ -287,12 +287,14 @@ class ModalPilot(unittest.TestCase):
         pool.submit.return_value = future
         beat = Mock()
         beat.CoordinatorHeartbeat.return_value = heartbeat
-        with patch.object(runners,"gh",return_value={"id":9}), patch.object(runners,"queued",side_effect=scan), \
+        # The loop under test never returns: a scan ends it, and the sleeps run out if none does.
+        with patch.object(runners,"gh",api or Mock(return_value={"id":9})), patch.object(runners,"queued",side_effect=scan), \
              patch.object(runners,"load_images",return_value=(1,{})), patch.object(runners,"refresh_images",return_value=(1,{})), \
              patch.object(runners,"ThreadPoolExecutor",return_value=pool), patch.dict(sys.modules, {"heartbeat":beat}), \
-             patch("time.sleep"):
+             patch("time.sleep",side_effect=[None]*50):
             with self.assertRaises(KeyboardInterrupt):
                 runners.serve(args, None)
+        return pool
 
     def test_a_finished_runner_makes_the_next_scan_read_its_run_again(self):
         job = dict(self.jobs[0], id=81)
@@ -312,6 +314,41 @@ class ModalPilot(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.serve(scan, future)
                 self.assertEqual(seen_at_scan[1], {"rvisor-modal-12-1": other})
+
+    def test_after_a_restart_running_jobs_are_reattached_before_queued_ones_take_the_slots(self):
+        def offer(job_id, status):
+            return dict(self.jobs[0], id=job_id, status=status), "arm64", self.jobs[0]["labels"][0]
+        scans = []
+        def scan(*args):
+            scans.append(1)
+            if len(scans) == 2:
+                raise KeyboardInterrupt
+            return [offer(81, "queued"), offer(82, "queued"), offer(83, "in_progress"), offer(84, "in_progress")], None
+        future = Mock()
+        future.done.return_value = False
+        with patch.object(runners, "provision") as provision:
+            pool = self.serve(scan, future, heartbeat=Mock())  # with a heartbeat the scan goes on when the slots are full
+        self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [83, 84])
+        self.assertIs(pool.submit.call_args.args[0], provision)
+
+    def test_a_coordinator_started_while_github_refuses_calls_waits_and_asks_for_the_workflow_once(self):
+        api = Mock(side_effect=[runners.GitHubUnavailable("rate limited for another 900 s"), {"id":9}])
+        ids = []
+        def scan(repo, run, workflow_id, seen):
+            ids.append(workflow_id)
+            if len(ids) == 2:
+                raise KeyboardInterrupt
+            return [], None
+        self.serve(scan, api=api)
+        self.assertEqual((api.call_count, ids), (2, [9, 9]))
+
+    def test_a_serve_loop_that_no_scan_ends_fails_instead_of_hanging(self):
+        def scan(*args):
+            return [(dict(self.jobs[0], id=job_id, status="queued"), "arm64", "label") for job_id in (81, 82)], None
+        future = Mock()
+        future.done.return_value = False
+        with self.assertRaises(StopIteration):  # full slots and no heartbeat: the loop sleeps without scanning again
+            self.serve(scan, future)
 
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
         beats = []

@@ -3,13 +3,13 @@
 //! Covers:
 //! - Real `rvisor-warden-gpuio` child process lifecycle and readiness signaling
 //! - Real Linux `OpenDevice`, `CloseFd`, `FIONREAD` / invalid `ENOTTY` ioctls, path allowlist
-//! - Protocol version negotiation (`N` and `N - 1`, rejecting out-of-range versions)
+//! - Single protocol version (`PROTOCOL_VERSION`), rejecting any other version on both sides
 //! - `SCM_RIGHTS` `ImportFd` / `ExportFd` and `MapTransient` / `UnmapTransient`
 //! - Strict > 1 MiB ioctl parameter cap and arena bounds rejection
 //! - Saturated blocking-ioctl worker pool never stalling control ops or `AttachStandby`
 //! - Edge-triggered poll latching across live upgrade (standby cannot steal before commit)
 //! - `PollNotifier` readiness pipes: only the `Active` warden is woken, promotion wakes the
-//!   new one, a connection's pipe hits EOF when it ends, `N - 1` peers get none
+//!   new one, and a connection's pipe hits EOF when it ends
 //! - Full two-phase live warden upgrade (`AttachStandby` -> `CommitActive` -> `Detach`)
 //! - Crash teardown (with no standby -> broker closes FDs & exits 0; with standby -> survives)
 //! - Struct-embedded descriptor/pointer patches applied only to a broker-private block copy
@@ -34,8 +34,7 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::JobId;
 use rvisor_warden_gpuio::{
     AttachRole, BrokerClient, BrokerConfig, BrokerError, BrokerServer, DEFAULT_ARENA_BASE,
-    DEFAULT_MAX_IOCTL_PARAM_LEN, IoctlExecutor, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    WardenRole,
+    DEFAULT_MAX_IOCTL_PARAM_LEN, IoctlExecutor, PROTOCOL_VERSION, WardenRole,
 };
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -231,13 +230,13 @@ fn spawn_open_devices_real_ioctls_and_errno_propagation() {
     assert!(broker.ready_line.contains(&format!("{arena_base:#x}")));
 
     let client = BrokerClient::connect(broker.socket_path()).expect("connect active");
-    assert_eq!(client.protocol_version(), PROTOCOL_VERSION);
     assert_eq!(client.role(), WardenRole::Active);
     assert_eq!(client.epoch(), 1);
     assert_eq!(client.arena().base(), arena_base);
     assert_eq!(client.ping(0x1234_5678).unwrap(), 0x1234_5678);
 
     let state = client.get_state().unwrap();
+    assert_eq!(state.protocol_version, PROTOCOL_VERSION);
     assert_eq!(state.job_id, JobId::new(3, 99));
     assert_eq!(state.epoch, 1);
     assert_eq!(state.worker_count, 4);
@@ -342,62 +341,142 @@ fn spawn_open_devices_real_ioctls_and_errno_propagation() {
 }
 
 #[test]
-fn version_negotiation_supports_n_and_n_minus_1_and_rejects_others() {
+fn server_and_client_reject_wrong_protocol_versions() {
+    use rvisor_warden_gpuio::{AttachReply, BrokerErrorCode, Request, Response};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
     let dir = TempDir::new("versions");
     let arena_base = next_test_arena_base();
     let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
 
-    // Unsupported low and high versions must fail cleanly without killing broker.
-    assert!(matches!(
-        BrokerClient::connect_with_versions(broker.socket_path(), AttachRole::Active, 0, 0),
-        Err(BrokerError::UnsupportedVersion { .. })
-    ));
-    assert!(matches!(
-        BrokerClient::connect_with_versions(
-            broker.socket_path(),
-            AttachRole::Active,
-            PROTOCOL_VERSION + 1,
-            PROTOCOL_VERSION + 2
-        ),
-        Err(BrokerError::UnsupportedVersion { .. })
-    ));
-    assert!(broker.is_running());
+    for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let raw = UnixStream::connect(broker.socket_path()).unwrap();
+        let (resp, fds) = raw_call(
+            &raw,
+            &Request::Attach {
+                role: AttachRole::Active,
+            },
+            bad,
+            1,
+        );
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: BrokerErrorCode::UnsupportedVersion,
+                    errno,
+                    ..
+                } if errno == i32::from(bad)
+            ),
+            "bad version {bad}: {resp:?}"
+        );
+        assert!(fds.is_empty());
+        assert!(broker.is_running());
+    }
 
-    // N - 1 client attaches Active and negotiates version N - 1.
-    let old_active = BrokerClient::connect_with_versions(
-        broker.socket_path(),
-        AttachRole::Active,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-    )
-    .expect("N - 1 active attach");
-    assert_eq!(
-        old_active.protocol_version(),
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    );
-    assert_eq!(old_active.ping(7).unwrap(), 7);
-    assert_eq!(
-        old_active.get_state().unwrap().protocol_version,
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    );
-
-    // N client attaches Standby simultaneously and negotiates version N.
-    let new_standby = BrokerClient::connect_with_versions(
-        broker.socket_path(),
-        AttachRole::Standby,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
+    let mut raw = UnixStream::connect(broker.socket_path()).unwrap();
+    let (resp, _fds) = raw_call(
+        &raw,
+        &Request::Attach {
+            role: AttachRole::Active,
+        },
         PROTOCOL_VERSION,
-    )
-    .expect("N standby attach");
-    assert_eq!(new_standby.protocol_version(), PROTOCOL_VERSION);
+        1,
+    );
+    assert!(matches!(resp, Response::Attach(_)));
+
+    for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let mut bad_standby = UnixStream::connect(broker.socket_path()).unwrap();
+        let (resp, fds) = raw_call(
+            &bad_standby,
+            &Request::Attach {
+                role: AttachRole::Standby,
+            },
+            bad,
+            1,
+        );
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: BrokerErrorCode::UnsupportedVersion,
+                    errno,
+                    ..
+                } if errno == i32::from(bad)
+            ),
+            "bad standby version {bad}: {resp:?}"
+        );
+        assert!(fds.is_empty());
+        let mut eof = [0u8; 1];
+        bad_standby
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(bad_standby.read(&mut eof).unwrap(), 0);
+        assert!(broker.is_running());
+    }
+
+    let (state_resp, state_fds) = raw_call(&raw, &Request::GetState, PROTOCOL_VERSION, 2);
+    assert!(state_fds.is_empty());
+    assert!(matches!(
+        state_resp,
+        Response::State(s) if s.has_active && !s.has_standby
+    ));
+
+    let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
     assert_eq!(
-        new_standby.get_state().unwrap().protocol_version,
+        standby.get_state().unwrap().protocol_version,
         PROTOCOL_VERSION
     );
 
-    new_standby.detach().unwrap();
-    old_active.detach().unwrap();
+    let bad_mid = PROTOCOL_VERSION - 1;
+    let (resp, fds) = raw_call(&raw, &Request::Ping { nonce: 7 }, bad_mid, 3);
+    assert!(
+        matches!(
+            resp,
+            Response::Error {
+                code: BrokerErrorCode::UnsupportedVersion,
+                errno,
+                ..
+            } if errno == i32::from(bad_mid)
+        ),
+        "mid-session bad version {bad_mid}: {resp:?}"
+    );
+    assert!(fds.is_empty());
+    let mut eof = [0u8; 1];
+    raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(raw.read(&mut eof).unwrap(), 0);
+    drop(raw);
+    standby.detach().unwrap();
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
+
+    for bad in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+        let fake_sock = dir.join(&format!("fake-v{bad}.sock"));
+        let listener = UnixListener::bind(&fake_sock).unwrap();
+        let server = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let _ = raw_recv_frame_with_fds(conn.as_raw_fd());
+            let reply = Response::Attach(AttachReply {
+                epoch: 1,
+                role: WardenRole::Active,
+                arena_base: DEFAULT_ARENA_BASE,
+                arena_size: 4096,
+                max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
+                has_ring: false,
+            });
+            let (mut hdr, payload) = reply.encode(1, 0).unwrap();
+            hdr.version = bad;
+            write_all_fd(conn.as_raw_fd(), &hdr.encode());
+            write_all_fd(conn.as_raw_fd(), &payload);
+        });
+        assert_eq!(
+            BrokerClient::connect(&fake_sock).err(),
+            Some(BrokerError::UnsupportedVersion {
+                found: bad,
+                expected: PROTOCOL_VERSION,
+            })
+        );
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -766,10 +845,7 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
 
     let warden_a = BrokerClient::connect(broker.socket_path()).unwrap();
-    let pipe_a = warden_a
-        .poll_notifier()
-        .unwrap()
-        .expect("N peer gets a pipe");
+    let pipe_a = warden_a.poll_notifier().unwrap();
     // Taking over notifications signals once, then stays quiet until a latch is set.
     assert!(notified_within(&pipe_a, 2000).is_some_and(|n| n > 0));
     assert_eq!(notified_within(&pipe_a, 50), None);
@@ -786,32 +862,27 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     drain_eventfd(&efd);
     assert_eq!(warden_a.take_poll_latch(bfd).unwrap().events, 0);
 
-    // An `N - 1` peer (protocol 4) also receives poll notifications.
-    let old_standby = BrokerClient::connect_with_versions(
-        broker.socket_path(),
-        AttachRole::Standby,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-    )
-    .unwrap();
-    let old_pipe = old_standby
-        .poll_notifier()
-        .unwrap()
-        .expect("N - 1 (v4) peer gets a poll notifier pipe");
-    assert_eq!(notified_within(&old_pipe, 50), None);
-    old_standby.detach().unwrap();
+    let unpromoted = BrokerClient::attach_standby(broker.socket_path()).unwrap();
+    let unpromoted_pipe = unpromoted.poll_notifier().unwrap();
+    assert_eq!(notified_within(&unpromoted_pipe, 50), None);
+    unpromoted.detach().unwrap();
     assert_eq!(
-        notified_within(&old_pipe, 2000),
+        notified_within(&unpromoted_pipe, 2000),
         Some(0),
-        "EOF after detach"
+        "EOF after unpromoted standby detach"
     );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while warden_a.get_state().unwrap().has_standby {
+        assert!(
+            Instant::now() < deadline,
+            "standby did not clear after detach"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 
     // A standby is not woken; the active warden still is.
     let warden_b = BrokerClient::attach_standby(broker.socket_path()).unwrap();
-    let pipe_b = warden_b
-        .poll_notifier()
-        .unwrap()
-        .expect("N peer gets a pipe");
+    let pipe_b = warden_b.poll_notifier().unwrap();
     raise_event(&efd);
     assert!(notified_within(&pipe_a, 2000).is_some_and(|n| n > 0));
     assert_eq!(notified_within(&pipe_b, 50), None);
@@ -834,7 +905,7 @@ fn poll_notifier_wakes_only_active_warden_across_upgrade_and_eofs_on_detach() {
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
 
-/// Sends `req` on a raw connection at `version` and decodes the reply (and its fds).
+/// Sends `req` on a raw connection with `hdr.version = version` and decodes the reply.
 fn raw_call(
     stream: &std::os::unix::net::UnixStream,
     req: &rvisor_warden_gpuio::Request,
@@ -842,7 +913,8 @@ fn raw_call(
     corr: u64,
 ) -> (rvisor_warden_gpuio::Response, Vec<OwnedFd>) {
     use rvisor_warden_gpuio::{FrameHeader, Response};
-    let (hdr, payload) = req.encode(version, corr).unwrap();
+    let (mut hdr, payload) = req.encode(corr).unwrap();
+    hdr.version = version;
     write_all_fd(stream.as_raw_fd(), &hdr.encode());
     write_all_fd(stream.as_raw_fd(), &payload);
     let (buf, fds) = raw_recv_frame_with_fds(stream.as_raw_fd());
@@ -854,72 +926,16 @@ fn raw_call(
 }
 
 #[test]
-fn poll_notifier_refused_when_taken_twice_and_scatter_refused_on_n_minus_1() {
-    use rvisor_warden_gpuio::{
-        BrokerErrorCode, BrokerFd, MAP_TRANSIENT_SCATTER_MIN_VERSION, Request, Response,
-        TransientScatterRun,
-    };
-
-    let dir = TempDir::new("poll-notifier-scatter-n1");
+fn poll_notifier_refused_when_taken_twice() {
+    let dir = TempDir::new("poll-notifier-twice");
     let arena_base = next_test_arena_base();
     let mut broker = BrokerChild::spawn(&dir, arena_base, 2 * 1024 * 1024, 2, &[]);
 
-    // A hand-rolled `N - 1` (v4) warden asking for v5 `MapTransientScatter` gets a protocol error.
-    let n1 = MIN_SUPPORTED_PROTOCOL_VERSION;
-    assert!(n1 < MAP_TRANSIENT_SCATTER_MIN_VERSION);
-    let raw = std::os::unix::net::UnixStream::connect(broker.socket_path()).unwrap();
-    let attach = Request::Attach {
-        role: AttachRole::Active,
-        min_version: n1,
-        max_version: n1,
-    };
-    let (resp, _fds) = raw_call(&raw, &attach, n1, 1);
-    assert!(matches!(resp, Response::Attach(a) if a.negotiated_version == n1));
-
-    // Attach standby BEFORE sending the protocol-violating frame so the broker stays up
-    // even if it closes the offending `raw` connection.
-    let standby = BrokerClient::attach_standby(broker.socket_path()).unwrap();
-
-    // Construct a raw v4 frame with msg_type = MAP_TRANSIENT_SCATTER (16).
-    let scatter_req = Request::MapTransientScatter {
-        prot: libc::PROT_READ as u32,
-        runs: vec![TransientScatterRun {
-            fd: BrokerFd(1),
-            offset: 0,
-            len: 4096,
-        }],
-    };
-    let (mut hdr, payload) = scatter_req.encode(PROTOCOL_VERSION, 2).unwrap();
-    hdr.version = n1;
-    write_all_fd(raw.as_raw_fd(), &hdr.encode());
-    write_all_fd(raw.as_raw_fd(), &payload);
-    let (buf, fds) = raw_recv_frame_with_fds(raw.as_raw_fd());
-    let rhdr = rvisor_warden_gpuio::FrameHeader::decode(
-        &buf[..rvisor_warden_gpuio::FrameHeader::WIRE_LEN]
-            .try_into()
-            .unwrap(),
-    )
-    .unwrap();
-    let resp = Response::decode(&rhdr, &buf[rvisor_warden_gpuio::FrameHeader::WIRE_LEN..]).unwrap();
-    assert!(
-        matches!(
-            resp,
-            Response::Error {
-                code: BrokerErrorCode::ProtocolError,
-                ..
-            }
-        ),
-        "{resp:?}"
-    );
-    assert!(fds.is_empty());
-
-    // An `N` connection gets one pipe; a second request is refused, the first stays live.
-    let pipe = standby
-        .poll_notifier()
-        .unwrap()
-        .expect("N peer gets a pipe");
+    let client = BrokerClient::connect(broker.socket_path()).unwrap();
+    let pipe = client.poll_notifier().unwrap();
+    assert!(notified_within(&pipe, 2000).is_some_and(|n| n > 0));
     assert!(matches!(
-        standby.poll_notifier(),
+        client.poll_notifier(),
         Err(BrokerError::InvalidArgument(_))
     ));
     assert_eq!(
@@ -928,8 +944,7 @@ fn poll_notifier_refused_when_taken_twice_and_scatter_refused_on_n_minus_1() {
         "first pipe must not hit EOF"
     );
 
-    standby.detach().unwrap();
-    drop(raw);
+    client.detach().unwrap();
     assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
 }
 
@@ -1695,10 +1710,8 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
     let raw_stream = UnixStream::connect(&sock).unwrap();
     let req = Request::Attach {
         role: AttachRole::Active,
-        min_version: MIN_SUPPORTED_PROTOCOL_VERSION,
-        max_version: PROTOCOL_VERSION,
     };
-    let (hdr, payload) = req.encode(PROTOCOL_VERSION, 1).unwrap();
+    let (hdr, payload) = req.encode(1).unwrap();
     write_all_fd(raw_stream.as_raw_fd(), &hdr.encode());
     write_all_fd(raw_stream.as_raw_fd(), &payload);
 
@@ -1731,7 +1744,7 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
         path: "/dev/null".into(),
         flags: libc::O_RDONLY as u32,
     };
-    let (ohdr, opayload) = open_req.encode(PROTOCOL_VERSION, 2).unwrap();
+    let (ohdr, opayload) = open_req.encode(2).unwrap();
     write_all_fd(raw_stream.as_raw_fd(), &ohdr.encode());
     write_all_fd(raw_stream.as_raw_fd(), &opayload);
     let (oresp_buf, _) = raw_recv_frame_with_fds(raw_stream.as_raw_fd());
@@ -2130,25 +2143,6 @@ fn struct_embedded_fd_patches_reach_driver_only_through_private_copy() {
     server_thread.join().unwrap();
 }
 
-/// Patches arrived in protocol 3 and `N - 1` is now 3, so a client from before patches
-/// cannot attach at all (the codec still refuses to encode patches below 3, see `protocol`).
-#[test]
-fn pre_patches_client_is_refused_at_attach() {
-    use rvisor_warden_gpuio::PATCHES_PROTOCOL_VERSION;
-
-    let dir = TempDir::new("fd-patches-v2");
-    let mut broker = BrokerChild::spawn(&dir, next_test_arena_base(), 2 * 1024 * 1024, 1, &[]);
-    let old = PATCHES_PROTOCOL_VERSION - 1;
-    assert!(old < MIN_SUPPORTED_PROTOCOL_VERSION);
-    assert!(matches!(
-        BrokerClient::connect_with_versions(broker.socket_path(), AttachRole::Active, old, old),
-        Err(BrokerError::UnsupportedVersion { .. })
-    ));
-    let client = BrokerClient::connect(broker.socket_path()).unwrap();
-    client.detach().unwrap();
-    assert!(broker.wait_exit_within(Duration::from_secs(5)).success());
-}
-
 #[test]
 fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
     use rvisor_warden_gpuio::{
@@ -2317,20 +2311,6 @@ fn map_transient_scatter_maps_multiple_fds_contiguously_and_unmaps_cleanly() {
             .is_err()
     );
     assert_eq!(client.get_state().unwrap().transient_mapping_count, 1);
-
-    // N - 1 client (v4) is refused locally by BrokerClient::map_transient_scatter.
-    let n1_client = BrokerClient::connect_with_versions(
-        &sock,
-        AttachRole::Standby,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-        MIN_SUPPORTED_PROTOCOL_VERSION,
-    )
-    .unwrap();
-    assert!(matches!(
-        n1_client.map_transient_scatter(&runs, libc::PROT_READ as u32),
-        Err(BrokerError::Protocol(_))
-    ));
-    n1_client.detach().unwrap();
 
     client.unmap_transient(info.mapping_id).unwrap();
     assert_eq!(client.get_state().unwrap().transient_mapping_count, 0);

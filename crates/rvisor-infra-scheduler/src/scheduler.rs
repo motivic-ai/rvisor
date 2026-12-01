@@ -152,7 +152,7 @@ impl fmt::Debug for LogMode {
 }
 
 /// Configuration for [`SchedulerServer::start`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchedulerConfig {
     /// TCP bind address (`host:port`, supports `127.0.0.1:0` for ephemeral port).
     pub listen: String,
@@ -179,6 +179,34 @@ pub struct SchedulerConfig {
     /// Upper bound in milliseconds on how long a job may wait while every live worker is
     /// excluded before failing cleanly with an exit record.
     pub all_excluded_timeout_ms: u64,
+    /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
+    /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
+    pub tunnel_key: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for SchedulerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchedulerConfig")
+            .field("listen", &self.listen)
+            .field("log_mode", &self.log_mode)
+            .field("lease_duration_ms", &self.lease_duration_ms)
+            .field("fence_margin_ms", &self.fence_margin_ms)
+            .field("telemetry_interval_ms", &self.telemetry_interval_ms)
+            .field("max_connections", &self.max_connections)
+            .field("batch_room_shards", &self.batch_room_shards)
+            .field("membership_addrs", &self.membership_addrs)
+            .field(
+                "exclusion_initial_backoff_ms",
+                &self.exclusion_initial_backoff_ms,
+            )
+            .field("exclusion_max_backoff_ms", &self.exclusion_max_backoff_ms)
+            .field("all_excluded_timeout_ms", &self.all_excluded_timeout_ms)
+            .field(
+                "tunnel_key",
+                &self.tunnel_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SchedulerConfig {
@@ -201,6 +229,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -221,6 +250,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -240,6 +270,7 @@ impl SchedulerConfig {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            tunnel_key: None,
         }
     }
 
@@ -300,6 +331,12 @@ impl SchedulerConfig {
                 "all_excluded_timeout_ms must be > 0",
             ));
         }
+        if self.tunnel_key == Some([0u8; 32]) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "tunnel_key must not be all zeros",
+            ));
+        }
         Ok(())
     }
 }
@@ -332,7 +369,7 @@ impl fmt::Display for UnsupportedJobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unsupported job kind {}: scheduler only places JobKind::Sandbox",
+            "unsupported job kind {}: scheduler only places JobKind::Sandbox and JobKind::Function",
             self.kind_name()
         )
     }
@@ -361,10 +398,8 @@ impl fmt::Display for RefusalKind {
 /// [`JobKind`] variant fails to compile until explicitly handled.
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
-        JobKind::Sandbox => Ok(()),
-        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
-            Err(UnsupportedJobKind::new(kind))
-        }
+        JobKind::Sandbox | JobKind::Function => Ok(()),
+        JobKind::ImageBuild | JobKind::Workflow => Err(UnsupportedJobKind::new(kind)),
     }
 }
 
@@ -1342,6 +1377,7 @@ struct SchedulerShared {
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
     max_connections: usize,
+    tunnel_key: [u8; 32],
     log: LogHandle,
     plugin_host: PluginHost,
     state: Mutex<SchedulerState>,
@@ -1860,6 +1896,10 @@ impl SchedulerServer {
     /// log-poller, and placement threads.
     pub fn start(config: SchedulerConfig) -> io::Result<Self> {
         config.validate()?;
+        let tunnel_key = match config.tunnel_key {
+            Some(key) => key,
+            None => generate_tunnel_key()?,
+        };
 
         let (log_handle, shard_id, initial_leader_term) = match config.log_mode {
             LogMode::Embedded {
@@ -1993,6 +2033,7 @@ impl SchedulerServer {
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
             max_connections: config.max_connections,
+            tunnel_key,
             log: log_handle,
             plugin_host,
             state: Mutex::new(initial_state),
@@ -3111,12 +3152,7 @@ fn handle_worker_connection(
         return;
     };
 
-    // 3. Fail closed if OS cryptographic entropy (`/dev/urandom`) is unavailable.
-    let Ok(tunnel_key) = generate_tunnel_key() else {
-        return;
-    };
-
-    // 4. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
+    // 3. Check shutdown & assign unique non-zero WorkerId + strictly monotonic LeaseTerm
     //    WITHOUT publishing to `state.workers` or evicting any older connection yet.
     let (worker_id, lease_term, lease_expires_at) = {
         let mut state = shared.lock_state();
@@ -3152,7 +3188,7 @@ fn handle_worker_connection(
         lease_term,
         lease_duration_ms: shared.lease_duration_ms,
         fence_margin_ms: shared.fence_margin_ms,
-        tunnel_key,
+        tunnel_key: shared.tunnel_key,
         telemetry_interval_ms: shared.telemetry_interval_ms,
     });
 
@@ -3902,7 +3938,8 @@ fn handle_exit_report(
         return;
     }
 
-    if commit_exit(shared, rec) {
+    let result = (!report.result.is_zero()).then_some(report.result);
+    if commit_exit(shared, rec, result) {
         let ack = WorkerMessage::ExitAck {
             job_id: rec.job_id,
             attempt: rec.attempt,
@@ -3912,12 +3949,18 @@ fn handle_exit_report(
     }
 }
 
-/// Append `rec` to the log and stop tracking the job once its exit is recorded. Returns whether
-/// the worker may retire the exit from its outbox.
-fn commit_exit(shared: &SchedulerShared, rec: ExitRecord) -> bool {
+/// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
+/// recorded. Returns whether the worker may retire the exit from its outbox.
+fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
     let leader_term = shared.lock_state().leader_term;
 
-    let (should_ack, updated_summary) = match shared.log.append_exit(leader_term, rec) {
+    let append_res = match result {
+        Some(blob) => shared
+            .log
+            .append_exit_with_result(leader_term, rec, Some(blob)),
+        None => shared.log.append_exit(leader_term, rec),
+    };
+    let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
             let summary = {
@@ -4090,7 +4133,7 @@ fn submit_scheduler_exit(
         true
     };
 
-    if !commit_exit(shared, rec) && !shared.is_shutdown() {
+    if !commit_exit(shared, rec, None) && !shared.is_shutdown() {
         let mut state = shared.lock_state();
         state.enqueue_pending_exit(rec, ready_failure_message, ready_reported, Instant::now());
     }
@@ -4151,7 +4194,7 @@ fn retry_pending_exits(shared: &SchedulerShared) {
                 entry.ready_reported = true;
             }
         }
-        if !commit_exit(shared, entry.record) && !shared.is_shutdown() {
+        if !commit_exit(shared, entry.record, None) && !shared.is_shutdown() {
             let mut state = shared.lock_state();
             state.enqueue_pending_exit(
                 entry.record,
@@ -4401,7 +4444,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // Exhaustive match on `JobKind` (no wildcard arm): future variants
                         // fail to compile until explicitly handled.
                         match item.request.kind {
-                            JobKind::Sandbox => {
+                            JobKind::Sandbox | JobKind::Function => {
                                 stage_trace::emit("sched_seen", item.job_id);
                                 let batch_promote_at = match item.request.flags.tier() {
                                     Ok(JobTier::Batch) => Some(batch_promote_at(
@@ -4434,8 +4477,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                 state.enqueue_pending_back(item.job_id);
                                 woke = true;
                             }
-                            kind
-                            @ (JobKind::ImageBuild | JobKind::Function | JobKind::Workflow) => {
+                            kind @ (JobKind::ImageBuild | JobKind::Workflow) => {
                                 let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
@@ -4590,11 +4632,16 @@ fn bind_tcp_fast(addr: &str) -> io::Result<TcpListener> {
 }
 
 /// Read 32 bytes of cryptographic entropy from `/dev/urandom`, failing closed
-/// if the OS entropy source cannot be opened or read.
+/// if the OS entropy source cannot be opened, read, or returns all zeros.
 fn generate_tunnel_key() -> io::Result<[u8; 32]> {
     let mut key = [0u8; 32];
     let mut urandom = File::open("/dev/urandom")?;
     urandom.read_exact(&mut key)?;
+    if key == [0u8; 32] {
+        return Err(io::Error::other(
+            "OS entropy source returned an all-zero tunnel key",
+        ));
+    }
     Ok(key)
 }
 
@@ -4648,6 +4695,7 @@ mod tests {
     #[test]
     fn validate_schedulable_kind_and_build_spawn_item_refuse_image_build_by_name() {
         assert_eq!(validate_schedulable_kind(JobKind::Sandbox), Ok(()));
+        assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
         let err = validate_schedulable_kind(JobKind::ImageBuild).unwrap_err();
         assert_eq!(err, UnsupportedJobKind::new(JobKind::ImageBuild));
         assert_eq!(err.kind_name(), "JobKind::ImageBuild");
@@ -4667,6 +4715,22 @@ mod tests {
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
 
+        let fn_req = JobCreateRequest {
+            tenant_id: 99,
+            spec_digest: [0x55; 32],
+            ..sample_create_request(JobKind::Function)
+        };
+        let fn_item = build_spawn_item(JobId::new(0, 4), &fn_req, Attempt(1), PlacementEpoch(1))
+            .expect("JobKind::Function should build SpawnItem");
+        assert_eq!(fn_item.job_id, JobId::new(0, 4));
+        assert_eq!(fn_item.tenant_id, 99);
+        assert_eq!(
+            fn_item.source,
+            SpawnSource::ColdBoot {
+                spec: BlobId::new(fn_req.blob_tag, [0x55; 32]),
+            }
+        );
+
         let build_req = sample_create_request(JobKind::ImageBuild);
         let build_err =
             build_spawn_item(JobId::new(0, 2), &build_req, Attempt(1), PlacementEpoch(1))
@@ -4680,19 +4744,14 @@ mod tests {
         let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
         assert!(refusal.to_string().contains("JobKind::ImageBuild"));
 
-        for (kind, name) in [
-            (JobKind::Function, "JobKind::Function"),
-            (JobKind::Workflow, "JobKind::Workflow"),
-        ] {
-            let err = validate_schedulable_kind(kind).unwrap_err();
-            assert_eq!(err.kind_name(), name);
-            assert!(err.to_string().contains(name));
-            let req = sample_create_request(kind);
-            assert_eq!(
-                build_spawn_item(JobId::new(0, 3), &req, Attempt(1), PlacementEpoch(1)),
-                Err(UnsupportedJobKind::new(kind))
-            );
-        }
+        let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
+        assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
+        assert!(wf_err.to_string().contains("JobKind::Workflow"));
+        let wf_req = sample_create_request(JobKind::Workflow);
+        assert_eq!(
+            build_spawn_item(JobId::new(0, 3), &wf_req, Attempt(1), PlacementEpoch(1)),
+            Err(UnsupportedJobKind::new(JobKind::Workflow))
+        );
     }
 
     #[test]
@@ -4728,5 +4787,23 @@ mod tests {
                 .copied(),
             Some(((MAX_REFUSED_JOBS_HISTORY + extra) as u64 + 10, reason))
         );
+    }
+
+    #[test]
+    fn scheduler_config_debug_redacts_tunnel_key_and_rejects_all_zeros() {
+        let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+        cfg.tunnel_key = Some([0xab; 32]);
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("tunnel_key: Some(\"<redacted>\")"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("171"), "{rendered}");
+        assert!(!rendered.contains("ab"), "{rendered}");
+        assert!(cfg.validate().is_ok());
+
+        cfg.tunnel_key = Some([0u8; 32]);
+        let err = cfg.validate().expect_err("all-zero tunnel_key must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }

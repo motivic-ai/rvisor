@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{JobSummary, WorkerSummary};
 use rvisor_infra_log::{
-    ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
+    CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, MAX_BATCH_WITHIN_MS,
     MIN_BATCH_WITHIN_MS, SHARD_SM_VERSION_V2, stage_trace,
 };
 use rvisor_infra_svid::{AttachTicketClaims, AttachTicketIssuer, AttachTicketKind};
@@ -22,8 +22,8 @@ use rvisor_protocol::{
     AffinityHint, Attempt, BINARY_VERSION, BINARY_VERSION_TAG, BlobClass, BlobId, BlobTag,
     CreateFlags, CreateMode, Digest, ExitReason, ExitRecord, HashAlgorithm, HostArch,
     JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PROTOCOL_VERSION, PlacementEpoch,
-    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, SnapshotMode, SnapshotParts,
-    SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
+    PlacementRecord, PreemptionOutcome, RECORD_VERSION, RequestId, ShardId, SnapshotMode,
+    SnapshotParts, SnapshotRequest, SnapshotStatus, TerminateRequest, TerminateStatus, WorkerId,
 };
 
 use crate::backend::{BackendError, LogBackend};
@@ -41,8 +41,8 @@ use crate::routes_m5;
 use crate::service_auth::{self, ServiceTokenStore};
 use crate::spec::{ComposeError, InlineSpec, SpecStore, parse_argv, parse_env};
 use crate::tenancy::{
-    AuthIdentity, QuotaDenial, TenantRegistry, constant_time_eq, encode_hex, fill_random_bytes,
-    salted_key_hash, scope_request_id_for_tenant,
+    AuthIdentity, QuotaDenial, QuotaReservation, TenantRegistry, constant_time_eq, encode_hex,
+    fill_random_bytes, salted_key_hash, scope_request_id_for_tenant,
 };
 use crate::worker_rpc::{send_snapshot_request, send_terminate_request};
 
@@ -1044,6 +1044,165 @@ pub(crate) fn parse_json_u32(val: &JsonValue, field: &str) -> Result<u32, String
         .ok_or_else(|| format!("`{field}` must be an unsigned 32-bit integer"))
 }
 
+pub(crate) struct RoutedCreateResult {
+    pub(crate) outcome: CreateOutcome,
+    pub(crate) verified_dedup_status: Option<JobQueryStatus>,
+}
+
+pub(crate) enum RoutedCreateError {
+    RequestExpired(HttpResponse),
+    Response(HttpResponse),
+}
+
+impl RoutedCreateError {
+    pub(crate) fn into_response(self) -> HttpResponse {
+        match self {
+            Self::RequestExpired(resp) | Self::Response(resp) => resp,
+        }
+    }
+}
+
+fn ensure_batch_tier_enabled(
+    state: &ApiState,
+    tier: JobTier,
+    wants_json: bool,
+) -> Result<(), HttpResponse> {
+    match tier {
+        JobTier::OnDemand | JobTier::Spot => Ok(()),
+        JobTier::Batch if state.enable_batch_tier => Ok(()),
+        JobTier::Batch => Err(HttpResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "unsupported_job_tier",
+            "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
+        )),
+    }
+}
+
+/// Shared batch-tier gate, shard routing, tenant request-ID scoping, quota reservation,
+/// idempotency verification, and log append path for sandbox and function-replica creates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_routed_create<F>(
+    state: &ApiState,
+    auth: AuthIdentity,
+    mut job_req: JobCreateRequest,
+    now_ms: u64,
+    wants_json: bool,
+    accept_ns: Option<u64>,
+    mut requested_spec_digest: Digest,
+    before_append: F,
+) -> Result<RoutedCreateResult, RoutedCreateError>
+where
+    F: FnOnce(
+        ShardId,
+        RequestId,
+        &QuotaReservation,
+        &mut JobCreateRequest,
+        &mut Digest,
+    ) -> Result<(), HttpResponse>,
+{
+    let tier = job_req.flags.tier().map_err(|_| {
+        RoutedCreateError::Response(HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "invalid job tier",
+        ))
+    })?;
+    ensure_batch_tier_enabled(state, tier, wants_json).map_err(RoutedCreateError::Response)?;
+
+    let effective_tenant_id = job_req.tenant_id;
+    let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
+    // Route on the caller's request_id before tenant domain separation so routing stays
+    // predictable while ShardLog.dedup stays isolated per tenant.
+    let target_shard = state.backend.resolve_request_shard(&job_req, quota_mode);
+    let log_request_id = match auth {
+        AuthIdentity::Tenant(auth_tid) => scope_request_id_for_tenant(auth_tid, job_req.request_id),
+        AuthIdentity::Admin | AuthIdentity::Unauthenticated => job_req.request_id,
+    };
+    job_req.request_id = log_request_id;
+    let shard_count = state.backend.shard_count();
+
+    let reservation = state
+        .tenants
+        .try_reserve_create(
+            effective_tenant_id,
+            target_shard,
+            log_request_id,
+            tier,
+            job_req.memory_mib,
+            job_req.deadline_unix_ms,
+            shard_count,
+            now_ms,
+            || state.backend.list_jobs_for_shard(target_shard).ok(),
+            |jid| state.backend.query_job(jid).ok(),
+        )
+        .map_err(|denial| {
+            RoutedCreateError::Response(quota_denial_response(&denial, wants_json))
+        })?;
+
+    before_append(
+        target_shard,
+        log_request_id,
+        &reservation,
+        &mut job_req,
+        &mut requested_spec_digest,
+    )
+    .map_err(RoutedCreateError::Response)?;
+
+    match state
+        .backend
+        .append_create_to_shard(target_shard, job_req, now_ms)
+    {
+        Ok(Ok(out)) => {
+            if !out.deduplicated
+                && let Some(accept_ns) = accept_ns
+            {
+                let committed_ns = stage_trace::stamp();
+                stage_trace::emit_at("api_accept", out.job_id, accept_ns);
+                stage_trace::emit_at("create_committed", out.job_id, committed_ns);
+            }
+            // Verify fail-closed on dedup before committing known_requests or replying.
+            let dedup_status = if out.deduplicated {
+                let queried = state.backend.query_job(out.job_id).map_err(|err| {
+                    RoutedCreateError::Response(backend_unavailable_response(&err, wants_json))
+                })?;
+                let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
+                    if !queried.found
+                        || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
+                let other_spec = queried.create_request.is_some_and(|r| {
+                    r.request_id == log_request_id
+                        && names_other_spec(r.spec_digest, requested_spec_digest)
+                });
+                if other_tenant || other_spec {
+                    return Err(RoutedCreateError::Response(request_id_conflict(wants_json)));
+                }
+                Some(queried)
+            } else {
+                None
+            };
+            reservation.commit(out.job_id, out.deduplicated);
+            Ok(RoutedCreateResult {
+                outcome: out,
+                verified_dedup_status: dedup_status,
+            })
+        }
+        Ok(Err(log_msg)) => {
+            let resp = map_log_create_error(&log_msg, wants_json);
+            if log_msg.starts_with("request expired:") {
+                Err(RoutedCreateError::RequestExpired(resp))
+            } else {
+                Err(RoutedCreateError::Response(resp))
+            }
+        }
+        Err(err) => Err(RoutedCreateError::Response(backend_unavailable_response(
+            &err, wants_json,
+        ))),
+    }
+}
+
 fn handle_create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1089,18 +1248,8 @@ fn handle_create_sandbox(
     // sequence diverges; an N-1 scheduler stalls its poller; N-1 WAL replay refuses at startup.
     // Interim gate for `Batch`: `--enable-batch-tier`, off by default, turned on by the operator once
     // every log replica, scheduler and API front runs a build at or after `c468eec`.
-    match parsed.tier {
-        JobTier::OnDemand | JobTier::Spot => {}
-        JobTier::Batch if state.enable_batch_tier => {}
-        JobTier::Batch => {
-            return HttpResponse::error(
-                wants_json,
-                501,
-                "Not Implemented",
-                "unsupported_job_tier",
-                "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
-            );
-        }
+    if let Err(resp) = ensure_batch_tier_enabled(state, parsed.tier, wants_json) {
+        return resp;
     }
     let now_ms = now_unix_ms();
     let batch_start_deadline_unix_ms =
@@ -1284,111 +1433,61 @@ fn handle_create_sandbox(
         }
     }
 
-    let quota_mode = state.tenants.quota_mode_for(effective_tenant_id);
-    // Route deterministically on the caller's request_id before domain-separating the
-    // log RequestId per tenant (B5) so external routing helpers match identically while
-    // preventing cross-tenant RequestId collisions in ShardLog.dedup.
-    let target_shard = state.backend.resolve_request_shard(&job_req, quota_mode);
-    let log_request_id = match auth {
-        AuthIdentity::Tenant(auth_tid) => scope_request_id_for_tenant(auth_tid, raw_request_id),
-        AuthIdentity::Admin | AuthIdentity::Unauthenticated => raw_request_id,
-    };
-    job_req.request_id = log_request_id;
-    let shard_count = state.backend.shard_count();
-
-    let reservation = match state.tenants.try_reserve_create(
-        effective_tenant_id,
-        target_shard,
-        log_request_id,
-        tier,
-        job_req.memory_mib,
-        deadline_unix_ms,
-        shard_count,
+    let submitted = match submit_routed_create(
+        state,
+        auth,
+        job_req,
         now_ms,
-        || state.backend.list_jobs_for_shard(target_shard).ok(),
-        |jid| state.backend.query_job(jid).ok(),
+        wants_json,
+        Some(accept_ns),
+        parsed.spec_digest,
+        |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
+            if let Some(specs) = specs {
+                let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
+                let spec = specs
+                    .compose(std::mem::take(&mut parsed.inline), raw_id_allowed)
+                    .map_err(|err| compose_error_response(err, wants_json))?;
+                parsed.spec_digest = spec.id.digest;
+                job_req.spec_digest = spec.id.digest;
+                *requested_spec_digest = spec.id.digest;
+                match state.tenants.known_request_job(
+                    target_shard,
+                    effective_tenant_id,
+                    log_request_id,
+                    now_ms,
+                ) {
+                    Some(job) => {
+                        let recorded = state
+                            .backend
+                            .query_job(job)
+                            .map_err(|err| backend_unavailable_response(&err, wants_json))?
+                            .create_request
+                            .map(|r| r.spec_digest);
+                        if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
+                            return Err(request_id_conflict(wants_json));
+                        }
+                    }
+                    None => {
+                        if !reservation.is_charged()
+                            && let Err(denial) = state
+                                .tenants
+                                .charge_create_rate(effective_tenant_id, parsed.tier)
+                        {
+                            return Err(quota_denial_response(&denial, wants_json));
+                        }
+                        specs
+                            .put(&spec)
+                            .map_err(|err| spec_store_unavailable(&err, wants_json))?;
+                    }
+                }
+            }
+            Ok(())
+        },
     ) {
         Ok(res) => res,
-        Err(denial) => return quota_denial_response(&denial, wants_json),
+        Err(err) => return err.into_response(),
     };
-
-    if let Some(specs) = specs {
-        let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
-        let spec = match specs.compose(std::mem::take(&mut parsed.inline), raw_id_allowed) {
-            Ok(spec) => spec,
-            Err(err) => return compose_error_response(err, wants_json),
-        };
-        parsed.spec_digest = spec.id.digest;
-        job_req.spec_digest = spec.id.digest;
-        match state.tenants.known_request_job(
-            target_shard,
-            effective_tenant_id,
-            log_request_id,
-            now_ms,
-        ) {
-            Some(job) => {
-                let recorded = match state.backend.query_job(job) {
-                    Ok(st) => st.create_request.map(|r| r.spec_digest),
-                    Err(err) => return backend_unavailable_response(&err, wants_json),
-                };
-                if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
-                    return request_id_conflict(wants_json);
-                }
-            }
-            None => {
-                if !reservation.is_charged()
-                    && let Err(denial) = state
-                        .tenants
-                        .charge_create_rate(effective_tenant_id, parsed.tier)
-                {
-                    return quota_denial_response(&denial, wants_json);
-                }
-                if let Err(err) = specs.put(&spec) {
-                    return spec_store_unavailable(&err, wants_json);
-                }
-            }
-        }
-    }
-
-    let (outcome, verified_dedup_status) =
-        match state
-            .backend
-            .append_create_to_shard(target_shard, job_req, now_ms)
-        {
-            Ok(Ok(out)) => {
-                if !out.deduplicated {
-                    let committed_ns = stage_trace::stamp();
-                    stage_trace::emit_at("api_accept", out.job_id, accept_ns);
-                    stage_trace::emit_at("create_committed", out.job_id, committed_ns);
-                }
-                // Defense-in-depth (B5): on any deduplicated create for a Tenant principal,
-                // verify fail-closed that the existing job actually belongs to `auth_tid`
-                // BEFORE committing known_requests or returning any sandbox view.
-                let dedup_status = if out.deduplicated {
-                    let queried = match state.backend.query_job(out.job_id) {
-                        Ok(st) => st,
-                        Err(err) => return backend_unavailable_response(&err, wants_json),
-                    };
-                    let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
-                        if !queried.found
-                            || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
-                    let other_spec = queried.create_request.is_some_and(|r| {
-                        r.request_id == log_request_id
-                            && names_other_spec(r.spec_digest, parsed.spec_digest)
-                    });
-                    if other_tenant || other_spec {
-                        return request_id_conflict(wants_json);
-                    }
-                    Some(queried)
-                } else {
-                    None
-                };
-                reservation.commit(out.job_id, out.deduplicated);
-                (out, dedup_status)
-            }
-            Ok(Err(log_msg)) => return map_log_create_error(&log_msg, wants_json),
-            Err(err) => return backend_unavailable_response(&err, wants_json),
-        };
+    let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
     let (status_code, reason) = if outcome.deduplicated {
         (200, "OK")
@@ -1965,6 +2064,14 @@ pub(crate) fn snapshot_error_response(
         SnapshotOpError::StopNotRecorded(msg) => {
             HttpResponse::error(wants_json, 409, "Conflict", "stop_not_recorded", &msg)
         }
+        SnapshotOpError::StopUnconfirmed(msg) => HttpResponse::error(
+            wants_json,
+            503,
+            "Service Unavailable",
+            "stop_unconfirmed",
+            &msg,
+        )
+        .with_header("Retry-After", "1"),
         SnapshotOpError::WorkerNotFound(msg) => HttpResponse::error(
             wants_json,
             503,
@@ -1993,9 +2100,17 @@ pub(crate) enum SnapshotOpError {
     NotRunning(&'static str),
     Refused(SnapshotStatus, String),
     StopNotRecorded(String),
+    StopUnconfirmed(String),
     WorkerNotFound(String),
     WorkerUnreachable(String),
     BackendUnavailable(BackendError),
+}
+
+fn is_stop_exit_for_placement(record: ExitRecord, placement: PlacementRecord) -> bool {
+    record.reason == ExitReason::Moved
+        && record.worker_id == placement.worker_id
+        && record.epoch == placement.epoch
+        && record.attempt == placement.attempt
 }
 
 /// Shared snapshot workflow for HTTP `POST /v1/sandboxes/<id>/snapshot` and `RVRP`
@@ -2108,8 +2223,8 @@ pub(crate) fn execute_snapshot(
         .and_then(|recorded| recorded.map_err(BackendError::new))
         .map_err(SnapshotOpError::BackendUnavailable)?;
     if mode == SnapshotMode::Stop {
-        // The worker reports the same exit on its own, so an error here only delays when
-        // a resume is accepted. A log that answers but did not stop the job is a failure.
+        // Confirm the stop in the log before answering; on an unconfirmed outcome read the
+        // job back in case the append or the worker's exit report already landed.
         let stop = state.backend.append_exit(ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
@@ -2120,13 +2235,45 @@ pub(crate) fn execute_snapshot(
             exit_code: 0,
             exited_at_unix_ms: now_unix_ms(),
         });
-        if let Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) = stop {
-            return Err(SnapshotOpError::StopNotRecorded(format!(
-                "sandbox {} stopped at manifest {} but the log did not record the stop \
-                 (a move is open, or the log predates stops)",
-                format_job_id(job_id),
-                hex_string(&resp.manifest.digest)
-            )));
+        let confirmed = match stop {
+            Ok(Ok(ExitOutcome::Recorded { .. })) => true,
+            Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {
+                if !is_stop_exit_for_placement(record, placement) {
+                    return Err(SnapshotOpError::StopNotRecorded(format!(
+                        "sandbox {} exited ({:?}) before its stop at manifest {} was recorded",
+                        format_job_id(job_id),
+                        record.reason,
+                        hex_string(&resp.manifest.digest)
+                    )));
+                }
+                true
+            }
+            Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) => {
+                return Err(SnapshotOpError::StopNotRecorded(format!(
+                    "sandbox {} stopped at manifest {} but the log did not record the stop \
+                     (a move is open, or the log predates stops)",
+                    format_job_id(job_id),
+                    hex_string(&resp.manifest.digest)
+                )));
+            }
+            Ok(Err(_)) | Err(_) => false,
+        };
+        if !confirmed {
+            let confirmed_on_read = state.backend.query_job(job_id).is_ok_and(|after| {
+                after.found
+                    && after.state == JobState::Exited
+                    && after
+                        .exit
+                        .is_some_and(|e| is_stop_exit_for_placement(e, placement))
+                    && after.last_snapshot == Some(resp.manifest.digest)
+            });
+            if !confirmed_on_read {
+                return Err(SnapshotOpError::StopUnconfirmed(format!(
+                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
+                    format_job_id(job_id),
+                    hex_string(&resp.manifest.digest)
+                )));
+            }
         }
     }
     Ok(SnapshotOk {
@@ -2557,49 +2704,55 @@ fn handle_terminate(
             };
             terminate_ok_response(job_id, status_str, wants_json)
         }
-        Err(TerminateOpError::NotFound) => HttpResponse::error(
+        Err(err) => terminate_error_response(err, job_id, wants_json),
+    }
+}
+
+pub(crate) fn terminate_error_response(
+    err: TerminateOpError,
+    job_id: JobId,
+    wants_json: bool,
+) -> HttpResponse {
+    match err {
+        TerminateOpError::NotFound => HttpResponse::error(
             wants_json,
             404,
             "Not Found",
             "not_found",
             &format!("sandbox {} not found", format_job_id(job_id)),
         ),
-        Err(TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded) => {
-            HttpResponse::error(
-                wants_json,
-                409,
-                "Conflict",
-                "job_not_placed",
-                "sandbox has not been placed on a worker yet",
-            )
-        }
-        Err(TerminateOpError::WorkerNotFound(msg)) => HttpResponse::error(
+        TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "job_not_placed",
+            "sandbox has not been placed on a worker yet",
+        ),
+        TerminateOpError::WorkerNotFound(msg) => HttpResponse::error(
             wants_json,
             503,
             "Service Unavailable",
             "worker_not_found",
             &msg,
         ),
-        Err(TerminateOpError::WorkerJobNotFound) => HttpResponse::error(
+        TerminateOpError::WorkerJobNotFound => HttpResponse::error(
             wants_json,
             409,
             "Conflict",
             "worker_job_not_found",
             "hosting worker reported sandbox not found",
         ),
-        Err(TerminateOpError::StaleTerm) => HttpResponse::error(
+        TerminateOpError::StaleTerm => HttpResponse::error(
             wants_json,
             409,
             "Conflict",
             "stale_term",
             "worker rejected terminate due to stale leader_term, lease_term, or placement epoch",
         ),
-        Err(TerminateOpError::WorkerUnreachable(msg)) => {
+        TerminateOpError::WorkerUnreachable(msg) => {
             HttpResponse::error(wants_json, 502, "Bad Gateway", "worker_unreachable", &msg)
         }
-        Err(TerminateOpError::BackendUnavailable(err)) => {
-            backend_unavailable_response(&err, wants_json)
-        }
+        TerminateOpError::BackendUnavailable(err) => backend_unavailable_response(&err, wants_json),
     }
 }
 
@@ -3594,7 +3747,7 @@ fn parse_request_id(input: &str) -> Result<RequestId, String> {
     decode_hex::<16>(input, "request_id")
 }
 
-fn parse_digest(input: &str, field: &str) -> Result<Digest, String> {
+pub(crate) fn parse_digest(input: &str, field: &str) -> Result<Digest, String> {
     decode_hex::<32>(input, field)
 }
 

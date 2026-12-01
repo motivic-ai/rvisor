@@ -307,6 +307,7 @@ fn standalone_remote_log_mode_end_to_end() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 50,
             },
+            result: BlobId::ZERO,
         }),
         4,
     );
@@ -750,6 +751,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             exit_code: 137,
             exited_at_unix_ms: now + 10,
         },
+        result: BlobId::ZERO,
     });
     send_frame(&mut new_conn, &stale_exit, 88);
     assert_eq!(
@@ -886,6 +888,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 20,
             },
+            result: BlobId::ZERO,
         }),
         70,
     );
@@ -1158,6 +1161,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 exit_code: 137,
                 exited_at_unix_ms: now + 50,
             },
+            result: BlobId::ZERO,
         }),
         99,
     );
@@ -1187,6 +1191,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
+            result: BlobId::ZERO,
         }),
         100,
     );
@@ -1370,6 +1375,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                     exit_code: 0,
                     exited_at_unix_ms: now + u64::from(round) * 10,
                 },
+                result: BlobId::ZERO,
             }),
             u64::from(round) * 10,
         );
@@ -1440,6 +1446,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 999,
             },
+            result: BlobId::ZERO,
         }),
         999,
     );
@@ -1811,6 +1818,7 @@ fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes()
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
+            result: BlobId::ZERO,
         }),
         12,
     );
@@ -1876,7 +1884,7 @@ fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes()
 }
 
 #[test]
-fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_sandboxes() {
+fn refuses_workflow_job_kind_by_name_without_spawning_or_blocking_sandboxes() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
     let shared_log = sched.shared_log().expect("embedded log").clone();
@@ -1889,7 +1897,7 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
     let now = now_unix_ms();
 
     let mut refused = Vec::new();
-    for (i, kind) in [JobKind::Function, JobKind::Workflow]
+    for (i, kind) in [JobKind::ImageBuild, JobKind::Workflow]
         .into_iter()
         .enumerate()
     {
@@ -1897,7 +1905,7 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
         req.kind = kind;
         let job = shared_log
             .append_create(None, req, now)
-            .expect("append compute create")
+            .expect("append unsupported create")
             .job_id;
         refused.push((kind, job, req));
     }
@@ -1935,6 +1943,50 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
             Err(UnsupportedJobKind::new(kind))
         );
     }
+}
+
+#[test]
+fn places_function_job_as_cold_boot_with_spec_and_tenant() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+    let (mut w_stream, w_join) = join_worker(
+        sched.local_addr(),
+        "function-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let now = now_unix_ms();
+
+    let spec_digest = [0xAB; 32];
+    let mut fn_req = make_create([0xEA; 16], JobTier::Spot, now + 60_000);
+    fn_req.kind = JobKind::Function;
+    fn_req.tenant_id = 4242;
+    fn_req.spec_digest = spec_digest;
+    fn_req.manifest_digest = [0u8; 32];
+    let fn_job = shared_log
+        .append_create(None, fn_req, now)
+        .expect("append Function create")
+        .job_id;
+
+    let spawn_item = match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.lease_term, w_join.lease_term);
+            assert_eq!(batch.items.len(), 1);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch for function job, got {other:?}"),
+    };
+    assert_eq!(spawn_item.job_id, fn_job);
+    assert_eq!(spawn_item.tenant_id, 4242);
+    assert_eq!(
+        spawn_item.source,
+        rvisor_protocol::SpawnSource::ColdBoot {
+            spec: rvisor_protocol::BlobId::new(fn_req.blob_tag, spec_digest),
+        }
+    );
+    assert!(sched.refused_job_reason(fn_job).is_none());
+    assert_eq!(sched.unsupported_kind_refusals(), 0);
 }
 
 /// A worker whose session drops ends its placements once that session's lease lapses, unless a
@@ -2222,4 +2274,725 @@ fn departure_sweep_waits_for_the_renewed_lease_of_a_dropped_session() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn tunnel_key_is_shared_across_workers_and_rejoins_and_distinct_across_schedulers() {
+    let sched1 = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start sched1");
+    let probe = default_probe(HostArch::X86_64, false);
+
+    let (w1, join1) = join_worker(sched1.local_addr(), "tk-worker-a", probe.clone());
+    let (_w2, join2) = join_worker(sched1.local_addr(), "tk-worker-b", probe.clone());
+    assert_ne!(join1.tunnel_key, [0u8; 32], "tunnel key must be non-zero");
+    assert_eq!(
+        join1.tunnel_key, join2.tunnel_key,
+        "two workers joining one scheduler must receive the same tunnel key"
+    );
+
+    drop(w1);
+    let (_w1_rejoin, join1_again) = join_worker(sched1.local_addr(), "tk-worker-a", probe.clone());
+    assert_eq!(join1_again.worker_id, join1.worker_id);
+    assert_eq!(
+        join1_again.tunnel_key, join1.tunnel_key,
+        "same worker rejoining must receive the same tunnel key"
+    );
+
+    let sched2 = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start sched2");
+    let (_w3, join_other) = join_worker(sched2.local_addr(), "tk-worker-c", probe);
+    assert_ne!(join_other.tunnel_key, [0u8; 32]);
+    assert_ne!(
+        join_other.tunnel_key, join1.tunnel_key,
+        "distinct schedulers without a configured key must draw different keys"
+    );
+}
+
+#[test]
+fn cli_binary_tunnel_key_file_issues_configured_key_and_rejects_malformed_files() {
+    fn encode_hex(bytes: &[u8], upper: bool) -> String {
+        let alphabet: &[u8; 16] = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(alphabet[(b >> 4) as usize] as char);
+            out.push(alphabet[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    let tmp = TempDir::new("rvisor-sched-tunnel-key");
+    let probe = default_probe(HostArch::X86_64, false);
+
+    // 1. Valid 64 lowercase hex chars + single trailing newline.
+    let key_with_nl: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(3));
+    let hex_with_nl = encode_hex(&key_with_nl, false);
+    let key_file_nl = tmp.0.join("tunnel-nl.key");
+    fs::write(&key_file_nl, format!("{hex_with_nl}\n")).expect("write key_file_nl");
+
+    let state_nl = tmp.0.join("state-nl");
+    let addr_nl = tmp.0.join("sched-nl.addr");
+    let mut sched_nl = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--state-dir")
+            .arg(&state_nl)
+            .arg("--addr-file")
+            .arg(&addr_nl)
+            .arg("--tunnel-key-file")
+            .arg(&key_file_nl),
+    );
+    let sched_nl_addr = wait_for_addr_file(&addr_nl, Duration::from_secs(3));
+    let addr_file_text = fs::read_to_string(&addr_nl).expect("read addr file");
+    assert!(!addr_file_text.contains(&hex_with_nl));
+
+    let stdout = sched_nl.0.as_mut().unwrap().stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read listening line");
+    assert_eq!(line.trim(), format!("listening={sched_nl_addr}"));
+    assert!(!line.contains(&hex_with_nl));
+
+    let (w1, join1) = join_worker(sched_nl_addr, "cli-tk-1", probe.clone());
+    let (_w2, join2) = join_worker(sched_nl_addr, "cli-tk-2", probe.clone());
+    assert_eq!(join1.tunnel_key, key_with_nl);
+    assert_eq!(join2.tunnel_key, key_with_nl);
+    drop(w1);
+    let (_w1_again, join1_again) = join_worker(sched_nl_addr, "cli-tk-1", probe.clone());
+    assert_eq!(join1_again.tunnel_key, key_with_nl);
+    drop(sched_nl);
+
+    // 2. Valid 64 uppercase hex chars without trailing newline.
+    let key_no_nl: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(5));
+    let hex_no_nl = encode_hex(&key_no_nl, true);
+    let key_file_no_nl = tmp.0.join("tunnel-no-nl.key");
+    fs::write(&key_file_no_nl, &hex_no_nl).expect("write key_file_no_nl");
+
+    let state_no_nl = tmp.0.join("state-no-nl");
+    let addr_no_nl = tmp.0.join("sched-no-nl.addr");
+    let _sched_no_nl = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--state-dir")
+            .arg(&state_no_nl)
+            .arg("--addr-file")
+            .arg(&addr_no_nl)
+            .arg("--tunnel-key-file")
+            .arg(&key_file_no_nl),
+    );
+    let sched_no_nl_addr = wait_for_addr_file(&addr_no_nl, Duration::from_secs(3));
+    let (_w3, join3) = join_worker(sched_no_nl_addr, "cli-tk-3", probe);
+    assert_eq!(join3.tunnel_key, key_no_nl);
+
+    // 3. Unreadable and malformed key files must fail at startup, name the flag and path,
+    //    and never echo the file contents.
+    let state_bad = tmp.0.join("state-bad");
+    let run_bad = |path: &Path, secret_marker: Option<&str>, label: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--state-dir")
+            .arg(&state_bad)
+            .arg("--tunnel-key-file")
+            .arg(path)
+            .output()
+            .expect("run scheduler with bad tunnel key file");
+        assert!(
+            !out.status.success(),
+            "{label}: expected non-zero exit, got {:?}",
+            out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let path_str = path.display().to_string();
+        assert!(
+            stderr.contains("--tunnel-key-file"),
+            "{label}: stderr must name --tunnel-key-file, got: {stderr}"
+        );
+        assert!(
+            stderr.contains(&path_str),
+            "{label}: stderr must name path {path_str}, got: {stderr}"
+        );
+        if let Some(marker) = secret_marker {
+            assert!(
+                !stderr.contains(marker) && !stdout.contains(marker),
+                "{label}: output must not leak key contents; stderr={stderr:?} stdout={stdout:?}"
+            );
+        }
+    };
+
+    let missing_path = tmp.0.join("does-not-exist.key");
+    run_bad(&missing_path, None, "missing file");
+
+    let dir_path = tmp.0.join("is-a-dir");
+    fs::create_dir_all(&dir_path).expect("create dir");
+    run_bad(&dir_path, None, "directory path");
+
+    let sample_prefix = &hex_with_nl[..16];
+    let bad_cases: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+        ("empty", Vec::new(), None),
+        (
+            "too-short",
+            hex_with_nl.as_bytes()[..63].to_vec(),
+            Some(sample_prefix),
+        ),
+        (
+            "too-long",
+            format!("{hex_with_nl}a").into_bytes(),
+            Some(sample_prefix),
+        ),
+        (
+            "two-newlines",
+            format!("{hex_with_nl}\n\n").into_bytes(),
+            Some(sample_prefix),
+        ),
+        (
+            "crlf",
+            format!("{hex_with_nl}\r\n").into_bytes(),
+            Some(sample_prefix),
+        ),
+        (
+            "leading-space",
+            format!(" {hex_with_nl}").into_bytes(),
+            Some(sample_prefix),
+        ),
+        (
+            "trailing-space",
+            format!("{hex_with_nl} \n").into_bytes(),
+            Some(sample_prefix),
+        ),
+        (
+            "non-hex",
+            format!("{}g\n", &hex_with_nl[..63]).into_bytes(),
+            Some(sample_prefix),
+        ),
+        ("non-utf8", vec![0xffu8; 64], None),
+        ("all-zeros", "0".repeat(64).into_bytes(), Some("00000000")),
+        (
+            "all-zeros-nl",
+            format!("{}\n", "0".repeat(64)).into_bytes(),
+            Some("00000000"),
+        ),
+    ];
+
+    for (name, bytes, marker) in bad_cases {
+        let p = tmp.0.join(format!("bad-{name}.key"));
+        fs::write(&p, bytes).expect("write bad key file");
+        run_bad(&p, marker, name);
+    }
+
+    // 4. --help lists the flag and documents multi-scheduler sharing.
+    let help = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("--tunnel-key-file"), "{help_stdout}");
+    assert!(
+        help_stdout.contains("more than one scheduler process"),
+        "{help_stdout}"
+    );
+}
+
+#[test]
+fn exit_report_result_recorded_on_non_zero_and_skipped_on_zero_in_embedded_and_remote_modes() {
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let result_blob = BlobId::new(tag, [0x9A; 32]);
+
+    // 1. Embedded log mode: non-zero result is recorded before exit + ack; zero result records nothing.
+    {
+        let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+            .expect("start embedded scheduler");
+        let shared_log = sched.shared_log().expect("embedded log").clone();
+        let (mut w, join) = join_worker(
+            sched.local_addr(),
+            "result-worker-embedded",
+            default_probe(HostArch::Arm64, false),
+        );
+        wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+        let now = now_unix_ms();
+
+        // Job A: non-zero result.
+        let job_a = shared_log
+            .append_create(
+                None,
+                make_create([0xA1; 16], JobTier::OnDemand, now + 60_000),
+                now,
+            )
+            .expect("create job_a")
+            .job_id;
+        let item_a = match read_frame(&mut w) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch for job_a, got {other:?}"),
+        };
+        assert_eq!(item_a.job_id, job_a);
+
+        let report_a = ExitReport {
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job_a,
+                worker_id: join.worker_id,
+                epoch: item_a.epoch,
+                attempt: item_a.attempt,
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: now + 100,
+            },
+            lease_term: join.lease_term,
+            result: result_blob,
+        };
+        send_frame(&mut w, &WorkerMessage::ExitReport(report_a), 10);
+        match read_frame(&mut w) {
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt,
+                epoch,
+            } => {
+                assert_eq!(job_id, job_a);
+                assert_eq!(attempt, item_a.attempt);
+                assert_eq!(epoch, item_a.epoch);
+            }
+            other => panic!("expected ExitAck for job_a, got {other:?}"),
+        }
+        let qa = shared_log.query_job(job_a);
+        assert_eq!(qa.state, JobState::Exited);
+        assert_eq!(qa.result, Some(result_blob));
+        assert!(
+            shared_log
+                .live_job_roots()
+                .iter()
+                .any(|r| r.job_id == job_a && r.result_blob == Some(result_blob))
+        );
+
+        // Idempotent retry of the same ExitReport succeeds and acks again.
+        send_frame(&mut w, &WorkerMessage::ExitReport(report_a), 11);
+        match read_frame(&mut w) {
+            WorkerMessage::ExitAck { job_id, .. } => assert_eq!(job_id, job_a),
+            other => panic!("expected ExitAck on retry for job_a, got {other:?}"),
+        }
+
+        // Job B: zero result takes existing path and leaves result as None.
+        let job_b = shared_log
+            .append_create(
+                None,
+                make_create([0xA2; 16], JobTier::OnDemand, now + 60_000),
+                now,
+            )
+            .expect("create job_b")
+            .job_id;
+        let item_b = match read_frame(&mut w) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch for job_b, got {other:?}"),
+        };
+        assert_eq!(item_b.job_id, job_b);
+
+        let report_b = ExitReport {
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: job_b,
+                worker_id: join.worker_id,
+                epoch: item_b.epoch,
+                attempt: item_b.attempt,
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: now + 200,
+            },
+            lease_term: join.lease_term,
+            result: BlobId::ZERO,
+        };
+        send_frame(&mut w, &WorkerMessage::ExitReport(report_b), 12);
+        match read_frame(&mut w) {
+            WorkerMessage::ExitAck { job_id, .. } => assert_eq!(job_id, job_b),
+            other => panic!("expected ExitAck for job_b, got {other:?}"),
+        }
+        let qb = shared_log.query_job(job_b);
+        assert_eq!(qb.state, JobState::Exited);
+        assert_eq!(qb.result, None);
+    }
+
+    // 2. Remote log mode: non-zero result flows over LogClient::append_exit_with_result.
+    {
+        let tmp = TempDir::new("rvisor-sched-remote-result");
+        let shard_log =
+            ShardLog::open(tmp.0.join("log"), 0, LeaderTerm(3)).expect("open shard log");
+        let shared_log = SharedShardLog::new(shard_log);
+        let mut log_server = LogServer::bind("127.0.0.1:0", shared_log).expect("bind LogServer");
+        let log_addr = log_server.local_addr();
+
+        let sched =
+            SchedulerServer::start(SchedulerConfig::remote("127.0.0.1:0", log_addr.to_string()))
+                .expect("start remote scheduler");
+        let (mut w, join) = join_worker(
+            sched.local_addr(),
+            "result-worker-remote",
+            default_probe(HostArch::Arm64, false),
+        );
+        wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+        let mut client = LogClient::connect(log_addr, Duration::from_secs(5)).expect("log client");
+        let now = now_unix_ms();
+        let job_r = client
+            .append_create(
+                Some(LeaderTerm(3)),
+                make_create([0xA3; 16], JobTier::OnDemand, now + 60_000),
+                now,
+            )
+            .unwrap()
+            .unwrap()
+            .job_id;
+        let item_r = match read_frame(&mut w) {
+            WorkerMessage::SpawnBatch(b) => b.items[0],
+            other => panic!("expected SpawnBatch for job_r, got {other:?}"),
+        };
+        assert_eq!(item_r.job_id, job_r);
+
+        send_frame(
+            &mut w,
+            &WorkerMessage::ExitReport(ExitReport {
+                record: ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: job_r,
+                    worker_id: join.worker_id,
+                    epoch: item_r.epoch,
+                    attempt: item_r.attempt,
+                    exit_code: 0,
+                    reason: ExitReason::Exited,
+                    exited_at_unix_ms: now + 100,
+                },
+                lease_term: join.lease_term,
+                result: result_blob,
+            }),
+            20,
+        );
+        match read_frame(&mut w) {
+            WorkerMessage::ExitAck { job_id, .. } => assert_eq!(job_id, job_r),
+            other => panic!("expected ExitAck for remote job_r, got {other:?}"),
+        }
+        let qr = client.query_job(job_r).expect("query remote job_r");
+        assert_eq!(qr.state, JobState::Exited);
+        assert_eq!(qr.result, Some(result_blob));
+
+        drop(client);
+        drop(w);
+        drop(sched);
+        log_server.shutdown();
+    }
+}
+
+#[test]
+fn stale_exit_report_with_result_does_not_poison_current_placement_result() {
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r_stale = BlobId::new(tag, [0x91; 32]);
+    let r_current = BlobId::new(tag, [0x92; 32]);
+
+    let mut cfg = SchedulerConfig::embedded_in_memory("127.0.0.1:0");
+    cfg.lease_duration_ms = 220;
+    cfg.fence_margin_ms = 50;
+    let sched = SchedulerServer::start(cfg).expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+
+    let (mut w_old, join_old) = join_worker(
+        sched.local_addr(),
+        "stale-result-worker-a",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+    let now = now_unix_ms();
+    let job_id = shared_log
+        .append_create(
+            None,
+            make_create([0xA5; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create job")
+        .job_id;
+    let item_old = match read_frame(&mut w_old) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch on worker A, got {other:?}"),
+    };
+    assert_eq!(item_old.job_id, job_id);
+
+    // Worker A goes silent until its lease expires; worker B joins and receives the re-placed attempt.
+    thread::sleep(Duration::from_millis(240));
+    let (mut w_cur, join_cur) = join_worker(
+        sched.local_addr(),
+        "stale-result-worker-b",
+        default_probe(HostArch::Arm64, false),
+    );
+    let expired_res = sched
+        .cancel_placement(job_id, Duration::from_millis(100))
+        .expect("cancel after lease expiry");
+    assert_eq!(expired_res, CancelPlacementOutcome::LeaseExpiredAndRequeued);
+    let item_cur = match read_frame(&mut w_cur) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected re-placed SpawnBatch on worker B, got {other:?}"),
+    };
+    assert_eq!(item_cur.job_id, job_id);
+    assert!(item_cur.epoch > item_old.epoch);
+
+    // Worker A returns and sends its stale ExitReport carrying r_stale: acked without poisoning.
+    drop(w_old);
+    let (mut w_old_rejoin, join_old_rejoin) = join_worker(
+        sched.local_addr(),
+        "stale-result-worker-a",
+        default_probe(HostArch::Arm64, false),
+    );
+    assert_eq!(join_old_rejoin.worker_id, join_old.worker_id);
+
+    send_frame(
+        &mut w_old_rejoin,
+        &WorkerMessage::ExitReport(ExitReport {
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: join_old.worker_id,
+                epoch: item_old.epoch,
+                attempt: item_old.attempt,
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: now + 300,
+            },
+            lease_term: join_old_rejoin.lease_term,
+            result: r_stale,
+        }),
+        40,
+    );
+    assert_eq!(
+        read_frame(&mut w_old_rejoin),
+        WorkerMessage::ExitAck {
+            job_id,
+            attempt: item_old.attempt,
+            epoch: item_old.epoch,
+        }
+    );
+    let mid = shared_log.query_job(job_id);
+    assert_eq!(mid.state, JobState::Placed);
+    assert_eq!(mid.result, None);
+
+    // Current placement exits with r_current: recorded with r_current and acknowledged.
+    send_frame(
+        &mut w_cur,
+        &WorkerMessage::ExitReport(ExitReport {
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id,
+                worker_id: join_cur.worker_id,
+                epoch: item_cur.epoch,
+                attempt: item_cur.attempt,
+                exit_code: 0,
+                reason: ExitReason::Exited,
+                exited_at_unix_ms: now + 400,
+            },
+            lease_term: join_cur.lease_term,
+            result: r_current,
+        }),
+        41,
+    );
+    assert_eq!(
+        read_frame(&mut w_cur),
+        WorkerMessage::ExitAck {
+            job_id,
+            attempt: item_cur.attempt,
+            epoch: item_cur.epoch,
+        }
+    );
+    let done = shared_log.query_job(job_id);
+    assert_eq!(done.state, JobState::Exited);
+    assert_eq!(done.result, Some(r_current));
+}
+
+#[test]
+fn exit_report_with_failing_append_exit_neither_records_result_nor_acks_until_retry() {
+    use rvisor_infra_log::rpc::{
+        ControlMessage, RpcError, read_control_frame, write_control_frame,
+    };
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct FailFirstExitProxy {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        failed: Arc<AtomicUsize>,
+        accept: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for FailFirstExitProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.accept.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let result_blob = BlobId::new(tag, [0x9B; 32]);
+
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let mut log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("bind log");
+    let upstream = log_server.local_addr();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let failed_bg = Arc::clone(&failed);
+    let accept = thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+                    let stop_c = Arc::clone(&stop_bg);
+                    let failed_c = Arc::clone(&failed_bg);
+                    conns.push(thread::spawn(move || {
+                        let Ok(mut backend) = TcpStream::connect(upstream) else {
+                            return;
+                        };
+                        let _ = backend.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = backend.set_write_timeout(Some(Duration::from_secs(5)));
+                        while !stop_c.load(Ordering::Acquire) {
+                            let (hdr, msg) = match read_control_frame(&mut client) {
+                                Ok(v) => v,
+                                Err(RpcError::Io(e))
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            };
+                            if matches!(msg, ControlMessage::AppendExit { .. })
+                                && failed_c.fetch_add(1, Ordering::AcqRel) == 0
+                            {
+                                let err = ControlMessage::AppendExitReply {
+                                    outcome: None,
+                                    error: Some("simulated log failure".into()),
+                                };
+                                let _ = write_control_frame(&mut client, hdr.correlation_id, &err);
+                                continue;
+                            }
+                            if write_control_frame(&mut backend, hdr.correlation_id, &msg).is_err()
+                            {
+                                break;
+                            }
+                            let Ok((rhdr, reply)) = read_control_frame(&mut backend) else {
+                                break;
+                            };
+                            if write_control_frame(&mut client, rhdr.correlation_id, &reply)
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for h in conns {
+            let _ = h.join();
+        }
+    });
+    let proxy = FailFirstExitProxy {
+        addr: proxy_addr,
+        stop,
+        failed,
+        accept: Some(accept),
+    };
+
+    let sched = SchedulerServer::start(SchedulerConfig::remote(
+        "127.0.0.1:0",
+        proxy.addr.to_string(),
+    ))
+    .expect("start scheduler");
+
+    let (mut w, join) = join_worker(
+        sched.local_addr(),
+        "result-fail-worker",
+        default_probe(HostArch::Arm64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+
+    let now = now_unix_ms();
+    let job_id = shared_log
+        .append_create(
+            None,
+            make_create([0xA4; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("create job")
+        .job_id;
+    let item = match read_frame(&mut w) {
+        WorkerMessage::SpawnBatch(b) => b.items[0],
+        other => panic!("expected SpawnBatch, got {other:?}"),
+    };
+    assert_eq!(item.job_id, job_id);
+
+    let report = ExitReport {
+        record: ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: join.worker_id,
+            epoch: item.epoch,
+            attempt: item.attempt,
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: now + 100,
+        },
+        lease_term: join.lease_term,
+        result: result_blob,
+    };
+
+    // With AppendExit failing, scheduler must NOT record exit/result and must NOT send ExitAck.
+    send_frame(&mut w, &WorkerMessage::ExitReport(report), 30);
+    assert!(
+        try_read_frame(&mut w, Duration::from_millis(150)).is_none(),
+        "ExitAck must not be sent when AppendExit fails"
+    );
+    assert_eq!(proxy.failed.load(Ordering::Acquire), 1);
+    let q_before = shared_log.query_job(job_id);
+    assert_ne!(q_before.state, JobState::Exited);
+    assert_eq!(q_before.exit, None);
+    assert_eq!(q_before.result, None);
+
+    // Retrying the same ExitReport succeeds, records exit+result, and receives ExitAck.
+    send_frame(&mut w, &WorkerMessage::ExitReport(report), 31);
+    match read_frame(&mut w) {
+        WorkerMessage::ExitAck {
+            job_id: ack_job,
+            attempt,
+            epoch,
+        } => {
+            assert_eq!(ack_job, job_id);
+            assert_eq!(attempt, item.attempt);
+            assert_eq!(epoch, item.epoch);
+        }
+        other => panic!("expected ExitAck on retry, got {other:?}"),
+    }
+    let q_after = shared_log.query_job(job_id);
+    assert_eq!(q_after.state, JobState::Exited);
+    assert!(q_after.exit.is_some());
+    assert_eq!(q_after.result, Some(result_blob));
+
+    drop(w);
+    drop(sched);
+    drop(proxy);
+    log_server.shutdown();
 }

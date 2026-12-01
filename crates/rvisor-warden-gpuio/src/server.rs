@@ -29,9 +29,9 @@ use crate::error::{BrokerError, Result};
 use crate::poll::PollMonitor;
 use crate::protocol::{
     AttachReply, AttachRole, BrokerFd, BrokerFdInfo, BrokerStateSnapshot, CommitReply, FdKind,
-    IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind, IoctlResult, MAP_TRANSIENT_SCATTER_MIN_VERSION,
-    MAX_IOCTL_PATCHES, MAX_TRANSIENT_SCATTER_RUNS, POLL_NOTIFIER_MIN_VERSION, Request, Response,
-    TransientMapInfo, TransientMappingId, TransientScatterRun, WardenRole, negotiate_version,
+    IOCTL_FLAG_PATCHED, IoctlPatch, IoctlPatchKind, IoctlResult, MAX_IOCTL_PATCHES,
+    MAX_TRANSIENT_SCATTER_RUNS, PROTOCOL_VERSION, Request, Response, TransientMapInfo,
+    TransientMappingId, TransientScatterRun, WardenRole,
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
@@ -219,7 +219,6 @@ impl RoleState {
 struct UdsIoctlJob {
     epoch: u64,
     req: IoctlJobRequest,
-    version: u16,
     correlation_id: u64,
     writer: Arc<Mutex<UnixStream>>,
 }
@@ -326,7 +325,7 @@ fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) {
     }
     let resp = Response::from_error(&BrokerError::NotActive);
     for job in stale {
-        if let Ok((hdr, payload)) = resp.encode(job.version, job.correlation_id, 0) {
+        if let Ok((hdr, payload)) = resp.encode(job.correlation_id, 0) {
             let w = job.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _ = send_frame(w.as_raw_fd(), &hdr, &payload, &[]);
         }
@@ -770,7 +769,7 @@ impl BrokerShared {
         Ok(IoctlResult { ret: res? })
     }
 
-    fn snapshot_state(&self, conn_id: ConnId, negotiated_version: u16) -> BrokerStateSnapshot {
+    fn snapshot_state(&self, conn_id: ConnId) -> BrokerStateSnapshot {
         let (epoch, has_active, has_standby, your_role) = {
             let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -803,7 +802,7 @@ impl BrokerShared {
         fds.sort_by_key(|info| info.fd);
 
         BrokerStateSnapshot {
-            protocol_version: negotiated_version,
+            protocol_version: PROTOCOL_VERSION,
             job_id: self.config.job_id,
             epoch,
             arena_base: self.arena.base(),
@@ -1093,7 +1092,7 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
             } else {
                 Response::from_error(&BrokerError::NotActive)
             };
-            if let Ok((hdr, payload)) = resp.encode(uds_job.version, uds_job.correlation_id, 0) {
+            if let Ok((hdr, payload)) = resp.encode(uds_job.correlation_id, 0) {
                 let w = uds_job.writer.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = send_frame(w.as_raw_fd(), &hdr, &payload, &[]);
             }
@@ -1151,12 +1150,11 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
 
 fn send_reply(
     writer: &Mutex<UnixStream>,
-    version: u16,
     correlation_id: u64,
     resp: &Response,
     fds: &[RawFd],
 ) -> Result<()> {
-    let (hdr, payload) = resp.encode(version, correlation_id, fds.len())?;
+    let (hdr, payload) = resp.encode(correlation_id, fds.len())?;
     let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     send_frame(guard.as_raw_fd(), &hdr, &payload, fds)
 }
@@ -1185,7 +1183,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
     let writer = Arc::new(Mutex::new(stream));
     let mut reader = UdsFrameReader::new(reader_fd);
 
-    // Step 1: First message MUST be `Attach` (Active or Standby) with version negotiation.
+    // Step 1: First message MUST be `Attach` (Active or Standby) at PROTOCOL_VERSION.
     let (hdr, payload, _fds) = match reader.recv_frame() {
         Ok(frame) => frame,
         Err(_) => return,
@@ -1195,7 +1193,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         Err(err) => {
             let _ = send_reply(
                 &writer,
-                crate::protocol::PROTOCOL_VERSION,
                 hdr.correlation_id,
                 &Response::from_error(&err),
                 &[],
@@ -1204,29 +1201,8 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         }
     };
 
-    let negotiated_version = match req {
-        Request::Attach {
-            role,
-            min_version,
-            max_version,
-        } => {
-            let Some(ver) = negotiate_version(min_version, max_version) else {
-                let err = BrokerError::UnsupportedVersion {
-                    client_min: min_version,
-                    client_max: max_version,
-                    server_min: crate::protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-                    server_max: crate::protocol::PROTOCOL_VERSION,
-                };
-                let _ = send_reply(
-                    &writer,
-                    crate::protocol::PROTOCOL_VERSION,
-                    hdr.correlation_id,
-                    &Response::from_error(&err),
-                    &[],
-                );
-                return;
-            };
-
+    match req {
+        Request::Attach { role } => {
             let attach_res: Result<(AttachReply, Option<Arc<IoctlRing>>, Vec<UdsIoctlJob>)> =
                 (|| {
                     let mut roles = shared.roles.lock().unwrap_or_else(|e| e.into_inner());
@@ -1245,7 +1221,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                                 .workers
                                 .switch_epoch(roles.epoch, Some(Arc::clone(&ring)));
                             let reply = AttachReply {
-                                negotiated_version: ver,
                                 epoch: roles.epoch,
                                 role: WardenRole::Active,
                                 arena_base: shared.arena.base(),
@@ -1262,7 +1237,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                             roles.has_ever_attached = true;
                             roles.standby = Some(conn_id);
                             let reply = AttachReply {
-                                negotiated_version: ver,
                                 epoch: roles.epoch,
                                 role: WardenRole::Standby,
                                 arena_base: shared.arena.base(),
@@ -1282,7 +1256,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     let send_res = if let Some(ring) = &maybe_ring {
                         send_reply(
                             &writer,
-                            ver,
                             hdr.correlation_id,
                             &Response::Attach(reply),
                             &[arena_raw, ring.fd().as_raw_fd()],
@@ -1290,7 +1263,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     } else {
                         send_reply(
                             &writer,
-                            ver,
                             hdr.correlation_id,
                             &Response::Attach(reply),
                             &[arena_raw],
@@ -1299,12 +1271,10 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     if send_res.is_err() {
                         return;
                     }
-                    ver
                 }
                 Err(err) => {
                     let _ = send_reply(
                         &writer,
-                        ver,
                         hdr.correlation_id,
                         &Response::from_error(&err),
                         &[],
@@ -1317,14 +1287,13 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
             let err = BrokerError::Protocol("first request must be Attach".into());
             let _ = send_reply(
                 &writer,
-                crate::protocol::PROTOCOL_VERSION,
                 hdr.correlation_id,
                 &Response::from_error(&err),
                 &[],
             );
             return;
         }
-    };
+    }
 
     // Write end of this connection's readiness pipe (`PollNotifier`), closed when it ends.
     let mut notifier: Option<Arc<OwnedFd>> = None;
@@ -1335,27 +1304,12 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
             Ok(frame) => frame,
             Err(_) => break,
         };
-        if hdr.version != negotiated_version {
-            let err = BrokerError::Protocol(format!(
-                "frame version {} does not match negotiated version {negotiated_version}",
-                hdr.version
-            ));
-            let _ = send_reply(
-                &writer,
-                negotiated_version,
-                hdr.correlation_id,
-                &Response::from_error(&err),
-                &[],
-            );
-            break;
-        }
 
         let req = match Request::decode(&hdr, &payload) {
             Ok(r) => r,
             Err(err) => {
                 let _ = send_reply(
                     &writer,
-                    negotiated_version,
                     hdr.correlation_id,
                     &Response::from_error(&err),
                     &[],
@@ -1369,7 +1323,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 let err = BrokerError::Protocol("connection already attached".into());
                 let _ = send_reply(
                     &writer,
-                    negotiated_version,
                     hdr.correlation_id,
                     &Response::from_error(&err),
                     &[],
@@ -1379,7 +1332,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 let epoch = shared.roles.lock().unwrap_or_else(|e| e.into_inner()).epoch;
                 if send_reply(
                     &writer,
-                    negotiated_version,
                     hdr.correlation_id,
                     &Response::Pong { nonce, epoch },
                     &[],
@@ -1390,27 +1342,13 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 }
             }
             Request::GetState => {
-                let snap = shared.snapshot_state(conn_id, negotiated_version);
-                if send_reply(
-                    &writer,
-                    negotiated_version,
-                    hdr.correlation_id,
-                    &Response::State(snap),
-                    &[],
-                )
-                .is_err()
-                {
+                let snap = shared.snapshot_state(conn_id);
+                if send_reply(&writer, hdr.correlation_id, &Response::State(snap), &[]).is_err() {
                     break;
                 }
             }
             Request::Detach => {
-                let _ = send_reply(
-                    &writer,
-                    negotiated_version,
-                    hdr.correlation_id,
-                    &Response::Ok,
-                    &[],
-                );
+                let _ = send_reply(&writer, hdr.correlation_id, &Response::Ok, &[]);
                 break;
             }
             Request::CommitActive => {
@@ -1457,7 +1395,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         reject_stale_uds_jobs(stale);
                         if send_reply(
                             &writer,
-                            negotiated_version,
                             hdr.correlation_id,
                             &Response::Commit(reply),
                             &[new_ring.fd().as_raw_fd()],
@@ -1470,7 +1407,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     Err(err) => {
                         if send_reply(
                             &writer,
-                            negotiated_version,
                             hdr.correlation_id,
                             &Response::from_error(&err),
                             &[],
@@ -1496,8 +1432,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1515,8 +1450,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1544,7 +1478,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                                 flags,
                                 patches,
                             },
-                            version: negotiated_version,
                             correlation_id: hdr.correlation_id,
                             writer: Arc::clone(&writer),
                         };
@@ -1554,7 +1487,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 if let Err(err) = enqueue_res
                     && send_reply(
                         &writer,
-                        negotiated_version,
                         hdr.correlation_id,
                         &Response::from_error(&err),
                         &[],
@@ -1582,8 +1514,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1607,7 +1538,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     Ok(tracked) => {
                         if send_reply(
                             &writer,
-                            negotiated_version,
                             hdr.correlation_id,
                             &Response::FdExported(fd),
                             &[tracked.raw_fd()],
@@ -1620,7 +1550,6 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                     Err(err) => {
                         if send_reply(
                             &writer,
-                            negotiated_version,
                             hdr.correlation_id,
                             &Response::from_error(&err),
                             &[],
@@ -1651,17 +1580,12 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
             Request::MapTransientScatter { prot, runs } => {
-                let resp = if negotiated_version < MAP_TRANSIENT_SCATTER_MIN_VERSION {
-                    Response::from_error(&BrokerError::Protocol(format!(
-                        "MapTransientScatter needs protocol version {MAP_TRANSIENT_SCATTER_MIN_VERSION}"
-                    )))
-                } else {
+                let resp = {
                     let _read_gate = shared
                         .control_gate
                         .read()
@@ -1674,8 +1598,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1693,8 +1616,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1712,8 +1634,7 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
@@ -1731,17 +1652,12 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                         Err(err) => Response::from_error(&err),
                     }
                 };
-                if send_reply(&writer, negotiated_version, hdr.correlation_id, &resp, &[]).is_err()
-                {
+                if send_reply(&writer, hdr.correlation_id, &resp, &[]).is_err() {
                     break;
                 }
             }
             Request::PollNotifier => {
-                let res = if negotiated_version < POLL_NOTIFIER_MIN_VERSION {
-                    Err(BrokerError::Protocol(format!(
-                        "PollNotifier needs protocol version {POLL_NOTIFIER_MIN_VERSION}"
-                    )))
-                } else if notifier.is_some() {
+                let res = if notifier.is_some() {
                     Err(BrokerError::InvalidArgument(
                         "PollNotifier already taken on this connection".into(),
                     ))
@@ -1767,14 +1683,12 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
                 let sent = match res {
                     Ok(read) => send_reply(
                         &writer,
-                        negotiated_version,
                         hdr.correlation_id,
                         &Response::PollNotifier,
                         &[read.as_raw_fd()],
                     ),
                     Err(err) => send_reply(
                         &writer,
-                        negotiated_version,
                         hdr.correlation_id,
                         &Response::from_error(&err),
                         &[],

@@ -19,6 +19,7 @@ mod backend;
 mod console;
 pub mod constraints;
 pub mod cron;
+mod cursor;
 pub mod directory;
 mod exec;
 pub mod functions;
@@ -62,7 +63,8 @@ pub use directory::{
 };
 pub use functions::{
     FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
-    MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, validate_function_name,
+    MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
+    validate_function_name,
 };
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,

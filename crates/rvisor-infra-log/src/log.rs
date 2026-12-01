@@ -304,6 +304,9 @@ pub struct JobEntry {
     /// [`ShardLog::record_manifest_owner`], cleared if ownership is removed via
     /// [`ShardLog::remove_manifest_owner`].
     pub last_snapshot: Option<Digest>,
+    /// Result blob recorded with the current incarnation's exit via
+    /// [`ShardLog::append_exit_with_result`], cleared when a resume starts a new incarnation.
+    pub result: Option<BlobId>,
 }
 
 /// Outcome of [`ShardLog::append_create`].
@@ -338,12 +341,13 @@ pub enum ExitOutcome {
     NonTerminalMoved { record: ExitRecord },
 }
 
-/// Active manifest/spec blob roots for a live job (consumed by `rvisor-infra-registry` GC mark).
+/// Active manifest/spec/result blob roots for a job (consumed by `rvisor-infra-registry` GC mark).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LiveJobRoot {
     pub job_id: JobId,
     pub manifest_blob: Option<rvisor_protocol::BlobId>,
     pub spec_blob: Option<rvisor_protocol::BlobId>,
+    pub result_blob: Option<rvisor_protocol::BlobId>,
 }
 
 /// Summary returned by [`ShardLog::compact`].
@@ -639,6 +643,7 @@ impl ShardLog {
             HashSet::with_hasher(FastBuildHasher::new());
 
         for entry in self.jobs.values() {
+            let result_blob = entry.result.filter(|id| !id.is_zero());
             if entry.state.is_live() {
                 let tag = entry.create_request.blob_tag;
                 let manifest_blob = if entry.create_request.manifest_digest != [0u8; 32] {
@@ -657,6 +662,7 @@ impl ShardLog {
                     job_id: entry.job_id,
                     manifest_blob,
                     spec_blob,
+                    result_blob,
                 });
             } else if entry.state == JobState::Exited
                 && entry
@@ -671,6 +677,14 @@ impl ShardLog {
                     job_id: entry.job_id,
                     manifest_blob: Some(mb),
                     spec_blob: None,
+                    result_blob,
+                });
+            } else if let Some(rb) = result_blob {
+                roots.push(LiveJobRoot {
+                    job_id: entry.job_id,
+                    manifest_blob: None,
+                    spec_blob: None,
+                    result_blob: Some(rb),
                 });
             }
         }
@@ -691,6 +705,7 @@ impl ShardLog {
                     job_id: sentinel,
                     manifest_blob: Some(mb),
                     spec_blob: None,
+                    result_blob: None,
                 });
             }
         }
@@ -942,6 +957,7 @@ impl ShardLog {
                                 created_log_index: next_index,
                                 updated_log_index: next_index,
                                 last_snapshot: None,
+                                result: None,
                             },
                         );
                         Ok(CreateOutcome {
@@ -1332,6 +1348,17 @@ impl ShardLog {
         leader_term: LeaderTerm,
         record: ExitRecord,
     ) -> Result<ExitOutcome, LogError> {
+        self.append_exit_with_result(leader_term, record, None)
+    }
+
+    /// Append an [`ExitRecord`] together with an optional result blob under strict `leader_term`
+    /// fencing and current-placement matching.
+    pub fn append_exit_with_result(
+        &mut self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, LogError> {
         self.check_leader_term(leader_term)?;
         if !is_supported_record_version(record.record_version) {
             return Err(LogError::Wire(WireError::UnsupportedVersion(
@@ -1343,6 +1370,14 @@ impl ShardLog {
                 expected: self.shard_id,
                 got: record.job_id.shard,
             });
+        }
+        if let Some(blob) = result {
+            if blob.is_zero() {
+                return Err(LogError::Wire(WireError::InvalidField(
+                    "exit.result must be non-zero",
+                )));
+            }
+            blob.tag.algorithm()?;
         }
 
         let entry = self
@@ -1372,7 +1407,7 @@ impl ShardLog {
                     exit_count: entry.exit_count,
                 });
             }
-            return self.commit_exit(record);
+            return self.commit_exit(record, result);
         }
 
         let Some(cur) = entry.current_placement else {
@@ -1401,7 +1436,7 @@ impl ShardLog {
         {
             return Ok(ExitOutcome::NonTerminalMoved { record });
         }
-        self.commit_exit(record)
+        self.commit_exit(record, result)
     }
 
     /// Read-only validation of an `ExitReason::Moved` exit under v1 (non-terminal) semantics.
@@ -1469,7 +1504,11 @@ impl ShardLog {
         Ok(ExitOutcome::NonTerminalMoved { record })
     }
 
-    fn commit_exit(&mut self, record: ExitRecord) -> Result<ExitOutcome, LogError> {
+    fn commit_exit(
+        &mut self,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> Result<ExitOutcome, LogError> {
         let next_index = self
             .log_index
             .checked_add(1)
@@ -1478,11 +1517,11 @@ impl ShardLog {
         if let Some(wal) = &mut self.wal {
             wal.append(&WalRecord {
                 log_index: next_index,
-                payload: WalPayload::Exit(record),
+                payload: WalPayload::Exit { record, result },
             })?;
         }
 
-        self.apply_exit_committed(next_index, record);
+        self.apply_exit_committed(next_index, record, result);
         Ok(ExitOutcome::Recorded {
             record,
             exit_count: 1,
@@ -1683,7 +1722,7 @@ impl ShardLog {
             }
             let state = JobState::from_u8(cur.get_u8()?)?;
             let flags = cur.get_u8()?;
-            if flags & !0x0F != 0 {
+            if flags & !0x1F != 0 {
                 return Err(LogError::Corruption(
                     "unknown job flags bits in snapshot".into(),
                 ));
@@ -1765,6 +1804,18 @@ impl ShardLog {
             } else {
                 None
             };
+            let result = if flags & 0x10 != 0 {
+                let id = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
+                if id.is_zero() || id.tag.algorithm().is_err() {
+                    return Err(LogError::Corruption(format!(
+                        "invalid result blob in snapshot for job {:?}",
+                        job_id
+                    )));
+                }
+                Some(id)
+            } else {
+                None
+            };
 
             match state {
                 JobState::Pending => {
@@ -1772,16 +1823,23 @@ impl ShardLog {
                         || open_move_intent.is_some()
                         || last_exit.is_some()
                         || exit_count != 0
+                        || result.is_some()
                     {
                         return Err(LogError::Corruption(
-                            "pending job in snapshot has placement, move intent, or exit".into(),
+                            "pending job in snapshot has placement, move intent, exit, or result"
+                                .into(),
                         ));
                     }
                 }
                 JobState::Placed | JobState::Running => {
-                    if current_placement.is_none() || last_exit.is_some() || exit_count != 0 {
+                    if current_placement.is_none()
+                        || last_exit.is_some()
+                        || exit_count != 0
+                        || result.is_some()
+                    {
                         return Err(LogError::Corruption(
-                            "placed/running job in snapshot missing placement or has exit".into(),
+                            "placed/running job in snapshot missing placement or has exit or result"
+                                .into(),
                         ));
                     }
                 }
@@ -1821,6 +1879,7 @@ impl ShardLog {
                     created_log_index,
                     updated_log_index,
                     last_snapshot,
+                    result,
                 },
             );
         }
@@ -1913,6 +1972,7 @@ impl ShardLog {
                         created_log_index: log_index,
                         updated_log_index: log_index,
                         last_snapshot: None,
+                        result: None,
                     },
                 );
             }
@@ -1932,6 +1992,7 @@ impl ShardLog {
                 existing.current_placement = None;
                 existing.open_move_intent = None;
                 existing.last_exit = None;
+                existing.result = None;
                 existing.exit_count = 0;
                 existing.incarnation = existing.incarnation.saturating_add(1);
                 existing.updated_log_index = log_index;
@@ -1984,7 +2045,7 @@ impl ShardLog {
         entry.next_epoch
     }
 
-    fn apply_exit_committed(&mut self, log_index: u64, record: ExitRecord) {
+    fn apply_exit_committed(&mut self, log_index: u64, record: ExitRecord, result: Option<BlobId>) {
         self.log_index = log_index;
         self.placements.remove(&record.job_id.sequence);
         let entry = self
@@ -2001,6 +2062,7 @@ impl ShardLog {
             entry.total_exits = entry.total_exits.saturating_add(1);
         }
         entry.last_exit = Some(record);
+        entry.result = result;
         entry.exit_count = 1;
         entry.updated_log_index = log_index;
     }
@@ -2163,7 +2225,14 @@ impl ShardLog {
                 }
                 self.apply_placement_committed(idx, p);
             }
-            WalPayload::Exit(e) => {
+            WalPayload::Exit { record: e, result } => {
+                if let Some(blob) = result
+                    && (blob.is_zero() || blob.tag.algorithm().is_err())
+                {
+                    return Err(LogError::Corruption(format!(
+                        "WAL exit has invalid result blob at index {idx}"
+                    )));
+                }
                 if e.job_id.shard != self.shard_id {
                     return Err(LogError::Corruption(format!(
                         "WAL exit for wrong shard {:?} (expected {}) at index {idx}",
@@ -2189,7 +2258,7 @@ impl ShardLog {
                             e.job_id
                         )));
                     }
-                    self.apply_exit_committed(idx, e);
+                    self.apply_exit_committed(idx, e, result);
                     return Ok(());
                 }
                 if e.reason == ExitReason::Moved && entry.open_move_intent.is_some() {
@@ -2210,7 +2279,7 @@ impl ShardLog {
                         e.job_id
                     )));
                 }
-                self.apply_exit_committed(idx, e);
+                self.apply_exit_committed(idx, e, result);
             }
             WalPayload::TermAdvance(term) => {
                 if term <= self.leader_term {
@@ -2318,6 +2387,9 @@ impl ShardLog {
             if entry.last_snapshot.is_some() {
                 flags |= 0x08;
             }
+            if entry.result.is_some() {
+                flags |= 0x10;
+            }
             out.push(flags);
             out.extend_from_slice(&entry.next_epoch.0.to_le_bytes());
             out.extend_from_slice(&entry.exit_count.to_le_bytes());
@@ -2337,6 +2409,9 @@ impl ShardLog {
             }
             if let Some(snap) = &entry.last_snapshot {
                 out.extend_from_slice(snap);
+            }
+            if let Some(result) = &entry.result {
+                out.extend_from_slice(&result.to_bytes());
             }
         }
 

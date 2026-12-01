@@ -3173,6 +3173,7 @@ fn admit_fresh_item(
     let initial_exposure_bytes = u64::from(item.limits.memory_mib).saturating_mul(1024 * 1024);
     let is_manifest = matches!(item.source, SpawnSource::Manifest { .. });
     let bare = matches!(item.source, SpawnSource::Bare { .. });
+    let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
     let bare_bin = if bare && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
@@ -3197,6 +3198,7 @@ fn admit_fresh_item(
         Some(reason)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (bare && bare_bin.is_none())
+        || is_image_build
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -4789,7 +4791,11 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            let msg = WorkerMessage::ExitReport(ExitReport { lease_term, record });
+            let msg = WorkerMessage::ExitReport(ExitReport {
+                lease_term,
+                record,
+                result: BlobId::ZERO,
+            });
             if cp_writer.send(&msg, corr).is_err() {
                 return;
             }

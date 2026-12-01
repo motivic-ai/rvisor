@@ -20,7 +20,7 @@ use rvisor_worker_switch::{
     MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
     Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
     UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary, UpstreamResolver,
-    derive_subkey,
+    decode_and_compile, derive_subkey,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -254,6 +254,19 @@ impl WorkerNet {
         }
     }
 
+    fn select_egress_policy(&self, net_policy: Option<&[u8]>) -> Result<EgressPolicy, String> {
+        let Some(bytes) = net_policy else {
+            return Ok(self.sandbox_egress_policy());
+        };
+        let compiled =
+            decode_and_compile(bytes).map_err(|e| format!("invalid network policy: {e}"))?;
+        match self.egress_uplink {
+            EgressUplinkMode::None => Ok(EgressPolicy::deny_all()),
+            // Never widen a job's declared policy with worker-level allow rules.
+            EgressUplinkMode::Host => Ok(compiled),
+        }
+    }
+
     fn sandbox_dedicated_ingress_ips(&self) -> Vec<DedicatedIngressIp> {
         match self.egress_uplink {
             EgressUplinkMode::None => Vec::new(),
@@ -266,6 +279,7 @@ impl WorkerNet {
 
     /// Register `job_id` and send its NIC to the warden (process `warden_pid`) listening on
     /// `nic_socket`. Must run before the start message, which is when the warden takes the NIC.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         job_id: JobId,
@@ -274,7 +288,9 @@ impl WorkerNet {
         lease_deadline: Instant,
         nic_socket: &Path,
         warden_pid: u32,
+        net_policy: Option<&[u8]>,
     ) -> Result<(), String> {
+        let egress_policy = self.select_egress_policy(net_policy)?;
         let block = self.take_block()?;
         let tenant_id = self.tenant_of(tenant_id);
         let registered = (|| {
@@ -302,7 +318,7 @@ impl WorkerNet {
                     lease_deadline_ms: self.clock.ms_at(lease_deadline),
                     egress_blocks: block.into_iter().collect(),
                     dedicated_ingress_ips: self.sandbox_dedicated_ingress_ips(),
-                    egress_policy: self.sandbox_egress_policy(),
+                    egress_policy,
                     rate_limits: RateLimits::UNLIMITED,
                     nic: Arc::clone(&port) as Arc<dyn NicPort>,
                     imported_state: None,
@@ -597,10 +613,14 @@ impl UpstreamResolver for NoUpstream {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::net::UdpSocket;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
-    use rvisor_worker_switch::WardenShmNicHandle;
+    use rvisor_worker_switch::{
+        CidrProto, CidrRule, NetPolicySpec, NicFrame, PortRange, RuleAction, WardenShmNicHandle,
+        build_ipv4_udp_packet,
+    };
 
     use super::*;
 
@@ -623,6 +643,17 @@ mod tests {
         TempDir(dir)
     }
 
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        pred()
+    }
+
     #[test]
     fn the_nic_goes_only_to_the_warden_pid_the_worker_started() {
         let tmp = temp_dir("peer");
@@ -640,6 +671,7 @@ mod tests {
                 lease,
                 &path,
                 me + 1,
+                None,
             )
             .unwrap_err();
         assert!(err.contains("not by the warden"), "{err}");
@@ -653,8 +685,16 @@ mod tests {
             "no NIC to an impostor"
         );
 
-        net.attach(JobId::new(1, 2), None, PlacementEpoch(1), lease, &path, me)
-            .unwrap();
+        net.attach(
+            JobId::new(1, 2),
+            None,
+            PlacementEpoch(1),
+            lease,
+            &path,
+            me,
+            None,
+        )
+        .unwrap();
         let (warden, _) = listener.accept().unwrap();
         WardenShmNicHandle::attach_from_peer_default(&warden).expect("NIC for the warden");
         net.detach(JobId::new(1, 2));
@@ -700,6 +740,7 @@ mod tests {
                 lease,
                 &path,
                 std::process::id(),
+                None,
             )
             .unwrap_err();
         let took = start.elapsed();
@@ -737,5 +778,216 @@ mod tests {
         drop(net);
         assert!(Arc::strong_count(&uplink) == 1);
         drop(uplink);
+    }
+
+    #[test]
+    fn attach_without_policy_keeps_worker_default() {
+        let tmp = temp_dir("policy-none");
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+
+        for (i, cfg) in [
+            NetConfig::default(),
+            NetConfig {
+                egress_uplink: EgressUplinkMode::Host,
+                egress_uplink_allow: vec!["127.0.0.1/32".parse().unwrap()],
+                ..NetConfig::default()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let net = WorkerNet::start(&cfg, 1, 0, [11; 32]).unwrap();
+            let expected = net.sandbox_egress_policy();
+            assert_eq!(net.select_egress_policy(None).unwrap(), expected);
+
+            let path = tmp.0.join(format!("w-{i}.nic"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let job = JobId::new(1, 10 + i as u64);
+            net.attach(job, None, PlacementEpoch(1), lease, &path, me, None)
+                .unwrap();
+            let (warden, _) = listener.accept().unwrap();
+            let _handle = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
+
+            let state = net.switch().export_sandbox_state(job).unwrap();
+            assert_eq!(state.policy_digest, expected.digest());
+            net.detach(job);
+            net.stop();
+        }
+    }
+
+    #[test]
+    fn attach_with_policy_under_host_uplink_enforces_job_policy_without_widening() {
+        let tmp = temp_dir("policy-host");
+        let cfg = NetConfig {
+            egress_uplink: EgressUplinkMode::Host,
+            egress_uplink_allow: vec!["127.0.0.1/32".parse().unwrap()],
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [12; 32]).unwrap();
+
+        let udp_sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_sink
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let allowed_port = udp_sink.local_addr().unwrap().port();
+        let denied_port = if allowed_port == u16::MAX {
+            allowed_port - 1
+        } else {
+            allowed_port + 1
+        };
+
+        let spec = NetPolicySpec {
+            default_action: RuleAction::Deny,
+            allow_http_host_on_port_80: false,
+            cidr_rules: vec![
+                CidrRule::allow(IpCidr::v4(Ipv4Addr::LOCALHOST, 32))
+                    .with_proto(CidrProto::Udp)
+                    .with_ports(PortRange {
+                        lo: allowed_port,
+                        hi: allowed_port,
+                    }),
+            ],
+            domain_rules: Vec::new(),
+        };
+        let bytes = spec.encode().unwrap();
+        let expected = spec.compile();
+        assert_eq!(net.select_egress_policy(Some(&bytes)).unwrap(), expected);
+        assert_ne!(expected.digest(), net.sandbox_egress_policy().digest());
+
+        let path = tmp.0.join("w.nic");
+        let listener = UnixListener::bind(&path).unwrap();
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+        let job = JobId::new(1, 20);
+        net.attach(job, None, PlacementEpoch(1), lease, &path, me, Some(&bytes))
+            .unwrap();
+        let (warden, _) = listener.accept().unwrap();
+        let mut nic = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
+
+        let state = net.switch().export_sandbox_state(job).unwrap();
+        assert_eq!(state.policy_digest, expected.digest());
+
+        // 127.0.0.1 is in `egress_uplink_allow`, so it passes protected-range checks,
+        // yet a port outside the job's spec must still be dropped by the job's policy.
+        let denied_pkt = build_ipv4_udp_packet(
+            SANDBOX_LOCAL_IPV4,
+            Ipv4Addr::LOCALHOST,
+            40_000,
+            denied_port,
+            b"no",
+        );
+        nic.tx_send(&NicFrame::new_ip(denied_pkt)).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                net.switch().stats().egress_policy_drops == 1
+            }),
+            "denied UDP packet was not dropped by job policy: {:?}",
+            net.switch().stats()
+        );
+
+        let allowed_pkt = build_ipv4_udp_packet(
+            SANDBOX_LOCAL_IPV4,
+            Ipv4Addr::LOCALHOST,
+            40_001,
+            allowed_port,
+            b"ok",
+        );
+        nic.tx_send(&NicFrame::new_ip(allowed_pkt)).unwrap();
+        let mut buf = [0u8; 32];
+        let n = udp_sink
+            .recv(&mut buf)
+            .expect("allowed UDP packet reaches loopback listener");
+        assert_eq!(&buf[..n], b"ok");
+        assert_eq!(net.switch().stats().egress_policy_drops, 1);
+
+        net.detach(job);
+        net.stop();
+    }
+
+    #[test]
+    fn attach_with_policy_under_no_uplink_installs_deny_all() {
+        let tmp = temp_dir("policy-no-uplink");
+        let net = WorkerNet::start(&NetConfig::default(), 1, 0, [13; 32]).unwrap();
+
+        let spec = NetPolicySpec {
+            default_action: RuleAction::Allow,
+            allow_http_host_on_port_80: false,
+            cidr_rules: Vec::new(),
+            domain_rules: Vec::new(),
+        };
+        let bytes = spec.encode().unwrap();
+        assert_eq!(
+            net.select_egress_policy(Some(&bytes)).unwrap(),
+            EgressPolicy::deny_all()
+        );
+
+        let path = tmp.0.join("w.nic");
+        let listener = UnixListener::bind(&path).unwrap();
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+        let job = JobId::new(1, 30);
+        net.attach(job, None, PlacementEpoch(1), lease, &path, me, Some(&bytes))
+            .unwrap();
+        let (warden, _) = listener.accept().unwrap();
+        let _handle = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
+
+        let state = net.switch().export_sandbox_state(job).unwrap();
+        assert_eq!(state.policy_digest, EgressPolicy::deny_all().digest());
+        assert_ne!(state.policy_digest, spec.compile().digest());
+
+        net.detach(job);
+        net.stop();
+    }
+
+    #[test]
+    fn attach_with_invalid_policy_fails_without_taking_block_or_touching_socket() {
+        let tmp = temp_dir("policy-invalid");
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+
+        for (i, mode) in [EgressUplinkMode::None, EgressUplinkMode::Host]
+            .into_iter()
+            .enumerate()
+        {
+            let cfg = NetConfig {
+                egress_uplink: mode,
+                egress_blocks: vec![(Ipv4Addr::new(198, 51, 100, 1), 10_000, 64)],
+                ..NetConfig::default()
+            };
+            let net = WorkerNet::start(&cfg, 1, 0, [14; 32]).unwrap();
+            assert_eq!(net.attached_sandbox_count(), 0);
+            assert_eq!(net.free_egress_block_count(), 1);
+
+            let path = tmp.0.join(format!("w-{i}.nic"));
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let err = net
+                .attach(
+                    JobId::new(1, 40 + i as u64),
+                    None,
+                    PlacementEpoch(1),
+                    lease,
+                    &path,
+                    me,
+                    Some(b"not-a-policy"),
+                )
+                .unwrap_err();
+            assert!(
+                err.starts_with("invalid network policy: "),
+                "unexpected error: {err}"
+            );
+            assert_eq!(net.attached_sandbox_count(), 0);
+            assert_eq!(net.switch().registered_sandbox_count(), 0);
+            assert_eq!(net.free_egress_block_count(), 1);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "invalid policy must fail before connecting to warden socket"
+            );
+
+            net.stop();
+        }
     }
 }

@@ -87,6 +87,9 @@ pub const DEFAULT_ATTACH_TICKET_TTL_MS: u64 = 60_000;
 /// layout. `tenant_id` and the console messages joined version 3 before any release; a build
 /// from between #327 and them does not interoperate at version 3 with a build that has them.
 ///
+/// [`SpawnSource::ImageBuild`] (source tag 3) and [`ExitReport::result`] are part of the current
+/// layout with no version of their own; worker and control plane are updated together.
+///
 /// The rule for anything new: it is a new version, encoded and decoded only in a frame of that
 /// version or above. On a session (worker to control plane, worker to warden) its sender uses it
 /// only once both ends negotiated that version. A one-request connection that negotiates nothing

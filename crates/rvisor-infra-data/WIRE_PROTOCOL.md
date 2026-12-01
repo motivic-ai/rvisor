@@ -248,6 +248,7 @@ Replication within a region runs on `rvisor_infra_log::raft` over its own `RVRF`
 - Lock fencing tokens are part of the replicated state, so a grant after a leader change is fenced strictly above every grant before it. A lease that was live at failover stays held until it expires.
 - Known gap:
   - **CRDT sync deltas.** `SyncDictDelta` and `SyncCounterDelta` are proposed to Raft only for `durable_default` objects. For any other object a merged delta stays on the leader and is lost at failover. Both are max-merge CRDTs, so the next sync from the remote region repairs the loss.
+  - **Ring reader cursors.** `RingFetch` and `RingSeek` are treated as reads (`is_replicated_read_opcode`), not Raft proposals, so server-stored reader cursors (`from_seq = u64::MAX`) live in the leader's memory and are not replicated. After a leader change, a reader relying on the stored cursor restarts from the earliest retained entry (`earliest_seq`). A reader needing a stable position across failover passes an explicit `from_seq`.
 
 ## 7. `RVRP` v2 mapping (`src/rpc.rs`, not served by the binary yet)
 

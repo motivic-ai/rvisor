@@ -208,6 +208,9 @@ pub enum SpawnSource {
     /// is a data blob holding the executable, started directly by the worker with no warden.
     /// On the wire from [`SPAWN_BARE_PROTOCOL_VERSION`]; an older frame cannot carry it.
     Bare { spec: BlobId },
+    /// Run a [`crate::JobKind::ImageBuild`] job: the spec index blob is an `ImageBuildSpec`
+    /// (`RVBS`), executed by the worker's build runner with no sandbox.
+    ImageBuild { spec: BlobId },
 }
 
 /// Resource limits for a spawned job.
@@ -386,6 +389,9 @@ pub struct DrainResponse {
 pub struct ExitReport {
     pub lease_term: LeaseTerm,
     pub record: ExitRecord,
+    /// The job's result blob, [`BlobId::ZERO`] when the job has none; for an image build it is
+    /// the build result index, whose references are the final image and then the build index.
+    pub result: BlobId,
 }
 
 /// Per-shard placement watermark included in [`TelemetryBatch`] so a scheduler
@@ -819,6 +825,10 @@ impl WorkerMessage {
                             payload.push(2);
                             payload.extend_from_slice(&spec.to_bytes());
                         }
+                        SpawnSource::ImageBuild { spec } => {
+                            payload.push(3);
+                            payload.extend_from_slice(&spec.to_bytes());
+                        }
                     }
                     payload.push(item.mode as u8);
                     put_u32(&mut payload, item.limits.cpu_millis);
@@ -906,6 +916,7 @@ impl WorkerMessage {
             Self::ExitReport(m) => {
                 put_u64(&mut payload, m.lease_term.0);
                 payload.extend_from_slice(&m.record.encode()?);
+                payload.extend_from_slice(&m.result.to_bytes());
                 Self::MSG_EXIT_REPORT
             }
             Self::ExitAck {
@@ -1231,6 +1242,10 @@ impl WorkerMessage {
                             let spec = BlobId::from_bytes(cur.get_array::<33>()?);
                             SpawnSource::Bare { spec }
                         }
+                        3 => {
+                            let spec = BlobId::from_bytes(cur.get_array::<33>()?);
+                            SpawnSource::ImageBuild { spec }
+                        }
                         v => {
                             return Err(WireError::InvalidDiscriminant {
                                 field: "spawn_item.source",
@@ -1413,7 +1428,12 @@ impl WorkerMessage {
                 let lease_term = LeaseTerm(cur.get_u64()?);
                 let rec_bytes = cur.get_array::<{ ExitRecord::WIRE_LEN }>()?;
                 let record = ExitRecord::decode(&rec_bytes)?;
-                Self::ExitReport(ExitReport { lease_term, record })
+                let result = BlobId::from_bytes(cur.get_array::<{ BlobId::WIRE_LEN }>()?);
+                Self::ExitReport(ExitReport {
+                    lease_term,
+                    record,
+                    result,
+                })
             }
             Self::MSG_EXIT_ACK => Self::ExitAck {
                 job_id: JobId::from_le_bytes(cur.get_array::<10>()?),

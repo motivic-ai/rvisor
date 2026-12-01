@@ -3061,3 +3061,153 @@ All eight guests in each cohort remained live through the last marker. Each proc
 | rvisor | 6.84 (6.09–27.48) | 118.53 (105.70–127.50) |
 | firecracker-128 | 707.16 (677.70–718.73) | 1.43 (1.41–1.44) |
 | firecracker-512 | 720.33 (711.64–731.44) | 1.39 (1.38–1.39) |
+
+## Three-column GPU scoreboard on a native NVIDIA host (`cargo xtask bench gpu`, gpu roadmap Steps 10 and 16)
+
+The first run of the committed GPU scoreboard with all three columns measured: the same guest files under
+`runsc --nvproxy` and under `rvisor-warden` with its per-sandbox `rvisor-warden-gpuio` broker, beside the host binaries
+run natively. The benchmark assembles the guest image itself (the workloads, their library closure, the NVIDIA
+userspace matching the loaded module) and starts `runsc` through `sudo -n`.
+
+- **Command (3 back-to-back invocations):** `cargo xtask bench gpu --require-gpu --iters 5` (default `--warmup 1`; the
+  three columns alternate within each iteration)
+- **Commit:** `d0fc0a839f2e61eaaf17f497e167200de9e33925` (branch `gpu/bench-gpu-self-image`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo xtask bench` (`--release` profile); CUDA
+  toolkit 13.4 (`nvcc` 13.4.92) for the two CUDA programs; `runsc release-20261123.2`, `--platform=systrap`;
+  `rvisor-warden --platform=systrap`
+- **Machine:** a shared x86-64 cloud virtual machine: 32 vCPUs (AMD EPYC 7R13), 248 GiB RAM, one NVIDIA L40S
+  (46,068 MiB), Ubuntu 24.04.5, Linux 7.0.0, NVIDIA open kernel module and userspace 615.71.09, no `/dev/kvm`. Other
+  builds ran on the host during the runs (1-minute load average 10.6 before, 7.1 after). Not bare metal: same-run
+  differences and spreads are the result.
+- **What each column times** (the report prints it): native, spawn to exit of the host binary. `runsc`: `sudo -n`,
+  `timeout`, then `runsc run` to exit; `runsc delete` is outside. `rvisor-warden`: the broker's spawn and socket
+  readiness, then the warden from start to exit; the broker's teardown is outside. The image is assembled and imported
+  once, outside every interval. Both guests get an empty environment.
+- **The `sudo -n -- timeout -k 5 120 true` wrapper alone**, measured interleaved in the same run: median 26.00 to
+  26.03 ms across the invocations (22.84–28.14 ms over all runs). It is inside the `runsc` column and is not
+  subtracted from anything below.
+
+### Spread across the 3 invocations (wall ms, median `min .. max` across invocations; 5 measured runs per cell per invocation)
+
+| workload | native Linux | `runsc --nvproxy` (wrapper included) | `rvisor-warden` (broker start included) | correct |
+|---|---:|---:|---:|---|
+| `nvidia-smi` | `24.93 .. 26.00` | `94.49 .. 100.80` | `70.96 .. 76.54` | 15/15 in every column; guest UUID isolation `ok` |
+| `cuda_plain` | `326.07 .. 346.22` | `426.19 .. 458.11` | `491.40 .. 524.15` | 15/15 in every column |
+| `cuda_uvm` | `321.88 .. 334.73` | `457.72 .. 466.44` | `505.33 .. 524.57` | 15/15 in every column |
+
+### What Is Decided vs Open
+
+- **Decided: the rvisor sandbox path runs unmodified `nvidia-smi`, plain CUDA and unified-memory CUDA correctly on a
+  native R615 host.** All 135 measured runs pass, and `nvidia-smi` inside `rvisor-warden` reports the guest UUID, not
+  the host's. This is the hardware half of gpu roadmap Step 10 on this host for its three default workloads.
+- **`nvidia-smi`: nothing is decided between `rvisor-warden` and `runsc`.** The `rvisor-warden` interval is 22.1 to
+  28.7 ms shorter between medians of the same invocation, and the `runsc` interval carries a wrapper measured at 26 ms.
+  The difference is the size of the wrapper. Against native, `rvisor-warden` costs 45 to 52 ms for a 25 ms program.
+- **The two CUDA programs: `rvisor-warden`'s median is above `runsc`'s in every invocation; the size is not decided.**
+  Between medians of the same invocation the difference is 33 to 83 ms (`cuda_plain`) and 47 to 67 ms (`cuda_uvm`),
+  with the wrapper counted against `runsc`. Across invocations the two columns' medians do not overlap (`cuda_plain`:
+  `runsc` at most 458.11, `rvisor-warden` at least 491.40; `cuda_uvm`: 466.44 and 505.33). The per-run ranges within
+  an invocation overlap in two of three invocations for each program, and each cell is 5 runs on a shared host, so
+  this points at work to do and fixes no number. Against native, `rvisor-warden` costs 159 to 178 ms (`cuda_plain`)
+  and 171 to 200 ms (`cuda_uvm`).
+- **Open: where that time goes.** This scoreboard reports one wall time per run. It does not split broker start,
+  warden start, image mount and device calls. The interposed split in `crates/rvisor-warden-gpu/BENCHMARKS.md`
+  measures the proxy and ring without the rvisor kernel and is not a breakdown of this column. Nothing is decided here
+  about per-call cost or the ring's spin budget.
+- **Open: `runsc` without a `sudo` wrapper.** Timing from inside the privileged boundary, or a run as root, would
+  remove the wrapper from the comparison instead of reporting it beside it.
+
+### Not Measured Here
+
+- `torch_work` (no CUDA-enabled PyTorch on this host), `--cold`, and `runsc` or rvisor on KVM (no `/dev/kvm`).
+- `cargo xtask bench gpu-snapshot`: its native mode expects probe programs that are not committed and does not drive
+  a snapshot, so no live snapshot, clone or handover number exists.
+- Bare metal, arm64, a second GPU, MIG.
+- After the three invocations nothing was left behind: no benchmark directory under the temp dir, no mount under it,
+  no benchmark, warden or workload process (checked by listing).
+
+<details>
+<summary>Raw output from the 3 back-to-back invocations, verbatim except that the checkout's absolute path is replaced by `<checkout>` (commit d0fc0a83, click to expand)</summary>
+
+```text
+######## invocation 1 2026-12-01T12:53:59Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+   Compiling rvisor-kernel-platform v0.1.0 (<checkout>/crates/rvisor-kernel-platform)
+   Compiling rvisor-blob v0.1.0 (<checkout>/crates/rvisor-blob)
+   Compiling rvisor-kernel-net v0.1.0 (<checkout>/crates/rvisor-kernel-net)
+   Compiling rvisor-warden-guestfs v0.1.0 (<checkout>/crates/rvisor-warden-guestfs)
+   Compiling rvisor-warden-gpu v0.1.0 (<checkout>/crates/rvisor-warden-gpu)
+   Compiling rvisor-warden-data v0.1.0 (<checkout>/crates/rvisor-warden-data)
+   Compiling rvisor-image v0.1.0 (<checkout>/crates/rvisor-image)
+   Compiling rvisor-worker-pager v0.1.0 (<checkout>/crates/rvisor-worker-pager)
+   Compiling rvisor-warden-snapshot v0.1.0 (<checkout>/crates/rvisor-warden-snapshot)
+   Compiling rvisor-kernel-sys v0.1.0 (<checkout>/crates/rvisor-kernel-sys)
+   Compiling rvisor-worker-switch v0.1.0 (<checkout>/crates/rvisor-worker-switch)
+   Compiling rvisor-warden v0.1.0 (<checkout>/crates/rvisor-warden)
+    Finished `release` profile [optimized] target(s) in 18.27s
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.02 ms [22.84–27.15] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 25.93 ms [24.86–26.02]; 5/5 PASS | 94.49 ms [90.09–97.68]; 5/5 PASS | 70.96 ms [69.94–72.16]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 346.22 ms [324.94–347.59]; 5/5 PASS | 440.81 ms [413.79–481.45]; 5/5 PASS | 524.15 ms [474.10–542.49]; 5/5 PASS |
+| `cuda_uvm` | 334.73 ms [302.63–360.49]; 5/5 PASS | 458.66 ms [395.75–478.72]; 5/5 PASS | 505.33 ms [459.43–538.08]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 2 2026-12-01T12:54:38Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.03 ms [24.93–27.06] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 24.93 ms [23.93–26.06]; 5/5 PASS | 98.63 ms [93.07–99.60]; 5/5 PASS | 76.54 ms [72.03–78.72]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 332.78 ms [289.20–355.04]; 5/5 PASS | 458.11 ms [399.26–495.14]; 5/5 PASS | 491.40 ms [470.85–585.18]; 5/5 PASS |
+| `cuda_uvm` | 324.17 ms [290.91–367.19]; 5/5 PASS | 457.72 ms [397.37–479.25]; 5/5 PASS | 524.57 ms [494.47–532.85]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+######## invocation 3 2026-12-01T12:54:58Z
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask bench gpu --require-gpu --iters 5`
+    Finished `release` profile [optimized] target(s) in 0.06s
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/rvisor-bench gpu --require-gpu --iters 5`
+=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===
+host: linux/x86_64 (kernel 7.0.0-1017-aws) | binary_version: v1 | nvidia driver: 615.71.09 | iters=5 warmup=1
+runsc: runsc version release-20261123.2 (--platform=systrap) | rvisor-warden: --platform=systrap
+guest image: assembled by benchmark (28 files, 14 driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)
+guest env: empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1
+timed intervals: native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)
+runsc wrapper (sudo -n -- timeout -k 5 120 true): 26.00 ms [24.99–28.14] (not subtracted)
+
+| Workload | Native Linux | runsc --nvproxy (systrap) | rvisor-warden (systrap) |
+|---|---|---|---|
+| `nvidia-smi` | 26.00 ms [24.92–26.02]; 5/5 PASS | 100.80 ms [97.20–102.92]; 5/5 PASS | 72.14 ms [72.09–74.32]; iso=ok; 5/5 PASS |
+| `cuda_plain` | 326.07 ms [307.74–353.07]; 5/5 PASS | 426.19 ms [416.41–457.63]; 5/5 PASS | 498.08 ms [465.81–552.69]; 5/5 PASS |
+| `cuda_uvm` | 321.88 ms [285.25–344.39]; 5/5 PASS | 466.44 ms [436.46–491.20]; 5/5 PASS | 518.29 ms [491.06–578.18]; 5/5 PASS |
+
+all_measured_passed: true
+exit=0
+```
+
+</details>
