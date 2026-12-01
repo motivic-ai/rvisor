@@ -20,7 +20,9 @@ Vivid is a second job runtime beside the warden. A warden is a userspace Linux k
 | Linux direct kernel boot first. Windows and UEFI stay in scope, as a later proposal. | Owner, #1381 |
 | Each ISA owns the order of VM, vCPU and interrupt-controller creation, and of save and restore. | Platform leads, #7 |
 | The `JobRuntime::Vivid` byte is proposed only after a standalone boot to guest exec is on `main`. | #1362 |
-| The agent channel is a second virtio console device; the agent is devex's. | #1365 |
+| The agent channel is a second virtio console device; the agent is devex's and can run as PID 1. | #1365, #1388 |
+| The guest kernel and root filesystem are built by `cargo xtask fixtures --vivid`; platform-x86 writes it, devex reviews the `xtask` part. | Devex, #1388 |
+| The VM and vCPU configuration is plain data kept beside the saved state; `restore` checks the machine against it. | Platform leads, #7 |
 
 ## 3. Layers
 
@@ -37,8 +39,17 @@ The platform crate offers only safe public functions. `rvisor-vivid` never sees 
 ### 3.1 The interface (#7)
 
 ```rust
+pub struct Machine<A: MachineArch + ?Sized> {
+    pub vm: Vm,
+    pub vcpus: Vec<VcpuFd>,
+    pub irqchip: A::IrqChip,
+    pub config: (A::VmConfig, Vec<A::VcpuConfig>),
+}
+
 pub trait MachineArch {
-    type VmConfig; type VcpuConfig; type IrqChip; type BootState;
+    type VmConfig: Clone + PartialEq;
+    type VcpuConfig: Clone + PartialEq;
+    type IrqChip; type BootState;
     fn build(kvm: &Kvm, vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig]) -> Result<Machine<Self>, PlatformError>;
     fn set_boot_state(vcpu: &VcpuFd, boot: &Self::BootState) -> Result<(), PlatformError>;
     fn irq_line(chip: &Self::IrqChip, device_index: u32) -> Option<u32>;
@@ -49,6 +60,10 @@ pub trait MachineArch {
 ```
 
 Why `build` is one function: x86-64 KVM refuses `KVM_CREATE_IRQCHIP` once a vCPU exists, and arm64 KVM refuses a vCPU once the vGIC is initialised. Both were observed on 2026-12-01 and are recorded on #7. Save and restore have the same shape of problem (the x86-64 clock against the TSC registers, the arm64 vGIC CPU registers against the vCPU register list), so they are one blob per ISA as well.
+
+`restore` cannot build the machine it restores into: the IPA size and vGIC addresses on arm64, and the CPUID on x86-64, have to be given at `build`, before the blob is read. So the two configuration types are plain data with a versioned byte encoding per ISA. The monitor stores them in its manifest beside the blob and builds the destination machine from them; placement compares the same data against a destination host. `save` records the configuration at the head of the blob, and `restore` refuses a machine built from a different one before it sets anything. `restore` is called once, on a freshly built machine whose vCPUs have never entered the guest; both ISAs refuse parts of it otherwise.
+
+`BootState` is per ISA because the entry conditions are: x86-64's 64-bit entry needs a page-table root, segment state and the `boot_params` address in `rsi`; arm64 needs the entry address and the device-tree address.
 
 Devices see three things from the platform, all ISA-neutral: MMIO exits, `ioeventfd` (a guest write that signals a descriptor without an exit), and `irqfd` on an interrupt line number. Port I/O exists only as an x86-64 `VmExit` variant, for the legacy serial port and reset.
 
@@ -84,7 +99,9 @@ One thread per vCPU, owned by `rvisor-vivid`, each looping on `VcpuFd::run`. One
 1. Ask the agent to quiesce and wait for its acknowledgement (#1365).
 2. Kick every vCPU out of the guest and stop the device threads at a queue boundary.
 3. `flush_to_guest_ram`, then the last pass over dirty RAM.
-4. `save` for the ISA blob; the monitor serialises its own device state (virtio feature bits, queue addresses and indices) beside it.
+4. `save` for the ISA blob; the monitor serialises the machine configuration and its own device state (virtio feature bits, queue addresses and indices) beside it.
+
+Restore is the reverse: `build` from the stored configuration, register the RAM, `restore`, then the device state, then run.
 
 Memory snapshots are specific to the runtime and pinned to the Vivid build. Restore placement needs a CPU-feature superset and, at first, the same instance type; `CpuFeatures::is_superset_of` already expresses the first half. A filesystem-only snapshot is a copy of the disk taken at step 2 and does not involve the ISA blob.
 
@@ -95,6 +112,8 @@ PCI, ACPI, firmware, Windows, vCPU hot-add, memory ballooning, huge-page backing
 ## 5. Proof and measurement
 
 The proof that gates the runtime byte: a stock Linux kernel boots under `rvisor-vivid` on an x86-64 KVM host and runs a command through the agent; a process holding a value in RAM and an open file offset survives snapshot and restore.
+
+The guest is the fixture `cargo xtask fixtures --vivid` builds (#1388): a pinned kernel with one minimal configuration per architecture, and an ext4 root filesystem written without root privileges from the pinned static busybox plus the agent, which runs as PID 1. The kernel is the 6.1 series, the one the Firecracker reference in #1353 was measured on, unless something in Vivid needs newer. The kernel build stays out of the default CI test step; tests that need the fixture skip with a printed reason when it is absent.
 
 The isolated comparison is against Firecracker on the same host, with the same kernel, root filesystem and workload, from a committed bench in the Vivid crate that takes the Firecracker binary as an argument and records its release:
 
@@ -110,10 +129,10 @@ Hosts today are cloud VMs with nested virtualisation. Numbers from them compare 
 
 ## 6. Sequence
 
-1. Split `kvm/x86_64.rs` into ISA-neutral and x86-64 files (#1393).
-2. Owned handles `Kvm`, `Vm`, `RunPage`; `KvmPlatform` moved onto them.
-3. The public interface of section 3.1 with the x86-64 implementation of `build`, exits, `irqfd` and `ioeventfd`, tested with hand-written guest code; then `flush_to_guest_ram`, `save` and `restore` with a round-trip test.
-4. `rvisor-vivid`: the machine of section 4, up to a shell on `hvc0`. The guest kernel and root filesystem build is #1388.
+1. Split `kvm/x86_64.rs` into ISA-neutral and x86-64 files (#1393, merged).
+2. Owned handles `Kvm`, `Vm`, `RunPage`; `KvmPlatform` moved onto them (#1428).
+3. The public interface of section 3.1 with the x86-64 implementation of `build`, exits, `irqfd` and `ioeventfd`, tested with hand-written guest code; then, as a second pull request, `flush_to_guest_ram`, `save`, `restore` and the configuration encoding with a round-trip test. The platform-arm64 lead reviews both.
+4. `rvisor-vivid`: the machine of section 4, up to a shell on `hvc0`. The guest kernel and root filesystem fixture (#1388) lands with it.
 5. Agent channel, block device and the boot-to-exec proof; the Firecracker bench.
 6. The `JobRuntime::Vivid` `[contract]` pull request.
 
