@@ -27,7 +27,7 @@ use rvisor_infra_svid::SvidRoleKind;
 use rvisor_infra_volume::{
     DEFAULT_SVID_RELOAD_INTERVAL_MS, ListenEndpoint, LocalWalVolumeLog, RaftVolumeLog, SystemClock,
     VolumeLog, VolumeRaftMtlsConfig, VolumeRaftStateMachine, VolumeServer, VolumeService,
-    VolumeServiceConfig, load_svid_from_pem_files,
+    VolumeServiceConfig, load_svid_from_pem_files, validate_raft_state_dir,
 };
 use rvisor_protocol::BINARY_VERSION_TAG;
 
@@ -555,8 +555,22 @@ fn start_raft(
     raft: &RaftCliArgs,
     service_cfg: &VolumeServiceConfig,
     peer_mtls: Option<RaftPeerMtlsConfig>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(StatefulRaftLog, SocketAddr), String> {
+    let wal_durability = match cli.durability {
+        DurabilityArg::Memory => WalDurability::InMemory,
+        DurabilityArg::Buffered => WalDurability::WriteOnly,
+        DurabilityArg::Fdatasync => WalDurability::Fdatasync,
+    };
+    let raft_dir = match wal_durability {
+        WalDurability::InMemory => None,
+        _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
+    };
+    if let Some(ref dir) = raft_dir {
+        validate_raft_state_dir(dir, wal_durability)
+            .map_err(|e| format!("failed to validate Raft state dir {}: {e}", dir.display()))?;
+    }
+
     let bind_addr = to_socket_addr(&raft.listen)?;
     let bound = match peer_mtls.clone() {
         Some(mtls) => BoundRaftNode::<VolumeRaftStateMachine>::bind_with_mtls(bind_addr, mtls)
@@ -578,15 +592,6 @@ fn start_raft(
     let cluster = ClusterConfig::try_voters_only(members)
         .map_err(|e| format!("invalid Raft membership: {e}"))?;
 
-    let wal_durability = match cli.durability {
-        DurabilityArg::Memory => WalDurability::InMemory,
-        DurabilityArg::Buffered => WalDurability::WriteOnly,
-        DurabilityArg::Fdatasync => WalDurability::Fdatasync,
-    };
-    let raft_dir = match wal_durability {
-        WalDurability::InMemory => None,
-        _ => cli.state_dir.as_ref().map(|d| d.join("raft")),
-    };
     let mut cfg = RaftConfig::new(raft.node_id, cluster, wal_durability, raft_dir);
     cfg.lease_reads = raft.lease_reads;
     cfg.lease_margin_ms = raft.lease_margin_ms;
@@ -596,7 +601,7 @@ fn start_raft(
 
     let node = RaftNode::spawn(
         cfg,
-        VolumeRaftStateMachine::with_config(service_cfg.clone()),
+        VolumeRaftStateMachine::with_config(service_cfg.clone()).with_stop_signal(Arc::clone(stop)),
         Some(bound),
     )
     .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
@@ -622,7 +627,11 @@ impl RaftShutdownGuard {
 
     fn shutdown_now(&mut self) {
         if let Some(rl) = self.raft_log.take() {
-            let _ = rl.graceful_shutdown(Duration::from_millis(self.shutdown_transfer_ms));
+            if rl.fatal_error().is_some() {
+                rl.shutdown();
+            } else {
+                let _ = rl.graceful_shutdown(Duration::from_millis(self.shutdown_transfer_ms));
+            }
         }
     }
 }
@@ -830,6 +839,10 @@ fn run() -> Result<(), String> {
                 .name("rvisor-vol-raft-compact".into())
                 .spawn(move || {
                     while !stop_bg.load(Ordering::Relaxed) {
+                        if rl_bg.fatal_error().is_some() {
+                            stop_bg.store(true, Ordering::SeqCst);
+                            break;
+                        }
                         let applied = rl_bg.applied_index();
                         let snap = rl_bg.snapshot_index();
                         if applied.saturating_sub(snap) >= compact_every {

@@ -15,17 +15,18 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobSlice, BlobStore, LocalDirStore, MemoryStore};
 use rvisor_infra_log::raft::{
-    BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, StateMachine,
-    WalDurability,
+    BoundRaftNode, ClusterConfig, HardState, NodeId, PersistRequest, RaftConfig, RaftNode, RaftWal,
+    ReplicatedLog, Snapshot as RaftSnapshot, StateMachine, WalDurability,
 };
 use rvisor_infra_volume::{
-    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, LocalWalVolumeLog, LockKind,
-    LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog, SessionId, SystemClock,
-    TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeConfig,
-    VolumeError, VolumeId, VolumeLog, VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope,
-    VolumeResponse, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
+    EXTENT_ALIGN, ExtentBacking, ExtentDelta, InodeId, LeaseMode, ListenEndpoint,
+    LocalWalVolumeLog, LockKind, LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog,
+    SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_RAFT_SNAPSHOT_MAGIC,
+    VOLUME_RAFT_SNAPSHOT_VERSION, VolumeConfig, VolumeError, VolumeId, VolumeLog,
+    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeServer,
+    VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
 };
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 fn job(n: u64) -> JobId {
     JobId::new(0, n)
@@ -1298,4 +1299,348 @@ fn sync_from_log_retries_and_fails_closed_on_compaction_race() {
         "sync_from_log must have retried after observing the compaction race"
     );
     assert!(standby.gc_roots(123).is_ok());
+}
+
+fn test_crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn resign_rvvr_snapshot(mut bytes: Vec<u8>) -> Vec<u8> {
+    let body_len = bytes.len() - 4;
+    let crc = test_crc32c(&bytes[..body_len]);
+    bytes[body_len..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn build_empty_v1_rvvr_snapshot(applied_index: u64, applied_term: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&VOLUME_RAFT_SNAPSHOT_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes()); // legacy v1
+    out.extend_from_slice(&applied_index.to_le_bytes());
+    out.extend_from_slice(&applied_term.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes()); // next_session_id
+    out.extend_from_slice(&0u64.to_le_bytes()); // leader_grace_until_ms
+    out.extend_from_slice(&0u64.to_le_bytes()); // root_set_epoch
+    for _ in 0..5 {
+        // volumes, active_sessions, fenced_sessions, pauses, recall_queues
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let crc = test_crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() {
+    let cluster = StatefulVolumeCluster::start("undecodable-fatal", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let svc = Arc::new(
+        VolumeService::open(
+            cluster.blob_store.clone(),
+            raft_log.clone(),
+            Arc::new(SystemClock),
+            None,
+            VolumeServiceConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Apply a valid v2 command and verify normal progress.
+    svc.create_volume(
+        700,
+        VolumeConfig {
+            tenant_id: 7,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let good_idx = node.query_state(|sm| sm.last_applied_index()).unwrap();
+    assert!(good_idx >= 1);
+
+    // 2. A decodable command that returns a deterministic error (wrong-tenant OpenSession)
+    //    must still advance last_applied_index and NOT poison the state machine.
+    let mut bad_tenant_open = Vec::new();
+    bad_tenant_open.extend_from_slice(&2u16.to_le_bytes()); // LOG_CMD_VERSION = 2
+    bad_tenant_open.push(2u8); // LogCommand::OpenSession tag
+    bad_tenant_open.extend_from_slice(&700u64.to_le_bytes()); // volume_id
+    bad_tenant_open.extend_from_slice(&8u64.to_le_bytes()); // wrong tenant_id
+    bad_tenant_open.extend_from_slice(&job(88).to_le_bytes());
+    bad_tenant_open.extend_from_slice(&1u64.to_le_bytes()); // placement_epoch
+    bad_tenant_open.extend_from_slice(&0u32.to_le_bytes()); // held_leases len = 0
+    let det_receipt = node.propose(bad_tenant_open).unwrap();
+    assert_eq!(det_receipt.response.first().copied(), Some(1));
+    let after_det_idx = node.query_state(|sm| sm.last_applied_index()).unwrap();
+    assert_eq!(
+        after_det_idx, det_receipt.index,
+        "deterministic command error on decoded record must advance last_applied_index"
+    );
+    assert!(
+        node.query_state(|sm| sm.encode_snapshot().is_ok()).unwrap(),
+        "deterministic command error must not poison snapshot encoding"
+    );
+
+    // Start a real VolumeServer backed by `svc` so we also verify serve_until halts and errors.
+    let server =
+        VolumeServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&svc)).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_handle = thread::spawn(move || server.serve_until(stop_srv));
+
+    // 3. Propose an undecodable v1 LogCommand record directly to Raft.
+    let mut v1_payload = Vec::new();
+    v1_payload.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_payload.push(1u8);
+    let bad_receipt = node.propose(v1_payload).unwrap();
+    let bad_index = bad_receipt.index;
+
+    // last_applied_index MUST NOT advance past `after_det_idx`, and snapshot encoding MUST fail.
+    let (sm_idx, snap_err, async_is_none) = node
+        .query_state(|sm| {
+            (
+                sm.last_applied_index(),
+                sm.encode_snapshot().err(),
+                sm.begin_async_snapshot().is_none(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        sm_idx, after_det_idx,
+        "undecodable committed record must NOT advance state machine last_applied_index"
+    );
+    let snap_err = snap_err.expect("poisoned state machine must refuse encode_snapshot");
+    assert!(
+        snap_err.contains(&bad_index.to_string()) && snap_err.contains('1'),
+        "fatal error should name index {bad_index} and version 1, got: {snap_err}"
+    );
+    assert!(
+        async_is_none,
+        "poisoned state machine must not spawn async snapshot"
+    );
+
+    // Subsequent committed entries must also not advance last_applied_index once poisoned.
+    let mut dummy_v2 = Vec::new();
+    dummy_v2.extend_from_slice(&2u16.to_le_bytes());
+    dummy_v2.push(4u8); // AnnouncePause
+    dummy_v2.extend_from_slice(&job(99).to_le_bytes());
+    dummy_v2.extend_from_slice(&12345u64.to_le_bytes());
+    let _ = node.propose(dummy_v2);
+    assert_eq!(
+        node.query_state(|sm| sm.last_applied_index()).unwrap(),
+        after_det_idx,
+        "subsequent entries must not apply after fatal decode error"
+    );
+
+    // VolumeService::execute must immediately reject requests with CorruptLog naming index & version.
+    let svc_err = svc
+        .execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::GetVolumeInfo { volume_id: 700 },
+        })
+        .expect_err("poisoned VolumeService must stop serving requests");
+    let svc_err_msg = svc_err.to_string();
+    assert!(
+        matches!(svc_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from poisoned service, got: {svc_err:?}"
+    );
+    assert!(
+        svc_err_msg.contains(&bad_index.to_string()) && svc_err_msg.contains('1'),
+        "service fatal error must name index {bad_index} and version 1, got: {svc_err_msg}"
+    );
+
+    // VolumeServer::serve_until must stop serving on its own and return Err(CorruptLog) naming index & version.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv_handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !srv_handle.is_finished() {
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv_handle.join();
+        panic!("VolumeServer::serve_until did not halt on fatal decode error");
+    }
+    let srv_err = srv_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect_err("VolumeServer::serve_until must exit with Err on fatal decode error");
+    let srv_err_msg = srv_err.to_string();
+    assert!(
+        matches!(srv_err, VolumeError::CorruptLog(_)),
+        "expected CorruptLog from VolumeServer, got: {srv_err:?}"
+    );
+    assert!(
+        srv_err_msg.contains(&bad_index.to_string()) && srv_err_msg.contains('1'),
+        "server fatal error must name index {bad_index} and version 1, got: {srv_err_msg}"
+    );
+
+    // 4. Truncated record and unknown command tag are also fatal on VolumeRaftStateMachine::apply.
+    for (label, bad_bytes, expected_substr) in [
+        ("truncated", vec![2u8], "truncated"),
+        ("unknown tag", vec![2u8, 0u8, 255u8], "version 2"),
+    ] {
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sm = VolumeRaftStateMachine::new().with_stop_signal(Arc::clone(&stop_flag));
+        let resp = sm.apply(7, LeaderTerm(1), &bad_bytes);
+        assert_eq!(resp.first().copied(), Some(1));
+        assert_eq!(
+            sm.last_applied_index(),
+            0,
+            "{label} record must not advance last_applied_index"
+        );
+        assert!(
+            stop_flag.load(Ordering::SeqCst),
+            "{label} record must trigger stop_signal"
+        );
+        let msg = sm
+            .fatal_error()
+            .expect("fatal_error must be set after undecodable record");
+        assert!(
+            msg.contains("index 7") && msg.contains(expected_substr),
+            "{label} fatal error must name index 7 and `{expected_substr}`, got: {msg}"
+        );
+        assert!(sm.encode_snapshot().is_err());
+        assert!(sm.begin_async_snapshot().is_none());
+    }
+}
+
+#[test]
+fn snapshot_v1_refused_and_v2_validates_session_volume_and_tenant() {
+    assert_eq!(
+        VOLUME_RAFT_SNAPSHOT_VERSION, 2,
+        "RVVR snapshot version must be 2"
+    );
+
+    // 1. Valid CRC32C v1 RVVR snapshot must be refused cleanly on restore_from_bytes,
+    //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
+    let v1_snap = build_empty_v1_rvvr_snapshot(5, 1);
+    let mut sm = VolumeRaftStateMachine::new();
+    let err = sm
+        .restore_from_bytes(&v1_snap)
+        .expect_err("v1 RVVR snapshot must be refused");
+    assert!(
+        matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(1))),
+        "expected UnsupportedVersion(1) for v1 RVVR snapshot, got: {err:?}"
+    );
+    let sm_err = StateMachine::restore_snapshot(&mut sm, &v1_snap)
+        .expect_err("InstallSnapshot restore_snapshot must refuse v1 RVVR snapshot");
+    assert!(
+        sm_err.contains('1'),
+        "InstallSnapshot error should mention version 1, got: {sm_err}"
+    );
+
+    // Persist the v1 RVVR snapshot into a Raft state dir and confirm RaftNode::spawn refuses it.
+    let dir = TempDirGuard::new("v1-snap-spawn");
+    let raft_dir = dir.path().join("raft");
+    let bound = BoundRaftNode::<VolumeRaftStateMachine>::bind_ephemeral().unwrap();
+    let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+    {
+        let (mut wal, _) = RaftWal::open_and_recover(&raft_dir, WalDurability::WriteOnly).unwrap();
+        let req = PersistRequest {
+            persist_id: 1,
+            hard_state: Some(HardState {
+                term: LeaderTerm(1),
+                voted_for: Some(1),
+            }),
+            truncate_after: None,
+            entries: Vec::new(),
+            snapshot: Some(RaftSnapshot {
+                last_included_index: 5,
+                last_included_term: LeaderTerm(1),
+                config: cluster_cfg.clone(),
+                data: v1_snap.clone().into(),
+            }),
+            snapshot_suffix: Vec::new(),
+        };
+        wal.apply_persist_group(&[req]).unwrap();
+    }
+    let spawn_err = RaftNode::spawn(
+        RaftConfig::new(1, cluster_cfg, WalDurability::WriteOnly, Some(raft_dir)),
+        VolumeRaftStateMachine::new(),
+        Some(bound),
+    )
+    .err()
+    .expect("RaftNode::spawn must refuse state dir containing v1 RVVR snapshot");
+    assert!(
+        spawn_err.to_string().contains('1'),
+        "spawn error should mention unsupported version 1, got: {spawn_err}"
+    );
+
+    // 2. Produce a genuine v2 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v2-snap-tenant", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let svc = VolumeService::open(
+        cluster.blob_store.clone(),
+        raft_log,
+        Arc::new(SystemClock),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .unwrap();
+    svc.create_volume(
+        700,
+        VolumeConfig {
+            tenant_id: 7,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (sid, _, _) = svc
+        .open_session(700, 7, JobId::new(1, 77), PlacementEpoch(1), vec![])
+        .unwrap();
+    assert!(sid > 0);
+
+    let snap_v2 = node
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    assert_eq!(u16::from_le_bytes([snap_v2[4], snap_v2[5]]), 2);
+
+    // Clean round-trip succeeds.
+    let mut restored = VolumeRaftStateMachine::new();
+    restored.restore_from_bytes(&snap_v2).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v2);
+
+    // Locate the single active session record near the tail:
+    // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
+    // + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 62 bytes.
+    let len = snap_v2.len();
+    let vol_off = len - 62;
+    let tenant_off = len - 36;
+    assert_eq!(&snap_v2[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v2[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+
+    // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
+    let mut wrong_tenant_snap = snap_v2.clone();
+    wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
+    let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
+    let err_tenant = VolumeRaftStateMachine::new()
+        .restore_from_bytes(&wrong_tenant_snap)
+        .expect_err("v2 snapshot with mismatched session tenant must be refused");
+    assert!(
+        matches!(err_tenant, VolumeError::CorruptLog(_)),
+        "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
+    );
+
+    // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
+    let mut missing_vol_snap = snap_v2;
+    missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
+    let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
+    let err_missing = VolumeRaftStateMachine::new()
+        .restore_from_bytes(&missing_vol_snap)
+        .expect_err("v2 snapshot with session referencing missing volume must be refused");
+    assert!(
+        matches!(err_missing, VolumeError::CorruptLog(_)),
+        "expected CorruptLog for missing-volume session, got: {err_missing:?}"
+    );
 }

@@ -3547,30 +3547,31 @@ fn concurrent_renames_to_same_destination_do_not_cross_wire_inodes() {
 }
 
 #[test]
-fn tenant_mismatch_maps_to_eacces_in_volume_fs() {
-    use rvisor_warden_volume::{volume_err_to_errno, wire_code};
+fn no_such_volume_maps_to_typed_error_and_enoent_in_volume_fs() {
+    use rvisor_warden_volume::{WireVolumeError, volume_err_to_errno, wire_code};
 
-    assert_eq!(
-        volume_err_to_errno(VolumeClientError::TenantMismatch(
-            "tenant 8 is not authorized for volume 700".into()
-        )),
-        Errno::EACCES
-    );
+    // Wire NO_SUCH_VOLUME must map to the typed VolumeClientError::NoSuchVolume, not Remote.
+    let typed = VolumeClientError::from_wire_error(WireVolumeError {
+        code: wire_code::NO_SUCH_VOLUME,
+        message: "no such volume: 700".into(),
+    });
+    assert_eq!(typed, VolumeClientError::NoSuchVolume(700));
+    assert_eq!(volume_err_to_errno(typed), Errno::ENOENT);
     assert_eq!(
         volume_err_to_errno(VolumeClientError::Remote {
-            code: wire_code::TENANT_MISMATCH,
-            message: "tenant mismatch".into(),
+            code: wire_code::NO_SUCH_VOLUME,
+            message: "no such volume: 700".into(),
         }),
-        Errno::EACCES
+        Errno::ENOENT
     );
 
-    // Also verify end-to-end through a mounted VolumeFs when a transport RPC returns TenantMismatch.
-    struct FailingTenantTransport {
+    // Also verify end-to-end through a mounted VolumeFs when a transport RPC returns NoSuchVolume.
+    struct FailingVolumeTransport {
         inner: Arc<SharedMockVolumeServer>,
         fail_lookups: AtomicUsize,
     }
 
-    impl VolumeTransport for FailingTenantTransport {
+    impl VolumeTransport for FailingVolumeTransport {
         fn send_request(
             &self,
             env: VolumeRequestEnvelope,
@@ -3578,9 +3579,7 @@ fn tenant_mismatch_maps_to_eacces_in_volume_fs() {
             if self.fail_lookups.load(Ordering::Relaxed) > 0
                 && matches!(env.request, VolumeRequest::Lookup { .. })
             {
-                return Err(VolumeClientError::TenantMismatch(
-                    "tenant mismatch on lookup".into(),
-                ));
+                return Err(VolumeClientError::NoSuchVolume(77));
             }
             self.inner.handle(env)
         }
@@ -3588,7 +3587,7 @@ fn tenant_mismatch_maps_to_eacces_in_volume_fs() {
 
     let server = SharedMockVolumeServer::new(77);
     let blobs = MockBlobStore::new();
-    let transport = Arc::new(FailingTenantTransport {
+    let transport = Arc::new(FailingVolumeTransport {
         inner: Arc::clone(&server),
         fail_lookups: AtomicUsize::new(0),
     });
@@ -3615,6 +3614,6 @@ fn tenant_mismatch_maps_to_eacces_in_volume_fs() {
     let err = sb
         .vfs
         .stat(&sb.thread, sb.ctx, b"/vol/blocked")
-        .expect_err("TenantMismatch during lookup must fail stat");
-    assert_eq!(err, Errno::EACCES);
+        .expect_err("NoSuchVolume during lookup must fail stat");
+    assert_eq!(err, Errno::ENOENT);
 }

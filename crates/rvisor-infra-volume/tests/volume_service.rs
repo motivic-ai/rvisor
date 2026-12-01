@@ -17,10 +17,11 @@ use rvisor_infra_volume::{
     ExternalObjectStore, ExternalPin, HeldLease, InMemoryBucketStore, InodeId, LeaseMode,
     ListenEndpoint, LocalWalVolumeLog, LockKind, LockResult, ManualClock, OwnershipMap, QuotaKind,
     ROOT_INODE, RecallNotice, RecallReason, SessionId, VOLUME_PROTO_VERSION, VolumeClient,
-    VolumeConfig, VolumeError, VolumeLog, VolumeRequest, VolumeRequestEnvelope, VolumeResponse,
-    VolumeServer, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, walk_reachable_blobs,
+    VolumeConfig, VolumeError, VolumeLog, VolumeMessage, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeServer, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot,
+    WireVolumeError, walk_reachable_blobs,
 };
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 struct TempDir(PathBuf);
 
@@ -3686,6 +3687,19 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
             None,
             VolumeServiceConfig::default(),
         );
+
+        // Capture the exact wire error reply for a missing vol_t7 BEFORE creating it.
+        let missing_err = svc
+            .open_session(vol_t7, 8, job(88), PlacementEpoch(1), vec![])
+            .expect_err("missing volume must return NoSuchVolume");
+        assert!(
+            matches!(missing_err, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700), got: {missing_err:?}"
+        );
+        let missing_wire_bytes = VolumeMessage::Response(Err(WireVolumeError::from(&missing_err)))
+            .encode_frame(42)
+            .unwrap();
+
         svc.create_volume(
             vol_t7,
             VolumeConfig {
@@ -3705,8 +3719,9 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
 
         let idx_before_refusal = svc.last_applied_index();
 
-        // Tenant 8 must be refused on tenant 7's volume with TenantMismatch (wire code 28),
-        // even when presenting a higher placement epoch and spoofed held leases.
+        // Tenant 8 must be refused on tenant 7's volume with the exact same NoSuchVolume error
+        // and byte-identical wire reply as a missing volume (no existence oracle), even when
+        // presenting a higher placement epoch and spoofed held leases.
         let err_t8 = svc
             .open_session(
                 vol_t7,
@@ -3721,30 +3736,25 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
             )
             .expect_err("tenant 8 must be refused on tenant 7's volume");
         assert!(
-            matches!(
-                err_t8,
-                VolumeError::TenantMismatch {
-                    volume_id: 700,
-                    caller_tenant: 8,
-                }
-            ),
-            "expected TenantMismatch for tenant 8, got: {err_t8:?}"
+            matches!(err_t8, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700) for tenant 8, got: {err_t8:?}"
         );
-        assert_eq!(err_t8.wire_code(), 28);
+        assert_eq!(err_t8.wire_code(), 1);
+        let wrong_tenant_wire_bytes = VolumeMessage::Response(Err(WireVolumeError::from(&err_t8)))
+            .encode_frame(42)
+            .unwrap();
+        assert_eq!(
+            wrong_tenant_wire_bytes, missing_wire_bytes,
+            "wrong-tenant and missing-volume OpenSession replies must be byte-identical"
+        );
 
         // Tenant 0 gets no wildcard privilege on a non-zero tenant volume.
         let err_t0 = svc
             .open_session(vol_t7, 0, job(89), PlacementEpoch(1), vec![])
             .expect_err("tenant 0 must not bypass tenant 7 check");
         assert!(
-            matches!(
-                err_t0,
-                VolumeError::TenantMismatch {
-                    volume_id: 700,
-                    caller_tenant: 0,
-                }
-            ),
-            "expected TenantMismatch for tenant 0, got: {err_t0:?}"
+            matches!(err_t0, VolumeError::NoSuchVolume(700)),
+            "expected NoSuchVolume(700) for tenant 0, got: {err_t0:?}"
         );
 
         // Refused opens must not advance the log or create session/lease/lock/epoch state.
@@ -3823,13 +3833,7 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
         let hijack_err = svc
             .open_session(vol_t7, 8, job(77), PlacementEpoch(50), vec![])
             .expect_err("tenant 8 must not hijack tenant 7's job/session");
-        assert!(matches!(
-            hijack_err,
-            VolumeError::TenantMismatch {
-                volume_id: 700,
-                caller_tenant: 8,
-            }
-        ));
+        assert!(matches!(hijack_err, VolumeError::NoSuchVolume(700)));
         assert_eq!(svc.last_applied_index(), idx_before_hijack);
         assert_eq!(svc.list_locks(vol_t7, file_ino).unwrap().len(), 1);
         assert!(matches!(
@@ -3844,10 +3848,7 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
         assert!(s0 > 0);
         assert!(matches!(
             svc.open_session(vol_t0, 7, job(11), PlacementEpoch(1), vec![]),
-            Err(VolumeError::TenantMismatch {
-                volume_id: 701,
-                caller_tenant: 7,
-            })
+            Err(VolumeError::NoSuchVolume(701))
         ));
 
         (s7, file_ino)
@@ -3859,13 +3860,7 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
     let err_replay_t8 = svc2
         .open_session(vol_t7, 8, job(90), PlacementEpoch(1), vec![])
         .expect_err("replayed service must refuse tenant 8 on tenant 7's volume");
-    assert!(matches!(
-        err_replay_t8,
-        VolumeError::TenantMismatch {
-            volume_id: 700,
-            caller_tenant: 8,
-        }
-    ));
+    assert!(matches!(err_replay_t8, VolumeError::NoSuchVolume(700)));
     let (s7_after_replay, _, _) = svc2
         .open_session(vol_t7, 7, job(91), PlacementEpoch(1), vec![])
         .expect("replayed service must grant tenant 7 on tenant 7's volume");
@@ -3882,4 +3877,33 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
         .unwrap(),
         VolumeResponse::Getattr { .. }
     ));
+}
+
+#[test]
+fn local_wal_refuses_v1_log_command_at_startup() {
+    let dir = TempDir::new("local-wal-v1");
+    let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+
+    let mut v1_cmd = Vec::new();
+    v1_cmd.extend_from_slice(&1u16.to_le_bytes()); // unsupported LOG_CMD_VERSION == 1
+    v1_cmd.push(1u8);
+    v1_cmd.extend_from_slice(&42u64.to_le_bytes());
+    log.append(&v1_cmd).unwrap();
+    drop(log);
+
+    let reopened_log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+    let err = VolumeService::open(
+        store,
+        reopened_log,
+        Arc::new(ManualClock::new(1_000)),
+        None,
+        VolumeServiceConfig::default(),
+    )
+    .err()
+    .expect("LocalWalVolumeLog containing v1 LogCommand must be refused on open");
+    assert!(
+        matches!(err, VolumeError::Wire(WireError::UnsupportedVersion(1))),
+        "expected UnsupportedVersion(1) for LocalWal v1 record, got: {err:?}"
+    );
 }

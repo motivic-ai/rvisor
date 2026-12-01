@@ -108,6 +108,7 @@ struct LockedInterval {
 #[derive(Clone, Debug)]
 struct SessionState {
     session_id: SessionId,
+    tenant_id: TenantId,
     placement_epoch: PlacementEpoch,
     applied_seqs: BTreeMap<u64, VolumeResponse>,
 }
@@ -1217,6 +1218,9 @@ impl VolumeService {
         external_store: Option<Arc<dyn ExternalObjectStore>>,
         config: VolumeServiceConfig,
     ) -> Result<Self, VolumeError> {
+        if let Some(msg) = log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
         let state = load_service_state_from_log(&*store, &*log, &config)?;
         let initial_applied = state.last_applied_index;
         Ok(Self {
@@ -1230,6 +1234,19 @@ impl VolumeService {
             last_synced_log_index: AtomicU64::new(initial_applied),
             last_synced_term: AtomicU64::new(0),
         })
+    }
+
+    /// Return any fatal state-machine error reported by the underlying log (such as an
+    /// undecodable committed Raft record).
+    pub fn fatal_error(&self) -> Option<String> {
+        self.log.fatal_error()
+    }
+
+    fn check_not_fatal(&self) -> Result<(), VolumeError> {
+        if let Some(msg) = self.log.fatal_error() {
+            return Err(VolumeError::CorruptLog(msg));
+        }
+        Ok(())
     }
 
     /// Return the highest committed log index applied to this [`VolumeService`] instance.
@@ -1246,6 +1263,7 @@ impl VolumeService {
     /// concurrent compaction cannot silently skip compacted entries. Returns the new
     /// [`Self::last_applied_index`].
     pub fn sync_from_log(&self) -> Result<u64, VolumeError> {
+        self.check_not_fatal()?;
         for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
             let current_idx = self.last_applied_index();
             if let Some((snap_idx, snap_bytes)) = self.log.state_snapshot()?
@@ -1655,6 +1673,7 @@ impl VolumeService {
     /// read-only RPCs nor non-appending mutating paths (idempotency cache hits, pre-flight
     /// validation errors, pending recalls) can serve stale responses from a partitioned leader.
     fn ensure_leader_synced(&self) -> Result<(), VolumeError> {
+        self.check_not_fatal()?;
         if self.log.leader_status_hint().is_none() {
             return Ok(());
         }
@@ -2145,15 +2164,16 @@ impl VolumeService {
         placement_epoch: PlacementEpoch,
         held_leases: Vec<HeldLease>,
     ) -> Result<VolumeResponse, VolumeError> {
-        let vol = state
-            .volumes
-            .get(&volume_id)
-            .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-        if vol.config.tenant_id != tenant_id {
-            return Err(VolumeError::TenantMismatch {
-                volume_id,
-                caller_tenant: tenant_id,
-            });
+        match state.volumes.get(&volume_id) {
+            Some(vol) if vol.config.tenant_id == tenant_id => {}
+            Some(_) => {
+                eprintln!(
+                    "rvisor-infra-volume: OpenSession rejected: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                    job_id.shard, job_id.sequence
+                );
+                return Err(VolumeError::NoSuchVolume(volume_id));
+            }
+            None => return Err(VolumeError::NoSuchVolume(volume_id)),
         }
         if let Some(existing) = state.active_sessions.get(&(volume_id, job_id))
             && placement_epoch < existing.placement_epoch
@@ -3241,16 +3261,17 @@ fn apply_log_command(
             placement_epoch,
             held_leases,
         } => {
-            let vol = state
-                .volumes
-                .get(&volume_id)
-                .ok_or(VolumeError::NoSuchVolume(volume_id))?;
-            if vol.config.tenant_id != tenant_id {
-                return Err(VolumeError::TenantMismatch {
-                    volume_id,
-                    caller_tenant: tenant_id,
-                });
-            }
+            let vol = match state.volumes.get(&volume_id) {
+                Some(vol) if vol.config.tenant_id == tenant_id => vol,
+                Some(_) => {
+                    eprintln!(
+                        "rvisor-infra-volume: OpenSession rejected on apply: volume={volume_id} caller_tenant={tenant_id} job=({},{})",
+                        job_id.shard, job_id.sequence
+                    );
+                    return Err(VolumeError::NoSuchVolume(volume_id));
+                }
+                None => return Err(VolumeError::NoSuchVolume(volume_id)),
+            };
 
             let mut revoked_leases = Vec::new();
             for held in &held_leases {
@@ -3281,6 +3302,7 @@ fn apply_log_command(
                 (volume_id, job_id),
                 SessionState {
                     session_id,
+                    tenant_id,
                     placement_epoch,
                     applied_seqs: BTreeMap::new(),
                 },
@@ -5025,7 +5047,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 1;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 2;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -5250,6 +5272,7 @@ fn encode_service_snapshot(
         w.put_u64(vol_id);
         w.put_job_id(job_id);
         w.put_u64(sess.session_id);
+        w.put_u64(sess.tenant_id);
         w.put_u64(sess.placement_epoch.0);
         w.put_len(sess.applied_seqs.len())?;
         for (&seq, resp) in &sess.applied_seqs {
@@ -5570,11 +5593,12 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         }
     }
 
-    let sess_count = r.get_len(JobId::WIRE_LEN + 28)?;
+    let sess_count = r.get_len(JobId::WIRE_LEN + 36)?;
     for _ in 0..sess_count {
         let vol_id = r.get_u64()?;
         let job_id = r.get_job_id()?;
         let session_id = r.get_u64()?;
+        let tenant_id = r.get_u64()?;
         let placement_epoch = PlacementEpoch(r.get_u64()?);
         let seq_count = r.get_len(9)?;
         let mut applied_seqs = BTreeMap::new();
@@ -5582,6 +5606,16 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
             let seq = r.get_u64()?;
             let resp = decode_response(&mut r)?;
             applied_seqs.insert(seq, resp);
+        }
+        let vol = state.volumes.get(&vol_id).ok_or_else(|| {
+            VolumeError::CorruptLog(format!(
+                "volume snapshot active session {session_id} references missing volume {vol_id}"
+            ))
+        })?;
+        if vol.config.tenant_id != tenant_id {
+            return Err(VolumeError::CorruptLog(format!(
+                "volume snapshot active session {session_id} tenant {tenant_id} does not match volume {vol_id}"
+            )));
         }
         if state
             .session_to_key
@@ -5598,6 +5632,7 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
                 (vol_id, job_id),
                 SessionState {
                     session_id,
+                    tenant_id,
                     placement_epoch,
                     applied_seqs,
                 },
@@ -5734,6 +5769,52 @@ impl FrozenVolumeSnapshot {
     }
 }
 
+/// Outcome of applying one committed Raft log record to [`VolumeStateMachineCore`].
+pub(crate) enum ApplyError {
+    /// Record could not be decoded (unsupported `LOG_CMD_VERSION`, truncated, unknown tag).
+    /// Fatal: `last_applied_index` is NOT advanced and the node must halt serving.
+    FatalDecode { message: String },
+    /// Record decoded cleanly and deterministic command execution returned an error.
+    /// `last_applied_index` advances normally.
+    Command(VolumeError),
+}
+
+fn format_log_cmd_decode_error(
+    context: &str,
+    index: u64,
+    payload: &[u8],
+    err: &VolumeError,
+) -> String {
+    if let VolumeError::Wire(WireError::UnsupportedVersion(found)) = err {
+        format!(
+            "{context} at index {index} has unsupported command version {found} (expected {LOG_CMD_VERSION})"
+        )
+    } else if payload.len() >= 2 {
+        let found = u16::from_le_bytes([payload[0], payload[1]]);
+        format!("{context} at index {index} (command version {found}) failed to decode: {err}")
+    } else {
+        format!(
+            "{context} at index {index} (truncated, {} bytes) failed to decode: {err}",
+            payload.len()
+        )
+    }
+}
+
+pub(crate) fn validate_log_command_payload(index: u64, payload: &[u8]) -> Result<(), VolumeError> {
+    LogCommand::decode(payload).map(|_| ()).map_err(|err| {
+        VolumeError::CorruptLog(format_log_cmd_decode_error(
+            "recovered Raft log record",
+            index,
+            payload,
+            &err,
+        ))
+    })
+}
+
+pub(crate) fn validate_snapshot_bytes(bytes: &[u8]) -> Result<(), VolumeError> {
+    decode_service_snapshot(bytes).map(|_| ())
+}
+
 /// Internal deterministic volume state-machine core driven by [`crate::VolumeRaftStateMachine`].
 pub(crate) struct VolumeStateMachineCore {
     config: VolumeServiceConfig,
@@ -5771,25 +5852,30 @@ impl VolumeStateMachineCore {
         index: u64,
         term: LeaderTerm,
         payload: &[u8],
-    ) -> Result<(), VolumeError> {
+    ) -> Result<(), ApplyError> {
         if index <= self.last_applied_index {
             return Ok(());
         }
-        self.last_applied_index = index;
-        self.state.last_applied_index = index;
-        if term > self.last_applied_term {
-            self.last_applied_term = term;
-        }
-        let cmd = LogCommand::decode(payload)?;
-        apply_log_command(
+        let cmd = LogCommand::decode(payload).map_err(|err| ApplyError::FatalDecode {
+            message: format_log_cmd_decode_error("committed Raft log record", index, payload, &err),
+        })?;
+        let res = apply_log_command(
             &mut self.state,
             &self.noop_store,
             &self.config,
             index,
             cmd,
             true,
-        )?;
-        Ok(())
+        );
+        self.last_applied_index = index;
+        self.state.last_applied_index = index;
+        if term > self.last_applied_term {
+            self.last_applied_term = term;
+        }
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => Err(ApplyError::Command(err)),
+        }
     }
 
     pub(crate) fn on_leader_noop(&mut self, term: LeaderTerm) {

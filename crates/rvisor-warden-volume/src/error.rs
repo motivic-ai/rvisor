@@ -38,7 +38,6 @@ pub mod wire_code {
     pub const BLOB: u16 = 25;
     pub const IO: u16 = 26;
     pub const NOT_LEADER: u16 = 27;
-    pub const TENANT_MISMATCH: u16 = 28;
 }
 
 /// Errors produced by `rvisor-warden-volume` transport, session, caching, locking, and mount
@@ -103,8 +102,6 @@ pub enum VolumeClientError {
     QuotaExceeded(String),
     /// Caller lacks permission for the requested volume or inode operation.
     PermissionDenied(String),
-    /// Caller's tenant is not authorized to access the target volume.
-    TenantMismatch(String),
     /// Caller supplied an invalid argument or unaligned range.
     InvalidArgument(String),
     /// Operation is not supported by the current volume protocol or mount configuration.
@@ -168,10 +165,15 @@ impl VolumeClientError {
     /// [`VolumeClientError`].
     pub fn from_wire_error(err: WireVolumeError) -> Self {
         match err.code {
-            wire_code::NO_SUCH_VOLUME => Self::Remote {
-                code: err.code,
-                message: err.message,
-            },
+            wire_code::NO_SUCH_VOLUME => {
+                let vol_id = err
+                    .message
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .find(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<VolumeId>().ok())
+                    .unwrap_or(0);
+                Self::NoSuchVolume(vol_id)
+            }
             wire_code::NOT_FOUND => Self::NotFound(err.message),
             wire_code::ALREADY_EXISTS => Self::AlreadyExists(err.message),
             wire_code::NOT_DIR => Self::NotDir(0),
@@ -212,7 +214,6 @@ impl VolumeClientError {
             wire_code::EXTERNAL_PIN_MISMATCH => Self::ExternalPinMismatch(err.message),
             wire_code::BLOB => Self::BlobIo(err.message),
             wire_code::NOT_LEADER => Self::NotLeader(err.message),
-            wire_code::TENANT_MISMATCH => Self::TenantMismatch(err.message),
             code => Self::Remote {
                 code,
                 message: err.message,
@@ -243,7 +244,6 @@ impl VolumeClientError {
             Self::LockContended { .. } => wire_code::INVALID_ARGUMENT,
             Self::QuotaExceeded(_) => wire_code::QUOTA_EXCEEDED,
             Self::PermissionDenied(_) => wire_code::PERMISSION_DENIED,
-            Self::TenantMismatch(_) => wire_code::TENANT_MISMATCH,
             Self::InvalidArgument(_) | Self::InvalidHandle(_) | Self::Unsupported(_) => {
                 wire_code::INVALID_ARGUMENT
             }
@@ -338,7 +338,6 @@ impl fmt::Display for VolumeClientError {
             }
             Self::QuotaExceeded(msg) => write!(f, "quota exceeded: {msg}"),
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
-            Self::TenantMismatch(msg) => write!(f, "volume tenant mismatch: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
             Self::InvalidHandle(h) => write!(f, "invalid or closed open handle {h}"),

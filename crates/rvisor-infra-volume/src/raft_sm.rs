@@ -7,19 +7,62 @@
 //! recalls, byte-range locks, sessions, and quotas) to lagging followers and newly joined
 //! learners without blocking Raft heartbeats.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use rvisor_infra_log::raft::StateMachine;
+use rvisor_infra_log::raft::{EntryKind, RaftWal, StateMachine, WalDurability};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::VolumeError;
-use crate::service::{FrozenVolumeSnapshot, VolumeServiceConfig, VolumeStateMachineCore};
+use crate::service::{
+    ApplyError, FrozenVolumeSnapshot, VolumeServiceConfig, VolumeStateMachineCore,
+    validate_log_command_payload, validate_snapshot_bytes,
+};
+
+/// Pre-validate an existing Raft state directory before spawning `RaftNode<VolumeRaftStateMachine>`.
+///
+/// Refuses any recovered `RVVR` snapshot whose version/contents are invalid and any recovered
+/// `EntryKind::Normal` WAL record that cannot be decoded as a current-version `LogCommand`
+/// (e.g., unsupported `LOG_CMD_VERSION == 1`), so an upgraded node fails cleanly at startup
+/// before serving.
+pub fn validate_raft_state_dir(
+    raft_dir: &Path,
+    durability: WalDurability,
+) -> Result<(), VolumeError> {
+    if durability == WalDurability::InMemory {
+        return Ok(());
+    }
+    if !raft_dir.join("raft.wal").is_file() && !raft_dir.join("raft.snap").is_file() {
+        return Ok(());
+    }
+    let (wal, recovered) = RaftWal::open_and_recover(raft_dir, durability)
+        .map_err(|e| VolumeError::CorruptLog(format!("failed to recover Raft state dir: {e}")))?;
+    drop(wal);
+    if let Some(ref snap) = recovered.snapshot {
+        validate_snapshot_bytes(&snap.data)?;
+    }
+    for entry in &recovered.entries {
+        if entry.kind == EntryKind::Normal {
+            validate_log_command_payload(entry.index, &entry.payload)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_apply_error(msg: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + msg.len());
+    out.push(1);
+    out.extend_from_slice(msg.as_bytes());
+    out
+}
 
 /// Deterministic Raft [`StateMachine`] for `rvisor-infra-volume`.
 pub struct VolumeRaftStateMachine {
     core: VolumeStateMachineCore,
     applied_bytes: Arc<AtomicU64>,
+    fatal_error: Arc<OnceLock<String>>,
+    stop_signal: Option<Arc<AtomicBool>>,
 }
 
 impl Default for VolumeRaftStateMachine {
@@ -34,6 +77,7 @@ impl std::fmt::Debug for VolumeRaftStateMachine {
             .field("last_applied_index", &self.core.last_applied_index())
             .field("last_applied_term", &self.core.last_applied_term())
             .field("volumes", &self.core.volume_count())
+            .field("fatal_error", &self.fatal_error.get())
             .finish()
     }
 }
@@ -50,7 +94,26 @@ impl VolumeRaftStateMachine {
         Self {
             core: VolumeStateMachineCore::new(config),
             applied_bytes: Arc::new(AtomicU64::new(0)),
+            fatal_error: Arc::new(OnceLock::new()),
+            stop_signal: None,
         }
+    }
+
+    /// Attach a process-wide stop flag that is set immediately if a fatal undecodable committed
+    /// log record is encountered during `StateMachine::apply`.
+    pub fn with_stop_signal(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop_signal = Some(stop);
+        self
+    }
+
+    /// Return the fatal decode error message if this state machine has halted due to an
+    /// undecodable committed log record.
+    pub fn fatal_error(&self) -> Option<&str> {
+        self.fatal_error.get().map(String::as_str)
+    }
+
+    pub(crate) fn fatal_error_handle(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.fatal_error)
     }
 
     /// Highest Raft log index applied to this state machine (`0` if empty).
@@ -97,6 +160,9 @@ impl VolumeRaftStateMachine {
 
 impl StateMachine for VolumeRaftStateMachine {
     fn apply(&mut self, index: u64, term: LeaderTerm, payload: &[u8]) -> Vec<u8> {
+        if let Some(msg) = self.fatal_error.get() {
+            return encode_apply_error(msg);
+        }
         if index <= self.core.last_applied_index() {
             return Vec::new();
         }
@@ -104,25 +170,34 @@ impl StateMachine for VolumeRaftStateMachine {
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         match self.core.apply_committed(index, term, payload) {
             Ok(()) => Vec::new(),
-            Err(err) => {
-                let msg = err.to_string();
-                let mut out = Vec::with_capacity(1 + msg.len());
-                out.push(1);
-                out.extend_from_slice(msg.as_bytes());
-                out
+            Err(ApplyError::Command(err)) => encode_apply_error(&err.to_string()),
+            Err(ApplyError::FatalDecode { message }) => {
+                let _ = self.fatal_error.set(message.clone());
+                if let Some(ref stop) = self.stop_signal {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                encode_apply_error(&message)
             }
         }
     }
 
     fn on_leader_noop(&mut self, term: LeaderTerm) {
-        self.core.on_leader_noop(term);
+        if self.fatal_error.get().is_none() {
+            self.core.on_leader_noop(term);
+        }
     }
 
     fn encode_snapshot(&self) -> Result<Vec<u8>, String> {
+        if let Some(msg) = self.fatal_error.get() {
+            return Err(msg.clone());
+        }
         self.core.encode_snapshot().map_err(|e| e.to_string())
     }
 
     fn begin_async_snapshot(&self) -> Option<Box<dyn FnOnce() -> Vec<u8> + Send + 'static>> {
+        if self.fatal_error.get().is_some() {
+            return None;
+        }
         let frozen = self.capture_frozen_snapshot();
         // Pre-validate all wire length/string caps before returning `Some(...)`: a panic inside
         // the background async-snapshot thread would leave `RaftNode`'s `in_flight_compaction`
@@ -142,6 +217,9 @@ impl StateMachine for VolumeRaftStateMachine {
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(msg) = self.fatal_error.get() {
+            return Err(msg.clone());
+        }
         self.core.restore_snapshot(bytes).map_err(|e| e.to_string())
     }
 }

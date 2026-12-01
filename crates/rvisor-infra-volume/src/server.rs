@@ -255,6 +255,10 @@ fn run_accept_loop(
 ) -> Result<(), VolumeError> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
+        if service.fatal_error().is_some() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
         match &listener {
             Listener::Tcp(tcp) => match tcp.accept() {
                 Ok((mut stream, _peer)) => {
@@ -332,6 +336,9 @@ fn run_accept_loop(
 
     for h in workers {
         let _ = h.join();
+    }
+    if let Some(fatal) = service.fatal_error() {
+        return Err(VolumeError::CorruptLog(fatal));
     }
     Ok(())
 }
@@ -441,6 +448,10 @@ fn complete_client_handshake(
 fn handle_connection(mut stream: ServerStream, service: Arc<VolumeService>, stop: Arc<AtomicBool>) {
     let _ = stream.set_write_timeout(Some(FRAME_IO_TIMEOUT));
     while !stop.load(Ordering::Relaxed) {
+        if service.fatal_error().is_some() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
         // Wait for the first byte of the next frame using a short timeout so server shutdown
         // returns promptly even when idle clients keep sockets open.
         let _ = stream.set_read_timeout(Some(IDLE_POLL_TIMEOUT));
@@ -490,6 +501,10 @@ fn handle_connection(mut stream: ServerStream, service: Arc<VolumeService>, stop
             })),
         };
         if reply.write_to(&mut stream, header.correlation_id).is_err() {
+            break;
+        }
+        if service.fatal_error().is_some() {
+            stop.store(true, Ordering::SeqCst);
             break;
         }
     }

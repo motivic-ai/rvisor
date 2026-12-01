@@ -8,7 +8,7 @@
 //! authorized frames to `rvisor-infra-volume`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -388,16 +388,32 @@ struct SessionOwnership {
     by_session: HashMap<u64, (JobId, u64)>,
     /// Reverse index `(job_id, volume_id) -> active session_id` so superseded sessions are evicted.
     by_owner: HashMap<(JobId, u64), u64>,
+    /// Tokens for currently in-flight `OpenSession` RPCs, cleared by `revoke_job` so a racing
+    /// `unregister_sandbox` never leaves a stale session entry behind when the reply arrives.
+    next_open_token: u64,
+    in_flight_opens: HashSet<(JobId, u64)>,
 }
 
 impl SessionOwnership {
-    fn record(&mut self, session_id: u64, job_id: JobId, volume_id: u64) {
-        if let Some(old_sid) = self.by_owner.insert((job_id, volume_id), session_id)
-            && old_sid != session_id
+    fn begin_open(&mut self, job_id: JobId) -> u64 {
+        let token = self.next_open_token;
+        self.next_open_token = self.next_open_token.wrapping_add(1);
+        self.in_flight_opens.insert((job_id, token));
+        token
+    }
+
+    fn finish_open(&mut self, token: u64, job_id: JobId, volume_id: u64, session_id: Option<u64>) {
+        if self.in_flight_opens.remove(&(job_id, token))
+            && let Some(sid) = session_id
+            && sid != 0
         {
-            self.by_session.remove(&old_sid);
+            if let Some(old_sid) = self.by_owner.insert((job_id, volume_id), sid)
+                && old_sid != sid
+            {
+                self.by_session.remove(&old_sid);
+            }
+            self.by_session.insert(sid, (job_id, volume_id));
         }
-        self.by_session.insert(session_id, (job_id, volume_id));
     }
 
     fn is_owned_by(&self, session_id: u64, job_id: JobId, volume_id: u64) -> bool {
@@ -407,6 +423,7 @@ impl SessionOwnership {
     fn revoke_job(&mut self, job_id: JobId) {
         self.by_owner.retain(|&(j, _), _| j != job_id);
         self.by_session.retain(|_, &mut (j, _)| j != job_id);
+        self.in_flight_opens.retain(|&(j, _)| j != job_id);
     }
 }
 
@@ -788,30 +805,19 @@ impl SocketVolumeRelayBackend {
         }
     }
 
-    fn record_session_opened_if_applicable(&self, job_id: JobId, volume_id: u64, reply: &[u8]) {
+    fn parse_session_opened_id(reply: &[u8]) -> Option<u64> {
         if reply.len() < VOLUME_FRAME_HEADER_LEN + 11 {
-            return;
+            return None;
         }
-        let msg_type = u16::from_le_bytes([reply[6], reply[7]]);
-        if msg_type != MSG_RESPONSE {
-            return;
+        if u16::from_le_bytes([reply[6], reply[7]]) != MSG_RESPONSE {
+            return None;
         }
         let body = &reply[VOLUME_FRAME_HEADER_LEN..];
         // Response::Ok (tag 0) + VolumeResponse::SessionOpened (u16 tag 4) + session_id (u64)
-        if body[0] != 0 {
-            return;
+        if body[0] != 0 || u16::from_le_bytes([body[1], body[2]]) != RESP_SESSION_OPENED {
+            return None;
         }
-        let resp_tag = u16::from_le_bytes([body[1], body[2]]);
-        if resp_tag != RESP_SESSION_OPENED {
-            return;
-        }
-        let session_id = u64::from_le_bytes(body[3..11].try_into().expect("8 bytes"));
-        if session_id != 0 {
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(session_id, job_id, volume_id);
-        }
+        Some(u64::from_le_bytes(body[3..11].try_into().expect("8 bytes")))
     }
 
     fn refresh_deadline_timeouts(
@@ -1027,101 +1033,114 @@ impl VolumeRelayBackend for SocketVolumeRelayBackend {
         } else {
             Cow::Borrowed(payload)
         };
+        let open_token = (inspected == InspectedFrame::OpenSession).then(|| {
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .begin_open(job_id)
+        });
         let deadline = Instant::now() + self.timeout;
         let n = self.endpoints.len();
 
-        if n == 1 {
-            return match self.try_endpoint(0, inspected, &outbound, deadline) {
-                EndpointAttempt::Reply(reply) => {
-                    if inspected == InspectedFrame::OpenSession {
-                        self.record_session_opened_if_applicable(job_id, volume_id, &reply);
+        let result: Result<Vec<u8>, PagerError> = (|| {
+            if n == 1 {
+                return match self.try_endpoint(0, inspected, &outbound, deadline) {
+                    EndpointAttempt::Reply(reply) => Ok(reply),
+                    EndpointAttempt::ConnectIo(e) | EndpointAttempt::RoundTripIo(e) => {
+                        Err(PagerError::Io(e))
                     }
-                    Ok(reply)
-                }
-                EndpointAttempt::ConnectIo(e) | EndpointAttempt::RoundTripIo(e) => {
-                    Err(PagerError::Io(e))
-                }
-                EndpointAttempt::Fatal(err) => Err(err),
-            };
-        }
+                    EndpointAttempt::Fatal(err) => Err(err),
+                };
+            }
 
-        let mut last_not_leader: Option<Vec<u8>> = None;
-        let mut last_io_err: Option<io::Error> = None;
+            let mut last_not_leader: Option<Vec<u8>> = None;
+            let mut last_io_err: Option<io::Error> = None;
 
-        for round in 0..MAX_FAILOVER_ROUNDS {
-            let start_idx = self.active_idx.load(Ordering::Relaxed) % n;
-            let mut tried = vec![false; n];
-            let mut next_idx: Option<usize> = Some(start_idx);
-            let mut saw_not_leader_this_round = false;
+            for round in 0..MAX_FAILOVER_ROUNDS {
+                let start_idx = self.active_idx.load(Ordering::Relaxed) % n;
+                let mut tried = vec![false; n];
+                let mut next_idx: Option<usize> = Some(start_idx);
+                let mut saw_not_leader_this_round = false;
 
-            while let Some(idx) = next_idx {
-                tried[idx] = true;
-                let mut hinted_idx: Option<usize> = None;
+                while let Some(idx) = next_idx {
+                    tried[idx] = true;
+                    let mut hinted_idx: Option<usize> = None;
 
-                match self.try_endpoint(idx, inspected, &outbound, deadline) {
-                    EndpointAttempt::Reply(reply) => {
-                        if let Some(hint) = parse_not_leader_reply(&reply) {
-                            saw_not_leader_this_round = true;
-                            last_not_leader = Some(reply);
-                            if let Some(hint_str) = hint
-                                && let Some(target) = self.resolve_configured_hint_idx(&hint_str)
-                                && !tried[target]
-                            {
-                                hinted_idx = Some(target);
+                    match self.try_endpoint(idx, inspected, &outbound, deadline) {
+                        EndpointAttempt::Reply(reply) => {
+                            if let Some(hint) = parse_not_leader_reply(&reply) {
+                                saw_not_leader_this_round = true;
+                                last_not_leader = Some(reply);
+                                if let Some(hint_str) = hint
+                                    && let Some(target) =
+                                        self.resolve_configured_hint_idx(&hint_str)
+                                    && !tried[target]
+                                {
+                                    hinted_idx = Some(target);
+                                }
+                            } else {
+                                self.active_idx.store(idx, Ordering::Relaxed);
+                                return Ok(reply);
                             }
-                        } else {
-                            self.active_idx.store(idx, Ordering::Relaxed);
-                            if inspected == InspectedFrame::OpenSession {
-                                self.record_session_opened_if_applicable(job_id, volume_id, &reply);
-                            }
-                            return Ok(reply);
                         }
-                    }
-                    EndpointAttempt::ConnectIo(e) => {
-                        last_io_err = Some(e);
-                    }
-                    EndpointAttempt::RoundTripIo(e) => {
-                        if inspected.is_idempotent_retryable() {
+                        EndpointAttempt::ConnectIo(e) => {
                             last_io_err = Some(e);
-                        } else {
-                            return Err(PagerError::Io(e));
                         }
+                        EndpointAttempt::RoundTripIo(e) => {
+                            if inspected.is_idempotent_retryable() {
+                                last_io_err = Some(e);
+                            } else {
+                                return Err(PagerError::Io(e));
+                            }
+                        }
+                        EndpointAttempt::Fatal(err) => return Err(err),
                     }
-                    EndpointAttempt::Fatal(err) => return Err(err),
+
+                    next_idx = hinted_idx.or_else(|| {
+                        (1..=n)
+                            .map(|off| (idx + off) % n)
+                            .find(|&cand| !tried[cand])
+                    });
                 }
 
-                next_idx = hinted_idx.or_else(|| {
-                    (1..=n)
-                        .map(|off| (idx + off) % n)
-                        .find(|&cand| !tried[cand])
-                });
-            }
-
-            if !saw_not_leader_this_round {
-                break;
-            }
-            if round + 1 < MAX_FAILOVER_ROUNDS {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if !saw_not_leader_this_round {
                     break;
                 }
-                let backoff = Duration::from_millis(
-                    FAILOVER_ROUND_BACKOFF_MS.saturating_mul((round + 1) as u64),
-                )
-                .min(remaining);
-                thread::sleep(backoff);
+                if round + 1 < MAX_FAILOVER_ROUNDS {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let backoff = Duration::from_millis(
+                        FAILOVER_ROUND_BACKOFF_MS.saturating_mul((round + 1) as u64),
+                    )
+                    .min(remaining);
+                    thread::sleep(backoff);
+                }
             }
-        }
 
-        if let Some(reply) = last_not_leader {
-            return Ok(reply);
+            if let Some(reply) = last_not_leader {
+                return Ok(reply);
+            }
+            Err(PagerError::Io(last_io_err.unwrap_or_else(|| {
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    "volume relay failover exhausted all endpoints",
+                )
+            })))
+        })();
+
+        if let Some(tok) = open_token {
+            let sid = result
+                .as_ref()
+                .ok()
+                .and_then(|r| Self::parse_session_opened_id(r));
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_open(tok, job_id, volume_id, sid);
         }
-        Err(PagerError::Io(last_io_err.unwrap_or_else(|| {
-            io::Error::new(
-                ErrorKind::TimedOut,
-                "volume relay failover exhausted all endpoints",
-            )
-        })))
+        result
     }
 
     fn revoke_sandbox(&self, job_id: JobId) {

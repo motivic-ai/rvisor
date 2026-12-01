@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 
 use rvisor_blob::BlobError;
-use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, TenantId, WireError};
+use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
 /// Quota dimension that was exceeded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -108,11 +108,6 @@ pub enum VolumeError {
         leader_hint: Option<String>,
         term: LeaderTerm,
     },
-    /// Caller's tenant is not authorized to access the target volume.
-    TenantMismatch {
-        volume_id: u64,
-        caller_tenant: TenantId,
-    },
     /// Structured error received from a remote volume server over the wire.
     Remote { code: u16, message: String },
 }
@@ -148,7 +143,6 @@ impl VolumeError {
             Self::Blob(_) => 25,
             Self::Io(_) => 26,
             Self::NotLeader { .. } => 27,
-            Self::TenantMismatch { .. } => 28,
             Self::Remote { code, .. } => *code,
         }
     }
@@ -248,13 +242,6 @@ impl fmt::Display for VolumeError {
                 ),
                 None => write!(f, "not volume log leader at term {}", term.0),
             },
-            Self::TenantMismatch {
-                volume_id,
-                caller_tenant,
-            } => write!(
-                f,
-                "tenant {caller_tenant} is not authorized to access volume {volume_id}"
-            ),
             Self::Remote { code, message } => {
                 write!(f, "remote volume error (code {code}): {message}")
             }

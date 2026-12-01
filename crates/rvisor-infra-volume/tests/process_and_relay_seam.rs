@@ -604,7 +604,7 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
     let pager_sock = tmp.path().join("pager.sock");
     fs::create_dir_all(&blob_dir).unwrap();
 
-    // 1. Spawn real rvisor-infra-volume process.
+    // 1. Spawn real rvisor-infra-volume process (capturing stderr for operator log assertions).
     let vol_bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
     let mut child = Command::new(vol_bin)
         .arg("--blob-dir")
@@ -615,11 +615,28 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
         .arg(&addr_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn rvisor-infra-volume binary");
     let stdout = child.stdout.take().expect("piped stdout");
-    let _guard = ChildGuard(child);
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_bg = Arc::clone(&stderr_buf);
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut r = stderr;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = r.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            stderr_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    });
+    let mut guard = Some(ChildGuard(child));
 
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -631,23 +648,10 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
         .parse()
         .expect("valid SocketAddr");
 
-    // Create volume 70 owned by tenant 7, and volume 80 owned by tenant 8.
     let vol_t7 = 70u64;
     let vol_t8 = 80u64;
     let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
-    admin
-        .call(
-            0,
-            1,
-            VolumeRequest::CreateVolume {
-                volume_id: vol_t7,
-                config: VolumeConfig {
-                    tenant_id: 7,
-                    ..VolumeConfig::default()
-                },
-            },
-        )
-        .unwrap();
+    // Create vol_t8 first; intentionally leave vol_t7 missing to capture the baseline missing-volume reply.
     admin
         .call(
             0,
@@ -687,10 +691,54 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
         .unwrap();
     pager.bind_unix(&pager_sock).unwrap();
 
-    // 3. Tenant 8 mounting tenant 7's volume through SharedVolumeMount must fail with TenantMismatch.
     let client_t8 = Arc::new(Mutex::new(
         PagerClient::connect_unix(job_t8, &pager_sock).unwrap(),
     ));
+
+    // Capture raw error reply bytes for missing vol_t7 BEFORE creating vol_t7.
+    let spoofed_open =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: rvisor_warden_volume::VolumeRequest::OpenSession {
+                volume_id: vol_t7,
+                tenant_id: 7, // spoofed by sandbox!
+                job_id: job_t8,
+                placement_epoch: PlacementEpoch(1),
+                held_leases: vec![],
+            },
+        })
+        .encode_frame(11)
+        .unwrap();
+    let missing_reply_bytes = {
+        let mut c = client_t8.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vol_t7, 1, &spoofed_open).unwrap()
+    };
+    let (_, missing_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&missing_reply_bytes)
+        .expect("decode missing reply");
+    match missing_msg {
+        rvisor_warden_volume::VolumeMessage::Response(Err(err)) => {
+            assert_eq!(err.code, wire_code::NO_SUCH_VOLUME);
+        }
+        other => panic!("expected NO_SUCH_VOLUME for missing vol_t7, got: {other:?}"),
+    }
+
+    // Now create volume 70 owned by tenant 7.
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_t7,
+                config: VolumeConfig {
+                    tenant_id: 7,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 3. Tenant 8 mounting tenant 7's volume through SharedVolumeMount must fail with typed NoSuchVolume.
     let c8_tx = Arc::clone(&client_t8);
     let transport_t8_to_v7 = RelayVolumeTransport::new(vol_t7, move |vid, seq, frame| {
         let mut c = c8_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -708,41 +756,33 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
     )
     .err()
     .expect("tenant 8 must be refused when mounting tenant 7's volume through relay");
-    assert!(
-        matches!(mount_err, VolumeClientError::TenantMismatch(_)),
-        "expected TenantMismatch through relay, got: {mount_err:?}"
+    assert_eq!(
+        mount_err,
+        VolumeClientError::NoSuchVolume(vol_t7),
+        "expected typed NoSuchVolume(70) through relay (no existence oracle), got: {mount_err:?}"
     );
 
     // 4. Even if tenant 8 crafts a raw OpenSession frame claiming tenant_id = 7, the relay
-    //    MUST overwrite tenant_id with registration tenant 8, so the real volume service rejects it!
-    let spoofed_open =
-        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
-            session_id: 0,
-            seq: 1,
-            request: rvisor_warden_volume::VolumeRequest::OpenSession {
-                volume_id: vol_t7,
-                tenant_id: 7, // spoofed by sandbox!
-                job_id: job_t8,
-                placement_epoch: PlacementEpoch(1),
-                held_leases: vec![],
-            },
-        })
-        .encode_frame(11)
-        .unwrap();
+    //    MUST overwrite tenant_id with registration tenant 8, and the real volume service's reply
+    //    must be BYTE-IDENTICAL to the missing-volume reply captured above!
     let spoofed_reply_bytes = {
         let mut c = client_t8.lock().unwrap_or_else(|e| e.into_inner());
         c.volume_relay_call(vol_t7, 1, &spoofed_open).unwrap()
     };
+    assert_eq!(
+        spoofed_reply_bytes, missing_reply_bytes,
+        "wrong-tenant OpenSession wire reply must be byte-identical to missing-volume reply"
+    );
     let (_, spoofed_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&spoofed_reply_bytes)
         .expect("decode spoofed reply");
     match spoofed_msg {
         rvisor_warden_volume::VolumeMessage::Response(Err(err)) => assert_eq!(
             err.code,
-            wire_code::TENANT_MISMATCH,
-            "spoofed tenant_id=7 frame must be overwritten to 8 and rejected with TENANT_MISMATCH"
+            wire_code::NO_SUCH_VOLUME,
+            "spoofed tenant_id=7 frame must be overwritten to 8 and rejected with NO_SUCH_VOLUME"
         ),
         other => {
-            panic!("spoofed OpenSession must be rejected with TENANT_MISMATCH, got: {other:?}")
+            panic!("spoofed OpenSession must be rejected with NO_SUCH_VOLUME, got: {other:?}")
         }
     }
 
@@ -841,11 +881,64 @@ fn relay_enforces_tenant_isolation_against_real_volume_process() {
     assert_eq!(mount_t7.read(h_read, 0, payload.len()).unwrap(), payload);
     mount_t7.close(h_read).unwrap();
 
-    // PollRecalls and AnnouncePause succeed for tenant 7 on its owned session.
-    mount_t7.poll_and_handle_recalls(false).unwrap();
+    // PollRecalls (explicit real wire round-trip through the relay) and AnnouncePause succeed for
+    // tenant 7 on its owned session.
+    let t7_sid = mount_t7.session_info().session_id;
+    let poll_t7_frame =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: t7_sid,
+            seq: 500,
+            request: rvisor_warden_volume::VolumeRequest::PollRecalls {
+                volume_id: vol_t7,
+                job_id: job_t7,
+            },
+        })
+        .encode_frame(500)
+        .unwrap();
+    let poll_t7_reply_bytes = {
+        let mut c = client_t7.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vol_t7, 500, &poll_t7_frame)
+            .expect("PollRecalls round-trip for tenant 7 on its owned session must succeed")
+    };
+    let (poll_hdr, poll_msg) =
+        rvisor_warden_volume::VolumeMessage::decode_frame(&poll_t7_reply_bytes)
+            .expect("decode PollRecalls reply");
+    assert_eq!(poll_hdr.correlation_id, 500);
+    assert!(
+        matches!(
+            poll_msg,
+            rvisor_warden_volume::VolumeMessage::Response(Ok(
+                rvisor_warden_volume::VolumeResponse::Recalls { ref notices }
+            )) if notices.is_empty()
+        ),
+        "expected empty VolumeResponse::Recalls for tenant 7's owned session, got: {poll_msg:?}"
+    );
     mount_t7.announce_pause(9_999_999_999).unwrap();
 
     drop(mount_t7);
     drop(mount_t8);
     pager.shutdown();
+    drop(guard.take());
+    let _ = stderr_reader.join();
+    let stderr_log = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+    let rejection_lines: Vec<&str> = stderr_log
+        .lines()
+        .filter(|l| l.contains("OpenSession rejected"))
+        .collect();
+    assert!(
+        !rejection_lines.is_empty(),
+        "expected operator stderr log line for rejected wrong-tenant OpenSession, got stderr={stderr_log:?}"
+    );
+    for line in rejection_lines {
+        assert!(
+            line.contains("volume=70")
+                && line.contains("caller_tenant=8")
+                && line.contains("job=(1,801)"),
+            "operator log line must name volume, caller tenant, and job: {line:?}"
+        );
+        assert!(
+            !line.contains("owner"),
+            "operator log line must not name the owning tenant: {line:?}"
+        );
+    }
 }
