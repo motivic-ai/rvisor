@@ -4,8 +4,8 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls::SignatureScheme;
@@ -18,6 +18,7 @@ use rvisor_infra_svid::{
 };
 
 static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+static SIGHUP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     path: PathBuf,
@@ -84,10 +85,12 @@ where
     }
 }
 
-/// Isolated integration test binary containing only this spawner test so sending a real `SIGHUP`
-/// to `std::process::id()` cannot interfere with any other test.
+/// Isolated integration test binary for `spawn_pem_reloader` tests; tests serialize on
+/// `SIGHUP_TEST_LOCK` so sending a real `SIGHUP` to `std::process::id()` cannot interfere across
+/// tests.
 #[test]
 fn spawner_drives_sighup_and_interval_with_prompt_drop() {
+    let _guard = SIGHUP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let td = "rvisor.spawner";
     let now = now_unix_secs();
     let ca = TwoLoopAuthority::new(
@@ -194,5 +197,78 @@ fn spawner_drives_sighup_and_interval_with_prompt_drop() {
     assert!(
         elapsed < Duration::from_secs(1),
         "dropping handle with 1h interval took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn spawner_handles_sighup_and_drop_with_one_ns_interval() {
+    let _guard = SIGHUP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let td = "rvisor.spawner.short";
+    let now = now_unix_secs();
+    let ca = TwoLoopAuthority::new(
+        td,
+        now - 120,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .expect("init CA");
+
+    let server_id = SvidId::from_role(td, &SvidRole::api("us-west", "api-short")).expect("id");
+    let leaf = ca
+        .issue_leaf(&server_id, now - 60, DEFAULT_LEAF_TTL_SECS)
+        .expect("leaf");
+    let bundle = ca.trust_bundle_store().current();
+
+    let dir = TempDir::new("one-ns");
+    let paths = dir.paths(td);
+    write_svid_pem_files(&paths, &leaf, &bundle).expect("write leaf");
+    let loaded = load_svid_from_pem_files(&paths).expect("load leaf");
+    let reloader =
+        PemSvidReloader::from_loaded(paths, &loaded).with_expected_role(SvidRoleKind::Api);
+
+    let (interval_tx, interval_rx) = mpsc::channel::<()>();
+    let (sighup_tx, sighup_rx) = mpsc::channel::<Result<PemReloadOutcome, String>>();
+    let interval_ticks = Arc::new(AtomicUsize::new(0));
+    let interval_ticks_cb = Arc::clone(&interval_ticks);
+
+    let handle = spawn_pem_reloader(
+        reloader.clone(),
+        Some(Duration::from_nanos(1)),
+        move |trigger, res| match trigger {
+            PemReloadTrigger::Interval => {
+                if interval_ticks_cb.fetch_add(1, Ordering::Relaxed) == 4 {
+                    let _ = interval_tx.send(());
+                }
+            }
+            PemReloadTrigger::Sighup => {
+                let mapped = res.cloned().map_err(|e| e.to_string());
+                let _ = sighup_tx.send(mapped);
+            }
+        },
+    )
+    .expect("spawn 1ns pem reloader");
+
+    // Confirm the 1ns interval loop is actively ticking before sending SIGHUP.
+    interval_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for 1ns interval ticks");
+    assert!(interval_ticks.load(Ordering::Relaxed) >= 5);
+
+    // Send a real SIGHUP to our own PID; the 1ns interval must not starve it.
+    send_sighup_to_self();
+    let sighup_outcome = sighup_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for SIGHUP event under 1ns interval");
+    assert_eq!(sighup_outcome, Ok(PemReloadOutcome::Swapped(server_id)));
+    assert!(reloader.reloads_succeeded() >= 1);
+
+    // Dropping the handle must return promptly even under a 1ns interval.
+    let start = Instant::now();
+    drop(handle);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "dropping handle with 1ns interval took too long: {elapsed:?}"
     );
 }
