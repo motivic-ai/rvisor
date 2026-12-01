@@ -23,9 +23,12 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +41,6 @@
 #error "ckpt.c needs CUDA 12.8+ headers (cuCheckpoint* types)"
 #endif
 
-#define PATTERN 0xCD
 #define WATCHDOG_S 30
 
 static double now_ms(void) {
@@ -124,16 +126,40 @@ struct hold {
     size_t managed_n;
 };
 
+static uint64_t pattern_word(uint64_t idx) {
+    return (idx * 0x9e3779b97f4a7c15ULL) ^ 0xcdf0a55a5aa50fcdULL;
+}
+
 static int hold_alloc(struct hold *h, size_t mib, int managed) {
     CUdevice d;
     CUcontext ctx;
     CUresult r;
     h->size = mib << 20;
     if ((r = cuInit(0)) || (r = cuDeviceGet(&d, 0)) || (r = cuDevicePrimaryCtxRetain(&ctx, d)) ||
-        (r = cuCtxSetCurrent(ctx)) || (r = cuMemAlloc(&h->dev, h->size)) ||
-        (r = cuMemsetD8(h->dev, PATTERN, h->size))) {
+        (r = cuCtxSetCurrent(ctx)) || (r = cuMemAlloc(&h->dev, h->size))) {
         printf("  child alloc: %s (%d)\n", errname(r), (int)r);
         return 0;
+    }
+    size_t chunk = h->size < (64 << 20) ? h->size : (64 << 20);
+    if (chunk > 0) {
+        uint64_t *buf = malloc(chunk);
+        if (!buf) {
+            printf("  child alloc: host malloc failed\n");
+            return 0;
+        }
+        for (size_t off = 0; off < h->size; off += chunk) {
+            size_t n = h->size - off < chunk ? h->size - off : chunk;
+            size_t words = n / sizeof(uint64_t);
+            uint64_t base = off / sizeof(uint64_t);
+            for (size_t i = 0; i < words; i++) buf[i] = pattern_word(base + i);
+            r = cuMemcpyHtoD(h->dev + off, buf, n);
+            if (r) {
+                printf("  child fill cuMemcpyHtoD: %s (%d)\n", errname(r), (int)r);
+                free(buf);
+                return 0;
+            }
+        }
+        free(buf);
     }
     if (managed) {
         h->managed_n = (64 << 20) / sizeof(int);
@@ -149,11 +175,11 @@ static int hold_alloc(struct hold *h, size_t mib, int managed) {
 }
 
 static size_t hold_verify_mismatches(struct hold *h, int *copy_ok) {
-    size_t chunk = 64 << 20;
-    unsigned char *buf = malloc(chunk);
-    if (!buf) {
+    size_t chunk = h->size < (64 << 20) ? h->size : (64 << 20);
+    uint64_t *buf = chunk ? malloc(chunk) : NULL;
+    if (chunk && !buf) {
         *copy_ok = 0;
-        return h->size;
+        return h->size / sizeof(uint64_t);
     }
     *copy_ok = 1;
     size_t mismatches = 0;
@@ -163,11 +189,13 @@ static size_t hold_verify_mismatches(struct hold *h, int *copy_ok) {
         if (r) {
             printf("  child verify cuMemcpyDtoH: %s (%d)\n", errname(r), (int)r);
             *copy_ok = 0;
-            mismatches += n;
+            mismatches += n / sizeof(uint64_t);
             break;
         }
-        for (size_t i = 0; i < n; i++) {
-            if (buf[i] != PATTERN) mismatches++;
+        size_t words = n / sizeof(uint64_t);
+        uint64_t base = off / sizeof(uint64_t);
+        for (size_t i = 0; i < words; i++) {
+            if (buf[i] != pattern_word(base + i)) mismatches++;
         }
     }
     for (size_t i = 0; i < h->managed_n; i++) {
@@ -272,23 +300,54 @@ static void append_buf(char *dst, size_t cap, size_t *len, const char *src, ssiz
     dst[*len] = '\0';
 }
 
+static void close_fd(int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static void decode_status(int st, int *rc, int *sig) {
+    if (WIFEXITED(st)) *rc = WEXITSTATUS(st);
+    else if (WIFSIGNALED(st)) *sig = WTERMSIG(st);
+}
+
+static int wait_pid_ms(pid_t pid, int *status, int ms, int honor_abort) {
+    double end = now_ms() + ms;
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid) return 1;
+        if (w < 0 && errno != EINTR) return -1;
+        if ((honor_abort && g_cycle_abort_sig) || now_ms() >= end) return 0;
+        usleep(10000);
+    }
+}
+
+static int parse_u64_field(const char *p, size_t *out) {
+    if (*p < '0' || *p > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (errno || end == p || (*end != '\0' && *end != ' ')) return 0;
+    *out = (size_t)v;
+    return 1;
+}
+
 static void run_subcmd(const char *const argv[], int use_path, int close_fd1, int close_fd2,
                        double deadline, struct subcmd_res *res) {
     memset(res, 0, sizeof *res);
     res->exit_code = -1;
-
-    int out_p[2] = {-1, -1};
-    int err_p[2] = {-1, -1};
-    if (pipe(out_p) != 0) {
-        res->failed_syscall = "pipe";
-        res->failed_errno = errno;
+    if (remaining_ms(deadline) <= 0) {
+        res->timed_out = 1;
         return;
     }
-    if (pipe(err_p) != 0) {
+
+    int out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
+    if (pipe(out_p) != 0 || pipe(err_p) != 0) {
         res->failed_syscall = "pipe";
         res->failed_errno = errno;
-        close(out_p[0]);
-        close(out_p[1]);
+        close_fd(&out_p[0]);
+        close_fd(&out_p[1]);
         return;
     }
 
@@ -326,13 +385,17 @@ static void run_subcmd(const char *const argv[], int use_path, int close_fd1, in
     close(out_p[1]);
     close(err_p[1]);
 
-    size_t out_len = 0, err_len = 0;
-    int out_open = 1, err_open = 1;
-    int reaped = 0;
-    int status = 0;
+    struct pollfd pfds[2] = {
+        {.fd = out_p[0], .events = POLLIN},
+        {.fd = err_p[0], .events = POLLIN},
+    };
+    char *bufs[2] = {res->out, res->err};
+    size_t caps[2] = {sizeof res->out, sizeof res->err};
+    size_t lens[2] = {0, 0};
+    int reaped = 0, status = 0;
     char tmp[512];
 
-    while (out_open || err_open || !reaped) {
+    while (pfds[0].fd >= 0 || pfds[1].fd >= 0 || !reaped) {
         if (!reaped) {
             pid_t w = waitpid(pid, &status, WNOHANG);
             if (w == pid) reaped = 1;
@@ -342,46 +405,16 @@ static void run_subcmd(const char *const argv[], int use_path, int close_fd1, in
                 break;
             }
         }
-
         int rem = remaining_ms(deadline);
         if (rem <= 0) {
             res->timed_out = 1;
-            if (!reaped) {
-                kill(pid, SIGKILL);
-                for (int i = 0; i < 100; i++) {
-                    pid_t w = waitpid(pid, &status, WNOHANG);
-                    if (w == pid || (w < 0 && errno == ECHILD)) {
-                        reaped = 1;
-                        break;
-                    }
-                    usleep(10000);
-                }
-            }
             break;
         }
-
-        if (!out_open && !err_open) {
+        if (pfds[0].fd < 0 && pfds[1].fd < 0) {
             if (!reaped) usleep(10000);
             continue;
         }
-
-        struct pollfd pfds[2];
-        int nfds = 0;
-        int out_idx = -1, err_idx = -1;
-        if (out_open) {
-            out_idx = nfds;
-            pfds[nfds].fd = out_p[0];
-            pfds[nfds].events = POLLIN;
-            nfds++;
-        }
-        if (err_open) {
-            err_idx = nfds;
-            pfds[nfds].fd = err_p[0];
-            pfds[nfds].events = POLLIN;
-            nfds++;
-        }
-        int slice = reaped ? 20 : (rem < 50 ? rem : 50);
-        int pr = poll(pfds, (nfds_t)nfds, slice);
+        int pr = poll(pfds, 2, reaped ? 20 : (rem < 50 ? rem : 50));
         if (pr < 0) {
             if (errno == EINTR) continue;
             res->failed_syscall = "poll";
@@ -392,121 +425,86 @@ static void run_subcmd(const char *const argv[], int use_path, int close_fd1, in
             if (reaped) break;
             continue;
         }
-        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(out_p[0], tmp, sizeof tmp);
-            if (n > 0) append_buf(res->out, sizeof res->out, &out_len, tmp, n);
-            else if (n == 0 || (n < 0 && errno != EINTR)) out_open = 0;
-        }
-        if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(err_p[0], tmp, sizeof tmp);
-            if (n > 0) append_buf(res->err, sizeof res->err, &err_len, tmp, n);
-            else if (n == 0 || (n < 0 && errno != EINTR)) err_open = 0;
+        for (int i = 0; i < 2; i++) {
+            if (pfds[i].fd >= 0 && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t n = read(pfds[i].fd, tmp, sizeof tmp);
+                if (n > 0) append_buf(bufs[i], caps[i], &lens[i], tmp, n);
+                else if (n == 0 || (n < 0 && errno != EINTR)) pfds[i].fd = -1;
+            }
         }
     }
 
     close(out_p[0]);
     close(err_p[0]);
-
-    if (reaped) {
-        if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
-        else if (WIFSIGNALED(status)) res->term_sig = WTERMSIG(status);
+    if (!reaped) {
+        kill(pid, SIGKILL);
+        reaped = wait_pid_ms(pid, &status, 1000, 0) == 1;
     }
+    if (reaped) decode_status(status, &res->exit_code, &res->term_sig);
     sanitize_line(res->out);
     sanitize_line(res->err);
 }
 
-struct line_reader {
-    int fd;
-    char buf[4096];
-    size_t len;
-};
-
-static int read_line_until(struct line_reader *lr, double deadline, char *line, size_t cap,
-                           int *eof_out, int *timed_out, int *sys_errno) {
-    *eof_out = 0;
-    *timed_out = 0;
-    *sys_errno = 0;
+static int read_until_prefix(int fd, const char *prefix, double deadline, char *out, size_t cap,
+                             int *eof_out, int *timed_out, int *sys_errno) {
+    size_t plen = strlen(prefix);
+    char line[512];
+    *eof_out = *timed_out = *sys_errno = 0;
+    out[0] = '\0';
     for (;;) {
-        char *nl = memchr(lr->buf, '\n', lr->len);
-        if (nl) {
-            size_t linelen = (size_t)(nl - lr->buf);
-            size_t copy = linelen < cap - 1 ? linelen : cap - 1;
-            memcpy(line, lr->buf, copy);
-            line[copy] = '\0';
-            size_t rem_len = lr->len - (linelen + 1);
-            memmove(lr->buf, nl + 1, rem_len);
-            lr->len = rem_len;
-            sanitize_line(line);
-            return 1;
+        size_t len = 0;
+        for (;;) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0) {
+                *timed_out = 1;
+                return 0;
+            }
+            struct pollfd pfd = {.fd = fd, .events = POLLIN};
+            int pr = poll(&pfd, 1, rem < 50 ? rem : 50);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                *sys_errno = errno;
+                return 0;
+            }
+            if (pr == 0) continue;
+            char c;
+            ssize_t n = read(fd, &c, 1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                *sys_errno = errno;
+                return 0;
+            }
+            if (n == 0) {
+                if (len == 0) {
+                    *eof_out = 1;
+                    return 0;
+                }
+                break;
+            }
+            if (c == '\n') break;
+            if (len + 1 < sizeof line) line[len++] = c;
         }
-        if (lr->len >= sizeof lr->buf - 1) {
-            size_t copy = lr->len < cap - 1 ? lr->len : cap - 1;
-            memcpy(line, lr->buf, copy);
-            line[copy] = '\0';
-            lr->len = 0;
-            sanitize_line(line);
-            return 1;
-        }
-        int rem = remaining_ms(deadline);
-        if (rem <= 0) {
-            *timed_out = 1;
-            return 0;
-        }
-        struct pollfd pfd = {.fd = lr->fd, .events = POLLIN};
-        int slice = rem < 50 ? rem : 50;
-        int pr = poll(&pfd, 1, slice);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            *sys_errno = errno;
-            return 0;
-        }
-        if (pr == 0) continue;
-        ssize_t n = read(lr->fd, lr->buf + lr->len, sizeof lr->buf - 1 - lr->len);
-        if (n > 0) {
-            lr->len += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) {
-            *sys_errno = errno;
-            return 0;
-        }
-        if (lr->len > 0) {
-            size_t copy = lr->len < cap - 1 ? lr->len : cap - 1;
-            memcpy(line, lr->buf, copy);
-            line[copy] = '\0';
-            lr->len = 0;
-            sanitize_line(line);
-            return 1;
-        }
-        *eof_out = 1;
-        return 0;
+        line[len] = '\0';
+        sanitize_line(line);
+        snprintf(out, cap, "%s", line);
+        if (strncmp(line, prefix, plen) == 0) return 1;
     }
 }
 
 static void cleanup_target(pid_t target_pid, int *to_fd, int *from_fd,
                            const char *helper_path, int maybe_quiesced) {
-    if (*to_fd >= 0) {
-        close(*to_fd);
-        *to_fd = -1;
-    }
-    if (*from_fd >= 0) {
-        close(*from_fd);
-        *from_fd = -1;
-    }
+    close_fd(to_fd);
+    close_fd(from_fd);
     if (target_pid <= 0) return;
 
     int st = 0;
-    pid_t w = waitpid(target_pid, &st, WNOHANG);
-    if (w == target_pid || (w < 0 && errno == ECHILD)) return;
+    int r = wait_pid_ms(target_pid, &st, 0, 0);
+    if (r == 1 || (r < 0 && errno == ECHILD)) return;
 
     kill(target_pid, SIGCONT);
     kill(target_pid, SIGKILL);
-    for (int i = 0; i < 100; i++) {
-        w = waitpid(target_pid, &st, WNOHANG);
-        if (w == target_pid || (w < 0 && errno == ECHILD)) return;
-        usleep(20000);
-    }
+    r = wait_pid_ms(target_pid, &st, 2000, 0);
+    if (r == 1 || (r < 0 && errno == ECHILD)) return;
 
     if (maybe_quiesced && helper_path) {
         char pid_str[32];
@@ -517,46 +515,54 @@ static void cleanup_target(pid_t target_pid, int *to_fd, int *from_fd,
         run_subcmd(rargv, 0, -1, -1, now_ms() + 5000.0, &rres);
         kill(target_pid, SIGCONT);
         kill(target_pid, SIGKILL);
-        for (int i = 0; i < 100; i++) {
-            w = waitpid(target_pid, &st, WNOHANG);
-            if (w == target_pid || (w < 0 && errno == ECHILD)) return;
-            usleep(20000);
-        }
+        wait_pid_ms(target_pid, &st, 2000, 0);
     }
 }
 
-static void print_step_subcmd(const char *step, const struct subcmd_res *r, double ms) {
+static void emit_step_fail(const char *step, const char *fmt, ...) {
+    char msg[1536];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    printf("step=%s %s\nckpt_cycle: FAIL step=%s %s\n", step, msg, step, msg);
+    fflush(stdout);
+}
+
+static void print_subcmd(const char *prefix, const char *step, const char *extra,
+                         const struct subcmd_res *r, double ms) {
     if (r->failed_syscall) {
-        printf("step=%s syscall=%s errno=%d (%s) ms=%.2f\n",
-               step, r->failed_syscall, r->failed_errno, strerror(r->failed_errno), ms);
-    } else if (r->err[0]) {
-        printf("step=%s exit=%d sig=%d timeout=%d ms=%.2f out=\"%s\" err=\"%s\"\n",
-               step, r->exit_code, r->term_sig, r->timed_out, ms, r->out, r->err);
+        printf("%sstep=%s syscall=%s errno=%d (%s) ms=%.2f\n",
+               prefix, step, r->failed_syscall, r->failed_errno, strerror(r->failed_errno), ms);
     } else {
-        printf("step=%s exit=%d sig=%d timeout=%d ms=%.2f out=\"%s\"\n",
-               step, r->exit_code, r->term_sig, r->timed_out, ms, r->out);
+        printf("%sstep=%s%s exit=%d sig=%d timeout=%d ms=%.2f out=\"%s\"",
+               prefix, step, extra, r->exit_code, r->term_sig, r->timed_out, ms, r->out);
+        if (r->err[0]) printf(" err=\"%s\"", r->err);
+        putchar('\n');
     }
     fflush(stdout);
 }
 
-static void print_fail_subcmd(const char *step, const char *extra, const struct subcmd_res *r,
-                              double ms) {
-    if (r->failed_syscall) {
-        printf("ckpt_cycle: FAIL step=%s syscall=%s errno=%d (%s) ms=%.2f\n",
-               step, r->failed_syscall, r->failed_errno, strerror(r->failed_errno), ms);
-    } else if (r->err[0]) {
-        printf("ckpt_cycle: FAIL step=%s%s exit=%d sig=%d timeout=%d ms=%.2f out=\"%s\" err=\"%s\"\n",
-               step, extra, r->exit_code, r->term_sig, r->timed_out, ms, r->out, r->err);
-    } else {
-        printf("ckpt_cycle: FAIL step=%s%s exit=%d sig=%d timeout=%d ms=%.2f out=\"%s\"\n",
-               step, extra, r->exit_code, r->term_sig, r->timed_out, ms, r->out);
+static int run_cycle_step(const char *step, const char *const argv[], int use_path,
+                          const char *expect_prefix, const char *fail_extra,
+                          int close_fd1, int close_fd2, double deadline, double *ms_out) {
+    struct subcmd_res res;
+    double t0 = now_ms();
+    run_subcmd(argv, use_path, close_fd1, close_fd2, deadline, &res);
+    double ms = now_ms() - t0;
+    if (ms_out) *ms_out = ms;
+    print_subcmd("", step, "", &res, ms);
+    int bad = res.failed_syscall || res.timed_out || res.term_sig || res.exit_code != 0 ||
+              (expect_prefix && strncmp(res.out, expect_prefix, strlen(expect_prefix)) != 0);
+    if (bad) {
+        print_subcmd("ckpt_cycle: FAIL ", step, fail_extra, &res, ms);
+        return 0;
     }
-    fflush(stdout);
+    return 1;
 }
 
 static int cycle_main(const char *self_exe, const char *helper_path, size_t mib) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
+    struct sigaction sa = {0};
     sa.sa_handler = cycle_sig_handler;
     sigaction(SIGALRM, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -567,27 +573,17 @@ static int cycle_main(const char *self_exe, const char *helper_path, size_t mib)
     alarm(CYCLE_WATCHDOG_S);
     double deadline = now_ms() + CYCLE_WATCHDOG_S * 1000.0;
 
-    int to_child[2] = {-1, -1};
-    int from_child[2] = {-1, -1};
+    int to_child[2] = {-1, -1}, from_child[2] = {-1, -1};
     pid_t target_pid = -1;
     int maybe_quiesced = 0;
 
     double t0 = now_ms();
-    if (pipe(to_child) != 0) {
+    if (pipe(to_child) != 0 || pipe(from_child) != 0) {
         int e = errno;
-        printf("ckpt_cycle: FAIL step=spawn_target syscall=pipe errno=%d (%s) ms=%.2f\n",
-               e, strerror(e), now_ms() - t0);
-        alarm(0);
-        return 1;
-    }
-    if (pipe(from_child) != 0) {
-        int e = errno;
-        close(to_child[0]);
-        close(to_child[1]);
-        printf("ckpt_cycle: FAIL step=spawn_target syscall=pipe errno=%d (%s) ms=%.2f\n",
-               e, strerror(e), now_ms() - t0);
-        alarm(0);
-        return 1;
+        close_fd(&to_child[0]);
+        emit_step_fail("spawn_target", "syscall=pipe errno=%d (%s) ms=%.2f",
+                       e, strerror(e), now_ms() - t0);
+        goto fail;
     }
 
     char mib_str[32];
@@ -596,13 +592,10 @@ static int cycle_main(const char *self_exe, const char *helper_path, size_t mib)
     if (target_pid < 0) {
         int e = errno;
         close(to_child[0]);
-        close(to_child[1]);
-        close(from_child[0]);
         close(from_child[1]);
-        printf("ckpt_cycle: FAIL step=spawn_target syscall=fork errno=%d (%s) ms=%.2f\n",
-               e, strerror(e), now_ms() - t0);
-        alarm(0);
-        return 1;
+        emit_step_fail("spawn_target", "syscall=fork errno=%d (%s) ms=%.2f",
+                       e, strerror(e), now_ms() - t0);
+        goto fail;
     }
     if (target_pid == 0) {
         dup2(to_child[0], STDIN_FILENO);
@@ -618,52 +611,36 @@ static int cycle_main(const char *self_exe, const char *helper_path, size_t mib)
         fprintf(stderr, "exec(%s hold) errno=%d (%s)\n", self_exe, e, strerror(e));
         _exit(127);
     }
-    close(to_child[0]);
-    to_child[0] = -1;
-    close(from_child[1]);
-    from_child[1] = -1;
+    close_fd(&to_child[0]);
+    close_fd(&from_child[1]);
 
-    struct line_reader lr;
-    memset(&lr, 0, sizeof lr);
-    lr.fd = from_child[0];
-
-    char line[512] = "";
-    char last_out[512] = "";
-    int got_ready = 0;
-    int ready_pid = 0;
+    char out[512];
     int eof = 0, timed_out = 0, sys_errno = 0;
-    while (read_line_until(&lr, deadline, line, sizeof line, &eof, &timed_out, &sys_errno)) {
-        snprintf(last_out, sizeof last_out, "%s", line);
-        if (strncmp(line, "READY ", 6) == 0) {
-            sscanf(line, "READY pid=%d", &ready_pid);
-            got_ready = 1;
-            break;
-        }
-    }
+    int got_ready = read_until_prefix(from_child[0], "READY ", deadline, out, sizeof out,
+                                      &eof, &timed_out, &sys_errno);
     double spawn_ms = now_ms() - t0;
     if (!got_ready) {
-        int st = 0;
-        int rc = -1, sig = 0;
+        int st = 0, rc = -1, sig = 0;
         if (waitpid(target_pid, &st, WNOHANG) == target_pid) {
-            if (WIFEXITED(st)) rc = WEXITSTATUS(st);
-            else if (WIFSIGNALED(st)) sig = WTERMSIG(st);
+            target_pid = -1;
+            decode_status(st, &rc, &sig);
         }
         printf("step=spawn_target failed eof=%d timeout=%d errno=%d exit=%d sig=%d ms=%.2f out=\"%s\"\n",
-               eof, timed_out, sys_errno, rc, sig, spawn_ms, last_out);
+               eof, timed_out, sys_errno, rc, sig, spawn_ms, out);
         printf("ckpt_cycle: FAIL step=spawn_target eof=%d timeout=%d errno=%d exit=%d sig=%d ms=%.2f out=\"%s\"\n",
-               eof, timed_out, sys_errno, rc, sig, spawn_ms, last_out);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-        return 1;
+               eof, timed_out, sys_errno, rc, sig, spawn_ms, out);
+        fflush(stdout);
+        goto fail;
     }
-    if (ready_pid > 0 && ready_pid != (int)target_pid) {
-        printf("step=spawn_target pid_mismatch fork_pid=%d ready_pid=%d ms=%.2f\n",
-               (int)target_pid, ready_pid, spawn_ms);
-        printf("ckpt_cycle: FAIL step=spawn_target pid_mismatch fork_pid=%d ready_pid=%d ms=%.2f\n",
-               (int)target_pid, ready_pid, spawn_ms);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-        return 1;
+    size_t parsed_pid = 0;
+    pid_t ready_pid = (strncmp(out, "READY pid=", 10) == 0 && parse_u64_field(out + 10, &parsed_pid) &&
+                       parsed_pid > 0 && parsed_pid <= (size_t)INT_MAX)
+                          ? (pid_t)parsed_pid
+                          : 0;
+    if (ready_pid != target_pid) {
+        emit_step_fail("spawn_target", "pid_mismatch fork_pid=%d ready_pid=%d ms=%.2f",
+                       (int)target_pid, (int)ready_pid, spawn_ms);
+        goto fail;
     }
     printf("step=spawn_target ok pid=%d mib=%zu ms=%.2f\n", (int)target_pid, mib, spawn_ms);
     fflush(stdout);
@@ -671,154 +648,98 @@ static int cycle_main(const char *self_exe, const char *helper_path, size_t mib)
     char pid_str[32];
     snprintf(pid_str, sizeof pid_str, "%d", (int)target_pid);
 
-    struct subcmd_res qres;
+    double quiesce_ms = 0.0, resume_ms = 0.0;
     maybe_quiesced = 1;
-    t0 = now_ms();
     const char *qargv[] = {
         helper_path, "quiesce", "--timeout-ms", CYCLE_QUIESCE_TIMEOUT_MS, "--pid", pid_str, NULL};
-    run_subcmd(qargv, 0, to_child[1], from_child[0], deadline, &qres);
-    double quiesce_ms = now_ms() - t0;
-    print_step_subcmd("quiesce", &qres, quiesce_ms);
-    if (qres.failed_syscall || qres.timed_out || qres.term_sig || qres.exit_code != 0) {
-        print_fail_subcmd("quiesce", "", &qres, quiesce_ms);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, maybe_quiesced);
-        return 1;
-    }
+    if (!run_cycle_step("quiesce", qargv, 0, NULL, "", to_child[1], from_child[0], deadline,
+                        &quiesce_ms))
+        goto fail;
 
-    struct subcmd_res sqres;
-    t0 = now_ms();
-    const char *sqargv[] = {self_exe, "state", pid_str, NULL};
-    run_subcmd(sqargv, 1, to_child[1], from_child[0], deadline, &sqres);
-    double sq_ms = now_ms() - t0;
-    print_step_subcmd("state_after_quiesce", &sqres, sq_ms);
-    if (sqres.failed_syscall || sqres.timed_out || sqres.term_sig || sqres.exit_code != 0 ||
-        strncmp(sqres.out, "state=checkpointed", 18) != 0) {
-        print_fail_subcmd("state_after_quiesce", " expected=checkpointed", &sqres, sq_ms);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, maybe_quiesced);
-        return 1;
-    }
+    const char *sargv[] = {self_exe, "state", pid_str, NULL};
+    if (!run_cycle_step("state_after_quiesce", sargv, 1, "state=checkpointed",
+                        " expected=checkpointed", to_child[1], from_child[0], deadline, NULL))
+        goto fail;
 
-    struct subcmd_res rres;
-    t0 = now_ms();
     const char *rargv[] = {helper_path, "resume", "--pid", pid_str, NULL};
-    run_subcmd(rargv, 0, to_child[1], from_child[0], deadline, &rres);
-    double resume_ms = now_ms() - t0;
-    print_step_subcmd("resume", &rres, resume_ms);
-    if (rres.failed_syscall || rres.timed_out || rres.term_sig || rres.exit_code != 0) {
-        print_fail_subcmd("resume", "", &rres, resume_ms);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, maybe_quiesced);
-        return 1;
-    }
-    maybe_quiesced = 0;
+    if (!run_cycle_step("resume", rargv, 0, NULL, "", to_child[1], from_child[0], deadline,
+                        &resume_ms))
+        goto fail;
 
-    struct subcmd_res srres;
-    t0 = now_ms();
-    const char *srargv[] = {self_exe, "state", pid_str, NULL};
-    run_subcmd(srargv, 1, to_child[1], from_child[0], deadline, &srres);
-    double sr_ms = now_ms() - t0;
-    print_step_subcmd("state_after_resume", &srres, sr_ms);
-    if (srres.failed_syscall || srres.timed_out || srres.term_sig || srres.exit_code != 0 ||
-        strncmp(srres.out, "state=running", 13) != 0) {
-        print_fail_subcmd("state_after_resume", " expected=running", &srres, sr_ms);
-        alarm(0);
-        cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-        return 1;
-    }
+    if (!run_cycle_step("state_after_resume", sargv, 1, "state=running", " expected=running",
+                        to_child[1], from_child[0], deadline, NULL))
+        goto fail;
+    maybe_quiesced = 0;
 
     t0 = now_ms();
     const char msg[] = "verify\n";
-    size_t sent = 0;
-    while (sent < sizeof(msg) - 1) {
+    for (size_t sent = 0; sent < sizeof(msg) - 1;) {
         ssize_t w = write(to_child[1], msg + sent, (sizeof(msg) - 1) - sent);
         if (w > 0) {
             sent += (size_t)w;
         } else if (w < 0 && errno == EINTR) {
             if (remaining_ms(deadline) <= 0) {
-                printf("ckpt_cycle: FAIL step=verify timeout=1 ms=%.2f\n", now_ms() - t0);
-                alarm(0);
-                cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-                return 1;
+                emit_step_fail("verify", "timeout=1 ms=%.2f", now_ms() - t0);
+                goto fail;
             }
         } else {
-            int e = errno;
-            printf("ckpt_cycle: FAIL step=verify syscall=write errno=%d (%s) ms=%.2f\n",
-                   e, strerror(e), now_ms() - t0);
-            alarm(0);
-            cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-            return 1;
+            int e = w < 0 ? errno : EIO;
+            emit_step_fail("verify", "syscall=write errno=%d (%s) ms=%.2f",
+                           e, strerror(e), now_ms() - t0);
+            goto fail;
         }
     }
-    close(to_child[1]);
-    to_child[1] = -1;
+    close_fd(&to_child[1]);
 
-    char verify_line[512] = "";
-    int got_verify = 0;
-    last_out[0] = '\0';
-    while (read_line_until(&lr, deadline, line, sizeof line, &eof, &timed_out, &sys_errno)) {
-        snprintf(last_out, sizeof last_out, "%s", line);
-        if (strncmp(line, "VERIFY ", 7) == 0) {
-            snprintf(verify_line, sizeof verify_line, "%s", line);
-            got_verify = 1;
-            break;
-        }
-    }
-    close(from_child[0]);
-    from_child[0] = -1;
+    int got_verify = read_until_prefix(from_child[0], "VERIFY ", deadline, out, sizeof out,
+                                       &eof, &timed_out, &sys_errno);
+    close_fd(&from_child[0]);
 
-    int target_st = 0;
-    int target_reaped = 0;
-    while (!target_reaped) {
-        pid_t w = waitpid(target_pid, &target_st, WNOHANG);
-        if (w == target_pid) {
-            target_reaped = 1;
-            break;
-        }
-        if (w < 0 && errno != EINTR) {
-            sys_errno = errno;
-            break;
-        }
-        if (remaining_ms(deadline) <= 0) {
-            timed_out = 1;
-            break;
-        }
-        usleep(10000);
+    int target_st = 0, target_reaped = 0;
+    int wr = wait_pid_ms(target_pid, &target_st, remaining_ms(deadline), 1);
+    if (wr == 1) {
+        target_reaped = 1;
+        target_pid = -1;
+    } else if (wr < 0) {
+        if (!sys_errno) sys_errno = errno;
+    } else {
+        timed_out = 1;
     }
     double verify_ms = now_ms() - t0;
 
     int target_rc = -1, target_sig = 0;
-    if (target_reaped) {
-        if (WIFEXITED(target_st)) target_rc = WEXITSTATUS(target_st);
-        else if (WIFSIGNALED(target_st)) target_sig = WTERMSIG(target_st);
-    }
+    if (target_reaped) decode_status(target_st, &target_rc, &target_sig);
 
     int verify_ok = 0;
     size_t mismatches = 1;
     if (got_verify) {
-        const char *mm = strstr(verify_line, "mismatches=");
-        if (mm) mismatches = strtoul(mm + 11, NULL, 10);
-        if (strncmp(verify_line, "VERIFY ok", 9) == 0 && mismatches == 0) verify_ok = 1;
+        const char *mm = strstr(out, "mismatches=");
+        size_t parsed = 0;
+        int mm_ok = mm && (mm == out || mm[-1] == ' ') && parse_u64_field(mm + 11, &parsed);
+        if (mm_ok) mismatches = parsed;
+        if (mm_ok && strncmp(out, "VERIFY ok ", 10) == 0 && mismatches == 0) verify_ok = 1;
     }
 
-    const char *vout = got_verify ? verify_line : last_out;
     printf("step=verify exit=%d sig=%d timeout=%d mismatches=%zu ms=%.2f out=\"%s\"\n",
-           target_rc, target_sig, timed_out, mismatches, verify_ms, vout);
+           target_rc, target_sig, timed_out, mismatches, verify_ms, out);
     fflush(stdout);
 
     if (!verify_ok || !target_reaped || target_rc != 0 || target_sig != 0 || timed_out || sys_errno) {
         printf("ckpt_cycle: FAIL step=verify exit=%d sig=%d timeout=%d errno=%d mismatches=%zu ms=%.2f out=\"%s\"\n",
-               target_rc, target_sig, timed_out, sys_errno, mismatches, verify_ms, vout);
-        alarm(0);
-        if (!target_reaped) cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, 0);
-        return 1;
+               target_rc, target_sig, timed_out, sys_errno, mismatches, verify_ms, out);
+        fflush(stdout);
+        goto fail;
     }
 
     alarm(0);
     printf("ckpt_cycle: OK quiesce_ms=%.2f resume_ms=%.2f mismatches=0\n", quiesce_ms, resume_ms);
     fflush(stdout);
     return 0;
+
+fail:
+    alarm(0);
+    cleanup_target(target_pid, &to_child[1], &from_child[0], helper_path, maybe_quiesced);
+    return 1;
 }
 
 static int wait_byte(int sock, int secs, char *out) {
@@ -862,8 +783,7 @@ static void finish(struct child *c) {
     int ok = write(c->sock, &b, 1) == 1 && wait_byte(c->sock, 120, &b);
     printf("  child verify after the sequence: %s\n", ok ? (b == '1' ? "ok" : "FAIL") : "no reply");
     kill(c->pid, SIGCONT);
-    for (int i = 0; i < 100 && waitpid(c->pid, NULL, WNOHANG) == 0; i++) usleep(100000);
-    if (waitpid(c->pid, NULL, WNOHANG) == 0) {
+    if (wait_pid_ms(c->pid, NULL, 10000, 0) == 0) {
         kill(c->pid, SIGKILL);
         waitpid(c->pid, NULL, 0);
         printf("  child killed (did not exit)\n");

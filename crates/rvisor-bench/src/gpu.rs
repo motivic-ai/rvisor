@@ -760,41 +760,41 @@ pub fn verify_torch_output(stdout: &str) -> Result<(), String> {
 }
 
 pub fn verify_ckpt_cycle_output(stdout: &str) -> Result<(), String> {
-    let lines: Vec<&str> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return Err("ckpt_cycle produced empty output".to_owned());
-    }
+    let mut last_line: Option<&str> = None;
+    let mut explicit_fail: Option<&str> = None;
+    let mut first_err: Option<String> = None;
+    let mut ok_line: Option<&str> = None;
 
-    if let Some(fail_line) = extract_ckpt_cycle_fail_line(stdout) {
-        return Err(fail_line.to_owned());
-    }
-    for line in &lines {
-        if has_token(line, "FAIL") {
-            return Err(format!("ckpt_cycle failed: {line}"));
-        }
-    }
-
-    for line in &lines {
-        if let Some(val) = extract_kv_u64(line, "mismatches=")
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        last_line = Some(line);
+        if line.starts_with("ckpt_cycle: FAIL") {
+            explicit_fail = Some(line);
+        } else if first_err.is_none() && has_token(line, "FAIL") {
+            first_err = Some(format!("ckpt_cycle failed: {line}"));
+        } else if first_err.is_none()
+            && let Some(val) = extract_kv_u64(line, "mismatches=")
             && val != 0
         {
-            return Err(format!("ckpt_cycle reported mismatches={val}: {line}"));
+            first_err = Some(format!("ckpt_cycle reported mismatches={val}: {line}"));
+        }
+        if line.starts_with("ckpt_cycle: OK ") {
+            ok_line = Some(line);
         }
     }
 
-    let Some(ok_line) = lines
-        .iter()
-        .rev()
-        .copied()
-        .find(|l| l.starts_with("ckpt_cycle: OK"))
-    else {
+    let Some(last_line) = last_line else {
+        return Err("ckpt_cycle produced empty output".to_owned());
+    };
+    if let Some(fail_line) = explicit_fail {
+        return Err(fail_line.to_owned());
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    let Some(ok_line) = ok_line else {
         return Err(format!(
-            "ckpt_cycle output missing `ckpt_cycle: OK` line: {}",
-            lines.last().copied().unwrap_or("")
+            "ckpt_cycle output missing `ckpt_cycle: OK` line: {last_line}"
         ));
     };
 
@@ -967,6 +967,11 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
     }
     if verify_ckpt_cycle_output("step=spawn_target ok pid=2 mib=64 ms=12.34\n").is_ok() {
         return Err("self-test ckpt_cycle failed to reject missing OK line".to_owned());
+    }
+    if verify_ckpt_cycle_output("ckpt_cycle: OKx quiesce_ms=41.20 resume_ms=33.10 mismatches=0\n")
+        .is_ok()
+    {
+        return Err("self-test ckpt_cycle failed to reject malformed OK prefix".to_owned());
     }
 
     // 3. Verify NVTRACE_STATS / RVISOR_NV_STATS parser.
@@ -1716,35 +1721,27 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_cuda_root_with(rel: &str) -> Option<PathBuf> {
+    let from_path =
+        find_in_path("nvcc").and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf));
+    [
+        env::var_os("CUDA_HOME").map(PathBuf::from),
+        from_path,
+        Some(PathBuf::from("/usr/local/cuda")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|d| d.join(rel).is_file())
+}
+
 fn find_nvcc() -> Option<PathBuf> {
-    if let Some(cuda_home) = env::var_os("CUDA_HOME") {
-        let cand = PathBuf::from(cuda_home).join("bin/nvcc");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    if let Some(p) = find_in_path("nvcc") {
-        return Some(p);
-    }
-    let default = PathBuf::from("/usr/local/cuda/bin/nvcc");
-    default.is_file().then_some(default)
+    find_cuda_root_with("bin/nvcc")
+        .map(|d| d.join("bin/nvcc"))
+        .or_else(|| find_in_path("nvcc"))
 }
 
 fn find_cuda_home() -> Option<PathBuf> {
-    if let Some(cuda_home) = env::var_os("CUDA_HOME") {
-        let dir = PathBuf::from(cuda_home);
-        if dir.join("include/cuda.h").is_file() {
-            return Some(dir);
-        }
-    }
-    if let Some(nvcc) = find_nvcc()
-        && let Some(home) = nvcc.parent().and_then(Path::parent)
-        && home.join("include/cuda.h").is_file()
-    {
-        return Some(home.to_path_buf());
-    }
-    let default = PathBuf::from("/usr/local/cuda");
-    default.join("include/cuda.h").is_file().then_some(default)
+    find_cuda_root_with("include/cuda.h")
 }
 
 fn find_cc() -> Option<PathBuf> {
@@ -1786,29 +1783,21 @@ fn build_ckpt_probe(
         .ok_or_else(|| "CUDA headers (include/cuda.h) not found in CUDA_HOME or PATH".to_owned())?;
     let stubs = find_cuda_stubs_dir(&cuda_home)
         .ok_or_else(|| format!("libcuda.so stub not found under {}", cuda_home.display()))?;
-    let inc = cuda_home.join("include");
-
-    let run_cc = |extra: Option<&str>| -> Result<PathBuf, String> {
-        let mut cmd = Command::new(&cc);
-        cmd.arg("-O2").arg("-I").arg(&inc).arg("-L").arg(&stubs);
-        if let Some(flag) = extra {
-            cmd.arg(flag);
-        }
-        cmd.arg("-o")
-            .arg(out)
-            .arg(&src)
-            .args(["-lcuda", "-ldl", "-lpthread"]);
-        match run_cmd_capture_both(cmd, Duration::from_secs(60), stop, false, || {}) {
-            Ok(_) if out.is_file() => Ok(out.to_path_buf()),
-            Ok(_) => Err(format!("cc did not produce {}", out.display())),
-            Err(e) => Err(format!("cc ckpt.c failed: {e}")),
-        }
-    };
-
-    match run_cc(None) {
-        Ok(p) => Ok(p),
-        Err(e) if stop.load(Ordering::Acquire) => Err(e),
-        Err(_) => run_cc(Some("-DNO_CUSTOM_STORAGE")),
+    let mut cmd = Command::new(&cc);
+    cmd.arg("-O2")
+        .arg("-DNO_CUSTOM_STORAGE")
+        .arg("-I")
+        .arg(cuda_home.join("include"))
+        .arg("-L")
+        .arg(&stubs)
+        .arg("-o")
+        .arg(out)
+        .arg(&src)
+        .args(["-lcuda", "-ldl", "-lpthread"]);
+    match run_cmd_capture_both(cmd, Duration::from_secs(60), stop, false, || {}) {
+        Ok(_) if out.is_file() => Ok(out.to_path_buf()),
+        Ok(_) => Err(format!("cc did not produce {}", out.display())),
+        Err(e) => Err(format!("cc ckpt.c failed: {e}")),
     }
 }
 
@@ -3868,6 +3857,12 @@ mod tests {
         assert!(verify_ckpt_cycle_output("step=spawn_target ok pid=2 mib=64 ms=10.50\n").is_err());
         assert!(
             verify_ckpt_cycle_output("ckpt_cycle: OK quiesce_ms=42.10 mismatches=0\n").is_err()
+        );
+        assert!(
+            verify_ckpt_cycle_output(
+                "ckpt_cycle: OKx quiesce_ms=42.10 resume_ms=31.25 mismatches=0\n"
+            )
+            .is_err()
         );
         assert!(verify_ckpt_cycle_output("").is_err());
     }
