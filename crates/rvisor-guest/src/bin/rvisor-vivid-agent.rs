@@ -26,7 +26,7 @@ fn main() {
         ["-V" | "--version"] => println!("{BINARY_NAME} {BINARY_VERSION_TAG}"),
         ["-h" | "--help"] => println!("{USAGE}"),
         _ => {
-            eprintln!("error: expected `--stdio`\n{USAGE}");
+            eprintln!("error: expected `--stdio`; {USAGE}");
             process::exit(2);
         }
     }

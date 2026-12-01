@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, getpgid, kill_process, test_kill_process};
+use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process, setpgid, test_kill_process};
 use rvisor_guest::BINARY_VERSION_TAG;
 use rvisor_guest::agent::{
     AgentConfig, AgentError, CONTROL_ERR_MALFORMED_FRAME, CONTROL_ERR_PAYLOAD_TOO_LARGE,
@@ -32,6 +32,7 @@ use rvisor_protocol::{
 const LONG_TIMEOUT_MS: u64 = 30_000;
 const SHORT_TIMEOUT_MS: u64 = 1_500;
 const WAIT_DEADLINE: Duration = Duration::from_secs(10);
+const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -44,9 +45,7 @@ fn require_sh() -> bool {
     }
 }
 
-struct TempDir {
-    path: PathBuf,
-}
+struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
@@ -56,17 +55,17 @@ impl TempDir {
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
+        Self(path)
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        &self.0
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -121,7 +120,8 @@ impl Drop for PidGuard {
 
 struct AgentSession {
     client: Option<UnixStream>,
-    handle: Option<thread::JoinHandle<Result<(), AgentError>>>,
+    done_rx: mpsc::Receiver<Result<(), AgentError>>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl AgentSession {
@@ -134,9 +134,13 @@ impl AgentSession {
         client
             .set_write_timeout(Some(WAIT_DEADLINE))
             .expect("set_write_timeout");
-        let handle = thread::spawn(move || serve(server, server_writer, config));
+        let (tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(serve(server, server_writer, config));
+        });
         Self {
             client: Some(client),
+            done_rx,
             handle: Some(handle),
         }
     }
@@ -168,13 +172,68 @@ impl AgentSession {
         }
     }
 
+    fn send(&mut self, version: u16, corr_id: u64, msg: &WardenControlMessage) {
+        send_frame(self.client(), version, corr_id, msg);
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        self.client().write_all(bytes).expect("write raw bytes");
+        self.client().flush().expect("flush raw bytes");
+    }
+
+    fn recv_exec(&mut self, corr_id: u64) -> WardenExecResult {
+        let (hdr, msg) = recv_frame(self.client()).expect("expected ExecResult frame");
+        assert_eq!(hdr.correlation_id, corr_id);
+        match msg {
+            WardenControlMessage::ExecResult(res) => res,
+            other => panic!("expected ExecResult, got {other:?}"),
+        }
+    }
+
+    fn exec(&mut self, version: u16, corr_id: u64, req: WardenExec) -> WardenExecResult {
+        self.send(version, corr_id, &WardenControlMessage::Exec(req));
+        self.recv_exec(corr_id)
+    }
+
+    fn recv_error_code(&mut self, corr_id: u64) -> i32 {
+        let (hdr, msg) = recv_frame(self.client()).expect("expected Error frame");
+        assert_eq!(hdr.correlation_id, corr_id);
+        match msg {
+            WardenControlMessage::Error { code, .. } => code,
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+    }
+
     fn close_and_join(mut self) -> Result<(), AgentError> {
         drop(self.client.take());
-        self.handle
-            .take()
-            .expect("session handle")
-            .join()
-            .expect("agent thread panicked")
+        let res = self.done_rx.recv().expect("agent thread panicked");
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        res
+    }
+
+    fn close_and_join_timeout(mut self, timeout: Duration, label: &str) -> Result<(), AgentError> {
+        drop(self.client.take());
+        let handle = self.handle.take();
+        let res = self.done_rx.recv_timeout(timeout).unwrap_or_else(|_| {
+            panic!("serve did not return within {timeout:?} after peer closed ({label})")
+        });
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        res
+    }
+
+    fn expect_eof_and_malformed(mut self) {
+        assert!(
+            recv_frame(self.client()).is_none(),
+            "expected EOF after fatal frame error"
+        );
+        assert!(matches!(
+            self.close_and_join(),
+            Err(AgentError::MalformedFrame(_))
+        ));
     }
 }
 
@@ -234,18 +293,31 @@ fn sh_exec(script: &str, timeout_ms: Option<u64>) -> WardenExec {
     }
 }
 
+fn exited(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> WardenExecResult {
+    WardenExecResult::Exited {
+        exit_code,
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    }
+}
+
+fn assert_failed_code(res: WardenExecResult, expected: i32) {
+    assert!(
+        matches!(res, WardenExecResult::Failed { code, .. } if code == expected),
+        "expected Failed({expected}), got {res:?}"
+    );
+}
+
 fn make_fifo(path: &Path) {
-    let child = ChildGuard::new(
+    let status = ChildGuard::new(
         Command::new("/bin/sh")
-            .arg("-c")
-            .arg("mkfifo \"$1\"")
-            .arg("--")
+            .args(["-c", "mkfifo \"$1\"", "--"])
             .arg(path)
             .stdin(Stdio::null())
             .spawn()
             .expect("spawn mkfifo"),
-    );
-    let status = child.wait();
+    )
+    .wait();
     assert!(status.success(), "mkfifo failed for {}", path.display());
 }
 
@@ -344,8 +416,7 @@ fn hello_negotiation_second_hello_and_unsupported_messages() {
     assert_eq!(ver, PROTOCOL_VERSION);
 
     // Second Hello re-negotiates as the warden does and keeps the session open.
-    let ver2 = session.handshake(2);
-    assert_eq!(ver2, PROTOCOL_VERSION);
+    assert_eq!(session.handshake(2), PROTOCOL_VERSION);
 
     // Unsupported version ranges return UNEXPECTED_MESSAGE and keep the session open.
     for (corr, (min_v, max_v)) in [(3, (1, 2)), (4, (99, 100)), (5, (3, 2))] {
@@ -357,66 +428,33 @@ fn hello_negotiation_second_hello_and_unsupported_messages() {
                 max_protocol_version: max_v,
             },
         );
-        let (hdr, msg) = recv_frame(session.client()).expect("error reply for bad version");
-        assert_eq!(hdr.correlation_id, corr);
-        assert!(matches!(
-            msg,
-            WardenControlMessage::Error {
-                code: CONTROL_ERR_UNEXPECTED_MESSAGE,
-                ..
-            }
-        ));
+        assert_eq!(
+            session.recv_error_code(corr),
+            CONTROL_ERR_UNEXPECTED_MESSAGE
+        );
     }
 
     // Known message not supported by the Vivid agent gets UNEXPECTED_MESSAGE and keeps open.
-    send_frame(session.client(), ver, 6, &WardenControlMessage::QueryStatus);
-    let (hdr, msg) = recv_frame(session.client()).expect("error reply for QueryStatus");
-    assert_eq!(hdr.correlation_id, 6);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_UNEXPECTED_MESSAGE,
-            ..
-        }
-    ));
+    session.send(ver, 6, &WardenControlMessage::QueryStatus);
+    assert_eq!(session.recv_error_code(6), CONTROL_ERR_UNEXPECTED_MESSAGE);
 
     // Unknown msg_type with intact frame boundaries gets MALFORMED_FRAME (matching warden) and keeps open.
-    let unknown_hdr = FrameHeader {
+    let mut raw = FrameHeader {
         version: ver,
         msg_type: 999,
         payload_len: 3,
         correlation_id: 7,
-    };
-    let mut raw = unknown_hdr.encode().to_vec();
+    }
+    .encode()
+    .to_vec();
     raw.extend_from_slice(&[1, 2, 3]);
-    session.client().write_all(&raw).unwrap();
-    session.client().flush().unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error reply for unknown msg_type");
-    assert_eq!(hdr.correlation_id, 7);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
+    session.send_raw(&raw);
+    assert_eq!(session.recv_error_code(7), CONTROL_ERR_MALFORMED_FRAME);
 
     // Session is still healthy after all of the above.
-    send_frame(
-        session.client(),
-        ver,
-        8,
-        &WardenControlMessage::Exec(sh_exec("printf ok", Some(LONG_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("exec result after unsupported msg");
-    assert_eq!(hdr.correlation_id, 8);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"ok".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(ver, 8, sh_exec("printf ok", Some(LONG_TIMEOUT_MS))),
+        exited(0, b"ok", b"")
     );
     assert!(session.close_and_join().is_ok());
 }
@@ -431,38 +469,20 @@ fn messages_before_hello_match_warden() {
 
     // Unsupported control message before Hello returns UNEXPECTED_MESSAGE and keeps open.
     send_default_frame(session.client(), 10, &WardenControlMessage::QueryStatus);
-    let (hdr, msg) = recv_frame(session.client()).expect("error reply before hello");
-    assert_eq!(hdr.correlation_id, 10);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_UNEXPECTED_MESSAGE,
-            ..
-        }
-    ));
+    assert_eq!(session.recv_error_code(10), CONTROL_ERR_UNEXPECTED_MESSAGE);
 
     // Valid v3 Exec before Hello runs and keeps session open, matching warden where Hello is optional.
-    send_frame(
-        session.client(),
-        EXEC_PROTOCOL_VERSION,
-        11,
-        &WardenControlMessage::Exec(sh_exec("printf pre-hello", Some(LONG_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("exec result before hello");
-    assert_eq!(hdr.correlation_id, 11);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"pre-hello".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(
+            EXEC_PROTOCOL_VERSION,
+            11,
+            sh_exec("printf pre-hello", Some(LONG_TIMEOUT_MS)),
+        ),
+        exited(0, b"pre-hello", b"")
     );
 
     // Hello after prior messages still negotiates cleanly.
-    let ver = session.handshake(12);
-    assert_eq!(ver, PROTOCOL_VERSION);
-
+    assert_eq!(session.handshake(12), PROTOCOL_VERSION);
     assert!(session.close_and_join().is_ok());
 }
 
@@ -477,25 +497,17 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
 
     // 1. Exec with argc == 0 (fails WardenExec::decode with InvalidField).
     let empty_argv_payload = [0u8, 0u8];
-    let hdr1 = FrameHeader {
+    let mut raw1 = FrameHeader {
         version: ver,
         msg_type: 115,
         payload_len: empty_argv_payload.len() as u32,
         correlation_id: 20,
-    };
-    let mut raw1 = hdr1.encode().to_vec();
+    }
+    .encode()
+    .to_vec();
     raw1.extend_from_slice(&empty_argv_payload);
-    session.client().write_all(&raw1).unwrap();
-    session.client().flush().unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for empty argv");
-    assert_eq!(hdr.correlation_id, 20);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
+    session.send_raw(&raw1);
+    assert_eq!(session.recv_error_code(20), CONTROL_ERR_MALFORMED_FRAME);
 
     // 2. Valid Exec bytes plus trailing garbage bytes (fails decode with TrailingBytes).
     let mut valid_frame = WardenControlMessage::Exec(sh_exec("true", Some(LONG_TIMEOUT_MS)))
@@ -504,36 +516,49 @@ fn invalid_exec_payload_replies_and_keeps_session_open() {
     let orig_len = u32::from_le_bytes(valid_frame[8..12].try_into().unwrap());
     valid_frame[8..12].copy_from_slice(&(orig_len + 2).to_le_bytes());
     valid_frame.extend_from_slice(&[0xAA, 0xBB]);
-    session.client().write_all(&valid_frame).unwrap();
-    session.client().flush().unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for trailing bytes");
-    assert_eq!(hdr.correlation_id, 21);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
+    session.send_raw(&valid_frame);
+    assert_eq!(session.recv_error_code(21), CONTROL_ERR_MALFORMED_FRAME);
 
     // 3. Valid Exec on the same session succeeds.
-    send_frame(
-        session.client(),
-        ver,
-        22,
-        &WardenControlMessage::Exec(sh_exec("printf recovered", Some(LONG_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("valid exec after bad payload");
-    assert_eq!(hdr.correlation_id, 22);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"recovered".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(ver, 22, sh_exec("printf recovered", Some(LONG_TIMEOUT_MS))),
+        exited(0, b"recovered", b"")
     );
+    assert!(session.close_and_join().is_ok());
+}
 
+#[test]
+fn exec_below_exec_protocol_version_returns_malformed_and_keeps_session_open() {
+    if !require_sh() {
+        return;
+    }
+
+    let mut session = AgentSession::start(AgentConfig::default());
+    let ver = session.handshake(1);
+
+    // Mirror WardenControlServer: a valid v2 frame header carrying msg_type 115 (Exec)
+    // fails payload decoding with InvalidDiscriminant -> MALFORMED_FRAME, framing intact.
+    let v3_frame = WardenControlMessage::Exec(sh_exec("printf nope", Some(LONG_TIMEOUT_MS)))
+        .encode_frame_with_version(EXEC_PROTOCOL_VERSION, 40)
+        .unwrap();
+    let payload = &v3_frame[FrameHeader::WIRE_LEN..];
+    let mut v2_frame = FrameHeader {
+        version: EXEC_PROTOCOL_VERSION - 1,
+        msg_type: 115,
+        payload_len: payload.len() as u32,
+        correlation_id: 40,
+    }
+    .encode()
+    .to_vec();
+    v2_frame.extend_from_slice(payload);
+    session.send_raw(&v2_frame);
+    assert_eq!(session.recv_error_code(40), CONTROL_ERR_MALFORMED_FRAME);
+
+    // Session stays open and executes a subsequent v3 Exec normally.
+    assert_eq!(
+        session.exec(ver, 41, sh_exec("printf still-open", Some(LONG_TIMEOUT_MS))),
+        exited(0, b"still-open", b"")
+    );
     assert!(session.close_and_join().is_ok());
 }
 
@@ -546,155 +571,77 @@ fn oversized_frame_replies_payload_too_large_and_closes() {
     };
     let mut session = AgentSession::start(cfg);
     let ver = session.handshake(30);
-    let big_hdr = FrameHeader {
-        version: ver,
-        msg_type: 115,
-        payload_len: 128,
-        correlation_id: 31,
-    };
-    session.client().write_all(&big_hdr.encode()).unwrap();
-    session.client().flush().unwrap();
-
-    let (hdr, msg) = recv_frame(session.client()).expect("PAYLOAD_TOO_LARGE reply");
-    assert_eq!(hdr.correlation_id, 31);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_PAYLOAD_TOO_LARGE,
-            ..
+    session.send_raw(
+        &FrameHeader {
+            version: ver,
+            msg_type: 115,
+            payload_len: 128,
+            correlation_id: 31,
         }
-    ));
-    assert!(
-        recv_frame(session.client()).is_none(),
-        "expected EOF after oversized frame"
+        .encode(),
     );
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+    assert_eq!(session.recv_error_code(31), CONTROL_ERR_PAYLOAD_TOO_LARGE);
+    session.expect_eof_and_malformed();
 
     // 2. Exceeds protocol MAX_FRAME_PAYLOAD_LEN (u32::MAX), rejected without allocating.
     let mut session = AgentSession::start(AgentConfig::default());
     let ver = session.handshake(32);
-    let huge_hdr = FrameHeader {
-        version: ver,
-        msg_type: 115,
-        payload_len: u32::MAX,
-        correlation_id: 33,
-    };
-    session.client().write_all(&huge_hdr.encode()).unwrap();
-    session.client().flush().unwrap();
-
-    let (hdr, msg) = recv_frame(session.client()).expect("PAYLOAD_TOO_LARGE reply for u32::MAX");
-    assert_eq!(hdr.correlation_id, 33);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_PAYLOAD_TOO_LARGE,
-            ..
+    session.send_raw(
+        &FrameHeader {
+            version: ver,
+            msg_type: 115,
+            payload_len: u32::MAX,
+            correlation_id: 33,
         }
-    ));
-    assert!(recv_frame(session.client()).is_none(), "expected EOF");
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+        .encode(),
+    );
+    assert_eq!(session.recv_error_code(33), CONTROL_ERR_PAYLOAD_TOO_LARGE);
+    session.expect_eof_and_malformed();
 }
 
 #[test]
 fn stream_ending_mid_frame_and_bad_headers() {
     // 1. Bad magic bytes -> MALFORMED_FRAME (corr_id 0) and close.
     let mut session = AgentSession::start(AgentConfig::default());
-    session
-        .client()
-        .write_all(&[0u8; FrameHeader::WIRE_LEN])
-        .unwrap();
-    session.client().flush().unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for bad magic");
-    assert_eq!(hdr.correlation_id, 0);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
-    assert!(recv_frame(session.client()).is_none());
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+    session.send_raw(&[0u8; FrameHeader::WIRE_LEN]);
+    assert_eq!(session.recv_error_code(0), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 
     // 2. Unsupported header version -> MALFORMED_FRAME preserving corr_id and close.
     let mut session = AgentSession::start(AgentConfig::default());
-    let bad_ver = FrameHeader {
-        version: PROTOCOL_VERSION + 42,
-        msg_type: 104,
-        payload_len: 0,
-        correlation_id: 55,
-    };
-    session.client().write_all(&bad_ver.encode()).unwrap();
-    session.client().flush().unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for unsupported version");
-    assert_eq!(hdr.correlation_id, 55);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
+    session.send_raw(
+        &FrameHeader {
+            version: PROTOCOL_VERSION + 42,
+            msg_type: 104,
+            payload_len: 0,
+            correlation_id: 55,
         }
-    ));
-    assert!(recv_frame(session.client()).is_none());
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+        .encode(),
+    );
+    assert_eq!(session.recv_error_code(55), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 
     // 3. Stream ends mid-header -> MALFORMED_FRAME (corr_id 0) and close.
     let mut session = AgentSession::start(AgentConfig::default());
     session.client().write_all(b"RVSP\x02\x00\x64").unwrap();
     session.client().shutdown(Shutdown::Write).unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for truncated header");
-    assert_eq!(hdr.correlation_id, 0);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
-    assert!(recv_frame(session.client()).is_none());
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+    assert_eq!(session.recv_error_code(0), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 
     // 4. Stream ends mid-payload -> MALFORMED_FRAME preserving corr_id and close.
     let mut session = AgentSession::start(AgentConfig::default());
     let ver = session.handshake(60);
-    let trunc_hdr = FrameHeader {
+    let hdr = FrameHeader {
         version: ver,
         msg_type: 115,
         payload_len: 16,
         correlation_id: 61,
     };
-    session.client().write_all(&trunc_hdr.encode()).unwrap();
+    session.client().write_all(&hdr.encode()).unwrap();
     session.client().write_all(&[1, 2, 3, 4]).unwrap();
     session.client().shutdown(Shutdown::Write).unwrap();
-    let (hdr, msg) = recv_frame(session.client()).expect("error for truncated payload");
-    assert_eq!(hdr.correlation_id, 61);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::Error {
-            code: CONTROL_ERR_MALFORMED_FRAME,
-            ..
-        }
-    ));
-    assert!(recv_frame(session.client()).is_none());
-    assert!(matches!(
-        session.close_and_join(),
-        Err(AgentError::MalformedFrame(_))
-    ));
+    assert_eq!(session.recv_error_code(61), CONTROL_ERR_MALFORMED_FRAME);
+    session.expect_eof_and_malformed();
 }
 
 #[test]
@@ -707,81 +654,38 @@ fn separate_stdout_stderr_exit_signal_devnull_stdin_and_default_timeout() {
     let ver = session.handshake(1);
 
     // 1. Separate stdout, stderr, and non-zero exit code.
-    send_frame(
-        session.client(),
-        ver,
-        7,
-        &WardenControlMessage::Exec(sh_exec(
-            "printf out; printf err >&2; exit 23",
-            Some(LONG_TIMEOUT_MS),
-        )),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("exec result");
-    assert_eq!(hdr.correlation_id, 7);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 23,
-            stdout: b"out".to_vec(),
-            stderr: b"err".to_vec(),
-        })
+        session.exec(
+            ver,
+            7,
+            sh_exec("printf out; printf err >&2; exit 23", Some(LONG_TIMEOUT_MS)),
+        ),
+        exited(23, b"out", b"err")
     );
 
     // 2. Exit by signal returns 128 + signo (SIGKILL = 9 -> 137).
-    send_frame(
-        session.client(),
-        ver,
-        8,
-        &WardenControlMessage::Exec(sh_exec("kill -9 $$", Some(LONG_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("signal exit result");
-    assert_eq!(hdr.correlation_id, 8);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 128 + 9,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        })
+        session.exec(ver, 8, sh_exec("kill -9 $$", Some(LONG_TIMEOUT_MS))),
+        exited(128 + 9, b"", b"")
     );
 
     // 3. Stdin is /dev/null (reading stdin gets immediate EOF without blocking).
-    send_frame(
-        session.client(),
-        ver,
-        9,
-        &WardenControlMessage::Exec(sh_exec(
-            "cat; if read _; then printf data; else printf eof; fi",
-            Some(LONG_TIMEOUT_MS),
-        )),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("stdin devnull result");
-    assert_eq!(hdr.correlation_id, 9);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"eof".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(
+            ver,
+            9,
+            sh_exec(
+                "cat; if read _; then printf data; else printf eof; fi",
+                Some(LONG_TIMEOUT_MS),
+            ),
+        ),
+        exited(0, b"eof", b"")
     );
 
     // 4. timeout_ms absent (None) falls back to DEFAULT_EXEC_TIMEOUT_MS and succeeds.
-    send_frame(
-        session.client(),
-        ver,
-        10,
-        &WardenControlMessage::Exec(sh_exec("printf default-timeout", None)),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("absent timeout result");
-    assert_eq!(hdr.correlation_id, 10);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"default-timeout".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(ver, 10, sh_exec("printf default-timeout", None)),
+        exited(0, b"default-timeout", b"")
     );
 
     assert!(session.close_and_join().is_ok());
@@ -821,175 +725,98 @@ fn workdir_env_overrides_and_failure_codes() {
     let ver = session.handshake(1);
 
     // Workdir, default env, request env override, and default PATH all apply.
-    let req = WardenExec {
-        argv: vec![
-            "sh".into(),
-            "-c".into(),
-            r#"printf '%s|%s|%s|%s' "$BASE" "$OVERRIDE" "$EXTRA" "$(pwd -P)""#.into(),
-        ],
-        env: vec![
-            ("OVERRIDE".into(), "new".into()),
-            ("EXTRA".into(), "space $ ;".into()),
-        ],
-        workdir: Some(workdir.to_str().unwrap().to_owned()),
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(session.client(), ver, 2, &WardenControlMessage::Exec(req));
-    let (hdr, msg) = recv_frame(session.client()).unwrap();
-    assert_eq!(hdr.correlation_id, 2);
     let canonical_wd = fs::canonicalize(&workdir).unwrap();
+    let expected = format!("from-config|new|space $ ;|{}", canonical_wd.display());
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: format!("from-config|new|space $ ;|{}", canonical_wd.display()).into_bytes(),
-            stderr: Vec::new(),
-        })
-    );
-
-    // Missing workdir -> -ENOENT (-2).
-    let missing_wd = WardenExec {
-        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
-        env: Vec::new(),
-        workdir: Some(
-            tmp.path()
-                .join("does-not-exist")
-                .to_str()
-                .unwrap()
-                .to_owned(),
+        session.exec(
+            ver,
+            2,
+            WardenExec {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    r#"printf '%s|%s|%s|%s' "$BASE" "$OVERRIDE" "$EXTRA" "$(pwd -P)""#.into(),
+                ],
+                env: vec![
+                    ("OVERRIDE".into(), "new".into()),
+                    ("EXTRA".into(), "space $ ;".into()),
+                ],
+                workdir: Some(workdir.to_str().unwrap().to_owned()),
+                timeout_ms: Some(LONG_TIMEOUT_MS),
+            },
         ),
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        3,
-        &WardenControlMessage::Exec(missing_wd),
+        exited(0, expected.as_bytes(), b"")
     );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -2, .. })
-    ));
 
-    // Non-directory workdir -> -ENOTDIR (-20).
-    let file_wd = WardenExec {
-        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
-        env: Vec::new(),
-        workdir: Some(regular_file.to_str().unwrap().to_owned()),
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        4,
-        &WardenControlMessage::Exec(file_wd),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -20, .. })
-    ));
-
-    // Missing program -> -ENOENT (-2).
-    let missing_prog = WardenExec {
-        argv: vec![
-            tmp.path()
-                .join("no-such-binary")
-                .to_str()
-                .unwrap()
-                .to_owned(),
-        ],
-        env: Vec::new(),
-        workdir: None,
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        5,
-        &WardenControlMessage::Exec(missing_prog),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -2, .. })
-    ));
-
-    // Non-executable program -> -EACCES (-13).
-    let perm_prog = WardenExec {
-        argv: vec![non_exec.to_str().unwrap().to_owned()],
-        env: Vec::new(),
-        workdir: None,
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        6,
-        &WardenControlMessage::Exec(perm_prog),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -13, .. })
-    ));
-
-    // Invalid executable format -> -ENOEXEC (-8).
-    let bad_exec = WardenExec {
-        argv: vec![bad_elf.to_str().unwrap().to_owned()],
-        env: Vec::new(),
-        workdir: None,
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        7,
-        &WardenControlMessage::Exec(bad_exec),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -8, .. })
-    ));
+    // Missing workdir (-ENOENT), non-directory workdir (-ENOTDIR), missing program (-ENOENT),
+    // non-executable (-EACCES), bad executable format (-ENOEXEC), over-limit timeout (-EINVAL).
+    let cases = [
+        (
+            3,
+            WardenExec {
+                workdir: Some(tmp.path().join("does-not-exist").to_str().unwrap().into()),
+                ..sh_exec("true", Some(LONG_TIMEOUT_MS))
+            },
+            -2,
+        ),
+        (
+            4,
+            WardenExec {
+                workdir: Some(regular_file.to_str().unwrap().into()),
+                ..sh_exec("true", Some(LONG_TIMEOUT_MS))
+            },
+            -20,
+        ),
+        (
+            5,
+            WardenExec {
+                argv: vec![tmp.path().join("no-such-binary").to_str().unwrap().into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: Some(LONG_TIMEOUT_MS),
+            },
+            -2,
+        ),
+        (
+            6,
+            WardenExec {
+                argv: vec![non_exec.to_str().unwrap().into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: Some(LONG_TIMEOUT_MS),
+            },
+            -13,
+        ),
+        (
+            7,
+            WardenExec {
+                argv: vec![bad_elf.to_str().unwrap().into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: Some(LONG_TIMEOUT_MS),
+            },
+            -8,
+        ),
+        (9, sh_exec("true", Some(MAX_EXEC_TIMEOUT_MS + 1)), -22),
+    ];
+    for (corr, req, code) in cases {
+        assert_failed_code(session.exec(ver, corr, req), code);
+    }
 
     // Request PATH override resolves executables from the overridden PATH.
-    let path_override = WardenExec {
-        argv: vec!["vivid-test-tool".into()],
-        env: vec![("PATH".into(), custom_bin.to_str().unwrap().to_owned())],
-        workdir: None,
-        timeout_ms: Some(LONG_TIMEOUT_MS),
-    };
-    send_frame(
-        session.client(),
-        ver,
-        8,
-        &WardenControlMessage::Exec(path_override),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"custom-path-ok".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(
+            ver,
+            8,
+            WardenExec {
+                argv: vec!["vivid-test-tool".into()],
+                env: vec![("PATH".into(), custom_bin.to_str().unwrap().into())],
+                workdir: None,
+                timeout_ms: Some(LONG_TIMEOUT_MS),
+            },
+        ),
+        exited(0, b"custom-path-ok", b"")
     );
-
-    // Timeout exceeding MAX_EXEC_TIMEOUT_MS -> -EINVAL (-22).
-    let over_timeout = sh_exec("true", Some(MAX_EXEC_TIMEOUT_MS + 1));
-    send_frame(
-        session.client(),
-        ver,
-        9,
-        &WardenControlMessage::Exec(over_timeout),
-    );
-    let (_, msg) = recv_frame(session.client()).unwrap();
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -22, .. })
-    ));
 
     assert!(session.close_and_join().is_ok());
 }
@@ -1018,21 +845,9 @@ fn timeout_kills_command_and_all_descendants() {
         tmp = pid_tmp.display(),
         pid = pid_file.display(),
     );
-    send_frame(
-        session.client(),
-        ver,
-        11,
-        &WardenControlMessage::Exec(sh_exec(&script, Some(SHORT_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("timeout reply");
-
-    assert_eq!(hdr.correlation_id, 11);
-    assert!(
-        matches!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -110, .. })
-        ),
-        "expected -110 (ETIMEDOUT), got {msg:?}"
+    assert_failed_code(
+        session.exec(ver, 11, sh_exec(&script, Some(SHORT_TIMEOUT_MS))),
+        -110,
     );
 
     let content = fs::read_to_string(&pid_file).expect("recorded pid file should exist");
@@ -1042,6 +857,10 @@ fn timeout_kills_command_and_all_descendants() {
         3,
         "expected shell + two child pids: {content:?}"
     );
+    let mut guards = PidGuard::new();
+    for &pid in &pids[1..] {
+        guards.track(pid);
+    }
     assert_pid_reaped_now(pids[0]);
     for &pid in &pids[1..] {
         assert_pid_gone(pid, WAIT_DEADLINE);
@@ -1082,28 +901,22 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
              {detach}; exit 42",
             ppid = parent_pid_file.display(),
         );
-        send_frame(
-            session.client(),
+        session.send(
             ver,
             2,
             &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
         );
-        let (hdr, msg) = recv_frame(session.client()).expect("normal exit reply with daemon");
-        assert_eq!(hdr.correlation_id, 2);
+        // Track daemon PID before waiting for the reply so it is cleaned up if the test fails.
+        let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
+        guards.track(daemon_pid);
+
         assert_eq!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Exited {
-                exit_code: 42,
-                stdout: b"parent-out".to_vec(),
-                stderr: b"parent-err".to_vec(),
-            })
+            session.recv_exec(2),
+            exited(42, b"parent-out", b"parent-err")
         );
 
         let parent_pid = parse_pid(&fs::read_to_string(&parent_pid_file).unwrap());
-        let daemon_pid = parse_pid(&fs::read_to_string(&daemon_pid_file).unwrap());
-        guards.track(daemon_pid);
         assert_ne!(daemon_pid, parent_pid);
-
         assert_pid_reaped_now(parent_pid);
         assert!(
             test_kill_process(daemon_pid).is_ok(),
@@ -1116,21 +929,9 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         );
 
         // Concurrency slot (limit 1) must be free immediately.
-        send_frame(
-            session.client(),
-            ver,
-            3,
-            &WardenControlMessage::Exec(sh_exec("printf slot-free", Some(LONG_TIMEOUT_MS))),
-        );
-        let (hdr, msg) = recv_frame(session.client()).expect("slot-free exec reply");
-        assert_eq!(hdr.correlation_id, 3);
         assert_eq!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Exited {
-                exit_code: 0,
-                stdout: b"slot-free".to_vec(),
-                stderr: Vec::new(),
-            })
+            session.exec(ver, 3, sh_exec("printf slot-free", Some(LONG_TIMEOUT_MS))),
+            exited(0, b"slot-free", b"")
         );
 
         // serve must return cleanly when peer closes even while daemon holds pipes.
@@ -1166,27 +967,19 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
             ppid = parent_pid_file.display(),
             phold = parent_hold.display(),
         );
-        send_frame(
-            session.client(),
+        session.send(
             ver,
             11,
             &WardenControlMessage::Exec(sh_exec(&script, Some(SHORT_TIMEOUT_MS))),
         );
-        let (hdr, msg) = recv_frame(session.client()).expect("timeout reply with daemon");
-        assert_eq!(hdr.correlation_id, 11);
-        assert!(
-            matches!(
-                msg,
-                WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -110, .. })
-            ),
-            "expected -110 (ETIMEDOUT), got {msg:?}"
-        );
+        // Track daemon PID before waiting for the timeout reply.
+        let daemon_pid = parse_pid(&wait_for_file(&daemon_pid_file, WAIT_DEADLINE));
+        guards.track(daemon_pid);
+
+        assert_failed_code(session.recv_exec(11), -110);
 
         let parent_pid = parse_pid(&fs::read_to_string(&parent_pid_file).unwrap());
-        let daemon_pid = parse_pid(&fs::read_to_string(&daemon_pid_file).unwrap());
-        guards.track(daemon_pid);
         assert_ne!(daemon_pid, parent_pid);
-
         assert_pid_reaped_now(parent_pid);
         assert!(
             test_kill_process(daemon_pid).is_ok(),
@@ -1199,21 +992,13 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
         );
 
         // Concurrency slot (limit 1) must be free immediately.
-        send_frame(
-            session.client(),
-            ver,
-            12,
-            &WardenControlMessage::Exec(sh_exec("printf slot-free-2", Some(LONG_TIMEOUT_MS))),
-        );
-        let (hdr, msg) = recv_frame(session.client()).expect("slot-free exec reply after timeout");
-        assert_eq!(hdr.correlation_id, 12);
         assert_eq!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Exited {
-                exit_code: 0,
-                stdout: b"slot-free-2".to_vec(),
-                stderr: Vec::new(),
-            })
+            session.exec(
+                ver,
+                12,
+                sh_exec("printf slot-free-2", Some(LONG_TIMEOUT_MS))
+            ),
+            exited(0, b"slot-free-2", b"")
         );
 
         // serve must return cleanly when peer closes even while daemon holds pipes.
@@ -1245,8 +1030,7 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
             ppid = parent_pid_file.display(),
             phold = parent_hold.display(),
         );
-        send_frame(
-            session.client(),
+        session.send(
             ver,
             21,
             &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
@@ -1271,6 +1055,119 @@ fn daemonised_descendant_holding_pipes_timeout_and_normal_exit() {
 }
 
 #[test]
+fn post_exit_drain_returns_all_buffered_output_over_50_runs() {
+    if !require_sh() {
+        return;
+    }
+
+    const ITERATIONS: usize = 60;
+    let tmp = TempDir::new("post-exit-drain");
+    let expected_stdout: Vec<u8> = (0..(80 * 1024 + 37))
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    let expected_stderr: Vec<u8> = (0..(48 * 1024 + 19))
+        .map(|i| ((i * 37 + 91) % 251) as u8)
+        .collect();
+    let stdout_file = tmp.path().join("stdout.bin");
+    let stderr_file = tmp.path().join("stderr.bin");
+    fs::write(&stdout_file, &expected_stdout).unwrap();
+    fs::write(&stderr_file, &expected_stderr).unwrap();
+
+    let mut session = AgentSession::start(AgentConfig::default());
+    let ver = session.handshake(1);
+
+    for i in 0..ITERATIONS {
+        let req = WardenExec {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat \"$1\"; exec cat \"$2\" >&2".into(),
+                "--".into(),
+                stdout_file.to_str().unwrap().into(),
+                stderr_file.to_str().unwrap().into(),
+            ],
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms: Some(LONG_TIMEOUT_MS),
+        };
+        match session.exec(ver, 100 + i as u64, req) {
+            WardenExecResult::Exited {
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                assert_eq!(exit_code, 0, "iteration {i}: unexpected exit_code");
+                assert_eq!(
+                    stdout.len(),
+                    expected_stdout.len(),
+                    "iteration {i}: stdout truncated ({} != {})",
+                    stdout.len(),
+                    expected_stdout.len()
+                );
+                assert_eq!(
+                    stderr.len(),
+                    expected_stderr.len(),
+                    "iteration {i}: stderr truncated ({} != {})",
+                    stderr.len(),
+                    expected_stderr.len()
+                );
+                assert_eq!(stdout, expected_stdout, "iteration {i}: stdout mismatch");
+                assert_eq!(stderr, expected_stderr, "iteration {i}: stderr mismatch");
+            }
+            other => panic!("iteration {i}: expected Exited, got {other:?}"),
+        }
+    }
+
+    assert!(session.close_and_join().is_ok());
+}
+
+#[test]
+fn normal_exit_long_after_closing_both_pipes() {
+    if !require_sh() {
+        return;
+    }
+
+    let tmp = TempDir::new("close-pipes-then-exit");
+    let pid_file = tmp.path().join("child.pid");
+    let hold_fifo = tmp.path().join("hold.fifo");
+    make_fifo(&hold_fifo);
+    let mut guards = PidGuard::new();
+
+    let mut session = AgentSession::start(AgentConfig::default());
+    let ver = session.handshake(1);
+
+    let script = format!(
+        "exec >&- 2>&-; \
+         printf '%s\\n' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'; \
+         read _ < '{fifo}'; \
+         exit 3",
+        pid = pid_file.display(),
+        fifo = hold_fifo.display(),
+    );
+    session.send(
+        ver,
+        2,
+        &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
+    );
+
+    let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
+    guards.track(child_pid);
+
+    // Wait longer than POST_EXIT_DRAIN so both pipes hit EOF long before exit.
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        test_kill_process(child_pid).is_ok(),
+        "child should still be blocked on FIFO after closing both pipes"
+    );
+
+    release_fifo(&hold_fifo);
+    assert_eq!(session.recv_exec(2), exited(3, b"", b""));
+    assert_pid_reaped_now(child_pid);
+
+    assert!(session.close_and_join().is_ok());
+}
+
+#[test]
 fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
     if !require_sh() {
         return;
@@ -1284,25 +1181,21 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
     let ver = session.handshake(1);
 
     // 1. Exactly 1 MiB on stdout AND 1 MiB on stderr simultaneously succeeds.
-    send_frame(
-        session.client(),
+    match session.exec(
         ver,
         1,
-        &WardenControlMessage::Exec(sh_exec(
+        sh_exec(
             "(dd if=/dev/zero bs=1024 count=1024 2>/dev/null) & \
              (dd if=/dev/zero bs=1024 count=1024 >&2 2>/dev/null) & \
              wait",
             Some(LONG_TIMEOUT_MS),
-        )),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("simultaneous 1 MiB reply");
-    assert_eq!(hdr.correlation_id, 1);
-    match msg {
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
+        ),
+    ) {
+        WardenExecResult::Exited {
             exit_code: 0,
             stdout,
             stderr,
-        }) => {
+        } => {
             assert_eq!(stdout.len(), MAX_EXEC_OUTPUT_BYTES);
             assert_eq!(stderr.len(), MAX_EXEC_OUTPUT_BYTES);
         }
@@ -1319,23 +1212,13 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
         pid = out_pid_file.display(),
         fifo = hold_fifo.display(),
     );
-    send_frame(
-        session.client(),
-        ver,
-        2,
-        &WardenControlMessage::Exec(sh_exec(&out_script, Some(LONG_TIMEOUT_MS))),
+    assert_failed_code(
+        session.exec(ver, 2, sh_exec(&out_script, Some(LONG_TIMEOUT_MS))),
+        -7,
     );
-    let (hdr, msg) = recv_frame(session.client()).expect("stdout over-cap reply");
-    assert_eq!(hdr.correlation_id, 2);
-    assert!(
-        matches!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -7, .. })
-        ),
-        "expected -7 (E2BIG) for stdout overflow, got {msg:?}"
-    );
-    let out_pid = parse_pid(&fs::read_to_string(&out_pid_file).expect("stdout overflow pid"));
-    assert_pid_reaped_now(out_pid);
+    assert_pid_reaped_now(parse_pid(
+        &fs::read_to_string(&out_pid_file).expect("stdout overflow pid"),
+    ));
 
     // 3. Over 1 MiB on stderr returns -E2BIG (-7) and reaps the child (checked via kill -0).
     let err_pid_file = tmp.path().join("over-err.pid");
@@ -1347,23 +1230,13 @@ fn output_cap_simultaneous_1mib_and_over_limit_reaps_child() {
         pid = err_pid_file.display(),
         fifo = hold_fifo.display(),
     );
-    send_frame(
-        session.client(),
-        ver,
-        3,
-        &WardenControlMessage::Exec(sh_exec(&err_script, Some(LONG_TIMEOUT_MS))),
+    assert_failed_code(
+        session.exec(ver, 3, sh_exec(&err_script, Some(LONG_TIMEOUT_MS))),
+        -7,
     );
-    let (hdr, msg) = recv_frame(session.client()).expect("stderr over-cap reply");
-    assert_eq!(hdr.correlation_id, 3);
-    assert!(
-        matches!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -7, .. })
-        ),
-        "expected -7 (E2BIG) for stderr overflow, got {msg:?}"
-    );
-    let err_pid = parse_pid(&fs::read_to_string(&err_pid_file).expect("stderr overflow pid"));
-    assert_pid_reaped_now(err_pid);
+    assert_pid_reaped_now(parse_pid(
+        &fs::read_to_string(&err_pid_file).expect("stderr overflow pid"),
+    ));
 
     assert!(session.close_and_join().is_ok());
 }
@@ -1402,8 +1275,7 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
             g = gates[i].display(),
             l = labels[i],
         );
-        send_frame(
-            session.client(),
+        session.send(
             ver,
             101 + i as u64,
             &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
@@ -1415,18 +1287,10 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
     }
 
     // All LIMIT slots are occupied: a 4th exec immediately fails with -EBUSY (-16).
-    send_frame(
-        session.client(),
-        ver,
-        104,
-        &WardenControlMessage::Exec(sh_exec("printf busy", Some(LONG_TIMEOUT_MS))),
+    assert_failed_code(
+        session.exec(ver, 104, sh_exec("printf busy", Some(LONG_TIMEOUT_MS))),
+        -16,
     );
-    let (hdr, msg) = recv_frame(session.client()).expect("busy reply");
-    assert_eq!(hdr.correlation_id, 104);
-    assert!(matches!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Failed { code: -16, .. })
-    ));
 
     // Unblock in reverse order (103, 102, 101) and verify exact out-of-order delivery.
     for (idx, expected_corr, expected_out) in [
@@ -1435,34 +1299,16 @@ fn concurrency_limit_and_out_of_order_correlation_ids() {
         (0usize, 101u64, b"first".as_slice()),
     ] {
         release_fifo(&gates[idx]);
-        let (hdr, msg) = recv_frame(session.client()).expect("ordered exec reply");
-        assert_eq!(hdr.correlation_id, expected_corr);
         assert_eq!(
-            msg,
-            WardenControlMessage::ExecResult(WardenExecResult::Exited {
-                exit_code: 0,
-                stdout: expected_out.to_vec(),
-                stderr: Vec::new(),
-            })
+            session.recv_exec(expected_corr),
+            exited(0, expected_out, b"")
         );
     }
 
     // Slots are released once commands finish.
-    send_frame(
-        session.client(),
-        ver,
-        105,
-        &WardenControlMessage::Exec(sh_exec("printf after", Some(LONG_TIMEOUT_MS))),
-    );
-    let (hdr, msg) = recv_frame(session.client()).expect("post-burst exec reply");
-    assert_eq!(hdr.correlation_id, 105);
     assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"after".to_vec(),
-            stderr: Vec::new(),
-        })
+        session.exec(ver, 105, sh_exec("printf after", Some(LONG_TIMEOUT_MS))),
+        exited(0, b"after", b"")
     );
 
     assert!(session.close_and_join().is_ok());
@@ -1491,8 +1337,7 @@ fn session_close_kills_and_reaps_running_command() {
         tmp = pid_tmp.display(),
         pid = pid_file.display(),
     );
-    send_frame(
-        session.client(),
+    session.send(
         ver,
         42,
         &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
@@ -1772,11 +1617,7 @@ fn binary_stdio_roundtrip_and_version_flag() {
     assert_eq!(hdr.correlation_id, 2);
     assert_eq!(
         msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 5,
-            stdout: b"hello-vivid".to_vec(),
-            stderr: Vec::new(),
-        })
+        WardenControlMessage::ExecResult(exited(5, b"hello-vivid", b""))
     );
 
     drop(stdin);
@@ -1788,16 +1629,50 @@ fn binary_stdio_roundtrip_and_version_flag() {
     assert!(status.success(), "expected exit 0, got {status:?}");
 }
 
+#[test]
+fn binary_usage_errors_exit_nonzero_one_line() {
+    let bin = env!("CARGO_BIN_EXE_rvisor-vivid-agent");
+
+    for args in [
+        &[][..],
+        &["--unknown-flag"][..],
+        &["--stdio", "--extra"][..],
+    ] {
+        let out = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run binary with bad args");
+        assert!(
+            !out.status.success(),
+            "args {args:?} should exit non-zero, got {:?}",
+            out.status
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "args {args:?} wrote to stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "args {args:?} expected one-line error on stderr, got: {stderr:?}"
+        );
+        assert!(
+            lines[0].contains("--stdio"),
+            "args {args:?} stderr should mention --stdio: {stderr:?}"
+        );
+    }
+}
+
 fn find_thread_tid_by_comm(expected_comm: &str, timeout: Duration) -> io::Result<Option<String>> {
     let deadline = Instant::now() + timeout;
     loop {
         for entry in fs::read_dir("/proc/self/task")? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let comm_path = entry.path().join("comm");
-            if let Ok(comm) = fs::read_to_string(&comm_path)
+            let Ok(entry) = entry else { continue };
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
                 && comm.trim_end_matches('\n') == expected_comm
             {
                 return Ok(Some(entry.file_name().to_string_lossy().into_owned()));
@@ -1854,8 +1729,7 @@ fn idle_exec_has_no_periodic_wakeups() {
         r = ready_file.display(),
         fifo = hold_fifo.display(),
     );
-    send_frame(
-        session.client(),
+    session.send(
         ver,
         CORR_ID,
         &WardenControlMessage::Exec(sh_exec(&script, Some(LONG_TIMEOUT_MS))),
@@ -1898,16 +1772,7 @@ fn idle_exec_has_no_periodic_wakeups() {
         .expect("voluntary_ctxt_switches present after sleep");
 
     release_fifo(&hold_fifo);
-    let (hdr, msg) = recv_frame(session.client()).expect("exec reply after fifo release");
-    assert_eq!(hdr.correlation_id, CORR_ID);
-    assert_eq!(
-        msg,
-        WardenControlMessage::ExecResult(WardenExecResult::Exited {
-            exit_code: 0,
-            stdout: b"done".to_vec(),
-            stderr: Vec::new(),
-        })
-    );
+    assert_eq!(session.recv_exec(CORR_ID), exited(0, b"done", b""));
     assert!(session.close_and_join().is_ok());
 
     let delta = after.saturating_sub(before);
@@ -1921,48 +1786,12 @@ fn idle_exec_has_no_periodic_wakeups() {
     );
 }
 
-fn start_bounded_session() -> (UnixStream, mpsc::Receiver<Result<(), AgentError>>) {
-    let (server, client) = UnixStream::pair().expect("UnixStream::pair");
-    let server_writer = server.try_clone().expect("clone server stream");
-    client
-        .set_read_timeout(Some(WAIT_DEADLINE))
-        .expect("set_read_timeout");
-    client
-        .set_write_timeout(Some(WAIT_DEADLINE))
-        .expect("set_write_timeout");
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(serve(server, server_writer, AgentConfig::default()));
-    });
-    (client, rx)
-}
-
-fn handshake_stream(client: &mut UnixStream, correlation_id: u64) -> u16 {
-    send_default_frame(
-        client,
-        correlation_id,
-        &WardenControlMessage::Hello {
-            min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
-            max_protocol_version: PROTOCOL_VERSION,
-        },
-    );
-    let (hdr, msg) = recv_frame(client).expect("expected HelloAck frame");
-    assert_eq!(hdr.correlation_id, correlation_id);
-    match msg {
-        WardenControlMessage::HelloAck {
-            negotiated_protocol_version,
-        } => negotiated_protocol_version,
-        other => panic!("expected HelloAck, got {other:?}"),
-    }
-}
-
 #[test]
 fn cancel_blocked_silent_child_without_timer() {
     if !require_sh() {
         return;
     }
 
-    const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
     let tmp = TempDir::new("cancel-silent");
     let mut guards = PidGuard::new();
 
@@ -1972,16 +1801,15 @@ fn cancel_blocked_silent_child_without_timer() {
         let hold_fifo = tmp.path().join("plain-hold.fifo");
         make_fifo(&hold_fifo);
 
-        let (mut client, done_rx) = start_bounded_session();
-        let ver = handshake_stream(&mut client, 1);
+        let mut session = AgentSession::start(AgentConfig::default());
+        let ver = session.handshake(1);
 
         let script = format!(
             "printf '%s\\n' \"$$\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'; read _ < '{fifo}'",
             pid = pid_file.display(),
             fifo = hold_fifo.display(),
         );
-        send_frame(
-            &mut client,
+        session.send(
             ver,
             2,
             &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
@@ -1990,10 +1818,7 @@ fn cancel_blocked_silent_child_without_timer() {
         let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
         guards.track(child_pid);
 
-        drop(client);
-        let res = done_rx.recv_timeout(CANCEL_DEADLINE).unwrap_or_else(|_| {
-            panic!("serve did not return within {CANCEL_DEADLINE:?} after peer closed (plain)")
-        });
+        let res = session.close_and_join_timeout(CANCEL_DEADLINE, "plain");
         assert!(res.is_ok(), "expected clean EOF shutdown, got {res:?}");
         assert_pid_reaped_now(child_pid);
     }
@@ -2004,8 +1829,8 @@ fn cancel_blocked_silent_child_without_timer() {
         let hold_fifo = tmp.path().join("closed-pipes-hold.fifo");
         make_fifo(&hold_fifo);
 
-        let (mut client, done_rx) = start_bounded_session();
-        let ver = handshake_stream(&mut client, 10);
+        let mut session = AgentSession::start(AgentConfig::default());
+        let ver = session.handshake(10);
 
         let script = format!(
             "exec >/dev/null 2>&1; \
@@ -2014,8 +1839,7 @@ fn cancel_blocked_silent_child_without_timer() {
             pid = pid_file.display(),
             fifo = hold_fifo.display(),
         );
-        send_frame(
-            &mut client,
+        session.send(
             ver,
             11,
             &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
@@ -2025,12 +1849,7 @@ fn cancel_blocked_silent_child_without_timer() {
         guards.track(child_pid);
         thread::sleep(Duration::from_millis(50));
 
-        drop(client);
-        let res = done_rx.recv_timeout(CANCEL_DEADLINE).unwrap_or_else(|_| {
-            panic!(
-                "serve did not return within {CANCEL_DEADLINE:?} after peer closed (closed pipes)"
-            )
-        });
+        let res = session.close_and_join_timeout(CANCEL_DEADLINE, "closed pipes");
         assert!(res.is_ok(), "expected clean EOF shutdown, got {res:?}");
         assert_pid_reaped_now(child_pid);
     }
@@ -2047,8 +1866,8 @@ fn cancel_blocked_silent_child_without_timer() {
         make_fifo(&daemon_hold);
         make_fifo(&parent_hold);
 
-        let (mut client, done_rx) = start_bounded_session();
-        let ver = handshake_stream(&mut client, 20);
+        let mut session = AgentSession::start(AgentConfig::default());
+        let ver = session.handshake(20);
 
         let detach = detached_descendant_cmd(&daemon_pid_file, &ready_fifo, &daemon_hold);
         let script = format!(
@@ -2058,8 +1877,7 @@ fn cancel_blocked_silent_child_without_timer() {
             ppid = parent_pid_file.display(),
             phold = parent_hold.display(),
         );
-        send_frame(
-            &mut client,
+        session.send(
             ver,
             21,
             &WardenControlMessage::Exec(sh_exec(&script, Some(MAX_EXEC_TIMEOUT_MS))),
@@ -2070,12 +1888,7 @@ fn cancel_blocked_silent_child_without_timer() {
         guards.track(parent_pid);
         guards.track(daemon_pid);
 
-        drop(client);
-        let res = done_rx.recv_timeout(CANCEL_DEADLINE).unwrap_or_else(|_| {
-            panic!(
-                "serve did not return within {CANCEL_DEADLINE:?} after peer closed (detached pipes)"
-            )
-        });
+        let res = session.close_and_join_timeout(CANCEL_DEADLINE, "detached pipes");
         assert!(res.is_ok(), "expected clean EOF shutdown, got {res:?}");
         assert_pid_reaped_now(parent_pid);
         assert!(
@@ -2085,4 +1898,71 @@ fn cancel_blocked_silent_child_without_timer() {
         let _ = kill_process(daemon_pid, Signal::KILL);
         assert_pid_gone(daemon_pid, WAIT_DEADLINE);
     }
+}
+
+#[test]
+fn cancel_child_in_different_process_group() {
+    // Re-exec helper mode: move this direct child into the target process group
+    // (leaving its spawned pgid), publish our PID, and block on the FIFO until killed.
+    if let Ok(target) = std::env::var("RVISOR_SETPGID_TARGET") {
+        setpgid(None, Some(parse_pid(&target))).expect("setpgid");
+        let pid_file = PathBuf::from(std::env::var("RVISOR_SETPGID_PID_FILE").unwrap());
+        let tmp = pid_file.with_extension("tmp");
+        fs::write(&tmp, format!("{}\n", std::process::id())).expect("write pid");
+        fs::rename(&tmp, &pid_file).expect("rename pid");
+        let _ = fs::File::open(std::env::var("RVISOR_SETPGID_FIFO").unwrap());
+        return;
+    }
+
+    if !require_sh() {
+        return;
+    }
+
+    let tmp = TempDir::new("cancel-setpgid");
+    let pid_file = tmp.path().join("child.pid");
+    let hold_fifo = tmp.path().join("hold.fifo");
+    make_fifo(&hold_fifo);
+    let mut guards = PidGuard::new();
+
+    let mut session = AgentSession::start(AgentConfig::default());
+    let ver = session.handshake(1);
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let target_pgid = getpgrp();
+    let req = WardenExec {
+        argv: vec![
+            exe.to_str().unwrap().into(),
+            "--exact".into(),
+            "cancel_child_in_different_process_group".into(),
+        ],
+        env: vec![
+            (
+                "RVISOR_SETPGID_TARGET".into(),
+                target_pgid.as_raw_nonzero().to_string(),
+            ),
+            (
+                "RVISOR_SETPGID_PID_FILE".into(),
+                pid_file.to_str().unwrap().into(),
+            ),
+            (
+                "RVISOR_SETPGID_FIFO".into(),
+                hold_fifo.to_str().unwrap().into(),
+            ),
+        ],
+        workdir: None,
+        timeout_ms: Some(MAX_EXEC_TIMEOUT_MS),
+    };
+    session.send(ver, 2, &WardenControlMessage::Exec(req));
+
+    let child_pid = parse_pid(&wait_for_file(&pid_file, WAIT_DEADLINE));
+    guards.track(child_pid);
+    assert_ne!(
+        getpgid(Some(child_pid)).ok(),
+        Some(child_pid),
+        "direct child must have moved out of its spawned process group"
+    );
+
+    let res = session.close_and_join_timeout(CANCEL_DEADLINE, "setpgid child");
+    assert!(res.is_ok(), "expected clean EOF shutdown, got {res:?}");
+    assert_pid_reaped_now(child_pid);
 }

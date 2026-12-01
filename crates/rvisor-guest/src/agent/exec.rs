@@ -15,6 +15,10 @@ use rvisor_protocol::{MAX_EXEC_OUTPUT_BYTES, WardenExec, WardenExecResult};
 use super::{AgentConfig, DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_PATH, MAX_EXEC_TIMEOUT_MS};
 
 const READ_BATCH: usize = 16 * 1024;
+/// How long to keep polling open pipes after the child is reaped when a detached
+/// descendant still holds them open. Session shutdown during this window does not
+/// interrupt the drain poll (since `pidfd` is already closed), so shutdown may
+/// wait up to `POST_EXIT_DRAIN`.
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(50);
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
@@ -95,6 +99,66 @@ struct PollReady {
     stderr: bool,
 }
 
+/// Owns a spawned child until it is reaped. On drop (including unwinds), clears
+/// `control.state.pgid` under the lock, kills the process group and child, and
+/// reaps it; once `try_reap` succeeds, `Drop` is a no-op.
+struct ChildGuard<'a> {
+    child: Option<Child>,
+    pgid: Pid,
+    control: &'a ExecControl,
+}
+
+impl<'a> ChildGuard<'a> {
+    fn new(child: Child, control: &'a ExecControl) -> Self {
+        let pgid = Pid::from_child(&child);
+        Self {
+            child: Some(child),
+            pgid,
+            control,
+        }
+    }
+
+    fn pgid(&self) -> Pid {
+        self.pgid
+    }
+
+    fn take_pipes(&mut self) -> (ChildStdout, ChildStderr) {
+        let child = self.child.as_mut().expect("child still live");
+        (
+            child.stdout.take().expect("stdout piped"),
+            child.stderr.take().expect("stderr piped"),
+        )
+    }
+
+    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let mut s = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+        let status = child.try_wait()?;
+        if status.is_some() {
+            s.pgid = None;
+            self.child = None;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        {
+            let mut s = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pgid = None;
+            let _ = kill_process_group(self.pgid, Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// Run one decoded `WardenExec` request. Returns `None` if cancelled by session shutdown.
 pub(super) fn run_exec(
     req: WardenExec,
@@ -136,17 +200,13 @@ pub(super) fn run_exec(
     }
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => ChildGuard::new(c, &control),
         Err(err) => return Some(failed(io_errno(&err), format!("sandbox exec: {err}"))),
     };
 
-    let pgid = Pid::from_child(&child);
-    let mut pidfd = match pidfd_open(pgid, PidfdFlags::empty()) {
+    let mut pidfd = match pidfd_open(child.pgid(), PidfdFlags::empty()) {
         Ok(fd) => Some(fd),
         Err(err) => {
-            let _ = kill_process_group(pgid, Signal::KILL);
-            let _ = child.kill();
-            let _ = child.wait();
             let io_err = io::Error::from(err);
             return Some(failed(io_errno(&io_err), format!("sandbox exec: {io_err}")));
         }
@@ -154,24 +214,28 @@ pub(super) fn run_exec(
 
     let already_cancelled = {
         let mut s = control.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.pgid = Some(pgid);
+        s.pgid = Some(child.pgid());
         control.cancelled.load(Ordering::Acquire)
     };
     if already_cancelled {
-        terminate_and_reap(&mut child, &control);
         return None;
     }
 
-    let mut stdout_pipe = Some(child.stdout.take().expect("stdout piped"));
-    let mut stderr_pipe = Some(child.stderr.take().expect("stderr piped"));
+    let (stdout_raw, stderr_raw) = child.take_pipes();
+    let mut stdout_pipe = Some(stdout_raw);
+    let mut stderr_pipe = Some(stderr_raw);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exit_status: Option<ExitStatus> = None;
     let mut drain_deadline: Option<Instant> = None;
-    let mut drained_after_exit = false;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut tmp = [0u8; READ_BATCH];
 
+    // Post-exit drain: once reaped, ignore the exec deadline and keep reading while
+    // poll reports a pipe ready (retrying EINTR without treating it as idle). Stop
+    // with `Exited` when both pipes hit EOF or a non-EINTR poll with the remaining
+    // `POST_EXIT_DRAIN` time (zero once elapsed) reports nothing ready; a writer
+    // that keeps a pipe permanently ready terminates at the 1 MiB output limit (`-E2BIG`).
     let outcome = loop {
         if control.cancelled.load(Ordering::Acquire) {
             break Err(ExecFail::Cancelled);
@@ -188,41 +252,34 @@ pub(super) fn run_exec(
             });
         }
 
-        let wait = if let Some(dd) = drain_deadline {
-            match dd.checked_duration_since(Instant::now()) {
-                Some(rem) => rem,
-                None => {
-                    if drained_after_exit {
-                        let st = exit_status.expect("exit_status set with drain_deadline");
-                        break Ok(WardenExecResult::Exited {
-                            exit_code: exit_code(st),
-                            stdout,
-                            stderr,
-                        });
-                    }
-                    Duration::ZERO
-                }
-            }
-        } else {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break Err(ExecFail::TimedOut);
-            };
-            rem
+        let Some(wait) = poll_wait(Instant::now(), deadline, drain_deadline) else {
+            break Err(ExecFail::TimedOut);
         };
 
-        let already_exited = exit_status.is_some();
         let ready = match poll_fds(
             pidfd.as_ref(),
             stdout_pipe.as_ref(),
             stderr_pipe.as_ref(),
             wait,
         ) {
-            Ok(ready) => ready,
+            Ok(Some(ready)) => ready,
+            Ok(None) => continue,
             Err(e) => break Err(ExecFail::Io(e)),
         };
 
         if control.cancelled.load(Ordering::Acquire) {
             break Err(ExecFail::Cancelled);
+        }
+
+        if let Some(st) = exit_status
+            && !ready.stdout
+            && !ready.stderr
+        {
+            break Ok(WardenExecResult::Exited {
+                exit_code: exit_code(st),
+                stdout,
+                stderr,
+            });
         }
 
         if ready.stdout
@@ -245,38 +302,32 @@ pub(super) fn run_exec(
         }
 
         if ready.pidfd && exit_status.is_none() {
-            match try_reap(&mut child, &control) {
+            match child.try_reap() {
                 Ok(Some(st)) => {
                     exit_status = Some(st);
                     pidfd = None;
-                    drain_deadline = Some(
-                        Instant::now()
-                            .checked_add(POST_EXIT_DRAIN)
-                            .map_or(deadline, |d| d.min(deadline)),
-                    );
+                    drain_deadline = Some(Instant::now() + POST_EXIT_DRAIN);
                 }
                 Ok(None) => {}
                 Err(e) => break Err(ExecFail::Io(e)),
             }
         }
-
-        if already_exited {
-            drained_after_exit = true;
-        }
     };
-
-    drop(pidfd);
-    drop(stdout_pipe);
-    drop(stderr_pipe);
 
     match outcome {
         Ok(res) => Some(res),
-        Err(reason) => {
-            if exit_status.is_none() {
-                terminate_and_reap(&mut child, &control);
-            }
-            fail_to_result(reason)
-        }
+        Err(reason) => fail_to_result(reason),
+    }
+}
+
+/// Next `poll` timeout, or `None` once `deadline` elapses while the child is
+/// still running. Once reaped (`drain_deadline` is `Some`), `deadline` no
+/// longer applies: wait at most the remaining `POST_EXIT_DRAIN` window, or
+/// zero once it has elapsed so buffered pipe data still drains until idle.
+fn poll_wait(now: Instant, deadline: Instant, drain_deadline: Option<Instant>) -> Option<Duration> {
+    match drain_deadline {
+        Some(dd) => Some(dd.saturating_duration_since(now)),
+        None => (now < deadline).then(|| deadline - now),
     }
 }
 
@@ -285,7 +336,7 @@ fn poll_fds(
     stdout: Option<&ChildStdout>,
     stderr: Option<&ChildStderr>,
     timeout: Duration,
-) -> io::Result<PollReady> {
+) -> io::Result<Option<PollReady>> {
     let first: BorrowedFd<'_> = if let Some(fd) = pidfd {
         fd.as_fd()
     } else if let Some(fd) = stdout {
@@ -293,7 +344,7 @@ fn poll_fds(
     } else if let Some(fd) = stderr {
         fd.as_fd()
     } else {
-        return Ok(PollReady::default());
+        return Ok(Some(PollReady::default()));
     };
 
     let mut fds = [
@@ -326,23 +377,14 @@ fn poll_fds(
         tv_nsec: timeout.subsec_nanos() as _,
     };
     match poll(&mut fds[..len], Some(&ts)) {
-        Ok(_) => Ok(PollReady {
+        Ok(_) => Ok(Some(PollReady {
             pidfd: pidfd_idx.is_some_and(|i| !fds[i].revents().is_empty()),
             stdout: stdout_idx.is_some_and(|i| !fds[i].revents().is_empty()),
             stderr: stderr_idx.is_some_and(|i| !fds[i].revents().is_empty()),
-        }),
-        Err(rustix::io::Errno::INTR) => Ok(PollReady::default()),
+        })),
+        Err(rustix::io::Errno::INTR) => Ok(None),
         Err(err) => Err(io::Error::from(err)),
     }
-}
-
-fn try_reap(child: &mut Child, control: &ExecControl) -> io::Result<Option<ExitStatus>> {
-    let mut s = control.state.lock().unwrap_or_else(|e| e.into_inner());
-    let status = child.try_wait()?;
-    if status.is_some() {
-        s.pgid = None;
-    }
-    Ok(status)
 }
 
 fn read_pipe_once<R: Read>(
@@ -359,22 +401,9 @@ fn read_pipe_once<R: Read>(
             buf.extend_from_slice(&tmp[..n]);
             Ok(ReadStep::More)
         }
-        Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
-            Ok(ReadStep::More)
-        }
+        Err(err) if err.kind() == ErrorKind::Interrupted => Ok(ReadStep::More),
         Err(err) => Err(ExecFail::Io(err)),
     }
-}
-
-fn terminate_and_reap(child: &mut Child, control: &ExecControl) {
-    {
-        let mut s = control.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = s.pgid.take() {
-            let _ = kill_process_group(p, Signal::KILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn fail_to_result(reason: ExecFail) -> Option<WardenExecResult> {
@@ -401,5 +430,114 @@ fn exit_code(status: ExitStatus) -> i32 {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         (None, None) => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::Path;
+
+    use rustix::io::Errno;
+    use rustix::process::test_kill_process;
+
+    use super::*;
+
+    #[test]
+    fn poll_wait_ignores_exec_deadline_during_post_exit_drain() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(100);
+
+        // Before exit: wait up to deadline, then time out.
+        assert_eq!(
+            poll_wait(t0 + Duration::from_millis(40), deadline, None),
+            Some(Duration::from_millis(60))
+        );
+        assert_eq!(poll_wait(deadline, deadline, None), None);
+        assert_eq!(
+            poll_wait(deadline + Duration::from_millis(5), deadline, None),
+            None
+        );
+
+        // After exit 1 ms before deadline: drain window extends past deadline,
+        // never clamping or timing out, and drops to zero once POST_EXIT_DRAIN elapses
+        // so buffered pipe bytes continue draining with zero-timeout polls.
+        let reaped = deadline - Duration::from_millis(1);
+        let drain_deadline = Some(reaped + POST_EXIT_DRAIN);
+        assert_eq!(
+            poll_wait(
+                deadline + Duration::from_millis(10),
+                deadline,
+                drain_deadline
+            ),
+            Some(POST_EXIT_DRAIN - Duration::from_millis(11))
+        );
+        assert_eq!(
+            poll_wait(reaped + POST_EXIT_DRAIN, deadline, drain_deadline),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            poll_wait(
+                reaped + POST_EXIT_DRAIN + Duration::from_millis(200),
+                deadline,
+                drain_deadline
+            ),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn child_guard_kills_on_unwind_and_noop_after_reap() {
+        if !Path::new("/bin/sh").is_file() {
+            return;
+        }
+
+        // Unwind between spawn and reap: kills and reaps the child and clears pgid.
+        let control = ExecControl {
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(ExecState { pgid: None }),
+        };
+        let mut raw = Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn blocked child");
+        let _stdin = raw.stdin.take().expect("stdin piped");
+        let pid = Pid::from_child(&raw);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let guard = ChildGuard::new(raw, &control);
+            control.state.lock().unwrap().pgid = Some(guard.pgid());
+            panic!("simulated unwind");
+        }));
+        assert!(panicked.is_err());
+        assert!(control.state.lock().unwrap().pgid.is_none());
+        assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+
+        // Normal reap: try_reap clears pgid and disarms the guard so Drop is a no-op.
+        let raw = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn quick child");
+        let mut guard = ChildGuard::new(raw, &control);
+        control.state.lock().unwrap().pgid = Some(guard.pgid());
+        let pidfd = pidfd_open(guard.pgid(), PidfdFlags::empty()).expect("pidfd_open");
+        loop {
+            match poll_fds(Some(&pidfd), None, None, Duration::from_secs(5)).expect("poll pidfd") {
+                Some(r) if r.pidfd => break,
+                _ => continue,
+            }
+        }
+        let status = guard.try_reap().expect("try_reap").expect("reaped");
+        assert_eq!(status.code(), Some(0));
+        assert!(guard.child.is_none());
+        assert!(control.state.lock().unwrap().pgid.is_none());
+        drop(guard);
     }
 }

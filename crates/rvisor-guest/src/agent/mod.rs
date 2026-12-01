@@ -148,38 +148,15 @@ where
                     }
                     continue;
                 }
-                Err(FrameReadError::PayloadTooLarge {
+                Err(FrameReadError::Fatal {
                     correlation_id,
+                    code,
                     message,
                 }) => {
                     if let Some(err) = writer.poisoned_error() {
                         break Err(err);
                     }
-                    let _ = writer.send_error(
-                        correlation_id,
-                        CONTROL_ERR_PAYLOAD_TOO_LARGE,
-                        message.clone(),
-                    );
-                    break Err(AgentError::MalformedFrame(message));
-                }
-                Err(
-                    FrameReadError::InvalidHeader {
-                        correlation_id,
-                        message,
-                    }
-                    | FrameReadError::Truncated {
-                        correlation_id,
-                        message,
-                    },
-                ) => {
-                    if let Some(err) = writer.poisoned_error() {
-                        break Err(err);
-                    }
-                    let _ = writer.send_error(
-                        correlation_id,
-                        CONTROL_ERR_MALFORMED_FRAME,
-                        message.clone(),
-                    );
+                    let _ = writer.send_error(correlation_id, code, message.clone());
                     break Err(AgentError::MalformedFrame(message));
                 }
             };
@@ -341,16 +318,9 @@ impl<W: Write> FrameWriter<W> {
 }
 
 enum FrameReadError {
-    InvalidHeader {
+    Fatal {
         correlation_id: u64,
-        message: String,
-    },
-    PayloadTooLarge {
-        correlation_id: u64,
-        message: String,
-    },
-    Truncated {
-        correlation_id: u64,
+        code: i32,
         message: String,
     },
     InvalidPayload {
@@ -370,8 +340,9 @@ fn read_frame<R: Read>(
         match reader.read(&mut hdr_buf[read_so_far..]) {
             Ok(0) if read_so_far == 0 => return Ok(None),
             Ok(0) => {
-                return Err(FrameReadError::Truncated {
+                return Err(FrameReadError::Fatal {
                     correlation_id: 0,
+                    code: CONTROL_ERR_MALFORMED_FRAME,
                     message: format!(
                         "truncated frame: expected {} bytes, got {read_so_far}",
                         FrameHeader::WIRE_LEN
@@ -388,8 +359,9 @@ fn read_frame<R: Read>(
         Ok(h) => h,
         Err(WireError::FrameTooLarge { len, .. }) => {
             let correlation_id = u64::from_le_bytes(hdr_buf[12..20].try_into().unwrap());
-            return Err(FrameReadError::PayloadTooLarge {
+            return Err(FrameReadError::Fatal {
                 correlation_id,
+                code: CONTROL_ERR_PAYLOAD_TOO_LARGE,
                 message: format!("frame payload length {len} exceeds maximum {max_payload}"),
             });
         }
@@ -399,8 +371,9 @@ fn read_frame<R: Read>(
             } else {
                 0
             };
-            return Err(FrameReadError::InvalidHeader {
+            return Err(FrameReadError::Fatal {
                 correlation_id,
+                code: CONTROL_ERR_MALFORMED_FRAME,
                 message: format!("invalid frame header: {source}"),
             });
         }
@@ -410,8 +383,9 @@ fn read_frame<R: Read>(
         .ok()
         .filter(|&n| n <= max_payload)
     else {
-        return Err(FrameReadError::PayloadTooLarge {
+        return Err(FrameReadError::Fatal {
             correlation_id: hdr.correlation_id,
+            code: CONTROL_ERR_PAYLOAD_TOO_LARGE,
             message: format!(
                 "frame payload length {} exceeds maximum {max_payload}",
                 hdr.payload_len
@@ -425,8 +399,9 @@ fn read_frame<R: Read>(
         let want = (payload_len - payload.len()).min(chunk.len());
         match reader.read(&mut chunk[..want]) {
             Ok(0) => {
-                return Err(FrameReadError::Truncated {
+                return Err(FrameReadError::Fatal {
                     correlation_id: hdr.correlation_id,
+                    code: CONTROL_ERR_MALFORMED_FRAME,
                     message: format!(
                         "truncated frame: expected {} bytes, got {}",
                         FrameHeader::WIRE_LEN + payload_len,
