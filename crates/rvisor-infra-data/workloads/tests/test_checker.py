@@ -2741,12 +2741,16 @@ class DrainTimeoutTests(unittest.TestCase):
     """A drain gives up only when it stops making progress, and the CLI reports that as incomplete."""
 
     def test_queue_drain_gives_up_on_a_queue_that_redelivers_one_item_forever(self) -> None:
+        calls = 0
+
         class _Queue:
             def get(self, timeout: float = 0.0) -> bytes:
+                nonlocal calls
+                calls += 1
                 return encode_item_payload("p0:0", 24)
 
             def get_many(self, n: int, timeout: float = 0.0) -> list[bytes]:
-                return [encode_item_payload("p0:0", 24)]
+                return [self.get()]
 
         cfg = WorkloadConfig(name_prefix="redeliver", drain_idle_rounds=2, drain_timeout_s=0.05)
         for cls, wl in (
@@ -2757,10 +2761,15 @@ class DrainTimeoutTests(unittest.TestCase):
             with self.assertRaises(WorkloadIncomplete, msg=wl):
                 cls(_StubAdapter(_Queue()), cfg, "c0", 0).drain(_stub_recorder(wl))  # type: ignore[arg-type]
             self.assertLess(time.monotonic() - t0, 2.0, msg=wl)
+        self.assertLessEqual(calls, 40, "a stale step must back off, not spin")
 
     def test_ring_drain_gives_up_on_a_ring_that_repeats_one_entry_forever(self) -> None:
+        calls = 0
+
         class _Ring:
             def read(self, reader: str, max_items: int, timeout: float = 0.0, *, server_cursor: bool = False):
+                nonlocal calls
+                calls += 1
                 return [(0, encode_item_payload("a0:0", 24))]
 
         cfg = WorkloadConfig(name_prefix="repeat", drain_idle_rounds=2, drain_timeout_s=0.05)
@@ -2770,6 +2779,7 @@ class DrainTimeoutTests(unittest.TestCase):
                 _stub_recorder(WORKLOAD_RING_FANOUT)
             )
         self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLessEqual(calls, 20, "a stale step must back off, not spin")
 
     def _drain_scripted_ring(self, batches: list[list[int]], mode: str, fake: _FakeTime, repeat: bool) -> None:
         # Each read takes 5 s on the fake clock, a quarter of the drain timeout.
@@ -2958,6 +2968,7 @@ class DrainTimeoutTests(unittest.TestCase):
         cases = [("--drain-timeout", bad) for bad in ("0", "-1", "nan", "inf")]
         for flag in ("--timeout", "--open-timeout", "--lock-ttl", "--lock-acquire-timeout"):
             cases += [(flag, "nan"), (flag, "inf"), (flag, "-1")]
+        cases += [("--timeout", "0"), ("--lock-ttl", "0")]
         cases += [("--stall-prob", "nan"), ("--stall-prob", "1.5")]
         for flag, bad in cases:
             with contextlib.redirect_stderr(io.StringIO()) as err_buf:

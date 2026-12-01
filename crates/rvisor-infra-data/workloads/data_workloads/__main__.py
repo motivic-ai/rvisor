@@ -151,7 +151,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not _positive(args.drain_timeout):
         print("error: --drain-timeout must be > 0", file=sys.stderr)
         return 2
-    for flag in ("timeout", "open_timeout", "lock_ttl", "lock_acquire_timeout"):
+    for flag in ("timeout", "lock_ttl"):
+        if not _positive(getattr(args, flag)):
+            print(f"error: --{flag.replace('_', '-')} must be > 0", file=sys.stderr)
+            return 2
+    for flag in ("open_timeout", "lock_acquire_timeout"):
         value = getattr(args, flag)
         if not (math.isfinite(value) and value >= 0.0):
             print(f"error: --{flag.replace('_', '-')} must be >= 0", file=sys.stderr)
