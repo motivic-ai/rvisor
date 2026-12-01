@@ -1892,9 +1892,10 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     .expect("start ProxyTierServer");
     let proxy_addr = proxy.local_addr();
 
-    // Background scaler thread waits 80ms (while clients are held and `rvisor-infra-api`'s
-    // `DefaultIngressWakeupHandler` is waiting on `/v1/internal/ingress/wakeup`), then
-    // registers a ready replica via `POST /v1/ingress/routes` on the live `rvisor-infra-api`!
+    // Background scaler thread waits 80ms (while clients are held after the non-blocking
+    // `/v1/internal/ingress/wakeup` post and the watcher is long-polling
+    // `/v1/internal/ingress/version`), then registers a ready replica via `POST /v1/ingress/routes`
+    // on the live `rvisor-infra-api`.
     let scaler_auth = admin_auth.clone();
     let scaler_thread = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));

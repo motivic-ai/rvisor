@@ -8,9 +8,10 @@
 //!    `GET /v1/internal/aliases?network_id=<u64>&alias=<name>`, with monotonic `directory_version`
 //!    tracking, negative fail-closed caching, and in-place live [`ServicePool`] reconciliation
 //!    that preserves active [`crate::proxy_tier::InFlightLease`] counters.
-//! 2. [`ApiReplicaWakeup`]: [`ReplicaWakeup`] client calling `POST /v1/internal/ingress/wakeup`,
-//!    invalidating and refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
-//!    replay seamlessly onto newly ready replicas.
+//! 2. [`DirectoryVersionWatcher`] & [`ApiReplicaWakeup`]: non-blocking [`ReplicaWakeup`] client
+//!    posting `POST /v1/internal/ingress/wakeup` (`"wait": false`) and a single per-process
+//!    long-poller on `GET /v1/internal/ingress/version` that invalidates and refreshes the paired
+//!    [`ApiIngressDirectory`] when the directory version rises.
 //! 3. [`AsyncRemoteSignerPool`] & [`HttpRemoteSignBackend`]: dedicated bounded worker-thread
 //!    remote signing pool enforcing RFC 8446 §4.4.3 98-byte server `CertificateVerify` prefix
 //!    validation before queueing, per-tenant token-bucket rate limiting (Hazard B:F4.3),
@@ -22,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -985,58 +986,452 @@ fn map_lookup_error(status: u16, code: &str) -> IngressResolveError {
 }
 
 // ===========================================================================
-// 4. `ApiReplicaWakeup`: Scale-From-Zero Wakeup Client
+// 4. `DirectoryVersionWatcher` & `ApiReplicaWakeup`: Non-Blocking Wakeup
 // ===========================================================================
 
-/// Parsed `200 OK` response from `POST /v1/internal/ingress/wakeup`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WakeupResponse {
-    pub ready: bool,
-    pub endpoint: SocketAddr,
-    pub job_id: JobId,
-    pub directory_version: u64,
+/// Upper bound on how long a wake demand entry lives at the control plane
+/// (`rvisor-infra-api` clamps `timeout_ms` on `POST /v1/internal/ingress/wakeup` to 60 s).
+pub const MAX_WAKE_DEMAND_TTL: Duration = Duration::from_secs(60);
+
+/// Path of the control plane's directory version long-poll endpoint.
+pub const INGRESS_VERSION_PATH: &str = "/v1/internal/ingress/version";
+
+/// Upper bound on `timeout_ms` for `GET /v1/internal/ingress/version` (30 s).
+pub const MAX_VERSION_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+const DEFAULT_VERSION_RETRY_AFTER: Duration = Duration::from_secs(1);
+const MAX_VERSION_RETRY_AFTER: Duration = Duration::from_secs(5);
+const MIN_VERSION_RETRY_AFTER: Duration = Duration::from_millis(50);
+
+/// Callback invoked with a `service_id` after [`DirectoryVersionWatcher`] refreshes it,
+/// always outside every watcher and directory lock.
+pub type DirectoryRefreshCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct WatcherState {
+    watched: HashMap<String, (Instant, u64)>,
+    next_gen: u64,
+    stopped: bool,
+    active_stream: Option<TcpStream>,
+    on_refresh: Option<DirectoryRefreshCallback>,
 }
 
-/// Upper bound on the blocking wake wait sent to `POST /v1/internal/ingress/wakeup` and used
-/// to derive the HTTP client I/O timeout; matches the control plane's blocking wake limit (#1375).
-pub const MAX_BLOCKING_WAKE_WAIT: Duration = Duration::from_secs(60);
+struct WatcherShared {
+    config: ApiClientConfig,
+    directory: Arc<ApiIngressDirectory>,
+    state: Mutex<WatcherState>,
+    cv: Condvar,
+}
 
-/// [`ReplicaWakeup`] implementation invoking `POST /v1/internal/ingress/wakeup` and
-/// invalidating/refreshing the paired [`ApiIngressDirectory`] so held TLS ClientHellos
-/// replay seamlessly to the newly ready replica.
+/// One per-process long-poller on `GET /v1/internal/ingress/version` paired with an
+/// [`ApiIngressDirectory`].
+///
+/// While at least one service is watched, a single background thread long-polls the version
+/// endpoint and refreshes every watched service when the directory version advances (or after a
+/// bounded `Retry-After` delay when the long-poll fails). When no services are watched the thread
+/// stays parked and sends no requests. Dropping the watcher shuts down any in-flight poll and
+/// joins the background thread.
+pub struct DirectoryVersionWatcher {
+    shared: Arc<WatcherShared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DirectoryVersionWatcher {
+    pub fn new(config: ApiClientConfig, directory: Arc<ApiIngressDirectory>) -> Self {
+        Self {
+            shared: Arc::new(WatcherShared {
+                config,
+                directory,
+                state: Mutex::new(WatcherState {
+                    watched: HashMap::new(),
+                    next_gen: 1,
+                    stopped: false,
+                    active_stream: None,
+                    on_refresh: None,
+                }),
+                cv: Condvar::new(),
+            }),
+            thread: Mutex::new(None),
+        }
+    }
+
+    pub fn with_on_refresh(self, cb: DirectoryRefreshCallback) -> Self {
+        self.set_on_refresh(cb);
+        self
+    }
+
+    pub fn set_on_refresh(&self, cb: DirectoryRefreshCallback) {
+        self.shared.state.lock().unwrap().on_refresh = Some(cb);
+    }
+
+    /// Register interest in `service_id` until `deadline` (extending any existing deadline).
+    pub fn watch(&self, service_id: &str, deadline: Instant) {
+        let _ = self.watch_with_gen(service_id, deadline);
+    }
+
+    fn watch_with_gen(&self, service_id: &str, deadline: Instant) -> Option<u64> {
+        let gen_id = {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.stopped {
+                return None;
+            }
+            let gen_id = st.next_gen;
+            st.next_gen = st.next_gen.wrapping_add(1);
+            st.watched
+                .entry(service_id.to_owned())
+                .and_modify(|(existing_deadline, existing_gen)| {
+                    if deadline > *existing_deadline {
+                        *existing_deadline = deadline;
+                    }
+                    *existing_gen = gen_id;
+                })
+                .or_insert((deadline, gen_id));
+            self.shared.cv.notify_all();
+            gen_id
+        };
+        self.ensure_thread_started();
+        Some(gen_id)
+    }
+
+    fn unwatch_if_gen(&self, service_id: &str, expected_gen: u64) {
+        let mut st = self.shared.state.lock().unwrap();
+        if st
+            .watched
+            .get(service_id)
+            .is_some_and(|&(_, g)| g == expected_gen)
+        {
+            st.watched.remove(service_id);
+        }
+    }
+
+    /// Number of currently watched services with unexpired deadlines.
+    pub fn watched_count(&self) -> usize {
+        let now = Instant::now();
+        let st = self.shared.state.lock().unwrap();
+        st.watched.values().filter(|(d, _)| *d > now).count()
+    }
+
+    /// Return `true` if `service_id` is currently watched and its deadline has not elapsed.
+    pub fn is_watching(&self, service_id: &str) -> bool {
+        let now = Instant::now();
+        let st = self.shared.state.lock().unwrap();
+        st.watched.get(service_id).is_some_and(|(d, _)| *d > now)
+    }
+
+    /// Invalidate and re-resolve cached hostnames for `service_id`, then invoke the refresh
+    /// callback outside every lock.
+    pub fn refresh_service(&self, service_id: &str) {
+        refresh_one_service(&self.shared, service_id);
+    }
+
+    /// Stop the watcher thread, aborting any in-flight long-poll, and join it.
+    pub fn stop(&self) {
+        let active = {
+            let mut st = self.shared.state.lock().unwrap();
+            st.stopped = true;
+            self.shared.cv.notify_all();
+            st.active_stream.take()
+        };
+        if let Some(stream) = active {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    fn ensure_thread_started(&self) {
+        let mut slot = self.thread.lock().unwrap();
+        if slot.is_some() || self.shared.state.lock().unwrap().stopped {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = thread::Builder::new()
+            .name("rvisor-dir-version-watch".into())
+            .spawn(move || watcher_loop(shared))
+        {
+            *slot = Some(handle);
+        }
+    }
+}
+
+impl Drop for DirectoryVersionWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum VersionPollOutcome {
+    Version(u64),
+    Stopped,
+    Error { retry_after: Option<u64> },
+}
+
+enum BackoffResult {
+    Ready,
+    NoWatchesLeft,
+    Stopped,
+}
+
+fn watcher_loop(shared: Arc<WatcherShared>) {
+    let client = HttpApiClient::new(shared.config.clone());
+    loop {
+        let poll_timeout = {
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                if st.stopped {
+                    return;
+                }
+                let now = Instant::now();
+                st.watched.retain(|_, (deadline, _)| *deadline > now);
+                if let Some(latest_deadline) = st.watched.values().map(|(d, _)| *d).max() {
+                    let remaining = latest_deadline.saturating_duration_since(now);
+                    break remaining.min(MAX_VERSION_POLL_TIMEOUT);
+                }
+                st = shared.cv.wait(st).unwrap();
+            }
+        };
+
+        let after = shared.directory.directory_version();
+        let timeout_ms = duration_to_poll_timeout_ms(poll_timeout);
+
+        match poll_directory_version(&client, &shared, after, timeout_ms) {
+            VersionPollOutcome::Version(v) => {
+                if v > after {
+                    shared.directory.observe_directory_version(v);
+                    refresh_all_watched(&shared);
+                }
+            }
+            VersionPollOutcome::Stopped => return,
+            VersionPollOutcome::Error { retry_after } => {
+                let backoff = clamp_retry_after(retry_after);
+                match wait_backoff(&shared, backoff) {
+                    BackoffResult::Stopped => return,
+                    BackoffResult::NoWatchesLeft => continue,
+                    BackoffResult::Ready => refresh_all_watched(&shared),
+                }
+            }
+        }
+    }
+}
+
+fn duration_to_poll_timeout_ms(d: Duration) -> u64 {
+    let max_ms = MAX_VERSION_POLL_TIMEOUT.as_millis() as u64;
+    let ms = d.as_nanos().div_ceil(1_000_000) as u64;
+    ms.clamp(1, max_ms)
+}
+
+fn clamp_retry_after(retry_after_secs: Option<u64>) -> Duration {
+    match retry_after_secs {
+        Some(0) => MIN_VERSION_RETRY_AFTER,
+        Some(secs) => Duration::from_secs(secs).min(MAX_VERSION_RETRY_AFTER),
+        None => DEFAULT_VERSION_RETRY_AFTER,
+    }
+}
+
+fn wait_backoff(shared: &WatcherShared, backoff: Duration) -> BackoffResult {
+    let retry_until = Instant::now() + backoff;
+    let mut st = shared.state.lock().unwrap();
+    loop {
+        if st.stopped {
+            return BackoffResult::Stopped;
+        }
+        let now = Instant::now();
+        st.watched.retain(|_, (deadline, _)| *deadline > now);
+        let Some(latest_deadline) = st.watched.values().map(|(d, _)| *d).max() else {
+            return BackoffResult::NoWatchesLeft;
+        };
+        if now >= retry_until {
+            return BackoffResult::Ready;
+        }
+        let wait_for = retry_until
+            .saturating_duration_since(now)
+            .min(latest_deadline.saturating_duration_since(now));
+        let (next, _) = shared.cv.wait_timeout(st, wait_for).unwrap();
+        st = next;
+    }
+}
+
+fn poll_directory_version(
+    client: &HttpApiClient,
+    shared: &WatcherShared,
+    after: u64,
+    timeout_ms: u64,
+) -> VersionPollOutcome {
+    let path = format!("{INGRESS_VERSION_PATH}?after={after}&timeout_ms={timeout_ms}");
+    let token = shared
+        .config
+        .signer_token
+        .as_deref()
+        .or(shared.config.bearer_token.as_deref());
+    let io_timeout = shared
+        .config
+        .io_timeout
+        .max(Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(2)));
+
+    match client.request_cancellable("GET", &path, None, token, io_timeout, shared) {
+        Ok(resp) if resp.status == 200 => match parse_directory_version_response(&resp.body) {
+            Ok(v) => VersionPollOutcome::Version(v),
+            Err(_) => VersionPollOutcome::Error { retry_after: None },
+        },
+        Ok(resp) => {
+            if shared.state.lock().unwrap().stopped {
+                return VersionPollOutcome::Stopped;
+            }
+            VersionPollOutcome::Error {
+                retry_after: resp.retry_after_secs,
+            }
+        }
+        Err(_) => {
+            if shared.state.lock().unwrap().stopped {
+                return VersionPollOutcome::Stopped;
+            }
+            VersionPollOutcome::Error { retry_after: None }
+        }
+    }
+}
+
+fn parse_directory_version_response(body: &[u8]) -> Result<u64, ApiClientError> {
+    let val = json::parse_bytes(body)?;
+    let map = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("version response is not a JSON object".into())
+    })?;
+    required_u64(map, "directory_version")
+}
+
+fn refresh_all_watched(shared: &WatcherShared) {
+    let snapshot: Vec<String> = {
+        let mut st = shared.state.lock().unwrap();
+        if st.stopped {
+            return;
+        }
+        let now = Instant::now();
+        st.watched.retain(|_, (deadline, _)| *deadline > now);
+        st.watched.keys().cloned().collect()
+    };
+
+    for service_id in snapshot {
+        if shared.state.lock().unwrap().stopped {
+            return;
+        }
+        refresh_one_service(shared, &service_id);
+        if service_has_ready_replica(&shared.directory, &service_id) {
+            shared.state.lock().unwrap().watched.remove(&service_id);
+        }
+    }
+}
+
+fn refresh_one_service(shared: &WatcherShared, service_id: &str) {
+    let hosts = shared.directory.invalidate_service(service_id);
+    for host in &hosts {
+        let _ = shared.directory.resolve_hostname(host);
+    }
+    let cb = shared.state.lock().unwrap().on_refresh.clone();
+    if let Some(cb) = cb {
+        cb(service_id);
+    }
+}
+
+fn service_has_ready_replica(directory: &ApiIngressDirectory, service_id: &str) -> bool {
+    directory
+        .get_service_pool(service_id)
+        .is_some_and(|pool| pool.eligible_replica_count() > 0)
+}
+
+fn parse_wakeup_response(
+    resp: &HttpResponse,
+    directory: &ApiIngressDirectory,
+) -> Result<u64, ApiClientError> {
+    if resp.status != 202 {
+        if (200..300).contains(&resp.status) {
+            return Err(ApiClientError::InvalidResponse(format!(
+                "expected 202 Accepted from wakeup, got HTTP {}",
+                resp.status
+            )));
+        }
+        let (code, dir_ver) = parse_error_envelope(&resp.body);
+        if let Some(ver) = dir_ver {
+            directory.observe_directory_version(ver);
+        }
+        return Err(ApiClientError::ApiError {
+            status: resp.status,
+            code,
+            directory_version: dir_ver,
+        });
+    }
+
+    let val = json::parse_bytes(&resp.body)?;
+    let map = val.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("wakeup response is not a JSON object".into())
+    })?;
+    let directory_version = required_u64(map, "directory_version")?;
+    directory.observe_directory_version(directory_version);
+    Ok(directory_version)
+}
+
+/// [`ReplicaWakeup`] implementation posting non-blocking `POST /v1/internal/ingress/wakeup`
+/// (`"wait": false`) and watching the paired [`DirectoryVersionWatcher`] so held requests are
+/// woken as soon as a ready replica appears in the directory.
 pub struct ApiReplicaWakeup {
     config: ApiClientConfig,
     client: HttpApiClient,
     directory: Arc<ApiIngressDirectory>,
-    coordinator: Mutex<Option<Arc<ScaleFromZeroCoordinator>>>,
+    watcher: Arc<DirectoryVersionWatcher>,
 }
 
 impl ApiReplicaWakeup {
     pub fn new(config: ApiClientConfig, directory: Arc<ApiIngressDirectory>) -> Self {
+        let watcher = Arc::new(DirectoryVersionWatcher::new(
+            config.clone(),
+            Arc::clone(&directory),
+        ));
+        Self::with_watcher(config, directory, watcher)
+    }
+
+    pub fn with_watcher(
+        config: ApiClientConfig,
+        directory: Arc<ApiIngressDirectory>,
+        watcher: Arc<DirectoryVersionWatcher>,
+    ) -> Self {
         let client = HttpApiClient::new(config.clone());
         Self {
             config,
             client,
             directory,
-            coordinator: Mutex::new(None),
+            watcher,
         }
     }
 
-    /// Optionally attach a [`ScaleFromZeroCoordinator`] to receive immediate wakeup notifications.
-    pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
-        *self.coordinator.lock().unwrap() = Some(coordinator);
+    pub fn watcher(&self) -> &Arc<DirectoryVersionWatcher> {
+        &self.watcher
     }
 
-    /// Call `POST /v1/internal/ingress/wakeup` for `service_id` and parse the raw response.
+    /// Wire the watcher's refresh callback to notify `coordinator` whenever a refreshed service
+    /// has a ready replica. Holds a weak reference to avoid a coordinator -> wakeup -> watcher
+    /// reference cycle.
+    pub fn attach_coordinator(&self, coordinator: Arc<ScaleFromZeroCoordinator>) {
+        let weak = Arc::downgrade(&coordinator);
+        let dir = Arc::clone(&self.directory);
+        self.watcher.set_on_refresh(Arc::new(move |service_id| {
+            if service_has_ready_replica(&dir, service_id)
+                && let Some(coord) = weak.upgrade()
+            {
+                coord.notify_replica_ready(service_id);
+            }
+        }));
+    }
+
+    /// Post a non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`) for `service_id`
+    /// and return the `directory_version` carried by the `202 Accepted` response.
     pub fn wakeup_service(
         &self,
         service_id: &str,
         demand: WakeDemand,
-    ) -> Result<WakeupResponse, ApiClientError> {
+    ) -> Result<u64, ApiClientError> {
         if service_id.trim().is_empty() {
             return Err(ApiClientError::InvalidInput("empty service_id".into()));
         }
-        let wait = demand.wait.min(MAX_BLOCKING_WAKE_WAIT);
+        let wait = demand.wait.min(MAX_WAKE_DEMAND_TTL);
         let timeout_ms = wait.as_millis() as u64;
         let mut obj = BTreeMap::new();
         obj.insert(
@@ -1051,91 +1446,44 @@ impl ApiReplicaWakeup {
             "queued".to_owned(),
             json::JsonValue::Number(json::JsonNumber::Uint(demand.queued as u64)),
         );
+        obj.insert("wait".to_owned(), json::JsonValue::Bool(false));
         let body = json::JsonValue::Object(obj).to_json_string();
-        let io_timeout = self
-            .config
-            .io_timeout
-            .max(wait.saturating_add(Duration::from_secs(1)));
 
         let resp = self.client.request(
             "POST",
             "/v1/internal/ingress/wakeup",
             Some(body.as_bytes()),
             self.config.bearer_token.as_deref(),
-            io_timeout,
+            self.config.io_timeout,
         )?;
 
-        if resp.status != 200 {
-            let (code, dir_ver) = parse_error_envelope(&resp.body);
-            if let Some(ver) = dir_ver {
-                self.directory.observe_directory_version(ver);
-            }
-            return Err(ApiClientError::ApiError {
-                status: resp.status,
-                code,
-                directory_version: dir_ver,
-            });
-        }
-
-        let val = json::parse_bytes(&resp.body)?;
-        let map = val.as_object().ok_or_else(|| {
-            ApiClientError::InvalidResponse("wakeup response is not a JSON object".into())
-        })?;
-        let ready = required_bool(map, "ready")?;
-        let endpoint_str = required_str(map, "endpoint")?;
-        let endpoint: SocketAddr = endpoint_str.parse().map_err(|e| {
-            ApiClientError::InvalidResponse(format!(
-                "invalid wakeup endpoint `{endpoint_str}`: {e}"
-            ))
-        })?;
-        let job_id = parse_job_id(required_str(map, "job_id")?)?;
-        let directory_version = required_u64(map, "directory_version")?;
-
-        if !ready {
-            return Err(ApiClientError::ApiError {
-                status: 200,
-                code: "wakeup_not_ready".to_owned(),
-                directory_version: Some(directory_version),
-            });
-        }
-
-        Ok(WakeupResponse {
-            ready,
-            endpoint,
-            job_id,
-            directory_version,
-        })
+        parse_wakeup_response(&resp, &self.directory)
     }
 }
 
 impl ReplicaWakeup for ApiReplicaWakeup {
     fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
-        let resp = self
+        let prev_ver = self.directory.directory_version();
+        let wake_ver = self
             .wakeup_service(service_id, demand)
             .map_err(|e| WakeupError(e.to_string()))?;
 
-        // 1. Advance observed directory_version and invalidate cached hostname(s) for this service.
-        self.directory
-            .observe_directory_version(resp.directory_version);
-        let invalidated_hosts = self.directory.invalidate_service(service_id);
-
-        // 2. Refresh invalidated hostnames from the API so the directory cache and live
-        //    ServicePool reconcile cleanly to the new directory_version.
-        for host in &invalidated_hosts {
-            let _ = self.directory.resolve_hostname(host);
+        if wake_ver > prev_ver || self.directory.directory_version() > prev_ver {
+            self.watcher.refresh_service(service_id);
         }
-
-        // 3. Guarantee the newly ready replica is active on the live ServicePool even if
-        //    the lookup endpoint lagged slightly behind the wakeup response or no hostname
-        //    was previously cached.
-        if let Some(pool) = self.directory.get_service_pool(service_id)
-            && pool.eligible_replica_count() == 0
+        if !service_has_ready_replica(&self.directory, service_id)
+            && let Some(watched_gen) = self
+                .watcher
+                .watch_with_gen(service_id, Instant::now() + demand.wait)
         {
-            pool.add_replica(resp.job_id, resp.endpoint);
-        }
-
-        if let Some(coord) = self.coordinator.lock().unwrap().as_ref() {
-            coord.notify_replica_ready(service_id);
+            // Close the window where the watcher observed a version bump or finished a
+            // refresh between our wake post and registering interest in this service.
+            if self.directory.directory_version() > prev_ver.max(wake_ver) {
+                self.watcher.refresh_service(service_id);
+            }
+            if service_has_ready_replica(&self.directory, service_id) {
+                self.watcher.unwatch_if_gen(service_id, watched_gen);
+            }
         }
 
         Ok(())
@@ -2483,6 +2831,15 @@ fn current_unix_ms() -> u64 {
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
+    retry_after_secs: Option<u64>,
+}
+
+struct ActiveStreamGuard<'a>(&'a WatcherShared);
+
+impl Drop for ActiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().active_stream = None;
+    }
 }
 
 struct HttpApiClient {
@@ -2494,14 +2851,13 @@ impl HttpApiClient {
         Self { config }
     }
 
-    fn request(
+    fn build_request_head(
         &self,
         method: &str,
         path_and_query: &str,
         body: Option<&[u8]>,
         auth_token: Option<&str>,
-        io_timeout: Duration,
-    ) -> Result<HttpResponse, ApiClientError> {
+    ) -> Result<String, ApiClientError> {
         if path_and_query
             .bytes()
             .any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -2535,6 +2891,18 @@ impl HttpApiClient {
             );
         }
         req_head.push_str("\r\n");
+        Ok(req_head)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+    ) -> Result<HttpResponse, ApiClientError> {
+        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
 
         if let Some(mtls) = &self.config.svid_mtls {
             let (mut tls_stream, _peer_svid) = mtls
@@ -2561,6 +2929,55 @@ impl HttpApiClient {
             stream
                 .set_write_timeout(Some(io_timeout))
                 .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+            write_http_request(&mut stream, &req_head, body)?;
+            read_http_response(&mut stream)
+        }
+    }
+
+    fn request_cancellable(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        auth_token: Option<&str>,
+        io_timeout: Duration,
+        shared: &WatcherShared,
+    ) -> Result<HttpResponse, ApiClientError> {
+        let req_head = self.build_request_head(method, path_and_query, body, auth_token)?;
+        if shared.state.lock().unwrap().stopped {
+            return Err(ApiClientError::Io("watcher stopped".into()));
+        }
+
+        let mut stream =
+            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
+                .map_err(|e| {
+                    ApiClientError::Io(format!("connect {}: {e}", self.config.base_addr))
+                })?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_read_timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| ApiClientError::Io(format!("set_write_timeout: {e}")))?;
+
+        {
+            let mut st = shared.state.lock().unwrap();
+            if st.stopped {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(ApiClientError::Io("watcher stopped".into()));
+            }
+            st.active_stream = stream.try_clone().ok();
+        }
+        let _active_guard = ActiveStreamGuard(shared);
+
+        if let Some(mtls) = &self.config.svid_mtls {
+            let (mut tls_stream, _peer_svid) = mtls.wrap_stream(stream).map_err(|e| {
+                ApiClientError::Io(format!("mTLS handshake {}: {e}", self.config.base_addr))
+            })?;
+            write_http_request(&mut tls_stream, &req_head, body)?;
+            read_http_response(&mut tls_stream)
+        } else {
             write_http_request(&mut stream, &req_head, body)?;
             read_http_response(&mut stream)
         }
@@ -2622,6 +3039,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut retry_after_secs: Option<u64> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -2651,6 +3069,10 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
                 .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
         {
             is_chunked = true;
+        } else if name.eq_ignore_ascii_case("retry-after")
+            && let Ok(secs) = value.parse::<u64>()
+        {
+            retry_after_secs = Some(secs);
         }
     }
 
@@ -2710,7 +3132,11 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, ApiClient
         tail
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        body,
+        retry_after_secs,
+    })
 }
 
 fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
@@ -3774,5 +4200,97 @@ mod tests {
             Some(IngressResolveError::Unavailable)
         );
         assert_eq!(dir.cache_len(), 0, "a transient failure is not cached");
+    }
+
+    #[test]
+    fn wakeup_response_parsing_accepts_202_with_u64_and_rejects_200_or_bad_version() {
+        let dir = ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(ApiClientConfig::new(
+            "127.0.0.1:9".parse().unwrap(),
+        )));
+
+        let ok = HttpResponse {
+            status: 202,
+            body: br#"{"directory_version":42}"#.to_vec(),
+            retry_after_secs: None,
+        };
+        assert_eq!(parse_wakeup_response(&ok, &dir), Ok(42));
+        assert_eq!(dir.directory_version(), 42);
+
+        // 200 (the old blocking response) is invalid.
+        let blocking_200 = HttpResponse {
+            status: 200,
+            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"1:1","directory_version":43}"#
+                .to_vec(),
+            retry_after_secs: None,
+        };
+        assert!(matches!(
+            parse_wakeup_response(&blocking_200, &dir),
+            Err(ApiClientError::InvalidResponse(_))
+        ));
+
+        // 202 without `directory_version` or with non-integer versions is invalid.
+        for bad_body in [
+            b"{}".as_slice(),
+            br#"{"directory_version":"42"}"#,
+            br#"{"directory_version":42.5}"#,
+            br#"{"directory_version":-1}"#,
+            br#"{"directory_version":null}"#,
+            br#"{"directory_version":true}"#,
+            b"[]",
+        ] {
+            let resp = HttpResponse {
+                status: 202,
+                body: bad_body.to_vec(),
+                retry_after_secs: None,
+            };
+            assert!(
+                matches!(
+                    parse_wakeup_response(&resp, &dir),
+                    Err(ApiClientError::InvalidResponse(_))
+                ),
+                "expected InvalidResponse for {}",
+                String::from_utf8_lossy(bad_body)
+            );
+        }
+
+        // Non-2xx returns ApiError with error envelope and updates directory_version.
+        let err_503 = HttpResponse {
+            status: 503,
+            body: br#"{"error":"wakeup_unavailable","directory_version":50}"#.to_vec(),
+            retry_after_secs: Some(1),
+        };
+        assert_eq!(
+            parse_wakeup_response(&err_503, &dir),
+            Err(ApiClientError::ApiError {
+                status: 503,
+                code: "wakeup_unavailable".into(),
+                directory_version: Some(50),
+            })
+        );
+        assert_eq!(dir.directory_version(), 50);
+    }
+
+    #[test]
+    fn version_response_parsing_and_retry_after_bounds() {
+        assert_eq!(
+            parse_directory_version_response(br#"{"directory_version":9}"#),
+            Ok(9)
+        );
+        for bad in [
+            b"{}".as_slice(),
+            br#"{"directory_version":"9"}"#,
+            br#"{"directory_version":1.5}"#,
+            br#"{"directory_version":-2}"#,
+        ] {
+            assert!(matches!(
+                parse_directory_version_response(bad),
+                Err(ApiClientError::InvalidResponse(_))
+            ));
+        }
+
+        assert_eq!(clamp_retry_after(None), Duration::from_secs(1));
+        assert_eq!(clamp_retry_after(Some(0)), MIN_VERSION_RETRY_AFTER);
+        assert_eq!(clamp_retry_after(Some(2)), Duration::from_secs(2));
+        assert_eq!(clamp_retry_after(Some(30)), Duration::from_secs(5));
     }
 }

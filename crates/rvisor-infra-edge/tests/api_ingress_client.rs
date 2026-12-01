@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 use rvisor_infra_edge::api_client::{
     ApiClientConfig, ApiClientError, ApiDomainKind, ApiIngressDirectory, ApiIngressDirectoryConfig,
     ApiIngressTarget, ApiOwnershipState, ApiReplicaWakeup, ApiTlsMode, AsyncRemoteSignerConfig,
-    AsyncRemoteSignerPool, HttpCertFetchClient, HttpRemoteSignBackend, MAX_BLOCKING_WAKE_WAIT,
-    RemoteSignBackend, RemoteSignScheme, SignPoolError, SignRequest, base64_decode, base64_encode,
-    build_tls13_server_cert_verify_payload,
+    AsyncRemoteSignerPool, DirectoryVersionWatcher, HttpCertFetchClient, HttpRemoteSignBackend,
+    MAX_WAKE_DEMAND_TTL, RemoteSignBackend, RemoteSignScheme, SignPoolError, SignRequest,
+    base64_decode, base64_encode, build_tls13_server_cert_verify_payload,
 };
 use rvisor_infra_edge::proxy_tier::{
     AcmeChallengeLookup, AcmeHttp01Server, BalancingPolicy, ExposureMode, HashKeySource, HoldStats,
     IngressDirectory, IngressResolveError, ProxyTierConfig, ProxyTierServer, ReplicaState,
-    RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator, TLS_ALERT_FATAL_INTERNAL_ERROR,
-    WakeDemand,
+    RequestContext, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ScaleFromZeroError,
+    TLS_ALERT_FATAL_INTERNAL_ERROR, WakeDemand,
 };
 use rvisor_infra_edge::sni_proxy::{ProxyV2Header, build_tls_client_hello};
 use rvisor_protocol::JobId;
@@ -71,6 +71,7 @@ struct MockHttpResponse {
     reason: &'static str,
     body: Vec<u8>,
     chunked: bool,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl MockHttpResponse {
@@ -80,6 +81,7 @@ impl MockHttpResponse {
             reason,
             body: body.into().into_bytes(),
             chunked: false,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -89,7 +91,13 @@ impl MockHttpResponse {
             reason,
             body: body.into().into_bytes(),
             chunked: true,
+            extra_headers: Vec::new(),
         }
+    }
+
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -99,6 +107,7 @@ struct MockApiServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl MockApiServer {
@@ -109,6 +118,8 @@ impl MockApiServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let conn_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let conn_threads_bg = Arc::clone(&conn_threads);
 
         let accept_thread = thread::Builder::new()
             .name("test-mock-api-accept".into())
@@ -117,9 +128,14 @@ impl MockApiServer {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let h = Arc::clone(&handler);
-                            let _ = thread::Builder::new()
+                            if let Ok(jh) = thread::Builder::new()
                                 .name("test-mock-api-conn".into())
-                                .spawn(move || serve_mock_http_conn(stream, h.as_ref()));
+                                .spawn(move || serve_mock_http_conn(stream, h.as_ref()))
+                            {
+                                let mut conns = conn_threads_bg.lock().unwrap();
+                                conns.retain(|t| !t.is_finished());
+                                conns.push(jh);
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
@@ -134,6 +150,7 @@ impl MockApiServer {
             addr,
             stop,
             accept_thread: Some(accept_thread),
+            conn_threads,
         }
     }
 
@@ -146,6 +163,10 @@ impl Drop for MockApiServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.conn_threads.lock().unwrap());
+        for h in handles {
             let _ = h.join();
         }
     }
@@ -216,10 +237,18 @@ fn serve_mock_http_conn(
         body,
     });
 
+    let mut extra = String::new();
+    for (k, v) in &resp.extra_headers {
+        extra.push_str(k);
+        extra.push_str(": ");
+        extra.push_str(v);
+        extra.push_str("\r\n");
+    }
+
     if resp.chunked {
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-            resp.status, resp.reason
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            resp.status, resp.reason, extra
         );
         let _ = stream.write_all(head.as_bytes());
         // Split response across two chunks to exercise multi-chunk decoding.
@@ -234,9 +263,10 @@ fn serve_mock_http_conn(
         let _ = stream.write_all(b"0\r\n\r\n");
     } else {
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
             resp.status,
             resp.reason,
+            extra,
             resp.body.len()
         );
         let _ = stream.write_all(head.as_bytes());
@@ -350,14 +380,139 @@ impl Drop for MockProxyV2Backend {
 }
 
 fn send_sni_and_read_reply(proxy_addr: SocketAddr, sni: &str) -> Vec<u8> {
+    send_sni_and_read_reply_timeout(proxy_addr, sni, Duration::from_secs(10))
+}
+
+fn send_sni_and_read_reply_timeout(
+    proxy_addr: SocketAddr,
+    sni: &str,
+    read_timeout: Duration,
+) -> Vec<u8> {
     let mut client = TcpStream::connect(proxy_addr).expect("connect proxy");
     let _ = client.set_nodelay(true);
-    let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = client.set_read_timeout(Some(read_timeout));
     let hello = build_tls_client_hello(sni, 1800, 0);
     client.write_all(&hello).expect("write ClientHello");
     let mut reply = Vec::new();
     let _ = client.read_to_end(&mut reply);
     reply
+}
+
+fn wait_for(timeout: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Deterministic mock version-waiter state matching `GET /v1/internal/ingress/version`.
+struct MockVersionHub {
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    max_concurrent: AtomicUsize,
+}
+
+impl MockVersionHub {
+    fn new(initial_version: u64) -> Self {
+        Self {
+            state: Mutex::new((initial_version, false)),
+            cv: Condvar::new(),
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        }
+    }
+
+    fn version(&self) -> u64 {
+        self.state.lock().unwrap().0
+    }
+
+    fn set_version(&self, new_version: u64) {
+        let mut st = self.state.lock().unwrap();
+        if new_version > st.0 {
+            st.0 = new_version;
+        }
+        self.cv.notify_all();
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.1 = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_after(&self, after: u64, timeout: Duration) -> u64 {
+        struct ActiveGuard<'a>(&'a AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        self.max_concurrent.fetch_max(cur, Ordering::AcqRel);
+        let _guard = ActiveGuard(&self.active);
+
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while !st.1 && st.0 <= after {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+            st = guard;
+        }
+        st.0
+    }
+}
+
+struct ShutdownHubOnDrop(Arc<MockVersionHub>);
+
+impl Drop for ShutdownHubOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+fn replica_pool_lookup_json(
+    hostname: &str,
+    service_id: &str,
+    version: u64,
+    backend_addr: Option<SocketAddr>,
+) -> String {
+    let replicas = match backend_addr {
+        Some(addr) => format!(
+            r#"{{ "job_id": "1:10", "endpoint": "{addr}", "state": "healthy", "reported_load_score": 10 }}"#
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"{{
+            "routable": true,
+            "hostname": "{hostname}",
+            "directory_version": {version},
+            "tenant_id": 100,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "cert_id": 1,
+            "cert_tenant_id": 0,
+            "ownership_state": "platform_wildcard",
+            "target": {{
+                "kind": "replica_pool",
+                "service_id": "{service_id}",
+                "tenant_id": 100,
+                "network_id": 100,
+                "balancing_policy": {{ "kind": "least_in_flight" }},
+                "scale_from_zero": true,
+                "drain_timeout_ms": 5000,
+                "replicas": [{replicas}]
+            }}
+        }}"#
+    )
 }
 
 // ===========================================================================
@@ -826,6 +981,7 @@ fn api_ingress_directory_reconciles_live_replica_pool_preserving_in_flight_lease
 
 // ===========================================================================
 // Test 3: End-to-End ScaleFromZeroCoordinator + ApiIngressDirectory + ApiReplicaWakeup
+//         (non-blocking POST wake + GET /v1/internal/ingress/version long-poll)
 // ===========================================================================
 
 #[test]
@@ -834,111 +990,35 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
     let backend_addr = backend.addr;
 
     let woken = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(MockVersionHub::new(20));
     let wakeup_calls = Arc::new(AtomicUsize::new(0));
     let wakeup_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let lookup_calls = Arc::new(AtomicUsize::new(0));
-    let fail_wakeup = Arc::new(AtomicBool::new(false));
 
     let woken_bg = Arc::clone(&woken);
+    let hub_bg = Arc::clone(&hub);
     let wake_calls_bg = Arc::clone(&wakeup_calls);
     let wake_bodies_bg = Arc::clone(&wakeup_bodies);
     let lookup_calls_bg = Arc::clone(&lookup_calls);
-    let fail_wake_bg = Arc::clone(&fail_wakeup);
 
     let api_server = MockApiServer::start(Arc::new(move |req| {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/ingress/lookup") => {
                 lookup_calls_bg.fetch_add(1, Ordering::AcqRel);
                 let host = req.query_param("host").unwrap_or_default();
+                let ver = hub_bg.version();
                 if host == "cold.apps.rvisor.local" {
-                    if woken_bg.load(Ordering::Acquire) {
-                        MockHttpResponse::json(
-                            200,
-                            "OK",
-                            format!(
-                                r#"{{
-                                "routable": true,
-                                "hostname": "cold.apps.rvisor.local",
-                                "directory_version": 21,
-                                "tenant_id": 100,
-                                "domain_kind": "platform_wildcard",
-                                "exposure_mode": "shared_proxy",
-                                "cert_id": 1,
-                                "cert_tenant_id": 0,
-                                "ownership_state": "platform_wildcard",
-                                "target": {{
-                                    "kind": "replica_pool",
-                                    "service_id": "svc-cold",
-                                    "tenant_id": 100,
-                                    "network_id": 100,
-                                    "balancing_policy": {{ "kind": "least_in_flight" }},
-                                    "scale_from_zero": true,
-                                    "drain_timeout_ms": 5000,
-                                    "replicas": [
-                                        {{ "job_id": "1:10", "endpoint": "{backend_addr}", "state": "healthy", "reported_load_score": 10 }}
-                                    ]
-                                }}
-                            }}"#
-                            ),
-                        )
-                    } else {
-                        MockHttpResponse::json(
-                            200,
-                            "OK",
-                            r#"{
-                            "routable": true,
-                            "hostname": "cold.apps.rvisor.local",
-                            "directory_version": 20,
-                            "tenant_id": 100,
-                            "domain_kind": "platform_wildcard",
-                            "exposure_mode": "shared_proxy",
-                            "cert_id": 1,
-                            "cert_tenant_id": 0,
-                            "ownership_state": "platform_wildcard",
-                            "target": {
-                                "kind": "replica_pool",
-                                "service_id": "svc-cold",
-                                "tenant_id": 100,
-                                "network_id": 100,
-                                "balancing_policy": { "kind": "least_in_flight" },
-                                "scale_from_zero": true,
-                                "drain_timeout_ms": 5000,
-                                "replicas": []
-                            }
-                        }"#,
-                        )
-                    }
-                } else if host == "failing-cold.apps.rvisor.local" {
+                    let ep = woken_bg.load(Ordering::Acquire).then_some(backend_addr);
                     MockHttpResponse::json(
                         200,
                         "OK",
-                        r#"{
-                        "routable": true,
-                        "hostname": "failing-cold.apps.rvisor.local",
-                        "directory_version": 20,
-                        "tenant_id": 100,
-                        "domain_kind": "platform_wildcard",
-                        "exposure_mode": "shared_proxy",
-                        "cert_id": 1,
-                        "cert_tenant_id": 0,
-                        "ownership_state": "platform_wildcard",
-                        "target": {
-                            "kind": "replica_pool",
-                            "service_id": "svc-cold-fail",
-                            "tenant_id": 100,
-                            "network_id": 100,
-                            "balancing_policy": { "kind": "round_robin" },
-                            "scale_from_zero": true,
-                            "drain_timeout_ms": 5000,
-                            "replicas": []
-                        }
-                    }"#,
+                        replica_pool_lookup_json("cold.apps.rvisor.local", "svc-cold", ver, ep),
                     )
                 } else {
                     MockHttpResponse::json(
                         404,
                         "Not Found",
-                        r#"{"error":"not_found","directory_version":20}"#,
+                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
                     )
                 }
             }
@@ -948,38 +1028,44 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
                     Some("Bearer internal-wake-tok")
                 );
                 let body_str = String::from_utf8_lossy(&req.body);
-                if body_str.contains("svc-cold-fail") || fail_wake_bg.load(Ordering::Acquire) {
-                    return MockHttpResponse::json(
-                        503,
-                        "Service Unavailable",
-                        r#"{"error":"wakeup_timeout","directory_version":22}"#,
-                    );
-                }
                 assert!(body_str.contains("svc-cold"));
+                assert!(
+                    body_str.contains("\"wait\":false"),
+                    "wakeup body must set wait=false: {body_str}"
+                );
                 assert!(
                     body_str.contains("\"queued\":"),
                     "wakeup body must carry queued count: {body_str}"
                 );
                 assert!(
-                    body_str.contains("\"timeout_ms\":3000"),
+                    body_str.contains("\"timeout_ms\":"),
                     "wakeup body must carry timeout_ms: {body_str}"
                 );
                 wake_bodies_bg.lock().unwrap().push(body_str.into_owned());
                 wake_calls_bg.fetch_add(1, Ordering::AcqRel);
-                // Simulate cold-start clone latency before marking replica ready.
-                thread::sleep(Duration::from_millis(40));
-                woken_bg.store(true, Ordering::Release);
-                MockHttpResponse::json(
-                    200,
-                    "OK",
-                    format!(
-                        r#"{{"ready":true,"endpoint":"{backend_addr}","job_id":"1:10","directory_version":21}}"#
-                    ),
-                )
+                let ver = hub_bg.version();
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                assert_eq!(
+                    req.header("authorization"),
+                    Some("Bearer internal-wake-tok")
+                );
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
             }
             _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
         }
     }));
+    let _hub_guard = ShutdownHubOnDrop(Arc::clone(&hub));
 
     let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("internal-wake-tok");
     let dir = Arc::new(ApiIngressDirectory::new(
@@ -989,7 +1075,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
     let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
     let coord = Arc::new(ScaleFromZeroCoordinator::new(
         ScaleFromZeroConfig {
-            cold_start_timeout: Duration::from_secs(3),
+            cold_start_timeout: Duration::from_secs(10),
             max_held_connections_per_service: 16,
             max_held_connections_global: 64,
             max_held_bytes_global: 1024 * 1024,
@@ -1007,22 +1093,33 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
     .expect("start proxy tier server");
     let proxy_addr = proxy.local_addr();
 
-    // 3a. 4 concurrent TLS ClientHellos arrive at cold service -> held -> doubling demand
-    //     POST /v1/internal/ingress/wakeup -> directory invalidated & refreshed -> all 4 replay seamlessly!
-    let t0 = Instant::now();
+    // 4 concurrent TLS ClientHellos arrive at cold service -> held -> non-blocking POST wake
+    // -> watcher parks on GET /v1/internal/ingress/version -> replica becomes ready and version
+    // rises -> watcher refreshes pool -> all 4 replay seamlessly.
     let handles: Vec<_> = (0..4)
         .map(|_| {
             thread::spawn(move || send_sni_and_read_reply(proxy_addr, "cold.apps.rvisor.local"))
         })
         .collect();
+
+    wait_for(
+        Duration::from_secs(5),
+        "all 4 cold clients held and version long-poll parked",
+        || {
+            coord.hold_stats().global_held_conns == 4
+                && wakeup_calls.load(Ordering::Acquire) >= 1
+                && hub.active.load(Ordering::Acquire) == 1
+        },
+    );
+
+    woken.store(true, Ordering::Release);
+    hub.set_version(21);
+
     for h in handles {
         let reply = h.join().unwrap();
         assert_eq!(reply, b"API_WOKEN_OK");
     }
-    assert!(
-        t0.elapsed() >= Duration::from_millis(35),
-        "clients must have been held during the 40ms cold wakeup"
-    );
+
     assert_eq!(backend.hits(), 4);
     let calls = wakeup_calls.load(Ordering::Acquire);
     assert!(
@@ -1036,6 +1133,10 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
             bodies.iter().any(|b| b.contains("\"queued\":1")),
             "initial wakeup POST must report queued=1, got {bodies:?}"
         );
+        assert!(
+            bodies.iter().all(|b| b.contains("\"wait\":false")),
+            "every wakeup POST must pass wait=false, got {bodies:?}"
+        );
     }
     assert_eq!(
         dir.directory_version(),
@@ -1044,7 +1145,7 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
     );
     assert!(
         lookup_calls.load(Ordering::Acquire) >= 2,
-        "directory must have been invalidated & refreshed after wakeup"
+        "directory must have been invalidated & refreshed after version bump"
     );
     assert_eq!(coord.hold_stats(), HoldStats::default());
     let auths = backend.authorities.lock().unwrap();
@@ -1055,11 +1156,6 @@ fn end_to_end_scale_from_zero_holds_client_hello_wakes_via_api_and_replays() {
             .all(|a| a.as_deref() == Some("cold.apps.rvisor.local"))
     );
     drop(auths);
-
-    // 3b. Wakeup 503 failure returns TLS fatal internal_error cleanly to client.
-    let fail_reply = send_sni_and_read_reply(proxy_addr, "failing-cold.apps.rvisor.local");
-    assert_eq!(fail_reply, TLS_ALERT_FATAL_INTERNAL_ERROR);
-    assert_eq!(coord.hold_stats(), HoldStats::default());
 
     let _ = proxy.begin_node_drain(Duration::from_secs(1));
 }
@@ -1611,7 +1707,7 @@ fn lookup_network_alias_resolves_job_id_and_handles_404_and_auth() {
 }
 
 #[test]
-fn wakeup_service_posts_queued_and_the_hold_time() {
+fn wakeup_service_serializes_queued_wait_false_and_clamps_timeout_ms() {
     let seen_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen_bg = Arc::clone(&seen_bodies);
 
@@ -1622,11 +1718,7 @@ fn wakeup_service_posts_queued_and_the_hold_time() {
             .lock()
             .unwrap()
             .push(String::from_utf8_lossy(&req.body).into_owned());
-        MockHttpResponse::json(
-            200,
-            "OK",
-            r#"{"ready":true,"endpoint":"127.0.0.1:42000","job_id":"1:9","directory_version":5}"#,
-        )
+        MockHttpResponse::json(202, "Accepted", r#"{"directory_version":5}"#)
     }));
 
     let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
@@ -1635,7 +1727,8 @@ fn wakeup_service_posts_queued_and_the_hold_time() {
     )));
     let wakeup = ApiReplicaWakeup::new(api_cfg, dir);
 
-    wakeup
+    // demand.wait <= MAX_WAKE_DEMAND_TTL -> timeout_ms uses demand.wait verbatim.
+    let v1 = wakeup
         .wakeup_service(
             "svc-demand",
             WakeDemand {
@@ -1643,9 +1736,10 @@ fn wakeup_service_posts_queued_and_the_hold_time() {
                 wait: Duration::from_millis(750),
             },
         )
-        .expect("first wakeup");
+        .expect("wakeup with shorter demand wait");
+    assert_eq!(v1, 5);
 
-    wakeup
+    let v2 = wakeup
         .wakeup_service(
             "svc-demand",
             WakeDemand {
@@ -1653,20 +1747,717 @@ fn wakeup_service_posts_queued_and_the_hold_time() {
                 wait: Duration::from_millis(5_000),
             },
         )
-        .expect("second wakeup");
+        .expect("wakeup with longer demand wait");
+    assert_eq!(v2, 5);
+
+    // demand.wait > MAX_WAKE_DEMAND_TTL -> clamped to 60s.
+    let v3 = wakeup
+        .wakeup_service(
+            "svc-demand",
+            WakeDemand {
+                queued: 32,
+                wait: Duration::from_secs(120),
+            },
+        )
+        .expect("wakeup clamped to MAX_WAKE_DEMAND_TTL");
+    assert_eq!(v3, 5);
 
     let bodies = seen_bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies.len(), 3);
     assert!(
-        bodies[0].contains("\"queued\":8") && bodies[0].contains("\"timeout_ms\":750"),
-        "expected queued=8 and timeout_ms=750, got {}",
+        bodies[0].contains("\"queued\":8")
+            && bodies[0].contains("\"timeout_ms\":750")
+            && bodies[0].contains("\"wait\":false"),
+        "expected queued=8, timeout_ms=750, wait=false; got {}",
         bodies[0]
     );
     assert!(
-        bodies[1].contains("\"queued\":16") && bodies[1].contains("\"timeout_ms\":5000"),
-        "expected queued=16 and timeout_ms=5000, got {}",
+        bodies[1].contains("\"queued\":16")
+            && bodies[1].contains("\"timeout_ms\":5000")
+            && bodies[1].contains("\"wait\":false"),
+        "expected queued=16, timeout_ms=5000, wait=false; got {}",
         bodies[1]
     );
+    let expected_cap = format!("\"timeout_ms\":{}", MAX_WAKE_DEMAND_TTL.as_millis());
+    assert!(
+        bodies[2].contains("\"queued\":32")
+            && bodies[2].contains(&expected_cap)
+            && bodies[2].contains("\"wait\":false"),
+        "expected queued=32, {expected_cap}, wait=false; got {}",
+        bodies[2]
+    );
+}
+
+// ===========================================================================
+// Test 7: Non-Blocking Wakeup Protocol Edge Cases & Response Validation
+// ===========================================================================
+
+#[test]
+fn wakeup_service_rejects_200_missing_version_and_non_integer_version() {
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_bg = Arc::clone(&phase);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/internal/ingress/wakeup");
+        match phase_bg.fetch_add(1, Ordering::AcqRel) {
+            0 => MockHttpResponse::json(200, "OK", r#"{"directory_version":5}"#),
+            1 => MockHttpResponse::json(202, "Accepted", r#"{}"#),
+            2 => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":"5"}"#),
+            3 => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":-1}"#),
+            _ => MockHttpResponse::json(202, "Accepted", r#"{"directory_version":5.5}"#),
+        }
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
+        api_cfg.clone(),
+    )));
+    let wakeup = ApiReplicaWakeup::new(api_cfg, dir);
+    let demand = WakeDemand {
+        queued: 1,
+        wait: Duration::from_secs(5),
+    };
+
+    for case in [
+        "200 OK",
+        "202 without directory_version",
+        "202 with string directory_version",
+        "202 with negative directory_version",
+        "202 with float directory_version",
+    ] {
+        let err = wakeup
+            .wakeup_service("svc-parse", demand)
+            .expect_err(&format!("{case} must be rejected"));
+        assert!(
+            matches!(err, ApiClientError::InvalidResponse(_)),
+            "{case}: expected InvalidResponse, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn scale_from_zero_wakeup_202_higher_version_reconciles_without_long_poll() {
+    let backend = MockProxyV2Backend::start("RACE_OK");
+    let backend_addr = backend.addr;
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(MockVersionHub::new(10));
+
+    let ready_bg = Arc::clone(&ready);
+    let hub_bg = Arc::clone(&hub);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let ver = hub_bg.version();
+                let ep = ready_bg.load(Ordering::Acquire).then_some(backend_addr);
+                MockHttpResponse::json(
+                    200,
+                    "OK",
+                    replica_pool_lookup_json("race.apps.rvisor.local", "svc-race", ver, ep),
+                )
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                // Replica became ready between the edge's last lookup (v10) and this POST (v11).
+                ready_bg.store(true, Ordering::Release);
+                hub_bg.set_version(11);
+                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":11}"#)
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                // Never answer during the test (unblocks only when hub shuts down on Drop).
+                let _ = hub_bg.wait_after(u64::MAX, Duration::from_secs(30));
+                MockHttpResponse::json(200, "OK", r#"{"directory_version":11}"#)
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownHubOnDrop(Arc::clone(&hub));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(10),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    let reply = send_sni_and_read_reply(proxy_addr, "race.apps.rvisor.local");
+    assert_eq!(reply, b"RACE_OK");
+    assert_eq!(backend.hits(), 1);
+    assert_eq!(dir.directory_version(), 11);
+    assert_eq!(
+        hub.calls.load(Ordering::Acquire),
+        0,
+        "immediate refresh from higher 202 version must serve without long-poll"
+    );
+    assert_eq!(wakeup.watcher().watched_count(), 0);
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
+}
+
+#[test]
+fn scale_from_zero_too_many_waiters_fallback_refreshes_and_serves() {
+    let backend = MockProxyV2Backend::start("FALLBACK_OK");
+    let backend_addr = backend.addr;
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let version_calls = Arc::new(AtomicUsize::new(0));
+
+    let ready_bg = Arc::clone(&ready);
+    let version_calls_bg = Arc::clone(&version_calls);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let is_ready = ready_bg.load(Ordering::Acquire);
+                let ver = if is_ready { 31 } else { 30 };
+                let ep = is_ready.then_some(backend_addr);
+                MockHttpResponse::json(
+                    200,
+                    "OK",
+                    replica_pool_lookup_json("tmw.apps.rvisor.local", "svc-tmw", ver, ep),
+                )
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                MockHttpResponse::json(202, "Accepted", r#"{"directory_version":30}"#)
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                version_calls_bg.fetch_add(1, Ordering::AcqRel);
+                // Make replica ready once the edge hits the waiter cap so the fallback refresh finds it.
+                ready_bg.store(true, Ordering::Release);
+                MockHttpResponse::json(
+                    503,
+                    "Service Unavailable",
+                    r#"{"error":"too_many_waiters","directory_version":30}"#,
+                )
+                .with_header("Retry-After", "1")
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(10),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    let reply = send_sni_and_read_reply(proxy_addr, "tmw.apps.rvisor.local");
+    assert_eq!(reply, b"FALLBACK_OK");
+    assert_eq!(backend.hits(), 1);
+    assert!(
+        version_calls.load(Ordering::Acquire) >= 1,
+        "expected at least one too_many_waiters response before fallback refresh"
+    );
+    assert_eq!(dir.directory_version(), 31);
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
+}
+
+#[test]
+fn scale_from_zero_wake_post_failure_fails_held_requests_immediately() {
+    let version_calls = Arc::new(AtomicUsize::new(0));
+    let version_calls_bg = Arc::clone(&version_calls);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => MockHttpResponse::json(
+                200,
+                "OK",
+                replica_pool_lookup_json("fail.apps.rvisor.local", "svc-fail", 50, None),
+            ),
+            ("POST", "/v1/internal/ingress/wakeup") => MockHttpResponse::json(
+                503,
+                "Service Unavailable",
+                r#"{"error":"wakeup_rejected","directory_version":50}"#,
+            ),
+            ("GET", "/v1/internal/ingress/version") => {
+                version_calls_bg.fetch_add(1, Ordering::AcqRel);
+                MockHttpResponse::json(200, "OK", r#"{"directory_version":50}"#)
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(15),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    // Direct coordinator call verifies the exact WakeupFailed error returned promptly.
+    let resolved = dir
+        .resolve_hostname("fail.apps.rvisor.local")
+        .expect("resolve failing service");
+    let ctx = RequestContext::from_client_addr("198.51.100.1:40000".parse().unwrap());
+    let started_direct = Instant::now();
+    let direct_err = coord
+        .acquire_or_hold(&resolved.pool, 64, &ctx)
+        .err()
+        .expect("wake post failure must return WakeupFailed");
+    assert!(
+        started_direct.elapsed() < Duration::from_secs(3),
+        "direct hold must fail immediately on wake error, elapsed={:?}",
+        started_direct.elapsed()
+    );
+    match direct_err {
+        ScaleFromZeroError::WakeupFailed(msg) => {
+            assert!(
+                msg.contains("wakeup_rejected"),
+                "expected wake error code in message, got {msg}"
+            );
+        }
+        other => panic!("expected WakeupFailed, got {other:?}"),
+    }
+
+    // End-to-end through ProxyTierServer also fails immediately with TLS alert.
+    let started = Instant::now();
+    let reply = send_sni_and_read_reply(proxy_addr, "fail.apps.rvisor.local");
+    let elapsed = started.elapsed();
+
+    assert_eq!(reply, TLS_ALERT_FATAL_INTERNAL_ERROR);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "held request must fail immediately on wake error, not at 15s hold deadline (elapsed={elapsed:?})"
+    );
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+    assert_eq!(version_calls.load(Ordering::Acquire), 0);
+    assert_eq!(wakeup.watcher().watched_count(), 0);
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
+}
+
+#[test]
+fn scale_from_zero_two_cold_services_share_single_version_long_poll() {
+    let backend_a = MockProxyV2Backend::start("ALPHA_OK");
+    let backend_b = MockProxyV2Backend::start("BETA_OK");
+    let addr_a = backend_a.addr;
+    let addr_b = backend_b.addr;
+
+    let ready_a = Arc::new(AtomicBool::new(false));
+    let ready_b = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(MockVersionHub::new(10));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+
+    let ready_a_bg = Arc::clone(&ready_a);
+    let ready_b_bg = Arc::clone(&ready_b);
+    let hub_bg = Arc::clone(&hub);
+    let wake_count_bg = Arc::clone(&wake_count);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                let ver = hub_bg.version();
+                match host.as_str() {
+                    "alpha.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json(
+                            "alpha.apps.rvisor.local",
+                            "svc-alpha",
+                            ver,
+                            ready_a_bg.load(Ordering::Acquire).then_some(addr_a),
+                        ),
+                    ),
+                    "beta.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json(
+                            "beta.apps.rvisor.local",
+                            "svc-beta",
+                            ver,
+                            ready_b_bg.load(Ordering::Acquire).then_some(addr_b),
+                        ),
+                    ),
+                    _ => MockHttpResponse::json(
+                        404,
+                        "Not Found",
+                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                    ),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                wake_count_bg.fetch_add(1, Ordering::AcqRel);
+                let ver = hub_bg.version();
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownHubOnDrop(Arc::clone(&hub));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let watcher = Arc::new(DirectoryVersionWatcher::new(
+        api_cfg.clone(),
+        Arc::clone(&dir),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::with_watcher(
+        api_cfg,
+        Arc::clone(&dir),
+        Arc::clone(&watcher),
+    ));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(10),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    let h_a = thread::spawn(move || send_sni_and_read_reply(proxy_addr, "alpha.apps.rvisor.local"));
+    let h_b = thread::spawn(move || send_sni_and_read_reply(proxy_addr, "beta.apps.rvisor.local"));
+
+    wait_for(
+        Duration::from_secs(5),
+        "both cold services held and single version poll active",
+        || {
+            coord.hold_stats().global_held_conns == 2
+                && wake_count.load(Ordering::Acquire) == 2
+                && watcher.watched_count() == 2
+                && hub.active.load(Ordering::Acquire) == 1
+        },
+    );
+
+    // Wake alpha first while beta stays cold.
+    ready_a.store(true, Ordering::Release);
+    hub.set_version(11);
+    assert_eq!(h_a.join().unwrap(), b"ALPHA_OK");
+
+    // Wait for watcher to park on the next version poll for beta alone.
+    wait_for(
+        Duration::from_secs(5),
+        "alpha unwatched and version poll active for beta",
+        || {
+            !watcher.is_watching("svc-alpha")
+                && watcher.is_watching("svc-beta")
+                && hub.calls.load(Ordering::Acquire) >= 2
+                && hub.active.load(Ordering::Acquire) == 1
+        },
+    );
+
+    // Now wake beta.
+    ready_b.store(true, Ordering::Release);
+    hub.set_version(12);
+    assert_eq!(h_b.join().unwrap(), b"BETA_OK");
+
+    assert_eq!(
+        hub.max_concurrent.load(Ordering::Acquire),
+        1,
+        "edge must never issue more than one concurrent version request"
+    );
+    assert_eq!(backend_a.hits(), 1);
+    assert_eq!(backend_b.hits(), 1);
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
+}
+
+#[test]
+fn scale_from_zero_hold_deadline_times_out_and_unwatches_service() {
+    let hub = Arc::new(MockVersionHub::new(40));
+    let hub_bg = Arc::clone(&hub);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let ver = hub_bg.version();
+                MockHttpResponse::json(
+                    200,
+                    "OK",
+                    replica_pool_lookup_json("timeout.apps.rvisor.local", "svc-timeout", ver, None),
+                )
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = hub_bg.version();
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownHubOnDrop(Arc::clone(&hub));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_millis(150),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    let resolved = dir
+        .resolve_hostname("timeout.apps.rvisor.local")
+        .expect("resolve timeout service");
+    let ctx = RequestContext::from_client_addr("198.51.100.2:40000".parse().unwrap());
+    let err = coord
+        .acquire_or_hold(&resolved.pool, 64, &ctx)
+        .err()
+        .expect("hold must time out with ColdStartTimeout");
+    assert_eq!(err, ScaleFromZeroError::ColdStartTimeout);
+
+    let reply = send_sni_and_read_reply(proxy_addr, "timeout.apps.rvisor.local");
+    assert_eq!(reply, TLS_ALERT_FATAL_INTERNAL_ERROR);
+    assert_eq!(coord.hold_stats(), HoldStats::default());
+
+    wait_for(
+        Duration::from_secs(2),
+        "timed-out service to be removed from watcher",
+        || !wakeup.watcher().is_watching("svc-timeout") && wakeup.watcher().watched_count() == 0,
+    );
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
+}
+
+#[test]
+fn idle_edge_stops_sending_version_requests_after_served_and_timed_out_holds() {
+    let backend = MockProxyV2Backend::start("SERVED_OK");
+    let backend_addr = backend.addr;
+
+    let served_ready = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(MockVersionHub::new(60));
+
+    let served_ready_bg = Arc::clone(&served_ready);
+    let hub_bg = Arc::clone(&hub);
+
+    let api_server = MockApiServer::start(Arc::new(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/ingress/lookup") => {
+                let host = req.query_param("host").unwrap_or_default();
+                let ver = hub_bg.version();
+                match host.as_str() {
+                    "served.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json(
+                            "served.apps.rvisor.local",
+                            "svc-served",
+                            ver,
+                            served_ready_bg
+                                .load(Ordering::Acquire)
+                                .then_some(backend_addr),
+                        ),
+                    ),
+                    "idle-to.apps.rvisor.local" => MockHttpResponse::json(
+                        200,
+                        "OK",
+                        replica_pool_lookup_json(
+                            "idle-to.apps.rvisor.local",
+                            "svc-idle-to",
+                            ver,
+                            None,
+                        ),
+                    ),
+                    _ => MockHttpResponse::json(
+                        404,
+                        "Not Found",
+                        format!(r#"{{"error":"not_found","directory_version":{ver}}}"#),
+                    ),
+                }
+            }
+            ("POST", "/v1/internal/ingress/wakeup") => {
+                let ver = hub_bg.version();
+                MockHttpResponse::json(202, "Accepted", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            ("GET", "/v1/internal/ingress/version") => {
+                let after: u64 = req
+                    .query_param("after")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let timeout_ms: u64 = req
+                    .query_param("timeout_ms")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5_000);
+                let ver = hub_bg.wait_after(after, Duration::from_millis(timeout_ms));
+                MockHttpResponse::json(200, "OK", format!(r#"{{"directory_version":{ver}}}"#))
+            }
+            _ => MockHttpResponse::json(404, "Not Found", r#"{"error":"not_found"}"#),
+        }
+    }));
+    let _hub_guard = ShutdownHubOnDrop(Arc::clone(&hub));
+
+    let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
+    let dir = Arc::new(ApiIngressDirectory::new(
+        ApiIngressDirectoryConfig::new(api_cfg.clone())
+            .with_ttls(Duration::from_secs(30), Duration::from_secs(1)),
+    ));
+    let wakeup = Arc::new(ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir)));
+    let coord = Arc::new(ScaleFromZeroCoordinator::new(
+        ScaleFromZeroConfig {
+            cold_start_timeout: Duration::from_secs(5),
+            ..ScaleFromZeroConfig::default()
+        },
+        wakeup.clone(),
+    ));
+    wakeup.attach_coordinator(Arc::clone(&coord));
+
+    let mut proxy = ProxyTierServer::start(
+        ProxyTierConfig::default(),
+        Arc::clone(&dir) as Arc<dyn IngressDirectory>,
+        Arc::clone(&coord),
+    )
+    .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    // Before any cold hold, no version requests are sent.
+    assert_eq!(hub.calls.load(Ordering::Acquire), 0);
+
+    // 1. Served hold: wake -> version bump -> served -> watcher becomes idle.
+    let h = thread::spawn(move || send_sni_and_read_reply(proxy_addr, "served.apps.rvisor.local"));
+    wait_for(
+        Duration::from_secs(5),
+        "served hold active and version poll parked",
+        || coord.hold_stats().global_held_conns == 1 && hub.active.load(Ordering::Acquire) == 1,
+    );
+    served_ready.store(true, Ordering::Release);
+    hub.set_version(61);
+    assert_eq!(h.join().unwrap(), b"SERVED_OK");
+
+    // Once watched_count() == 0 AND active == 0, the watcher loop has finished its last HTTP
+    // call and either already parked on its condvar or is about to re-check watched.is_empty()
+    // before issuing any request. With no new watch() calls, it is impossible for another
+    // /v1/internal/ingress/version request to fire, so observing zero increment over 150ms
+    // cannot flake even on a slow scheduler.
+    wait_for(
+        Duration::from_secs(2),
+        "watcher idle after served hold",
+        || wakeup.watcher().watched_count() == 0 && hub.active.load(Ordering::Acquire) == 0,
+    );
+    let calls_after_served = hub.calls.load(Ordering::Acquire);
+    assert!(calls_after_served >= 1);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        hub.calls.load(Ordering::Acquire),
+        calls_after_served,
+        "idle edge must send no version requests after served hold"
+    );
+
+    // 2. Timed-out hold (direct short watch deadline): expires and watcher returns to idle.
+    wakeup
+        .watcher()
+        .watch("svc-idle-to", Instant::now() + Duration::from_millis(120));
+    wait_for(
+        Duration::from_secs(2),
+        "version poll started for short watch",
+        || hub.calls.load(Ordering::Acquire) > calls_after_served,
+    );
+    wait_for(
+        Duration::from_secs(2),
+        "watcher idle after timed-out watch",
+        || wakeup.watcher().watched_count() == 0 && hub.active.load(Ordering::Acquire) == 0,
+    );
+    let calls_after_timeout = hub.calls.load(Ordering::Acquire);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        hub.calls.load(Ordering::Acquire),
+        calls_after_timeout,
+        "idle edge must send no version requests after timed-out hold"
+    );
+
+    let _ = proxy.begin_node_drain(Duration::from_secs(1));
 }
 
 #[test]
@@ -1740,8 +2531,8 @@ fn api_ingress_directory_reconciles_and_clears_pool_hold_settings() {
 }
 
 #[test]
-fn api_replica_wakeup_clamps_wait_to_max_blocking_wake_wait() {
-    assert_eq!(MAX_BLOCKING_WAKE_WAIT, Duration::from_secs(60));
+fn api_replica_wakeup_clamps_wait_to_max_wake_demand_ttl() {
+    assert_eq!(MAX_WAKE_DEMAND_TTL, Duration::from_secs(60));
 
     let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_bg = Arc::clone(&seen_bodies);
@@ -1753,20 +2544,16 @@ fn api_replica_wakeup_clamps_wait_to_max_blocking_wake_wait() {
             .lock()
             .unwrap()
             .push(String::from_utf8_lossy(&req.body).into_owned());
-        MockHttpResponse::json(
-            200,
-            "OK",
-            r#"{"ready":true,"endpoint":"127.0.0.1:42001","job_id":"1:10","directory_version":6}"#,
-        )
+        MockHttpResponse::json(202, "Accepted", r#"{"directory_version":6}"#)
     }));
 
     let api_cfg = ApiClientConfig::new(api_server.addr()).with_bearer_token("wake-tok");
     let dir = Arc::new(ApiIngressDirectory::new(ApiIngressDirectoryConfig::new(
         api_cfg.clone(),
     )));
-    let wakeup = ApiReplicaWakeup::new(api_cfg, dir);
+    let wakeup = ApiReplicaWakeup::new(api_cfg, Arc::clone(&dir));
 
-    wakeup
+    let ver = wakeup
         .wakeup_service(
             "svc-clamp-wait",
             WakeDemand {
@@ -1775,12 +2562,16 @@ fn api_replica_wakeup_clamps_wait_to_max_blocking_wake_wait() {
             },
         )
         .expect("one-hour demand wait must clamp cleanly");
+    assert_eq!(ver, 6);
+    assert_eq!(dir.directory_version(), 6);
 
     let bodies = seen_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 1);
     assert!(
-        bodies[0].contains("\"queued\":4") && bodies[0].contains("\"timeout_ms\":60000"),
-        "expected queued=4 and timeout_ms=60000, got {}",
+        bodies[0].contains("\"queued\":4")
+            && bodies[0].contains("\"timeout_ms\":60000")
+            && bodies[0].contains("\"wait\":false"),
+        "expected queued=4, timeout_ms=60000, wait=false; got {}",
         bodies[0]
     );
 }

@@ -1465,6 +1465,17 @@ impl ServicePool {
             .collect()
     }
 
+    /// Snapshot `(replica_id, addr)` for every currently eligible (Active & Healthy) replica.
+    pub fn eligible_replicas(&self) -> Vec<(JobId, SocketAddr)> {
+        self.replicas
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|r| r.is_eligible())
+            .map(|r| (r.replica_id, r.addr))
+            .collect()
+    }
+
     /// Select one eligible replica according to the pool's [`BalancingPolicy`] and
     /// atomically acquire an [`InFlightLease`] (incrementing `in_flight` until dropped).
     pub fn acquire_replica(&self, ctx: &RequestContext) -> Option<InFlightLease> {
@@ -1785,7 +1796,7 @@ impl ReplicaWakeup for NoopReplicaWakeup {
 #[derive(Clone, Debug)]
 pub struct ScaleFromZeroConfig {
     pub cold_start_timeout: Duration,
-    /// Tracks the control plane's blocking wake limit and rises when the edge stops using the blocking answer (#1375).
+    /// A demand entry at the control plane lives at most 60 s; the ceiling rises when the edge refreshes demand (#1375).
     pub max_cold_start_timeout: Duration,
     pub max_held_connections_per_service: usize,
     pub max_held_per_service_cap: usize,
