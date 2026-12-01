@@ -15,6 +15,9 @@ RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e
 # blob dir and exports RVISOR_SPEC_DIGEST; every g1 create then boots it on rvisor-warden
 cargo xtask e2e --local-stack --local-mode real --worker real --tier g1
 
+# Exercise real SDK exec, stdout/stderr, workdir/env, shared sandbox state and exec + snapshot
+cargo xtask e2e --local-stack --local-mode real --worker real --tier m2 --strict
+
 # Track performance regressions across runs (+ optional native | runsc | rvisor table)
 RVISOR_API_URL=http://127.0.0.1:<port> PYTHONPATH=python/src python3 e2e/run_e2e.py \
   --tier perf --runtime-bench --save baseline.json

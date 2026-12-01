@@ -546,6 +546,8 @@ impl NullWorkerState {
             | WorkerMessage::ExitReport(_)
             | WorkerMessage::TelemetryBatch(_)
             | WorkerMessage::LeaseRenewRequest(_)
+            | WorkerMessage::ExecRequest(_)
+            | WorkerMessage::ExecResponse(_)
             | WorkerMessage::SnapshotRequest(_)
             | WorkerMessage::SnapshotResponse(_)
             | WorkerMessage::ConsoleAttachRequest(_)

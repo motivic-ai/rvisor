@@ -20,6 +20,7 @@ mod console;
 pub mod constraints;
 pub mod cron;
 pub mod directory;
+mod exec;
 pub mod functions;
 mod http;
 pub mod internal_ingress;
