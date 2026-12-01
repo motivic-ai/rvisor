@@ -1415,16 +1415,24 @@ impl ProcContext {
     fn task_state_char_and_desc(
         &self,
         tg: rvisor_kernel_table::Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
     ) -> (char, &'static str) {
         if self.tasks.thread_group_is_zombie(tg).unwrap_or(false) {
             return ('Z', "zombie");
         }
         let live = self.tasks.thread_group_live_tasks(tg).unwrap_or(0);
         if live == 0 {
-            ('Z', "zombie")
-        } else {
-            ('R', "running")
+            return ('Z', "zombie");
         }
+        if self.tasks.is_group_stopped(tg) {
+            return ('T', "stopped");
+        }
+        if let Some(t) = task
+            && self.tasks.waiters().is_in_interruptible_wait(t)
+        {
+            return ('S', "sleeping");
+        }
+        ('R', "running")
     }
 
     /// Standard 52-field Linux `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat` formatter.
@@ -1442,7 +1450,7 @@ impl ProcContext {
             .ok_or(Errno::ESRCH)?;
         let info = self.proc_info(pid);
         let comm = self.task_comm_string(pid, task);
-        let (state_ch, _) = self.task_state_char_and_desc(tg);
+        let (state_ch, _) = self.task_state_char_and_desc(tg, task);
         let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
         let (pgid, sid) = self.tasks.thread_group_pgid_sid(tg).unwrap_or((pid, pid));
         let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
@@ -1519,7 +1527,7 @@ impl ProcContext {
             .ok_or(Errno::ESRCH)?;
         let info = self.proc_info(pid);
         let comm = self.task_comm_string(pid, task);
-        let (state_ch, state_desc) = self.task_state_char_and_desc(tg);
+        let (state_ch, state_desc) = self.task_state_char_and_desc(tg, task);
         let ppid = self.tasks.thread_group_ppid(tg, thread).unwrap_or(0);
         let num_threads = self.tasks.thread_group_live_tasks(tg).unwrap_or(1).max(1);
         let fd_size = self.list_open_fds(thread, pid).len().max(64);
