@@ -23,7 +23,7 @@ use super::uapi::{
     KvmOneReg, KvmVcpuInit, MPIDR_AFFINITY_MASK,
 };
 
-const SPI_COUNT: u32 = 96;
+pub(super) const SPI_COUNT: u32 = 96;
 const GIC_NR_IRQS: u32 = 32 + SPI_COUNT;
 const GIC_ALIGN: u64 = 64 * 1024;
 const GIC_DIST_SIZE: u64 = 64 * 1024;
@@ -53,8 +53,15 @@ pub struct Arm64VcpuConfig;
 /// Handle owning the in-kernel arm64 vGICv3 device descriptor.
 pub struct Arm64IrqChip {
     // Must close before `_ram_slots`: the device descriptor pins the kernel VM and its memslots.
-    _fd: OwnedFd,
+    fd: OwnedFd,
     _ram_slots: RamSlots,
+}
+
+impl Arm64IrqChip {
+    #[inline]
+    pub(super) fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
 }
 
 impl core::fmt::Debug for Arm64IrqChip {
@@ -288,7 +295,7 @@ impl MachineArch for Arm64 {
         )?;
 
         let irqchip = Arm64IrqChip {
-            _fd: gic_fd,
+            fd: gic_fd,
             _ram_slots: vm.ram_slots_handle(),
         };
         Ok(Machine {
@@ -328,6 +335,28 @@ impl MachineArch for Arm64 {
         } else {
             None
         }
+    }
+
+    fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>) {
+        super::machine_state::encode_config(vm, vcpus, out);
+    }
+
+    fn decode_config(
+        bytes: &[u8],
+    ) -> Result<(Self::VmConfig, Vec<Self::VcpuConfig>), PlatformError> {
+        super::machine_state::decode_config(bytes)
+    }
+
+    fn flush_to_guest_ram(m: &Machine<Self>) -> Result<(), PlatformError> {
+        super::machine_state::flush_to_guest_ram(m)
+    }
+
+    fn save(m: &Machine<Self>, out: &mut Vec<u8>) -> Result<(), PlatformError> {
+        super::machine_state::save(m, out)
+    }
+
+    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+        super::machine_state::restore(m, state)
     }
 }
 
