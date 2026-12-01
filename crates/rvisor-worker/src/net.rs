@@ -1080,15 +1080,15 @@ mod tests {
         assert_eq!(bound_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_ne!(bound_addr.port(), 0);
 
+        // Sent before the switch exists: it waits in the socket's receive buffer.
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"not-a-tunnel-frame", bound_addr).unwrap();
+
         let region_id = 3;
         let tunnel_key = [0x42; 32];
         let net = bound.start(&cfg, 1, region_id, tunnel_key).unwrap();
         assert_eq!(net.tunnel_addr(), bound_addr);
 
-        // An unauthenticated datagram sent to the pre-bound address reaches the switch
-        // and increments `crypto_auth_drops`.
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender.send_to(b"not-a-tunnel-frame", bound_addr).unwrap();
         assert!(
             wait_until(Duration::from_secs(5), || {
                 net.switch().stats().crypto_auth_drops == 1

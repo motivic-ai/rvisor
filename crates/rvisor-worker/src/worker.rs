@@ -2001,15 +2001,14 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
-    // 2. Bind `--listen` (and, when `--net` is enabled, the switch tunnel UDP socket)
-    // directly without DNS lookups for IP literals. Binding the tunnel socket before
-    // joining makes its resolved address available for `JoinRequest` and fails startup
-    // before any join is attempted if the bind fails.
+    // 2. Bind the switch tunnel UDP socket (with `--net`), then `--listen`, without DNS
+    // lookups for IP literals. The tunnel address is then known for `JoinRequest`, and a
+    // worker that cannot bind it exits before it listens or joins.
     let bind_start = Instant::now();
+    let bound_net = config.net.as_ref().map(WorkerNet::bind).transpose()?;
     let listener = bind_tcp_fast(&config.listen)?;
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?;
-    let bound_net = config.net.as_ref().map(WorkerNet::bind).transpose()?;
     if peer_key.is_none() && !bound_addr.ip().is_loopback() {
         eprintln!(
             "rvisor-worker: no --peer-key-file: requests on --listen {bound_addr} are served to loopback peers only"

@@ -2751,9 +2751,6 @@ fn net_tunnel_socket_is_bound_before_join_request() {
     );
 
     let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
-    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    conn.set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let (hdr, msg) = read_worker_frame(&mut conn);
     assert!(
         matches!(msg, WorkerMessage::JoinRequest(_)),
