@@ -306,32 +306,35 @@ static int api(size_t mib, int managed, int lock_only) {
 }
 
 // Counts and sizes only: addresses are not printed.
-static void maps_of(struct child *c, const char *label) {
+static int maps_of(struct child *c, const char *label) {
     char path[64], line[512];
     snprintf(path, sizeof path, "/proc/%d/maps", c->pid);
     FILE *f = fopen(path, "r");
     if (!f) {
         printf("  %s: cannot read %s: %s\n", label, path, strerror(errno));
-        return;
+        return 1;
     }
     unsigned long uvm_n = 0, uvm_kib = 0, other_n = 0, other_kib = 0;
     while (fgets(line, sizeof line, f)) {
         unsigned long lo, hi;
         if (!strstr(line, "/dev/nvidia") || sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
-        if (strstr(line, "/dev/nvidia-uvm\n")) uvm_n++, uvm_kib += (hi - lo) >> 10;
+        const char *uvm = strstr(line, "/dev/nvidia-uvm");
+        if (uvm && (uvm[15] == '\n' || uvm[15] == ' ' || !uvm[15])) uvm_n++, uvm_kib += (hi - lo) >> 10;
         else other_n++, other_kib += (hi - lo) >> 10;
     }
     fclose(f);
     printf("  %s: /dev/nvidia-uvm mappings=%lu (%lu KiB), other /dev/nvidia* mappings=%lu (%lu KiB)\n",
            label, uvm_n, uvm_kib, other_n, other_kib);
+    return 0;
 }
 
 static int maps(void) {
     for (int managed = 0; managed < 2; managed++) {
         struct child c;
         if (!spawn(&c, 64, managed)) return 1;
-        maps_of(&c, managed ? "device + managed memory" : "device memory only");
+        int rc = maps_of(&c, managed ? "device + managed memory" : "device memory only");
         finish(&c);
+        if (rc) return rc;
     }
     return 0;
 }

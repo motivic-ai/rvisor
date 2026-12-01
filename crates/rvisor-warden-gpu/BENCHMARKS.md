@@ -6604,9 +6604,10 @@ overhead goes" above:
 
 `nvidia-smi` (40 calls): hop 1.5, 1.4, 1.4 ms interposed against 0.3, 0.2, 0.2 ms with the larger spin budget. `proxy`
 (`call - ring`) is 18.6–20.6 ms for both CUDA programs in each of the three interposed columns (`passthrough` has no
-ring, so the figure means nothing there); about 14 ms of it is the four OS-descriptor allocations (`gpu 0x27`: 16.5–17.1
-ms for the four interposed, of which 2.1–2.7 ms is the ring round trip, against 5.0–5.4 ms native), which includes the
-interposer's stand-in for guest memory and so is not a number for rvisor itself. The adapter was held open
+ring, so the figure means nothing there); about 14 ms of it is the four OS-descriptor allocations (`gpu 0x27`, from
+the first run's per-kind lines of the first invocation: 16.5–17.1 ms for the four interposed, of which 2.1–2.7 ms is
+the ring round trip, against 5.3–5.4 ms native), which includes the interposer's stand-in for guest memory and so is
+not a number for rvisor itself. The adapter was held open
 (`gpu_holders_before=1` on 90, 88 and 89 of the 90 cells). The per-cell lines of the second and third invocations are
 not in the raw output below; the three that differ are:
 
@@ -6658,7 +6659,8 @@ gVisor allows. Refused on purpose, as on R580: `NV_ESC_NUMA_INFO`, `NV2080_CTRL_
 `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (capability not granted). Not in the ABI tables: `RM_ALLOC` classes `0xc640` and
 `0x0073`, and `RM_CONTROL` `0x00000b02`, `0x208001a4`, `0x20803083`, `0x90e70113`, `0x90e70102`, `0x20801813`,
 `0x20801819`, `0x20801829`, `0x20801830`, `0x2080016d`, `0x2080017b`, `0x20803404`, `0x20801322`. `NV_ESC_NUMA_INFO` is
-rejected with an errno before the driver; the other 17 answer with a status. Three of the 18 (`NV_ESC_NUMA_INFO`,
+rejected with an errno before the driver, and so is `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (a denied capability is `EINVAL`
+to the caller); the other 16 answer with an RM status. Three of the 18 (`NV_ESC_NUMA_INFO`,
 `RM_ALLOC` `0xc640`, `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`) are issued by the scoreboard's three workloads, which complete
 correctly without them. The other 15 (`RM_ALLOC` `0x0073`, `GET_PIDS` and the 13 controls) appear only in
 the recordings of plain `nvidia-smi` and `nvidia-smi -q`, which the scoreboard does not run through the proxy: this run
@@ -6681,8 +6683,17 @@ did not support: that this `runsc` release lacks the driver, the order of the sc
 `gpu 0x27` time goes, and how many of the denied calls the scoreboard's workloads issue. They are corrected in place in
 the commit after `0d54422e`; no raw output changed. The same commit makes `ckpt maps` match the `/dev/nvidia-uvm` node
 exactly and report a maps file it cannot read, guards the trace script's `chown`, and makes the split scoreboard print
-`SPLIT_SPIN`. `ckpt maps` rebuilt and rerun on this host at that commit prints the same counts as above (1 and 2
-`/dev/nvidia-uvm` mappings, 25 others).
+`SPLIT_SPIN`. With the changed `ckpt.c`, built as the probe script builds it, `ckpt maps` on this host exits 0 and
+prints the same counts as above:
+
+```
+  child pid=N holds 64 MiB device memory
+  device memory only: /dev/nvidia-uvm mappings=1 (2048 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+  child pid=N holds 64 MiB device memory + 64 MiB managed (UVM)
+  device + managed memory: /dev/nvidia-uvm mappings=2 (67584 KiB), other /dev/nvidia* mappings=25 (64016 KiB)
+  child verify after the sequence: ok
+```
 
 ### Raw output
 

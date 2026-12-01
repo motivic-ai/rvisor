@@ -289,7 +289,8 @@ EOF
     RUNSC_ID=""
     # Some runsc releases take ownership of the file they are given as stdout.
     # shellcheck disable=SC2086
-    [ -n "$SUDO" ] && [ -e "$TRACE_DIR/$name.out" ] && $SUDO chown -h -- "$(id -u):$(id -g)" "$TRACE_DIR/$name.out"
+    [ -e "$TRACE_DIR/$name.out" ] || { echo "record $name: no program output"; return 1; }
+    [ -n "$SUDO" ] && $SUDO chown -h -- "$(id -u):$(id -g)" "$TRACE_DIR/$name.out"
     echo "program output: $(wc -l < "$TRACE_DIR/$name.out") lines (kept in \$TRACE_DIR/$name.out); exit=$rc"
     grep -m1 -E '^(cuda_[a-z]+|torch_work): ' "$TRACE_DIR/$name.out"
     # The out directory is root's and private; still, never follow a link out of it.
