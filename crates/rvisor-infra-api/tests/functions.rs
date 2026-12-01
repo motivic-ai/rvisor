@@ -4,17 +4,27 @@
 //! admin discovery (Roadmap Step 4; Part of #216 / #210 / #538).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
-use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::LeaderTerm;
+use rvisor_infra_log::rpc::WorkerSummary;
+use rvisor_infra_log::{ReadyReport, ShardLog, SharedShardLog};
+use rvisor_protocol::{
+    Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, JobId, JobKind, JobRuntime, JobTier,
+    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    TerminateRequest, TerminateResponse, TerminateStatus, WorkerMessage,
+};
 
 const ADMIN_KEY: &str = "functions-admin-secret";
 const SIGNER_TOKEN: &str = "functions-signer-secret";
+const SPEC_HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SPEC_HEX_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn send_raw(
     addr: SocketAddr,
@@ -121,6 +131,7 @@ fn full_crud_lifecycle_and_defaults() {
     assert!(body.contains(r#""tier":"spot""#), "body={body}");
     assert!(body.contains(r#""runtime":"rvisor""#), "body={body}");
     assert!(body.contains(r#""target_concurrency":1"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":1"#), "body={body}");
     assert!(body.contains(r#""min_replicas":0"#), "body={body}");
     assert!(body.contains(r#""max_replicas":16"#), "body={body}");
     assert!(body.contains(r#""buffer_replicas":0"#), "body={body}");
@@ -180,6 +191,7 @@ fn full_crud_lifecycle_and_defaults() {
     assert!(body.contains(r#""memory_mib":2048"#), "body={body}");
     assert!(body.contains(r#""tier":"on-demand""#), "body={body}");
     assert!(body.contains(r#""target_concurrency":4"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":4"#), "body={body}");
     assert!(body.contains(r#""min_replicas":2"#), "body={body}");
     assert!(body.contains(r#""max_replicas":32"#), "body={body}");
     assert!(body.contains(r#""buffer_replicas":1"#), "body={body}");
@@ -1083,4 +1095,860 @@ fn revision_subroutes_methods_validation_auth_and_admin_tenant() {
     assert_eq!(st, 200, "body={del_body}");
     assert!(del_body.contains(r#""deleted":true"#), "body={del_body}");
     assert!(del_body.contains(r#""revision":2"#), "body={del_body}");
+}
+
+struct MockTerminateWorker {
+    addr: SocketAddr,
+    received: Arc<Mutex<Vec<TerminateRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockTerminateWorker {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock worker");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let recv_c = Arc::clone(&received);
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+                        if stream.read_exact(&mut hdr_buf).is_err() {
+                            continue;
+                        }
+                        let hdr = FrameHeader::decode(&hdr_buf).expect("decode worker header");
+                        let mut full =
+                            Vec::with_capacity(FrameHeader::WIRE_LEN + hdr.payload_len as usize);
+                        full.extend_from_slice(&hdr_buf);
+                        let mut payload = vec![0u8; hdr.payload_len as usize];
+                        if stream.read_exact(&mut payload).is_err() {
+                            continue;
+                        }
+                        full.extend_from_slice(&payload);
+                        let (_, msg) =
+                            WorkerMessage::decode_frame(&full).expect("decode worker msg");
+                        if let WorkerMessage::TerminateRequest(req) = msg {
+                            recv_c.lock().unwrap().push(req);
+                            let reply = WorkerMessage::TerminateResponse(TerminateResponse {
+                                job_id: req.job_id,
+                                status: TerminateStatus::Delivered,
+                            });
+                            let wire = reply
+                                .encode_frame(hdr.correlation_id)
+                                .expect("encode TerminateResponse");
+                            let _ = stream.write_all(&wire);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn take_received(&self) -> Vec<TerminateRequest> {
+        std::mem::take(&mut *self.received.lock().unwrap())
+    }
+}
+
+impl Drop for MockTerminateWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ReplicaHarness {
+    api: ApiServer,
+    log: SharedShardLog,
+    worker: MockTerminateWorker,
+    key_a: String,
+    key_b: String,
+}
+
+impl ReplicaHarness {
+    fn start() -> Self {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let worker = MockTerminateWorker::start();
+        log.register_worker(WorkerSummary {
+            worker_id: 42,
+            identity: "fn-worker-42".into(),
+            listen_addr: worker.addr.to_string(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(7),
+            total_cpu_millis: 16_000,
+            free_cpu_millis: 16_000,
+            total_memory_mib: 32_768,
+            free_memory_mib: 32_768,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        });
+
+        let tenants = TenantRegistry::new();
+        tenants
+            .create_tenant(TenantRecord::new(1, "tenant-a", TenantQuotaMode::HomeShard))
+            .unwrap();
+        tenants
+            .create_tenant(TenantRecord::new(2, "tenant-b", TenantQuotaMode::HomeShard))
+            .unwrap();
+        let key_a = tenants.issue_api_key(1, "k-a").unwrap().plaintext_key;
+        let key_b = tenants.issue_api_key(2, "k-b").unwrap().plaintext_key;
+
+        let cfg = ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log.clone()),
+        )
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress_signer_token(Some(SIGNER_TOKEN.into()))
+        .with_tenants(tenants)
+        .with_terminate_wait_timeout(Duration::from_millis(100));
+
+        let api = ApiServer::start(cfg).expect("start api");
+        Self {
+            api,
+            log,
+            worker,
+            key_a,
+            key_b,
+        }
+    }
+
+    fn place_and_ready(&self, job_id: JobId) {
+        self.place(job_id);
+        self.log.report_ready(ReadyReport {
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            ready: true,
+            control_endpoint: format!("unix:///tmp/fn-{}-{}.sock", job_id.shard, job_id.sequence),
+            error_code: 0,
+            error_message: String::new(),
+        });
+    }
+
+    fn place(&self, job_id: JobId) {
+        self.log
+            .append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 42, Attempt(1), PlacementEpoch(1), 0, 0),
+            )
+            .expect("append placement");
+    }
+
+    fn exit_job(&self, job_id: JobId) {
+        self.log
+            .append_exit(
+                LeaderTerm(1),
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: 42,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1_700_000_001_000,
+                },
+            )
+            .expect("append exit");
+    }
+
+    fn scale(&self, tenant_id: u64, name: &str, revision: u64, desired: u32) -> (u16, String) {
+        let body = format!(
+            r#"{{"tenant_id":{tenant_id},"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":5,"in_flight":2,"oldest_queued_age_ms":120,"sampled_at_unix_ms":1700000000123}}}}"#
+        );
+        send(
+            self.api.local_addr(),
+            "POST",
+            "/v1/internal/functions/scale",
+            Some(ADMIN_KEY),
+            Some(&body),
+        )
+    }
+}
+
+#[test]
+fn scale_creates_function_jobs_reports_status_and_is_idempotent() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{
+                "name":"infer",
+                "spec_digest":"{SPEC_HEX_A}",
+                "queue_object_id":500,
+                "shape_class":3,
+                "cpu_millis":1500,
+                "memory_mib":1024,
+                "tier":"on-demand",
+                "runtime":"rvisor",
+                "target_concurrency":2,
+                "max_concurrency":6,
+                "min_replicas":0,
+                "max_replicas":8
+            }}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+
+    // Status before any scale post has null sample fields and desired=0.
+    let (st, status_init) = send(
+        addr,
+        "GET",
+        "/v1/functions/infer/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={status_init}");
+    assert!(
+        status_init.contains(r#""name":"infer""#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""revision":1"#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""current":true"#),
+        "body={status_init}"
+    );
+    assert!(status_init.contains(r#""desired":0"#), "body={status_init}");
+    assert!(
+        status_init.contains(r#""starting":0"#),
+        "body={status_init}"
+    );
+    assert!(status_init.contains(r#""ready":0"#), "body={status_init}");
+    assert!(
+        status_init.contains(r#""stopping":0"#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""queued":null"#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""in_flight":null"#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""oldest_queued_age_ms":null"#),
+        "body={status_init}"
+    );
+    assert!(
+        status_init.contains(r#""sampled_at_unix_ms":null"#),
+        "body={status_init}"
+    );
+
+    // Scale 0 -> 2 creates two JobKind::Function jobs with the pool's attributes.
+    let (st, scale_body) = h.scale(1, "infer", 1, 2);
+    assert_eq!(st, 200, "body={scale_body}");
+    assert!(scale_body.contains(r#""revision":1"#), "body={scale_body}");
+    assert!(scale_body.contains(r#""desired":2"#), "body={scale_body}");
+    assert!(scale_body.contains(r#""starting":2"#), "body={scale_body}");
+    assert!(scale_body.contains(r#""ready":0"#), "body={scale_body}");
+    assert!(scale_body.contains(r#""stopping":0"#), "body={scale_body}");
+
+    let jobs = h.log.list_jobs();
+    assert_eq!(jobs.len(), 2, "expected 2 created jobs");
+    for summary in &jobs {
+        let q = h.log.query_job(summary.job_id);
+        let req = q.create_request.expect("create request");
+        assert_eq!(req.kind, JobKind::Function);
+        assert_eq!(req.tenant_id, 1);
+        assert_eq!(req.flags.tier(), Ok(JobTier::OnDemand));
+        assert_eq!(req.runtime, JobRuntime::Rvisor);
+        assert_eq!(req.shape_class, 3);
+        assert_eq!(req.cpu_millis, 1500);
+        assert_eq!(req.memory_mib, 1024);
+        assert_eq!(req.spec_digest, [0xAA; 32]);
+        assert_eq!(req.manifest_digest, [0u8; 32]);
+    }
+
+    // Status reflects 2 starting replicas and exact posted queue sample.
+    let (st, status_body) = send(
+        addr,
+        "GET",
+        "/v1/functions/infer/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={status_body}");
+    assert!(status_body.contains(r#""desired":2"#), "body={status_body}");
+    assert!(
+        status_body.contains(r#""starting":2"#),
+        "body={status_body}"
+    );
+    assert!(status_body.contains(r#""ready":0"#), "body={status_body}");
+    assert!(
+        status_body.contains(r#""stopping":0"#),
+        "body={status_body}"
+    );
+    assert!(status_body.contains(r#""queued":5"#), "body={status_body}");
+    assert!(
+        status_body.contains(r#""in_flight":2"#),
+        "body={status_body}"
+    );
+    assert!(
+        status_body.contains(r#""oldest_queued_age_ms":120"#),
+        "body={status_body}"
+    );
+    assert!(
+        status_body.contains(r#""sampled_at_unix_ms":1700000000123"#),
+        "body={status_body}"
+    );
+
+    // Repeating the identical scale post creates nothing more.
+    let (st, repeat_body) = h.scale(1, "infer", 1, 2);
+    assert_eq!(st, 200, "body={repeat_body}");
+    assert!(
+        repeat_body.contains(r#""starting":2"#),
+        "body={repeat_body}"
+    );
+    assert_eq!(h.log.list_jobs().len(), 2);
+
+    // Marking one replica ready shifts status to starting=1, ready=1.
+    h.place_and_ready(jobs[0].job_id);
+    let (st, ready_status) = send(
+        addr,
+        "GET",
+        "/v1/functions/infer/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={ready_status}");
+    assert!(
+        ready_status.contains(r#""starting":1"#),
+        "body={ready_status}"
+    );
+    assert!(ready_status.contains(r#""ready":1"#), "body={ready_status}");
+}
+
+#[test]
+fn scale_down_stops_newest_and_replaces_exited_replicas() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"pool","spec_digest":"{SPEC_HEX_A}","queue_object_id":501,"min_replicas":0,"max_replicas":8}}"#
+        )),
+    );
+    assert_eq!(st, 201);
+
+    let (st, _) = h.scale(1, "pool", 1, 3);
+    assert_eq!(st, 200);
+    let jobs = h.log.list_jobs();
+    assert_eq!(jobs.len(), 3);
+    let (j1, j2, j3) = (jobs[0].job_id, jobs[1].job_id, jobs[2].job_id);
+    h.place_and_ready(j1);
+    h.place_and_ready(j2);
+    h.place_and_ready(j3);
+
+    // Scale 3 -> 1 stops newest first (j3, then j2).
+    let (st, down_body) = h.scale(1, "pool", 1, 1);
+    assert_eq!(st, 200, "body={down_body}");
+    assert!(down_body.contains(r#""desired":1"#), "body={down_body}");
+    assert!(down_body.contains(r#""ready":1"#), "body={down_body}");
+    assert!(down_body.contains(r#""stopping":2"#), "body={down_body}");
+
+    let terms = h.worker.take_received();
+    assert_eq!(terms.len(), 2);
+    assert_eq!(terms[0].job_id, j3, "newest replica must be stopped first");
+    assert_eq!(terms[1].job_id, j2, "second-newest replica stopped next");
+
+    // Repeated post before stopping replicas exit changes nothing (no extra terminates or creates).
+    let (st, repeat_down) = h.scale(1, "pool", 1, 1);
+    assert_eq!(st, 200, "body={repeat_down}");
+    assert!(repeat_down.contains(r#""ready":1"#), "body={repeat_down}");
+    assert!(
+        repeat_down.contains(r#""stopping":2"#),
+        "body={repeat_down}"
+    );
+    assert!(h.worker.take_received().is_empty());
+    assert_eq!(h.log.list_jobs().len(), 3);
+
+    // Stopping replicas exit; then the surviving replica (j1) also exits unexpectedly.
+    h.exit_job(j3);
+    h.exit_job(j2);
+    h.exit_job(j1);
+
+    // Next post for desired=1 drops all exited replicas and creates 1 replacement.
+    let (st, replaced) = h.scale(1, "pool", 1, 1);
+    assert_eq!(st, 200, "body={replaced}");
+    assert!(replaced.contains(r#""desired":1"#), "body={replaced}");
+    assert!(replaced.contains(r#""starting":1"#), "body={replaced}");
+    assert!(replaced.contains(r#""ready":0"#), "body={replaced}");
+    assert!(replaced.contains(r#""stopping":0"#), "body={replaced}");
+    assert_eq!(h.log.list_jobs().len(), 4);
+}
+
+#[test]
+fn clamping_independent_revisions_and_rollback_min_replicas() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    // Create rev 1 with min_replicas=2, max_replicas=3.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"multi","spec_digest":"{SPEC_HEX_A}","queue_object_id":601,"min_replicas":2,"max_replicas":3}}"#
+        )),
+    );
+    assert_eq!(st, 201);
+
+    // Request 10 -> clamped to max_replicas=3.
+    let (st, body) = h.scale(1, "multi", 1, 10);
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""desired":3"#), "body={body}");
+    assert!(body.contains(r#""starting":3"#), "body={body}");
+    for j in h.log.list_jobs() {
+        h.place_and_ready(j.job_id);
+    }
+
+    // Request 0 on current rev 1 -> clamped to min_replicas=2 (stops 1).
+    let (st, body) = h.scale(1, "multi", 1, 0);
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""desired":2"#), "body={body}");
+    assert!(body.contains(r#""ready":2"#), "body={body}");
+    assert!(body.contains(r#""stopping":1"#), "body={body}");
+    let stopped = h.worker.take_received();
+    assert_eq!(stopped.len(), 1);
+    h.exit_job(stopped[0].job_id);
+
+    // Deploy rev 2 with its own spec & queue -> rev 1 is now draining, rev 2 is current.
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/multi",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":602}}"#
+        )),
+    );
+    assert_eq!(st, 200);
+
+    // Scale rev 2 to 0 -> clamped to min_replicas=2 (creates 2 rev-2 replicas with SPEC_HEX_B).
+    let (st, body) = h.scale(1, "multi", 2, 0);
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""revision":2"#), "body={body}");
+    assert!(body.contains(r#""desired":2"#), "body={body}");
+    assert!(body.contains(r#""starting":2"#), "body={body}");
+
+    let all_jobs = h.log.list_jobs();
+    assert_eq!(all_jobs.len(), 5); // 3 from rev 1 (1 exited) + 2 from rev 2
+    for j in &all_jobs[3..] {
+        let req = h.log.query_job(j.job_id).create_request.unwrap();
+        assert_eq!(req.spec_digest, [0xBB; 32]);
+        h.place_and_ready(j.job_id);
+    }
+
+    // Draining rev 1 may scale down all the way to 0 without affecting rev 2.
+    let (st, body) = h.scale(1, "multi", 1, 0);
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""revision":1"#), "body={body}");
+    assert!(body.contains(r#""desired":0"#), "body={body}");
+    assert!(body.contains(r#""ready":0"#), "body={body}");
+    assert!(body.contains(r#""stopping":2"#), "body={body}");
+    for req in h.worker.take_received() {
+        h.exit_job(req.job_id);
+    }
+
+    // Status lists both revisions ascending (1 then 2).
+    let (st, status) = send(
+        addr,
+        "GET",
+        "/v1/functions/multi/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={status}");
+    let p1 = status.find(r#""revision":1"#).expect("rev 1");
+    let p2 = status.find(r#""revision":2"#).expect("rev 2");
+    assert!(p1 < p2, "revisions must be ascending: {status}");
+
+    // Roll back to rev 1 -> now rev 1 is held at min_replicas=2 and rev 2 may scale to 0.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions/multi/rollback",
+        Some(&h.key_a),
+        Some(r#"{"revision":1}"#),
+    );
+    assert_eq!(st, 200);
+
+    let (st, rb_rev1) = h.scale(1, "multi", 1, 0);
+    assert_eq!(st, 200, "body={rb_rev1}");
+    assert!(rb_rev1.contains(r#""desired":2"#), "body={rb_rev1}");
+    assert!(rb_rev1.contains(r#""starting":2"#), "body={rb_rev1}");
+
+    let (st, rb_rev2) = h.scale(1, "multi", 2, 0);
+    assert_eq!(st, 200, "body={rb_rev2}");
+    assert!(rb_rev2.contains(r#""desired":0"#), "body={rb_rev2}");
+    assert!(rb_rev2.contains(r#""ready":0"#), "body={rb_rev2}");
+    assert!(rb_rev2.contains(r#""stopping":2"#), "body={rb_rev2}");
+}
+
+#[test]
+fn retire_and_delete_stop_replicas_and_preserve_state_on_stop_failure() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    // Create rev 1 and deploy rev 2.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"clean","spec_digest":"{SPEC_HEX_A}","queue_object_id":701}}"#
+        )),
+    );
+    assert_eq!(st, 201);
+    let (st, _) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/clean",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"spec_digest":"{SPEC_HEX_B}","queue_object_id":702}}"#
+        )),
+    );
+    assert_eq!(st, 200);
+
+    // Start 1 replica on rev 1 and 1 replica on rev 2 (unplaced at first).
+    assert_eq!(h.scale(1, "clean", 1, 1).0, 200);
+    assert_eq!(h.scale(1, "clean", 2, 1).0, 200);
+    let jobs = h.log.list_jobs();
+    assert_eq!(jobs.len(), 2);
+    let (j_rev1, j_rev2) = (jobs[0].job_id, jobs[1].job_id);
+
+    // Retiring rev 1 while its replica is unplaced fails and does NOT forget rev 1.
+    let (st, err_body) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/clean/revisions/1",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 409, "body={err_body}");
+    let (st, check) = send(addr, "GET", "/v1/functions/clean", Some(&h.key_a), None);
+    assert_eq!(st, 200);
+    assert!(
+        check.contains(r#""queue_object_id":701"#),
+        "rev 1 must remain: {check}"
+    );
+
+    // Place rev 1's replica -> retire succeeds and sends TerminateRequest.
+    h.place_and_ready(j_rev1);
+    let (st, ok_retire) = send(
+        addr,
+        "DELETE",
+        "/v1/functions/clean/revisions/1",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 200, "body={ok_retire}");
+    let terms = h.worker.take_received();
+    assert_eq!(terms.len(), 1);
+    assert_eq!(terms[0].job_id, j_rev1);
+
+    // Deleting the function while rev 2's replica is unplaced fails and forgets nothing.
+    let (st, del_err) = send(addr, "DELETE", "/v1/functions/clean", Some(&h.key_a), None);
+    assert_eq!(st, 409, "body={del_err}");
+    assert_eq!(
+        send(addr, "GET", "/v1/functions/clean", Some(&h.key_a), None).0,
+        200
+    );
+
+    // Place rev 2's replica -> delete succeeds and sends TerminateRequest.
+    h.place_and_ready(j_rev2);
+    let (st, del_ok) = send(addr, "DELETE", "/v1/functions/clean", Some(&h.key_a), None);
+    assert_eq!(st, 200, "body={del_ok}");
+    let terms = h.worker.take_received();
+    assert_eq!(terms.len(), 1);
+    assert_eq!(terms[0].job_id, j_rev2);
+    assert_eq!(
+        send(addr, "GET", "/v1/functions/clean", Some(&h.key_a), None).0,
+        404
+    );
+}
+
+#[test]
+fn scale_and_status_errors_auth_max_concurrency_and_public_kind_refusal() {
+    let h = ReplicaHarness::start();
+    let addr = h.api.local_addr();
+
+    // Pool without spec_digest (image only): scale up returns 409 missing_spec_digest.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(r#"{"name":"no-spec","image":"registry.local/img:v1","queue_object_id":801}"#),
+    );
+    assert_eq!(st, 201);
+    let (st, body) = h.scale(1, "no-spec", 1, 1);
+    assert_eq!(st, 409, "body={body}");
+    assert!(body.contains("missing_spec_digest"), "body={body}");
+    assert!(h.log.list_jobs().is_empty());
+
+    // Unknown function or revision -> 404.
+    assert_eq!(h.scale(1, "unknown-fn", 1, 1).0, 404);
+    assert_eq!(h.scale(1, "no-spec", 99, 1).0, 404);
+    assert_eq!(
+        send(
+            addr,
+            "GET",
+            "/v1/functions/unknown-fn/status",
+            Some(&h.key_a),
+            None
+        )
+        .0,
+        404
+    );
+
+    // Another tenant cannot read status (404 zero existence oracle); admin can target ?tenant_id=.
+    assert_eq!(
+        send(
+            addr,
+            "GET",
+            "/v1/functions/no-spec/status",
+            Some(&h.key_b),
+            None
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        send(
+            addr,
+            "GET",
+            "/v1/functions/no-spec/status?tenant_id=1",
+            Some(ADMIN_KEY),
+            None,
+        )
+        .0,
+        200
+    );
+
+    // Missing required fields or revision 0 on scale return 400.
+    for bad_scale in [
+        r#"{"name":"no-spec","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1}}"#,
+        r#"{"tenant_id":1,"name":"no-spec","revision":0,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1}}"#,
+        r#"{"tenant_id":1,"name":"no-spec","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0}}"#,
+        r#"{"tenant_id":1,"name":"no-spec","revision":1,"desired_replicas":0}"#,
+    ] {
+        let (st, body) = send(
+            addr,
+            "POST",
+            "/v1/internal/functions/scale",
+            Some(ADMIN_KEY),
+            Some(bad_scale),
+        );
+        assert_eq!(st, 400, "bad_scale={bad_scale}, body={body}");
+    }
+
+    // Non-internal callers cannot post scale (401 unauth, 403 tenant key, 403 signer token).
+    let scale_payload = r#"{"tenant_id":1,"name":"no-spec","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":1}}"#;
+    assert_eq!(
+        send(
+            addr,
+            "POST",
+            "/v1/internal/functions/scale",
+            None,
+            Some(scale_payload)
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        send(
+            addr,
+            "POST",
+            "/v1/internal/functions/scale",
+            Some(&h.key_a),
+            Some(scale_payload),
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            addr,
+            "POST",
+            "/v1/internal/functions/scale",
+            Some(SIGNER_TOKEN),
+            Some(scale_payload),
+        )
+        .0,
+        403
+    );
+
+    // Method & route guards on /status and /internal/functions/scale.
+    let (st, hdrs, _) = send_raw(
+        addr,
+        "POST",
+        "/v1/functions/no-spec/status",
+        Some(&h.key_a),
+        None,
+    );
+    assert_eq!(st, 405);
+    assert_eq!(header_value(&hdrs, "allow"), Some("GET, HEAD"));
+
+    let (st, hdrs, _) = send_raw(
+        addr,
+        "GET",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 405);
+    assert_eq!(header_value(&hdrs, "allow"), Some("POST"));
+
+    assert_eq!(
+        send(
+            addr,
+            "GET",
+            "/v1/functions/no-spec/status/extra",
+            Some(&h.key_a),
+            None,
+        )
+        .0,
+        404
+    );
+
+    // max_concurrency validation: below target_concurrency -> 400; omitted -> equals target.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"bad-mc","spec_digest":"{SPEC_HEX_A}","queue_object_id":802,"target_concurrency":4,"max_concurrency":3}}"#
+        )),
+    );
+    assert_eq!(st, 400, "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"name":"omitted-mc","spec_digest":"{SPEC_HEX_A}","queue_object_id":803,"target_concurrency":5}}"#
+        )),
+    );
+    assert_eq!(st, 201, "body={body}");
+    assert!(body.contains(r#""target_concurrency":5"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":5"#), "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/omitted-mc",
+        Some(&h.key_a),
+        Some(r#"{"max_concurrency":4}"#),
+    );
+    assert_eq!(st, 400, "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/omitted-mc",
+        Some(&h.key_a),
+        Some(r#"{"target_concurrency":7}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""target_concurrency":7"#), "body={body}");
+    assert!(body.contains(r#""max_concurrency":7"#), "body={body}");
+
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/omitted-mc",
+        Some(&h.key_a),
+        Some(r#"{"max_concurrency":12}"#),
+    );
+    assert_eq!(st, 200, "body={body}");
+    assert!(body.contains(r#""max_concurrency":12"#), "body={body}");
+
+    // Internal discovery includes max_concurrency.
+    let (st, internal) = send(addr, "GET", "/v1/internal/functions", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "body={internal}");
+    assert!(
+        internal.contains(r#""max_concurrency":12"#),
+        "body={internal}"
+    );
+
+    // Bare runtime function creates JobKind::Function + JobRuntime::Bare + PreemptionOutcome::Terminate.
+    let (st, _) = send(
+        addr,
+        "POST",
+        "/v1/functions",
+        Some(ADMIN_KEY),
+        Some(&format!(
+            r#"{{"name":"bare-scale","runtime":"bare","spec_digest":"{SPEC_HEX_A}","queue_object_id":804}}"#
+        )),
+    );
+    assert_eq!(st, 201);
+    let (st, _) = h.scale(0, "bare-scale", 1, 1);
+    assert_eq!(st, 200);
+    let jobs = h.log.list_jobs();
+    assert_eq!(jobs.len(), 1);
+    let bare_req = h.log.query_job(jobs[0].job_id).create_request.unwrap();
+    assert_eq!(bare_req.kind, JobKind::Function);
+    assert_eq!(bare_req.runtime, JobRuntime::Bare);
+    assert_eq!(bare_req.tenant_id, 0);
+    assert_eq!(
+        bare_req.flags.preemption_outcome(),
+        Ok(PreemptionOutcome::Terminate)
+    );
+
+    // Public POST /v1/sandboxes with "kind":"function" is still refused.
+    let (st, body) = send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        Some(&h.key_a),
+        Some(&format!(
+            r#"{{"kind":"function","spec_digest":"{SPEC_HEX_A}"}}"#
+        )),
+    );
+    assert_eq!(st, 501, "body={body}");
+    assert!(body.contains("JobKind::Function"), "body={body}");
 }

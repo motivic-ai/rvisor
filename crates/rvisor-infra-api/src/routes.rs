@@ -1041,6 +1041,72 @@ pub(crate) fn parse_json_u32(val: &JsonValue, field: &str) -> Result<u32, String
         .ok_or_else(|| format!("`{field}` must be an unsigned 32-bit integer"))
 }
 
+/// Submit a pre-built create request through the same shard routing, tenant request-ID
+/// scoping, quota reservation, and log append path used by `POST /v1/sandboxes`.
+pub(crate) fn submit_routed_create(
+    state: &ApiState,
+    mut job_req: JobCreateRequest,
+    now_ms: u64,
+) -> Result<JobId, HttpResponse> {
+    let tier = job_req.flags.tier().map_err(|_| {
+        HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "invalid job tier",
+        )
+    })?;
+    match tier {
+        JobTier::OnDemand | JobTier::Spot => {}
+        JobTier::Batch if state.enable_batch_tier => {}
+        JobTier::Batch => {
+            return Err(HttpResponse::error(
+                true,
+                501,
+                "Not Implemented",
+                "unsupported_job_tier",
+                "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
+            ));
+        }
+    }
+
+    let quota_mode = state.tenants.quota_mode_for(job_req.tenant_id);
+    let target_shard = state.backend.resolve_request_shard(&job_req, quota_mode);
+    if job_req.tenant_id != OPERATOR_TENANT_ID {
+        job_req.request_id = scope_request_id_for_tenant(job_req.tenant_id, job_req.request_id);
+    }
+    let shard_count = state.backend.shard_count();
+
+    let reservation = state
+        .tenants
+        .try_reserve_create(
+            job_req.tenant_id,
+            target_shard,
+            job_req.request_id,
+            tier,
+            job_req.memory_mib,
+            job_req.deadline_unix_ms,
+            shard_count,
+            now_ms,
+            || state.backend.list_jobs_for_shard(target_shard).ok(),
+            |jid| state.backend.query_job(jid).ok(),
+        )
+        .map_err(|denial| quota_denial_response(&denial, true))?;
+
+    match state
+        .backend
+        .append_create_to_shard(target_shard, job_req, now_ms)
+    {
+        Ok(Ok(out)) => {
+            reservation.commit(out.job_id, out.deduplicated);
+            Ok(out.job_id)
+        }
+        Ok(Err(log_msg)) => Err(map_log_create_error(&log_msg, true)),
+        Err(err) => Err(backend_unavailable_response(&err, true)),
+    }
+}
+
 fn handle_create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -2550,49 +2616,55 @@ fn handle_terminate(
             };
             terminate_ok_response(job_id, status_str, wants_json)
         }
-        Err(TerminateOpError::NotFound) => HttpResponse::error(
+        Err(err) => terminate_error_response(err, job_id, wants_json),
+    }
+}
+
+pub(crate) fn terminate_error_response(
+    err: TerminateOpError,
+    job_id: JobId,
+    wants_json: bool,
+) -> HttpResponse {
+    match err {
+        TerminateOpError::NotFound => HttpResponse::error(
             wants_json,
             404,
             "Not Found",
             "not_found",
             &format!("sandbox {} not found", format_job_id(job_id)),
         ),
-        Err(TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded) => {
-            HttpResponse::error(
-                wants_json,
-                409,
-                "Conflict",
-                "job_not_placed",
-                "sandbox has not been placed on a worker yet",
-            )
-        }
-        Err(TerminateOpError::WorkerNotFound(msg)) => HttpResponse::error(
+        TerminateOpError::JobNotPlaced | TerminateOpError::DeadlineExceeded => HttpResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "job_not_placed",
+            "sandbox has not been placed on a worker yet",
+        ),
+        TerminateOpError::WorkerNotFound(msg) => HttpResponse::error(
             wants_json,
             503,
             "Service Unavailable",
             "worker_not_found",
             &msg,
         ),
-        Err(TerminateOpError::WorkerJobNotFound) => HttpResponse::error(
+        TerminateOpError::WorkerJobNotFound => HttpResponse::error(
             wants_json,
             409,
             "Conflict",
             "worker_job_not_found",
             "hosting worker reported sandbox not found",
         ),
-        Err(TerminateOpError::StaleTerm) => HttpResponse::error(
+        TerminateOpError::StaleTerm => HttpResponse::error(
             wants_json,
             409,
             "Conflict",
             "stale_term",
             "worker rejected terminate due to stale leader_term, lease_term, or placement epoch",
         ),
-        Err(TerminateOpError::WorkerUnreachable(msg)) => {
+        TerminateOpError::WorkerUnreachable(msg) => {
             HttpResponse::error(wants_json, 502, "Bad Gateway", "worker_unreachable", &msg)
         }
-        Err(TerminateOpError::BackendUnavailable(err)) => {
-            backend_unavailable_response(&err, wants_json)
-        }
+        TerminateOpError::BackendUnavailable(err) => backend_unavailable_response(&err, wants_json),
     }
 }
 
@@ -3587,7 +3659,7 @@ fn parse_request_id(input: &str) -> Result<RequestId, String> {
     decode_hex::<16>(input, "request_id")
 }
 
-fn parse_digest(input: &str, field: &str) -> Result<Digest, String> {
+pub(crate) fn parse_digest(input: &str, field: &str) -> Result<Digest, String> {
     decode_hex::<32>(input, field)
 }
 

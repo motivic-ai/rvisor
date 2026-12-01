@@ -12,15 +12,22 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use rvisor_protocol::{JobRuntime, JobTier, TenantId};
+use rvisor_infra_log::JobState;
+use rvisor_protocol::{
+    AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, HashAlgorithm,
+    JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, PreemptionOutcome, RECORD_VERSION,
+    TenantId, TerminateStatus,
+};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::{
-    ApiState, DEFAULT_CPU_MILLIS, DEFAULT_MEMORY_MIB, OPERATOR_TENANT_ID, get_non_null,
-    now_unix_ms, parse_json_u32,
+    ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
+    DEFAULT_TERMINATE_GRACE_MS, OPERATOR_TENANT_ID, TerminateOpError, backend_unavailable_response,
+    execute_terminate, generate_request_id, get_non_null, now_unix_ms, parse_digest,
+    parse_json_u32, submit_routed_create, terminate_error_response,
 };
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
 use crate::tenancy::AuthIdentity;
@@ -41,6 +48,15 @@ pub const DEFAULT_BUFFER_REPLICAS: u32 = 0;
 pub const DEFAULT_SCALEUP_WINDOW_MS: u64 = 0;
 pub const DEFAULT_SCALEDOWN_WINDOW_MS: u64 = 60_000;
 pub const DEFAULT_STALE_AFTER_MS: u64 = 10_000;
+
+/// Last queue sample posted to `POST /v1/internal/functions/scale` for one revision.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct QueueSample {
+    pub queued: u64,
+    pub in_flight: u64,
+    pub oldest_queued_age_ms: u64,
+    pub sampled_at_unix_ms: u64,
+}
 
 /// Metadata for one retained revision of a function pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +83,7 @@ pub struct FunctionPoolRecord {
     pub tier: JobTier,
     pub runtime: JobRuntime,
     pub target_concurrency: u32,
+    pub max_concurrency: u32,
     pub min_replicas: u32,
     pub max_replicas: u32,
     pub buffer_replicas: u32,
@@ -95,6 +112,7 @@ impl FunctionPoolRecord {
             tier: JobTier::Spot,
             runtime: JobRuntime::Rvisor,
             target_concurrency: DEFAULT_TARGET_CONCURRENCY,
+            max_concurrency: DEFAULT_TARGET_CONCURRENCY,
             min_replicas: DEFAULT_MIN_REPLICAS,
             max_replicas: DEFAULT_MAX_REPLICAS,
             buffer_replicas: DEFAULT_BUFFER_REPLICAS,
@@ -142,6 +160,11 @@ impl FunctionPoolRecord {
                 "`target_concurrency` must be >= 1".to_owned(),
             ));
         }
+        if self.max_concurrency < self.target_concurrency {
+            return Err(FunctionPoolError::InvalidInput(
+                "`max_concurrency` must be >= `target_concurrency`".to_owned(),
+            ));
+        }
         if self.min_replicas > self.max_replicas {
             return Err(FunctionPoolError::InvalidInput(
                 "`min_replicas` must be <= `max_replicas`".to_owned(),
@@ -183,6 +206,7 @@ pub struct FunctionPoolUpdate {
     pub memory_mib: Option<u32>,
     pub tier: Option<JobTier>,
     pub target_concurrency: Option<u32>,
+    pub max_concurrency: Option<u32>,
     pub min_replicas: Option<u32>,
     pub max_replicas: Option<u32>,
     pub buffer_replicas: Option<u32>,
@@ -228,18 +252,46 @@ impl fmt::Display for FunctionPoolError {
 
 impl std::error::Error for FunctionPoolError {}
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct TrackedReplica {
+    job_id: JobId,
+    stopping: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StoredRevision {
+    meta: FunctionRevision,
+    replicas: Vec<TrackedReplica>,
+    desired_replicas: u32,
+    last_sample: Option<QueueSample>,
+}
+
+impl StoredRevision {
+    fn new(meta: FunctionRevision) -> Self {
+        Self {
+            meta,
+            replicas: Vec::new(),
+            desired_replicas: 0,
+            last_sample: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FunctionPoolEntry {
     current: FunctionPoolRecord,
     highest_revision: u64,
-    revisions: BTreeMap<u64, FunctionRevision>,
+    revisions: BTreeMap<u64, StoredRevision>,
 }
+
+type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
 
 /// Thread-safe, strictly tenant-scoped store of function pool definitions keyed by
 /// `(TenantId, name)`.
 #[derive(Default)]
 pub struct FunctionPoolStore {
     records: RwLock<BTreeMap<(TenantId, String), FunctionPoolEntry>>,
+    op_locks: Mutex<FunctionOpLockMap>,
 }
 
 impl fmt::Debug for FunctionPoolStore {
@@ -300,7 +352,7 @@ impl FunctionPoolStore {
         let entry = FunctionPoolEntry {
             current: record,
             highest_revision: 1,
-            revisions: BTreeMap::from([(1, initial_rev)]),
+            revisions: BTreeMap::from([(1, StoredRevision::new(initial_rev))]),
         };
         guard.insert(key, entry.clone());
         Ok(entry)
@@ -321,7 +373,7 @@ impl FunctionPoolStore {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&(tenant_id, name.to_owned()))
-            .map(|e| e.revisions.values().cloned().collect())
+            .map(|e| e.revisions.values().map(|r| r.meta.clone()).collect())
     }
 
     /// List all function pools owned by `tenant_id`, sorted deterministically by name.
@@ -405,6 +457,12 @@ impl FunctionPoolStore {
         }
         if let Some(v) = patch.target_concurrency {
             candidate.target_concurrency = v;
+            if patch.max_concurrency.is_none() {
+                candidate.max_concurrency = v;
+            }
+        }
+        if let Some(v) = patch.max_concurrency {
+            candidate.max_concurrency = v;
         }
         if let Some(v) = patch.min_replicas {
             candidate.min_replicas = v;
@@ -451,11 +509,11 @@ impl FunctionPoolStore {
             if let Some(conflict) = entry
                 .revisions
                 .values()
-                .find(|rev| rev.queue_object_id == candidate.queue_object_id)
+                .find(|rev| rev.meta.queue_object_id == candidate.queue_object_id)
             {
                 return Err(FunctionPoolError::InvalidInput(format!(
                     "a new revision needs its own queue: `queue_object_id` {} is already used by revision {}",
-                    candidate.queue_object_id, conflict.revision
+                    candidate.queue_object_id, conflict.meta.revision
                 )));
             }
             if entry.revisions.len() >= MAX_FUNCTION_REVISIONS {
@@ -469,13 +527,13 @@ impl FunctionPoolStore {
             entry.highest_revision = next_revision;
             entry.revisions.insert(
                 next_revision,
-                FunctionRevision {
+                StoredRevision::new(FunctionRevision {
                     revision: next_revision,
                     image: candidate.image.clone(),
                     spec_digest: candidate.spec_digest.clone(),
                     queue_object_id: candidate.queue_object_id,
                     created_at_unix_ms: now,
-                },
+                }),
             );
             entry.current = candidate;
         } else {
@@ -520,7 +578,7 @@ impl FunctionPoolStore {
         if entry.current.revision == revision {
             return Ok(entry.clone());
         }
-        let Some(target) = entry.revisions.get(&revision).cloned() else {
+        let Some(target) = entry.revisions.get(&revision).map(|r| r.meta.clone()) else {
             return Err(FunctionPoolError::NotFound);
         };
         entry.current.revision = target.revision;
@@ -563,6 +621,90 @@ impl FunctionPoolStore {
     pub fn delete(&self, tenant_id: TenantId, name: &str) -> bool {
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(&(tenant_id, name.to_owned())).is_some()
+    }
+
+    fn lock_function(&self, tenant_id: TenantId, name: &str) -> Arc<Mutex<()>> {
+        let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+        let key = (tenant_id, name.to_owned());
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let arc = Arc::new(Mutex::new(()));
+        map.insert(key, Arc::downgrade(&arc));
+        arc
+    }
+
+    fn set_revision_replicas(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        replicas: Vec<TrackedReplica>,
+    ) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev) = guard
+            .get_mut(&(tenant_id, name.to_owned()))
+            .and_then(|e| e.revisions.get_mut(&revision))
+        {
+            rev.replicas = replicas;
+        }
+    }
+
+    fn append_revision_replica(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        job_id: JobId,
+    ) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev) = guard
+            .get_mut(&(tenant_id, name.to_owned()))
+            .and_then(|e| e.revisions.get_mut(&revision))
+        {
+            rev.replicas.push(TrackedReplica {
+                job_id,
+                stopping: false,
+            });
+        }
+    }
+
+    fn prune_exited_replicas(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        exited: &[JobId],
+    ) {
+        if exited.is_empty() {
+            return;
+        }
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev) = guard
+            .get_mut(&(tenant_id, name.to_owned()))
+            .and_then(|e| e.revisions.get_mut(&revision))
+        {
+            rev.replicas.retain(|r| !exited.contains(&r.job_id));
+        }
+    }
+
+    fn record_scale_state(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+        desired_replicas: u32,
+        sample: QueueSample,
+    ) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rev) = guard
+            .get_mut(&(tenant_id, name.to_owned()))
+            .and_then(|e| e.revisions.get_mut(&revision))
+        {
+            rev.desired_replicas = desired_replicas;
+            rev.last_sample = Some(sample);
+        }
     }
 }
 
@@ -699,6 +841,17 @@ pub(crate) fn dispatch_functions(
             )
             .with_header("Allow", "GET, HEAD, PATCH, DELETE"),
         },
+        [name, "status"] => match req.method.as_str() {
+            "GET" | "HEAD" => handle_get_function_status(req, auth, state, name),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "supported methods: GET, HEAD",
+            )
+            .with_header("Allow", "GET, HEAD"),
+        },
         [name, "rollback"] => match req.method.as_str() {
             "POST" => handle_rollback_function(req, auth, state, name),
             _ => HttpResponse::error(
@@ -747,6 +900,335 @@ pub(crate) fn handle_internal_list_functions(req: &HttpRequest, state: &ApiState
     let mut obj = JsonObject::new();
     obj.insert("functions".into(), JsonValue::Array(items));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
+/// Admin-only `POST /v1/internal/functions/scale` handler for `rvisor-infra-autoscaler`.
+///
+/// Caller has already been verified as `AuthIdentity::Admin` by
+/// `internal_ingress::dispatch_internal_admin`.
+pub(crate) fn handle_internal_scale_function(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    if req.method != "POST" {
+        return HttpResponse::error(
+            true,
+            405,
+            "Method Not Allowed",
+            "method_not_allowed",
+            "use POST",
+        )
+        .with_header("Allow", "POST");
+    }
+
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let Some(tenant_id) = obj.get("tenant_id").and_then(JsonValue::as_u64) else {
+        return bad_request("`tenant_id` is required and must be a non-negative integer");
+    };
+    let Some(name) = obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return bad_request("`name` is required and must be a non-empty string");
+    };
+    let Some(revision) = obj.get("revision").and_then(JsonValue::as_u64) else {
+        return bad_request("`revision` is required and must be >= 1");
+    };
+    if revision == 0 {
+        return bad_request("`revision` must be >= 1");
+    }
+    let desired_replicas = match obj.get("desired_replicas") {
+        Some(v) => match parse_json_u32(v, "desired_replicas") {
+            Ok(n) => n,
+            Err(msg) => return bad_request(&msg),
+        },
+        None => return bad_request("`desired_replicas` is required"),
+    };
+    let sample = match parse_queue_sample(&obj) {
+        Ok(s) => s,
+        Err(msg) => return bad_request(&msg),
+    };
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
+        return not_found("function pool not found");
+    };
+    let Some(stored_rev) = entry.revisions.get(&revision).cloned() else {
+        return not_found("function revision not found");
+    };
+
+    let pool = &entry.current;
+    let is_current = pool.revision == revision;
+    let min_bound = if is_current { pool.min_replicas } else { 0 };
+    let clamped_desired = desired_replicas.clamp(min_bound, pool.max_replicas);
+
+    // Drop tracked replicas the log shows as exited.
+    let mut live: Vec<(TrackedReplica, Option<bool>)> =
+        Vec::with_capacity(stored_rev.replicas.len());
+    let mut pruned = false;
+    for rep in stored_rev.replicas {
+        let status = match state.backend.query_job(rep.job_id) {
+            Ok(st) => st,
+            Err(err) => return backend_unavailable_response(&err, true),
+        };
+        if !status.found || status.state == JobState::Exited {
+            pruned = true;
+            continue;
+        }
+        let is_ready = status.ready || status.state == JobState::Running;
+        live.push((rep, Some(is_ready)));
+    }
+    if pruned {
+        let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
+        state
+            .functions
+            .set_revision_replicas(tenant_id, name, revision, kept);
+    }
+
+    let active_count = live.iter().filter(|(r, _)| !r.stopping).count() as u32;
+
+    if clamped_desired > active_count {
+        let spec_digest = match resolve_revision_spec_digest(&stored_rev.meta) {
+            Ok(d) => d,
+            Err(resp) => return resp,
+        };
+        let missing = clamped_desired - active_count;
+        for _ in 0..missing {
+            let now_ms = now_unix_ms();
+            let job_req = build_function_replica_create(pool, spec_digest, now_ms);
+            match submit_routed_create(state, job_req, now_ms) {
+                Ok(job_id) => {
+                    state
+                        .functions
+                        .append_revision_replica(tenant_id, name, revision, job_id);
+                    live.push((
+                        TrackedReplica {
+                            job_id,
+                            stopping: false,
+                        },
+                        Some(false),
+                    ));
+                }
+                Err(resp) => return resp,
+            }
+        }
+    } else if active_count > clamped_desired {
+        let mut to_stop = active_count - clamped_desired;
+        let mut idx = live.len();
+        while to_stop > 0 && idx > 0 {
+            idx -= 1;
+            if live[idx].0.stopping {
+                continue;
+            }
+            let job_id = live[idx].0.job_id;
+            match execute_terminate(
+                job_id,
+                DEFAULT_TERMINATE_GRACE_MS,
+                AuthIdentity::Admin,
+                state,
+                None,
+            ) {
+                Ok(success) => {
+                    let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
+                        || state
+                            .backend
+                            .query_job(job_id)
+                            .is_ok_and(|q| !q.found || q.state == JobState::Exited);
+                    if exited_now {
+                        live.remove(idx);
+                    } else {
+                        live[idx].0.stopping = true;
+                    }
+                    let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
+                    state
+                        .functions
+                        .set_revision_replicas(tenant_id, name, revision, kept);
+                    to_stop -= 1;
+                }
+                Err(TerminateOpError::NotFound) => {
+                    live.remove(idx);
+                    let kept: Vec<TrackedReplica> = live.iter().map(|(r, _)| *r).collect();
+                    state
+                        .functions
+                        .set_revision_replicas(tenant_id, name, revision, kept);
+                    to_stop -= 1;
+                }
+                Err(err) => return terminate_error_response(err, job_id, true),
+            }
+        }
+    }
+
+    state
+        .functions
+        .record_scale_state(tenant_id, name, revision, clamped_desired, sample);
+
+    let (starting, ready, stopping) = count_replica_states(&live);
+    let mut resp = JsonObject::new();
+    resp.insert("revision".into(), JsonValue::from(revision));
+    resp.insert("desired".into(), JsonValue::from(clamped_desired));
+    resp.insert("starting".into(), JsonValue::from(starting));
+    resp.insert("ready".into(), JsonValue::from(ready));
+    resp.insert("stopping".into(), JsonValue::from(stopping));
+    HttpResponse::json(200, "OK", &JsonValue::Object(resp))
+}
+
+fn parse_queue_sample(obj: &JsonObject) -> Result<QueueSample, String> {
+    let sample_obj = obj
+        .get("sample")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| "`sample` is required and must be a JSON object".to_owned())?;
+    let req_u64 = |field: &str| -> Result<u64, String> {
+        sample_obj
+            .get(field)
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                format!("`sample.{field}` is required and must be a non-negative integer")
+            })
+    };
+    Ok(QueueSample {
+        queued: req_u64("queued")?,
+        in_flight: req_u64("in_flight")?,
+        oldest_queued_age_ms: req_u64("oldest_queued_age_ms")?,
+        sampled_at_unix_ms: req_u64("sampled_at_unix_ms")?,
+    })
+}
+
+fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpResponse> {
+    let Some(raw) = rev.spec_digest.as_deref() else {
+        return Err(HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "missing_spec_digest",
+            "function revision has no `spec_digest`; cannot start replicas",
+        ));
+    };
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    let digest = parse_digest(hex, "spec_digest")
+        .map_err(|msg| HttpResponse::error(true, 409, "Conflict", "invalid_spec_digest", &msg))?;
+    if digest == [0u8; 32] {
+        return Err(HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "invalid_spec_digest",
+            "`spec_digest` must be non-zero",
+        ));
+    }
+    Ok(digest)
+}
+
+fn build_function_replica_create(
+    pool: &FunctionPoolRecord,
+    spec_digest: Digest,
+    now_ms: u64,
+) -> JobCreateRequest {
+    let preemption_outcome = match pool.runtime {
+        JobRuntime::Bare => PreemptionOutcome::Terminate,
+        JobRuntime::Rvisor => PreemptionOutcome::Move,
+    };
+    let batch_start_deadline_unix_ms = if pool.tier == JobTier::Batch {
+        now_ms
+    } else {
+        0
+    };
+    JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Function,
+        runtime: pool.runtime,
+        shape_class: pool.shape_class,
+        tenant_id: pool.tenant_id,
+        request_id: generate_request_id(),
+        manifest_digest: [0u8; 32],
+        spec_digest,
+        cpu_millis: pool.cpu_millis,
+        memory_mib: pool.memory_mib,
+        deadline_unix_ms: now_ms.saturating_add(DEFAULT_DEADLINE_OFFSET_MS),
+        flags: CreateFlags::new(CreateMode::Create, pool.tier, preemption_outcome, false),
+        policy_id: 0,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms,
+        expected_incarnation: 0,
+    }
+}
+
+fn count_replica_states(live: &[(TrackedReplica, Option<bool>)]) -> (u32, u32, u32) {
+    let mut starting = 0u32;
+    let mut ready = 0u32;
+    let mut stopping = 0u32;
+    for (rep, ready_opt) in live {
+        if rep.stopping {
+            stopping += 1;
+        } else if ready_opt.unwrap_or(false) {
+            ready += 1;
+        } else {
+            starting += 1;
+        }
+    }
+    (starting, ready, stopping)
+}
+
+/// Stop every live tracked replica for one revision; on any error, persist progress made so
+/// far and return the error so the caller does not forget the revision or function.
+fn stop_revision_replicas(
+    tenant_id: TenantId,
+    name: &str,
+    revision: u64,
+    replicas: Vec<TrackedReplica>,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> Result<(), HttpResponse> {
+    if replicas.is_empty() {
+        return Ok(());
+    }
+    let mut tracked = replicas;
+    let mut i = tracked.len();
+    while i > 0 {
+        i -= 1;
+        let job_id = tracked[i].job_id;
+        let status = state
+            .backend
+            .query_job(job_id)
+            .map_err(|err| backend_unavailable_response(&err, true))?;
+        if !status.found || status.state == JobState::Exited {
+            tracked.remove(i);
+            state
+                .functions
+                .set_revision_replicas(tenant_id, name, revision, tracked.clone());
+            continue;
+        }
+        match execute_terminate(job_id, DEFAULT_TERMINATE_GRACE_MS, auth, state, None) {
+            Ok(success) => {
+                let exited_now = matches!(success.status, TerminateStatus::AlreadyExited)
+                    || state
+                        .backend
+                        .query_job(job_id)
+                        .is_ok_and(|q| !q.found || q.state == JobState::Exited);
+                if exited_now {
+                    tracked.remove(i);
+                } else {
+                    tracked[i].stopping = true;
+                }
+                state
+                    .functions
+                    .set_revision_replicas(tenant_id, name, revision, tracked.clone());
+            }
+            Err(TerminateOpError::NotFound) => {
+                tracked.remove(i);
+                state
+                    .functions
+                    .set_revision_replicas(tenant_id, name, revision, tracked.clone());
+            }
+            Err(err) => return Err(terminate_error_response(err, job_id, true)),
+        }
+    }
+    Ok(())
 }
 
 fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> HttpResponse {
@@ -868,7 +1350,16 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
     }
     if let Some(v) = get_non_null(&obj, "target_concurrency") {
         match parse_json_u32(v, "target_concurrency") {
-            Ok(n) => rec.target_concurrency = n,
+            Ok(n) => {
+                rec.target_concurrency = n;
+                rec.max_concurrency = n;
+            }
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_concurrency") {
+        match parse_json_u32(v, "max_concurrency") {
+            Ok(n) => rec.max_concurrency = n,
             Err(msg) => return bad_request(&msg),
         }
     }
@@ -963,6 +1454,80 @@ fn handle_get_function(
     }
 }
 
+fn handle_get_function_status(
+    req: &HttpRequest,
+    auth: AuthIdentity,
+    state: &ApiState,
+    name: &str,
+) -> HttpResponse {
+    let tenant_id = match resolve_target_tenant(req, auth) {
+        Ok(tid) => tid,
+        Err(resp) => return resp,
+    };
+    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
+        return not_found("function pool not found");
+    };
+
+    let mut rev_items = Vec::with_capacity(entry.revisions.len());
+    for rev in entry.revisions.values() {
+        let mut live = Vec::with_capacity(rev.replicas.len());
+        let mut exited = Vec::new();
+        for &rep in &rev.replicas {
+            let status = match state.backend.query_job(rep.job_id) {
+                Ok(st) => st,
+                Err(err) => return backend_unavailable_response(&err, true),
+            };
+            if !status.found || status.state == JobState::Exited {
+                exited.push(rep.job_id);
+                continue;
+            }
+            let is_ready = status.ready || status.state == JobState::Running;
+            live.push((rep, Some(is_ready)));
+        }
+        state
+            .functions
+            .prune_exited_replicas(tenant_id, name, rev.meta.revision, &exited);
+
+        let (starting, ready, stopping) = count_replica_states(&live);
+        let mut item = JsonObject::new();
+        item.insert("revision".into(), JsonValue::from(rev.meta.revision));
+        item.insert(
+            "current".into(),
+            JsonValue::from(rev.meta.revision == entry.current.revision),
+        );
+        item.insert("desired".into(), JsonValue::from(rev.desired_replicas));
+        item.insert("starting".into(), JsonValue::from(starting));
+        item.insert("ready".into(), JsonValue::from(ready));
+        item.insert("stopping".into(), JsonValue::from(stopping));
+        match rev.last_sample {
+            Some(s) => {
+                item.insert("queued".into(), JsonValue::from(s.queued));
+                item.insert("in_flight".into(), JsonValue::from(s.in_flight));
+                item.insert(
+                    "oldest_queued_age_ms".into(),
+                    JsonValue::from(s.oldest_queued_age_ms),
+                );
+                item.insert(
+                    "sampled_at_unix_ms".into(),
+                    JsonValue::from(s.sampled_at_unix_ms),
+                );
+            }
+            None => {
+                item.insert("queued".into(), JsonValue::Null);
+                item.insert("in_flight".into(), JsonValue::Null);
+                item.insert("oldest_queued_age_ms".into(), JsonValue::Null);
+                item.insert("sampled_at_unix_ms".into(), JsonValue::Null);
+            }
+        }
+        rev_items.push(JsonValue::Object(item));
+    }
+
+    let mut obj = JsonObject::new();
+    obj.insert("name".into(), JsonValue::from(entry.current.name.as_str()));
+    obj.insert("revisions".into(), JsonValue::Array(rev_items));
+    HttpResponse::json(200, "OK", &JsonValue::Object(obj))
+}
+
 fn handle_patch_function(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1051,6 +1616,12 @@ fn handle_patch_function(
     if let Some(v) = get_non_null(&obj, "target_concurrency") {
         match parse_json_u32(v, "target_concurrency") {
             Ok(n) => patch.target_concurrency = Some(n),
+            Err(msg) => return bad_request(&msg),
+        }
+    }
+    if let Some(v) = get_non_null(&obj, "max_concurrency") {
+        match parse_json_u32(v, "max_concurrency") {
+            Ok(n) => patch.max_concurrency = Some(n),
             Err(msg) => return bad_request(&msg),
         }
     }
@@ -1156,6 +1727,29 @@ fn handle_retire_revision(
         return bad_request("`revision` must be >= 1");
     }
 
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
+        return not_found("function pool not found");
+    };
+    if entry.current.revision == revision {
+        return bad_request(&format!("cannot retire current revision {revision}"));
+    }
+    let Some(stored_rev) = entry.revisions.get(&revision) else {
+        return not_found("function revision not found");
+    };
+    if let Err(resp) = stop_revision_replicas(
+        tenant_id,
+        name,
+        revision,
+        stored_rev.replicas.clone(),
+        auth,
+        state,
+    ) {
+        return resp;
+    }
+
     match state.functions.retire_revision(tenant_id, name, revision) {
         Ok(()) => {
             let mut obj = JsonObject::new();
@@ -1191,6 +1785,26 @@ fn handle_delete_function(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
+
+    let lock = state.functions.lock_function(tenant_id, name);
+    let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Some(entry) = state.functions.get_entry(tenant_id, name) else {
+        return not_found("function pool not found");
+    };
+    for (&rev_num, stored_rev) in &entry.revisions {
+        if let Err(resp) = stop_revision_replicas(
+            tenant_id,
+            name,
+            rev_num,
+            stored_rev.replicas.clone(),
+            auth,
+            state,
+        ) {
+            return resp;
+        }
+    }
+
     if !state.functions.delete(tenant_id, name) {
         return not_found("function pool not found");
     }
@@ -1254,6 +1868,10 @@ fn record_fields_to_json(rec: &FunctionPoolRecord) -> JsonObject {
         "target_concurrency".into(),
         JsonValue::from(rec.target_concurrency),
     );
+    obj.insert(
+        "max_concurrency".into(),
+        JsonValue::from(rec.max_concurrency),
+    );
     obj.insert("min_replicas".into(), JsonValue::from(rec.min_replicas));
     obj.insert("max_replicas".into(), JsonValue::from(rec.max_replicas));
     obj.insert(
@@ -1313,7 +1931,7 @@ fn entry_to_json(entry: &FunctionPoolEntry) -> JsonValue {
     let revisions: Vec<JsonValue> = entry
         .revisions
         .values()
-        .map(|rev| revision_to_json(rev, rev.revision == entry.current.revision))
+        .map(|rev| revision_to_json(&rev.meta, rev.meta.revision == entry.current.revision))
         .collect();
     obj.insert("revisions".into(), JsonValue::Array(revisions));
     JsonValue::Object(obj)
@@ -1325,14 +1943,14 @@ fn push_internal_entry_json(entry: &FunctionPoolEntry, items: &mut Vec<JsonValue
     items.push(JsonValue::Object(current_obj));
 
     for rev in entry.revisions.values() {
-        if rev.revision == entry.current.revision {
+        if rev.meta.revision == entry.current.revision {
             continue;
         }
         let mut draining = entry.current.clone();
-        draining.revision = rev.revision;
-        draining.queue_object_id = rev.queue_object_id;
-        draining.image = rev.image.clone();
-        draining.spec_digest = rev.spec_digest.clone();
+        draining.revision = rev.meta.revision;
+        draining.queue_object_id = rev.meta.queue_object_id;
+        draining.image = rev.meta.image.clone();
+        draining.spec_digest = rev.meta.spec_digest.clone();
         draining.min_replicas = 0;
         draining.buffer_replicas = 0;
         let mut obj = record_fields_to_json(&draining);

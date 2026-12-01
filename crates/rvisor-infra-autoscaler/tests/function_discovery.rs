@@ -205,6 +205,7 @@ fn fn_json(
             "tier": "{tier}",
             "runtime": "{runtime}",
             "target_concurrency": {target_concurrency},
+            "max_concurrency": {target_concurrency},
             "min_replicas": {min_replicas},
             "max_replicas": {max_replicas},
             "buffer_replicas": 1,
@@ -701,6 +702,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -728,6 +730,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -754,6 +757,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -780,6 +784,7 @@ fn optional_fields_may_be_null_or_omitted_and_spec_digest_matches_api_contract()
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -839,6 +844,7 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -867,6 +873,7 @@ fn rejects_json_nesting_depth_overflow_and_invalid_u64_numbers() {
                 "tier": "on-demand",
                 "runtime": "rvisor",
                 "target_concurrency": 1,
+                "max_concurrency": 1,
                 "min_replicas": 0,
                 "max_replicas": 4,
                 "buffer_replicas": 0,
@@ -991,6 +998,7 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
         "tier": "spot",
         "runtime": "rvisor",
         "target_concurrency": 2,
+        "max_concurrency": 4,
         "min_replicas": 0,
         "max_replicas": 8,
         "buffer_replicas": 0,
@@ -1013,6 +1021,7 @@ fn multiple_revisions_produce_distinct_pools_and_track_rollbacks_and_retirement(
         "tier": "spot",
         "runtime": "rvisor",
         "target_concurrency": 2,
+        "max_concurrency": 4,
         "min_replicas": 1,
         "max_replicas": 8,
         "buffer_replicas": 1,
@@ -1210,5 +1219,33 @@ fn rejects_missing_or_null_revision_and_current() {
     assert!(matches!(
         parse_functions_snapshot(null_current.as_bytes()),
         Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("current")
+    ));
+
+    let missing_max_conc = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""max_concurrency": 2,"#, "")
+    );
+    assert!(matches!(
+        parse_functions_snapshot(missing_max_conc.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg))
+            if msg.contains("max_concurrency") && msg.contains("required")
+    ));
+
+    let null_max_conc = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""max_concurrency": 2"#, r#""max_concurrency": null"#)
+    );
+    assert!(matches!(
+        parse_functions_snapshot(null_max_conc.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("max_concurrency")
+    ));
+
+    let low_max_conc = format!(
+        r#"{{"functions": [{}]}}"#,
+        valid.replace(r#""max_concurrency": 2"#, r#""max_concurrency": 1"#)
+    );
+    assert!(matches!(
+        parse_functions_snapshot(low_max_conc.as_bytes()),
+        Err(FunctionDiscoveryError::Parse(msg)) if msg.contains("max_concurrency")
     ));
 }
