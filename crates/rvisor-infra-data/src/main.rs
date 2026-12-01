@@ -65,6 +65,7 @@ struct TlsArgs {
     shard: String,
     server_name: String,
     client_roles: Vec<SvidRoleKind>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     reload_interval_ms: u64,
 }
 
@@ -607,12 +608,17 @@ fn start_raft(
     Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+fn reload_interval(reload_interval_ms: u64) -> Option<Duration> {
+    (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms))
+}
+
 #[cfg(unix)]
 fn spawn_tls_reloader(
     reloader: PemSvidReloader,
     reload_interval_ms: u64,
 ) -> Result<PemSvidReloadHandle, String> {
-    let interval = (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms));
+    let interval = reload_interval(reload_interval_ms);
     let mut last_periodic_err: Option<String> = None;
     spawn_pem_reloader(reloader, interval, move |trigger, res| match res {
         Ok(PemReloadOutcome::Swapped(svid_id)) => {
@@ -848,6 +854,16 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Option<CliArgs>, String> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         parse_args(&owned)
+    }
+
+    #[test]
+    fn zero_reload_interval_disables_the_periodic_reload() {
+        assert_eq!(reload_interval(0), None);
+        assert_eq!(reload_interval(1), Some(Duration::from_millis(1)));
+        assert_eq!(
+            reload_interval(DEFAULT_SVID_RELOAD_INTERVAL_MS),
+            Some(Duration::from_millis(5_000))
+        );
     }
 
     #[test]

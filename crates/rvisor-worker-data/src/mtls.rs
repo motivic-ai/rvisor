@@ -7,15 +7,15 @@
 //! - Live `SIGHUP` and optional periodic PEM hot-reload through [`rvisor_infra_svid::pem::PemSvidReloader`].
 
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
-use rvisor_infra_svid::pem::{PemReloadOutcome, PemReloadTrigger, PemSvidError, SvidPemPaths};
-#[cfg(unix)]
-use rvisor_infra_svid::pem::{PemSvidReloadHandle, PemSvidReloader, spawn_pem_reloader};
+use rvisor_infra_svid::pem::{
+    PemReloadOutcome, PemReloadTrigger, PemSvidError, PemSvidReloadHandle, PemSvidReloader,
+    SvidPemPaths, spawn_pem_reloader,
+};
 use rvisor_infra_svid::{
     ParsedCert, PeerPolicy, RotatingSvidStore, SvidRole, SvidRoleKind, SvidServerCertVerifier,
     TrustBundleStore,
@@ -60,17 +60,23 @@ pub(crate) fn map_pem_svid_error(paths: &SvidPemPaths, err: PemSvidError) -> Wor
     }
 }
 
-#[cfg(unix)]
+fn reload_interval(reload_interval_ms: u64) -> Option<Duration> {
+    (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms))
+}
+
 pub(crate) fn spawn_tls_reloader(
     reloader: PemSvidReloader,
     relay: Arc<SocketDataUpstreamRelay>,
     reload_interval_ms: u64,
 ) -> Result<PemSvidReloadHandle, WorkerDataError> {
-    let interval = (reload_interval_ms > 0).then(|| Duration::from_millis(reload_interval_ms));
     let mut last_periodic_err = None;
-    spawn_pem_reloader(reloader, interval, move |trigger, res| {
-        handle_reload_event(&relay, &mut last_periodic_err, trigger, res);
-    })
+    spawn_pem_reloader(
+        reloader,
+        reload_interval(reload_interval_ms),
+        move |trigger, res| {
+            handle_reload_event(&relay, &mut last_periodic_err, trigger, res);
+        },
+    )
     .map_err(|e| WorkerDataError::InvalidConfig(e.to_string()))
 }
 
@@ -243,6 +249,16 @@ mod tests {
     use super::*;
     use crate::upstream::UpstreamEndpoint;
     use rvisor_infra_svid::SvidId;
+
+    #[test]
+    fn zero_reload_interval_disables_the_periodic_reload() {
+        assert_eq!(reload_interval(0), None);
+        assert_eq!(reload_interval(1), Some(Duration::from_millis(1)));
+        assert_eq!(
+            reload_interval(DEFAULT_SVID_RELOAD_INTERVAL_MS),
+            Some(Duration::from_millis(5_000))
+        );
+    }
 
     #[test]
     fn reload_hook_evicts_pool_only_on_swapped_and_tracks_periodic_errors() {
