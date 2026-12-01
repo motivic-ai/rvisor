@@ -8359,12 +8359,20 @@ impl SeccompTrapPlatform {
         let mut vi = vcpu_state.lock_inner();
         vi.fp = fp_to_load;
         vi.fp_dirty_to_stub = false;
-        vi.live = Some((space, lease.thread.slot));
+        let now = (space, lease.thread.slot);
+        let left = vi.live.replace(now).filter(|&old| old != now);
         vcpu_state.fp_dirty.store(false, Ordering::Release);
         vcpu_state
             .live_slot
             .store(lease.thread.slot, Ordering::Relaxed);
         vcpu_state.live_space.store(space.0, Ordering::Release);
+        drop(vi);
+        // A new image replaced what the thread left behind holds: free it for other vCPUs.
+        if let Some((old_space, old_slot)) = left
+            && let Ok(old) = self.get_space(old_space)
+        {
+            old.clear_fp_owner_if(old_slot, vcpu);
+        }
         Ok(())
     }
 }
