@@ -350,6 +350,21 @@ class ModalPilot(unittest.TestCase):
         with self.assertRaises(StopIteration):  # full slots and no heartbeat: the loop sleeps without scanning again
             self.serve(scan, future)
 
+    def test_queued_jobs_are_started_oldest_first(self):
+        def offer(job_id, created_at):
+            return dict(self.jobs[0], id=job_id, status="queued", created_at=created_at), "arm64", self.jobs[0]["labels"][0]
+        scans = []
+        def scan(*args):
+            scans.append(1)
+            if len(scans) == 2:
+                raise KeyboardInterrupt
+            # GitHub's order: the newest run first.
+            return [offer(83, "2026-12-01T14:27:00Z"), offer(82, "2026-12-01T13:54:45Z"), offer(81, "2026-12-01T12:49:39Z")], None
+        future = Mock()
+        future.done.return_value = False
+        pool = self.serve(scan, future, heartbeat=Mock())
+        self.assertEqual([call.args[4]["id"] for call in pool.submit.call_args_list], [81, 82])
+
     def test_no_heartbeat_is_published_while_github_refuses_the_scan(self):
         beats = []
         def scan(*args):
