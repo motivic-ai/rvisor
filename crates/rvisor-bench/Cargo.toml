@@ -14,5 +14,8 @@ rvisor-ring = { workspace = true }
 rvisor-warden-gpu = { workspace = true }
 rustix = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [lints]
 workspace = true

@@ -15,10 +15,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_warden_gpu::driver_layer::{
@@ -29,17 +31,19 @@ use rvisor_warden_gpu::passthrough::CapabilityMask;
 use crate::drain::{ChildGuard, escape_json, write_atomic};
 use crate::runtime::{probe_runsc_version, resolve_runsc_bin};
 
-/// Default deterministic virtual GPU UUID used by `--self-test` (and available as a
-/// convenience constant when explicitly passing `--guest-uuid`).
+/// Default virtual GPU UUID presented to the guest (disable with `--guest-uuid none`).
 pub const DEFAULT_GUEST_UUID: &str = "GPU-11111111-2222-3333-4444-555555555555";
 
-/// Default virtual PCI bus address used by `--self-test` (and available as a convenience
-/// constant when explicitly passing `--guest-pci`).
+/// Default virtual PCI bus address presented to the guest (disable with `--guest-pci none`).
 pub const DEFAULT_GUEST_PCI: &str = "0000:00:00.0";
 
 const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const ABORT_REAP_GRACE: Duration = Duration::from_secs(5);
 const MAX_JSON_DEPTH: usize = 64;
+const STANDARD_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const STANDARD_GUEST_ENV: &[(&str, &str)] =
+    &[("PATH", STANDARD_GUEST_PATH), ("CUDA_CACHE_DISABLE", "1")];
 
 /// Supported GPU scoreboard workloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -76,12 +80,6 @@ impl GpuWorkload {
 }
 
 /// Configuration for `rvisor-bench gpu`.
-///
-/// Compatibility notes for `rvisor-warden` flags:
-/// - `--nvidia-driver-layer`, `guest-uuid=`, and `guest-pci=` require `#1109`+ `rvisor-warden`;
-///   they default to `None` so live runs against `main`'s current `rvisor-warden` do not pass
-///   unrecognized flags/keys unless explicitly requested.
-/// - Combining `--image` with GPU flags requires the Step 10 `rvisor-warden` image+GPU wiring PR.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GpuBenchConfig {
     /// Measured iterations per workload and column (default `3`, must be `>= 1`).
@@ -104,21 +102,20 @@ pub struct GpuBenchConfig {
     pub broker_bin: Option<PathBuf>,
     /// `rvisor-warden --platform` value (default `"systrap"` on `x86_64`, `"ptrace"` on `aarch64`).
     pub rvisor_platform: String,
-    /// RVIM image blob ID hex for `rvisor-warden --image <id> --blob-dir <dir>`
-    /// (combining `--image` with GPU flags requires the Step 10 `rvisor-warden` wiring PR).
+    /// RVIM image blob ID hex for `rvisor-warden --image <id> --blob-dir <dir>`.
     pub image: Option<String>,
     /// Blob directory for `rvisor-warden --image`.
     pub blob_dir: Option<PathBuf>,
     /// Rootfs directory for `rvisor-warden --rootfs <dir> --run <path>`.
     pub rootfs: Option<PathBuf>,
     /// Host NVIDIA userspace driver layer for `rvisor-warden --nvidia-driver-layer <dir>`
-    /// (optional; requires `#1109`+ `rvisor-warden`).
+    /// (only valid with explicit `--image` or `--rootfs`).
     pub driver_layer: Option<PathBuf>,
-    /// Optional virtual GPU UUID presented to the guest via `guest-uuid=`
-    /// (default `None`; requires `#1109`+ `rvisor-warden`).
+    /// Virtual GPU UUID presented to the guest via `guest-uuid=`
+    /// (default `Some(DEFAULT_GUEST_UUID)`; pass `--guest-uuid none` to disable).
     pub guest_uuid: Option<String>,
-    /// Optional virtual PCI address `dddd:bb:ss.f` via `guest-pci=`
-    /// (default `None`; requires `#1109`+ `rvisor-warden`).
+    /// Virtual PCI address `dddd:bb:ss.f` via `guest-pci=`
+    /// (default `Some(DEFAULT_GUEST_PCI)`; pass `--guest-pci none` to disable).
     pub guest_pci: Option<String>,
     /// Path to a Python interpreter with CUDA-enabled PyTorch (or `TORCH_PYTHON` env).
     pub torch_python: Option<PathBuf>,
@@ -175,6 +172,12 @@ impl GpuBenchConfig {
         }
         if self.image.is_some() && self.rootfs.is_some() {
             return Err("cannot combine --image and --rootfs".to_owned());
+        }
+        if self.driver_layer.is_some() && self.image.is_none() && self.rootfs.is_none() {
+            return Err(
+                "--driver-layer requires --image/--blob-dir or --rootfs (auto-assembled guest images already include the host NVIDIA driver layer)"
+                    .to_owned(),
+            );
         }
         if let Some(ref uuid) = self.guest_uuid
             && uuid.trim().is_empty()
@@ -323,6 +326,9 @@ pub struct GpuScoreboardReport {
     pub runsc_platform: String,
     pub rvisor_platform: String,
     pub image_source: Option<String>,
+    pub guest_env: Option<String>,
+    pub timed_intervals: Option<String>,
+    pub runsc_wrapper_ms: Option<LatencySummary>,
     pub iters: usize,
     pub warmup: usize,
     pub rows: Vec<WorkloadRow>,
@@ -364,6 +370,21 @@ impl GpuScoreboardReport {
         if let Some(ref src) = self.image_source {
             out.push_str(&format!("guest image: {src}\n"));
         }
+        if let Some(ref env_desc) = self.guest_env {
+            out.push_str(&format!("guest env: {env_desc}\n"));
+        }
+        if let Some(ref intervals) = self.timed_intervals {
+            out.push_str(&format!("timed intervals: {intervals}\n"));
+        }
+        if let Some(w) = self.runsc_wrapper_ms {
+            out.push_str(&format!(
+                "runsc wrapper (sudo -n -- timeout -k 5 {} true): {:.2} ms [{:.2}–{:.2}] (not subtracted)\n",
+                WORKLOAD_TIMEOUT.as_secs(),
+                w.median,
+                w.min,
+                w.max
+            ));
+        }
         out.push('\n');
         out.push_str(&format!(
             "| Workload | Native Linux | runsc --nvproxy ({}) | rvisor-warden ({}) |\n",
@@ -396,6 +417,12 @@ impl GpuScoreboardReport {
         let driver = json_opt_str(self.driver_version.as_deref());
         let runsc_ver = json_opt_str(self.runsc_version.as_deref());
         let image_src = json_opt_str(self.image_source.as_deref());
+        let guest_env = json_opt_str(self.guest_env.as_deref());
+        let timed_intervals = json_opt_str(self.timed_intervals.as_deref());
+        let runsc_wrapper = match &self.runsc_wrapper_ms {
+            Some(l) => latency_summary_to_json(l),
+            None => "null".to_owned(),
+        };
         let rows: Vec<String> = self
             .rows
             .iter()
@@ -410,7 +437,7 @@ impl GpuScoreboardReport {
             })
             .collect();
         format!(
-            "{{\"scoreboard\":\"gpu\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"image_source\":{image_src},\"iters\":{},\"warmup\":{},\"all_measured_passed\":{},\"rows\":[{}]}}",
+            "{{\"scoreboard\":\"gpu\",\"binary_version\":\"{}\",\"host_os\":\"{}\",\"host_arch\":\"{}\",\"kernel\":\"{}\",\"driver_version\":{driver},\"runsc_version\":{runsc_ver},\"runsc_platform\":\"{}\",\"rvisor_platform\":\"{}\",\"image_source\":{image_src},\"guest_env\":{guest_env},\"timed_intervals\":{timed_intervals},\"runsc_wrapper_ms\":{runsc_wrapper},\"iters\":{},\"warmup\":{},\"all_measured_passed\":{},\"rows\":[{}]}}",
             escape_json(&self.binary_version),
             escape_json(&self.host_os),
             escape_json(&self.host_arch),
@@ -442,6 +469,12 @@ impl GpuScoreboardReport {
         let runsc_platform = obj.req_string("runsc_platform")?;
         let rvisor_platform = obj.req_string("rvisor_platform")?;
         let image_source = obj.opt_string("image_source")?;
+        let guest_env = obj.opt_string("guest_env")?;
+        let timed_intervals = obj.opt_string("timed_intervals")?;
+        let runsc_wrapper_ms = match obj.0.get("runsc_wrapper_ms") {
+            None | Some(JsonVal::Null) => None,
+            Some(v) => Some(latency_summary_from_json(v)?),
+        };
         let iters = obj.req_usize("iters")?;
         let warmup = obj.req_usize("warmup")?;
         let all_measured_passed = obj.req_bool("all_measured_passed")?;
@@ -470,6 +503,9 @@ impl GpuScoreboardReport {
             runsc_platform,
             rvisor_platform,
             image_source,
+            guest_env,
+            timed_intervals,
+            runsc_wrapper_ms,
             iters,
             warmup,
             rows,
@@ -917,6 +953,13 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         runsc_platform: config.runsc_platform.clone(),
         rvisor_platform: config.rvisor_platform.clone(),
         image_source: Some("self-test synthetic".to_owned()),
+        guest_env: Some(
+            "empty (runsc & rvisor-warden); native: host env + CUDA_CACHE_DISABLE=1".to_owned(),
+        ),
+        timed_intervals: Some(
+            "native = spawn..exit; runsc = sudo -n + timeout + runsc run (excl. runsc delete); rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)".to_owned(),
+        ),
+        runsc_wrapper_ms: LatencySummary::from_samples(&[4.1, 4.3, 4.6]),
         iters: config.iters,
         warmup: config.warmup,
         rows,
@@ -925,7 +968,12 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
 
     // 5. Verify table rendering, JSON round-trip, and baseline comparison.
     let table = report.render_table();
-    if !table.contains("nvidia-smi") || !table.contains("iso=ok") {
+    if !table.contains("nvidia-smi")
+        || !table.contains("iso=ok")
+        || !table.contains("runsc wrapper")
+        || !table.contains("timed intervals:")
+        || !table.contains("guest env:")
+    {
         return Err("self-test render_table missing expected content".to_owned());
     }
     let json = report.to_json();
@@ -933,6 +981,9 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         .map_err(|e| format!("self-test JSON round-trip parse failed: {e}"))?;
     if parsed.rows.len() != report.rows.len()
         || parsed.all_measured_passed != report.all_measured_passed
+        || parsed.runsc_wrapper_ms != report.runsc_wrapper_ms
+        || parsed.guest_env != report.guest_env
+        || parsed.timed_intervals != report.timed_intervals
     {
         return Err("self-test JSON round-trip mismatch".to_owned());
     }
@@ -948,22 +999,151 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
 // Live host discovery & execution
 // ---------------------------------------------------------------------------
 
+struct SignalStopGuard {
+    stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    ids: Vec<signal_hook::SigId>,
+}
+
+impl SignalStopGuard {
+    fn install() -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let mut ids = Vec::with_capacity(2);
+        #[cfg(unix)]
+        {
+            for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                let id = signal_hook::flag::register(sig, Arc::clone(&stop))
+                    .map_err(|e| format!("failed to register signal handler for {sig}: {e}"))?;
+                ids.push(id);
+            }
+        }
+        Ok(Self {
+            stop,
+            #[cfg(unix)]
+            ids,
+        })
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.stop
+    }
+}
+
+impl Drop for SignalStopGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create temp dir `{}`: {e}", dir.display()))?;
-        set_dir_mode_0755(&dir)?;
-        Ok(Self(dir))
+        let base = env::temp_dir();
+        for _ in 0..64 {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("{prefix}-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&dir).map_err(|e| {
+                        format!("failed to stat created temp dir `{}`: {e}", dir.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(format!("`{}` is not a real directory", dir.display()));
+                    }
+                    set_dir_mode_0755(&dir)?;
+                    return Ok(Self(dir));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create temp dir `{}`: {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "failed to exclusively create temp dir under `{}` after 64 attempts",
+            base.display()
+        ))
     }
 
     fn path(&self) -> &Path {
         &self.0
     }
+}
+
+fn validate_confined_dir(base_temp: &Path, dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if !base_temp.is_absolute() {
+        return Err(format!(
+            "temp dir `{}` is not absolute",
+            base_temp.display()
+        ));
+    }
+    let canon_base = fs::canonicalize(base_temp).map_err(|e| {
+        format!(
+            "failed to canonicalize temp dir `{}`: {e}",
+            base_temp.display()
+        )
+    })?;
+    if !canon_base.is_absolute() || canon_base == Path::new("/") {
+        return Err(format!(
+            "canonical temp dir `{}` must not be `/`",
+            canon_base.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to stat `{}`: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("`{}` is not a real directory", dir.display()));
+    }
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to canonicalize `{}`: {e}", dir.display()))?;
+    if !canon_dir.starts_with(&canon_base) || canon_dir == canon_base || canon_dir == Path::new("/")
+    {
+        return Err(format!(
+            "`{}` resolves to `{}` outside canonical temp dir `{}`",
+            dir.display(),
+            canon_dir.display(),
+            canon_base.display()
+        ));
+    }
+    Ok((canon_base, canon_dir))
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mountinfo_has_mount_under(mountinfo: &str, path: &Path) -> bool {
+    mountinfo.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .is_some_and(|mp| Path::new(&unescape_mountinfo_field(mp)).starts_with(path))
+    })
 }
 
 fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
@@ -982,15 +1162,24 @@ fn set_dir_mode_0755(dir: &Path) -> Result<(), String> {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(e) = fs::remove_dir_all(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "rvisor-bench gpu cleanup: failed to remove `{}`: {e}",
+                self.0.display()
+            );
+        }
     }
 }
 
-pub fn parse_ldd_output(stdout: &str) -> Result<Vec<PathBuf>, String> {
-    parse_ldd_output_inner(stdout, true)
-}
-
-fn parse_ldd_output_inner(stdout: &str, require_resolved: bool) -> Result<Vec<PathBuf>, String> {
+fn parse_ldd_output(stdout: &str, require_resolved: bool) -> Result<Vec<PathBuf>, String> {
+    fn strip_addr(s: &str) -> &str {
+        match s.rsplit_once(" (0x") {
+            Some((path, rest)) if rest.ends_with(')') => path.trim(),
+            _ => s.trim(),
+        }
+    }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in stdout.lines() {
@@ -1009,14 +1198,12 @@ fn parse_ldd_output_inner(stdout: &str, require_resolved: bool) -> Result<Vec<Pa
                 }
                 continue;
             }
-            rhs.split_whitespace().next()
+            strip_addr(rhs)
         } else {
-            line.split_whitespace().next()
+            strip_addr(line)
         };
-        if let Some(tok) = candidate
-            && tok.starts_with('/')
-        {
-            let p = PathBuf::from(tok);
+        if candidate.starts_with('/') {
+            let p = PathBuf::from(candidate);
             if seen.insert(p.clone()) {
                 out.push(p);
             }
@@ -1025,7 +1212,7 @@ fn parse_ldd_output_inner(stdout: &str, require_resolved: bool) -> Result<Vec<Pa
     Ok(out)
 }
 
-pub fn guest_workload_path(workload: GpuWorkload) -> Option<&'static str> {
+fn guest_workload_path(workload: GpuWorkload) -> Option<&'static str> {
     match workload {
         GpuWorkload::NvidiaSmi => Some("/bench/nvidia-smi"),
         GpuWorkload::CudaPlain => Some("/bench/cuda_plain"),
@@ -1034,7 +1221,7 @@ pub fn guest_workload_path(workload: GpuWorkload) -> Option<&'static str> {
     }
 }
 
-pub fn map_host_argv_to_guest(workload: GpuWorkload, host_argv: &[String]) -> Option<Vec<String>> {
+fn map_host_argv_to_guest(workload: GpuWorkload, host_argv: &[String]) -> Option<Vec<String>> {
     let exe = guest_workload_path(workload)?;
     if host_argv.is_empty() {
         return None;
@@ -1045,20 +1232,53 @@ pub fn map_host_argv_to_guest(workload: GpuWorkload, host_argv: &[String]) -> Op
     Some(out)
 }
 
-pub fn guest_lib_dest_path(host_lib: &Path, guest_lib_dir: &Path) -> PathBuf {
-    let is_std = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"]
-        .iter()
-        .any(|prefix| host_lib.starts_with(prefix));
-    if is_std {
-        host_lib.to_path_buf()
+fn guest_lib_dest_path(host_lib: &Path, guest_lib_dir: &Path) -> Result<PathBuf, String> {
+    let lib_multiarch = guest_lib_dir
+        .strip_prefix("/usr")
+        .ok()
+        .map(|rel| Path::new("/").join(rel));
+    let is_default_dir = host_lib.parent().is_some_and(|parent| {
+        matches!(
+            parent.to_str(),
+            Some("/lib" | "/lib64" | "/usr/lib" | "/usr/lib64")
+        ) || parent == guest_lib_dir
+            || lib_multiarch.as_deref() == Some(parent)
+    });
+    if is_default_dir {
+        Ok(host_lib.to_path_buf())
     } else if let Some(name) = host_lib.file_name() {
-        guest_lib_dir.join(name)
+        Ok(guest_lib_dir.join(name))
     } else {
-        host_lib.to_path_buf()
+        Err(format!(
+            "cannot determine guest destination for library `{}`",
+            host_lib.display()
+        ))
     }
 }
 
-pub fn parse_rvisor_image_id(stdout: &str) -> Option<String> {
+fn record_lib_dest(
+    placed: &mut BTreeMap<PathBuf, PathBuf>,
+    dest: &Path,
+    src: &Path,
+) -> Result<bool, String> {
+    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if let Some(existing) = placed.get(dest) {
+        let existing_canon = fs::canonicalize(existing).unwrap_or_else(|_| existing.clone());
+        if existing_canon == src_canon {
+            return Ok(false);
+        }
+        return Err(format!(
+            "shared library basename collision at `{}`: `{}` vs `{}`",
+            dest.display(),
+            existing.display(),
+            src.display()
+        ));
+    }
+    placed.insert(dest.to_path_buf(), src.to_path_buf());
+    Ok(true)
+}
+
+fn parse_rvisor_image_id(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         if let Some(val) = line.trim().strip_prefix("image_id=") {
             let hex = val.trim();
@@ -1070,7 +1290,7 @@ pub fn parse_rvisor_image_id(stdout: &str) -> Option<String> {
     None
 }
 
-pub fn parse_ldconfig_lib_dir(stdout: &str, soname: &str) -> Option<PathBuf> {
+fn parse_ldconfig_lib_dir(stdout: &str, soname: &str) -> Option<PathBuf> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         let Some((lhs, rhs)) = trimmed.split_once("=>") else {
@@ -1088,60 +1308,20 @@ pub fn parse_ldconfig_lib_dir(stdout: &str, soname: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn privileged_command_args(
-    use_sudo: bool,
-    program: &Path,
-    args: &[String],
-) -> (PathBuf, Vec<String>) {
+fn privileged_cmd(use_sudo: bool, program: impl AsRef<OsStr>) -> Command {
     if use_sudo {
-        let mut full = Vec::with_capacity(args.len() + 2);
-        full.push("-n".to_owned());
-        full.push(program.display().to_string());
-        full.extend_from_slice(args);
-        (PathBuf::from("sudo"), full)
+        let mut cmd = Command::new("sudo");
+        cmd.arg("-n").arg("--").arg(program);
+        cmd
     } else {
-        (program.to_path_buf(), args.to_vec())
+        Command::new(program)
     }
 }
 
-pub fn runsc_run_args(
-    root: &Path,
-    platform: &str,
-    allow_unsupported: bool,
-    bundle: &Path,
-    cid: &str,
-) -> Vec<String> {
-    let mut args = vec![
-        format!("--root={}", root.display()),
-        format!("--platform={platform}"),
-        "--network=none".to_owned(),
-        "--ignore-cgroups".to_owned(),
-        "--nvproxy".to_owned(),
-    ];
-    if allow_unsupported {
-        args.push("--nvproxy-allow-unsupported-driver".to_owned());
-    }
-    args.push("run".to_owned());
-    args.push("--bundle".to_owned());
-    args.push(bundle.display().to_string());
-    args.push(cid.to_owned());
-    args
-}
-
-pub fn runsc_delete_args(root: &Path, cid: &str) -> Vec<String> {
-    vec![
-        format!("--root={}", root.display()),
-        "delete".to_owned(),
-        "-force".to_owned(),
-        cid.to_owned(),
-    ]
-}
-
-fn build_privileged_cmd(use_sudo: bool, program: &Path, args: &[String]) -> Command {
-    let (exe, full_args) = privileged_command_args(use_sudo, program, args);
-    let mut cmd = Command::new(exe);
-    cmd.args(full_args);
-    cmd
+fn runsc_root_arg(root: &Path) -> OsString {
+    let mut arg = OsString::from("--root=");
+    arg.push(root.as_os_str());
+    arg
 }
 
 fn is_effective_root() -> bool {
@@ -1157,7 +1337,7 @@ fn is_effective_root() -> bool {
 
 fn sudo_noninteractive_ok() -> bool {
     Command::new("sudo")
-        .args(["-n", "true"])
+        .args(["-n", "--", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1165,7 +1345,6 @@ fn sudo_noninteractive_ok() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// RAII guard that force-deletes a `runsc` container on drop so panics/timeouts never leak.
 struct RunscContainerGuard {
     runsc_bin: PathBuf,
     runsc_root: PathBuf,
@@ -1190,12 +1369,33 @@ impl RunscContainerGuard {
             return;
         }
         self.active = false;
-        let args = runsc_delete_args(&self.runsc_root, &self.container_id);
-        let _ = build_privileged_cmd(self.use_sudo, &self.runsc_bin, &args)
+        let out = privileged_cmd(self.use_sudo, &self.runsc_bin)
+            .arg(runsc_root_arg(&self.runsc_root))
+            .args(["delete", "-force", &self.container_id])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr);
+                if !msg.to_ascii_lowercase().contains("does not exist") {
+                    eprintln!(
+                        "rvisor-bench gpu cleanup: runsc delete -force {} under `{}` failed ({}): {}",
+                        self.container_id,
+                        self.runsc_root.display(),
+                        o.status,
+                        msg.trim()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "rvisor-bench gpu cleanup: failed to spawn runsc delete -force {} under `{}`: {e}",
+                    self.container_id,
+                    self.runsc_root.display()
+                );
+            }
+        }
     }
 }
 
@@ -1205,52 +1405,79 @@ impl Drop for RunscContainerGuard {
     }
 }
 
-struct RunscRootGuard {
-    root: PathBuf,
-    use_sudo: bool,
-    active: bool,
+fn run_cleanup_cmd(cmd: &mut Command, label: &str, path: &Path) -> bool {
+    match cmd.stdin(Stdio::null()).output() {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            eprintln!(
+                "rvisor-bench gpu cleanup: {label} `{}` failed ({}): {}",
+                path.display(),
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!(
+                "rvisor-bench gpu cleanup: failed to spawn {label} `{}`: {e}",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
-impl RunscRootGuard {
-    fn new(root: PathBuf, use_sudo: bool) -> Self {
-        Self {
-            root,
-            use_sudo,
-            active: true,
-        }
-    }
-
-    fn cleanup(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if !self.root.starts_with(env::temp_dir()) {
-            return;
-        }
-        let null_netns = self.root.join("null-netns");
-        let umount_args = vec![null_netns.display().to_string()];
-        let _ = build_privileged_cmd(self.use_sudo, Path::new("umount"), &umount_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let rm_args = vec![
-            "-rf".to_owned(),
-            "--".to_owned(),
-            self.root.display().to_string(),
-        ];
-        let _ = build_privileged_cmd(self.use_sudo, Path::new("rm"), &rm_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+struct RunscRootGuard {
+    canon_base: PathBuf,
+    root: PathBuf,
+    use_sudo: bool,
 }
 
 impl Drop for RunscRootGuard {
     fn drop(&mut self) {
-        self.cleanup();
+        if let Err(e) = validate_confined_dir(&self.canon_base, &self.root) {
+            eprintln!(
+                "rvisor-bench gpu cleanup: refusing to clean `{}`: {e}",
+                self.root.display()
+            );
+            return;
+        }
+        let null_netns = self.root.join("null-netns");
+        let mut umount = privileged_cmd(self.use_sudo, "umount");
+        umount.arg("--").arg(&null_netns);
+        match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(mi) => {
+                if mountinfo_has_mount_under(&mi, &null_netns) {
+                    run_cleanup_cmd(&mut umount, "umount", &null_netns);
+                }
+                match fs::read_to_string("/proc/self/mountinfo") {
+                    Ok(mi2) if !mountinfo_has_mount_under(&mi2, &self.root) => {}
+                    Ok(_) => {
+                        eprintln!(
+                            "rvisor-bench gpu cleanup: mount still active under `{}`; skipping rm",
+                            self.root.display()
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "rvisor-bench gpu cleanup: cannot verify mounts under `{}` ({e}); skipping rm",
+                            self.root.display()
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(_) if null_netns.symlink_metadata().is_ok() => {
+                if !run_cleanup_cmd(&mut umount, "umount", &null_netns) {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+        let mut rm = privileged_cmd(self.use_sudo, "rm");
+        rm.args(["-rf", "--one-file-system", "--"]).arg(&self.root);
+        run_cleanup_cmd(&mut rm, "rm", &self.root);
     }
 }
 
@@ -1431,50 +1658,6 @@ struct AssembledGuestImage {
     driver_entries: usize,
 }
 
-fn find_libcudart(guest_lib_dir: &Path) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(cuda_home) = env::var_os("CUDA_HOME") {
-        let base = PathBuf::from(cuda_home);
-        dirs.push(base.join("lib"));
-        dirs.push(base.join("lib64"));
-    }
-    if let Some(nvcc) = find_nvcc()
-        && let Some(base) = nvcc.parent().and_then(Path::parent)
-    {
-        dirs.push(base.join("lib"));
-        dirs.push(base.join("lib64"));
-    }
-    if let Some(ld) = env::var_os("LD_LIBRARY_PATH") {
-        dirs.extend(env::split_paths(&ld));
-    }
-    dirs.push(guest_lib_dir.to_path_buf());
-    dirs.push(PathBuf::from("/usr/lib64"));
-
-    for dir in dirs {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut candidates: Vec<PathBuf> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name();
-                let s = name.to_str()?;
-                let suffix = s.strip_prefix("libcudart.so.")?;
-                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-                    Some(e.path())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        candidates.sort();
-        if let Some(found) = candidates.pop() {
-            return Some(found);
-        }
-    }
-    None
-}
-
 fn discover_extra_nvidia_lib_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1507,6 +1690,14 @@ fn discover_extra_nvidia_lib_dirs() -> Vec<PathBuf> {
     out
 }
 
+fn parse_ldd_for_lib(
+    path: &Path,
+    stdout: &str,
+    require_resolved: bool,
+) -> Result<Vec<PathBuf>, String> {
+    parse_ldd_output(stdout, require_resolved).map_err(|e| format!("`{}`: {e}", path.display()))
+}
+
 fn run_ldd(path: &Path, require_resolved: bool) -> Result<Vec<PathBuf>, String> {
     let output = Command::new("ldd")
         .arg(path)
@@ -1530,7 +1721,7 @@ fn run_ldd(path: &Path, require_resolved: bool) -> Result<Vec<PathBuf>, String> 
             stderr.trim()
         ));
     }
-    parse_ldd_output_inner(&stdout, require_resolved)
+    parse_ldd_for_lib(path, &stdout, require_resolved)
 }
 
 fn copy_deref_to_rootfs(
@@ -1601,6 +1792,7 @@ fn assemble_guest_image(
     driver: &str,
     workloads: &[GpuWorkload],
     host_argvs: &BTreeMap<GpuWorkload, Result<Vec<String>, String>>,
+    stop: &AtomicBool,
 ) -> Result<AssembledGuestImage, String> {
     let image_bin = resolve_sibling_bin(None, "rvisor-image")
         .ok_or_else(|| "rvisor-image binary not found beside rvisor-bench".to_owned())?;
@@ -1614,13 +1806,11 @@ fn assemble_guest_image(
         .map_err(|e| format!("failed to create `{}`: {e}", rootfs.display()))?;
     fs::create_dir_all(&blob_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", blob_dir.display()))?;
-    set_dir_mode_0755(&rootfs)?;
     set_dir_mode_0755(&blob_dir)?;
 
     for sub in ["bench", "tmp", "proc", "dev", "sys", "etc"] {
         let p = rootfs.join(sub);
         fs::create_dir_all(&p).map_err(|e| format!("failed to create `{}`: {e}", p.display()))?;
-        set_dir_mode_0755(&p)?;
     }
 
     let mut ldd_inputs: Vec<(PathBuf, bool)> = Vec::new();
@@ -1650,26 +1840,23 @@ fn assemble_guest_image(
     manifest
         .materialize(&rootfs, MaterializeMode::HardlinkOrCopy)
         .map_err(|e| format!("failed to materialize NVIDIA userspace layer: {e}"))?;
+
+    let mut placed_libs: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for entry in &manifest.entries {
-        let strict =
-            entry.name.starts_with("libcuda.so.") || entry.name.starts_with("libnvidia-ml.so.");
-        ldd_inputs.push((entry.host_path.clone(), strict));
+        record_lib_dest(&mut placed_libs, &entry.guest_path, &entry.host_path)?;
+        for link in &entry.symlinks {
+            record_lib_dest(&mut placed_libs, &link.guest_path, &entry.host_path)?;
+        }
+        ldd_inputs.push((entry.host_path.clone(), entry.required));
     }
 
-    let needs_cuda = workloads
-        .iter()
-        .any(|w| matches!(w, GpuWorkload::CudaPlain | GpuWorkload::CudaUvm));
-    if needs_cuda && let Some(cudart) = find_libcudart(&guest_lib_dir) {
-        let dest = guest_lib_dest_path(&cudart, &guest_lib_dir);
-        copy_deref_to_rootfs(&cudart, &rootfs, &dest, false)?;
-        ldd_inputs.push((cudart, true));
-    }
-
-    let mut copied_libs = BTreeSet::new();
     for (input, require_resolved) in &ldd_inputs {
+        if stop.load(Ordering::Acquire) {
+            return Err("interrupted by signal".to_owned());
+        }
         for lib in run_ldd(input, *require_resolved)? {
-            let dest = guest_lib_dest_path(&lib, &guest_lib_dir);
-            if copied_libs.insert(dest.clone()) {
+            let dest = guest_lib_dest_path(&lib, &guest_lib_dir)?;
+            if record_lib_dest(&mut placed_libs, &dest, &lib)? {
                 copy_deref_to_rootfs(&lib, &rootfs, &dest, false)?;
             }
         }
@@ -1684,8 +1871,9 @@ fn assemble_guest_image(
         .args(["--format", "dir", "--blob-dir"])
         .arg(&blob_dir)
         .args(["--", first_guest_exe]);
-    let (stdout, stderr, _) = run_cmd_capture_both(import_cmd, Duration::from_secs(180))
-        .map_err(|e| format!("rvisor-image import failed: {e}"))?;
+    let (stdout, stderr, _) =
+        run_cmd_capture_both(import_cmd, Duration::from_secs(180), stop, false, || {})
+            .map_err(|e| format!("rvisor-image import failed: {e}"))?;
     let image_id = parse_rvisor_image_id(&stdout).ok_or_else(|| {
         format!(
             "rvisor-image import did not print image_id (stdout={:?}, stderr={:?})",
@@ -1740,12 +1928,18 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
             runsc_platform: config.runsc_platform.clone(),
             rvisor_platform: config.rvisor_platform.clone(),
             image_source: None,
+            guest_env: None,
+            timed_intervals: None,
+            runsc_wrapper_ms: None,
             iters: config.iters,
             warmup: config.warmup,
             rows,
             all_measured_passed: true,
         });
     }
+
+    let sig_guard = SignalStopGuard::install()?;
+    let stop = sig_guard.flag();
 
     let driver = driver_version.clone().expect("checked is_some above");
     let gpu0 = discover_host_gpu0()?;
@@ -1760,6 +1954,9 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
     let mut built_probes: BTreeMap<&'static str, Result<PathBuf, String>> = BTreeMap::new();
     let probe_src_dir = resolve_probe_src_dir();
     for w in &workloads {
+        if stop.load(Ordering::Acquire) {
+            return Err("interrupted by signal".to_owned());
+        }
         match w {
             GpuWorkload::CudaPlain | GpuWorkload::CudaUvm => {
                 let name = w.as_str();
@@ -1770,9 +1967,10 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
                 } else if let Some(nvcc) = find_nvcc() {
                     let mut cmd = Command::new(nvcc);
                     cmd.args(["-O2", "-o"]).arg(&out).arg(&src);
-                    match run_cmd_capture_both(cmd, Duration::from_secs(180)) {
+                    match run_cmd_capture_both(cmd, Duration::from_secs(180), stop, false, || {}) {
                         Ok(_) if out.is_file() => Ok(out),
                         Ok(_) => Err(format!("nvcc did not produce {}", out.display())),
+                        Err(e) if stop.load(Ordering::Acquire) => return Err(e),
                         Err(e) => Err(format!("nvcc {name}.cu failed: {e}")),
                     }
                 } else {
@@ -1789,14 +1987,17 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
         host_argvs.insert(w, workload_argv(w, config, &built_probes));
     }
 
+    if stop.load(Ordering::Acquire) {
+        return Err("interrupted by signal".to_owned());
+    }
+
     let assembled: Option<Result<AssembledGuestImage, String>> =
         if config.image.is_none() && config.rootfs.is_none() {
-            Some(assemble_guest_image(
-                tmp.path(),
-                &driver,
-                &workloads,
-                &host_argvs,
-            ))
+            let res = assemble_guest_image(tmp.path(), &driver, &workloads, &host_argvs, stop);
+            if stop.load(Ordering::Acquire) {
+                return Err("interrupted by signal".to_owned());
+            }
+            Some(res)
         } else {
             None
         };
@@ -1805,31 +2006,46 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
     let runsc_ctx: Result<RunscContext, String> = if config.skip_runsc {
         Err("skipped via --skip-runsc".to_owned())
     } else if let Some(bin) = runsc_bin {
-        let priv_mode = if is_effective_root() {
-            Ok(false)
-        } else if sudo_noninteractive_ok() {
-            Ok(true)
-        } else {
-            Err("runsc requires root or passwordless sudo (sudo -n true failed)".to_owned())
-        };
-        priv_mode.and_then(|use_sudo| {
-            let bin = fs::canonicalize(&bin).unwrap_or(bin);
-            let root = tmp.path().join("runsc-root");
-            fs::create_dir_all(&root).map_err(|e| format!("failed to create runsc root: {e}"))?;
-            set_dir_mode_0755(&root)?;
-            let allow_unsupported = !runsc_supports_driver(&bin, &driver);
-            let devices = discover_nvidia_oci_devices(gpu0.minor);
-            let root_guard = RunscRootGuard::new(root.clone(), use_sudo);
-            Ok(RunscContext {
-                bin,
-                root,
-                platform: config.runsc_platform.clone(),
-                allow_unsupported,
-                use_sudo,
-                devices,
-                _root_guard: root_guard,
+        validate_confined_dir(&env::temp_dir(), tmp.path())
+            .map_err(|e| format!("unsafe temp dir for privileged runsc cleanup: {e}"))
+            .and_then(|(canon_base, canon_tmp)| {
+                let (use_sudo, timeout_bin) = if is_effective_root() {
+                    (false, None)
+                } else if !sudo_noninteractive_ok() {
+                    return Err(
+                        "runsc requires root or passwordless sudo (sudo -n true failed)".to_owned(),
+                    );
+                } else if let Some(tb) = find_in_path("timeout") {
+                    (true, Some(tb))
+                } else {
+                    return Err("runsc with sudo requires `timeout` in PATH".to_owned());
+                };
+                let bin = fs::canonicalize(&bin).unwrap_or(bin);
+                let root = canon_tmp.join("runsc-root");
+                fs::create_dir(&root).map_err(|e| {
+                    format!("failed to create runsc root `{}`: {e}", root.display())
+                })?;
+                set_dir_mode_0755(&root)?;
+                let (_, canon_root) = validate_confined_dir(&canon_base, &root)
+                    .map_err(|e| format!("unsafe runsc root: {e}"))?;
+                let allow_unsupported = !runsc_supports_driver(&bin, &driver);
+                let devices = discover_nvidia_oci_devices(gpu0.minor);
+                let root_guard = RunscRootGuard {
+                    canon_base,
+                    root: canon_root.clone(),
+                    use_sudo,
+                };
+                Ok(RunscContext {
+                    bin,
+                    root: canon_root,
+                    platform: config.runsc_platform.clone(),
+                    allow_unsupported,
+                    use_sudo,
+                    timeout_bin,
+                    devices,
+                    _root_guard: root_guard,
+                })
             })
-        })
     } else {
         Err("runsc not found in PATH".to_owned())
     };
@@ -1854,8 +2070,37 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
             .map(|r| format!("explicit --rootfs {}", r.display()))
     };
 
+    let guest_env = if assembled.is_some() {
+        Some(
+            "empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1"
+                .to_owned(),
+        )
+    } else if config.rootfs.is_some() {
+        Some(format!(
+            "PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1 (runsc & rvisor-warden); native: host env + CUDA_CACHE_DISABLE=1"
+        ))
+    } else {
+        Some(format!(
+            "rvisor-warden: from explicit --image config; runsc: PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1; native: host env + CUDA_CACHE_DISABLE=1"
+        ))
+    };
+
+    let runsc_interval = if runsc_ctx.as_ref().is_ok_and(|c| c.use_sudo) {
+        "sudo -n + timeout + runsc run (excl. runsc delete)"
+    } else {
+        "runsc run (excl. runsc delete)"
+    };
+    let timed_intervals = Some(format!(
+        "native = spawn..exit; runsc = {runsc_interval}; rvisor-warden = broker spawn + socket ready + warden start..exit (excl. broker teardown)"
+    ));
+
+    let mut wrapper_samples: Vec<f64> = Vec::new();
+    let mut wrapper_measured = false;
     let mut rows = Vec::with_capacity(workloads.len());
     for &workload in &workloads {
+        if stop.load(Ordering::Acquire) {
+            return Err("interrupted by signal".to_owned());
+        }
         let host_argv = host_argvs
             .get(&workload)
             .cloned()
@@ -1869,10 +2114,14 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
             assembled_ok,
             &runsc_ctx,
             &rvisor_ctx,
-        );
+            stop,
+            &mut wrapper_samples,
+            &mut wrapper_measured,
+        )?;
         rows.push(row);
     }
 
+    let runsc_wrapper_ms = LatencySummary::from_samples(&wrapper_samples);
     let all_measured_passed = GpuScoreboardReport::compute_all_measured_passed(&rows);
     Ok(GpuScoreboardReport {
         binary_version: rvisor_protocol::BINARY_VERSION_TAG.to_owned(),
@@ -1884,6 +2133,9 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
         runsc_platform: config.runsc_platform.clone(),
         rvisor_platform: config.rvisor_platform.clone(),
         image_source,
+        guest_env,
+        timed_intervals,
+        runsc_wrapper_ms,
         iters: config.iters,
         warmup: config.warmup,
         rows,
@@ -1936,8 +2188,18 @@ struct RunscContext {
     platform: String,
     allow_unsupported: bool,
     use_sudo: bool,
+    timeout_bin: Option<PathBuf>,
     devices: Vec<OciCharDevice>,
     _root_guard: RunscRootGuard,
+}
+
+enum RvisorRoot {
+    Image {
+        id: String,
+        blob_dir: PathBuf,
+        assembled: bool,
+    },
+    Rootfs(PathBuf),
 }
 
 struct RvisorContext {
@@ -1946,9 +2208,19 @@ struct RvisorContext {
     driver: String,
     gpu_spec: String,
     platform: String,
-    image: Option<(String, PathBuf)>,
-    rootfs: Option<PathBuf>,
-    uses_assembled_image: bool,
+    root: RvisorRoot,
+}
+
+impl RvisorContext {
+    fn uses_assembled_image(&self) -> bool {
+        matches!(
+            self.root,
+            RvisorRoot::Image {
+                assembled: true,
+                ..
+            }
+        )
+    }
 }
 
 fn resolve_rvisor_context(
@@ -1962,23 +2234,25 @@ fn resolve_rvisor_context(
     let broker_bin = resolve_sibling_bin(config.broker_bin.as_deref(), "rvisor-warden-gpuio")
         .ok_or_else(|| "rvisor-warden-gpuio binary not found (pass --broker-bin)".to_owned())?;
 
-    let (image, rootfs, uses_assembled_image) =
-        if let (Some(id), Some(blob_dir)) = (&config.image, &config.blob_dir) {
-            (Some((id.clone(), blob_dir.clone())), None, false)
-        } else if let Some(ref r) = config.rootfs {
-            (None, Some(r.clone()), false)
-        } else if let Some(res) = assembled {
-            let img = res
-                .as_ref()
-                .map_err(|e| format!("guest image assembly failed: {e}"))?;
-            (
-                Some((img.image_id.clone(), img.blob_dir.clone())),
-                None,
-                true,
-            )
-        } else {
-            return Err("no --image/--blob-dir or --rootfs supplied for rvisor-warden".to_owned());
-        };
+    let root = if let (Some(id), Some(blob_dir)) = (&config.image, &config.blob_dir) {
+        RvisorRoot::Image {
+            id: id.clone(),
+            blob_dir: blob_dir.clone(),
+            assembled: false,
+        }
+    } else if let Some(ref r) = config.rootfs {
+        RvisorRoot::Rootfs(r.clone())
+    } else {
+        let img = assembled
+            .expect("assembled image is prepared when --image and --rootfs are unset")
+            .as_ref()
+            .map_err(|e| format!("guest image assembly failed: {e}"))?;
+        RvisorRoot::Image {
+            id: img.image_id.clone(),
+            blob_dir: img.blob_dir.clone(),
+            assembled: true,
+        }
+    };
 
     let mut spec = format!(
         "minor={},id={:#x},uuid={},pci={}",
@@ -2004,9 +2278,7 @@ fn resolve_rvisor_context(
         driver: driver.to_owned(),
         gpu_spec: spec,
         platform: config.rvisor_platform.clone(),
-        image,
-        rootfs,
-        uses_assembled_image,
+        root,
     })
 }
 
@@ -2094,24 +2366,16 @@ impl ColumnAccum {
 }
 
 fn resolve_torch_work_script() -> Result<PathBuf, String> {
-    const REL: &str = "crates/rvisor-warden-gpu/tools/native_gpu_probe/torch_work.py";
-    let candidates = [
-        PathBuf::from(REL),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(REL),
-    ];
-    for cand in candidates {
-        if cand.is_file() {
-            return fs::canonicalize(&cand).map_err(|e| {
-                format!(
-                    "failed to canonicalize torch script `{}`: {e}",
-                    cand.display()
-                )
-            });
-        }
+    let cand = resolve_probe_src_dir().join("torch_work.py");
+    if cand.is_file() {
+        return fs::canonicalize(&cand).map_err(|e| {
+            format!(
+                "failed to canonicalize torch script `{}`: {e}",
+                cand.display()
+            )
+        });
     }
-    Err(format!("torch script not found at {REL}"))
+    Err(format!("torch script not found at {}", cand.display()))
 }
 
 fn workload_argv(
@@ -2194,35 +2458,41 @@ fn run_workload_row(
     assembled: Option<&AssembledGuestImage>,
     runsc_ctx: &Result<RunscContext, String>,
     rvisor_ctx: &Result<RvisorContext, String>,
-) -> WorkloadRow {
+    stop: &AtomicBool,
+    wrapper_samples: &mut Vec<f64>,
+    wrapper_measured: &mut bool,
+) -> Result<WorkloadRow, String> {
     let argv = match host_argv_res {
         Ok(a) => a,
         Err(reason) => {
-            return WorkloadRow {
+            return Ok(WorkloadRow {
                 workload,
                 native: ColumnStatus::empty(reason.clone()),
                 runsc: ColumnStatus::empty(reason.clone()),
                 rvisor: ColumnStatus::empty(reason),
-            };
+            });
         }
     };
 
     let guest_argv = map_host_argv_to_guest(workload, &argv);
-    let (runsc_rootfs, runsc_argv): (&Path, &[String]) = match (assembled, guest_argv.as_deref()) {
-        (Some(img), Some(gargv)) => (img.rootfs.as_path(), gargv),
-        _ => (Path::new("/"), argv.as_slice()),
-    };
+    let (runsc_rootfs, runsc_argv, runsc_env): (&Path, &[String], &[(&str, &str)]) =
+        match (assembled, guest_argv.as_deref()) {
+            (Some(img), Some(gargv)) => (img.rootfs.as_path(), gargv, &[]),
+            _ => (Path::new("/"), argv.as_slice(), STANDARD_GUEST_ENV),
+        };
     let rvisor_skip_reason: Option<String> = match rvisor_ctx {
-        Ok(vctx) if vctx.uses_assembled_image && guest_argv.is_none() => Some(format!(
+        Ok(vctx) if vctx.uses_assembled_image() && guest_argv.is_none() => Some(format!(
             "{} requires --image/--blob-dir or --rootfs",
             workload.as_str()
         )),
         _ => None,
     };
     let rvisor_argv: &[String] = match (rvisor_ctx, guest_argv.as_deref()) {
-        (Ok(vctx), Some(gargv)) if vctx.uses_assembled_image => gargv,
+        (Ok(vctx), Some(gargv)) if vctx.uses_assembled_image() => gargv,
         _ => argv.as_slice(),
     };
+
+    let measure_wrapper_here = !*wrapper_measured && runsc_ctx.as_ref().is_ok_and(|c| c.use_sudo);
 
     let mut native_acc = ColumnAccum::default();
     let mut runsc_acc = ColumnAccum::default();
@@ -2230,12 +2500,17 @@ fn run_workload_row(
 
     let total_rounds = config.warmup + config.iters;
     for round in 0..total_rounds {
+        if stop.load(Ordering::Acquire) {
+            return Err("interrupted by signal".to_owned());
+        }
         let measured = round >= config.warmup;
 
-        // 1. Native Linux
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).env("CUDA_CACHE_DISABLE", "1");
-        let res = run_cmd_capture_both(cmd, WORKLOAD_TIMEOUT);
+        let res = run_cmd_capture_both(cmd, WORKLOAD_TIMEOUT, stop, false, || {});
+        if stop.load(Ordering::Acquire) {
+            return Err("interrupted by signal".to_owned());
+        }
         if measured {
             match res {
                 Ok((out, err, dur)) => {
@@ -2248,16 +2523,20 @@ fn run_workload_row(
             }
         }
 
-        // 2. runsc --nvproxy
         if let Ok(rctx) = runsc_ctx {
             let res = run_one_runsc(
                 rctx,
                 runsc_rootfs,
                 runsc_argv,
+                runsc_env,
                 tmp_dir,
                 workload.as_str(),
                 round,
+                stop,
             );
+            if stop.load(Ordering::Acquire) {
+                return Err("interrupted by signal".to_owned());
+            }
             if measured {
                 match res {
                     Ok((out, err, dur)) => {
@@ -2270,13 +2549,33 @@ fn run_workload_row(
                     Err(e) => runsc_acc.record(None, None, Err(e), None),
                 }
             }
+
+            if measure_wrapper_here {
+                let wres = run_one_runsc_wrapper(rctx, stop);
+                if stop.load(Ordering::Acquire) {
+                    return Err("interrupted by signal".to_owned());
+                }
+                if measured && let Ok(dur) = wres {
+                    wrapper_samples.push(dur.as_secs_f64() * 1000.0);
+                }
+            }
         }
 
-        // 3. rvisor-warden
         if rvisor_skip_reason.is_none()
             && let Ok(vctx) = rvisor_ctx
         {
-            let res = run_one_rvisor(vctx, config, rvisor_argv, tmp_dir, workload.as_str(), round);
+            let res = run_one_rvisor(
+                vctx,
+                config,
+                rvisor_argv,
+                tmp_dir,
+                workload.as_str(),
+                round,
+                stop,
+            );
+            if stop.load(Ordering::Acquire) {
+                return Err("interrupted by signal".to_owned());
+            }
             if measured {
                 let forbidden_host = (config.guest_uuid.is_some()
                     && !gpu0.host_uuid.trim().is_empty())
@@ -2305,7 +2604,11 @@ fn run_workload_row(
         }
     }
 
-    WorkloadRow {
+    if measure_wrapper_here {
+        *wrapper_measured = true;
+    }
+
+    Ok(WorkloadRow {
         workload,
         native: native_acc.finish(),
         runsc: match runsc_ctx {
@@ -2320,53 +2623,68 @@ fn run_workload_row(
                 Err(reason) => ColumnStatus::empty(reason.clone()),
             }
         },
-    }
+    })
 }
 
+fn run_one_runsc_wrapper(ctx: &RunscContext, stop: &AtomicBool) -> Result<Duration, String> {
+    let timeout_bin = ctx
+        .timeout_bin
+        .as_ref()
+        .ok_or_else(|| "timeout binary missing".to_owned())?;
+    let mut cmd = privileged_cmd(true, timeout_bin);
+    cmd.args(["-k", "5", &WORKLOAD_TIMEOUT.as_secs().to_string(), "true"]);
+    let (_, _, dur) = run_cmd_capture_both(
+        cmd,
+        WORKLOAD_TIMEOUT + Duration::from_secs(10),
+        stop,
+        true,
+        || {},
+    )?;
+    Ok(dur)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_one_runsc(
     ctx: &RunscContext,
     rootfs: &Path,
     argv: &[String],
+    env: &[(&str, &str)],
     tmp_dir: &Path,
     workload_tag: &str,
     round: usize,
+    stop: &AtomicBool,
 ) -> Result<(String, String, Duration), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let bundle = tmp_dir.join(format!("bundle-{workload_tag}-{round}-{seq}"));
-    write_gpu_oci_bundle(&bundle, rootfs, argv, &ctx.devices)?;
+    write_gpu_oci_bundle(&bundle, rootfs, argv, env, &ctx.devices)?;
     let cid = format!("rvisor-gpu-{}-{seq}", std::process::id());
     let mut guard =
         RunscContainerGuard::new(ctx.bin.clone(), ctx.root.clone(), cid.clone(), ctx.use_sudo);
 
-    let run_args = runsc_run_args(
-        &ctx.root,
-        &ctx.platform,
-        ctx.allow_unsupported,
-        &bundle,
-        &cid,
-    );
-    let (cmd, outer_timeout) = if ctx.use_sudo
-        && let Some(timeout_bin) = find_in_path("timeout")
-    {
-        let mut wrapped = Vec::with_capacity(run_args.len() + 4);
-        wrapped.push("-k".to_owned());
-        wrapped.push("5".to_owned());
-        wrapped.push(WORKLOAD_TIMEOUT.as_secs().to_string());
-        wrapped.push(ctx.bin.display().to_string());
-        wrapped.extend(run_args);
-        (
-            build_privileged_cmd(true, &timeout_bin, &wrapped),
-            WORKLOAD_TIMEOUT + Duration::from_secs(10),
-        )
+    let (mut cmd, outer_timeout) = if ctx.use_sudo {
+        let timeout_bin = ctx
+            .timeout_bin
+            .as_ref()
+            .ok_or_else(|| "runsc with sudo requires `timeout` in PATH".to_owned())?;
+        let mut c = privileged_cmd(true, timeout_bin);
+        c.args(["-k", "5", &WORKLOAD_TIMEOUT.as_secs().to_string()])
+            .arg(&ctx.bin);
+        (c, WORKLOAD_TIMEOUT + Duration::from_secs(10))
     } else {
-        (
-            build_privileged_cmd(ctx.use_sudo, &ctx.bin, &run_args),
-            WORKLOAD_TIMEOUT,
-        )
+        (privileged_cmd(false, &ctx.bin), WORKLOAD_TIMEOUT)
     };
+    cmd.arg(runsc_root_arg(&ctx.root))
+        .arg(format!("--platform={}", ctx.platform))
+        .args(["--network=none", "--ignore-cgroups", "--nvproxy"]);
+    if ctx.allow_unsupported {
+        cmd.arg("--nvproxy-allow-unsupported-driver");
+    }
+    cmd.args(["run", "--bundle"]).arg(&bundle).arg(&cid);
 
-    let res = run_cmd_capture_both(cmd, outer_timeout);
+    let res = run_cmd_capture_both(cmd, outer_timeout, stop, ctx.use_sudo, || {
+        guard.cleanup();
+    });
     guard.cleanup();
     res
 }
@@ -2375,11 +2693,16 @@ fn write_gpu_oci_bundle(
     bundle: &Path,
     rootfs: &Path,
     argv: &[String],
+    env: &[(&str, &str)],
     devices: &[OciCharDevice],
 ) -> Result<(), String> {
     let args_json: Vec<String> = argv
         .iter()
         .map(|a| format!("\"{}\"", escape_json(a)))
+        .collect();
+    let env_json: Vec<String> = env
+        .iter()
+        .map(|(k, v)| format!("\"{}={}\"", escape_json(k), escape_json(v)))
         .collect();
     let devices_json: Vec<String> = devices
         .iter()
@@ -2398,9 +2721,10 @@ fn write_gpu_oci_bundle(
         "{\"destination\":\"/tmp\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"},"
     };
     let config = format!(
-        "{{\"ociVersion\":\"1.0.0\",\"process\":{{\"user\":{{\"uid\":0,\"gid\":0}},\"args\":[{}],\"env\":[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"CUDA_CACHE_DISABLE=1\"],\"cwd\":\"/\"}},\"root\":{{\"path\":\"{}\",\"readonly\":true}},\"hostname\":\"gpu-scoreboard\",\"mounts\":[{{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"}},{{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"}},{tmp_mount}{{\"destination\":\"/sys\",\"type\":\"sysfs\",\"source\":\"sysfs\",\"options\":[\"nosuid\",\"noexec\",\"nodev\",\"ro\"]}}],\"linux\":{{\"namespaces\":[{{\"type\":\"pid\"}},{{\"type\":\"ipc\"}},{{\"type\":\"uts\"}},{{\"type\":\"mount\"}}],\"devices\":[{}]}}}}
+        "{{\"ociVersion\":\"1.0.0\",\"process\":{{\"user\":{{\"uid\":0,\"gid\":0}},\"args\":[{}],\"env\":[{}],\"cwd\":\"/\"}},\"root\":{{\"path\":\"{}\",\"readonly\":true}},\"hostname\":\"gpu-scoreboard\",\"mounts\":[{{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"}},{{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\"}},{tmp_mount}{{\"destination\":\"/sys\",\"type\":\"sysfs\",\"source\":\"sysfs\",\"options\":[\"nosuid\",\"noexec\",\"nodev\",\"ro\"]}}],\"linux\":{{\"namespaces\":[{{\"type\":\"pid\"}},{{\"type\":\"ipc\"}},{{\"type\":\"uts\"}},{{\"type\":\"mount\"}}],\"devices\":[{}]}}}}
 ",
         args_json.join(","),
+        env_json.join(","),
         escape_json(&rootfs.display().to_string()),
         devices_json.join(",")
     );
@@ -2417,6 +2741,7 @@ fn run_one_rvisor(
     tmp_dir: &Path,
     workload_tag: &str,
     round: usize,
+    stop: &AtomicBool,
 ) -> Result<(String, String, Duration), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2429,13 +2754,19 @@ fn run_one_rvisor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    let start = Instant::now();
     let broker_child = broker_cmd
         .spawn()
         .map_err(|e| format!("spawn rvisor-warden-gpuio failed: {e}"))?;
     let mut broker_guard = ChildGuard::new(broker_child);
 
-    let deadline = Instant::now() + BROKER_READY_TIMEOUT;
+    let deadline = start + BROKER_READY_TIMEOUT;
     while !sock.exists() {
+        if stop.load(Ordering::Acquire) {
+            broker_guard.kill_and_wait();
+            return Err("interrupted by signal".to_owned());
+        }
         if let Ok(Some(status)) = broker_guard.inner_mut().try_wait() {
             broker_guard.mark_reaped();
             return Err(format!(
@@ -2449,7 +2780,7 @@ fn run_one_rvisor(
                 sock.display()
             ));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(1));
     }
 
     let mut warden = Command::new(&ctx.warden_bin);
@@ -2464,37 +2795,51 @@ fn run_one_rvisor(
     if let Some(ref layer) = config.driver_layer {
         warden.arg("--nvidia-driver-layer").arg(layer);
     }
-    if let Some((ref image, ref blob_dir)) = ctx.image {
-        warden
-            .arg("--image")
-            .arg(image)
-            .arg("--blob-dir")
-            .arg(blob_dir)
-            .arg("--")
-            .args(argv);
-    } else if let Some(ref rootfs) = ctx.rootfs {
-        warden
-            .arg("--rootfs")
-            .arg(rootfs)
-            .arg("--run")
-            .arg(&argv[0])
-            .arg("--")
-            .args(&argv[1..]);
-    } else {
-        broker_guard.kill_and_wait();
-        return Err("no --image/--blob-dir or --rootfs configured".to_owned());
+    match &ctx.root {
+        RvisorRoot::Image { id, blob_dir, .. } => {
+            warden
+                .arg("--image")
+                .arg(id)
+                .arg("--blob-dir")
+                .arg(blob_dir)
+                .arg("--")
+                .args(argv);
+        }
+        RvisorRoot::Rootfs(rootfs) => {
+            warden.env_clear();
+            for &(k, v) in STANDARD_GUEST_ENV {
+                warden.env(k, v);
+            }
+            warden
+                .arg("--rootfs")
+                .arg(rootfs)
+                .arg("--run")
+                .arg(&argv[0])
+                .arg("--")
+                .args(&argv[1..]);
+        }
     }
 
-    let res = run_cmd_capture_both(warden, WORKLOAD_TIMEOUT);
+    let res = run_cmd_capture_both(warden, WORKLOAD_TIMEOUT, stop, false, || {});
+    let total_elapsed = start.elapsed();
     broker_guard.kill_and_wait();
-    res
+    res.map(|(out, err, _)| (out, err, total_elapsed))
 }
 
-fn run_cmd_capture_both(
+fn run_cmd_capture_both<F>(
     mut cmd: Command,
     timeout: Duration,
-) -> Result<(String, String, Duration), String> {
+    stop: &AtomicBool,
+    use_sudo: bool,
+    mut on_abort: F,
+) -> Result<(String, String, Duration), String>
+where
+    F: FnMut(),
+{
     use std::io::Read;
+    if stop.load(Ordering::Acquire) {
+        return Err("interrupted by signal".to_owned());
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2526,14 +2871,54 @@ fn run_cmd_capture_both(
                 break status;
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    guard.kill_and_wait();
-                    return Err(format!("timed out after {timeout:?}"));
+                let interrupted = stop.load(Ordering::Acquire);
+                let timed_out = Instant::now() >= deadline;
+                if interrupted || timed_out {
+                    on_abort();
+                    let reaped = if !use_sudo {
+                        guard.kill_and_wait();
+                        true
+                    } else {
+                        let _ = guard.inner_mut().kill();
+                        let reap_deadline = Instant::now() + ABORT_REAP_GRACE;
+                        loop {
+                            match guard.inner_mut().try_wait() {
+                                Ok(Some(_)) => {
+                                    guard.mark_reaped();
+                                    break true;
+                                }
+                                Ok(None) if Instant::now() < reap_deadline => {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                _ => {
+                                    guard.mark_reaped();
+                                    eprintln!(
+                                        "rvisor-bench gpu: privileged child did not exit within {ABORT_REAP_GRACE:?} after abort; detaching"
+                                    );
+                                    break false;
+                                }
+                            }
+                        }
+                    };
+                    if reaped {
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                    }
+                    return Err(if interrupted {
+                        "interrupted by signal".to_owned()
+                    } else {
+                        format!("timed out after {timeout:?}")
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(e) => {
-                guard.kill_and_wait();
+                on_abort();
+                if !use_sudo {
+                    guard.kill_and_wait();
+                } else {
+                    guard.mark_reaped();
+                }
                 return Err(format!("try_wait failed: {e}"));
             }
         }
@@ -2542,6 +2927,9 @@ fn run_cmd_capture_both(
     let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
     if !status.success() {
+        if use_sudo && status.code() == Some(124) {
+            return Err(format!("timed out after {WORKLOAD_TIMEOUT:?} (exit 124)"));
+        }
         let why = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
@@ -2984,12 +3372,17 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         cfg.iters = 1;
+        cfg.driver_layer = Some(PathBuf::from("/layer"));
+        assert!(cfg.validate().is_err()); // driver_layer incompatible with auto-assembly
         cfg.image = Some("deadbeef".to_owned());
         assert!(cfg.validate().is_err()); // missing blob_dir
         cfg.blob_dir = Some(PathBuf::from("/blobs"));
         assert!(cfg.validate().is_ok());
         cfg.rootfs = Some(PathBuf::from("/rootfs"));
         assert!(cfg.validate().is_err()); // cannot combine image and rootfs
+        cfg.image = None;
+        cfg.blob_dir = None;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -3169,10 +3562,16 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         ];
 
         let rootfs = tmp.path().join("guest-rootfs");
-        write_gpu_oci_bundle(&bundle, &rootfs, &argv, &devices).unwrap();
+        write_gpu_oci_bundle(&bundle, &rootfs, &argv, &[], &devices).unwrap();
         let raw = fs::read_to_string(bundle.join("config.json")).unwrap();
         let val = JsonParser::new(&raw).parse_root().unwrap();
         let root = val.as_object("oci config").unwrap();
+        let proc_obj = root
+            .req_value("process")
+            .unwrap()
+            .as_object("process")
+            .unwrap();
+        assert!(proc_obj.req_array("env").unwrap().is_empty());
         let root_obj = root.req_value("root").unwrap().as_object("root").unwrap();
         assert_eq!(
             root_obj.req_string("path").unwrap(),
@@ -3182,6 +3581,28 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         let linux = root.req_value("linux").unwrap().as_object("linux").unwrap();
         let dev_arr = linux.req_array("devices").unwrap();
         assert_eq!(dev_arr.len(), 3);
+
+        let bundle_env = tmp.path().join("bundle-env");
+        write_gpu_oci_bundle(
+            &bundle_env,
+            Path::new("/"),
+            &argv,
+            STANDARD_GUEST_ENV,
+            &devices,
+        )
+        .unwrap();
+        let raw_env = fs::read_to_string(bundle_env.join("config.json")).unwrap();
+        let val_env = JsonParser::new(&raw_env).parse_root().unwrap();
+        let proc_env = val_env
+            .as_object("oci config")
+            .unwrap()
+            .req_value("process")
+            .unwrap()
+            .as_object("process")
+            .unwrap()
+            .req_array("env")
+            .unwrap();
+        assert_eq!(proc_env.len(), 2);
 
         let d0 = dev_arr[0].as_object("dev0").unwrap();
         assert_eq!(d0.req_string("path").unwrap(), "/dev/nvidiactl");
@@ -3246,6 +3667,9 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
             runsc_platform: "systrap".to_owned(),
             rvisor_platform: "systrap".to_owned(),
             image_source: None,
+            guest_env: None,
+            timed_intervals: None,
+            runsc_wrapper_ms: None,
             iters: 3,
             warmup: 1,
             rows: vec![WorkloadRow {
@@ -3391,24 +3815,36 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
 \tlibpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007cf298573000)
 \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007cf298200000)
 \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007cf298200000)
+\tlibfoo.so.1 => /opt/my cuda/lib/libfoo.so.1 (0x00007cf298210000)
 \t/lib64/ld-linux-x86-64.so.2 (0x00007cf29858b000)
+\t/opt/my loader/ld-linux.so.2 (0x00007cf29858c000)
 ";
-        let libs = parse_ldd_output(sample).unwrap();
+        let libs = parse_ldd_output(sample, true).unwrap();
         assert_eq!(
             libs,
             vec![
                 PathBuf::from("/lib/x86_64-linux-gnu/libpthread.so.0"),
                 PathBuf::from("/lib/x86_64-linux-gnu/libc.so.6"),
+                PathBuf::from("/opt/my cuda/lib/libfoo.so.1"),
                 PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+                PathBuf::from("/opt/my loader/ld-linux.so.2"),
             ]
         );
         assert!(
-            parse_ldd_output("\tstatically linked\n")
+            parse_ldd_output("\tstatically linked\n", true)
                 .unwrap()
                 .is_empty()
         );
-        assert!(parse_ldd_output("\tlibmissing.so.1 => not found\n").is_err());
-        let lenient = parse_ldd_output_inner(
+        let req_err = parse_ldd_for_lib(
+            Path::new("/usr/lib/x86_64-linux-gnu/libcuda.so.615.71.09"),
+            "\tlibmissing.so.1 => not found\n",
+            true,
+        )
+        .unwrap_err();
+        assert!(req_err.contains("libcuda.so.615.71.09"), "{req_err}");
+        assert!(req_err.contains("libmissing.so.1"), "{req_err}");
+        let lenient = parse_ldd_for_lib(
+            Path::new("/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11.so.615.71.09"),
             "\tlibcrypto.so.1.1 => not found\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n",
             false,
         )
@@ -3445,21 +3881,48 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
 
         let gdir = Path::new("/usr/lib/x86_64-linux-gnu");
         assert_eq!(
-            guest_lib_dest_path(Path::new("/lib/x86_64-linux-gnu/libc.so.6"), gdir),
+            guest_lib_dest_path(Path::new("/lib/x86_64-linux-gnu/libc.so.6"), gdir).unwrap(),
             PathBuf::from("/lib/x86_64-linux-gnu/libc.so.6")
         );
         assert_eq!(
-            guest_lib_dest_path(Path::new("/lib64/ld-linux-x86-64.so.2"), gdir),
+            guest_lib_dest_path(Path::new("/lib64/ld-linux-x86-64.so.2"), gdir).unwrap(),
             PathBuf::from("/lib64/ld-linux-x86-64.so.2")
         );
         assert_eq!(
-            guest_lib_dest_path(Path::new("/opt/cuda/lib/libcudart.so.13"), gdir),
+            guest_lib_dest_path(Path::new("/usr/lib/x86_64-linux-gnu/libcuda.so.1"), gdir).unwrap(),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        );
+        assert_eq!(
+            guest_lib_dest_path(
+                Path::new("/usr/lib/x86_64-linux-gnu/nvidia/current/libfoo.so.1"),
+                gdir
+            )
+            .unwrap(),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libfoo.so.1")
+        );
+        assert_eq!(
+            guest_lib_dest_path(Path::new("/usr/lib/cuda/libbar.so"), gdir).unwrap(),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libbar.so")
+        );
+        assert_eq!(
+            guest_lib_dest_path(Path::new("/opt/cuda/lib/libcudart.so.13"), gdir).unwrap(),
             PathBuf::from("/usr/lib/x86_64-linux-gnu/libcudart.so.13")
         );
     }
 
     #[test]
-    fn parse_image_id_ldconfig_and_privileged_commands() {
+    fn record_lib_dest_detects_basename_collision_and_dedups_same_file() {
+        let mut placed = BTreeMap::new();
+        let dest = Path::new("/usr/lib/x86_64-linux-gnu/libfoo.so.1");
+        assert!(record_lib_dest(&mut placed, dest, Path::new("/opt/a/libfoo.so.1")).unwrap());
+        assert!(!record_lib_dest(&mut placed, dest, Path::new("/opt/a/libfoo.so.1")).unwrap());
+        let err = record_lib_dest(&mut placed, dest, Path::new("/opt/b/libfoo.so.1")).unwrap_err();
+        assert!(err.contains("/opt/a/libfoo.so.1"), "{err}");
+        assert!(err.contains("/opt/b/libfoo.so.1"), "{err}");
+    }
+
+    #[test]
+    fn parse_image_id_ldconfig_and_privileged_cmd() {
         let id = "01".repeat(33);
         let out = format!("image_id={id}\nimage_digest={}\n", "ab".repeat(32));
         assert_eq!(parse_rvisor_image_id(&out).as_deref(), Some(id.as_str()));
@@ -3475,46 +3938,101 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
         );
         assert_eq!(parse_ldconfig_lib_dir(ldcfg, "libnope.so.1"), None);
 
-        let run_args = runsc_run_args(
-            Path::new("/tmp/r"),
-            "systrap",
-            true,
-            Path::new("/tmp/b"),
-            "cid-1",
-        );
+        let sudo_cmd = privileged_cmd(true, "/opt/runsc");
+        assert_eq!(sudo_cmd.get_program(), OsStr::new("sudo"));
+        let sudo_args: Vec<&OsStr> = sudo_cmd.get_args().collect();
         assert_eq!(
-            run_args,
-            vec![
-                "--root=/tmp/r",
-                "--platform=systrap",
-                "--network=none",
-                "--ignore-cgroups",
-                "--nvproxy",
-                "--nvproxy-allow-unsupported-driver",
-                "run",
-                "--bundle",
-                "/tmp/b",
-                "cid-1",
-            ]
+            sudo_args,
+            vec![OsStr::new("-n"), OsStr::new("--"), OsStr::new("/opt/runsc")]
         );
-        let del_args = runsc_delete_args(Path::new("/tmp/r"), "cid-1");
-        assert_eq!(del_args, vec!["--root=/tmp/r", "delete", "-force", "cid-1"]);
+        let direct_cmd = privileged_cmd(false, "/opt/runsc");
+        assert_eq!(direct_cmd.get_program(), OsStr::new("/opt/runsc"));
+        assert_eq!(direct_cmd.get_args().count(), 0);
+    }
 
-        let (exe, args) = privileged_command_args(true, Path::new("/opt/runsc"), &del_args);
-        assert_eq!(exe, PathBuf::from("sudo"));
+    #[test]
+    fn validate_confined_dir_rejects_symlinks_root_and_relative() {
+        let tmp = TempDirGuard::new("rvisor-gpu-confine-test").unwrap();
+        let child = tmp.path().join("sub");
+        fs::create_dir(&child).unwrap();
+        let (canon_base, canon_child) = validate_confined_dir(tmp.path(), &child).unwrap();
+        assert_eq!(canon_child, canon_base.join("sub"));
+
+        assert!(validate_confined_dir(Path::new("relative/tmp"), &child).is_err());
+        assert!(validate_confined_dir(Path::new("/"), &child).is_err());
+        assert!(validate_confined_dir(tmp.path(), tmp.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&child, &link).unwrap();
+            assert!(validate_confined_dir(tmp.path(), &link).is_err());
+        }
+    }
+
+    #[test]
+    fn mountinfo_parser_handles_escapes_and_submounts() {
+        let mi = "\
+22 1 0:21 / /proc rw,nosuid - proc proc rw
+99 22 0:45 / /tmp/rvisor-gpu-bench-1-0/runsc-root/null-netns rw - nsfs nsfs rw
+100 22 0:46 / /tmp/with\\040space/runsc-root/null-netns rw - nsfs nsfs rw
+";
         assert_eq!(
-            args,
-            vec![
-                "-n",
-                "/opt/runsc",
-                "--root=/tmp/r",
-                "delete",
-                "-force",
-                "cid-1"
-            ]
+            unescape_mountinfo_field("/tmp/with\\040space/a\\134b"),
+            "/tmp/with space/a\\b"
         );
-        let (exe, args) = privileged_command_args(false, Path::new("/opt/runsc"), &del_args);
-        assert_eq!(exe, PathBuf::from("/opt/runsc"));
-        assert_eq!(args, del_args);
+        assert!(mountinfo_has_mount_under(
+            mi,
+            Path::new("/tmp/rvisor-gpu-bench-1-0/runsc-root/null-netns")
+        ));
+        assert!(mountinfo_has_mount_under(
+            mi,
+            Path::new("/tmp/rvisor-gpu-bench-1-0/runsc-root")
+        ));
+        assert!(!mountinfo_has_mount_under(
+            mi,
+            Path::new("/tmp/rvisor-gpu-bench-1-0/runsc")
+        ));
+        assert!(mountinfo_has_mount_under(
+            mi,
+            Path::new("/tmp/with space/runsc-root")
+        ));
+    }
+
+    #[test]
+    fn legacy_json_without_image_source_still_loads() {
+        let legacy = r#"{"scoreboard":"gpu","binary_version":"v1","host_os":"linux","host_arch":"x86_64","kernel":"6.8.0","driver_version":"580.95.05","runsc_version":"runsc version release-20260101","runsc_platform":"systrap","rvisor_platform":"systrap","iters":3,"warmup":1,"all_measured_passed":true,"rows":[{"workload":"nvidia-smi","native":{"status":"measured","runs":3,"passed":3,"wall_ms":{"median":10.0,"min":9.5,"max":10.5},"device_ioctl_ms":null,"isolation_ok":null,"verdict":"PASS"},"runsc":{"status":"empty","reason":"skipped"},"rvisor":{"status":"empty","reason":"no rootfs"}}]}"#;
+        let parsed = GpuScoreboardReport::from_json(legacy).unwrap();
+        assert_eq!(parsed.image_source, None);
+        assert_eq!(parsed.guest_env, None);
+        assert_eq!(parsed.timed_intervals, None);
+        assert_eq!(parsed.runsc_wrapper_ms, None);
+        assert_eq!(parsed.rows.len(), 1);
+        assert!(parsed.all_measured_passed);
+    }
+
+    #[test]
+    fn run_cmd_capture_both_honors_stop_and_timeout_abort() {
+        let stop = AtomicBool::new(true);
+        let err = run_cmd_capture_both(
+            Command::new("true"),
+            Duration::from_secs(5),
+            &stop,
+            false,
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.contains("interrupted"), "{err}");
+
+        let stop_false = AtomicBool::new(false);
+        let mut aborted = false;
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        let err = run_cmd_capture_both(cmd, Duration::from_millis(50), &stop_false, false, || {
+            aborted = true;
+        })
+        .unwrap_err();
+        assert!(aborted);
+        assert!(err.contains("timed out"), "{err}");
     }
 }
