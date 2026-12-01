@@ -23,6 +23,34 @@ fn virtqueue_refuses_malformed_descriptor_chains_without_panicking() {
     unimplemented!()
 }
 
+/// A second thread rewrites descriptors, ring indices and request headers while a device processes
+/// them. Each request is handled as one consistent copy taken once: the device never acts on a
+/// length, address or type that it did not validate.
+#[test]
+#[ignore = "acceptance: V0 virtqueue double fetch"]
+fn concurrent_guest_mutation_cannot_change_a_request_after_validation() {
+    unimplemented!()
+}
+
+/// Register accesses of the wrong width or to unassigned offsets, a queue selected past the last,
+/// a queue size that is zero, too large or not a power of two, ring addresses that are unaligned
+/// or outside guest RAM, `DRIVER_OK` before `FEATURES_OK`, and writes after the device has failed
+/// are each ignored or put the device in its failed state. None panics, and none enables a queue.
+#[test]
+#[ignore = "acceptance: V0 virtio-mmio hostile driver"]
+fn out_of_order_and_malformed_transport_writes_fail_closed() {
+    unimplemented!()
+}
+
+/// A guest that floods console output faster than the host reads it, or submits the largest
+/// descriptor chains the queue allows, does not grow the monitor's memory past a bound fixed when
+/// the device was configured.
+#[test]
+#[ignore = "acceptance: V0 bounded monitor memory"]
+fn guest_cannot_grow_monitor_memory_without_bound() {
+    unimplemented!()
+}
+
 /// Bytes the guest writes to the console reach the host side in order, and bytes the host writes
 /// reach the guest, on each of two console devices independently.
 #[test]
@@ -47,8 +75,9 @@ fn block_device_refuses_requests_outside_the_disk_or_against_read_only() {
     unimplemented!()
 }
 
-/// A device raises its interrupt through `irqfd` and is notified through `ioeventfd`: a queue
-/// notification is handled without the vCPU thread seeing an exit.
+/// With a running vCPU (this one needs `/dev/kvm`): a guest write to a queue's notify register
+/// is handled by the device and answered with an interrupt the guest observes, while the thread
+/// that runs the vCPU sees no exit for either.
 #[test]
 #[ignore = "acceptance: V0 notification without exits"]
 fn queue_notifications_and_interrupts_bypass_the_vcpu_thread() {
@@ -77,16 +106,27 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
     unimplemented!()
 }
 
-/// A guest power-off and a guest reset each end the machine loop with a distinct result. On x86-64,
-/// where the first machine has no ACPI, power-off is the agent saying so and then resetting.
+/// A guest reset ends the machine loop with a result that says so. So does a guest power-off, with a
+/// different result, on a machine that has a way for the guest to ask for one.
 #[test]
 #[ignore = "acceptance: V0 power-off and reset"]
-fn guest_power_off_and_reset_are_reported_distinctly() {
+fn guest_reset_and_power_off_are_reported_distinctly() {
     unimplemented!()
 }
 
-/// Pause returns once every vCPU has left the guest and every device thread is at a queue
-/// boundary; resume continues the guest with nothing lost.
+/// A guest that faults beyond recovery (a triple fault on x86-64) ends the machine loop with an
+/// error. So does a kernel image whose segments fall outside guest RAM, overlap each other or the
+/// boot data, or overflow an address: it is refused before any vCPU runs. Neither panics or hangs.
+#[test]
+#[ignore = "acceptance: V0 fatal guest exit and malformed image"]
+fn fatal_guest_exit_and_malformed_kernel_image_end_with_an_error() {
+    unimplemented!()
+}
+
+/// After pause returns, the guest makes no progress and no device writes guest RAM: a counter the
+/// guest increments and the contents of an in-flight request's buffers stay unchanged for as long
+/// as the machine is paused, and the machine can be saved. Resume continues the guest with nothing
+/// lost: every request that was in flight completes exactly once.
 #[test]
 #[ignore = "acceptance: V0 pause and resume"]
 fn pause_stops_every_vcpu_and_device_and_resume_continues() {
@@ -106,5 +146,15 @@ fn snapshot_and_restore_keep_guest_memory_and_an_open_file_offset() {
 #[test]
 #[ignore = "acceptance: V0 restore configuration check"]
 fn restore_into_a_differently_configured_machine_is_refused() {
+    unimplemented!()
+}
+
+/// Restore into a machine whose vCPUs have already run is refused. Saved state that is truncated
+/// at any point, carries an unknown version, or has had any single byte of its device state changed
+/// is either refused or restores a machine that still upholds every bound in this file; it never
+/// panics.
+#[test]
+#[ignore = "acceptance: V0 restore refuses used machines and corrupt state"]
+fn restore_refuses_a_machine_that_has_run_and_survives_corrupt_state() {
     unimplemented!()
 }

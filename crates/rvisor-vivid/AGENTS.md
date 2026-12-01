@@ -1,6 +1,6 @@
 # `rvisor-vivid` — Package V0
 
-Swath: platform. The x86-64 machine is the platform-x86 lead's; the arm64 machine is the platform-arm64 lead's. Design: `docs/designs/vivid-machine.md`.
+Swath: platform. The x86-64 machine is the platform-x86 lead's; the arm64 machine is the platform-arm64 lead's. Design: `docs/designs/vivid-machine.md`; where this brief and that document differ on the platform interface, the document and the code in `rvisor-kernel-platform/src/kvm/` are right.
 
 ## Goal
 
@@ -33,7 +33,7 @@ The transport, queue, console and block behaviours need neither KVM nor a guest 
 cargo xtask test rvisor-vivid acceptance_v0
 ```
 
-Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
+The acceptance names include what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, a fatal exit. Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
 
 ## Measurement
 
@@ -44,8 +44,7 @@ The isolated comparison is Firecracker on the same host with the same kernel, ro
 - **Creation order differs by ISA.** x86-64 KVM refuses an interrupt controller once a vCPU exists; arm64 KVM refuses a vCPU once its controller is initialised. `MachineArch::build` owns the order. Do not create vCPUs or the controller from this crate.
 - **`restore` runs once, on a freshly built machine** whose vCPUs have never entered the guest, built from the configuration stored beside the saved state.
 - **A device thread and a vCPU thread can touch the same queue.** Pause stops device threads at a queue boundary before state is saved.
-- **`Machine` is shared by reference.** vCPU threads call `VcpuFd::run` through `&Machine`; nothing is moved out of it, so `save` can see every vCPU. The `Vm` owns the guest RAM mappings it was given.
-- **KVM records only guest writes as dirty.** What a device writes into guest RAM is recorded by `GuestRam`; an incremental snapshot needs both.
-- **A Linux guest without ACPI never powers off on x86-64**: it halts with interrupts off and stays in the guest. Boot with `reboot=k`, and take power-off as the agent's message followed by the reset.
+- **KVM records only guest writes as dirty.** What a device writes into guest RAM is not in KVM's dirty log; an incremental snapshot needs both.
+- **A Linux guest without ACPI never powers off on x86-64**: it halts with interrupts off and stays in the guest. Boot with `reboot=k` so that a reboot is a reset the monitor sees. How the guest asks for power-off there is an open question in the design document.
 - **Port I/O exists only on x86-64.** Keep it out of anything a device or the transport depends on.
 - **Hosts are cloud VMs with nested virtualisation.** Numbers from them compare Vivid with Firecracker on that host and say nothing about bare metal.
