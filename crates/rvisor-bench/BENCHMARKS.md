@@ -3041,3 +3041,23 @@ The reference binaries were [Firecracker v1.18.0](https://github.com/firecracker
 | rvisor | 11.90 | 6.62 | 24.75 | 46.00 | 5.65 (5.62–5.68) |
 | firecracker-128 | 46.13 | 44.29 | 177.14 | 354.63 | 44.32 (44.23–44.36) |
 | firecracker-512 | 51.50 | 49.99 | 199.20 | 398.02 | 49.72 (49.70–49.93) |
+
+### Cold launch to a guest userspace marker
+
+Separately, on the same host, with five rotated cohorts of eight retained guests per runtime (200 markers), the release benchmark at `bde65652` ran:
+
+```sh
+sudo timeout 160 python3 crates/rvisor-bench/idle-footprint/bench.py \
+  --warden "$WARDEN" --runsc "$RUNSC" --firecracker "$FIRECRACKER" \
+  --kernel "$VMLINUX" --serial-ready --counts 8 --runs 5
+```
+
+All eight guests in each cohort remained live through the last marker. Each process-launch interval starts before launching the runtime, and ends when the host reads the guest's readiness marker. The cohort rate divides eight by elapsed time from the first launch to the eighth marker, including work between launches. Test artifacts were prepared once, and the scored run followed a one-guest warm-up per runtime. Direct rvisor used the optimized combined warden at `775bfc2a` (the earlier tree with full-capture streaming `32a942a8` and KVM clock frequency lookup `0f34a5d4`). Runsc used systrap. Firecracker booted a fresh operating system with a serial console on nested KVM. There was no restored VM template in this test. These rates are at runtime boundaries and exclude API/scheduling work. [Raw launch samples](idle-footprint/boot-x86_64.jsonl)
+
+| Runtime | Process launch → guest marker, median (range) ms | Eight serial live guests, median (range) /s |
+|---|---:|---:|
+| native | 2.26 (1.77–14.55) | 295.53 (236.65–333.64) |
+| runsc | 69.56 (56.96–78.85) | 14.21 (13.95–14.48) |
+| rvisor | 6.84 (6.09–27.48) | 118.53 (105.70–127.50) |
+| firecracker-128 | 707.16 (677.70–718.73) | 1.43 (1.41–1.44) |
+| firecracker-512 | 720.33 (711.64–731.44) | 1.39 (1.38–1.39) |
