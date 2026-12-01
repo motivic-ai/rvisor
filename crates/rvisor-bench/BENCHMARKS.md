@@ -2,6 +2,90 @@
 
 This document records reproducible optimised (`--release`) baseline measurements for the scoreboards in `crates/rvisor-bench/` (`create`, `runtime`, `workloads`, `join --live`, and `drain --sim`). Every command below runs from a clean checkout via `cargo xtask bench ...`, which builds `rvisor-bench` with `--release`.
 
+## Linux runtime workloads, 2026-12-01
+
+Five rotating trials compared identical optimized binaries on a 96-vCPU Intel Xeon 6975P-C KVM host with 480 MiB shared L3, 743.8 GiB RAM, Ubuntu 24.04.5 x86-64 and Linux 7.0.0-1017-aws. The Mac SDK client ran Python 3.14.8 on Apple M5 arm64. Each workload had one CPU and 2 GiB memory. Native and runsc used `systemd-run --scope` limits. The rvisor job's host cgroup reported `cpu.max=100000 100000` and `memory.max=2147483648`. The published columns are the native, runsc and rvisor samples from the same sequential run. Every non-capability workload completed and verified its output in all five trials.
+
+The guest suite used 7-Zip 23.01, STREAM 5.10 and fio 3.39, compiled on Ubuntu x86-64 with GCC 13.3.0 (7-Zip is the official statically linked binary). The release rvisor stack used Rust 1.100.0, integrated tree `8e7ccc37fbec044044d789300bb130bd1803e417`, and the systrap backend. `runsc version release-20261123.2` used `--platform=systrap --network=none --overlay2=none`. Native wrote to a fresh directory on XFS over a three-NVMe RAID0 array. `runsc` used a fresh XFS bind mount on the same array. The SDK used a fresh directory under `/root` in a private rvisor ExtentFs overlay on the prewarmed Python 3.12 image (`sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`).
+
+The [workload guide](runtime_workloads/README.md) gives the exact tool build, runtime options, integrity checks and environment setup. Measurement code was at `7485e7f8`. With the prepared Linux root, its identical tool archive and local SDK credentials, the public reproduction command is
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --runs 5 --out score.jsonl
+python3 crates/rvisor-bench/runtime_workloads/report.py score.jsonl
+```
+
+The report prints the median and full trial range. Each STREAM result is the best timed full-array kernel iteration within that trial and passed upstream array validation. The three 256 MiB arrays together exceed this host's shared L3. Each individual array is smaller than that cache. A formal STREAM main-memory submission requires larger individual arrays on this host. Fio performs CRC32C-verified reads of the full file following writes. POSIX uses an independent byte comparison on both 64 MiB passes.
+
+| Guest workload | native | runsc | rvisor |
+|---|---:|---:|---:|
+| 7-Zip compress (MIPS) | 7753.000 [7649.000–7753.000] | 8192.000 [8100.000–8251.000] | 7235.000 [6941.000–7276.000] |
+| 7-Zip decompress (MIPS) | 7209.000 [7195.000–7214.000] | 6992.000 [6969.000–7007.000] | 7105.000 [7077.000–7116.000] |
+| STREAM Copy (MB/s) | 25444.100 [24195.200–26245.100] | 29366.200 [26783.200–29802.700] | 24285.000 [23648.600–24696.200] |
+| STREAM Scale (MB/s) | 18408.800 [18320.100–19022.400] | 20474.800 [19911.400–20730.200] | 16915.700 [16725.500–17025.700] |
+| STREAM Add (MB/s) | 19195.100 [18752.100–19899.400] | 19839.100 [19616.800–20623.000] | 18274.600 [17694.000–18608.700] |
+| STREAM Triad (MB/s) | 19148.100 [18779.200–19892.500] | 20202.800 [19751.500–20846.700] | 18063.000 [17588.200–18491.100] |
+| fio buffered sequential write (MiB/s) | 2909.091 [2782.609–2909.091] | 1254.902 [1230.769–1280.000] | 1254.902 [1163.636–1333.333] |
+| fio buffered verification read (MiB/s) | 4923.077 [4923.077–4923.077] | 1000.000 [941.176–1103.448] | 2666.667 [1207.547–3047.619] |
+| fio 4 KiB random write (IOPS) | 29897.810 [29049.645–30117.647] | 13255.663 [12154.303–13342.020] | 195047.619 [163840.000–195047.619] |
+| fio 4 KiB verification read (IOPS) | 682666.667 [682666.667–682666.667] | 25440.994 [24824.242–35310.345] | 315076.923 [256000.000–341333.333] |
+| fio direct-requested sequential write (MiB/s) | 1142.857 [1103.448–1163.636] | alignment unverified | alignment unverified |
+| fio direct-requested verification read (MiB/s) | 771.084 [719.101–820.513] | alignment unverified | alignment unverified |
+| POSIX buffered write (MiB/s) | 7438.450 [7318.310–7618.640] | 6270.650 [5585.630–6748.200] | 2074.930 [2012.740–2103.080] |
+| POSIX warm verified read (MiB/s) | 9028.640 [8787.490–9431.970] | 3587.570 [1278.900–4591.540] | 3459.890 [3322.810–3482.400] |
+| POSIX 64 MiB warm read + verify (ms) | 7.089 [6.785–7.283] | 17.839 [13.939–50.043] | 18.498 [18.378–19.261] |
+| POSIX 64 MiB read + verify after DONTNEED (ms) | 12.124 [11.879–12.423] | 12.393 [12.088–13.781] | 34.754 [18.112–56.689] |
+| POSIX fdatasync (ms) | 4.363 [3.661–4.787] | 4.108 [3.729–4.985] | 0.008 [0.007–0.008] |
+
+The score uses fio’s built-in `select` helper timer on all platforms. The default Linux timerfd variant 5 times aborted during guest initialization on rvisor. The original binary completed on native and runsc. An aligned 4 KiB direct-requested write succeeded everywhere. Only native rejected the offset-1 negative control with `EINVAL`, so the sandbox direct-requested speeds remain out of the table.
+
+The warm 64 MiB files contained 16,384 4 KiB pages. After `POSIX_FADV_DONTNEED`, the exposed `mincore` residency was native 0 pages, runsc 16,384 pages, rvisor 16,384 pages. Native and the rvisor root have different sync semantics. The rvisor VFS acknowledges `fdatasync` on built-in image files in memory, and `fadvise64` accepts hints without evicting stored data. The recorded sandbox file rates measure guest-visible I/O on those backings. Crash durability and attached-volume performance require separate tests.
+
+A second pass at `203d9c8a` compared the host block counters for the 64 MiB POSIX operation on the same server. It writes, calls `fdatasync`, verifies the entire file twice (once after the eviction hint), and unlinks it. For native and runsc, `IOAccounting=yes` systemd scopes include process startup. Each of three trials captured the same XFS RAID device (`md0`) at return and one second later. Values below are device MiB from the corresponding scope; component NVMe devices are counted separately by the kernel and excluded from these totals.
+
+```sh
+python3 crates/rvisor-bench/runtime_workloads/bench.py --host "$WORKER_HOST" \
+  --host-root "$HOST_WORK" --bundle "$TOOL_BUNDLE" --platforms native runsc rvisor \
+  --rvisor-image ubuntu --memory 2048 --only posix_seq --runs 3 \
+  --io-scopes "$JOB_SCOPE_GLOBS_JSON" --out block-io.jsonl
+```
+
+| Scope | Verified trials | Block read after 1 s (MiB) | Block written after 1 s (MiB) |
+|---|---:|---:|---:|
+| Native systemd scope, `md0` | 3/3 | 64.000 each | 64.031 each |
+| runsc systemd scope, `md0` | 3/3 | 0 each | 64.031 each |
+| rvisor worker's exact sandbox cgroup | 3/3 | controller unavailable | controller unavailable |
+
+The default rvisor worker delegation enabled CPU, memory and PIDs. Host `/proc/PID/io` deltas for the two stable PIDs directly in its sandbox cgroup were zero for storage reads and writes in all three passes. The broader user slice also contains unrelated work. The two observations have different scope from a per-job `io.stat` reading.
+
+Raw guest scores below list each trial in its original order.
+
+```text
+native 7zip        compress_mips     7753.000, 7753.000, 7649.000, 7688.000, 7753.000
+native 7zip        decompress_mips   7210.000, 7204.000, 7195.000, 7209.000, 7214.000
+native stream      triad_mb_s        18779.200, 19410.100, 19107.100, 19148.100, 19892.500
+native fio_seq     write_mib_s       2909.091, 2782.609, 2782.609, 2909.091, 2909.091
+native fio_seq     read_mib_s        4923.077, 4923.077, 4923.077, 4923.077, 4923.077
+native fio_random  write_iops        29049.645, 30117.647, 29897.810, 29049.645, 30117.647
+native posix_seq   fdatasync_ms      4.787, 3.960, 4.477, 3.661, 4.363
+runsc  7zip        compress_mips     8211.000, 8192.000, 8155.000, 8251.000, 8100.000
+runsc  7zip        decompress_mips   6999.000, 6992.000, 7007.000, 6969.000, 6990.000
+runsc  stream      triad_mb_s        19751.500, 20846.700, 20202.800, 20798.100, 20015.200
+runsc  fio_seq     write_mib_s       1254.902, 1230.769, 1254.902, 1280.000, 1254.902
+runsc  fio_seq     read_mib_s        955.224, 1000.000, 1103.448, 941.176, 1103.448
+runsc  fio_random  write_iops        13342.020, 13255.663, 12154.303, 13003.175, 13255.663
+runsc  posix_seq   fdatasync_ms      4.985, 4.279, 4.108, 4.011, 3.729
+rvisor 7zip        compress_mips     7273.000, 7276.000, 7234.000, 7235.000, 6941.000
+rvisor 7zip        decompress_mips   7105.000, 7097.000, 7116.000, 7115.000, 7077.000
+rvisor stream      triad_mb_s        17588.200, 18063.000, 18230.700, 18491.100, 18038.100
+rvisor fio_seq     write_mib_s       1163.636, 1333.333, 1254.902, 1185.185, 1280.000
+rvisor fio_seq     read_mib_s        1207.547, 2666.667, 3047.619, 1939.394, 3047.619
+rvisor fio_random  write_iops        163840.000, 195047.619, 186181.818, 195047.619, 195047.619
+rvisor posix_seq   fdatasync_ms      0.008, 0.008, 0.008, 0.007, 0.008
+```
+
 ## Environment & Metadata
 
 - **Settled 3-column real-workload rows on `main` (post-#430 Ubuntu userland & #515 adaptive spin):** `9e836b29` (`main` with `#430` dynamic ELF / Ubuntu 24.04 userland and `#515` x86-64 systrap adaptive spin; 3 back-to-back runs in `## Real-workload rows`)
