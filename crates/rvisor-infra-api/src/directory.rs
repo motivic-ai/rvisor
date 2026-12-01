@@ -612,7 +612,7 @@ pub enum IngressLookupOutcome {
 pub enum IngressServiceLookup {
     /// Service matched a currently routable ingress route.
     Found {
-        route: IngressRouteRecord,
+        route: Box<IngressRouteRecord>,
         directory_version: u64,
     },
     /// No currently routable route exists for `service_id`.
@@ -1652,6 +1652,104 @@ impl IngressDirectory {
         removed
     }
 
+    /// Snapshot the set of jobs that currently own at least one tunnel route.
+    pub(crate) fn tunnel_owner_jobs(&self) -> Vec<JobId> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.job_tunnels.keys().copied().collect()
+    }
+
+    /// Reconcile the member list of every tunnel owned by `job_id`.
+    ///
+    /// `live_placement_network_id` is `Some(net_id)` when the job is live with a placement
+    /// (zero falls back to the route's tenant id) and `None` when the job is pending or
+    /// stopped (`Moved`). Bumps `directory_version` once iff at least one route changed.
+    pub(crate) fn sync_job_tunnel_members(
+        &self,
+        job_id: JobId,
+        live_placement_network_id: Option<u64>,
+    ) -> bool {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(ports) = guard.job_tunnels.get(&job_id) else {
+            return false;
+        };
+        let entries: Vec<(u16, String)> = ports.iter().map(|(&p, h)| (p, h.clone())).collect();
+
+        let mut updates: Vec<(String, u64, Vec<ReplicaEndpoint>)> = Vec::new();
+        for (port, host) in entries {
+            let Some(rec) = guard.routes.get(&host) else {
+                continue;
+            };
+            let IngressTarget::ReplicaPool {
+                network_id: cur_net,
+                replicas: cur_replicas,
+                ..
+            } = &rec.target
+            else {
+                continue;
+            };
+            let desired_replicas = if live_placement_network_id.is_some() {
+                vec![ReplicaEndpoint {
+                    job_id,
+                    address: ReplicaAddress::Port(port),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            let desired_net = match live_placement_network_id {
+                Some(0) => rec.tenant_id,
+                Some(nid) => nid,
+                None => *cur_net,
+            };
+            if *cur_replicas != desired_replicas || *cur_net != desired_net {
+                updates.push((host, desired_net, desired_replicas));
+            }
+        }
+
+        if updates.is_empty() {
+            return false;
+        }
+
+        let ver = guard.directory_version.bump(&self.version_signal);
+        let now = now_unix_ms();
+        for (host, desired_net, desired_replicas) in updates {
+            if let Some(rec) = guard.routes.get_mut(&host) {
+                if let IngressTarget::ReplicaPool {
+                    network_id,
+                    replicas,
+                    ..
+                } = &mut rec.target
+                {
+                    *network_id = desired_net;
+                    *replicas = desired_replicas;
+                }
+                rec.version = ver;
+                rec.updated_at_unix_ms = now;
+            }
+        }
+        true
+    }
+
+    /// Delete every tunnel route owned by `job_id`, releasing their labels and bumping
+    /// `directory_version` once iff at least one route was removed.
+    pub(crate) fn delete_all_job_tunnels(&self, job_id: JobId) -> Vec<IngressRouteRecord> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(ports) = guard.job_tunnels.remove(&job_id) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(ports.len());
+        for (_port, host) in ports {
+            if let Some(rec) = remove_route_locked(&mut guard, &host) {
+                removed.push(rec);
+            }
+        }
+        if !removed.is_empty() {
+            guard.directory_version.bump(&self.version_signal);
+        }
+        removed
+    }
+
     /// Owner, effective auth mode and `directory_version` of a replica-pool service, over every
     /// route naming it. `None` if no route does or if routes disagree on the owner. The service
     /// is public only if every one of its routes says so.
@@ -1818,7 +1916,7 @@ impl IngressDirectory {
                 && matches_service(route)
             {
                 return IngressServiceLookup::Found {
-                    route: route.clone(),
+                    route: Box::new(route.clone()),
                     directory_version: dir_ver,
                 };
             }
@@ -1862,7 +1960,7 @@ impl IngressDirectory {
 
         match ready_match.or(fallback) {
             Some(route) => IngressServiceLookup::Found {
-                route: route.clone(),
+                route: Box::new(route.clone()),
                 directory_version: dir_ver,
             },
             None => IngressServiceLookup::NotFound {

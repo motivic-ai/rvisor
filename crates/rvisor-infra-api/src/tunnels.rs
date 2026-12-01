@@ -1,5 +1,12 @@
 //! Sandbox-scoped job tunnels (`POST`/`GET /v1/sandboxes/<id>/tunnels`,
-//! `DELETE /v1/sandboxes/<id>/tunnels/<port>`).
+//! `DELETE /v1/sandboxes/<id>/tunnels/<port>`) and the background watcher reconciling
+//! tunnel routes against shard-log placement and exit state.
+
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rvisor_infra_log::{JobQueryStatus, JobState};
 use rvisor_protocol::{ExitReason, JobId};
@@ -13,6 +20,67 @@ use crate::routes::{ApiState, DEFAULT_TENANT_ID, backend_unavailable_response, p
 use crate::routes_m5::parse_json_body_object;
 use crate::service_auth::{ServiceAuthError, ServiceAuthMode, ServiceTokenScope};
 use crate::tenancy::AuthIdentity;
+
+/// Default interval between background tunnel reconciliation rounds.
+pub const TUNNEL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Spawn the background thread that reconciles job-owned tunnel routes against `query_job`.
+pub(crate) fn spawn_tunnel_watcher(
+    state: Arc<ApiState>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    interval: Duration,
+) -> io::Result<JoinHandle<()>> {
+    let interval = interval.max(Duration::from_millis(1));
+    thread::Builder::new()
+        .name("rvisor-api-tunnel-watcher".to_owned())
+        .spawn(move || {
+            loop {
+                let (lock, cv) = &*wake;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard || state.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard || state.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                drop(guard);
+
+                reconcile_tunnels_once(&state);
+            }
+        })
+}
+
+/// Run one reconciliation pass over all jobs that currently own tunnel routes without
+/// holding the directory lock across `query_job`.
+pub(crate) fn reconcile_tunnels_once(state: &ApiState) {
+    let jobs = state.ingress.tunnel_owner_jobs();
+    for job_id in jobs {
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(status) = state.backend.query_job(job_id) else {
+            continue;
+        };
+        if !status.found || is_terminal_exit(&status) {
+            let removed = state.ingress.delete_all_job_tunnels(job_id);
+            for rec in &removed {
+                revoke_route_tokens(state, rec);
+            }
+            continue;
+        }
+        let live_network_id = if status.state != JobState::Exited {
+            status.placement.map(|p| p.network_id)
+        } else {
+            None
+        };
+        state
+            .ingress
+            .sync_job_tunnel_members(job_id, live_network_id);
+    }
+}
 
 /// Dispatch `/v1/sandboxes/<id>/tunnels` and `/v1/sandboxes/<id>/tunnels/<port>`.
 pub(crate) fn dispatch_sandbox_tunnels(

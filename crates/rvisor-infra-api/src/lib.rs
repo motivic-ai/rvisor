@@ -107,6 +107,7 @@ pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
 };
+pub use tunnels::TUNNEL_WATCH_INTERVAL;
 pub use workflows::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
     MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
@@ -220,6 +221,8 @@ pub struct ApiConfig {
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
+    /// Interval between background tunnel reconciliation rounds (default [`TUNNEL_WATCH_INTERVAL`]).
+    pub tunnel_watch_interval: Duration,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -274,6 +277,7 @@ impl fmt::Debug for ApiConfig {
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
+            .field("tunnel_watch_interval", &self.tunnel_watch_interval)
             .finish()
     }
 }
@@ -313,7 +317,14 @@ impl ApiConfig {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
         }
+    }
+
+    /// Override the background tunnel reconciliation interval (primarily for tests).
+    pub fn with_tunnel_watch_interval(mut self, interval: Duration) -> Self {
+        self.tunnel_watch_interval = interval;
+        self
     }
 
     /// Set the key shared with workers that signs console requests.
@@ -531,6 +542,8 @@ pub struct ApiServer {
     stop: Arc<AtomicBool>,
     state: Arc<ApiState>,
     accept_thread: Option<JoinHandle<()>>,
+    tunnel_watch_wake: Arc<(Mutex<bool>, Condvar)>,
+    tunnel_watch_thread: Option<JoinHandle<()>>,
     active_clients: Arc<(Mutex<usize>, Condvar)>,
     rpc_server: Option<rvisor_rpc::RvrpServer>,
 }
@@ -657,6 +670,20 @@ impl ApiServer {
             None
         };
 
+        let tunnel_watch_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let tunnel_watch_thread = match tunnels::spawn_tunnel_watcher(
+            Arc::clone(&state),
+            Arc::clone(&tunnel_watch_wake),
+            config.tunnel_watch_interval,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(rpc_server);
+                state.backend.shutdown();
+                return Err(err);
+            }
+        };
+
         let accept_stop = Arc::clone(&stop);
         let accept_clients = Arc::clone(&active_clients);
         let accept_state = Arc::clone(&state);
@@ -717,6 +744,14 @@ impl ApiServer {
             }) {
             Ok(h) => h,
             Err(err) => {
+                stop.store(true, Ordering::Release);
+                {
+                    let (lock, cv) = &*tunnel_watch_wake;
+                    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *stopped = true;
+                    cv.notify_all();
+                }
+                let _ = tunnel_watch_thread.join();
                 drop(rpc_server);
                 state.backend.shutdown();
                 return Err(err);
@@ -728,6 +763,8 @@ impl ApiServer {
             stop,
             state,
             accept_thread: Some(accept_thread),
+            tunnel_watch_wake,
+            tunnel_watch_thread: Some(tunnel_watch_thread),
             active_clients,
             rpc_server,
         })
@@ -819,7 +856,16 @@ impl ApiServer {
     /// per-shard batching submitters to finish.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*self.tunnel_watch_wake;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
         self.state.ingress.notify_waiters();
+        if let Some(handle) = self.tunnel_watch_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }

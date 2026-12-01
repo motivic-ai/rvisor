@@ -5,13 +5,14 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rvisor_infra_api::{
     ApiBackend, ApiConfig, ApiServer, IngressDirectory, MAX_TUNNELS_PER_JOB, TenantQuotaMode,
     TenantRecord, TenantRegistry,
 };
-use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_infra_log::{LogServer, ShardLog, SharedShardLog};
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, LeaderTerm, PlacementEpoch, PlacementRecord,
     RECORD_VERSION,
@@ -112,6 +113,12 @@ fn parse_job_id_str(s: &str) -> JobId {
 }
 
 fn start_test_api() -> (SharedShardLog, ApiServer, String, String, String) {
+    start_test_api_with_interval(Duration::from_secs(1))
+}
+
+fn start_test_api_with_interval(
+    watch_interval: Duration,
+) -> (SharedShardLog, ApiServer, String, String, String) {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let tenants = TenantRegistry::new();
     tenants
@@ -138,7 +145,8 @@ fn start_test_api() -> (SharedShardLog, ApiServer, String, String, String) {
         )
         .with_api_key(Some("admin-root".into()))
         .with_tenants(tenants)
-        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap()),
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_tunnel_watch_interval(watch_interval),
     )
     .expect("start test api");
     (
@@ -912,4 +920,408 @@ fn tunnel_tenant_isolation_and_owned_route_refusals() {
     assert!(lookup.body.contains(r#""routable":true"#));
 
     api.shutdown();
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    pred()
+}
+
+#[test]
+fn watcher_terminal_exit_removes_routes_tokens_and_wakes_version_poll() {
+    let (log, mut api, auth_a, _auth_b, auth_admin) =
+        start_test_api_with_interval(Duration::from_millis(20));
+    let addr = api.local_addr();
+
+    let (id_str, job_id) = create_sandbox(addr, &auth_a, 0x61);
+    place_job(&log, job_id, 1, 1);
+
+    let r1 = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"port":8080,"auth_mode":"bearer_token"}"#,
+    );
+    assert_eq!(r1.status, 200);
+    let host1 = extract_json_str(&r1.body, "hostname").unwrap();
+    let tok1 = extract_json_str(&r1.body, "token").unwrap();
+    let svc1 = format!(
+        "tunnel-{}",
+        host1.strip_suffix(".apps.rvisor.local").unwrap()
+    );
+
+    let r2 = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"port":9090,"auth_mode":"public"}"#,
+    );
+    assert_eq!(r2.status, 200);
+    let host2 = extract_json_str(&r2.body, "hostname").unwrap();
+
+    let ver_before = api.ingress().directory_version();
+    let poll_admin = auth_admin.clone();
+    let poll_thread = thread::spawn(move || {
+        let started = Instant::now();
+        let resp = http_send(
+            addr,
+            "GET",
+            &format!("/v1/internal/ingress/version?after={ver_before}&timeout_ms=5000"),
+            &[("Authorization", &poll_admin)],
+            "",
+        );
+        (resp, started.elapsed())
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(1), || api.parked_version_waiters() == 1),
+        "version long-poll did not park"
+    );
+
+    // Terminal exit: watcher must delete both routes, revoke tokens, and wake the version poll.
+    exit_job(&log, job_id, 1, 1, ExitReason::Exited);
+
+    let (poll_resp, poll_elapsed) = poll_thread.join().expect("join version poll");
+    assert_eq!(
+        poll_resp.status, 200,
+        "version poll failed: {}",
+        poll_resp.body
+    );
+    let ver_after = extract_json_u64(&poll_resp.body, "directory_version").unwrap();
+    assert!(
+        ver_after > ver_before,
+        "version must advance after terminal exit: before={ver_before}, after={ver_after}"
+    );
+    assert!(
+        poll_elapsed < Duration::from_secs(2),
+        "version poll waited too long: {poll_elapsed:?}"
+    );
+
+    let lookup1 = http_send(
+        addr,
+        "GET",
+        &format!("/v1/ingress/lookup?host={host1}"),
+        &[("Authorization", &auth_admin)],
+        "",
+    );
+    assert_eq!(
+        lookup1.status, 404,
+        "host1 must be removed: {}",
+        lookup1.body
+    );
+    let lookup2 = http_send(
+        addr,
+        "GET",
+        &format!("/v1/ingress/lookup?host={host2}"),
+        &[("Authorization", &auth_admin)],
+        "",
+    );
+    assert_eq!(
+        lookup2.status, 404,
+        "host2 must be removed: {}",
+        lookup2.body
+    );
+
+    assert!(
+        wait_until(Duration::from_millis(500), || {
+            api.service_tokens().verify(1, &svc1, &tok1).is_none()
+        }),
+        "tunnel token must be revoked on terminal exit"
+    );
+
+    let list = http_send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[("Authorization", &auth_a)],
+        "",
+    );
+    assert_eq!(list.status, 200);
+    assert_eq!(list.body.trim(), r#"{"tunnels":[]}"#);
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_moved_empties_members_and_resume_restores_member() {
+    let (log, mut api, auth_a, _auth_b, auth_admin) =
+        start_test_api_with_interval(Duration::from_millis(20));
+    let addr = api.local_addr();
+
+    // Start pending (no placement yet).
+    let (id_str, job_id) = create_sandbox(addr, &auth_a, 0x62);
+
+    let created = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"port":8080,"auth_mode":"bearer_token"}"#,
+    );
+    assert_eq!(created.status, 200, "{}", created.body);
+    let host = extract_json_str(&created.body, "hostname").unwrap();
+    let tok = extract_json_str(&created.body, "token").unwrap();
+    let svc = format!(
+        "tunnel-{}",
+        host.strip_suffix(".apps.rvisor.local").unwrap()
+    );
+
+    // Pending job has no members.
+    let pending_lookup = http_send(
+        addr,
+        "GET",
+        &format!("/v1/ingress/lookup?host={host}"),
+        &[("Authorization", &auth_admin)],
+        "",
+    );
+    assert_eq!(pending_lookup.status, 200);
+    assert!(
+        pending_lookup.body.contains(r#""replicas":[]"#),
+        "pending job must have empty replicas: {}",
+        pending_lookup.body
+    );
+
+    // Live placement: watcher populates exactly one ready sandbox member {"job_id","port"} with no "endpoint".
+    place_job(&log, job_id, 1, 1);
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            let l = http_send(
+                addr,
+                "GET",
+                &format!("/v1/ingress/lookup?host={host}"),
+                &[("Authorization", &auth_admin)],
+                "",
+            );
+            l.status == 200
+                && l.body.contains(&format!(r#""job_id":"{id_str}""#))
+                && l.body.contains(r#""port":8080"#)
+                && l.body.contains(r#""state":"ready""#)
+                && !l.body.contains(r#""endpoint""#)
+        }),
+        "watcher did not populate live placement member"
+    );
+
+    // Stopped (`ExitReason::Moved`): empties members, keeps hostname and tokens.
+    exit_job(&log, job_id, 1, 1, ExitReason::Moved);
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            let l = http_send(
+                addr,
+                "GET",
+                &format!("/v1/ingress/lookup?host={host}"),
+                &[("Authorization", &auth_admin)],
+                "",
+            );
+            l.status == 200 && l.body.contains(r#""replicas":[]"#)
+        }),
+        "watcher did not empty members on Moved exit"
+    );
+    assert!(
+        api.service_tokens().verify(1, &svc, &tok).is_some(),
+        "Moved exit must keep tunnel tokens"
+    );
+    let list_stopped = http_send(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[("Authorization", &auth_a)],
+        "",
+    );
+    assert!(list_stopped.body.contains(&host));
+
+    // Resume and place again: member comes back with the same hostname and token.
+    let manifest_bytes = [0xabu8; 32];
+    log.record_manifest_owner(job_id, manifest_bytes)
+        .expect("record manifest owner");
+    let resume_req_id = "63".repeat(16);
+    let manifest_digest = "ab".repeat(32);
+    let resume_resp = http_send(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"{id_str}","manifest_digest":"{manifest_digest}"}}"#
+        ),
+    );
+    assert!(
+        matches!(resume_resp.status, 200 | 201),
+        "resume failed ({}): {}",
+        resume_resp.status,
+        resume_resp.body
+    );
+    place_job(&log, job_id, 2, 2);
+
+    assert!(
+        wait_until(Duration::from_secs(1), || {
+            let l = http_send(
+                addr,
+                "GET",
+                &format!("/v1/ingress/lookup?host={host}"),
+                &[("Authorization", &auth_admin)],
+                "",
+            );
+            l.status == 200
+                && l.body.contains(&format!(r#""job_id":"{id_str}""#))
+                && l.body.contains(r#""port":8080"#)
+                && l.body.contains(r#""state":"ready""#)
+                && !l.body.contains(r#""endpoint""#)
+        }),
+        "watcher did not restore member after stop and resume"
+    );
+    assert!(
+        api.service_tokens().verify(1, &svc, &tok).is_some(),
+        "token must remain valid after resume"
+    );
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_failing_query_job_changes_nothing() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log.clone()).expect("log server");
+    let log_addr = log_server.local_addr();
+
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            1,
+            "tenant-alpha",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let key_a = tenants.issue_api_key(1, "alpha-key").unwrap().plaintext_key;
+    let auth_a = format!("Bearer {key_a}");
+    let auth_admin = "Bearer admin-root";
+
+    let mut api = ApiServer::start(
+        ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::RemoteLog(log_addr),
+        )
+        .with_api_key(Some("admin-root".into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_log_rpc_timeout(Duration::from_millis(100))
+        .with_tunnel_watch_interval(Duration::from_millis(20)),
+    )
+    .expect("start remote-log api");
+    let addr = api.local_addr();
+
+    let (id_str, job_id) = create_sandbox(addr, &auth_a, 0x64);
+    place_job(&shared_log, job_id, 1, 1);
+
+    let created = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"port":8080,"auth_mode":"bearer_token"}"#,
+    );
+    assert_eq!(created.status, 200);
+    let host = extract_json_str(&created.body, "hostname").unwrap();
+    let tok = extract_json_str(&created.body, "token").unwrap();
+    let svc = format!(
+        "tunnel-{}",
+        host.strip_suffix(".apps.rvisor.local").unwrap()
+    );
+    let ver_before = api.ingress().directory_version();
+
+    // Stop the remote log server so every watcher `query_job` fails.
+    drop(log_server);
+    thread::sleep(Duration::from_millis(120));
+
+    assert_eq!(
+        api.ingress().directory_version(),
+        ver_before,
+        "failing query_job must not bump directory version"
+    );
+    let lookup = http_send(
+        addr,
+        "GET",
+        &format!("/v1/ingress/lookup?host={host}"),
+        &[("Authorization", auth_admin)],
+        "",
+    );
+    assert_eq!(lookup.status, 200);
+    assert!(
+        lookup.body.contains(r#""port":8080"#),
+        "failing query_job must preserve member: {}",
+        lookup.body
+    );
+    assert!(
+        api.service_tokens().verify(1, &svc, &tok).is_some(),
+        "failing query_job must preserve token"
+    );
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_noop_round_does_not_bump_version() {
+    let (log, mut api, auth_a, _auth_b, _auth_admin) =
+        start_test_api_with_interval(Duration::from_millis(15));
+    let addr = api.local_addr();
+
+    let (id_str, job_id) = create_sandbox(addr, &auth_a, 0x65);
+    place_job(&log, job_id, 1, 1);
+
+    let created = http_send(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{id_str}/tunnels"),
+        &[
+            ("Authorization", &auth_a),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"port":8080,"auth_mode":"public"}"#,
+    );
+    assert_eq!(created.status, 200);
+
+    let ver_after_create = api.ingress().directory_version();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        api.ingress().directory_version(),
+        ver_after_create,
+        "no-op watcher rounds must not bump directory version"
+    );
+
+    api.shutdown();
+}
+
+#[test]
+fn watcher_server_shutdown_is_prompt() {
+    let (_log, mut api, _auth_a, _auth_b, _auth_admin) =
+        start_test_api_with_interval(Duration::from_secs(60));
+    let started = Instant::now();
+    api.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "server shutdown waited on watcher interval: {elapsed:?}"
+    );
 }
