@@ -34,7 +34,8 @@ use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirect
 use crate::functions::{self, FunctionPoolStore};
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::internal_ingress::{
-    self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter, WakeDemandTracker,
+    self, IngressRemoteSigner, IngressWakeupHandler, SignRateLimiter, VersionWaiterSlots,
+    WakeDemandTracker,
 };
 use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::membership_bridge::{MembershipApiBridge, MembershipApiError, MembershipWorkerView};
@@ -97,6 +98,7 @@ pub(crate) struct ApiState {
     pub(crate) workflows: crate::workflows::WorkflowStore,
     pub(crate) ingress_wakeup_handler: Option<std::sync::Arc<dyn IngressWakeupHandler>>,
     pub(crate) wake_demand: WakeDemandTracker,
+    pub(crate) version_waiters: VersionWaiterSlots,
     pub(crate) ingress_remote_signer: Option<std::sync::Arc<dyn IngressRemoteSigner>>,
     pub(crate) ingress_sign_limiter: SignRateLimiter,
     pub(crate) cron_triggers: CronTriggerStore,

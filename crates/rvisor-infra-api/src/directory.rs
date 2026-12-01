@@ -583,10 +583,100 @@ pub enum IngressServiceLookup {
     NotFound { directory_version: u64 },
 }
 
+mod version_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Monotonic directory version whose only mutating operation notifies waiters.
+    pub(super) struct DirectoryVersion {
+        value: u64,
+    }
+
+    impl DirectoryVersion {
+        pub(super) const fn new(initial: u64) -> Self {
+            Self { value: initial }
+        }
+
+        pub(super) const fn get(&self) -> u64 {
+            self.value
+        }
+
+        /// Advance the version by 1 and wake all parked waiters.
+        pub(super) fn bump(&mut self, signal: &VersionSignal) -> u64 {
+            self.value = self.value.saturating_add(1);
+            signal.publish(self.value);
+            self.value
+        }
+    }
+
+    /// Condvar broadcast paired with [`DirectoryVersion`].
+    pub(super) struct VersionSignal {
+        version: Mutex<u64>,
+        cv: Condvar,
+    }
+
+    impl VersionSignal {
+        pub(super) fn new(initial: u64) -> Self {
+            Self {
+                version: Mutex::new(initial),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn publish(&self, version: u64) {
+            let mut guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            if version > *guard {
+                *guard = version;
+            }
+            self.cv.notify_all();
+        }
+
+        pub(super) fn notify_all(&self) {
+            let _guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+
+        /// Wait until `version > after`, `stop` is signaled, or `timeout` elapses.
+        ///
+        /// Returns `(current_version, stopped)`.
+        pub(super) fn wait_for_version_gt(
+            &self,
+            after: u64,
+            timeout: Duration,
+            stop: Option<&AtomicBool>,
+        ) -> (u64, bool) {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if *guard > after {
+                    return (*guard, false);
+                }
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return (*guard, true);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return (*guard, false);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        }
+    }
+}
+
+use std::sync::atomic::AtomicBool;
+use version_signal::{DirectoryVersion, VersionSignal};
+
 struct IngressDirectoryInner {
     apps_domain: String,
     reserved_domains: BTreeSet<String>,
-    directory_version: u64,
+    directory_version: DirectoryVersion,
     active_wildcard_cert_id: Option<u64>,
     custom_domains: BTreeMap<String, CustomDomainRecord>,
     routes: BTreeMap<String, IngressRouteRecord>,
@@ -714,6 +804,7 @@ fn index_route(
 #[derive(Clone)]
 pub struct IngressDirectory {
     inner: Arc<RwLock<IngressDirectoryInner>>,
+    version_signal: Arc<VersionSignal>,
 }
 
 impl Default for IngressDirectory {
@@ -730,7 +821,7 @@ impl fmt::Debug for IngressDirectory {
             .map(|g| {
                 (
                     g.apps_domain.clone(),
-                    g.directory_version,
+                    g.directory_version.get(),
                     g.routes.len(),
                     g.custom_domains.len(),
                 )
@@ -771,7 +862,7 @@ impl IngressDirectory {
             inner: Arc::new(RwLock::new(IngressDirectoryInner {
                 apps_domain: normalized,
                 reserved_domains,
-                directory_version: 1,
+                directory_version: DirectoryVersion::new(1),
                 active_wildcard_cert_id: None,
                 custom_domains: BTreeMap::new(),
                 routes: BTreeMap::new(),
@@ -779,6 +870,7 @@ impl IngressDirectory {
                 service_hosts: HashMap::new(),
                 released: ReleasedLabels::default(),
             })),
+            version_signal: Arc::new(VersionSignal::new(1)),
         })
     }
 
@@ -797,6 +889,25 @@ impl IngressDirectory {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .directory_version
+            .get()
+    }
+
+    /// Wait until `directory_version` exceeds `after`, `stop` is signaled, or `timeout` elapses.
+    ///
+    /// Returns `(current_version, stopped)`.
+    pub(crate) fn wait_for_version_gt(
+        &self,
+        after: u64,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> (u64, bool) {
+        self.version_signal
+            .wait_for_version_gt(after, timeout, stop)
+    }
+
+    /// Wake all threads currently parked in [`Self::wait_for_version_gt`] (used on shutdown).
+    pub(crate) fn notify_waiters(&self) {
+        self.version_signal.notify_all();
     }
 
     /// Return the active platform wildcard certificate ID advertised on wildcard route lookups.
@@ -826,8 +937,8 @@ impl IngressDirectory {
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.active_wildcard_cert_id = Some(cert_id);
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        Ok(guard.directory_version)
+        let ver = guard.directory_version.bump(&self.version_signal);
+        Ok(ver)
     }
 
     /// Register an additional explicit control-plane reserved domain (e.g. `control.rvisor.dev`).
@@ -835,7 +946,7 @@ impl IngressDirectory {
         let host = normalize_hostname(raw_host)?;
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.reserved_domains.insert(host);
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        guard.directory_version.bump(&self.version_signal);
         Ok(())
     }
 
@@ -883,8 +994,7 @@ impl IngressDirectory {
         fill_random_bytes(&mut token_bytes).map_err(DirectoryError::RngFailed)?;
         let txt_token = format!("rvisor-verify={}", encode_hex(&token_bytes));
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let rec = CustomDomainRecord {
             hostname: host.clone(),
             tenant_id,
@@ -934,8 +1044,7 @@ impl IngressDirectory {
             }
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let now = now_unix_ms();
         let updated = CustomDomainRecord {
             hostname: host.clone(),
@@ -970,8 +1079,7 @@ impl IngressDirectory {
             )));
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let updated = CustomDomainRecord {
             hostname: host.clone(),
             tenant_id: existing.tenant_id,
@@ -1032,13 +1140,13 @@ impl IngressDirectory {
             return Err(DirectoryError::DomainRevoked(host));
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version.bump(&self.version_signal);
         let entry = AcmeHttp01Challenge {
             hostname: host.clone(),
             tenant_id: domain.tenant_id,
             token: token.to_owned(),
             key_authorization: key_auth.to_owned(),
-            version: guard.directory_version,
+            version: ver,
         };
         guard
             .acme_http01
@@ -1214,8 +1322,7 @@ impl IngressDirectory {
             }
         }
 
-        guard.directory_version = guard.directory_version.saturating_add(1);
-        let ver = guard.directory_version;
+        let ver = guard.directory_version.bump(&self.version_signal);
         let rec = IngressRouteRecord {
             hostname: host.clone(),
             tenant_id,
@@ -1254,7 +1361,7 @@ impl IngressDirectory {
             )));
         }
         let removed = guard.routes.remove(&host);
-        guard.directory_version = guard.directory_version.saturating_add(1);
+        let ver = guard.directory_version.bump(&self.version_signal);
         if let Some(r) = &removed {
             let inner = &mut *guard;
             index_route(&mut inner.service_hosts, r, false);
@@ -1266,7 +1373,6 @@ impl IngressDirectory {
         }
         // Tombstone: a verified custom domain whose route is deleted needs fresh proof before
         // anyone (its old owner included) can route it again, so a dangling CNAME is inert.
-        let ver = guard.directory_version;
         if removed
             .as_ref()
             .is_some_and(|r| r.domain_kind == DomainKind::Custom)
@@ -1287,7 +1393,7 @@ impl IngressDirectory {
     pub fn service_auth(&self, service_id: &str) -> Option<(TenantId, ServiceAuthMode, u64)> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         effective_service_auth(&guard, service_id.trim())
-            .map(|(owner, mode)| (owner, mode, guard.directory_version))
+            .map(|(owner, mode)| (owner, mode, guard.directory_version.get()))
     }
 
     /// Fail-closed SNI hostname lookup consumed by `rvisor-infra-edge`.
@@ -1299,7 +1405,7 @@ impl IngressDirectory {
     /// - Always returns the current monotonic `directory_version` for cache invalidation.
     pub fn lookup(&self, raw_host: &str) -> IngressLookupOutcome {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let dir_ver = guard.directory_version;
+        let dir_ver = guard.directory_version.get();
 
         let Ok(host) = normalize_hostname(raw_host) else {
             return IngressLookupOutcome::InvalidHostname {
@@ -1421,7 +1527,7 @@ impl IngressDirectory {
         preferred_hostname: Option<&str>,
     ) -> IngressServiceLookup {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let dir_ver = guard.directory_version;
+        let dir_ver = guard.directory_version.get();
         let service_id = service_id.trim();
         if service_id.is_empty() {
             return IngressServiceLookup::NotFound {

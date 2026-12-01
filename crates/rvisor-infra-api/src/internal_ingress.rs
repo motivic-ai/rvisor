@@ -20,9 +20,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ring::rand::SystemRandom;
@@ -55,6 +54,15 @@ pub const DEFAULT_WAKEUP_TIMEOUT_MS: u64 = 5_000;
 
 /// Upper bound on wakeup wait timeout (ms) enforced by [`DefaultIngressWakeupHandler`].
 pub const MAX_WAKEUP_TIMEOUT_MS: u64 = 60_000;
+
+/// Path of the directory version long-poll endpoint.
+pub const INGRESS_VERSION_PATH: &str = "/v1/internal/ingress/version";
+
+/// Upper bound on `timeout_ms` for `GET /v1/internal/ingress/version` (30 s).
+pub const MAX_VERSION_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Default cap on concurrently parked `GET /v1/internal/ingress/version` waiters.
+pub const DEFAULT_MAX_VERSION_WAITERS: usize = 64;
 
 /// Default sustained per-tenant remote TLS signing rate (requests/sec).
 pub const DEFAULT_INGRESS_SIGN_RATE_PER_SEC: u32 = 100;
@@ -91,7 +99,39 @@ const TLS13_SERVER_CERT_VERIFY_SHA256_B64_LEN: usize = 176;
 /// Exact RFC 4648 padded Base64 length for a 146-byte SHA-384 signing payload (`ceil(146 / 3) * 4`).
 const TLS13_SERVER_CERT_VERIFY_SHA384_B64_LEN: usize = 196;
 
-const WAKEUP_POLL_SLICE: Duration = Duration::from_millis(10);
+/// Bounded concurrent waiter counter for `GET /v1/internal/ingress/version`,
+/// kept below `max_connections` so parked long-pollers cannot starve normal requests.
+#[derive(Debug)]
+pub(crate) struct VersionWaiterSlots {
+    used: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl VersionWaiterSlots {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<VersionWaiterGuard> {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(VersionWaiterGuard(Arc::clone(&self.used)))
+    }
+}
+
+struct VersionWaiterGuard(Arc<AtomicUsize>);
+
+impl Drop for VersionWaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // ============================================================================
 // 1. Scale-From-Zero Wakeup Trait & Default Implementation
@@ -431,7 +471,7 @@ fn default_wakeup_service(
                     });
                 }
                 let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(WAKEUP_POLL_SLICE));
+                let _ = ingress.wait_for_version_gt(directory_version, remaining, stop);
             }
         }
     }
@@ -831,7 +871,8 @@ pub fn build_tls13_server_cert_verify_payload(transcript_hash: &[u8]) -> Result<
 // 3. HTTP Route Dispatchers & Handlers
 // ============================================================================
 
-/// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch` and `/sign`).
+/// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch`, `/sign`,
+/// `/service-auth*`, and `/version`).
 pub(crate) fn is_internal_signer_path(path: &str) -> bool {
     matches!(
         path,
@@ -839,6 +880,7 @@ pub(crate) fn is_internal_signer_path(path: &str) -> bool {
             | "/v1/internal/ingress/sign"
             | SERVICE_AUTH_SNAPSHOT_PATH
             | SERVICE_AUTH_VERIFY_PATH
+            | INGRESS_VERSION_PATH
     )
 }
 
@@ -967,6 +1009,20 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
             .with_header("Allow", "GET, HEAD");
         }
         return handle_internal_service_auth_snapshot(req, state, signer_auth.router_scope());
+    }
+
+    if req.path == INGRESS_VERSION_PATH {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            )
+            .with_header("Allow", "GET, HEAD");
+        }
+        return handle_internal_ingress_version(req, state);
     }
 
     if (req.path == "/v1/internal/ingress/certs/fetch" || req.path == SERVICE_AUTH_VERIFY_PATH)
@@ -1384,6 +1440,76 @@ fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> Http
             ingress.directory_version(),
         ),
     }
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint 2B: `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>`
+// ----------------------------------------------------------------------------
+
+fn parse_required_u64_query(req: &HttpRequest, name: &str) -> Result<u64, String> {
+    let Some(raw) = req.query_param(name) else {
+        return Err(format!("missing required `{name}` query parameter"));
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid `{name}` query parameter `{raw}`"));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid `{name}` query parameter `{raw}`"))
+}
+
+fn directory_version_response(version: u64) -> HttpResponse {
+    let mut out = JsonObject::new();
+    out.insert("directory_version".into(), JsonValue::from(version));
+    HttpResponse::json(200, "OK", &JsonValue::Object(out))
+}
+
+fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpResponse {
+    let dir_ver = state.ingress.directory_version();
+    let after = match parse_required_u64_query(req, "after") {
+        Ok(v) => v,
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+    let timeout_ms = match parse_required_u64_query(req, "timeout_ms") {
+        Ok(v) => v.min(MAX_VERSION_WAIT_TIMEOUT_MS),
+        Err(msg) => {
+            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+        }
+    };
+
+    let cur_ver = state.ingress.directory_version();
+    if cur_ver > after || timeout_ms == 0 {
+        return directory_version_response(cur_ver);
+    }
+
+    let Some(_slot) = state.version_waiters.try_acquire() else {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "too_many_waiters",
+            "maximum concurrent ingress version waiters reached",
+            state.ingress.directory_version(),
+        )
+        .with_header("Retry-After", "1");
+    };
+
+    let (ver, stopped) = state.ingress.wait_for_version_gt(
+        after,
+        Duration::from_millis(timeout_ms),
+        Some(&state.stop),
+    );
+    if stopped && ver <= after {
+        return error_with_dir_version(
+            503,
+            "Service Unavailable",
+            "server_shutting_down",
+            "API server is shutting down",
+            ver,
+        )
+        .with_header("Retry-After", "1");
+    }
+    directory_version_response(ver)
 }
 
 // ----------------------------------------------------------------------------

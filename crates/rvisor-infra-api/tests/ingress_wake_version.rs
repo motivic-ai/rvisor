@@ -23,6 +23,7 @@ const TENANT_ID: u64 = 10;
 
 struct Resp {
     status: u16,
+    headers: String,
     body: String,
 }
 
@@ -59,6 +60,7 @@ fn http_req_timeout(
         .unwrap();
     Resp {
         status,
+        headers: head.to_owned(),
         body: resp_body.to_owned(),
     }
 }
@@ -557,4 +559,363 @@ fn ingress_lookup_exposes_hold_settings_when_set_omits_when_unset_and_refuses_ze
     assert_eq!(l_after.status, 200, "body={}", l_after.body);
     assert_eq!(json_u64(&l_after.body, "hold_timeout_ms"), Some(7_500));
     assert!(!l_after.body.contains("max_held"));
+}
+
+// ============================================================================
+// 3. Directory version long-poll (`GET /v1/internal/ingress/version`)
+// ============================================================================
+
+#[test]
+fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            TENANT_ID,
+            "tenant-lp",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let tenant_key = tenants
+        .issue_api_key(TENANT_ID, "tenant-lp-key")
+        .unwrap()
+        .plaintext_key;
+
+    let signer_token = "ingress-signer-version-token-01";
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_ingress_signer_token(Some(signer_token.into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap());
+    let api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    // Seed one route so directory_version >= 1 and issue a scoped router token.
+    let seed = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(seed.status, 201, "body={}", seed.body);
+    let v1 = json_u64(&seed.body, "directory_version").expect("seed directory_version");
+    assert!(v1 >= 1);
+
+    let rt_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/services/svc-lp/router-tokens",
+        r#"{"label":"edge-lp"}"#,
+    );
+    assert_eq!(rt_resp.status, 201, "body={}", rt_resp.body);
+    let router_token = rt_resp
+        .body
+        .split(r#""token":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("router token")
+        .to_owned();
+
+    // 1. Auth checks: unauthenticated -> 401 + WWW-Authenticate; bad token -> 401;
+    //    tenant key -> 403; admin, signer token, and scoped router token -> 200.
+    let no_auth = http_req(
+        addr,
+        None,
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(no_auth.status, 401, "body={}", no_auth.body);
+    assert!(
+        no_auth
+            .headers
+            .to_ascii_lowercase()
+            .contains("www-authenticate: bearer"),
+        "headers={}",
+        no_auth.headers
+    );
+
+    let bad_auth = http_req(
+        addr,
+        Some("wrong-token"),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(bad_auth.status, 401, "body={}", bad_auth.body);
+
+    let tenant_auth = http_req(
+        addr,
+        Some(&tenant_key),
+        "GET",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(tenant_auth.status, 403, "body={}", tenant_auth.body);
+
+    for tok in [ADMIN_KEY, signer_token, router_token.as_str()] {
+        let t0 = Instant::now();
+        let ok = http_req(
+            addr,
+            Some(tok),
+            "GET",
+            "/v1/internal/ingress/version?after=0&timeout_ms=5000",
+            "",
+        );
+        assert_eq!(ok.status, 200, "body={}", ok.body);
+        assert_eq!(json_u64(&ok.body, "directory_version"), Some(v1));
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "already-above-after must return immediately, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // 2. Validation: missing or malformed `after`/`timeout_ms` -> 400; POST -> 405.
+    for bad_path in [
+        "/v1/internal/ingress/version",
+        "/v1/internal/ingress/version?after=0",
+        "/v1/internal/ingress/version?timeout_ms=100",
+        "/v1/internal/ingress/version?after=-1&timeout_ms=100",
+        "/v1/internal/ingress/version?after=abc&timeout_ms=100",
+        "/v1/internal/ingress/version?after=0&timeout_ms=abc",
+        "/v1/internal/ingress/version?after=0&timeout_ms=-5",
+        "/v1/internal/ingress/version?after=&timeout_ms=100",
+    ] {
+        let r = http_req(addr, Some(ADMIN_KEY), "GET", bad_path, "");
+        assert_eq!(r.status, 400, "path={bad_path} body={}", r.body);
+    }
+    let wrong_method = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/version?after=0&timeout_ms=100",
+        "",
+    );
+    assert_eq!(wrong_method.status, 405, "body={}", wrong_method.body);
+
+    // 3. Timeout with no version change returns unchanged version (<= after).
+    let t_to = Instant::now();
+    let timed_out = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=150"),
+        "",
+    );
+    let to_elapsed = t_to.elapsed();
+    assert_eq!(timed_out.status, 200, "body={}", timed_out.body);
+    assert_eq!(json_u64(&timed_out.body, "directory_version"), Some(v1));
+    assert!(
+        to_elapsed >= Duration::from_millis(100),
+        "expected wait near 150ms, elapsed={to_elapsed:?}"
+    );
+
+    // 4. Blocks and returns well before timeout when a directory change bumps the version.
+    let waiter = thread::spawn(move || {
+        let t0 = Instant::now();
+        let resp = http_req_timeout(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/internal/ingress/version?after={v1}&timeout_ms=5000"),
+            "",
+            Duration::from_secs(10),
+        );
+        (resp, t0.elapsed())
+    });
+    thread::sleep(Duration::from_millis(80));
+    let bump = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
+    );
+    assert_eq!(bump.status, 201, "body={}", bump.body);
+    let v2 = json_u64(&bump.body, "directory_version").expect("v2");
+    assert!(v2 > v1);
+
+    let (w_resp, w_elapsed) = waiter.join().expect("waiter thread");
+    assert_eq!(w_resp.status, 200, "body={}", w_resp.body);
+    assert_eq!(json_u64(&w_resp.body, "directory_version"), Some(v2));
+    assert!(
+        w_elapsed < Duration::from_millis(2500),
+        "expected wake before 5000ms timeout, elapsed={w_elapsed:?}"
+    );
+
+    // 5. Fanout: many concurrent waiters are all woken by a single bump.
+    const FANOUT: usize = 8;
+    let handles: Vec<_> = (0..FANOUT)
+        .map(|_| {
+            thread::spawn(move || {
+                let t0 = Instant::now();
+                let resp = http_req_timeout(
+                    addr,
+                    Some(signer_token),
+                    "GET",
+                    &format!("/v1/internal/ingress/version?after={v2}&timeout_ms=5000"),
+                    "",
+                    Duration::from_secs(10),
+                );
+                (resp, t0.elapsed())
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    let bump2 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "PUT",
+        "/v1/ingress/routes",
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"0:2","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
+    );
+    assert_eq!(bump2.status, 201, "body={}", bump2.body);
+    let v3 = json_u64(&bump2.body, "directory_version").expect("v3");
+    assert!(v3 > v2);
+
+    for (idx, h) in handles.into_iter().enumerate() {
+        let (resp, elapsed) = h.join().expect("fanout waiter");
+        assert_eq!(resp.status, 200, "waiter {idx} body={}", resp.body);
+        assert_eq!(
+            json_u64(&resp.body, "directory_version"),
+            Some(v3),
+            "waiter {idx}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "waiter {idx} took too long: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn ingress_version_long_poll_waiter_bound_and_prompt_shutdown() {
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            TENANT_ID,
+            "tenant-bound",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+
+    let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let cfg = ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+        .with_api_key(Some(ADMIN_KEY.into()))
+        .with_tenants(tenants)
+        .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap())
+        .with_max_version_waiters(2);
+    let mut api = ApiServer::start(cfg).expect("start api");
+    let addr = api.local_addr();
+
+    let v0 = api.ingress().directory_version();
+
+    // Park 2 waiters (filling the configured cap of 2).
+    let w1 = thread::spawn(move || {
+        http_req_timeout(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+            "",
+            Duration::from_secs(10),
+        )
+    });
+    let w2 = thread::spawn(move || {
+        http_req_timeout(
+            addr,
+            Some(ADMIN_KEY),
+            "GET",
+            &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+            "",
+            Duration::from_secs(10),
+        )
+    });
+
+    // Let w1 and w2 enter the long-poll before issuing the 3rd request so neither loses
+    // the slot race to the probe.
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !w1.is_finished() && !w2.is_finished(),
+        "w1 and w2 should be parked"
+    );
+
+    let rejected = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "GET",
+        &format!("/v1/internal/ingress/version?after={v0}&timeout_ms=5000"),
+        "",
+    );
+    assert_eq!(
+        rejected.status, 503,
+        "3rd concurrent waiter must receive 503 when cap=2 is full; body={}",
+        rejected.body
+    );
+    assert!(
+        rejected.body.contains("too_many_waiters"),
+        "body={}",
+        rejected.body
+    );
+    assert!(
+        rejected
+            .headers
+            .to_ascii_lowercase()
+            .contains("retry-after:"),
+        "headers={}",
+        rejected.headers
+    );
+
+    // Bump version so the 2 parked waiters wake and release their slots.
+    let seed = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"bound.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-bound","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(seed.status, 201, "body={}", seed.body);
+    let v1 = json_u64(&seed.body, "directory_version").expect("v1");
+    assert!(v1 > v0);
+
+    let r1 = w1.join().expect("w1");
+    let r2 = w2.join().expect("w2");
+    assert_eq!(r1.status, 200, "r1={}", r1.body);
+    assert_eq!(r2.status, 200, "r2={}", r2.body);
+    assert_eq!(json_u64(&r1.body, "directory_version"), Some(v1));
+    assert_eq!(json_u64(&r2.body, "directory_version"), Some(v1));
+
+    // Park one waiter with a long timeout (30 s, also testing clamping with 999999),
+    // then shut down the API server and verify shutdown does not hang.
+    let parked = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).expect("connect parked");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /v1/internal/ingress/version?after={v1}&timeout_ms=999999 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN_KEY}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        raw
+    });
+    thread::sleep(Duration::from_millis(80));
+
+    let shut_start = Instant::now();
+    api.shutdown();
+    let shut_elapsed = shut_start.elapsed();
+    assert!(
+        shut_elapsed < Duration::from_secs(2),
+        "ApiServer::shutdown hung with parked version waiter: {shut_elapsed:?}"
+    );
+
+    let parked_raw = parked.join().expect("parked waiter exited");
+    assert!(
+        parked_raw.is_empty()
+            || parked_raw.starts_with("HTTP/1.1 503 ")
+            || parked_raw.starts_with("HTTP/1.1 200 "),
+        "unexpected shutdown response: {parked_raw}"
+    );
 }

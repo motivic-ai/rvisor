@@ -64,10 +64,11 @@ pub use functions::{
     MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, validate_function_name,
 };
 pub use internal_ingress::{
-    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_WAKEUP_TIMEOUT_MS,
-    DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
-    IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
-    IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
+    DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
+    DEFAULT_WAKEUP_TIMEOUT_MS, DefaultIngressWakeupHandler, INGRESS_VERSION_PATH,
+    IngressRemoteSigner, IngressSignError, IngressSignRateLimit, IngressSignRequest,
+    IngressSignScheme, IngressWakeupError, IngressWakeupHandler, IngressWakeupRequest,
+    IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS, MAX_VERSION_WAIT_TIMEOUT_MS,
     MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, ServiceWakeDemand, TLS13_CERT_VERIFY_SPACES,
     TLS13_SERVER_CERT_VERIFY_CONTEXT, TLS13_SERVER_CERT_VERIFY_PREFIX_LEN,
     TLS13_SERVER_CERT_VERIFY_SHA256_LEN, TLS13_SERVER_CERT_VERIFY_SHA384_LEN,
@@ -113,7 +114,7 @@ pub use workflows::{
 };
 
 use backend::LogBackend;
-use internal_ingress::{SignRateLimiter, WakeDemandTracker};
+use internal_ingress::{SignRateLimiter, VersionWaiterSlots, WakeDemandTracker};
 use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
@@ -198,6 +199,10 @@ pub struct ApiConfig {
     pub attach_ticket_issuer: Option<Arc<rvisor_infra_svid::AttachTicketIssuer>>,
     /// TTL in milliseconds for issued direct-attach tickets.
     pub attach_ticket_ttl_ms: u64,
+    /// Maximum concurrently parked `GET /v1/internal/ingress/version` long-poll waiters.
+    /// Clamped at startup to at most `max_connections / 2` (min 1) so waiters cannot starve
+    /// normal lookup and mutation requests.
+    pub max_version_waiters: usize,
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
@@ -253,6 +258,7 @@ impl fmt::Debug for ApiConfig {
                 &self.attach_ticket_issuer.as_ref().map(|_| "<configured>"),
             )
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
+            .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .finish()
     }
@@ -282,6 +288,7 @@ impl ApiConfig {
             membership: None,
             spec_store: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_version_waiters: DEFAULT_MAX_VERSION_WAITERS,
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
@@ -402,6 +409,12 @@ impl ApiConfig {
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Override the maximum concurrently parked `GET /v1/internal/ingress/version` waiters.
+    pub fn with_max_version_waiters(mut self, max_waiters: usize) -> Self {
+        self.max_version_waiters = max_waiters;
         self
     }
 
@@ -564,6 +577,9 @@ impl ApiServer {
             workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
+            version_waiters: VersionWaiterSlots::new(
+                config.max_version_waiters.min((max_connections / 2).max(1)),
+            ),
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
@@ -774,6 +790,7 @@ impl ApiServer {
     /// per-shard batching submitters to finish.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.state.ingress.notify_waiters();
         if let Some(mut rpc) = self.rpc_server.take() {
             rpc.shutdown();
         }
