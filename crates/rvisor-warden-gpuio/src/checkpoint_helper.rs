@@ -494,21 +494,28 @@ fn undo_quiesce<C: CudaCheckpointCallee + ?Sized>(
     locked: &[i32],
     checkpointed: &[i32],
 ) -> Vec<String> {
+    let saved_loc = PANIC_LOC.with(|c| c.borrow().clone());
     let mut errors = Vec::new();
     let mut failed_restore = Vec::new();
     for &pid in checkpointed.iter().rev() {
-        if let Err(err) = callee.restore(pid, &[]) {
-            failed_restore.push(pid);
-            errors.push(format!("pid {pid} restore: {err}"));
+        match panic::catch_unwind(panic::AssertUnwindSafe(|| callee.restore(pid, &[]))) {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => errors.push(format!("pid {pid} restore: {err}")),
+            Err(_) => errors.push(format!("pid {pid} restore: panic during undo")),
         }
+        failed_restore.push(pid);
     }
     for &pid in locked.iter().rev() {
-        if !failed_restore.contains(&pid)
-            && let Err(err) = callee.unlock(pid)
-        {
-            errors.push(format!("pid {pid} unlock: {err}"));
+        if failed_restore.contains(&pid) {
+            continue;
+        }
+        match panic::catch_unwind(panic::AssertUnwindSafe(|| callee.unlock(pid))) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => errors.push(format!("pid {pid} unlock: {err}")),
+            Err(_) => errors.push(format!("pid {pid} unlock: panic during undo")),
         }
     }
+    PANIC_LOC.with(|c| *c.borrow_mut() = saved_loc);
     errors
 }
 
@@ -523,9 +530,7 @@ fn finish_quiesce_failure<C: CudaCheckpointCallee + ?Sized>(
     if locked.is_empty() && checkpointed.is_empty() {
         return Outcome::new(base_code, format!("{tag}: {reason}; locked 0"));
     }
-    set_panic_undo(Some("undo failed: panic during undo".to_owned()));
     let undo_errors = undo_quiesce(callee, locked, checkpointed);
-    set_panic_undo(None);
     if undo_errors.is_empty() {
         Outcome::new(base_code, format!("{tag}: {reason}; undo ok"))
     } else {
@@ -664,16 +669,7 @@ where
     impl<C: CudaCheckpointCallee + ?Sized> Drop for UndoGuard<'_, C> {
         fn drop(&mut self) {
             if self.armed && (!self.locked.is_empty() || !self.checkpointed.is_empty()) {
-                let saved_loc = PANIC_LOC.with(|c| c.borrow().clone());
-                match panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                    undo_quiesce(self.callee, &self.locked, &self.checkpointed)
-                })) {
-                    Ok(errs) => record_panic_undo(errs),
-                    Err(_) => {
-                        PANIC_LOC.with(|c| *c.borrow_mut() = saved_loc);
-                        set_panic_undo(Some("undo failed: panic during undo".to_owned()));
-                    }
-                }
+                record_panic_undo(undo_quiesce(self.callee, &self.locked, &self.checkpointed));
             }
         }
     }
@@ -719,7 +715,6 @@ where
         }
     }
     if active.is_empty() {
-        guard.armed = false;
         return Outcome::new(EXIT_OK, "ok: quiesce 0 processes");
     }
 
@@ -1372,17 +1367,13 @@ thread_local! {
     static PANIC_UNDO: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn set_panic_undo(status: Option<String>) {
-    PANIC_UNDO.with(|c| *c.borrow_mut() = status);
-}
-
 fn record_panic_undo(errs: Vec<String>) {
     let status = if errs.is_empty() {
         "undo ok".to_owned()
     } else {
         format!("undo failed: {}", errs.join("; "))
     };
-    set_panic_undo(Some(status));
+    PANIC_UNDO.with(|c| *c.borrow_mut() = Some(status));
 }
 
 fn install_quiet_panic_hook() {
@@ -1404,7 +1395,7 @@ where
     E: FnOnce(&Outcome) -> i32,
 {
     PANIC_LOC.with(|c| *c.borrow_mut() = None);
-    set_panic_undo(None);
+    PANIC_UNDO.with(|c| *c.borrow_mut() = None);
     let result = panic::catch_unwind(f);
     let loc = PANIC_LOC.with(|c| c.borrow_mut().take());
     let undo = PANIC_UNDO.with(|c| c.borrow_mut().take());
@@ -2593,31 +2584,24 @@ mod tests {
         let flag = AtomicBool::new(false);
         let long_msg = "x".repeat(300);
 
-        let mut callee_ok = ScriptedCallee::for_test(None);
-        callee_ok
-            .hooks
-            .panic_on
-            .push((CheckpointOp::Checkpoint, 200, long_msg.clone()));
-        let line_ok = run_quiesce_panic(&mut callee_ok, &[100, 200, 300], &flag);
-        assert!(
-            line_ok.contains("undo ok") && line_ok.ends_with("..."),
-            "{line_ok}"
-        );
-
-        let mut callee_fail = ScriptedCallee::for_test(None);
-        callee_fail
-            .hooks
-            .panic_on
-            .push((CheckpointOp::Checkpoint, 200, long_msg));
-        callee_fail
-            .hooks
-            .unlock_errors
-            .insert(300, driver_err("cuCheckpointProcessUnlock"));
-        let line_fail = run_quiesce_panic(&mut callee_fail, &[100, 200, 300], &flag);
-        assert!(
-            line_fail.contains("undo failed") && line_fail.ends_with("..."),
-            "{line_fail}"
-        );
+        for (fail_unlock, expected_status) in [(false, "undo ok"), (true, "undo failed")] {
+            let mut callee = ScriptedCallee::for_test(None);
+            callee
+                .hooks
+                .panic_on
+                .push((CheckpointOp::Checkpoint, 200, long_msg.clone()));
+            if fail_unlock {
+                callee
+                    .hooks
+                    .unlock_errors
+                    .insert(300, driver_err("cuCheckpointProcessUnlock"));
+            }
+            let line = run_quiesce_panic(&mut callee, &[100, 200, 300], &flag);
+            assert!(
+                line.contains(expected_status) && line.ends_with("..."),
+                "{line}"
+            );
+        }
 
         let pids: Vec<i32> = (100..110).collect();
         let mut callee_many = ScriptedCallee::for_test(None);
@@ -2641,42 +2625,182 @@ mod tests {
 
     #[test]
     fn quiesce_panic_during_undo_reports_undo_failed_without_abort() {
+        let pids = [100, 200, 300];
         let flag = AtomicBool::new(false);
-        let expected = "failed: internal panic; undo failed: panic during undo: ";
 
-        let mut callee_drop = ScriptedCallee::for_test(None);
-        callee_drop.hooks.panic_on = vec![
-            (CheckpointOp::Checkpoint, 200, "ckpt-boom".into()),
-            (CheckpointOp::Unlock, 300, "unlock-boom".into()),
-        ];
-        let line_drop = run_quiesce_panic(&mut callee_drop, &[100, 200, 300], &flag);
-        assert!(
-            line_drop.starts_with(expected) && line_drop.contains("ckpt-boom"),
-            "{line_drop}"
+        for (undo_op, undo_pid, fail_pid, interrupt_pid, expected_undo, stuck_state) in [
+            (
+                CheckpointOp::Unlock,
+                300,
+                200,
+                100,
+                "pid 300 unlock: panic during undo",
+                CuCheckpointState::Locked,
+            ),
+            (
+                CheckpointOp::Restore,
+                200,
+                300,
+                200,
+                "pid 200 restore: panic during undo",
+                CuCheckpointState::Checkpointed,
+            ),
+        ] {
+            let check_states = |callee: &ScriptedCallee| {
+                for pid in pids {
+                    let expected = if pid == undo_pid {
+                        stuck_state
+                    } else {
+                        CuCheckpointState::Running
+                    };
+                    assert_eq!(callee.current_state(pid), expected, "pid {pid}");
+                }
+                if undo_op == CheckpointOp::Restore {
+                    assert!(callee.hooks.ops.contains(&(CheckpointOp::Restore, 100)));
+                    assert!(!callee.hooks.ops.contains(&(CheckpointOp::Unlock, undo_pid)));
+                }
+            };
+
+            let mut callee_drop = ScriptedCallee::for_test(None);
+            callee_drop.hooks.panic_on = vec![
+                (CheckpointOp::Checkpoint, fail_pid, "ckpt-boom".into()),
+                (undo_op, undo_pid, "undo-boom".into()),
+            ];
+            let line_drop = run_quiesce_panic(&mut callee_drop, &pids, &flag);
+            assert_eq!(
+                line_drop,
+                format!("failed: internal panic; undo failed: {expected_undo}: ckpt-boom")
+            );
+            check_states(&callee_drop);
+
+            let err = driver_err("cuCheckpointProcessCheckpoint");
+            let mut callee_op = ScriptedCallee::for_test(None);
+            callee_op
+                .hooks
+                .checkpoint_errors
+                .insert(fail_pid, err.clone());
+            callee_op
+                .hooks
+                .panic_on
+                .push((undo_op, undo_pid, "undo-boom".into()));
+            let out_op = quiesce_with(
+                &pids,
+                true,
+                1000,
+                &mut callee_op,
+                |_| Ok(PLAIN_MAPS.into()),
+                |_| true,
+                &flag,
+            );
+            assert_eq!(out_op.exit_code, EXIT_FAILED);
+            assert_bounded_single_line(&out_op.line);
+            assert_eq!(
+                out_op.line,
+                format!("failed: pid {fail_pid} checkpoint: {err}; undo failed: {expected_undo}")
+            );
+            check_states(&callee_op);
+
+            let sig_flag = Arc::new(AtomicBool::new(false));
+            let mut callee_fail = ScriptedCallee::for_test(None);
+            callee_fail.hooks.interrupt_on = Some((
+                CheckpointOp::Checkpoint,
+                interrupt_pid,
+                Arc::clone(&sig_flag),
+            ));
+            callee_fail
+                .hooks
+                .panic_on
+                .push((undo_op, undo_pid, "undo-boom".into()));
+            let out_fail = quiesce_with(
+                &pids,
+                true,
+                1000,
+                &mut callee_fail,
+                |_| Ok(PLAIN_MAPS.into()),
+                |_| true,
+                &sig_flag,
+            );
+            assert_eq!(out_fail.exit_code, EXIT_FAILED);
+            assert_bounded_single_line(&out_fail.line);
+            assert_eq!(
+                out_fail.line,
+                format!("failed: interrupted by signal; undo failed: {expected_undo}")
+            );
+            check_states(&callee_fail);
+        }
+    }
+
+    #[test]
+    fn panic_hook_preserves_original_location_when_undo_panics() {
+        const CHILD_ENV: &str = "RVISOR_TEST_PANIC_UNDO_LOC_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::sync::atomic::AtomicU32;
+            install_quiet_panic_hook();
+            let flag = AtomicBool::new(false);
+            let mut callee = ScriptedCallee::for_test(None);
+            callee
+                .hooks
+                .panic_on
+                .push((CheckpointOp::Unlock, 200, "undo-boom".into()));
+            let panic_line = AtomicU32::new(0);
+            let mut reads = 0usize;
+            let code = run_catching_panics(
+                panic::AssertUnwindSafe(|| {
+                    quiesce_with(
+                        &[100, 200],
+                        true,
+                        1000,
+                        &mut callee,
+                        |_| {
+                            reads += 1;
+                            if reads == 3 {
+                                panic_line.store(line!() + 1, Ordering::Relaxed);
+                                panic!("orig-boom");
+                            }
+                            Ok(PLAIN_MAPS.into())
+                        },
+                        |_| true,
+                        &flag,
+                    )
+                    .exit_code
+                }),
+                |o| {
+                    let expected = format!(
+                        "failed: internal panic; undo failed: pid 200 unlock: panic during undo: checkpoint_helper.rs:{}: orig-boom",
+                        panic_line.load(Ordering::Relaxed)
+                    );
+                    assert_eq!(o.line, expected);
+                    emit_outcome(o)
+                },
+            );
+            assert_eq!(callee.current_state(100), CuCheckpointState::Running);
+            assert_eq!(callee.current_state(200), CuCheckpointState::Locked);
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            std::process::exit(code);
+        }
+
+        let out = run_test_subprocess(
+            "checkpoint_helper::tests::panic_hook_preserves_original_location_when_undo_panics",
+            CHILD_ENV,
         );
-
-        let mut callee_op_err = ScriptedCallee::for_test(None);
-        callee_op_err
-            .hooks
-            .checkpoint_errors
-            .insert(200, driver_err("cuCheckpointProcessCheckpoint"));
-        callee_op_err
-            .hooks
-            .panic_on
-            .push((CheckpointOp::Unlock, 300, "unlock-boom".into()));
-        let line_op = run_quiesce_panic(&mut callee_op_err, &[100, 200, 300], &flag);
-        assert!(line_op.starts_with(expected), "{line_op}");
-
-        let sig_flag = Arc::new(AtomicBool::new(false));
-        let mut callee_fail = ScriptedCallee::for_test(None);
-        callee_fail.hooks.interrupt_on =
-            Some((CheckpointOp::Checkpoint, 100, Arc::clone(&sig_flag)));
-        callee_fail
-            .hooks
-            .panic_on
-            .push((CheckpointOp::Unlock, 200, "unlock-boom".into()));
-        let line_fail = run_quiesce_panic(&mut callee_fail, &[100, 200], &sig_flag);
-        assert!(line_fail.starts_with(expected), "{line_fail}");
+        assert_eq!(out.status.code(), Some(EXIT_FAILED));
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let line = stdout
+            .lines()
+            .find(|l| {
+                l.starts_with(
+                    "failed: internal panic; undo failed: pid 200 unlock: panic during undo: checkpoint_helper.rs:",
+                )
+            })
+            .unwrap_or_else(|| panic!("missing panic outcome line in stdout:\n{stdout}"));
+        assert_bounded_single_line(line);
+        assert!(line.ends_with(": orig-boom"), "unexpected line {line:?}");
     }
 
     #[test]
