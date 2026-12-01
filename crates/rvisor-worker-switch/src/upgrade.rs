@@ -23,7 +23,9 @@ use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 use rvisor_ring::{PeerCred, RingError, peer_cred, recv_all_fds, send_all_fds};
 
 use crate::dns::{AliasDirectory, UpstreamResolver};
-use crate::location::{LocationEntry, LocationLookup};
+use crate::location::{
+    LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshSet, MeshSetError,
+};
 use crate::policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock, EgressPolicy,
     IpCidr, PortRange, RuleAction, unseal_sandbox_state,
@@ -40,7 +42,7 @@ use crate::tunnel::TunnelTransport;
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 2;
+pub const SWITCH_UPGRADE_VERSION: u16 = 3;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -195,7 +197,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v2)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v3)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -561,6 +563,38 @@ pub fn decode_egress_policy(buf: &[u8]) -> Result<EgressPolicy, SwitchUpgradeErr
     Ok(policy)
 }
 
+fn write_mesh_set(out: &mut Vec<u8>, meshes: MeshSet) {
+    let slice = meshes.as_slice();
+    out.push(slice.len() as u8);
+    for &id in slice {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+}
+
+fn read_mesh_set(r: &mut WireReader<'_>) -> Result<MeshSet, SwitchUpgradeError> {
+    let count = r.read_u8()? as usize;
+    if count > MAX_MESH_MEMBERSHIPS {
+        return Err(SwitchUpgradeError::InvalidWire(
+            "mesh_ids count exceeds MAX_MESH_MEMBERSHIPS",
+        ));
+    }
+    let mut buf = [0u64; MAX_MESH_MEMBERSHIPS];
+    for slot in &mut buf[..count] {
+        *slot = r.read_u64()?;
+    }
+    MeshSet::new(&buf[..count]).map_err(|e| match e {
+        MeshSetError::TooMany { .. } => {
+            SwitchUpgradeError::InvalidWire("mesh_ids count exceeds MAX_MESH_MEMBERSHIPS")
+        }
+        MeshSetError::Duplicate(_) => {
+            SwitchUpgradeError::InvalidWire("duplicate mesh id in mesh_ids")
+        }
+        MeshSetError::MissingMeshBit(_) => {
+            SwitchUpgradeError::InvalidWire("mesh id missing MESH_ID_BIT")
+        }
+    })
+}
+
 fn write_location_entries(
     out: &mut Vec<u8>,
     entries: &[(LocationEntry, u64)],
@@ -578,6 +612,7 @@ fn write_location_entries(
         out.extend_from_slice(&entry.region_id.to_le_bytes());
         out.extend_from_slice(&entry.epoch.0.to_le_bytes());
         out.extend_from_slice(&entry.network_id.to_le_bytes());
+        write_mesh_set(out, entry.mesh_ids);
         out.extend_from_slice(&remaining_ttl_ms.to_le_bytes());
     }
     Ok(())
@@ -600,6 +635,12 @@ fn read_location_entries(
         let region_id = r.read_u16()?;
         let epoch = PlacementEpoch(r.read_u64()?);
         let network_id = r.read_u64()?;
+        if (network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "location entry network_id has MESH_ID_BIT set",
+            ));
+        }
+        let mesh_ids = read_mesh_set(r)?;
         let remaining_ttl_ms = r.read_u64()?;
         out.push((
             LocationEntry {
@@ -609,6 +650,7 @@ fn read_location_entries(
                 region_id,
                 epoch,
                 network_id,
+                mesh_ids,
             },
             remaining_ttl_ms,
         ));
@@ -702,6 +744,7 @@ struct PreparedSandbox {
 
 struct CommitDeltaEntry {
     job_id: JobId,
+    mesh_ids: MeshSet,
     remaining_lease_ms: u64,
     sealed_state_token: Vec<u8>,
     shm_cursors: Option<(u64, u64)>,
@@ -755,6 +798,7 @@ impl Switch {
             write_job_id(&mut body, sb.job_id);
             body.extend_from_slice(&sb.tenant_id.to_le_bytes());
             body.extend_from_slice(&sb.network_id.to_le_bytes());
+            write_mesh_set(&mut body, sb.mesh_ids);
             body.extend_from_slice(&sb.epoch.0.to_le_bytes());
             body.extend_from_slice(&sb.remaining_lease_ms.to_le_bytes());
 
@@ -833,6 +877,7 @@ impl Switch {
         let mut shm_port_count = 0usize;
         for sb in &snap.sandboxes {
             write_job_id(&mut body, sb.job_id);
+            write_mesh_set(&mut body, sb.mesh_ids);
             body.extend_from_slice(&sb.remaining_lease_ms.to_le_bytes());
             write_bytes(&mut body, &sb.sealed_state_token, MAX_STATE_TOKEN_LEN)?;
             match sb.shm_cursors {
@@ -1076,6 +1121,7 @@ impl StandbySwitch {
                 imported_state: Some(ImportedSandboxState::SealedToken(delta.sealed_state_token)),
             };
             switch.register_sandbox(reg)?;
+            switch.set_mesh_memberships(delta.job_id, delta.mesh_ids)?;
         }
 
         // Any remaining sandboxes in `prepared_by_id` were unregistered between Phase 1 and
@@ -1103,6 +1149,12 @@ fn decode_prepare_body(
         let job_id = r.read_job_id()?;
         let tenant_id = r.read_u64()?;
         let network_id = r.read_u64()?;
+        if (network_id & MESH_ID_BIT) != 0 {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "home network_id has MESH_ID_BIT set",
+            ));
+        }
+        let _mesh_ids = read_mesh_set(&mut r)?;
         let epoch = PlacementEpoch(r.read_u64()?);
         let _remaining_lease_ms = r.read_u64()?;
 
@@ -1202,6 +1254,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
     let mut sandboxes = Vec::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        let mesh_ids = read_mesh_set(&mut r)?;
         let remaining_lease_ms = r.read_u64()?;
         let sealed_state_token = r.read_bytes(MAX_STATE_TOKEN_LEN)?;
         let shm_cursors = match r.read_u8()? {
@@ -1219,6 +1272,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
         };
         sandboxes.push(CommitDeltaEntry {
             job_id,
+            mesh_ids,
             remaining_lease_ms,
             sealed_state_token,
             shm_cursors,
@@ -1230,4 +1284,118 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
         sandboxes,
         location_entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_set_wire_roundtrip_and_malformed_rejection() {
+        let m1 = MESH_ID_BIT | 11;
+        let m2 = MESH_ID_BIT | 22;
+        let set = MeshSet::new(&[m2, m1]).unwrap();
+
+        let mut buf = Vec::new();
+        write_mesh_set(&mut buf, set);
+        assert_eq!(buf.len(), 1 + 2 * 8);
+        assert_eq!(buf[0], 2);
+
+        let mut r = WireReader::new(&buf);
+        let decoded = read_mesh_set(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(decoded, set);
+
+        // Empty round-trip
+        let mut empty_buf = Vec::new();
+        write_mesh_set(&mut empty_buf, MeshSet::EMPTY);
+        assert_eq!(empty_buf, vec![0]);
+        let mut r_empty = WireReader::new(&empty_buf);
+        assert_eq!(read_mesh_set(&mut r_empty).unwrap(), MeshSet::EMPTY);
+        r_empty.finish().unwrap();
+
+        // Count above bound (9) rejected.
+        let mut too_many = vec![9u8];
+        for i in 0..9u64 {
+            too_many.extend_from_slice(&(MESH_ID_BIT | i).to_le_bytes());
+        }
+        let mut r_many = WireReader::new(&too_many);
+        assert!(matches!(
+            read_mesh_set(&mut r_many),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
+
+        // Duplicate rejected.
+        let mut dup = vec![2u8];
+        dup.extend_from_slice(&m1.to_le_bytes());
+        dup.extend_from_slice(&m1.to_le_bytes());
+        let mut r_dup = WireReader::new(&dup);
+        assert!(matches!(
+            read_mesh_set(&mut r_dup),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
+
+        // ID without MESH_ID_BIT rejected.
+        let mut no_bit = vec![1u8];
+        no_bit.extend_from_slice(&42u64.to_le_bytes());
+        let mut r_no_bit = WireReader::new(&no_bit);
+        assert!(matches!(
+            read_mesh_set(&mut r_no_bit),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
+
+        // Truncated rejected.
+        let mut r_trunc = WireReader::new(&buf[..buf.len() - 1]);
+        assert!(matches!(
+            read_mesh_set(&mut r_trunc),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_2() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&2u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(2)));
+    }
+
+    #[test]
+    fn location_entries_wire_roundtrip_preserves_mesh_ids() {
+        let meshes = MeshSet::new(&[MESH_ID_BIT | 5, MESH_ID_BIT | 9]).unwrap();
+        let entry = LocationEntry {
+            job_id: JobId::new(3, 77),
+            worker_id: 12,
+            worker_addr: "127.0.0.1:45000".parse().unwrap(),
+            region_id: 2,
+            epoch: PlacementEpoch(4),
+            network_id: 55,
+            mesh_ids: meshes,
+        };
+        let mut buf = Vec::new();
+        write_location_entries(&mut buf, &[(entry, 9_500)]).unwrap();
+        let mut r = WireReader::new(&buf);
+        let decoded = read_location_entries(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(decoded, vec![(entry, 9_500)]);
+
+        // LocationEntry with MESH_ID_BIT set on its home network_id must be rejected.
+        let mut bad_entry = entry;
+        bad_entry.network_id = MESH_ID_BIT | 55;
+        let mut bad_buf = Vec::new();
+        write_location_entries(&mut bad_buf, &[(bad_entry, 9_500)]).unwrap();
+        let mut r_bad = WireReader::new(&bad_buf);
+        assert!(matches!(
+            read_location_entries(&mut r_bad),
+            Err(SwitchUpgradeError::InvalidWire(_))
+        ));
+    }
 }
