@@ -15,8 +15,9 @@
 //!   `std::fs::remove_dir` (retrying transient `EBUSY` until the drain deadline).
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,7 +271,7 @@ impl CgroupV2Hook {
             })
     }
 
-    /// Sample memory and PSI stall telemetry for an active job placement.
+    /// Sample memory, CPU time, and PSI stall telemetry for an active job placement.
     ///
     /// Reads `<job_dir>/guest` when nested `warden`/`guest` mode is active for this job,
     /// or `<job_dir>` in flat mode. Returns `None` if `(job_id, attempt, epoch)` is not
@@ -280,10 +281,9 @@ impl CgroupV2Hook {
         job_id: JobId,
         attempt: u32,
         epoch: PlacementEpoch,
-        reset_interval_peak: bool,
     ) -> Option<io::Result<CgroupTelemetrySample>> {
         let dir = self.guest_cgroup_path(job_id, attempt, epoch)?;
-        Some(read_cgroup_telemetry(&dir, reset_interval_peak))
+        Some(read_cgroup_telemetry(&dir))
     }
 
     fn cleanup_job_dir(&self, job_dir: &Path) {
@@ -543,10 +543,160 @@ pub struct PsiMetrics {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CgroupTelemetrySample {
     pub current_memory_bytes: Option<u64>,
-    pub interval_peak_rss_bytes: Option<u64>,
+    /// Lifetime memory high-water mark from a fresh open of `memory.peak`.
+    ///
+    /// On Linux 6.12+ a write to `memory.peak` resets the watermark only for
+    /// subsequent reads through that same file descriptor; a fresh open always
+    /// reads the cgroup's lifetime peak. Use [`CgroupSeriesFds`] for per-interval peaks.
+    pub lifetime_peak_bytes: Option<u64>,
     pub cpu_usage_usec: Option<u64>,
     pub memory_psi: Option<PsiMetrics>,
     pub cpu_psi: Option<PsiMetrics>,
+}
+
+/// Memory and CPU time sample read through held cgroup v2 file descriptors.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CgroupSeriesSample {
+    pub current_memory_bytes: Option<u64>,
+    /// Peak memory since the previous sample on this descriptor, or `None` when
+    /// `memory.peak` could not be opened read-write (older kernels or missing file).
+    pub interval_peak_bytes: Option<u64>,
+    pub cpu_usage_usec: Option<u64>,
+}
+
+/// Held cgroup v2 descriptors for sampling one live attempt's series without
+/// per-sample path resolution or open/close syscalls.
+///
+/// Holds up to three descriptors: `memory.current` (read-only), `memory.peak`
+/// (read-write, so Linux 6.12+ `"1"` writes reset the watermark for subsequent
+/// reads through this descriptor), and `cpu.stat` (read-only). When `memory.peak`
+/// cannot be opened read-write, `memory_peak` is `None` and the attempt has no
+/// kernel interval peak.
+#[derive(Debug)]
+pub struct CgroupSeriesFds {
+    memory_current: Option<File>,
+    memory_peak: Option<File>,
+    cpu_stat: Option<File>,
+}
+
+/// Stack buffer size for reading `memory.current`, `memory.peak`, and `cpu.stat`
+/// in a single `pread` syscall.
+pub const SERIES_READ_BUF_LEN: usize = 1024;
+
+impl CgroupSeriesFds {
+    /// Open per-attempt series descriptors inside `cgroup_dir`.
+    pub fn open(cgroup_dir: &Path) -> Self {
+        let memory_current = File::open(cgroup_dir.join("memory.current")).ok();
+        let memory_peak = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(cgroup_dir.join("memory.peak"))
+            .ok();
+        let cpu_stat = File::open(cgroup_dir.join("cpu.stat")).ok();
+        Self {
+            memory_current,
+            memory_peak,
+            cpu_stat,
+        }
+    }
+
+    /// Returns `true` when `memory.peak` is open read-write for exact kernel
+    /// interval peaks.
+    pub fn has_exact_peak(&self) -> bool {
+        self.memory_peak.is_some()
+    }
+
+    /// Number of currently open descriptors held (0..=3).
+    pub fn open_fd_count(&self) -> usize {
+        usize::from(self.memory_current.is_some())
+            + usize::from(self.memory_peak.is_some())
+            + usize::from(self.cpu_stat.is_some())
+    }
+
+    /// Sample `memory.current`, `memory.peak`, and `cpu.stat` at offset 0 into a
+    /// stack buffer.
+    ///
+    /// When `reset_peak` is `true` and `memory.peak` is held, writes `"1"`
+    /// through the same descriptor after reading so subsequent reads observe
+    /// only the peak since this sample.
+    pub fn sample_with_buf(
+        &self,
+        reset_peak: bool,
+        buf: &mut [u8; SERIES_READ_BUF_LEN],
+    ) -> CgroupSeriesSample {
+        let current_memory_bytes = self
+            .memory_current
+            .as_ref()
+            .and_then(|f| read_u64_at_zero(f, buf));
+        let interval_peak_bytes = self.memory_peak.as_ref().and_then(|f| {
+            let peak = read_u64_at_zero(f, buf)?;
+            if reset_peak
+                && let Err(err) = write_all_at_zero(f, b"1")
+                && matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::InvalidInput
+                )
+            {
+                return None;
+            }
+            Some(peak)
+        });
+        let cpu_usage_usec = self
+            .cpu_stat
+            .as_ref()
+            .and_then(|f| read_cpu_stat_at_zero(f, buf));
+        CgroupSeriesSample {
+            current_memory_bytes,
+            interval_peak_bytes,
+            cpu_usage_usec,
+        }
+    }
+
+    /// Convenience wrapper around [`Self::sample_with_buf`] using a local stack buffer.
+    pub fn sample(&self, reset_peak: bool) -> CgroupSeriesSample {
+        let mut buf = [0u8; SERIES_READ_BUF_LEN];
+        self.sample_with_buf(reset_peak, &mut buf)
+    }
+}
+
+fn read_at_zero(file: &File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_all_at_zero(file: &File, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        match file.write_at(&data[offset..], offset as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "zero-length write to cgroup file",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn read_u64_at_zero(file: &File, buf: &mut [u8; SERIES_READ_BUF_LEN]) -> Option<u64> {
+    let n = read_at_zero(file, &mut buf[..64]).ok()?;
+    let raw = std::str::from_utf8(&buf[..n]).ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
+fn read_cpu_stat_at_zero(file: &File, buf: &mut [u8; SERIES_READ_BUF_LEN]) -> Option<u64> {
+    let n = read_at_zero(file, buf).ok()?;
+    let raw = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_cpu_stat_usage_usec(raw).ok().flatten()
 }
 
 fn parse_percent_to_bps(raw: &str) -> io::Result<u32> {
@@ -778,16 +928,12 @@ fn read_optional_psi_file(path: &Path) -> io::Result<Option<PsiMetrics>> {
 }
 
 /// Read `memory.current`, `memory.peak`, `cpu.stat` (`usage_usec`), `memory.pressure`,
-/// and `cpu.pressure` from `cgroup_dir`.
+/// and `cpu.pressure` from `cgroup_dir` via fresh path opens.
 ///
-/// When `reset_interval_peak` is `true` and `memory.peak` was present, attempts a Linux 6.12+
-/// `"1"` write to `memory.peak` to reset the interval high-water mark, ignoring
-/// `PermissionDenied` (`EACCES`), `InvalidInput` (`EINVAL`), and `NotFound` (`ENOENT`) so
-/// older kernels still return `memory.peak` cleanly without failing.
-pub fn read_cgroup_telemetry(
-    cgroup_dir: &Path,
-    reset_interval_peak: bool,
-) -> io::Result<CgroupTelemetrySample> {
+/// On Linux 6.12+ a write to `memory.peak` resets the watermark only for later reads
+/// through the same file descriptor; a fresh open always reads the cgroup's lifetime
+/// peak (`lifetime_peak_bytes`). Use [`CgroupSeriesFds`] for per-interval peaks.
+pub fn read_cgroup_telemetry(cgroup_dir: &Path) -> io::Result<CgroupTelemetrySample> {
     if !cgroup_dir.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotFound,
@@ -799,26 +945,14 @@ pub fn read_cgroup_telemetry(
     }
 
     let current_memory_bytes = read_optional_u64_file(&cgroup_dir.join("memory.current"))?;
-    let peak_path = cgroup_dir.join("memory.peak");
-    let interval_peak_rss_bytes = read_optional_u64_file(&peak_path)?;
-    if reset_interval_peak && interval_peak_rss_bytes.is_some() {
-        match fs::write(&peak_path, "1") {
-            Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::NotFound
-                ) => {}
-            Err(err) => return Err(err),
-        }
-    }
+    let lifetime_peak_bytes = read_optional_u64_file(&cgroup_dir.join("memory.peak"))?;
     let cpu_usage_usec = read_optional_cpu_stat_usage_usec(&cgroup_dir.join("cpu.stat"))?;
     let memory_psi = read_optional_psi_file(&cgroup_dir.join("memory.pressure"))?;
     let cpu_psi = read_optional_psi_file(&cgroup_dir.join("cpu.pressure"))?;
 
     Ok(CgroupTelemetrySample {
         current_memory_bytes,
-        interval_peak_rss_bytes,
+        lifetime_peak_bytes,
         cpu_usage_usec,
         memory_psi,
         cpu_psi,
@@ -1312,12 +1446,12 @@ mod tests {
         let tmp = TempDir::new("rvisor-cg-cpu-stat");
 
         // Missing cpu.stat file -> None, never zero.
-        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        let sample = read_cgroup_telemetry(&tmp.0).unwrap();
         assert_eq!(sample.cpu_usage_usec, None);
 
         // Present cpu.stat without usage_usec line -> None.
         fs::write(tmp.0.join("cpu.stat"), "user_usec 50\nsystem_usec 25\n").unwrap();
-        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        let sample = read_cgroup_telemetry(&tmp.0).unwrap();
         assert_eq!(sample.cpu_usage_usec, None);
 
         // Present cpu.stat with usage_usec -> Some.
@@ -1326,12 +1460,98 @@ mod tests {
             "usage_usec 987654\nuser_usec 900000\nsystem_usec 87654\n",
         )
         .unwrap();
-        let sample = read_cgroup_telemetry(&tmp.0, false).unwrap();
+        let sample = read_cgroup_telemetry(&tmp.0).unwrap();
         assert_eq!(sample.cpu_usage_usec, Some(987_654));
 
         // Malformed cpu.stat -> InvalidData.
         fs::write(tmp.0.join("cpu.stat"), "usage_usec not-a-number\n").unwrap();
-        let err = read_cgroup_telemetry(&tmp.0, false).unwrap_err();
+        let err = read_cgroup_telemetry(&tmp.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn cgroup_series_fds_reads_at_zero_resets_peak_and_handles_ro_or_missing_peak() {
+        let tmp = TempDir::new("rvisor-cg-series-fds");
+        fs::write(tmp.0.join("memory.current"), "41943040\n").unwrap();
+        fs::write(tmp.0.join("memory.peak"), "67108864\n").unwrap();
+        fs::write(
+            tmp.0.join("cpu.stat"),
+            "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n",
+        )
+        .unwrap();
+
+        let fds = CgroupSeriesFds::open(&tmp.0);
+        assert!(fds.has_exact_peak());
+        assert_eq!(fds.open_fd_count(), 3);
+
+        // Read without reset leaves memory.peak intact.
+        let s0 = fds.sample(false);
+        assert_eq!(
+            s0,
+            CgroupSeriesSample {
+                current_memory_bytes: Some(41_943_040),
+                interval_peak_bytes: Some(67_108_864),
+                cpu_usage_usec: Some(2_500_000),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.0.join("memory.peak")).unwrap(),
+            "67108864\n"
+        );
+
+        // Read with reset returns pre-reset value and writes "1" through the same FD.
+        let s1 = fds.sample(true);
+        assert_eq!(s1.interval_peak_bytes, Some(67_108_864));
+        assert!(
+            fs::read_to_string(tmp.0.join("memory.peak"))
+                .unwrap()
+                .starts_with('1')
+        );
+
+        // Missing memory.peak -> 2 FDs, has_exact_peak == false, interval_peak_bytes == None.
+        let no_peak_dir = tmp.0.join("no-peak");
+        fs::create_dir(&no_peak_dir).unwrap();
+        fs::write(no_peak_dir.join("memory.current"), "8388608\n").unwrap();
+        fs::write(no_peak_dir.join("cpu.stat"), "usage_usec 1234\n").unwrap();
+        let fds_no_peak = CgroupSeriesFds::open(&no_peak_dir);
+        assert!(!fds_no_peak.has_exact_peak());
+        assert_eq!(fds_no_peak.open_fd_count(), 2);
+        assert_eq!(
+            fds_no_peak.sample(true),
+            CgroupSeriesSample {
+                current_memory_bytes: Some(8_388_608),
+                interval_peak_bytes: None,
+                cpu_usage_usec: Some(1_234),
+            }
+        );
+
+        // Read-only memory.peak (simulating pre-6.12 kernel) -> RW open fails for non-root.
+        let ro_dir = tmp.0.join("ro-peak");
+        fs::create_dir(&ro_dir).unwrap();
+        fs::write(ro_dir.join("memory.current"), "8388608\n").unwrap();
+        let ro_peak = ro_dir.join("memory.peak");
+        fs::write(&ro_peak, "16777216\n").unwrap();
+        let mut perms = fs::metadata(&ro_peak).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&ro_peak, perms).unwrap();
+        fs::write(ro_dir.join("cpu.stat"), "usage_usec 4321\n").unwrap();
+
+        if crate::hooks::current_process_uid() != 0 {
+            let fds_ro = CgroupSeriesFds::open(&ro_dir);
+            assert!(!fds_ro.has_exact_peak());
+            assert_eq!(fds_ro.open_fd_count(), 2);
+            assert_eq!(
+                fds_ro.sample(true),
+                CgroupSeriesSample {
+                    current_memory_bytes: Some(8_388_608),
+                    interval_peak_bytes: None,
+                    cpu_usage_usec: Some(4_321),
+                }
+            );
+        }
+
+        let mut perms = fs::metadata(&ro_peak).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&ro_peak, perms).unwrap();
     }
 }

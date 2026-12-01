@@ -32,7 +32,8 @@ use rvisor_protocol::{
 
 use crate::bare;
 use crate::cgroup::{
-    CgroupPolicy, CgroupTelemetrySample, CgroupV2Hook, detect_delegated_cgroup_root,
+    CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
+    detect_delegated_cgroup_root,
 };
 use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
@@ -864,6 +865,14 @@ impl WorkerShared {
         if ctx.runtime == JobRuntime::Bare {
             self.job_series
                 .register_bare(ctx.job_id, ctx.attempt, ctx.epoch);
+        } else if let Some(dir) = self
+            .cgroup_hook
+            .as_ref()
+            .and_then(|hook| hook.guest_cgroup_path(ctx.job_id, ctx.attempt.0, ctx.epoch))
+        {
+            let fds = Arc::new(CgroupSeriesFds::open(&dir));
+            self.job_series
+                .register_live_with_fds(ctx.job_id, ctx.attempt, ctx.epoch, fds);
         } else {
             self.job_series
                 .register_live(ctx.job_id, ctx.attempt, ctx.epoch);
@@ -900,11 +909,11 @@ impl WorkerShared {
             self.job_series.finish_bare(job_id, attempt, epoch);
             return;
         }
+        let mut stack_buf = [0u8; SERIES_READ_BUF_LEN];
         let final_sample = self
-            .cgroup_hook
-            .as_ref()
-            .and_then(|hook| hook.sample_telemetry(job_id, attempt.0, epoch, false))
-            .and_then(Result::ok);
+            .job_series
+            .fds_for_live(job_id, attempt)
+            .map(|fds| fds.sample_with_buf(false, &mut stack_buf));
         self.job_series
             .finish_attempt(job_id, attempt, epoch, final_sample.as_ref());
     }
@@ -1518,24 +1527,8 @@ impl WorkerShared {
         }
     }
 
-    fn build_telemetry_snapshot_and_targets(
-        &self,
-        now: Instant,
-        sample_targets: &mut Vec<(JobId, Attempt, PlacementEpoch)>,
-    ) -> rvisor_protocol::TelemetryBatch {
-        sample_targets.clear();
+    fn build_telemetry_snapshot(&self, now: Instant) -> rvisor_protocol::TelemetryBatch {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.cgroup_hook.is_some() {
-            for entry in state.sandboxes.values() {
-                if entry.record.runtime != JobRuntime::Bare {
-                    sample_targets.push((
-                        entry.record.job_id,
-                        entry.record.attempt,
-                        entry.record.epoch,
-                    ));
-                }
-            }
-        }
         build_telemetry_batch(&TelemetrySnapshotInput {
             worker_id: state.worker_id,
             lease_term: state.lease_term,
@@ -1559,26 +1552,24 @@ impl WorkerShared {
 
     fn sample_job_series_round(
         &self,
-        targets: &[(JobId, Attempt, PlacementEpoch)],
-        samples_buf: &mut Vec<(JobId, Attempt, CgroupTelemetrySample)>,
+        due_fds: &mut Vec<(JobId, Attempt, Arc<CgroupSeriesFds>)>,
+        samples_buf: &mut Vec<(JobId, Attempt, CgroupSeriesSample)>,
     ) {
-        let Some(ref cgroup_hook) = self.cgroup_hook else {
+        if !self.job_series.cgroup_enabled() {
             return;
-        };
-        if targets.is_empty() {
+        }
+        let now_ms = self.job_series.now_unix_ms();
+        self.job_series.collect_due_fds(now_ms, due_fds);
+        if due_fds.is_empty() {
             return;
         }
         samples_buf.clear();
-        for &(job_id, attempt, epoch) in targets {
-            match cgroup_hook.sample_telemetry(job_id, attempt.0, epoch, true) {
-                Some(Ok(sample)) => samples_buf.push((job_id, attempt, sample)),
-                Some(Err(_)) => {
-                    samples_buf.push((job_id, attempt, CgroupTelemetrySample::default()));
-                }
-                None => {}
-            }
+        let mut stack_buf = [0u8; SERIES_READ_BUF_LEN];
+        for (job_id, attempt, fds) in due_fds.iter() {
+            let sample = fds.sample_with_buf(true, &mut stack_buf);
+            samples_buf.push((*job_id, *attempt, sample));
         }
-        let now_ms = self.job_series.now_unix_ms();
+        due_fds.clear();
         self.job_series.record_samples_batch(samples_buf, now_ms);
     }
 
@@ -1856,7 +1847,8 @@ impl WorkerShared {
 }
 
 /// Raise the process's `RLIMIT_NOFILE` soft limit up to its hard limit so the
-/// worker can hold console pipes and sockets for many concurrent sandboxes.
+/// worker can hold console pipes, sockets, and per-attempt cgroup series
+/// descriptors (up to 3 per live attempt) for many concurrent sandboxes.
 /// Best-effort: logs a warning and continues if raising is denied.
 #[cfg(target_os = "linux")]
 fn raise_nofile_soft_limit_to_hard() {
@@ -4420,8 +4412,8 @@ fn execute_snapshot_fenced(
 fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
     let interval = (shared.telemetry_interval_ms > 0)
         .then(|| Duration::from_millis(u64::from(shared.telemetry_interval_ms)));
-    let mut sample_targets: Vec<(JobId, Attempt, PlacementEpoch)> = Vec::new();
-    let mut samples_buf: Vec<(JobId, Attempt, CgroupTelemetrySample)> = Vec::new();
+    let mut due_fds: Vec<(JobId, Attempt, Arc<CgroupSeriesFds>)> = Vec::new();
+    let mut samples_buf: Vec<(JobId, Attempt, CgroupSeriesSample)> = Vec::new();
 
     loop {
         let should_send = {
@@ -4468,9 +4460,8 @@ fn run_telemetry_loop(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
             continue;
         }
 
-        let batch =
-            shared.build_telemetry_snapshot_and_targets(Instant::now(), &mut sample_targets);
-        shared.sample_job_series_round(&sample_targets, &mut samples_buf);
+        let batch = shared.build_telemetry_snapshot(Instant::now());
+        shared.sample_job_series_round(&mut due_fds, &mut samples_buf);
         let corr = shared.next_correlation_id();
         if cp_writer
             .send(&WorkerMessage::TelemetryBatch(batch), corr)
@@ -6487,6 +6478,7 @@ mod tests {
 
     #[test]
     fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
+        use crate::cgroup::job_cgroup_dir_name;
         use crate::job_series::{
             SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SeriesColumns, SeriesRead,
         };
@@ -6509,7 +6501,8 @@ mod tests {
             .expect("open fake cgroup root"),
         );
 
-        let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let t0 = 1_700_000_000_000u64;
+        let clock_ms = Arc::new(AtomicU64::new(t0));
         let clock_ref = Arc::clone(&clock_ms);
         let series_store = JobSeriesStore::with_config(
             true,
@@ -6518,10 +6511,30 @@ mod tests {
             Arc::new(move || clock_ref.load(Ordering::Acquire)),
         );
 
-        let job_id = JobId::new(3, 77);
+        let exact_job_id = JobId::new(3, 77);
+        let sampled_job_id = JobId::new(3, 79);
+        let bare_job_id = JobId::new(3, 78);
         let attempt = Attempt(1);
         let epoch = PlacementEpoch(2);
-        let bare_job_id = JobId::new(3, 78);
+
+        // Pre-populate fake cgroup files before `after_spawn` (just as real cgroupfs
+        // creates them when the cgroup directory is created) so held descriptors open
+        // at registration: `exact_job_id` has writable `memory.peak`, `sampled_job_id`
+        // has no `memory.peak`.
+        let exact_cg_dir = cg_root.join(job_cgroup_dir_name(exact_job_id, attempt.0, epoch));
+        fs::create_dir_all(&exact_cg_dir).unwrap();
+        fs::write(exact_cg_dir.join("cpu.stat"), "usage_usec 0\n").unwrap();
+        fs::write(exact_cg_dir.join("memory.current"), "0\n").unwrap();
+        fs::write(
+            exact_cg_dir.join("memory.peak"),
+            format!("{}\n", 96 * 1024 * 1024u64),
+        )
+        .unwrap();
+
+        let sampled_cg_dir = cg_root.join(job_cgroup_dir_name(sampled_job_id, attempt.0, epoch));
+        fs::create_dir_all(&sampled_cg_dir).unwrap();
+        fs::write(sampled_cg_dir.join("cpu.stat"), "usage_usec 0\n").unwrap();
+        fs::write(sampled_cg_dir.join("memory.current"), "0\n").unwrap();
 
         let mut shared_inner = Arc::try_unwrap(make_test_shared(
             &tmp,
@@ -6538,90 +6551,77 @@ mod tests {
         shared_inner.job_lifecycle_hooks = vec![Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>];
         let shared = Arc::new(shared_inner);
 
-        let (sock_path, exit_journal_path) = shared.sandbox_paths(job_id, attempt, epoch);
+        let (sock_path, exit_journal_path) = shared.sandbox_paths(exact_job_id, attempt, epoch);
+        let (sampled_sock, sampled_exit) = shared.sandbox_paths(sampled_job_id, attempt, epoch);
         let (bare_sock, bare_exit) = shared.sandbox_paths(bare_job_id, attempt, epoch);
         let control = Arc::new(SandboxControl::new());
+        let sampled_control = Arc::new(SandboxControl::new());
         let bare_control = Arc::new(SandboxControl::new());
 
-        shared.register_live_sandbox(
-            ActiveSandboxRecord {
-                job_id,
-                request_id: [0x11; 16],
-                attempt,
-                epoch,
-                worker_id: 1,
-                limits: JobLimits {
+        for (jid, req_byte, sp, ep, runtime, ctrl) in [
+            (
+                exact_job_id,
+                0x11,
+                sock_path.clone(),
+                exit_journal_path.clone(),
+                JobRuntime::Rvisor,
+                Arc::clone(&control),
+            ),
+            (
+                sampled_job_id,
+                0x33,
+                sampled_sock.clone(),
+                sampled_exit.clone(),
+                JobRuntime::Rvisor,
+                Arc::clone(&sampled_control),
+            ),
+            (
+                bare_job_id,
+                0x22,
+                bare_sock,
+                bare_exit,
+                JobRuntime::Bare,
+                bare_control,
+            ),
+        ] {
+            shared.register_live_sandbox(
+                ActiveSandboxRecord {
+                    job_id: jid,
+                    request_id: [req_byte; 16],
+                    attempt,
+                    epoch,
+                    worker_id: 1,
+                    limits: JobLimits {
+                        cpu_millis: 1000,
+                        memory_mib: 128,
+                    },
+                    deadline_unix_ms: u64::MAX,
+                    control_socket_path: sp,
+                    exit_journal_path: ep,
+                    runtime,
+                    is_image_build: false,
+                },
+                ctrl,
+                PreemptionOutcome::Move,
+                0,
+                false,
+                runtime != JobRuntime::Bare,
+            );
+            shared
+                .run_after_spawn_hooks(&JobSpawnContext {
+                    job_id: jid,
+                    tenant_id: 1,
+                    attempt,
+                    epoch,
+                    pid: 4240 + u32::from(req_byte),
+                    uid: 1000,
                     cpu_millis: 1000,
                     memory_mib: 128,
-                },
-                deadline_unix_ms: u64::MAX,
-                control_socket_path: sock_path.clone(),
-                exit_journal_path: exit_journal_path.clone(),
-                runtime: JobRuntime::Rvisor,
-                is_image_build: false,
-            },
-            Arc::clone(&control),
-            PreemptionOutcome::Move,
-            0,
-            false,
-            true,
-        );
-        shared.register_live_sandbox(
-            ActiveSandboxRecord {
-                job_id: bare_job_id,
-                request_id: [0x22; 16],
-                attempt,
-                epoch,
-                worker_id: 1,
-                limits: JobLimits {
-                    cpu_millis: 500,
-                    memory_mib: 64,
-                },
-                deadline_unix_ms: u64::MAX,
-                control_socket_path: bare_sock,
-                exit_journal_path: bare_exit,
-                runtime: JobRuntime::Bare,
-                is_image_build: false,
-            },
-            bare_control,
-            PreemptionOutcome::Terminate,
-            0,
-            false,
-            false,
-        );
-
-        shared
-            .run_after_spawn_hooks(&JobSpawnContext {
-                job_id,
-                tenant_id: 1,
-                attempt,
-                epoch,
-                pid: 4242,
-                uid: 1000,
-                cpu_millis: 1000,
-                memory_mib: 128,
-                runtime: JobRuntime::Rvisor,
-                is_prestarted_pool: false,
-            })
-            .expect("after_spawn rvisor");
-        shared
-            .run_after_spawn_hooks(&JobSpawnContext {
-                job_id: bare_job_id,
-                tenant_id: 1,
-                attempt,
-                epoch,
-                pid: 4243,
-                uid: 1000,
-                cpu_millis: 500,
-                memory_mib: 64,
-                runtime: JobRuntime::Bare,
-                is_prestarted_pool: false,
-            })
-            .expect("after_spawn bare");
-
-        let job_cg_dir = cg_hook
-            .guest_cgroup_path(job_id, attempt.0, epoch)
-            .expect("tracked job cgroup dir");
+                    runtime,
+                    is_prestarted_pool: false,
+                })
+                .expect("after_spawn");
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -6635,19 +6635,7 @@ mod tests {
         let loop_writer = Arc::clone(&cp_writer);
         let tel_thread = thread::spawn(move || run_telemetry_loop(loop_shared, loop_writer));
 
-        let mut tick = |delta_ms: u64, cpu_usec: u64, mem_bytes: u64, peak_bytes: Option<u64>| {
-            clock_ms.fetch_add(delta_ms, Ordering::AcqRel);
-            fs::write(
-                job_cg_dir.join("cpu.stat"),
-                format!("usage_usec {cpu_usec}\nuser_usec {cpu_usec}\nsystem_usec 0\n"),
-            )
-            .unwrap();
-            fs::write(job_cg_dir.join("memory.current"), format!("{mem_bytes}\n")).unwrap();
-            if let Some(peak) = peak_bytes {
-                fs::write(job_cg_dir.join("memory.peak"), format!("{peak}\n")).unwrap();
-            } else {
-                let _ = fs::remove_file(job_cg_dir.join("memory.peak"));
-            }
+        let mut trigger_tick = || {
             shared.request_immediate_telemetry();
             let (_, msg) = read_worker_frame(&mut cp_server)
                 .expect("read telemetry frame")
@@ -6655,37 +6643,113 @@ mod tests {
             assert!(matches!(msg, WorkerMessage::TelemetryBatch(_)));
         };
 
-        // 10 ticks of 1 s -> emits first 10 s point; peak spikes at sec=4 via memory.peak.
-        for sec in 1..=10u64 {
-            let peak = if sec == 4 {
-                Some(96 * 1024 * 1024)
-            } else {
-                Some(48 * 1024 * 1024)
-            };
-            tick(1_000, sec * 250_000, 32 * 1024 * 1024, peak);
+        // Ticks at 1 s..9 s send telemetry batches without sampling or resetting memory.peak.
+        for _ in 1..=9u64 {
+            clock_ms.fetch_add(1_000, Ordering::AcqRel);
+            trigger_tick();
         }
-
-        // Next 10 ticks without memory.peak -> peak falls back to max memory.current (80 MiB at sec=15).
-        for sec in 11..=20u64 {
-            let mem = if sec == 15 {
-                80 * 1024 * 1024
-            } else {
-                40 * 1024 * 1024
-            };
-            tick(1_000, sec * 250_000, mem, None);
-        }
-
-        let t0 = 1_700_000_000_000u64;
         assert_eq!(
-            shared.read_job_series(job_id, attempt, 0, u64::MAX),
+            fs::read_to_string(exact_cg_dir.join("memory.peak")).unwrap(),
+            format!("{}\n", 96 * 1024 * 1024u64),
+            "memory.peak must not be sampled or reset before SERIES_POINT_INTERVAL elapses"
+        );
+        assert_eq!(
+            shared.read_job_series(exact_job_id, attempt, 0, u64::MAX),
+            SeriesRead::NeverSampled
+        );
+
+        // At 10 s: first point sampled; exact job reads 96 MiB peak and writes "1" reset.
+        clock_ms.fetch_add(1_000, Ordering::AcqRel);
+        fs::write(
+            exact_cg_dir.join("cpu.stat"),
+            "usage_usec 2500000\nuser_usec 2500000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            exact_cg_dir.join("memory.current"),
+            format!("{}\n", 32 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("cpu.stat"),
+            "usage_usec 1000000\nuser_usec 1000000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("memory.current"),
+            format!("{}\n", 80 * 1024 * 1024u64),
+        )
+        .unwrap();
+        trigger_tick();
+        assert!(
+            fs::read_to_string(exact_cg_dir.join("memory.peak"))
+                .unwrap()
+                .starts_with('1'),
+            "exact job must reset memory.peak through held descriptor"
+        );
+
+        // Next 10 s interval: ticks 11..19 do not sample; tick 20 samples once.
+        fs::write(
+            exact_cg_dir.join("memory.peak"),
+            format!("{}\n", 48 * 1024 * 1024u64),
+        )
+        .unwrap();
+        for _ in 11..=19u64 {
+            clock_ms.fetch_add(1_000, Ordering::AcqRel);
+            trigger_tick();
+        }
+        assert_eq!(
+            fs::read_to_string(exact_cg_dir.join("memory.peak")).unwrap(),
+            format!("{}\n", 48 * 1024 * 1024u64)
+        );
+        clock_ms.fetch_add(1_000, Ordering::AcqRel);
+        fs::write(
+            exact_cg_dir.join("cpu.stat"),
+            "usage_usec 5000000\nuser_usec 5000000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            exact_cg_dir.join("memory.current"),
+            format!("{}\n", 40 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("cpu.stat"),
+            "usage_usec 2000000\nuser_usec 2000000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("memory.current"),
+            format!("{}\n", 30 * 1024 * 1024u64),
+        )
+        .unwrap();
+        trigger_tick();
+
+        assert_eq!(
+            shared.read_job_series(exact_job_id, attempt, 0, u64::MAX),
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![t0 + 10_000, t0 + 20_000],
                     cpu_usec_total: vec![2_500_000, 5_000_000],
                     memory_bytes: vec![32 * 1024 * 1024, 40 * 1024 * 1024],
-                    memory_peak_bytes: vec![96 * 1024 * 1024, 80 * 1024 * 1024],
+                    memory_peak_bytes: vec![96 * 1024 * 1024, 48 * 1024 * 1024],
+                },
+            }
+        );
+        assert_eq!(
+            shared.read_job_series(sampled_job_id, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: true,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 20_000],
+                    cpu_usec_total: vec![1_000_000, 2_000_000],
+                    memory_bytes: vec![80 * 1024 * 1024, 30 * 1024 * 1024],
+                    memory_peak_bytes: vec![80 * 1024 * 1024, 80 * 1024 * 1024],
                 },
             }
         );
@@ -6694,7 +6758,7 @@ mod tests {
             SeriesRead::RuntimeHasNoCgroup
         );
 
-        // Shut down the telemetry loop cleanly before exiting the job.
+        // Shut down the telemetry loop cleanly before exiting the jobs.
         {
             let mut wake = shared
                 .telemetry_mu
@@ -6705,21 +6769,31 @@ mod tests {
         shared.telemetry_cv.notify_all();
         tel_thread.join().unwrap();
 
-        // Advance clock by 4 s, write final cgroup readings, and exit the job.
+        // Advance clock by 4 s, write final cgroup readings, and exit both jobs.
         clock_ms.fetch_add(4_000, Ordering::AcqRel);
         fs::write(
-            job_cg_dir.join("cpu.stat"),
+            exact_cg_dir.join("cpu.stat"),
             "usage_usec 5800000\nuser_usec 5800000\nsystem_usec 0\n",
         )
         .unwrap();
         fs::write(
-            job_cg_dir.join("memory.current"),
+            exact_cg_dir.join("memory.current"),
             format!("{}\n", 44 * 1024 * 1024u64),
         )
         .unwrap();
         fs::write(
-            job_cg_dir.join("memory.peak"),
+            exact_cg_dir.join("memory.peak"),
             format!("{}\n", 64 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("cpu.stat"),
+            "usage_usec 2400000\nuser_usec 2400000\nsystem_usec 0\n",
+        )
+        .unwrap();
+        fs::write(
+            sampled_cg_dir.join("memory.current"),
+            format!("{}\n", 50 * 1024 * 1024u64),
         )
         .unwrap();
 
@@ -6727,7 +6801,7 @@ mod tests {
             &control,
             ExitRecord {
                 record_version: rvisor_protocol::RECORD_VERSION,
-                job_id,
+                job_id: exact_job_id,
                 reason: ExitReason::Exited,
                 worker_id: 1,
                 epoch,
@@ -6738,23 +6812,58 @@ mod tests {
             &sock_path,
             &exit_journal_path,
         );
+        shared.record_sandbox_exit(
+            &sampled_control,
+            ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: sampled_job_id,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch,
+                attempt,
+                exit_code: 0,
+                exited_at_unix_ms: t0 + 24_000,
+            },
+            &sampled_sock,
+            &sampled_exit,
+        );
 
-        // Cgroup teardown ran after the final sample was taken.
+        // Cgroup teardown ran after the final sample was taken, and held FDs were dropped.
         assert_eq!(
-            fs::read_to_string(job_cg_dir.join("cgroup.kill")).unwrap(),
+            fs::read_to_string(exact_cg_dir.join("cgroup.kill")).unwrap(),
             "1\n"
         );
-        // Series remains readable after exit and includes the final point.
+        assert!(
+            shared
+                .job_series()
+                .fds_for_live(exact_job_id, attempt)
+                .is_none()
+        );
         assert_eq!(
-            shared.read_job_series(job_id, attempt, 0, u64::MAX),
+            shared.read_job_series(exact_job_id, attempt, 0, u64::MAX),
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![t0 + 10_000, t0 + 20_000, t0 + 24_000],
                     cpu_usec_total: vec![2_500_000, 5_000_000, 5_800_000],
                     memory_bytes: vec![32 * 1024 * 1024, 40 * 1024 * 1024, 44 * 1024 * 1024],
-                    memory_peak_bytes: vec![96 * 1024 * 1024, 80 * 1024 * 1024, 64 * 1024 * 1024],
+                    memory_peak_bytes: vec![96 * 1024 * 1024, 48 * 1024 * 1024, 64 * 1024 * 1024],
+                },
+            }
+        );
+        assert_eq!(
+            shared.read_job_series(sampled_job_id, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: true,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 20_000, t0 + 24_000],
+                    cpu_usec_total: vec![1_000_000, 2_000_000, 2_400_000],
+                    memory_bytes: vec![80 * 1024 * 1024, 30 * 1024 * 1024, 50 * 1024 * 1024],
+                    memory_peak_bytes: vec![80 * 1024 * 1024, 80 * 1024 * 1024, 50 * 1024 * 1024],
                 },
             }
         );

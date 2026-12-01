@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Benchmark of per-job cgroup sampling (including `cpu.stat`), steady-state
-//! series append, halving at `SERIES_MAX_POINTS`, computed resident memory per
-//! full series, and full-range 720-point reads at 100, 1,000, and 5,000 live
+//! Benchmark of held-FD per-job cgroup sampling (`memory.current`,
+//! `memory.peak` + per-FD reset, `cpu.stat`), steady-state series append,
+//! halving at `SERIES_MAX_POINTS`, computed resident memory per full live
+//! attempt, and full-range 720-point reads at 100, 1,000, and 5,000 live
 //! attempts.
 //!
 //! Run with:
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
 use rvisor_worker::{
-    AttemptSeries, CgroupTelemetrySample, JobSeriesStore, SERIES_EXITED_RETENTION,
-    SERIES_MAX_EXITED, SERIES_MAX_POINTS, SeriesRead, job_cgroup_dir_name, read_cgroup_telemetry,
+    AttemptSeries, CgroupSeriesFds, CgroupSeriesSample, JobSeriesStore, SERIES_EXITED_RETENTION,
+    SERIES_MAX_EXITED, SERIES_MAX_POINTS, SERIES_READ_BUF_LEN, SeriesRead, job_cgroup_dir_name,
 };
 
 const LIVE_COUNTS: [usize; 3] = [100, 1_000, 5_000];
@@ -46,6 +47,24 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn raise_nofile_soft_limit_to_hard() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let current = getrlimit(Resource::Nofile);
+    if current.current == current.maximum {
+        return;
+    }
+    let desired = Rlimit {
+        current: current.maximum,
+        maximum: current.maximum,
+    };
+    setrlimit(Resource::Nofile, desired).expect("raise RLIMIT_NOFILE soft limit to hard");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_nofile_soft_limit_to_hard() {}
+
 fn percentile(sorted: &[Duration], pct: usize) -> Duration {
     let idx = (sorted.len() * pct / 100).min(sorted.len() - 1);
     sorted[idx]
@@ -69,17 +88,6 @@ fn create_fake_cgroup_dirs(root: &std::path::Path, count: usize) -> Vec<PathBuf>
             "usage_usec 12345678\nuser_usec 10000000\nsystem_usec 2345678\nnr_periods 100\nnr_throttled 0\nthrottled_usec 0\n",
         )
         .unwrap();
-        fs::write(
-            dir.join("memory.pressure"),
-            "some avg10=0.50 avg60=1.25 avg300=0.00 total=12345\n\
-             full avg10=0.10 avg60=0.20 avg300=0.00 total=678\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("cpu.pressure"),
-            "some avg10=3.45 avg60=1.00 avg300=0.25 total=98765\n",
-        )
-        .unwrap();
         dirs.push(dir);
     }
     dirs
@@ -88,12 +96,10 @@ fn create_fake_cgroup_dirs(root: &std::path::Path, count: usize) -> Vec<PathBuf>
 fn make_full_attempt_series() -> AttemptSeries {
     let mut series = AttemptSeries::new(0);
     for step in 1..=SERIES_MAX_POINTS as u64 {
-        let sample = CgroupTelemetrySample {
+        let sample = CgroupSeriesSample {
             current_memory_bytes: Some(40 * 1024 * 1024 + step * 4096),
-            interval_peak_rss_bytes: Some(64 * 1024 * 1024 + step * 4096),
+            interval_peak_bytes: Some(64 * 1024 * 1024 + step * 4096),
             cpu_usage_usec: Some(step * 500_000),
-            memory_psi: None,
-            cpu_psi: None,
         };
         series.record_sample(step * 10_000, &sample);
     }
@@ -125,14 +131,16 @@ fn bench_single_halving() -> (Duration, Duration, Duration) {
 }
 
 fn main() {
-    println!("=== rvisor-worker JobSeriesStore & cgroup sampling benchmark ===");
+    raise_nofile_soft_limit_to_hard();
+
+    println!("=== rvisor-worker JobSeriesStore & held-FD cgroup sampling benchmark ===");
     println!(
         "note: fake cgroup files live in a fresh temp dir (tmpfs or disk, not real cgroupfs); \
          sample-round read times are a lower bound."
     );
     println!(
         "note: resident memory per attempt is computed from container capacities and struct sizes \
-         (excluding allocator metadata)."
+         (excluding allocator metadata); each live attempt holds 3 cgroup descriptors."
     );
 
     let (halve_p50, halve_p99, halve_mean) = bench_single_halving();
@@ -159,31 +167,6 @@ fn main() {
     );
 
     for &n in &LIVE_COUNTS {
-        // 1. Sample round: read fake cgroup files (including cpu.stat and memory.peak reset).
-        let sample_rounds = if n <= 100 {
-            20
-        } else if n <= 1_000 {
-            10
-        } else {
-            5
-        };
-        for _ in 0..2 {
-            for dir in &fake_dirs[..n] {
-                black_box(read_cgroup_telemetry(dir, true).expect("read fake cgroup"));
-            }
-        }
-        let mut sample_durs = Vec::with_capacity(sample_rounds);
-        for _ in 0..sample_rounds {
-            let t0 = Instant::now();
-            for dir in &fake_dirs[..n] {
-                black_box(read_cgroup_telemetry(dir, true).expect("read fake cgroup"));
-            }
-            sample_durs.push(t0.elapsed());
-        }
-        sample_durs.sort_unstable();
-        let sample_p50 = percentile(&sample_durs, 50);
-
-        // 2. Populate N live attempts to full SERIES_MAX_POINTS (720) series.
         let clock_ms = Arc::new(AtomicU64::new(0));
         let clock_ref = Arc::clone(&clock_ms);
         let store = JobSeriesStore::with_config(
@@ -192,23 +175,82 @@ fn main() {
             SERIES_MAX_EXITED,
             Arc::new(move || clock_ref.load(Ordering::Acquire)),
         );
+
         let mut batch = Vec::with_capacity(n);
-        for i in 0..n {
+        for (i, dir) in fake_dirs[..n].iter().enumerate() {
             let job_id = JobId::new(0, i as u64 + 1);
-            store.register_live(job_id, Attempt(1), PlacementEpoch(1));
+            let fds = Arc::new(CgroupSeriesFds::open(dir));
+            assert_eq!(
+                fds.open_fd_count(),
+                3,
+                "expected 3 open descriptors per fake cgroup attempt"
+            );
+            store.register_live_with_fds(job_id, Attempt(1), PlacementEpoch(1), fds);
             batch.push((
                 job_id,
                 Attempt(1),
-                CgroupTelemetrySample {
+                CgroupSeriesSample {
                     current_memory_bytes: Some(40 * 1024 * 1024),
-                    interval_peak_rss_bytes: Some(64 * 1024 * 1024),
+                    interval_peak_bytes: Some(64 * 1024 * 1024),
                     cpu_usage_usec: Some(0),
-                    memory_psi: None,
-                    cpu_psi: None,
                 },
             ));
         }
 
+        // 1. Sample round: collect due FDs under one read lock, then read_at(0)
+        //    memory.current, memory.peak (+ "1" reset), and cpu.stat into a stack buffer.
+        let sample_rounds = if n <= 100 {
+            20
+        } else if n <= 1_000 {
+            10
+        } else {
+            5
+        };
+        let mut due_fds = Vec::with_capacity(n);
+        let mut samples_buf = Vec::with_capacity(n);
+        let mut stack_buf = [0u8; SERIES_READ_BUF_LEN];
+        let run_sample_round = |due_fds: &mut Vec<_>,
+                                samples_buf: &mut Vec<_>,
+                                stack_buf: &mut [u8; SERIES_READ_BUF_LEN]|
+         -> usize {
+            store.collect_due_fds(10_000, due_fds);
+            debug_assert_eq!(due_fds.len(), n);
+            samples_buf.clear();
+            for (job_id, attempt, fds) in due_fds.iter() {
+                let s = fds.sample_with_buf(true, stack_buf);
+                samples_buf.push((*job_id, *attempt, s));
+            }
+            due_fds.clear();
+            black_box(samples_buf.len())
+        };
+
+        for _ in 0..2 {
+            assert_eq!(
+                run_sample_round(&mut due_fds, &mut samples_buf, &mut stack_buf),
+                n
+            );
+        }
+        // Verify every descriptor read produced all three fields cleanly.
+        assert!(samples_buf.iter().all(|(_, _, s)| {
+            s.current_memory_bytes.is_some()
+                && s.interval_peak_bytes.is_some()
+                && s.cpu_usage_usec.is_some()
+        }));
+
+        let mut sample_durs = Vec::with_capacity(sample_rounds);
+        for _ in 0..sample_rounds {
+            let t0 = Instant::now();
+            black_box(run_sample_round(
+                &mut due_fds,
+                &mut samples_buf,
+                &mut stack_buf,
+            ));
+            sample_durs.push(t0.elapsed());
+        }
+        sample_durs.sort_unstable();
+        let sample_p50 = percentile(&sample_durs, 50);
+
+        // 2. Populate N live attempts to full SERIES_MAX_POINTS (720) series.
         for step in 1..=SERIES_MAX_POINTS as u64 {
             let t_ms = step * 10_000;
             clock_ms.store(t_ms, Ordering::Release);
@@ -218,7 +260,7 @@ fn main() {
             store.record_samples_batch(&batch, t_ms);
         }
 
-        // 3. Computed resident memory per attempt at full 720-point series.
+        // 3. Computed resident memory per live attempt at full 720-point series.
         let total_live_bytes = store.computed_live_bytes();
         let mem_per_attempt_bytes = total_live_bytes / n;
 

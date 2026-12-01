@@ -2,16 +2,25 @@
 
 //! Bounded in-memory CPU and memory time series per job attempt.
 //!
-//! Each live non-bare job attempt accumulates samples from the worker's cgroup
-//! telemetry loop into one point every [`SERIES_POINT_INTERVAL`] (10 s), kept in
+//! Each live non-bare job attempt is sampled once per [`SERIES_POINT_INTERVAL`]
+//! (10 s, doubling after each halving) through held cgroup v2 file descriptors
+//! ([`CgroupSeriesFds`]), plus one final sample at exit. Points are stored in
 //! struct-of-arrays columns ([`SeriesColumns`]) up to [`SERIES_MAX_POINTS`] (720)
-//! points. When full, neighbouring pairs are merged in place and the series
-//! interval doubles, keeping memory per attempt fixed regardless of lifetime.
+//! points; when full, neighbouring pairs are merged in place and the interval
+//! doubles, keeping memory per attempt fixed regardless of lifetime.
 //!
-//! When an attempt exits, an optional final sample is recorded before cgroup
-//! teardown and the series is retained for [`SERIES_EXITED_RETENTION`] (24 h)
-//! under a global cap of [`SERIES_MAX_EXITED`] (4096) exited attempts, evicting
-//! the oldest exited attempts first and never a live attempt.
+//! When `memory.peak` can be opened read-write (Linux 6.12+), each sample reads
+//! and resets the per-descriptor watermark for an exact interval peak
+//! (`peaks_sampled == false`). Without a kernel interval peak (older kernels or
+//! absent `memory.peak`), each point's `memory_peak_bytes` is the larger of
+//! `memory.current` at the two ends of the interval (or that sample's
+//! `memory.current` for the first point) and `peaks_sampled` is `true`.
+//!
+//! Live descriptors are held inside [`JobSeriesStore`] under its own [`RwLock`]
+//! and closed when the attempt exits. Exited series are retained for
+//! [`SERIES_EXITED_RETENTION`] (24 h) under a global cap of [`SERIES_MAX_EXITED`]
+//! (4096) exited attempts, evicting the oldest exited attempts first and never a
+//! live attempt.
 //!
 //! Nothing is persisted: a worker restart loses all series.
 
@@ -22,7 +31,7 @@ use std::time::Duration;
 
 use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
 
-use crate::cgroup::CgroupTelemetrySample;
+use crate::cgroup::{CgroupSeriesFds, CgroupSeriesSample};
 use crate::journal::now_unix_ms;
 
 /// Initial spacing between emitted series points (10 s).
@@ -121,6 +130,9 @@ pub enum SeriesRead {
     Points {
         epoch: PlacementEpoch,
         interval_ms: u64,
+        /// `true` when `memory_peak_bytes` is derived from sampled `memory.current`
+        /// endpoints rather than a kernel per-descriptor `memory.peak` watermark.
+        peaks_sampled: bool,
         columns: SeriesColumns,
     },
     /// Attempt is or was known on this worker and has no recorded points.
@@ -136,26 +148,49 @@ pub enum SeriesRead {
 pub struct AttemptSeries {
     columns: SeriesColumns,
     interval_ms: u64,
-    next_emit_ms: u64,
+    next_sample_ms: u64,
     last_cpu_usec: u64,
-    pending_peak_bytes: Option<u64>,
+    last_memory_bytes: Option<u64>,
+    peaks_sampled: bool,
 }
 
 impl AttemptSeries {
     /// Create a fresh empty series starting at `started_at_unix_ms`.
     pub fn new(started_at_unix_ms: u64) -> Self {
+        Self::with_peaks_sampled(started_at_unix_ms, false)
+    }
+
+    /// Create a fresh empty series with an explicit `peaks_sampled` flag.
+    pub fn with_peaks_sampled(started_at_unix_ms: u64, peaks_sampled: bool) -> Self {
         Self {
             columns: SeriesColumns::default(),
             interval_ms: SERIES_POINT_INTERVAL_MS,
-            next_emit_ms: started_at_unix_ms.saturating_add(SERIES_POINT_INTERVAL_MS),
+            next_sample_ms: started_at_unix_ms.saturating_add(SERIES_POINT_INTERVAL_MS),
             last_cpu_usec: 0,
-            pending_peak_bytes: None,
+            last_memory_bytes: None,
+            peaks_sampled,
         }
     }
 
     /// Current point spacing in milliseconds (doubles on each halving).
     pub fn interval_ms(&self) -> u64 {
         self.interval_ms
+    }
+
+    /// Wall-clock timestamp (Unix ms) when this attempt is next due to be sampled.
+    pub fn next_sample_ms(&self) -> u64 {
+        self.next_sample_ms
+    }
+
+    /// Returns `true` when `now_unix_ms` has reached this attempt's next sample time.
+    pub fn is_due(&self, now_unix_ms: u64) -> bool {
+        now_unix_ms >= self.next_sample_ms
+    }
+
+    /// Returns `true` when peaks are sampled from `memory.current` rather than
+    /// backed by a kernel per-descriptor `memory.peak` watermark.
+    pub fn peaks_sampled(&self) -> bool {
+        self.peaks_sampled
     }
 
     /// Columnar points currently stored.
@@ -191,12 +226,7 @@ impl AttemptSeries {
     fn emit_point(&mut self, t_unix_ms: u64, cpu_usec: u64, memory_bytes: u64, peak_bytes: u64) {
         let cpu_usec_total = cpu_usec.max(self.last_cpu_usec);
         self.last_cpu_usec = cpu_usec_total;
-        let memory_peak_bytes = self
-            .pending_peak_bytes
-            .take()
-            .unwrap_or(0)
-            .max(peak_bytes)
-            .max(memory_bytes);
+        let memory_peak_bytes = peak_bytes.max(memory_bytes);
 
         if let Some(&last_t) = self.columns.t_unix_ms.last()
             && t_unix_ms <= last_t
@@ -216,44 +246,40 @@ impl AttemptSeries {
             .push(t_unix_ms, cpu_usec_total, memory_bytes, memory_peak_bytes);
     }
 
-    /// Fold one cgroup telemetry sample taken at `t_unix_ms` into the series.
-    pub fn record_sample(&mut self, t_unix_ms: u64, sample: &CgroupTelemetrySample) {
-        let complete = match (sample.cpu_usage_usec, sample.current_memory_bytes) {
-            (Some(cpu), Some(mem)) => {
-                let peak = sample.interval_peak_rss_bytes.unwrap_or(mem).max(mem);
-                Some((cpu, mem, peak))
-            }
-            _ => None,
-        };
+    /// Record one cgroup sample taken at `t_unix_ms` (once per interval).
+    ///
+    /// A sample missing either CPU time or memory produces no point for this
+    /// interval (a gap), never a zero.
+    pub fn record_sample(&mut self, t_unix_ms: u64, sample: &CgroupSeriesSample) {
+        let prev_mem = self.last_memory_bytes;
+        self.last_memory_bytes = sample.current_memory_bytes;
 
-        if t_unix_ms < self.next_emit_ms {
-            if let Some((_, _, peak)) = complete {
-                self.pending_peak_bytes = Some(self.pending_peak_bytes.unwrap_or(0).max(peak));
-            }
-            return;
+        if let (Some(cpu), Some(mem)) = (sample.cpu_usage_usec, sample.current_memory_bytes) {
+            let peak = match sample.interval_peak_bytes {
+                Some(p) => p.max(mem),
+                None => {
+                    self.peaks_sampled = true;
+                    prev_mem.unwrap_or(mem).max(mem)
+                }
+            };
+            self.emit_point(t_unix_ms, cpu, mem, peak);
         }
-
-        match complete {
-            Some((cpu, mem, peak)) => {
-                self.emit_point(t_unix_ms, cpu, mem, peak);
-                self.next_emit_ms = t_unix_ms.saturating_add(self.interval_ms);
-            }
-            None => {
-                // Missing CPU or memory produces no point for this interval (gap), never zero.
-                self.pending_peak_bytes = None;
-                self.next_emit_ms = t_unix_ms.saturating_add(self.interval_ms);
-            }
-        }
+        self.next_sample_ms = t_unix_ms.saturating_add(self.interval_ms);
     }
 
-    fn finish(&mut self, t_unix_ms: u64, final_sample: Option<&CgroupTelemetrySample>) {
+    fn finish(&mut self, t_unix_ms: u64, final_sample: Option<&CgroupSeriesSample>) {
         if let Some(sample) = final_sample
             && let (Some(cpu), Some(mem)) = (sample.cpu_usage_usec, sample.current_memory_bytes)
         {
-            let peak = sample.interval_peak_rss_bytes.unwrap_or(mem).max(mem);
+            let peak = match sample.interval_peak_bytes {
+                Some(p) => p.max(mem),
+                None => {
+                    self.peaks_sampled = true;
+                    self.last_memory_bytes.unwrap_or(mem).max(mem)
+                }
+            };
             self.emit_point(t_unix_ms, cpu, mem, peak);
         }
-        self.pending_peak_bytes = None;
         self.columns.shrink_to_fit();
     }
 
@@ -271,30 +297,40 @@ impl AttemptSeries {
         SeriesRead::Points {
             epoch,
             interval_ms: self.interval_ms,
+            peaks_sampled: self.peaks_sampled,
             columns,
         }
     }
 }
 
-enum AttemptKind {
+enum LiveAttemptKind {
+    Cgroup {
+        series: AttemptSeries,
+        fds: Option<Arc<CgroupSeriesFds>>,
+    },
+    Bare,
+}
+
+struct LiveAttemptEntry {
+    epoch: PlacementEpoch,
+    kind: LiveAttemptKind,
+}
+
+enum ExitedAttemptKind {
     Cgroup(AttemptSeries),
     Bare,
 }
 
-struct AttemptEntry {
-    epoch: PlacementEpoch,
-    kind: AttemptKind,
-}
-
 struct ExitedEntry {
-    entry: AttemptEntry,
+    epoch: PlacementEpoch,
+    kind: ExitedAttemptKind,
     exited_at_unix_ms: u64,
     exit_seq: u64,
 }
 
 #[derive(Default)]
 struct SeriesTable {
-    live: HashMap<SeriesKey, AttemptEntry>,
+    live: HashMap<SeriesKey, LiveAttemptEntry>,
     exited: HashMap<SeriesKey, ExitedEntry>,
     exited_order: VecDeque<(SeriesKey, u64)>,
     next_exit_seq: u64,
@@ -331,7 +367,8 @@ impl SeriesTable {
     fn insert_exited(
         &mut self,
         key: SeriesKey,
-        entry: AttemptEntry,
+        epoch: PlacementEpoch,
+        kind: ExitedAttemptKind,
         now_ms: u64,
         retention_ms: u64,
         max_exited: usize,
@@ -342,7 +379,8 @@ impl SeriesTable {
         self.exited.insert(
             key,
             ExitedEntry {
-                entry,
+                epoch,
+                kind,
                 exited_at_unix_ms: now_ms,
                 exit_seq: seq,
             },
@@ -354,8 +392,10 @@ impl SeriesTable {
 
 /// Concurrent store of bounded per-attempt CPU and memory series for one worker.
 ///
-/// Uses its own [`RwLock`] independent of the worker's main state lock so the
-/// sampler appends and readers copy out without holding the worker state lock.
+/// Uses its own [`RwLock`] independent of the worker's main state lock and the
+/// cgroup hook's lock. Holds each live attempt's [`CgroupSeriesFds`] until exit
+/// so sampling runs without path lookups or per-attempt locking, and exited
+/// retention holds no file descriptors.
 pub struct JobSeriesStore {
     cgroup_enabled: bool,
     retention_ms: u64,
@@ -402,7 +442,7 @@ impl JobSeriesStore {
         self.cgroup_enabled
     }
 
-    /// Register a live cgroup-backed attempt starting now.
+    /// Register a live cgroup-backed attempt without attached file descriptors.
     pub fn register_live(&self, job_id: JobId, attempt: Attempt, epoch: PlacementEpoch) {
         if !self.cgroup_enabled {
             return;
@@ -413,9 +453,41 @@ impl JobSeriesStore {
         table.exited.remove(&key);
         table.live.insert(
             key,
-            AttemptEntry {
+            LiveAttemptEntry {
                 epoch,
-                kind: AttemptKind::Cgroup(AttemptSeries::new(now_ms)),
+                kind: LiveAttemptKind::Cgroup {
+                    series: AttemptSeries::new(now_ms),
+                    fds: None,
+                },
+            },
+        );
+    }
+
+    /// Register a live cgroup-backed attempt along with its held cgroup file
+    /// descriptors.
+    pub fn register_live_with_fds(
+        &self,
+        job_id: JobId,
+        attempt: Attempt,
+        epoch: PlacementEpoch,
+        fds: Arc<CgroupSeriesFds>,
+    ) {
+        if !self.cgroup_enabled {
+            return;
+        }
+        let peaks_sampled = !fds.has_exact_peak();
+        let now_ms = (self.clock)();
+        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+        let key = (job_id, attempt);
+        table.exited.remove(&key);
+        table.live.insert(
+            key,
+            LiveAttemptEntry {
+                epoch,
+                kind: LiveAttemptKind::Cgroup {
+                    series: AttemptSeries::with_peaks_sampled(now_ms, peaks_sampled),
+                    fds: Some(fds),
+                },
             },
         );
     }
@@ -430,22 +502,61 @@ impl JobSeriesStore {
         table.exited.remove(&key);
         table.live.insert(
             key,
-            AttemptEntry {
+            LiveAttemptEntry {
                 epoch,
-                kind: AttemptKind::Bare,
+                kind: LiveAttemptKind::Bare,
             },
         );
     }
 
+    /// Collect cloned descriptor handles for every live cgroup attempt due for a
+    /// sample at `now_unix_ms` under a single shared read lock.
+    pub fn collect_due_fds(
+        &self,
+        now_unix_ms: u64,
+        out: &mut Vec<(JobId, Attempt, Arc<CgroupSeriesFds>)>,
+    ) {
+        out.clear();
+        if !self.cgroup_enabled {
+            return;
+        }
+        let table = self.table.read().unwrap_or_else(|e| e.into_inner());
+        for (&(job_id, attempt), entry) in &table.live {
+            if let LiveAttemptKind::Cgroup {
+                series,
+                fds: Some(fds),
+            } = &entry.kind
+                && series.is_due(now_unix_ms)
+            {
+                out.push((job_id, attempt, Arc::clone(fds)));
+            }
+        }
+    }
+
+    /// Return a cloned handle to a live attempt's cgroup descriptors, if any.
+    pub fn fds_for_live(&self, job_id: JobId, attempt: Attempt) -> Option<Arc<CgroupSeriesFds>> {
+        if !self.cgroup_enabled {
+            return None;
+        }
+        let table = self.table.read().unwrap_or_else(|e| e.into_inner());
+        match table.live.get(&(job_id, attempt)) {
+            Some(LiveAttemptEntry {
+                kind: LiveAttemptKind::Cgroup { fds, .. },
+                ..
+            }) => fds.as_ref().map(Arc::clone),
+            _ => None,
+        }
+    }
+
     /// Record one telemetry sample for a live attempt at the current wall clock.
-    pub fn record_sample(&self, job_id: JobId, attempt: Attempt, sample: &CgroupTelemetrySample) {
+    pub fn record_sample(&self, job_id: JobId, attempt: Attempt, sample: &CgroupSeriesSample) {
         if !self.cgroup_enabled {
             return;
         }
         let now_ms = (self.clock)();
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = table.live.get_mut(&(job_id, attempt))
-            && let AttemptKind::Cgroup(series) = &mut entry.kind
+            && let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind
         {
             series.record_sample(now_ms, sample);
         }
@@ -457,7 +568,7 @@ impl JobSeriesStore {
     /// are established.
     pub fn record_samples_batch(
         &self,
-        samples: &[(JobId, Attempt, CgroupTelemetrySample)],
+        samples: &[(JobId, Attempt, CgroupSeriesSample)],
         now_unix_ms: u64,
     ) {
         if !self.cgroup_enabled || samples.is_empty() {
@@ -466,21 +577,21 @@ impl JobSeriesStore {
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         for (job_id, attempt, sample) in samples {
             if let Some(entry) = table.live.get_mut(&(*job_id, *attempt))
-                && let AttemptKind::Cgroup(series) = &mut entry.kind
+                && let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind
             {
                 series.record_sample(now_unix_ms, sample);
             }
         }
     }
 
-    /// Mark a cgroup-backed attempt exited, recording an optional final sample
-    /// before moving it to exited retention.
+    /// Mark a cgroup-backed attempt exited, dropping its held descriptors and
+    /// recording an optional final sample before moving it to exited retention.
     pub fn finish_attempt(
         &self,
         job_id: JobId,
         attempt: Attempt,
         epoch: PlacementEpoch,
-        final_sample: Option<&CgroupTelemetrySample>,
+        final_sample: Option<&CgroupSeriesSample>,
     ) {
         if !self.cgroup_enabled {
             return;
@@ -488,14 +599,25 @@ impl JobSeriesStore {
         let now_ms = (self.clock)();
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         let key = (job_id, attempt);
-        let Some(mut entry) = table.live.remove(&key) else {
+        let Some(entry) = table.live.remove(&key) else {
             return;
         };
-        entry.epoch = epoch;
-        if let AttemptKind::Cgroup(series) = &mut entry.kind {
-            series.finish(now_ms, final_sample);
-        }
-        table.insert_exited(key, entry, now_ms, self.retention_ms, self.max_exited);
+        let exited_kind = match entry.kind {
+            LiveAttemptKind::Cgroup { mut series, fds } => {
+                drop(fds);
+                series.finish(now_ms, final_sample);
+                ExitedAttemptKind::Cgroup(series)
+            }
+            LiveAttemptKind::Bare => ExitedAttemptKind::Bare,
+        };
+        table.insert_exited(
+            key,
+            epoch,
+            exited_kind,
+            now_ms,
+            self.retention_ms,
+            self.max_exited,
+        );
     }
 
     /// Mark a bare attempt exited, retaining its `RuntimeHasNoCgroup` marker
@@ -507,11 +629,17 @@ impl JobSeriesStore {
         let now_ms = (self.clock)();
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         let key = (job_id, attempt);
-        let Some(mut entry) = table.live.remove(&key) else {
+        let Some(_) = table.live.remove(&key) else {
             return;
         };
-        entry.epoch = epoch;
-        table.insert_exited(key, entry, now_ms, self.retention_ms, self.max_exited);
+        table.insert_exited(
+            key,
+            epoch,
+            ExitedAttemptKind::Bare,
+            now_ms,
+            self.retention_ms,
+            self.max_exited,
+        );
     }
 
     /// Read the points for `(job_id, attempt)` within `[t0_unix_ms, t1_unix_ms]`.
@@ -532,8 +660,8 @@ impl JobSeriesStore {
         let key = (job_id, attempt);
         if let Some(entry) = table.live.get(&key) {
             return match &entry.kind {
-                AttemptKind::Bare => SeriesRead::RuntimeHasNoCgroup,
-                AttemptKind::Cgroup(series) => {
+                LiveAttemptKind::Bare => SeriesRead::RuntimeHasNoCgroup,
+                LiveAttemptKind::Cgroup { series, .. } => {
                     series.read_range(entry.epoch, t0_unix_ms, t1_unix_ms)
                 }
             };
@@ -542,10 +670,10 @@ impl JobSeriesStore {
             if now_ms.saturating_sub(exited.exited_at_unix_ms) >= self.retention_ms {
                 return SeriesRead::Expired;
             }
-            return match &exited.entry.kind {
-                AttemptKind::Bare => SeriesRead::RuntimeHasNoCgroup,
-                AttemptKind::Cgroup(series) => {
-                    series.read_range(exited.entry.epoch, t0_unix_ms, t1_unix_ms)
+            return match &exited.kind {
+                ExitedAttemptKind::Bare => SeriesRead::RuntimeHasNoCgroup,
+                ExitedAttemptKind::Cgroup(series) => {
+                    series.read_range(exited.epoch, t0_unix_ms, t1_unix_ms)
                 }
             };
         }
@@ -574,14 +702,18 @@ impl JobSeriesStore {
     /// capacities and struct sizes (excluding allocator metadata).
     pub fn computed_live_bytes(&self) -> usize {
         let table = self.table.read().unwrap_or_else(|e| e.into_inner());
-        let map_slot_bytes = mem::size_of::<(SeriesKey, AttemptEntry)>() + 1;
+        let map_slot_bytes = mem::size_of::<(SeriesKey, LiveAttemptEntry)>() + 1;
         let map_bytes = table.live.capacity().saturating_mul(map_slot_bytes);
+        let arc_fds_bytes = mem::size_of::<CgroupSeriesFds>() + 2 * mem::size_of::<usize>();
         let col_bytes: usize = table
             .live
             .values()
             .map(|entry| match &entry.kind {
-                AttemptKind::Cgroup(series) => series.columns.allocated_bytes(),
-                AttemptKind::Bare => 0,
+                LiveAttemptKind::Cgroup { series, fds } => series
+                    .columns
+                    .allocated_bytes()
+                    .saturating_add(if fds.is_some() { arc_fds_bytes } else { 0 }),
+                LiveAttemptKind::Bare => 0,
             })
             .sum();
         map_bytes.saturating_add(col_bytes)
@@ -590,6 +722,8 @@ impl JobSeriesStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -609,24 +743,36 @@ mod tests {
         fn set(&self, ms: u64) {
             self.0.store(ms, Ordering::Release);
         }
+    }
 
-        fn advance(&self, delta_ms: u64) {
-            self.0.fetch_add(delta_ms, Ordering::AcqRel);
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
         }
     }
 
-    fn sample(cpu: Option<u64>, mem: Option<u64>, peak: Option<u64>) -> CgroupTelemetrySample {
-        CgroupTelemetrySample {
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample(cpu: Option<u64>, mem: Option<u64>, peak: Option<u64>) -> CgroupSeriesSample {
+        CgroupSeriesSample {
             current_memory_bytes: mem,
-            interval_peak_rss_bytes: peak,
+            interval_peak_bytes: peak,
             cpu_usage_usec: cpu,
-            memory_psi: None,
-            cpu_psi: None,
         }
     }
 
     #[test]
-    fn one_point_per_interval_from_1s_samples_and_peak_fallback() {
+    fn exact_interval_peak_can_drop_and_sampled_peak_uses_interval_endpoints() {
         let clock = FakeClock::new(1_000_000);
         let store = JobSeriesStore::with_config(
             true,
@@ -634,73 +780,131 @@ mod tests {
             SERIES_MAX_EXITED,
             clock.clock(),
         );
-        let job = JobId::new(1, 10);
+        let exact_job = JobId::new(1, 10);
+        let sampled_job = JobId::new(1, 11);
         let attempt = Attempt(1);
         let epoch = PlacementEpoch(3);
-        store.register_live(job, attempt, epoch);
+        store.register_live(exact_job, attempt, epoch);
+        store.register_live(sampled_job, attempt, epoch);
 
-        // Before the first 10 s interval completes, no points are emitted.
-        for sec in 1..=9u64 {
-            clock.advance(1_000);
-            // Peak spikes to 90 MiB at sec=5 without kernel memory.peak.
-            let mem = if sec == 5 {
-                90 * 1024 * 1024
-            } else {
-                40 * 1024 * 1024
-            };
-            store.record_sample(job, attempt, &sample(Some(sec * 100_000), Some(mem), None));
-        }
-        assert_eq!(
-            store.read(job, attempt, 0, u64::MAX),
-            SeriesRead::NeverSampled
-        );
-
-        // At 10 s: point 1 is emitted with memory_bytes=50 MiB and fallback peak=90 MiB.
-        clock.advance(1_000);
+        // Exact kernel peaks: peak spikes to 120 MiB in interval 1, drops to 48 MiB in interval 2.
+        clock.set(1_010_000);
         store.record_sample(
-            job,
+            exact_job,
             attempt,
-            &sample(Some(1_000_000), Some(50 * 1024 * 1024), None),
+            &sample(
+                Some(1_000_000),
+                Some(40 * 1024 * 1024),
+                Some(120 * 1024 * 1024),
+            ),
         );
-
-        // Second 10 s interval uses kernel-provided interval_peak_rss_bytes when higher.
-        for sec in 11..=19u64 {
-            clock.advance(1_000);
-            let peak = if sec == 14 {
-                Some(120 * 1024 * 1024)
-            } else {
-                Some(60 * 1024 * 1024)
-            };
-            store.record_sample(
-                job,
-                attempt,
-                &sample(Some(sec * 100_000), Some(55 * 1024 * 1024), peak),
-            );
-        }
-        clock.advance(1_000);
+        clock.set(1_020_000);
         store.record_sample(
-            job,
+            exact_job,
             attempt,
             &sample(
                 Some(2_000_000),
-                Some(60 * 1024 * 1024),
-                Some(65 * 1024 * 1024),
+                Some(42 * 1024 * 1024),
+                Some(48 * 1024 * 1024),
             ),
         );
-
         assert_eq!(
-            store.read(job, attempt, 0, u64::MAX),
+            store.read(exact_job, attempt, 0, u64::MAX),
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![1_010_000, 1_020_000],
                     cpu_usec_total: vec![1_000_000, 2_000_000],
-                    memory_bytes: vec![50 * 1024 * 1024, 60 * 1024 * 1024],
-                    memory_peak_bytes: vec![90 * 1024 * 1024, 120 * 1024 * 1024],
+                    memory_bytes: vec![40 * 1024 * 1024, 42 * 1024 * 1024],
+                    memory_peak_bytes: vec![120 * 1024 * 1024, 48 * 1024 * 1024],
                 },
             }
         );
+
+        // Without kernel peak: peaks_sampled is true and each interval peak is
+        // the larger of memory.current at the two ends of that interval.
+        clock.set(1_010_000);
+        store.record_sample(
+            sampled_job,
+            attempt,
+            &sample(Some(1_000_000), Some(90 * 1024 * 1024), None),
+        );
+        clock.set(1_020_000);
+        store.record_sample(
+            sampled_job,
+            attempt,
+            &sample(Some(2_000_000), Some(30 * 1024 * 1024), None),
+        );
+        clock.set(1_030_000);
+        store.record_sample(
+            sampled_job,
+            attempt,
+            &sample(Some(3_000_000), Some(50 * 1024 * 1024), None),
+        );
+        assert_eq!(
+            store.read(sampled_job, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: true,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![1_010_000, 1_020_000, 1_030_000],
+                    cpu_usec_total: vec![1_000_000, 2_000_000, 3_000_000],
+                    memory_bytes: vec![90 * 1024 * 1024, 30 * 1024 * 1024, 50 * 1024 * 1024],
+                    memory_peak_bytes: vec![90 * 1024 * 1024, 90 * 1024 * 1024, 50 * 1024 * 1024],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn collect_due_fds_respects_point_interval_and_closes_on_exit() {
+        let tmp = TempDir::new("rvisor-series-due");
+        fs::write(tmp.0.join("memory.current"), "4096\n").unwrap();
+        fs::write(tmp.0.join("memory.peak"), "8192\n").unwrap();
+        fs::write(tmp.0.join("cpu.stat"), "usage_usec 100\n").unwrap();
+
+        let clock = FakeClock::new(1_000_000);
+        let store = JobSeriesStore::with_config(
+            true,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            clock.clock(),
+        );
+        let job = JobId::new(1, 15);
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(1);
+        let fds = Arc::new(CgroupSeriesFds::open(&tmp.0));
+        let weak_fds = Arc::downgrade(&fds);
+        store.register_live_with_fds(job, attempt, epoch, fds);
+
+        let mut due = Vec::new();
+        // Not due before 10 s have elapsed.
+        store.collect_due_fds(1_009_999, &mut due);
+        assert!(due.is_empty());
+
+        // Due at +10 s.
+        store.collect_due_fds(1_010_000, &mut due);
+        assert_eq!(due.len(), 1);
+        due.clear();
+
+        // Recording advances next_sample_ms to +20 s.
+        store.record_samples_batch(
+            &[(job, attempt, sample(Some(100), Some(4096), Some(8192)))],
+            1_010_000,
+        );
+        store.collect_due_fds(1_019_999, &mut due);
+        assert!(due.is_empty());
+        store.collect_due_fds(1_020_000, &mut due);
+        assert_eq!(due.len(), 1);
+        due.clear();
+
+        // Exiting drops the store's Arc<CgroupSeriesFds> immediately.
+        assert!(weak_fds.upgrade().is_some());
+        store.finish_attempt(job, attempt, epoch, None);
+        assert!(weak_fds.upgrade().is_none());
     }
 
     #[test]
@@ -719,7 +923,7 @@ mod tests {
 
         // Interval 1: valid (including explicit Some(0) CPU, which is valid and not missing).
         clock.set(10_000);
-        store.record_sample(job, attempt, &sample(Some(0), Some(4096), None));
+        store.record_sample(job, attempt, &sample(Some(0), Some(4096), Some(4096)));
 
         // Interval 2: missing CPU -> produces a gap, never a zero.
         clock.set(20_000);
@@ -731,18 +935,23 @@ mod tests {
 
         // Interval 4: valid again.
         clock.set(40_000);
-        store.record_sample(job, attempt, &sample(Some(1_000), Some(12_288), None));
+        store.record_sample(
+            job,
+            attempt,
+            &sample(Some(1_000), Some(12_288), Some(16_384)),
+        );
 
         assert_eq!(
             store.read(job, attempt, 0, u64::MAX),
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![10_000, 40_000],
                     cpu_usec_total: vec![0, 1_000],
                     memory_bytes: vec![4096, 12_288],
-                    memory_peak_bytes: vec![4096, 12_288],
+                    memory_peak_bytes: vec![4096, 16_384],
                 },
             }
         );
@@ -750,6 +959,11 @@ mod tests {
 
     #[test]
     fn halving_at_bound_doubles_interval_preserves_span_and_monotonic_cpu() {
+        let tmp = TempDir::new("rvisor-series-halve");
+        fs::write(tmp.0.join("memory.current"), "4096\n").unwrap();
+        fs::write(tmp.0.join("memory.peak"), "8192\n").unwrap();
+        fs::write(tmp.0.join("cpu.stat"), "usage_usec 100\n").unwrap();
+
         let clock = FakeClock::new(0);
         let store = JobSeriesStore::with_config(
             true,
@@ -760,7 +974,7 @@ mod tests {
         let job = JobId::new(2, 1);
         let attempt = Attempt(1);
         let epoch = PlacementEpoch(5);
-        store.register_live(job, attempt, epoch);
+        store.register_live_with_fds(job, attempt, epoch, Arc::new(CgroupSeriesFds::open(&tmp.0)));
 
         // Fill exactly SERIES_MAX_POINTS (720) at 10 s intervals.
         for i in 1..=SERIES_MAX_POINTS as u64 {
@@ -775,6 +989,7 @@ mod tests {
 
         let SeriesRead::Points {
             interval_ms: before_interval,
+            peaks_sampled: before_sampled,
             columns: before_cols,
             ..
         } = store.read(job, attempt, 0, u64::MAX)
@@ -782,6 +997,7 @@ mod tests {
             panic!("expected points at bound");
         };
         assert_eq!(before_interval, 10_000);
+        assert!(!before_sampled);
         assert_eq!(before_cols.len(), SERIES_MAX_POINTS);
         assert_eq!(before_cols.t_unix_ms[0], 10_000);
         assert_eq!(*before_cols.t_unix_ms.last().unwrap(), 7_200_000);
@@ -806,7 +1022,6 @@ mod tests {
         assert_eq!(after_interval, 20_000);
         assert_eq!(after_cols.len(), SERIES_MAX_POINTS / 2 + 1);
         assert!(after_cols.len() <= SERIES_MAX_POINTS);
-        // First merged pair keeps the later point of (0, 1); last point is the newly appended one.
         assert_eq!(after_cols.t_unix_ms[0], before_cols.t_unix_ms[1]);
         assert_eq!(
             after_cols.t_unix_ms[SERIES_MAX_POINTS / 2 - 1],
@@ -814,7 +1029,6 @@ mod tests {
         );
         assert_eq!(*after_cols.t_unix_ms.last().unwrap(), trigger_t);
 
-        // Verify pair merge semantics on merged points: later mem, max peak, monotonic CPU & time.
         for k in 0..(SERIES_MAX_POINTS / 2) {
             let a = 2 * k;
             let b = a + 1;
@@ -833,32 +1047,12 @@ mod tests {
             assert!(w[0] <= w[1], "CPU counter must stay monotonic");
         }
 
-        // Next point requires the doubled 20 s interval.
-        clock.set(trigger_t + 10_000);
-        store.record_sample(
-            job,
-            attempt,
-            &sample(Some(72_200), Some(999_000), Some(1_500_000)),
-        );
-        let SeriesRead::Points { columns: mid, .. } = store.read(job, attempt, 0, u64::MAX) else {
-            panic!("expected points");
-        };
-        assert_eq!(mid.len(), SERIES_MAX_POINTS / 2 + 1);
-
-        clock.set(trigger_t + 20_000);
-        store.record_sample(
-            job,
-            attempt,
-            &sample(Some(72_300), Some(800_000), Some(850_000)),
-        );
-        let SeriesRead::Points {
-            columns: next_cols, ..
-        } = store.read(job, attempt, 0, u64::MAX)
-        else {
-            panic!("expected points");
-        };
-        assert_eq!(next_cols.len(), SERIES_MAX_POINTS / 2 + 2);
-        assert_eq!(*next_cols.memory_peak_bytes.last().unwrap(), 1_500_000);
+        // Next sample is not due until the doubled 20 s interval elapses.
+        let mut due = Vec::new();
+        store.collect_due_fds(trigger_t + 10_000, &mut due);
+        assert!(due.is_empty());
+        store.collect_due_fds(trigger_t + 20_000, &mut due);
+        assert_eq!(due.len(), 1);
     }
 
     #[test]
@@ -877,7 +1071,11 @@ mod tests {
 
         for i in 1..=5u64 {
             clock.set(i * 10_000);
-            store.record_sample(job, attempt, &sample(Some(i * 50), Some(i * 1024), None));
+            store.record_sample(
+                job,
+                attempt,
+                &sample(Some(i * 50), Some(i * 1024), Some(i * 1024)),
+            );
         }
 
         // Exact inclusive bounds [20_000, 40_000].
@@ -886,6 +1084,7 @@ mod tests {
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![20_000, 30_000, 40_000],
                     cpu_usec_total: vec![100, 150, 200],
@@ -901,6 +1100,7 @@ mod tests {
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns::default(),
             }
         );
@@ -909,6 +1109,7 @@ mod tests {
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns::default(),
             }
         );
@@ -1071,10 +1272,10 @@ mod tests {
         store.register_live(job, attempt, epoch);
 
         clock.set(10_000);
-        store.record_sample(job, attempt, &sample(Some(5_000), Some(1024), None));
+        store.record_sample(job, attempt, &sample(Some(5_000), Some(1024), Some(2048)));
         clock.set(20_000);
         // Simulate a regressed CPU reading: clamped to previous maximum.
-        store.record_sample(job, attempt, &sample(Some(4_000), Some(2048), None));
+        store.record_sample(job, attempt, &sample(Some(4_000), Some(2048), Some(4096)));
         // Exit mid-interval at 23 s with a readable cgroup.
         clock.set(23_000);
         store.finish_attempt(
@@ -1089,11 +1290,12 @@ mod tests {
             SeriesRead::Points {
                 epoch,
                 interval_ms: 10_000,
+                peaks_sampled: false,
                 columns: SeriesColumns {
                     t_unix_ms: vec![10_000, 20_000, 23_000],
                     cpu_usec_total: vec![5_000, 5_000, 6_500],
                     memory_bytes: vec![1024, 2048, 3072],
-                    memory_peak_bytes: vec![1024, 2048, 8192],
+                    memory_peak_bytes: vec![2048, 4096, 8192],
                 },
             }
         );
