@@ -29,6 +29,9 @@ use rvisor_infra_svid::{
 /// Default timeout applied during synchronous TLS 1.3 mTLS handshakes.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Canonical TLS SNI server name used when connecting to a `rvisor-infra-log` server by IP address.
+pub const DEFAULT_LOG_TLS_SERVER_NAME: &str = "log.rvisor.internal";
+
 /// Authorized peer roles that may connect to a log shard listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogPeerRole {
@@ -361,6 +364,17 @@ impl LogMtlsConfig {
         resolver: Arc<RotatingSvidStore>,
         trust_bundle: TrustBundleStore,
     ) -> Self {
+        Self::from_rotating_stores(trust_domain, region, resolver, trust_bundle)
+    }
+
+    /// Creates a new configuration backed by shared rotating SVID and trust-bundle stores
+    /// (for example, the stores owned by [`rvisor_infra_svid::PemSvidReloader`]).
+    pub fn from_rotating_stores(
+        trust_domain: impl Into<String>,
+        region: impl Into<String>,
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+    ) -> Self {
         Self {
             trust_domain: trust_domain.into(),
             region: region.into(),
@@ -604,6 +618,18 @@ impl LogMtlsConnector {
         resolver: Arc<RotatingSvidStore>,
         trust_bundle: TrustBundleStore,
     ) -> Result<Self, LogMtlsError> {
+        Self::from_rotating_stores(trust_domain, region, expected_shard, resolver, trust_bundle)
+    }
+
+    /// Creates a new outbound connector backed by shared rotating SVID and trust-bundle stores
+    /// (for example, the stores owned by [`rvisor_infra_svid::PemSvidReloader`]).
+    pub fn from_rotating_stores(
+        trust_domain: impl Into<String>,
+        region: impl Into<String>,
+        expected_shard: Option<String>,
+        resolver: Arc<RotatingSvidStore>,
+        trust_bundle: TrustBundleStore,
+    ) -> Result<Self, LogMtlsError> {
         let trust_domain = trust_domain.into();
         let region = region.into();
         let policy = PeerPolicy::roles_in_region(&trust_domain, &region, [SvidRoleKind::Log]);
@@ -667,24 +693,48 @@ impl LogMtlsConnector {
         &self.trust_bundle
     }
 
-    /// Connects to `addr` over TCP, performs the mTLS 1.3 handshake, and verifies that
-    /// the server presents a `Log` SVID matching `(trust_domain, region, expected_shard)`.
+    /// Connects to `addr` over TCP, performs the mTLS 1.3 handshake using the configured
+    /// trust domain as SNI, and verifies that the server presents a `Log` SVID matching
+    /// `(trust_domain, region, expected_shard)`.
     pub fn connect(
         &self,
         addr: SocketAddr,
     ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
-        let stream = self.connector.connect(addr, &self.trust_domain)?;
+        self.connect_with_server_name(addr, &self.trust_domain)
+    }
+
+    /// Connects to `addr` over TCP, performs the mTLS 1.3 handshake using `server_name` for
+    /// SNI (e.g. [`DEFAULT_LOG_TLS_SERVER_NAME`]), and verifies that the server presents a
+    /// `Log` SVID matching `(trust_domain, region, expected_shard)`.
+    pub fn connect_with_server_name(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
+        let stream = self.connector.connect(addr, server_name)?;
         let verified = self.verify_server_peer(stream.peer_svid())?;
         Ok((stream, verified))
     }
 
-    /// Wraps an already-connected [`TcpStream`] in a TLS 1.3 mTLS handshake and verifies
-    /// that the server presents a `Log` SVID matching `(trust_domain, region, expected_shard)`.
+    /// Wraps an already-connected [`TcpStream`] in a TLS 1.3 mTLS handshake using the
+    /// configured trust domain as SNI, and verifies that the server presents a `Log` SVID
+    /// matching `(trust_domain, region, expected_shard)`.
     pub fn wrap(
         &self,
         stream: TcpStream,
     ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
-        let tls = self.connector.wrap(stream, &self.trust_domain)?;
+        self.wrap_with_server_name(stream, &self.trust_domain)
+    }
+
+    /// Wraps an already-connected [`TcpStream`] in a TLS 1.3 mTLS handshake using
+    /// `server_name` for SNI, and verifies that the server presents a `Log` SVID matching
+    /// `(trust_domain, region, expected_shard)`.
+    pub fn wrap_with_server_name(
+        &self,
+        stream: TcpStream,
+        server_name: &str,
+    ) -> Result<(MtlsClientStream, VerifiedLogPeer), LogMtlsError> {
+        let tls = self.connector.wrap(stream, server_name)?;
         let verified = self.verify_server_peer(tls.peer_svid())?;
         Ok((tls, verified))
     }
