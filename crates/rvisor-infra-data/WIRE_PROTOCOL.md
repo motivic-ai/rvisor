@@ -60,7 +60,7 @@ The outcome column says what a response with that status means for a mutating re
 
 A connection that fails after a request was sent and before its response arrived is **unknown**, like `Timeout`. The Rust client says which errors are unknown with `DataError::outcome_unknown()`.
 
-`Timeout` is unknown in every case so that one rule is enough, although one of its causes is definite: a server that timed out reading a request never ran it. A `LockAcquire` whose `wait_ms` ran out granted nothing and answers `LockContended`, never `Timeout`. The unknown causes:
+`Timeout` is unknown in every case so that one rule is enough, although some of its causes are definite: a server that timed out reading a request never ran it, and a request answered from local state whose `ReadIndex` round failed (section 6) changed nothing. A `LockAcquire` whose `wait_ms` ran out granted nothing and answers `LockContended`; the wait itself never answers `Timeout`. In Raft mode that `LockContended`, like every answer from local state, is replaced by `NotLeader` or `Timeout` when the leader cannot confirm that it still leads. The unknown causes:
 
 - **Raft mode:** a proposal that failed after it reached Raft (section 6).
 - **Local WAL (`--durability fdatasync`):** a write or `fdatasync` of the WAL failed and the batch could not be removed from the file. The server first truncates the file back to the length of its last successful sync and syncs that; when both succeed, the batch can never be replayed and its writers get `InternalError` (not applied). Only when that repair fails too do they get `Timeout`: their records may still be in the file, and a restart replays whatever of them is there. A page Linux failed to write back may be marked clean and stay readable from the page cache without being on disk, so a restart within the same boot can replay a batch that a power loss would then drop. Treat a state directory that produced this `Timeout` as suspect until its device has been checked.
@@ -200,7 +200,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 ### Lock / RLock / RWLock (`0x05xx`)
 - `0x0501` `LockAcquire`:
   - Req: `object_id: u64, holder_id: str, mode: u8, ttl_ms: u64` (`0` = object default), `wait_ms: u32`
-  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended`, at once when `wait_ms` is `0` and otherwise when it ran out; `Cancelled` if the lock goes away during the wait; `Timeout` only when the grant's commit failed and may still apply)
+  - Resp: `fencing_token: u64, expires_at_ms: u64, reentrant_depth: u32` (or `LockContended`, at once when `wait_ms` is `0` and otherwise when it ran out; `Cancelled` if the lock goes away during the wait; `Timeout` as for any mutating request, sections 3 and 6, never for the wait having run out)
 - `0x0502` `LockRelease`:
   - Req: `object_id: u64, holder_id: str, fencing_token: u64`
   - Resp: `remaining_depth: u32` (or `LockExpired` / `LockTaken` / `LockNotHeld`)

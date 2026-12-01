@@ -1511,13 +1511,16 @@ def _acquire_with_timeout(
             return res.fencing_token, res.expires_at_ms, res.reentrant_depth
         deadline = time.monotonic() + (total_ms / 1000.0)
 
+    contended: LockContendedError | None = None
     while True:
         if deadline is None:
             chunk_ms = MAX_LONG_POLL_WAIT_MS
         else:
             rem_s = deadline - time.monotonic()
-            if rem_s <= 0.0:
-                raise DataTimeoutError(f"timed out after {timeout}s waiting to acquire lock")
+            if rem_s <= 0.0 and contended is not None:
+                raise DataTimeoutError(
+                    f"timed out after {timeout}s waiting to acquire lock"
+                ) from contended
             chunk_ms = min(MAX_LONG_POLL_WAIT_MS, max(1, int(math.ceil(rem_s * 1000.0))))
         try:
             res = client.lock_acquire(
@@ -1529,11 +1532,10 @@ def _acquire_with_timeout(
             )
             return res.fencing_token, res.expires_at_ms, res.reentrant_depth
         except LockContendedError as exc:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise DataTimeoutError(
-                    f"timed out after {timeout}s waiting to acquire lock"
-                ) from exc
-            time.sleep(0.005)
+            contended = exc
+        # A server that answers before the wait is over must not make this a busy loop.
+        pause_s = 0.005 if deadline is None else min(0.005, deadline - time.monotonic())
+        time.sleep(max(0.0, pause_s))
 
 
 class _LockLeaseState:

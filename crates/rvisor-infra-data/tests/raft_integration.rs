@@ -3661,7 +3661,7 @@ fn raft_lock_wait_expiry_returns_lock_contended_and_proposal_timeout_returns_tim
         WalDurability::InMemory,
         10_000,
         |rcfg| {
-            rcfg.default_timeout = Duration::from_millis(300);
+            rcfg.default_timeout = Duration::from_millis(1000);
             rcfg.check_quorum_timeout_ms = 10_000;
         },
     );
@@ -3778,7 +3778,7 @@ fn raft_lock_wait_expiry_returns_lock_contended_and_proposal_timeout_returns_tim
         .unwrap();
 
     // 2. Kill both followers so the leader loses quorum while still believing it leads
-    //    (check_quorum_timeout_ms = 10s >> default_timeout = 300ms). An uncontended LockAcquire
+    //    (check_quorum_timeout_ms = 10s >> default_timeout = 1s). An uncontended LockAcquire
     //    now proposes to Raft and times out -> MUST return ambiguous status 16 (Timeout).
     let followers: Vec<NodeId> = cluster
         .replicas
