@@ -172,9 +172,17 @@ impl QueueInner {
     }
 
     #[inline]
-    fn reap_if_needed(&mut self, now_ms: u64) {
+    fn reap_if_needed_at(&mut self, now_ms: u64) {
         if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
             self.reap_expired_locked(now_ms);
+        }
+    }
+
+    /// Reads the clock only when something can expire.
+    #[inline]
+    fn reap_if_needed(&mut self, clock: &dyn Clock) {
+        if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
+            self.reap_expired_locked(clock.now_ms());
         }
     }
 
@@ -787,7 +795,7 @@ impl QueueObject {
         cancel: Option<&AtomicBool>,
     ) -> Result<MutexGuard<'a, QueueInner>, DataError> {
         loop {
-            g.reap_if_needed(clock.now_ms());
+            g.reap_if_needed(clock);
             if g.available_ready_len() > 0 || g.closed || shutdown.load(Ordering::Relaxed) {
                 return Ok(g);
             }
@@ -852,7 +860,7 @@ impl QueueObject {
             let deferred_spilled: Vec<(u64, StoredValue)>;
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock.now_ms());
+                g.reap_if_needed(clock);
                 if g.available_ready_len() == 0 {
                     return Ok(FastPathPin::new(self, Vec::new()));
                 }
@@ -900,7 +908,7 @@ impl QueueObject {
             let mut peeked_seqs = Vec::with_capacity(resolved_order.len());
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock.now_ms());
+                g.reap_if_needed(clock);
                 for seq in resolved_order {
                     if g.is_skipped(seq) {
                         continue;
@@ -1086,7 +1094,7 @@ impl QueueObject {
                 {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now_ms = clock.now_ms();
-                    g.reap_if_needed(now_ms);
+                    g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);
 
                     for seq in resolved_order {
@@ -1344,6 +1352,7 @@ impl QueueObject {
             if seq_set.contains(&seq) {
                 let item = g.ready.remove(i).unwrap();
                 g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                g.pinned_ready_seqs.remove(&seq);
                 if !g.tombstones.remove(&seq) {
                     newly_expired += 1;
                 }
@@ -1377,6 +1386,7 @@ impl QueueObject {
                 let item = g.ready.remove(i).unwrap();
                 g.remove_wait_expiry(item.expire_at_ms, item.seq);
                 g.tombstones.remove(&seq);
+                g.pinned_ready_seqs.remove(&seq);
                 g.pending_expired_seqs.remove(&seq);
                 accounted.insert(seq);
                 removed += 1;
@@ -1395,7 +1405,7 @@ impl QueueObject {
 
     pub fn stats(&self, now_ms: u64) -> QueueStatsResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.reap_if_needed(now_ms);
+        g.reap_if_needed_at(now_ms);
         QueueStatsResp {
             queued: g.live_ready_len() as u64,
             in_flight: g.in_flight.len() as u64,
@@ -2136,11 +2146,46 @@ mod tests {
         let a_acked = f.queue.commit_ack_dids_and_seqs(ack_pin);
         let st = mono.sample(&f);
 
-        assert_eq!(a_acked + b_acked, 1, "message must be acked exactly once");
+        assert_eq!(b_acked, 0, "a non-durable ack must skip a pinned delivery");
+        assert_eq!(a_acked, 1, "the committing durable ack claims the delivery");
         assert_eq!(st.queued, 0);
         assert_eq!(st.in_flight, 0);
         assert_eq!(st.total_acked, 1);
         assert_eq!(st.total_expired, 1);
+    }
+
+    #[test]
+    fn replay_of_a_pinned_seq_unpins_it() {
+        // A deposed leader applies the new leader's record while its own fast-path get still
+        // holds the pin on the same message.
+        for expire in [false, true] {
+            let f = Fixture::new(true, 1_000);
+            f.put(b"m0");
+            f.put(b"m1");
+            let mut out = BinWriter::new();
+            let pin = f
+                .queue
+                .peek_fast_path_into_writer(1, &f.clock, &f.spiller, &mut out)
+                .unwrap();
+            assert_eq!(pin.seqs(), &[0]);
+            if expire {
+                f.queue.replay_expire_seqs(&[0]);
+            } else {
+                f.queue.replay_ack_seqs(&[0]);
+            }
+            let st = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (st.queued, st.total_acked, st.total_expired),
+                (1, u64::from(!expire), u64::from(expire))
+            );
+            let got = f.get_decoded(1, true);
+            assert_eq!(got.len(), 1, "the live message behind it is delivered");
+            assert_eq!(got[0].1, 1);
+            drop(pin);
+            let st = f.queue.stats(f.clock.now_ms());
+            assert_eq!((st.queued, st.in_flight), (0, 0));
+            assert!(f.get_decoded(1, true).is_empty());
+        }
     }
 
     #[test]
