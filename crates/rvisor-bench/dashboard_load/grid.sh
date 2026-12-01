@@ -2,13 +2,43 @@
 # The first grid: one axis at a time around a baseline cell, with a fresh null-worker stack for every
 # run so that retained history is what the cell says it is. Linux only (`setsid`, `timeout`).
 #
-#   grid.sh BIN_DIR OUT_DIR [REPS] [CELL...]
+#   grid.sh [--calibrate] [--calibrate-start R] [--calibrate-step S] [--calibrate-seconds T]
+#           [--dry-run] [--dry-run-rate R] BIN_DIR OUT_DIR [REPS] [CELL...]
 #
-# BIN_DIR holds the release binaries `rvisor local up` starts; OUT_DIR receives `<cell>.<rep>.jsonl`.
+# BIN_DIR holds the release binaries `rvisor local up` starts; OUT_DIR receives `<cell>.<rep>.jsonl`
+# (and `calibrate.jsonl` when `--calibrate` is passed).
+# Without `--calibrate`, every cell uses the recorded fixed event rates and `--burst-factor 10`.
+# With `--calibrate`, an optional first stage runs `load.py --calibrate` once against a fresh stack
+# to measure the sustainable rate C, then derives each cell's `--event-rate` and `--burst-rate`:
+#   - baseline and axis cells: event_rate = 0.50 * C, burst_rate = 1.25 * C
+#   - rate-10:                 event_rate = 0.10 * C, burst_rate = 0.50 * C
+#   - rate-1000:               event_rate = 1.25 * C, burst_rate = 1.50 * C
 # A run whose file ends with a finished, uninterrupted measurement is skipped, so an interrupted grid
 # can be started again.
 set -uo pipefail
-usage='usage: grid.sh BIN_DIR OUT_DIR [REPS] [CELL...]'
+usage='usage: grid.sh [--calibrate] [--calibrate-start R] [--calibrate-step S] [--calibrate-seconds T] [--dry-run] [--dry-run-rate R] BIN_DIR OUT_DIR [REPS] [CELL...]'
+
+do_calibrate=0
+cal_start=50
+cal_step=50
+cal_seconds=5
+dry_run=0
+dry_run_rate=200
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --calibrate) do_calibrate=1; shift ;;
+    --calibrate-start) cal_start=${2:?$usage}; shift 2 ;;
+    --calibrate-step) cal_step=${2:?$usage}; shift 2 ;;
+    --calibrate-seconds) cal_seconds=${2:?$usage}; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    --dry-run-rate) dry_run_rate=${2:?$usage}; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "unknown option '$1'; $usage" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
 bin=${1:?$usage}
 out=${2:?$usage}
 reps=${3:-3}
@@ -17,17 +47,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$repo/python/src
 
-# name, live resources, viewers, events per second, exited history
+# name, live resources, viewers, fixed events/s, exited history, event fraction of C, burst fraction of C
 cells=(
-  "res-1k 1000 10 100 0"
-  "base 10000 10 100 0"
-  "res-100k 100000 10 100 0"
-  "view-1 10000 1 100 0"
-  "view-100 10000 100 100 0"
-  "rate-10 10000 10 10 0"
-  "rate-1000 10000 10 1000 0"
-  "hist-10k 10000 10 100 10000"
-  "hist-100k 10000 10 100 100000"
+  "res-1k 1000 10 100 0 0.50 1.25"
+  "base 10000 10 100 0 0.50 1.25"
+  "res-100k 100000 10 100 0 0.50 1.25"
+  "view-1 10000 1 100 0 0.50 1.25"
+  "view-100 10000 100 100 0 0.50 1.25"
+  "rate-10 10000 10 10 0 0.10 0.50"
+  "rate-1000 10000 10 1000 0 1.25 1.50"
+  "hist-10k 10000 10 100 10000 0.50 1.25"
+  "hist-100k 10000 10 100 100000 0.50 1.25"
 )
 names=" $(printf '%s\n' "${cells[@]}" | cut -d' ' -f1 | tr '\n' ' ')"
 [[ "$reps" =~ ^[1-9][0-9]*$ ]] || { echo "$usage (REPS is a positive number)" >&2; exit 2; }
@@ -47,12 +77,107 @@ stop() {
 trap 'trap "" INT TERM; stop; exit 130' INT
 trap 'trap "" INT TERM; stop; exit 143' TERM
 
+is_finished() {
+  [ -s "$1" ] && tail -n 1 "$1" | grep -q '^{"type":"complete".*"interrupted":false.*"error":null}$'
+}
+
+scale_rate() {
+  python3 -c 'import sys; print(f"{float(sys.argv[1]) * float(sys.argv[2]):.2f}")' "$1" "$2"
+}
+
+read_cal_rate() {
+  python3 -c '
+import json, sys
+rate = 0.0
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if rec.get("type") == "complete" and isinstance(rec.get("calibrate"), dict):
+            rate = float(rec["calibrate"].get("last_held_rate_per_s", 0.0))
+print(f"{rate:.2f}")
+' "$1"
+}
+
+cal_rate=
+if [ "$do_calibrate" -eq 1 ]; then
+  cal_file=$out/calibrate.jsonl
+  if [ "$dry_run" -eq 1 ]; then
+    echo "DRY_RUN calibrate: python3 $here/load.py --calibrate --resources 10000 --calibrate-start $cal_start --calibrate-step $cal_step --calibrate-seconds $cal_seconds --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out $cal_file"
+    if is_finished "$cal_file"; then
+      cal_rate=$(read_cal_rate "$cal_file")
+    else
+      cal_rate=$dry_run_rate
+    fi
+    echo "### calibrate dry_run rate=$cal_rate/s"
+  else
+    if ! is_finished "$cal_file"; then
+      state=$(mktemp -d "$out/state.XXXXXX")
+      setsid "$bin/rvisor" local up --mode real --worker null --workers 8 --capacity 40000 --bin-dir "$bin" \
+        --env-file "$state/stack.env" --api-key-file "$state/api.key" --state-dir "$state/state" \
+        --startup-timeout-ms 60000 >"$state/stack.log" 2>&1 </dev/null &
+      stack=$!
+      for _ in $(seq 120); do
+        [ -s "$state/stack.env" ] && break
+        kill -0 "$stack" 2>/dev/null || break
+        sleep 0.5
+      done
+      if [ ! -s "$state/stack.env" ]; then
+        echo "### calibrate stack failed"
+        tail -n 5 "$state/stack.log"
+        stop
+        exit 1
+      fi
+      echo "### calibrate start $(date -u +%H:%M:%S) load=$(cut -d' ' -f1-3 /proc/loadavg)"
+      (
+        unset RVISOR_API_URL RVISOR_API_KEY RVISOR_API_KEY_FILE RVISOR_RPC_URL
+        set -a
+        . "$state/stack.env"
+        set +a
+        exec timeout 3600 python3 "$here/load.py" --calibrate --resources 10000 \
+          --calibrate-start "$cal_start" --calibrate-step "$cal_step" --calibrate-seconds "$cal_seconds" \
+          --seed-concurrency 64 --churn-concurrency 64 --seed 1 --out "$cal_file"
+      ) &
+      load=$!
+      wait "$load"
+      cal_exit=$?
+      echo "### calibrate exit=$cal_exit end $(date -u +%H:%M:%S)"
+      load=
+      stop
+      if [ "$cal_exit" -ne 0 ] || ! is_finished "$cal_file"; then
+        echo "### calibrate failed (exit=$cal_exit)" >&2
+        exit 1
+      fi
+    fi
+    cal_rate=$(read_cal_rate "$cal_file")
+    echo "### calibrate held_rate=$cal_rate/s"
+  fi
+  if ! python3 -c 'import sys; raise SystemExit(0 if float(sys.argv[1]) > 0.0 else 1)' "$cal_rate"; then
+    echo "### calibrate produced non-positive held rate ($cal_rate); aborting grid" >&2
+    exit 1
+  fi
+fi
+
 for rep in $(seq "$reps"); do
   for cell in "${cells[@]}"; do
-    read -r name resources viewers rate history <<<"$cell"
+    read -r name resources viewers rate history ev_frac burst_frac <<<"$cell"
     if [ $# -gt 0 ] && [[ "$only" != *" $name "* ]]; then continue; fi
     file=$out/$name.$rep.jsonl
-    if [ -s "$file" ] && tail -n 1 "$file" | grep -q '^{"type":"complete".*"interrupted":false.*"error":null}$'; then
+    if is_finished "$file"; then
+      continue
+    fi
+    if [ "$do_calibrate" -eq 1 ]; then
+      cell_rate=$(scale_rate "$cal_rate" "$ev_frac")
+      cell_burst_rate=$(scale_rate "$cal_rate" "$burst_frac")
+      burst_args=(--burst-rate "$cell_burst_rate" --burst-seconds 5)
+    else
+      cell_rate=$rate
+      burst_args=(--burst-factor 10 --burst-seconds 5)
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+      echo "DRY_RUN $name.$rep: python3 $here/load.py --resources $resources --viewers $viewers --event-rate $cell_rate --history $history --duration 60 --interval 2 --detail-per-poll 2 ${burst_args[*]} --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 --seed $rep --out $file"
       continue
     fi
     state=$(mktemp -d "$out/state.XXXXXX")
@@ -79,8 +204,8 @@ for rep in $(seq "$reps"); do
       . "$state/stack.env"
       set +a
       exec timeout 3600 python3 "$here/load.py" --resources "$resources" --viewers "$viewers" \
-        --event-rate "$rate" --history "$history" --duration 60 --interval 2 --detail-per-poll 2 \
-        --burst-factor 10 --burst-seconds 5 --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 \
+        --event-rate "$cell_rate" --history "$history" --duration 60 --interval 2 --detail-per-poll 2 \
+        "${burst_args[@]}" --check-viewers 2 --seed-concurrency 64 --churn-concurrency 64 \
         --seed "$rep" --out "$file"
     ) &
     load=$!

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.server
 import io
 import json
@@ -43,11 +44,19 @@ class _FakeApiState:
         list_raw_body_override: bytes | None = None,
         chunked: bool = False,
         drop_on_list_calls: set[int] | None = None,
+        list_faults: list[str] | None = None,
         create_failures: list[str] | None = None,
+        first_attempt_create_failures: list[str] | None = None,
         terminate_failures: list[str] | None = None,
+        fail_writes_after: int | None = None,
         slow_list_delay_s: float = 0.0,
         create_delay_s: float = 0.0,
         terminate_delay_s: float = 0.0,
+        paged_inject_repeat: bool = False,
+        paged_inject_skip: bool = False,
+        paged_refuse_cursor: bool = False,
+        serve_metrics: bool = False,
+        metrics_status_override: int | None = None,
         on_create: Callable[[str | None, str | None], None] | None = None,
         on_terminate: Callable[[str], None] | None = None,
         on_list: Callable[[int], None] | None = None,
@@ -63,11 +72,19 @@ class _FakeApiState:
         self.list_raw_body_override = list_raw_body_override
         self.chunked = chunked
         self.drop_on_list_calls = set(drop_on_list_calls or ())
+        self.list_faults = list(list_faults or [])
         self.create_failures = list(create_failures or [])
+        self.first_attempt_create_failures = list(first_attempt_create_failures or [])
         self.terminate_failures = list(terminate_failures or [])
+        self.fail_writes_after = fail_writes_after
         self.slow_list_delay_s = slow_list_delay_s
         self.create_delay_s = create_delay_s
         self.terminate_delay_s = terminate_delay_s
+        self.paged_inject_repeat = paged_inject_repeat
+        self.paged_inject_skip = paged_inject_skip
+        self.paged_refuse_cursor = paged_refuse_cursor
+        self.serve_metrics = serve_metrics
+        self.metrics_status_override = metrics_status_override
         self.on_create = on_create
         self.on_terminate = on_terminate
         self.on_list = on_list
@@ -78,13 +95,18 @@ class _FakeApiState:
         self.next_seq = 1
         self.jobs: dict[str, dict[str, Any]] = {}
         self.request_id_map: dict[str, str] = {}
+        self.seen_create_request_ids: set[str] = set()
         self.create_request_ids: list[str | None] = []
         self.create_idempotency_keys: list[str | None] = []
         self.sent_wire_bytes: dict[str, list[int]] = {}
         self.event_trace: list[tuple[str, Any]] = []
+        self.write_trace: list[tuple[str, Any]] = []
+        self.request_log: list[tuple[str, str]] = []
         self.workers_hits = 0
         self.list_hits = 0
         self.detail_hits = 0
+        self.metrics_hits = 0
+        self.write_hits = 0
         self._gates: list[threading.Event] = []
 
     def register_gate(self, ev: threading.Event) -> threading.Event:
@@ -190,9 +212,55 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             raw = self.rfile.read(length) if length > 0 else b""
             return json.loads(raw.decode("utf-8")) if raw.strip() else {}
 
+        def _send_fault(self, fault: str, *, record_path: str | None = None) -> bool:
+            if fault == "401":
+                self._send_json(
+                    401,
+                    "Unauthorized",
+                    {"error": "unauthorized", "message": "injected 401"},
+                    record_path=record_path,
+                )
+                return True
+            if fault == "503":
+                self._send_json(
+                    503,
+                    "Service Unavailable",
+                    {"error": "log_unavailable", "message": "log temporarily unavailable"},
+                    record_path=record_path,
+                )
+                return True
+            if fault == "503_obj":
+                long_msg = (
+                    "Authorization: Bearer top-secret-token\n"
+                    "X-Api-Key: should-be-stripped\n"
+                    "raft log quorum unavailable " + ("x" * 400)
+                )
+                self._send_json(
+                    503,
+                    "Service Unavailable",
+                    {
+                        "error": {
+                            "code": "log_unavailable",
+                            "message": long_msg,
+                            "headers": {"Authorization": "Bearer top-secret-token"},
+                        }
+                    },
+                    record_path=record_path,
+                )
+                return True
+            if fault == "503_empty":
+                self._send_raw(503, "Service Unavailable", b"", record_path=record_path)
+                return True
+            if fault == "drop":
+                self.close_connection = True
+                return True
+            return False
+
         def do_POST(self) -> None:
             if not self._check_auth():
                 return
+            with state.lock:
+                state.request_log.append(("POST", self.path))
             path = urllib.parse.urlsplit(self.path).path
             if path == "/v1/sandboxes":
                 body = self._read_json_body()
@@ -201,34 +269,32 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 with state.lock:
                     state.create_request_ids.append(req_id if isinstance(req_id, str) else None)
                     state.create_idempotency_keys.append(idem_key)
-                    fault = state.create_failures.pop(0) if state.create_failures else None
-                if fault == "401":
+                    is_first_attempt = isinstance(req_id, str) and req_id not in state.seen_create_request_ids
+                    if isinstance(req_id, str):
+                        state.seen_create_request_ids.add(req_id)
+                    state.write_hits += 1
+                    w_hits = state.write_hits
+                    fault: str | None = None
+                    if is_first_attempt and state.first_attempt_create_failures:
+                        fault = state.first_attempt_create_failures.pop(0)
+                    elif state.create_failures:
+                        fault = state.create_failures.pop(0)
+                    elif (
+                        is_first_attempt
+                        and state.fail_writes_after is not None
+                        and w_hits > state.fail_writes_after
+                    ):
+                        fault = "503"
+                if fault in ("401", "503", "503_obj", "503_empty", "drop"):
                     if state.on_create is not None:
                         state.on_create(req_id if isinstance(req_id, str) else None, fault)
-                    self._send_json(
-                        401,
-                        "Unauthorized",
-                        {"error": "unauthorized", "message": "injected 401 on create"},
-                    )
-                    return
-                if fault == "503":
-                    if state.on_create is not None:
-                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
-                    self._send_json(
-                        503,
-                        "Service Unavailable",
-                        {"error": "log_unavailable", "message": "log temporarily unavailable"},
-                    )
-                    return
-                if fault == "drop":
-                    if state.on_create is not None:
-                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
-                    self.close_connection = True
+                    self._send_fault(fault)
                     return
                 if state.create_delay_s > 0.0:
                     time.sleep(state.create_delay_s / 2.0)
                 with state.lock:
-                    if isinstance(req_id, str) and req_id in state.request_id_map:
+                    dedup = isinstance(req_id, str) and req_id in state.request_id_map
+                    if dedup:
                         job = dict(state.jobs[state.request_id_map[req_id]])
                     else:
                         jid = f"0:{state.next_seq}"
@@ -246,6 +312,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         state.jobs[jid] = job
                         if isinstance(req_id, str):
                             state.request_id_map[req_id] = jid
+                    state.write_trace.append(("create_dedup" if dedup else "create", job["job_id"]))
                 if fault == "drop_after_commit":
                     if state.on_create is not None:
                         state.on_create(req_id if isinstance(req_id, str) else None, fault)
@@ -255,34 +322,25 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     state.on_create(req_id if isinstance(req_id, str) else None, fault)
                 if state.create_delay_s > 0.0:
                     time.sleep(state.create_delay_s / 2.0)
-                self._send_json(201, "Created", job)
+                if dedup:
+                    self._send_json(200, "OK", job)
+                else:
+                    self._send_json(201, "Created", job)
                 return
 
             if path.startswith("/v1/sandboxes/") and path.endswith("/terminate"):
                 _ = self._read_json_body()
                 jid = path[len("/v1/sandboxes/") : -len("/terminate")]
                 with state.lock:
+                    state.write_hits += 1
                     tfault = state.terminate_failures.pop(0) if state.terminate_failures else None
-                if tfault == "401":
-                    self._send_json(
-                        401,
-                        "Unauthorized",
-                        {"error": "unauthorized", "message": "injected 401 on terminate"},
-                    )
-                    return
-                if tfault == "503":
-                    self._send_json(
-                        503,
-                        "Service Unavailable",
-                        {"error": "log_unavailable", "message": "injected 503 on terminate"},
-                    )
-                    return
-                if tfault == "drop":
-                    self.close_connection = True
+                if tfault in ("401", "503", "503_obj", "503_empty", "drop"):
+                    self._send_fault(tfault)
                     return
                 if state.on_terminate is not None:
                     state.on_terminate(jid)
                 with state.lock:
+                    state.write_trace.append(("terminate", jid))
                     job = state.jobs.get(jid)
                     if job is None:
                         self._send_json(
@@ -313,15 +371,23 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
         def do_GET(self) -> None:
             if not self._check_auth():
                 return
-            path = urllib.parse.urlsplit(self.path).path
+            with state.lock:
+                state.request_log.append(("GET", self.path))
+            split = urllib.parse.urlsplit(self.path)
+            path = split.path
+            qs = urllib.parse.parse_qs(split.query, keep_blank_values=True)
+            rec_key = self.path
 
             if path == "/v1/frontend/sandboxes":
                 with state.lock:
                     state.list_hits += 1
                     hit_no = state.list_hits
                     state.event_trace.append(("list", hit_no))
+                    lfault = state.list_faults.pop(0) if state.list_faults else None
                 if hit_no in state.drop_on_list_calls:
                     self.close_connection = True
+                    return
+                if lfault is not None and self._send_fault(lfault, record_path=rec_key):
                     return
                 if state.on_list is not None:
                     state.on_list(hit_no)
@@ -332,12 +398,113 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         state.list_status_override,
                         "Error",
                         {"error": "injected_error"},
-                        record_path=path,
+                        record_path=rec_key,
                     )
                     return
                 if state.list_raw_body_override is not None:
-                    self._send_raw(200, "OK", state.list_raw_body_override, record_path=path)
+                    self._send_raw(200, "OK", state.list_raw_body_override, record_path=rec_key)
                     return
+
+                limit_raw = qs.get("limit", [None])[0]
+                cursor_raw = qs.get("cursor", [None])[0]
+                paginated = (limit_raw is not None) or (cursor_raw is not None)
+                if paginated:
+                    if limit_raw is not None:
+                        if not limit_raw.isdigit() or int(limit_raw) < 1:
+                            self._send_json(
+                                400,
+                                "Bad Request",
+                                {"error": "invalid_request", "message": "`limit` must be >= 1"},
+                                record_path=rec_key,
+                            )
+                            return
+                        limit = min(int(limit_raw), 500)
+                    else:
+                        limit = 100
+
+                    def _ord_key(jid_s: str) -> tuple[int, int]:
+                        sh, _, sq = jid_s.partition(":")
+                        return int(sq), int(sh)
+
+                    def _enc_tok(obj: dict[str, Any]) -> str:
+                        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+                        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+                    def _dec_tok(tok: str) -> dict[str, Any] | None:
+                        try:
+                            pad = "=" * ((4 - len(tok) % 4) % 4)
+                            raw = base64.urlsafe_b64decode(tok + pad)
+                            obj = json.loads(raw.decode("utf-8"))
+                            return obj if isinstance(obj, dict) else None
+                        except Exception:
+                            return None
+
+                    with state.lock:
+                        all_items = [dict(j) for j in state.jobs.values()]
+
+                    if cursor_raw is not None:
+                        if state.paged_refuse_cursor:
+                            self._send_json(
+                                400,
+                                "Bad Request",
+                                {"error": "invalid_cursor", "message": "cursor rejected by fake API"},
+                                record_path=rec_key,
+                            )
+                            return
+                        tok = _dec_tok(cursor_raw)
+                        if tok is None or "pos" not in tok or "wm" not in tok:
+                            self._send_json(
+                                400,
+                                "Bad Request",
+                                {"error": "invalid_cursor", "message": "malformed cursor token"},
+                                record_path=rec_key,
+                            )
+                            return
+                        last_key = (int(tok["pos"][0]), int(tok["pos"][1]))
+                        wm_map = {int(s): int(mx) for s, mx in tok["wm"]}
+                        filtered = [
+                            j
+                            for j in all_items
+                            if _ord_key(j["job_id"]) < last_key
+                            and _ord_key(j["job_id"])[0] <= wm_map.get(_ord_key(j["job_id"])[1], -1)
+                        ]
+                        filtered.sort(key=lambda j: _ord_key(j["job_id"]), reverse=True)
+                        if state.paged_inject_skip and filtered:
+                            filtered = filtered[1:]
+                        has_more = len(filtered) > limit
+                        page_items = filtered[:limit]
+                        if state.paged_inject_repeat:
+                            dup_jid = f"{last_key[1]}:{last_key[0]}"
+                            with state.lock:
+                                dup_job = state.jobs.get(dup_jid)
+                                if dup_job is not None:
+                                    page_items = [dict(dup_job)] + page_items[: max(0, limit - 1)]
+                        wm_pairs = tok["wm"]
+                    else:
+                        wm_dict: dict[int, int] = {}
+                        for j in all_items:
+                            sq, sh = _ord_key(j["job_id"])
+                            wm_dict[sh] = max(wm_dict.get(sh, 0), sq)
+                        wm_pairs = [[sh, wm_dict[sh]] for sh in sorted(wm_dict)]
+                        all_items.sort(key=lambda j: _ord_key(j["job_id"]), reverse=True)
+                        has_more = len(all_items) > limit
+                        page_items = all_items[:limit]
+
+                    next_cur = (
+                        _enc_tok({"pos": list(_ord_key(page_items[-1]["job_id"])), "wm": wm_pairs})
+                        if (has_more and page_items)
+                        else None
+                    )
+                    payload = {
+                        "surface": "frontend_readonly_v1",
+                        "sandboxes": page_items,
+                        "limit": limit,
+                        "next_cursor": next_cur,
+                        "watermark": _enc_tok({"wm": wm_pairs}),
+                    }
+                    self._send_json(200, "OK", payload, record_path=rec_key)
+                    return
+
                 with state.lock:
                     items = [dict(j) for j in state.jobs.values()]
                 if state.inject_drop_live_id:
@@ -369,7 +536,50 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         "shard_count": 1,
                     },
                 }
-                self._send_json(200, "OK", payload, record_path=path)
+                self._send_json(200, "OK", payload, record_path=rec_key)
+                return
+
+            if path.startswith("/v1/frontend/sandboxes/") and path.endswith("/metrics"):
+                jid = path[len("/v1/frontend/sandboxes/") : -len("/metrics")]
+                with state.lock:
+                    state.metrics_hits += 1
+                    state.event_trace.append(("metrics", jid))
+                    job = state.jobs.get(jid)
+                    snap = dict(job) if job is not None else None
+                if state.metrics_status_override is not None:
+                    self._send_json(
+                        state.metrics_status_override,
+                        "Error",
+                        {"error": "method_not_allowed", "message": "metrics route unavailable"},
+                        record_path=rec_key,
+                    )
+                    return
+                if not state.serve_metrics:
+                    self._send_json(
+                        404,
+                        "Not Found",
+                        {"error": "not_found", "message": "unknown route"},
+                        record_path=rec_key,
+                    )
+                    return
+                if snap is None:
+                    self._send_json(
+                        404,
+                        "Not Found",
+                        {"error": "not_found", "message": f"sandbox {jid} not found"},
+                        record_path=rec_key,
+                    )
+                    return
+                t0 = int(qs.get("t0", ["0"])[0])
+                t1 = int(qs.get("t1", ["0"])[0])
+                payload = {
+                    "surface": "frontend_readonly_v1",
+                    "job_id": jid,
+                    "t0": t0,
+                    "t1": t1,
+                    "points": [{"ts_ms": t1, "cpu_millis": 100, "memory_mib": 64}],
+                }
+                self._send_json(200, "OK", payload, record_path=rec_key)
                 return
 
             if path.startswith("/v1/frontend/sandboxes/"):
@@ -386,13 +596,13 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         404,
                         "Not Found",
                         {"error": "not_found", "message": f"sandbox {jid} not found"},
-                        record_path=path,
+                        record_path=rec_key,
                     )
                     return
                 snap["surface"] = "frontend_readonly_v1"
                 snap["cpu_millis"] = 1000
                 snap["memory_mib"] = 256
-                self._send_json(200, "OK", snap, record_path=path)
+                self._send_json(200, "OK", snap, record_path=rec_key)
                 return
 
             if path == "/v1/frontend/workers":
@@ -408,7 +618,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         403,
                         "Forbidden",
                         {"error": "forbidden", "message": "tenant API keys cannot list workers"},
-                        record_path=path,
+                        record_path=rec_key,
                     )
                     return
                 payload = {
@@ -431,7 +641,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     ],
                     "summary": {"total": 1, "ready": 1, "draining": 0, "reclaimable": 0},
                 }
-                self._send_json(200, "OK", payload, record_path=path)
+                self._send_json(200, "OK", payload, record_path=rec_key)
                 return
 
             self._send_json(
@@ -1149,14 +1359,14 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertEqual(comp2["cleanup_in_doubt"], 0)
                 self.assertTrue(comp2["cleanup_all_terminated"])
 
-            # 3. Churn creates are measured events and are never retried during measurement;
-            #    in-doubt churn creates are resolved only at cleanup.
+            # 3. Churn creates are measured events and are never retried inline during measurement;
+            #    in-doubt churn creates are resolved off the timing path (and at cleanup if needed).
             state3 = _FakeApiState(api_key="k")
 
             def _inject_churn_503(phase: str) -> None:
                 if phase == "after_seed":
                     with state3.lock:
-                        state3.create_failures.extend(["503", "503"])
+                        state3.first_attempt_create_failures.extend(["503", "503"])
 
             with _FakeApiServer(state3) as srv, tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp) / "churn_no_retry.jsonl"
@@ -1844,6 +2054,781 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertIn("workers_list", rendered)
             self.assertIn("sandbox_detail", rendered)
             self.assertIn("cleanup: ok", rendered)
+
+    def test_error_breakdown_counters_bounded_sanitized_samples_and_report(self) -> None:
+        list_faults = (["503_obj"] * 7) + (["503_empty"] * 7) + (["drop"] * 7)
+        # terminate_sandbox is idempotent, so HttpTransport retries once on a reused socket;
+        # 12 drops produce 6 transport failures on churn terminate.
+        term_faults = (["503_obj"] * 6) + (["503_empty"] * 6) + (["drop"] * 12)
+        state = _FakeApiState(api_key="k", list_faults=list_faults)
+
+        def _after_seed(phase: str) -> None:
+            if phase == "after_seed":
+                with state.lock:
+                    state.terminate_failures.extend(term_faults)
+
+        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "errors.jsonl"
+            cfg = load_mod.LoadConfig(
+                out=str(out),
+                resources=25,
+                viewers=1,
+                duration=0.75,
+                interval=0.02,
+                detail_per_poll=0,
+                event_rate=80.0,
+                churn_concurrency=1,
+                seed=13,
+            )
+            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k", on_phase=_after_seed)
+            self.assertEqual(state.live_count(), 0)
+            self.assertTrue(complete["cleanup_all_terminated"])
+
+            eb = complete["error_breakdown"]
+            v_list = eb["viewer"]["sandboxes_list"]
+            self.assertEqual(v_list["by_status_code"].get("503:log_unavailable"), 7)
+            self.assertEqual(v_list["by_status_code"].get("503:(none)"), 7)
+            self.assertEqual(v_list["by_transport"].get("closed_without_answer"), 7)
+            self.assertEqual(v_list["by_status"].get("503"), 14)
+            self.assertEqual(v_list["by_code"].get("log_unavailable"), 7)
+            self.assertEqual(v_list["by_code"].get("(none)"), 7)
+
+            # Samples bounded at 5 per distinct code/transport kind, with second and sanitized <=300 chars.
+            self.assertEqual(len(v_list["samples"]["503:log_unavailable"]), 5)
+            self.assertEqual(len(v_list["samples"]["503:(none)"]), 5)
+            self.assertEqual(len(v_list["samples"]["transport:closed_without_answer"]), 5)
+            for s_list in v_list["samples"].values():
+                for sample in s_list:
+                    self.assertIsInstance(sample["second"], int)
+                    self.assertGreaterEqual(sample["second"], 0)
+                    self.assertLessEqual(len(sample["message"]), 300)
+            eb_json = json.dumps(eb)
+            self.assertNotIn("top-secret-token", eb_json)
+            self.assertNotIn("should-be-stripped", eb_json)
+            self.assertNotIn('"headers"', eb_json)
+
+            c_term = eb["churn"]["terminate"]
+            self.assertEqual(c_term["by_status_code"].get("503:log_unavailable"), 6)
+            self.assertEqual(c_term["by_status_code"].get("503:(none)"), 6)
+            self.assertEqual(c_term["by_transport"].get("closed_without_answer"), 6)
+            self.assertEqual(len(c_term["samples"]["503:log_unavailable"]), 5)
+            self.assertEqual(len(c_term["samples"]["503:(none)"]), 5)
+            self.assertEqual(len(c_term["samples"]["transport:closed_without_answer"]), 5)
+
+            rendered = report_mod.format_report(report_mod.summarize_file(out))
+            self.assertIn("errors by side/route:", rendered)
+            self.assertIn("log_unavailable", rendered)
+            self.assertIn("closed_without_answer", rendered)
+
+            # Error-free run omits the error breakdown table.
+            out_ok = Path(tmp) / "ok.jsonl"
+            state_ok = _FakeApiState(api_key="k")
+            with _FakeApiServer(state_ok) as srv_ok:
+                load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out_ok),
+                        resources=2,
+                        viewers=1,
+                        duration=0.15,
+                        interval=0.05,
+                        detail_per_poll=0,
+                    ),
+                    api_url=srv_ok.url,
+                    api_key="k",
+                )
+            self.assertNotIn("errors by side/route:", report_mod.format_report(report_mod.summarize_file(out_ok)))
+
+    def test_per_second_series_sums_to_run_totals_and_report_backlog_view(self) -> None:
+        state = _FakeApiState(api_key="k", create_delay_s=0.04, terminate_delay_s=0.04)
+        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "series.jsonl"
+            cfg = load_mod.LoadConfig(
+                out=str(out),
+                resources=4,
+                viewers=2,
+                duration=1.2,
+                interval=0.1,
+                detail_per_poll=1,
+                event_rate=25.0,
+                burst_factor=2.0,
+                burst_seconds=0.4,
+                churn_concurrency=2,
+                seed=17,
+            )
+            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+            self.assertEqual(state.live_count(), 0)
+            self.assertTrue(complete["cleanup_all_terminated"])
+
+            records = _read_jsonl(out)
+            series = [r for r in records if r["type"] == "second"]
+            reqs = [r for r in records if r["type"] == "request"]
+            self.assertGreaterEqual(len(series), 2)
+            self.assertEqual([r["second"] for r in series], list(range(len(series))))
+
+            self.assertEqual(
+                sum(r["creates_sent"] + r["terminates_sent"] for r in series),
+                complete["churn_attempted_events"],
+            )
+            self.assertEqual(
+                sum(r["creates_completed"] + r["terminates_completed"] for r in series),
+                complete["churn_succeeded_events"],
+            )
+            self.assertEqual(
+                sum(r["creates_failed"] + r["terminates_failed"] for r in series),
+                complete["churn_failed_events"],
+            )
+            self.assertEqual(sum(r["viewer_completed"] for r in series), len(reqs))
+            self.assertGreater(max(r["churn_backlog"] for r in series), 0)
+
+            summary = report_mod.summarize_file(out)
+            self.assertIsNotNone(summary.series_summary)
+            rendered = report_mod.format_report(summary)
+            self.assertIn("series: completed/s (first / second)=", rendered)
+            self.assertIn("read latency ms (backlog secs / no-backlog secs):", rendered)
+
+            # Synthetic report comparison: backlogged from second 0 vs backlogged only in second half.
+            p_from_0 = Path(tmp) / "bl_from_0.jsonl"
+            p_mid = Path(tmp) / "bl_mid.jsonl"
+            for path, bl_from_0 in ((p_from_0, True), (p_mid, False)):
+                recs: list[dict[str, Any]] = [{"type": "meta", "args": {"viewers": 1}}]
+                for s in range(10):
+                    has_bl = bl_from_0 or (s >= 5)
+                    lat = 0.150 if has_bl else 0.005
+                    recs.append(
+                        {
+                            "type": "request",
+                            "viewer": 0,
+                            "poll": s,
+                            "route": "sandboxes_list",
+                            "path": "/v1/frontend/sandboxes",
+                            "actual_send_s": 100.0 + s,
+                            "done_s": 100.0 + s + lat,
+                            "actual_latency_s": lat,
+                            "status": 200,
+                            "bytes": 100,
+                            "error": None,
+                            "checked": True,
+                        }
+                    )
+                    recs.append(
+                        {
+                            "type": "second",
+                            "second": s,
+                            "creates_sent": 5,
+                            "creates_completed": 5,
+                            "creates_failed": 0,
+                            "terminates_sent": 5,
+                            "terminates_completed": 5,
+                            "terminates_failed": 0,
+                            "churn_in_flight": 4 if has_bl else 0,
+                            "churn_backlog": (s + 1) * 10 if has_bl else 0,
+                            "viewer_completed": 1,
+                            "viewer_p50_ms": lat * 1000.0,
+                            "viewer_max_ms": lat * 1000.0,
+                        }
+                    )
+                recs.append(
+                    {
+                        "type": "complete",
+                        "measure_start_s": 100.0,
+                        "window_s": 10.0,
+                        "cleanup_all_terminated": True,
+                    }
+                )
+                path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+            s_from_0 = report_mod.summarize_file(p_from_0).series_summary
+            s_mid = report_mod.summarize_file(p_mid).series_summary
+            assert s_from_0 is not None and s_mid is not None
+            self.assertEqual(s_from_0.first_backlog_second, 0)
+            self.assertEqual(s_from_0.backlog_seconds, 10)
+            self.assertAlmostEqual(s_from_0.read_p50_with_backlog_ms or 0.0, 150.0, places=3)
+            self.assertIsNone(s_from_0.read_p50_without_backlog_ms)
+
+            self.assertEqual(s_mid.first_backlog_second, 5)
+            self.assertEqual(s_mid.backlog_seconds, 5)
+            self.assertAlmostEqual(s_mid.read_p50_with_backlog_ms or 0.0, 150.0, places=3)
+            self.assertAlmostEqual(s_mid.read_p50_without_backlog_ms or 0.0, 5.0, places=3)
+
+    def test_old_flags_match_main_request_sequence(self) -> None:
+        # Exact (method, path) sequences verified against main's load.py for seed=42.
+        expected_viewer_seq = [
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:1/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:2/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("GET", "/v1/frontend/sandboxes"),
+            ("GET", "/v1/frontend/workers"),
+            ("GET", "/v1/frontend/sandboxes/0:4"),
+            ("GET", "/v1/frontend/sandboxes/0:4"),
+            ("GET", "/v1/frontend/sandboxes"),
+            ("GET", "/v1/frontend/workers"),
+            ("GET", "/v1/frontend/sandboxes/0:3"),
+            ("GET", "/v1/frontend/sandboxes/0:6"),
+            ("GET", "/v1/frontend/sandboxes"),
+            ("GET", "/v1/frontend/workers"),
+            ("GET", "/v1/frontend/sandboxes/0:6"),
+            ("GET", "/v1/frontend/sandboxes/0:6"),
+            ("POST", "/v1/sandboxes/0:3/terminate"),
+            ("POST", "/v1/sandboxes/0:4/terminate"),
+            ("POST", "/v1/sandboxes/0:5/terminate"),
+            ("POST", "/v1/sandboxes/0:6/terminate"),
+        ]
+        expected_churn_seq = [
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:1/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:2/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:4/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:7/terminate"),
+            ("POST", "/v1/sandboxes"),
+            ("POST", "/v1/sandboxes/0:3/terminate"),
+            ("POST", "/v1/sandboxes/0:5/terminate"),
+            ("POST", "/v1/sandboxes/0:6/terminate"),
+            ("POST", "/v1/sandboxes/0:8/terminate"),
+            ("POST", "/v1/sandboxes/0:9/terminate"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_v = _FakeApiState(api_key="k")
+            with _FakeApiServer(state_v) as srv_v:
+                load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(Path(tmp) / "v.jsonl"),
+                        resources=4,
+                        history=2,
+                        viewers=1,
+                        duration=0.20,
+                        interval=0.08,
+                        detail_per_poll=2,
+                        event_rate=0.0,
+                        seed=42,
+                        seed_concurrency=1,
+                    ),
+                    api_url=srv_v.url,
+                    api_key="k",
+                )
+            self.assertEqual(state_v.request_log, expected_viewer_seq)
+
+            state_c = _FakeApiState(api_key="k")
+            with _FakeApiServer(state_c) as srv_c:
+                load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(Path(tmp) / "c.jsonl"),
+                        resources=4,
+                        history=2,
+                        viewers=0,
+                        duration=0.40,
+                        interval=0.1,
+                        detail_per_poll=0,
+                        event_rate=10.0,
+                        burst_factor=2.0,
+                        burst_seconds=0.2,
+                        seed=42,
+                        seed_concurrency=1,
+                        churn_concurrency=1,
+                    ),
+                    api_url=srv_c.url,
+                    api_key="k",
+                )
+            self.assertEqual(state_c.request_log, expected_churn_seq)
+
+    def test_paged_list_mode_cursor_walk_repeat_skip_and_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Clean 3-page walk over 8 sandboxes (3 + 3 + 2), stops on next_cursor=null.
+            state1 = _FakeApiState(api_key="k")
+            with _FakeApiServer(state1) as srv1:
+                out1 = Path(tmp) / "paged_ok.jsonl"
+                comp1 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out1),
+                        resources=8,
+                        viewers=1,
+                        duration=0.20,
+                        interval=0.08,
+                        detail_per_poll=0,
+                        list_mode="paged",
+                        page_limit=3,
+                        pages_per_poll=4,
+                        seed=1,
+                    ),
+                    api_url=srv1.url,
+                    api_key="k",
+                )
+                self.assertEqual(state1.live_count(), 0)
+                self.assertEqual(comp1["paged_anomalies"]["counts"], {
+                    "cursor_refused": 0,
+                    "repeated_entry": 0,
+                    "skipped_entry": 0,
+                })
+                recs1 = _read_jsonl(out1)
+                self.assertEqual([r for r in recs1 if r["type"] == "violation"], [])
+                list_recs = [r for r in recs1 if r.get("route") == "sandboxes_list"]
+                pages_seen = sorted({r["page"] for r in list_recs})
+                self.assertEqual(pages_seen, [0, 1, 2])
+                for r in list_recs:
+                    if r["page"] == 0:
+                        self.assertIn("intended_send_s", r)
+                        self.assertEqual(r["sandbox_count"], 3)
+                    else:
+                        self.assertIn("poll_offset_s", r)
+                        self.assertIn("cursor=", r["path"])
+                # Wire bytes recorded accurately per path.
+                by_path: dict[str, list[int]] = {}
+                for r in recs1:
+                    if r["type"] == "request":
+                        by_path.setdefault(r["path"], []).append(r["bytes"])
+                for path, sent in state1.sent_wire_bytes.items():
+                    self.assertEqual(sorted(by_path.get(path, [])), sorted(sent))
+                rendered1 = report_mod.format_report(report_mod.summarize_file(out1))
+                self.assertIn("paged list by page position:", rendered1)
+                self.assertIn("sandboxes_list[p=0]", rendered1)
+                self.assertIn("sandboxes_list[p=2]", rendered1)
+                self.assertIn("paged_anomalies: cursor_refused=0, repeated_entry=0, skipped_entry=0", rendered1)
+
+            # 2. Fake injects a repeated entry across page 0 -> page 1.
+            state2 = _FakeApiState(api_key="k", paged_inject_repeat=True)
+            with _FakeApiServer(state2) as srv2:
+                out2 = Path(tmp) / "paged_rep.jsonl"
+                comp2 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out2),
+                        resources=6,
+                        viewers=1,
+                        duration=0.18,
+                        interval=0.08,
+                        detail_per_poll=0,
+                        list_mode="paged",
+                        page_limit=3,
+                        pages_per_poll=3,
+                        seed=2,
+                    ),
+                    api_url=srv2.url,
+                    api_key="k",
+                )
+                self.assertGreater(comp2["paged_anomalies"]["counts"]["repeated_entry"], 0)
+                rep_samples = comp2["paged_anomalies"]["samples"]["repeated_entry"]
+                self.assertGreater(len(rep_samples), 0)
+                self.assertEqual(rep_samples[0]["first_page"], 0)
+                self.assertEqual(rep_samples[0]["repeat_page"], 1)
+
+            # 3. Fake injects a skipped entry between page 0 and page 1.
+            state3 = _FakeApiState(api_key="k", paged_inject_skip=True)
+            with _FakeApiServer(state3) as srv3:
+                out3 = Path(tmp) / "paged_skip.jsonl"
+                comp3 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out3),
+                        resources=6,
+                        viewers=1,
+                        duration=0.18,
+                        interval=0.08,
+                        detail_per_poll=0,
+                        list_mode="paged",
+                        page_limit=3,
+                        pages_per_poll=3,
+                        seed=3,
+                    ),
+                    api_url=srv3.url,
+                    api_key="k",
+                )
+                self.assertGreater(comp3["paged_anomalies"]["counts"]["skipped_entry"], 0)
+                skip_samples = comp3["paged_anomalies"]["samples"]["skipped_entry"]
+                self.assertGreater(len(skip_samples), 0)
+                self.assertEqual(skip_samples[0]["between_pages"], [0, 1])
+
+            # 4. Fake refuses cursor on page 1.
+            state4 = _FakeApiState(api_key="k", paged_refuse_cursor=True)
+            with _FakeApiServer(state4) as srv4:
+                out4 = Path(tmp) / "paged_refuse.jsonl"
+                comp4 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out4),
+                        resources=6,
+                        viewers=1,
+                        duration=0.18,
+                        interval=0.08,
+                        detail_per_poll=0,
+                        list_mode="paged",
+                        page_limit=3,
+                        pages_per_poll=3,
+                        seed=4,
+                    ),
+                    api_url=srv4.url,
+                    api_key="k",
+                )
+                self.assertGreater(comp4["paged_anomalies"]["counts"]["cursor_refused"], 0)
+                ref_samples = comp4["paged_anomalies"]["samples"]["cursor_refused"]
+                self.assertEqual(ref_samples[0]["status"], 400)
+                self.assertEqual(ref_samples[0]["code"], "invalid_cursor")
+
+    def test_burst_rate_calibrate_and_grid_dry_run(self) -> None:
+        # 1. --burst-rate schedule and mutual exclusion with --burst-factor.
+        sched, avg = load_mod.compute_churn_schedule(
+            t_start=100.0,
+            duration=2.0,
+            event_rate=10.0,
+            burst_factor=1.0,
+            burst_seconds=0.5,
+            burst_rate=100.0,
+        )
+        self.assertEqual(len(sched), 65)  # 1.0*10 + 0.5*100 + 0.5*10 = 65
+        self.assertAlmostEqual(avg, 32.5, places=6)
+        self.assertEqual(sum(1 for _, b in sched if b), 50)
+
+        sched_zero, _ = load_mod.compute_churn_schedule(
+            t_start=100.0,
+            duration=2.0,
+            event_rate=0.0,
+            burst_factor=1.0,
+            burst_seconds=0.5,
+            burst_rate=20.0,
+        )
+        self.assertEqual(len(sched_zero), 10)
+        self.assertTrue(all(b for _, b in sched_zero))
+
+        err_buf = io.StringIO()
+        old_stderr = sys.stderr
+        try:
+            sys.stderr = err_buf
+            with self.assertRaises(SystemExit):
+                load_mod.build_parser().parse_args(
+                    ["--out", "x.jsonl", "--burst-factor", "2", "--burst-rate", "50"]
+                )
+        finally:
+            sys.stderr = old_stderr
+        with self.assertRaises(ValueError):
+            load_mod.run_load(
+                load_mod.LoadConfig(out="unused.jsonl", burst_factor=2.0, burst_rate=50.0),
+                api_url="http://127.0.0.1:1",
+                api_key="k",
+            )
+
+        # 2. --calibrate stops when fake starts refusing writes.
+        state_fail = _FakeApiState(api_key="k", fail_writes_after=10)
+        with _FakeApiServer(state_fail) as srv_f, tempfile.TemporaryDirectory() as tmp:
+            out_f = Path(tmp) / "cal_fail.jsonl"
+            env = {
+                "RVISOR_API_URL": srv_f.url,
+                "RVISOR_API_KEY": "k",
+                "RVISOR_API_KEY_FILE": None,
+                "RVISOR_RPC_URL": None,
+            }
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = buf
+                with _with_env(env):
+                    rc = load_mod.main(
+                        [
+                            "--out",
+                            str(out_f),
+                            "--resources",
+                            "2",
+                            "--viewers",
+                            "3",
+                            "--calibrate",
+                            "--calibrate-start",
+                            "15",
+                            "--calibrate-step",
+                            "20",
+                            "--calibrate-seconds",
+                            "0.4",
+                            "--churn-concurrency",
+                            "2",
+                        ]
+                    )
+            finally:
+                sys.stdout = old_stdout
+            self.assertEqual(rc, 0)
+            self.assertEqual(state_fail.live_count(), 0)
+            self.assertEqual(state_fail.list_hits, 0)
+            out_s = buf.getvalue()
+            self.assertIn("calibrate: last_held_rate=15.00/s", out_s)
+            self.assertIn("failing_step:", out_s)
+            self.assertIn("failing_step per-second series:", out_s)
+            comp_f = [r for r in _read_jsonl(out_f) if r["type"] == "complete"][0]
+            self.assertEqual(comp_f["calibrate"]["last_held_rate_per_s"], 15.0)
+            self.assertIn("write_failed", comp_f["calibrate"]["failing_step"]["reason"])
+            self.assertGreater(len(comp_f["calibrate"]["failing_step"]["series"]), 0)
+            self.assertIn("calibrate: last_held=15.00/s", report_mod.format_report(report_mod.summarize_file(out_f)))
+
+        # 3. --calibrate stops when fake slows writes below 90% of intended.
+        state_slow = _FakeApiState(api_key="k", create_delay_s=0.08, terminate_delay_s=0.08)
+        with _FakeApiServer(state_slow) as srv_s, tempfile.TemporaryDirectory() as tmp:
+            out_s_path = Path(tmp) / "cal_slow.jsonl"
+            comp_s = load_mod.run_load(
+                load_mod.LoadConfig(
+                    out=str(out_s_path),
+                    resources=2,
+                    viewers=2,
+                    calibrate=True,
+                    calibrate_start=5.0,
+                    calibrate_step=25.0,
+                    calibrate_seconds=0.4,
+                    churn_concurrency=1,
+                ),
+                api_url=srv_s.url,
+                api_key="k",
+            )
+            self.assertEqual(state_slow.live_count(), 0)
+            self.assertEqual(state_slow.list_hits, 0)
+            self.assertTrue(comp_s["cleanup_all_terminated"])
+            self.assertEqual(comp_s["calibrate"]["last_held_rate_per_s"], 5.0)
+            self.assertEqual(comp_s["calibrate"]["failing_step"]["reason"], "achieved_below_90pct")
+
+        # 4. grid.sh --dry-run (default vs --calibrate).
+        with tempfile.TemporaryDirectory() as tmp:
+            p_def = subprocess.run(
+                [
+                    "bash",
+                    str(_THIS_DIR / "grid.sh"),
+                    "--dry-run",
+                    "/nonexistent",
+                    tmp,
+                    "1",
+                    "base",
+                    "rate-10",
+                    "rate-1000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_def.returncode, 0, p_def.stderr)
+            self.assertIn("--event-rate 100 ", p_def.stdout)
+            self.assertIn("--event-rate 10 ", p_def.stdout)
+            self.assertIn("--event-rate 1000 ", p_def.stdout)
+            self.assertIn("--burst-factor 10 --burst-seconds 5", p_def.stdout)
+            self.assertNotIn("--burst-rate", p_def.stdout)
+
+            p_cal = subprocess.run(
+                [
+                    "bash",
+                    str(_THIS_DIR / "grid.sh"),
+                    "--calibrate",
+                    "--dry-run",
+                    "--dry-run-rate",
+                    "200",
+                    "/nonexistent",
+                    tmp,
+                    "1",
+                    "base",
+                    "rate-10",
+                    "rate-1000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cal.returncode, 0, p_cal.stderr)
+            self.assertIn("DRY_RUN calibrate:", p_cal.stdout)
+            self.assertIn("--event-rate 100.00 ", p_cal.stdout)
+            self.assertIn("--burst-rate 250.00 --burst-seconds 5", p_cal.stdout)
+            self.assertIn("--event-rate 20.00 ", p_cal.stdout)
+            self.assertIn("--burst-rate 100.00 --burst-seconds 5", p_cal.stdout)
+            self.assertIn("--event-rate 250.00 ", p_cal.stdout)
+            self.assertIn("--burst-rate 300.00 --burst-seconds 5", p_cal.stdout)
+
+    def test_in_doubt_create_resolved_off_path_before_terminate_and_cleanup_backstop(self) -> None:
+        with mock.patch.object(load_mod, "_IN_DOUBT_RETRY_BASE_S", 0.005):
+            # 1. Committed create whose answer is lost: resolved off-path with 200 OK (sandbox_existed=True),
+            #    never created twice, and never terminated before resolution completes.
+            state1 = _FakeApiState(api_key="k")
+
+            def _after_seed_1(phase: str) -> None:
+                if phase == "after_seed":
+                    with state1.lock:
+                        state1.create_failures.extend(["drop_after_commit", "503"])
+
+            with _FakeApiServer(state1) as srv1, tempfile.TemporaryDirectory() as tmp:
+                out1 = Path(tmp) / "in_doubt_bg.jsonl"
+                comp1 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out1),
+                        resources=0,
+                        viewers=0,
+                        duration=0.35,
+                        event_rate=20.0,
+                        churn_concurrency=1,
+                        seed=21,
+                    ),
+                    api_url=srv1.url,
+                    api_key="k",
+                    on_phase=_after_seed_1,
+                )
+                self.assertEqual(state1.live_count(), 0)
+                self.assertTrue(comp1["cleanup_all_terminated"])
+                self.assertGreaterEqual(comp1["in_doubt_total"], 1)
+                self.assertGreaterEqual(comp1["in_doubt_resolved_during_run"], 1)
+                self.assertEqual(comp1["cleanup_resolved_in_doubt"], 0)
+
+                recs1 = _read_jsonl(out1)
+                resolved_recs = [r for r in recs1 if r["type"] == "in_doubt_resolved"]
+                self.assertEqual(len(resolved_recs), 1)
+                rr = resolved_recs[0]
+                self.assertEqual(rr["resolved_by"], "background")
+                self.assertTrue(rr["sandbox_existed"])
+                self.assertEqual(rr["attempts"], 2)
+                self.assertEqual(rr["why"], "transport:closed_without_answer")
+                jid = rr["job_id"]
+                self.assertIsNotNone(jid)
+                # Never created twice for the same request_id.
+                self.assertEqual(
+                    sum(1 for kind, j in state1.write_trace if kind == "create" and j == jid), 1
+                )
+                # Resolution (create_dedup) occurred strictly before any terminate of jid.
+                dedup_idx = next(
+                    i for i, (k, j) in enumerate(state1.write_trace) if k == "create_dedup" and j == jid
+                )
+                term_indices = [
+                    i for i, (k, j) in enumerate(state1.write_trace) if k == "terminate" and j == jid
+                ]
+                self.assertGreater(len(term_indices), 0)
+                self.assertLess(dedup_idx, term_indices[0])
+
+            # 2. Uncommitted create whose answer is lost: resolver creates it (201 -> sandbox_existed=False).
+            state2 = _FakeApiState(api_key="k")
+
+            def _after_seed_2(phase: str) -> None:
+                if phase == "after_seed":
+                    with state2.lock:
+                        state2.create_failures.extend(["drop", "503"])
+
+            with _FakeApiServer(state2) as srv2, tempfile.TemporaryDirectory() as tmp:
+                out2 = Path(tmp) / "in_doubt_uncommitted.jsonl"
+                comp2 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out2),
+                        resources=0,
+                        viewers=0,
+                        duration=0.35,
+                        event_rate=10.0,
+                        churn_concurrency=1,
+                        seed=22,
+                    ),
+                    api_url=srv2.url,
+                    api_key="k",
+                    on_phase=_after_seed_2,
+                )
+                self.assertEqual(state2.live_count(), 0)
+                self.assertTrue(comp2["cleanup_all_terminated"])
+                resolved2 = [r for r in _read_jsonl(out2) if r["type"] == "in_doubt_resolved"]
+                self.assertEqual(len(resolved2), 1)
+                self.assertEqual(resolved2[0]["resolved_by"], "background")
+                self.assertFalse(resolved2[0]["sandbox_existed"])
+
+            # 3. Background resolver exhausts retries during run -> cleanup backstop resolves it.
+            state3 = _FakeApiState(api_key="k")
+
+            def _after_seed_3(phase: str) -> None:
+                if phase == "after_seed":
+                    with state3.lock:
+                        # 1 drop_after_commit + 1 SDK retry 503 + 5 bg resolver 503s -> cleanup resolves.
+                        state3.create_failures.extend(["drop_after_commit"] + ["503"] * 6)
+
+            with _FakeApiServer(state3) as srv3, tempfile.TemporaryDirectory() as tmp:
+                out3 = Path(tmp) / "in_doubt_backstop.jsonl"
+                comp3 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out3),
+                        resources=0,
+                        viewers=0,
+                        duration=0.25,
+                        event_rate=5.0,
+                        churn_concurrency=1,
+                        seed=23,
+                    ),
+                    api_url=srv3.url,
+                    api_key="k",
+                    on_phase=_after_seed_3,
+                )
+                self.assertEqual(state3.live_count(), 0)
+                self.assertTrue(comp3["cleanup_all_terminated"])
+                self.assertEqual(comp3["cleanup_in_doubt"], 0)
+                self.assertGreaterEqual(comp3["cleanup_resolved_in_doubt"], 1)
+                rendered3 = report_mod.format_report(report_mod.summarize_file(out3))
+                self.assertIn("resolved_at_cleanup=", rendered3)
+
+    def test_metrics_per_poll_served_and_skipped_on_404_or_405(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Fake serves metrics route -> M reads per poll with t0 < t1 and exact wire bytes.
+            state1 = _FakeApiState(api_key="k", serve_metrics=True)
+            with _FakeApiServer(state1) as srv1:
+                out1 = Path(tmp) / "metrics_ok.jsonl"
+                comp1 = load_mod.run_load(
+                    load_mod.LoadConfig(
+                        out=str(out1),
+                        resources=4,
+                        viewers=1,
+                        duration=0.20,
+                        interval=0.06,
+                        detail_per_poll=1,
+                        metrics_per_poll=2,
+                        seed=31,
+                    ),
+                    api_url=srv1.url,
+                    api_key="k",
+                )
+                self.assertEqual(state1.live_count(), 0)
+                self.assertTrue(comp1["cleanup_all_terminated"])
+                recs1 = _read_jsonl(out1)
+                self.assertEqual([r for r in recs1 if r["type"] == "route_skip"], [])
+                m_reqs = [r for r in recs1 if r.get("route") == "sandbox_metrics"]
+                self.assertGreaterEqual(len(m_reqs), 4)
+                for r in m_reqs:
+                    self.assertEqual(r["status"], 200)
+                    self.assertIsNone(r["error"])
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(r["path"]).query)
+                    self.assertLess(int(qs["t0"][0]), int(qs["t1"][0]))
+                rendered1 = report_mod.format_report(report_mod.summarize_file(out1))
+                self.assertIn("sandbox_metrics", rendered1)
+
+            # 2. Fake refuses metrics route with 404 (and 405) -> recorded once, no further reads.
+            for label, state_kwargs, expected_status in (
+                ("404", {"serve_metrics": False}, 404),
+                ("405", {"metrics_status_override": 405}, 405),
+            ):
+                with self.subTest(status=label):
+                    state2 = _FakeApiState(api_key="k", **state_kwargs)
+                    with _FakeApiServer(state2) as srv2:
+                        out2 = Path(tmp) / f"metrics_{label}.jsonl"
+                        load_mod.run_load(
+                            load_mod.LoadConfig(
+                                out=str(out2),
+                                resources=3,
+                                viewers=1,
+                                duration=0.22,
+                                interval=0.04,
+                                detail_per_poll=0,
+                                metrics_per_poll=2,
+                                seed=32,
+                            ),
+                            api_url=srv2.url,
+                            api_key="k",
+                        )
+                        self.assertEqual(state2.live_count(), 0)
+                        self.assertEqual(state2.metrics_hits, 1)
+                        recs2 = _read_jsonl(out2)
+                        skips = [r for r in recs2 if r["type"] == "route_skip"]
+                        self.assertEqual(len(skips), 1)
+                        self.assertEqual(skips[0]["route"], "sandbox_metrics")
+                        self.assertEqual(skips[0]["status"], expected_status)
+                        self.assertEqual(skips[0]["reason"], "metrics route not available")
+                        list_reqs = [r for r in recs2 if r.get("route") == "sandboxes_list"]
+                        self.assertGreaterEqual(len(list_reqs), 3)
+                        rendered2 = report_mod.format_report(report_mod.summarize_file(out2))
+                        self.assertIn("sandbox_metrics (metrics route not available)", rendered2)
 
 
 if __name__ == "__main__":
