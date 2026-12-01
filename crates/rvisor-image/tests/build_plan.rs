@@ -18,9 +18,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, hash_data, hash_index};
 use rvisor_image::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BuildIndex, BuildOptions,
-    BuildPlan, BuildStepKind, CopyFrom, CopySourceFs, Dockerfile, ImageConfig, ImageError,
-    IngestOptions, StageBase, StepCacheKey, StepParent, TargetPlatform, compute_step_cache_key,
-    ingest_build_context, ingest_single_binary,
+    BuildPlan, BuildStepKind, CopyFrom, CopySourceFs, Dockerfile, ImageBuildExecutor,
+    ImageBuildSpec, ImageConfig, ImageError, IngestOptions, MAX_STAGE_ARG_BYTES, MAX_STAGE_ARGS,
+    MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_EXPANDED_BYTES, MAX_STAGE_LABEL_BYTES,
+    MAX_STAGE_LABELS, MAX_STAGE_WORKDIR_BYTES, StageBase, StepCacheKey, StepParent, TargetPlatform,
+    compute_step_cache_key, ingest_build_context, ingest_single_binary,
 };
 
 struct TempDir {
@@ -873,4 +875,499 @@ fn regression_multimatch_glob_empty_dest_owner_norm_dockerignore_symlink_and_esc
             ingest_build_context(&store, sym_ctx.path(), &IngestOptions::default()).unwrap_err();
         assert!(matches!(err, ImageError::DockerIgnore(_)));
     }
+}
+
+fn assert_build_plan_err(err: ImageError, expected_substrings: &[&str]) {
+    let ImageError::BuildPlan(msg) = err else {
+        panic!("expected ImageError::BuildPlan, got {err:?}");
+    };
+    for sub in expected_substrings {
+        assert!(
+            msg.contains(sub),
+            "expected BuildPlan error to mention {sub:?}, got: {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn doubling_env_amplification_dockerfile_is_refused_quickly() {
+    // Small (~1.5 KiB) Dockerfile: double a 16-byte ENV up to 512 KiB (15 doublings), then copy
+    // it into 100 separate variables. Without aggregate bounds this would retain 50+ MiB in the
+    // final env and gigabytes across cloned step environments.
+    let mut src = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..15 {
+        src.push_str("ENV A=$A$A\n");
+    }
+    for i in 0..100 {
+        src.push_str(&format!("ENV V{i}=$A\n"));
+    }
+    assert!(
+        src.len() < 2048,
+        "test Dockerfile should stay under 2 KiB, got {} bytes",
+        src.len()
+    );
+
+    let df = Dockerfile::parse(&src).expect("parse doubling ENV Dockerfile");
+    let err = BuildPlan::compile(&df, &BuildOptions::default()).unwrap_err();
+    // Instruction 16 (`ENV V0=$A`) crosses 1 MiB (A=512 KiB + V0=512 KiB + keys > 1 MiB).
+    assert_build_plan_err(err, &["stage 0", "instruction 16", "MAX_STAGE_ENV_BYTES"]);
+
+    // Single-line multi-pair `ENV` amplification must also be refused before expanding the rest.
+    let mut oneline = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..14 {
+        oneline.push_str("ENV A=$A$A\n");
+    }
+    oneline.push_str("ENV");
+    for i in 0..100 {
+        oneline.push_str(&format!(" V{i}=$A"));
+    }
+    oneline.push('\n');
+    assert!(oneline.len() < 2048);
+    let df_oneline = Dockerfile::parse(&oneline).expect("parse single-line ENV amplification");
+    let err_oneline = BuildPlan::compile(&df_oneline, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(
+        err_oneline,
+        &["stage 0", "instruction 15", "MAX_STAGE_ENV_BYTES"],
+    );
+}
+
+#[test]
+fn doubling_arg_amplification_and_oversized_override_are_refused() {
+    // Stage-local ARG doubling + fan-out across 100 ARGs (< 2 KiB Dockerfile).
+    let mut src = String::from("FROM scratch\nARG A=0123456789abcdef\n");
+    for _ in 0..15 {
+        src.push_str("ARG A=$A$A\n");
+    }
+    for i in 0..100 {
+        src.push_str(&format!("ARG V{i}=$A\n"));
+    }
+    assert!(src.len() < 2048);
+
+    let df = Dockerfile::parse(&src).expect("parse doubling ARG Dockerfile");
+    let err = BuildPlan::compile(&df, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 16", "MAX_STAGE_ARG_BYTES"]);
+
+    // Oversized `--build-arg` override on a stage ARG (bypasses `expand_word`).
+    let df_stage = Dockerfile::parse("FROM scratch\nARG BIG\n").unwrap();
+    let opts_over =
+        BuildOptions::default().with_build_arg("BIG", "x".repeat(MAX_STAGE_ARG_BYTES - 2));
+    let err_stage = BuildPlan::compile(&df_stage, &opts_over).unwrap_err();
+    assert_build_plan_err(
+        err_stage,
+        &["stage 0", "instruction 0", "MAX_STAGE_ARG_BYTES"],
+    );
+
+    // Oversized `--build-arg` override on a global ARG before FROM.
+    let df_global = Dockerfile::parse("ARG BIG\nFROM scratch\n").unwrap();
+    let err_global = BuildPlan::compile(&df_global, &opts_over).unwrap_err();
+    assert_build_plan_err(err_global, &["global ARG 0", "MAX_STAGE_ARG_BYTES"]);
+
+    // Global ARG doubling bomb before FROM is refused during `Dockerfile::parse` before OOM.
+    let mut global_bomb = String::from("ARG A=0123456789abcdef\n");
+    for _ in 0..15 {
+        global_bomb.push_str("ARG A=$A$A\n");
+    }
+    for i in 0..100 {
+        global_bomb.push_str(&format!("ARG V{i}=$A\n"));
+    }
+    global_bomb.push_str("FROM scratch\n");
+    assert!(global_bomb.len() < 2048);
+    let err_parse = Dockerfile::parse(&global_bomb).unwrap_err();
+    assert!(
+        matches!(err_parse, ImageError::DockerfileParse { ref message, .. } if message.contains("MAX_STAGE_ARG_BYTES")),
+        "expected DockerfileParse mentioning MAX_STAGE_ARG_BYTES, got {err_parse:?}"
+    );
+}
+
+#[test]
+fn env_exact_bounds_accepted_and_one_over_refused() {
+    // 1. Exact byte bound: "A" (1) + val_a + "B" (1) + val_b == MAX_STAGE_ENV_BYTES.
+    let val_a_len = MAX_STAGE_ENV_BYTES / 2 - 1;
+    let val_b_len = MAX_STAGE_ENV_BYTES - (1 + val_a_len) - 1;
+    let exact_bytes_src = format!(
+        "FROM scratch\nENV A={}\nENV B={}\nENV B={}\n",
+        "a".repeat(val_a_len),
+        "b".repeat(val_b_len),
+        "c".repeat(val_b_len), // overwriting an existing key at exact bound stays allowed
+    );
+    let df_exact = Dockerfile::parse(&exact_bytes_src).unwrap();
+    let plan = BuildPlan::compile(&df_exact, &BuildOptions::default()).unwrap();
+    assert_eq!(plan.stages[0].steps.len(), 3);
+
+    // One byte over MAX_STAGE_ENV_BYTES is refused.
+    let over_bytes_src = format!(
+        "FROM scratch\nENV A={}\nENV B={}\n",
+        "a".repeat(val_a_len),
+        "b".repeat(val_b_len + 1),
+    );
+    let df_over = Dockerfile::parse(&over_bytes_src).unwrap();
+    let err = BuildPlan::compile(&df_over, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 1", "MAX_STAGE_ENV_BYTES"]);
+
+    // 2. Exact variable count: MAX_STAGE_ENV_VARS distinct keys + an overwrite is accepted.
+    let mut exact_count_src = String::from("FROM scratch\n");
+    for i in 0..MAX_STAGE_ENV_VARS {
+        exact_count_src.push_str(&format!("ENV K{i}=v\n"));
+    }
+    exact_count_src.push_str("ENV K0=updated\n");
+    let df_count_ok = Dockerfile::parse(&exact_count_src).unwrap();
+    BuildPlan::compile(&df_count_ok, &BuildOptions::default()).unwrap();
+
+    // One variable over MAX_STAGE_ENV_VARS is refused.
+    let mut over_count_src = String::from("FROM scratch\n");
+    for i in 0..=MAX_STAGE_ENV_VARS {
+        over_count_src.push_str(&format!("ENV K{i}=v\n"));
+    }
+    let df_count_over = Dockerfile::parse(&over_count_src).unwrap();
+    let err = BuildPlan::compile(&df_count_over, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 0",
+            &format!("instruction {MAX_STAGE_ENV_VARS}"),
+            "MAX_STAGE_ENV_VARS",
+        ],
+    );
+}
+
+#[test]
+fn arg_exact_bounds_accepted_and_one_over_refused() {
+    // 1. Exact byte bound via `--build-arg` overrides.
+    let df = Dockerfile::parse("FROM scratch\nARG A\nARG B\nARG B\n").unwrap();
+    let val_a_len = MAX_STAGE_ARG_BYTES / 2 - 1;
+    let val_b_len = MAX_STAGE_ARG_BYTES - (1 + val_a_len) - 1;
+    let opts_exact = BuildOptions::default()
+        .with_build_arg("A", "a".repeat(val_a_len))
+        .with_build_arg("B", "b".repeat(val_b_len));
+    BuildPlan::compile(&df, &opts_exact).unwrap();
+
+    // One byte over MAX_STAGE_ARG_BYTES is refused.
+    let opts_over = BuildOptions::default()
+        .with_build_arg("A", "a".repeat(val_a_len))
+        .with_build_arg("B", "b".repeat(val_b_len + 1));
+    let err = BuildPlan::compile(&df, &opts_over).unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 1", "MAX_STAGE_ARG_BYTES"]);
+
+    // 2. Exact ARG count: MAX_STAGE_ARGS distinct bindings + re-declaration is accepted.
+    let mut exact_count_src = String::from("FROM scratch\n");
+    for i in 0..MAX_STAGE_ARGS {
+        exact_count_src.push_str(&format!("ARG A{i}=v\n"));
+    }
+    exact_count_src.push_str("ARG A0=updated\n");
+    let df_count_ok = Dockerfile::parse(&exact_count_src).unwrap();
+    BuildPlan::compile(&df_count_ok, &BuildOptions::default()).unwrap();
+
+    // One ARG over MAX_STAGE_ARGS is refused.
+    let mut over_count_src = String::from("FROM scratch\n");
+    for i in 0..=MAX_STAGE_ARGS {
+        over_count_src.push_str(&format!("ARG A{i}=v\n"));
+    }
+    let df_count_over = Dockerfile::parse(&over_count_src).unwrap();
+    let err = BuildPlan::compile(&df_count_over, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 0",
+            &format!("instruction {MAX_STAGE_ARGS}"),
+            "MAX_STAGE_ARGS",
+        ],
+    );
+}
+
+#[test]
+fn inherited_env_from_earlier_stage_and_base_image_counts() {
+    // 1. Inherited from an earlier stage (`FROM base`): bytes bound.
+    let parent_val_len = 600 * 1024;
+    let remaining_val_len = MAX_STAGE_ENV_BYTES - (1 + parent_val_len) - 1;
+    let exact_inherited_bytes = format!(
+        "FROM scratch AS base\nENV A={}\nFROM base AS child\nENV B={}\n",
+        "a".repeat(parent_val_len),
+        "b".repeat(remaining_val_len),
+    );
+    BuildPlan::compile(
+        &Dockerfile::parse(&exact_inherited_bytes).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+
+    let over_inherited_bytes = format!(
+        "FROM scratch AS base\nENV A={}\nFROM base AS child\nENV B={}\n",
+        "a".repeat(parent_val_len),
+        "b".repeat(remaining_val_len + 1),
+    );
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&over_inherited_bytes).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(err, &["stage 1", "instruction 0", "MAX_STAGE_ENV_BYTES"]);
+
+    // 2. Inherited from an earlier stage (`FROM base`): count bound.
+    let mut inherited_count = String::from("FROM scratch AS base\n");
+    for i in 0..600 {
+        inherited_count.push_str(&format!("ENV P{i}=1\n"));
+    }
+    inherited_count.push_str("FROM base AS child\n");
+    for i in 0..(MAX_STAGE_ENV_VARS - 600) {
+        inherited_count.push_str(&format!("ENV C{i}=1\n"));
+    }
+    BuildPlan::compile(
+        &Dockerfile::parse(&inherited_count).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+
+    inherited_count.push_str("ENV OVERFLOW=1\n");
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&inherited_count).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 1",
+            &format!("instruction {}", MAX_STAGE_ENV_VARS - 600),
+            "MAX_STAGE_ENV_VARS",
+        ],
+    );
+
+    // 3. Inherited from an OCI / RVIM base image (`FROM base:1`) during `ImageBuildExecutor`.
+    let store_dir = TempDir::new("inherited-base-env-store");
+    let ctx_dir = TempDir::new("inherited-base-env-ctx");
+    let store = LocalDirStore::open(store_dir.path()).unwrap();
+
+    let base_bytes_img = ingest_single_binary(
+        &store,
+        "/bin/app",
+        b"x",
+        ImageConfig {
+            env: vec![format!("A={}", "a".repeat(parent_val_len))],
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .unwrap();
+
+    // Exact combined bytes across base image + Dockerfile ENV succeeds.
+    write_file(
+        &ctx_dir.path().join("Dockerfile"),
+        format!("FROM base:1\nENV B={}\n", "b".repeat(remaining_val_len)).as_bytes(),
+    );
+    let ctx_ok = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let spec_ok = ImageBuildSpec::new(ctx_ok.image_id)
+        .with_stage_base_blob("base:1", base_bytes_img.image_id);
+    ImageBuildExecutor::new(&store)
+        .execute_spec(&spec_ok)
+        .expect("exact combined base + stage ENV bytes should succeed");
+
+    // One byte over combined bytes is refused.
+    write_file(
+        &ctx_dir.path().join("Dockerfile"),
+        format!("FROM base:1\nENV B={}\n", "b".repeat(remaining_val_len + 1)).as_bytes(),
+    );
+    let ctx_over = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let spec_over = ImageBuildSpec::new(ctx_over.image_id)
+        .with_stage_base_blob("base:1", base_bytes_img.image_id);
+    let err = ImageBuildExecutor::new(&store)
+        .execute_spec(&spec_over)
+        .unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 0", "MAX_STAGE_ENV_BYTES"]);
+
+    // Inherited base image ENV count: 1000 vars in base + 24 in stage succeeds, + 25 fails.
+    let base_count_img = ingest_single_binary(
+        &store,
+        "/bin/app",
+        b"x",
+        ImageConfig {
+            env: (0..1000).map(|i| format!("B{i}=1")).collect(),
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    let mut stage_df = String::from("FROM base:count\n");
+    for i in 0..(MAX_STAGE_ENV_VARS - 1000) {
+        stage_df.push_str(&format!("ENV S{i}=1\n"));
+    }
+    write_file(&ctx_dir.path().join("Dockerfile"), stage_df.as_bytes());
+    let ctx_cnt_ok =
+        ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let spec_cnt_ok = ImageBuildSpec::new(ctx_cnt_ok.image_id)
+        .with_stage_base_blob("base:count", base_count_img.image_id);
+    ImageBuildExecutor::new(&store)
+        .execute_spec(&spec_cnt_ok)
+        .expect("exact combined base + stage ENV count should succeed");
+
+    stage_df.push_str("ENV ONE_TOO_MANY=1\n");
+    write_file(&ctx_dir.path().join("Dockerfile"), stage_df.as_bytes());
+    let ctx_cnt_over =
+        ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let spec_cnt_over = ImageBuildSpec::new(ctx_cnt_over.image_id)
+        .with_stage_base_blob("base:count", base_count_img.image_id);
+    let err = ImageBuildExecutor::new(&store)
+        .execute_spec(&spec_cnt_over)
+        .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 0",
+            &format!("instruction {}", MAX_STAGE_ENV_VARS - 1000),
+            "MAX_STAGE_ENV_VARS",
+        ],
+    );
+}
+
+#[test]
+fn label_workdir_and_expanded_data_amplification_are_bounded() {
+    // 1. LABEL byte amplification from a small doubling Dockerfile.
+    let mut label_bomb = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..15 {
+        label_bomb.push_str("ENV A=$A$A\n");
+    }
+    for i in 0..20 {
+        label_bomb.push_str(&format!("LABEL L{i}=$A\n"));
+    }
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&label_bomb).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 17", "MAX_STAGE_LABEL_BYTES"]);
+
+    // Exact LABEL count accepted, one over refused.
+    let mut labels_exact = String::from("FROM scratch\n");
+    for i in 0..MAX_STAGE_LABELS {
+        labels_exact.push_str(&format!("LABEL L{i}=v\n"));
+    }
+    BuildPlan::compile(
+        &Dockerfile::parse(&labels_exact).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    labels_exact.push_str("LABEL OVER=v\n");
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&labels_exact).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &[
+            "stage 0",
+            &format!("instruction {MAX_STAGE_LABELS}"),
+            "MAX_STAGE_LABELS",
+        ],
+    );
+
+    // Exact LABEL byte bound accepted, one byte over refused.
+    let label_a_len = MAX_STAGE_LABEL_BYTES / 2 - 1;
+    let label_b_len = MAX_STAGE_LABEL_BYTES - (1 + label_a_len) - 1;
+    let exact_label_bytes = format!(
+        "FROM scratch\nLABEL A={}\nLABEL B={}\n",
+        "a".repeat(label_a_len),
+        "b".repeat(label_b_len),
+    );
+    BuildPlan::compile(
+        &Dockerfile::parse(&exact_label_bytes).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+    let over_label_bytes = format!(
+        "FROM scratch\nLABEL A={}\nLABEL B={}\n",
+        "a".repeat(label_a_len),
+        "b".repeat(label_b_len + 1),
+    );
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&over_label_bytes).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "instruction 1", "MAX_STAGE_LABEL_BYTES"]);
+
+    // 2. WORKDIR relative accumulation: exact MAX_STAGE_WORKDIR_BYTES accepted, one over refused.
+    let exact_wd = format!(
+        "FROM scratch\nWORKDIR /{}\n",
+        "a".repeat(MAX_STAGE_WORKDIR_BYTES - 1)
+    );
+    BuildPlan::compile(
+        &Dockerfile::parse(&exact_wd).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap();
+
+    let mut wd_bomb = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..7 {
+        wd_bomb.push_str("ENV A=$A$A\n"); // 2048 bytes
+    }
+    wd_bomb.push_str("WORKDIR /$A\nWORKDIR $A\n"); // 1 + 2048 + 1 + 2048 = 4098 > 4095
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&wd_bomb).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &["stage 0", "instruction 9", "MAX_STAGE_WORKDIR_BYTES"],
+    );
+
+    // 3. Repeated non-state variable expansion (e.g., `EXPOSE $A $A ...`) bounded by
+    //    MAX_STAGE_EXPANDED_BYTES without allocating hundreds of megabytes.
+    let mut expose_bomb = String::from("FROM scratch\nENV A=0123456789abcdef\n");
+    for _ in 0..15 {
+        expose_bomb.push_str("ENV A=$A$A\n"); // 512 KiB
+    }
+    let repeats = (MAX_STAGE_EXPANDED_BYTES / (512 * 1024)) + 4;
+    expose_bomb.push_str("EXPOSE");
+    for _ in 0..repeats {
+        expose_bomb.push_str(" $A");
+    }
+    expose_bomb.push('\n');
+    assert!(expose_bomb.len() < 1024);
+    let err = BuildPlan::compile(
+        &Dockerfile::parse(&expose_bomb).unwrap(),
+        &BuildOptions::default(),
+    )
+    .unwrap_err();
+    assert_build_plan_err(
+        err,
+        &["stage 0", "instruction 16", "MAX_STAGE_EXPANDED_BYTES"],
+    );
+}
+
+#[test]
+fn normal_corpus_dockerfile_still_compiles() {
+    let df = Dockerfile::parse(
+        r#"# syntax=docker/dockerfile:1.7
+ARG RUST_VERSION=1.82
+ARG TARGET_PLATFORM=linux/amd64
+
+FROM --platform=$TARGET_PLATFORM rust:${RUST_VERSION}-alpine AS builder
+ARG RUST_VERSION
+ARG PROFILE=release
+LABEL org.opencontainers.image.title="demo-service" \
+      org.opencontainers.image.version="1.0.0"
+ENV CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SHELL ["/bin/sh", "-c"]
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src/ src/
+RUN cargo build --${PROFILE} && cp target/${PROFILE}/app /out/app
+
+FROM scratch AS runtime
+COPY --from=builder --chown=65532:65532 --chmod=0555 --link /out/app /app
+USER 65532:65532
+EXPOSE 8080/tcp
+ENTRYPOINT ["/app"]
+CMD ["--serve"]
+"#,
+    )
+    .expect("parse corpus Dockerfile");
+
+    let plan =
+        BuildPlan::compile(&df, &BuildOptions::default()).expect("compile corpus Dockerfile");
+    assert_eq!(plan.stages.len(), 2);
+    assert_eq!(plan.target_stage().name.as_deref(), Some("runtime"));
+    assert_eq!(plan.target_stage().steps.len(), 5);
 }

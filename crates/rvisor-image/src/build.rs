@@ -2,6 +2,7 @@
 //! [`StepCacheKey`] hashing, and GC-safe [`BuildIndex`] (`RVBI` inside
 //! [`IndexKind::BuildIndex`]).
 
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File};
@@ -17,7 +18,7 @@ use crate::dockerfile::{
     expand_word, match_glob_path, resolve_stage_base,
 };
 use crate::error::ImageError;
-use crate::format::{ImageConfig, ImageInodeId, InodeKind, ROOT_INODE_ID};
+use crate::format::{ImageConfig, ImageInodeId, InodeKind, MAX_PATH_LEN, ROOT_INODE_ID};
 use crate::ingest::{IngestOptions, IngestStats, ingest_dir_filtered};
 use crate::reader::ImageReader;
 use crate::registry::TargetPlatform;
@@ -42,6 +43,36 @@ pub const BUILD_STEP_ENTRY_LEN: usize = 36;
 
 /// Maximum permitted `.dockerignore` file size (4 MiB).
 const MAX_DOCKERIGNORE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum total bytes (keys plus values) in a stage's effective `ENV` map, including
+/// environment variables inherited from an earlier stage or base image (1 MiB).
+pub const MAX_STAGE_ENV_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of `ENV` variables in a stage's effective environment, including
+/// environment variables inherited from an earlier stage or base image.
+pub const MAX_STAGE_ENV_VARS: usize = 1024;
+
+/// Maximum total bytes (keys plus values) in a stage's in-scope `ARG` bindings, and in
+/// global `ARG` bindings declared before the first `FROM` (1 MiB).
+pub const MAX_STAGE_ARG_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of in-scope `ARG` bindings per stage, and global `ARG` bindings before
+/// the first `FROM`.
+pub const MAX_STAGE_ARGS: usize = 1024;
+
+/// Maximum total bytes (keys plus values) across accumulated `LABEL` entries in a stage,
+/// including labels inherited from an earlier stage (1 MiB).
+pub const MAX_STAGE_LABEL_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of accumulated `LABEL` entries in a stage, including labels inherited
+/// from an earlier stage.
+pub const MAX_STAGE_LABELS: usize = 1024;
+
+/// Maximum byte length of a stage's accumulated `WORKDIR` path (matching Linux `PATH_MAX - 1`).
+pub const MAX_STAGE_WORKDIR_BYTES: usize = MAX_PATH_LEN;
+
+/// Maximum total variable-expanded bytes retained across all instructions in a single stage (8 MiB).
+pub const MAX_STAGE_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 
 const NO_CONTEXT_REF: u32 = u32::MAX;
 
@@ -292,12 +323,29 @@ impl BuildPlan {
 
         // Compute resolved global ARG values (predefined platform args + global ARGs + overrides).
         let mut global_vars = builtin_platform_args.clone();
-        for decl in &dockerfile.global_args {
-            if let Some(override_val) = opts.build_args.get(&decl.name) {
-                global_vars.insert(decl.name.clone(), override_val.clone());
-            } else if let Some(raw_def) = &decl.raw_default {
-                let val = expand_word(raw_def, &global_vars, escape)?;
-                global_vars.insert(decl.name.clone(), val);
+        let mut declared_global_args: BTreeMap<String, String> = BTreeMap::new();
+        let mut declared_global_bytes = 0usize;
+        for (arg_idx, decl) in dockerfile.global_args.iter().enumerate() {
+            let val: Option<Cow<'_, str>> =
+                if let Some(override_val) = opts.build_args.get(&decl.name) {
+                    Some(Cow::Borrowed(override_val.as_str()))
+                } else if let Some(raw_def) = &decl.raw_default {
+                    Some(Cow::Owned(expand_word(raw_def, &global_vars, escape)?))
+                } else {
+                    None
+                };
+            if let Some(v) = val {
+                declared_global_bytes = check_kv_limits(
+                    &declared_global_args,
+                    declared_global_bytes,
+                    &decl.name,
+                    &v,
+                    &STAGE_ARG_LIMITS,
+                    (None, arg_idx),
+                )?;
+                let owned = v.into_owned();
+                declared_global_args.insert(decl.name.clone(), owned.clone());
+                global_vars.insert(decl.name.clone(), owned);
             }
         }
 
@@ -307,6 +355,9 @@ impl BuildPlan {
             user: String,
             shell: Vec<String>,
             env: BTreeMap<String, String>,
+            env_bytes: usize,
+            label_count: usize,
+            label_bytes: usize,
         }
 
         // Pre-validate stage indices and pre-index all stage names so invalid, self-referential,
@@ -352,13 +403,17 @@ impl BuildPlan {
                 None => opts.target_platform.clone(),
             };
 
-            // Inherit final WORKDIR, USER, SHELL, and ENV when `FROM <prior_stage>` (while
-            // resetting stage-local ARGs, matching Docker/BuildKit semantics).
+            // Inherit final WORKDIR, USER, SHELL, ENV, and LABEL counters when
+            // `FROM <prior_stage>` (while resetting stage-local ARGs, matching Docker/BuildKit
+            // semantics).
             let StageState {
                 mut workdir,
                 mut user,
                 mut shell,
                 mut env,
+                mut env_bytes,
+                mut label_count,
+                mut label_bytes,
             } = match base {
                 StageBase::Stage(parent_idx) => {
                     if parent_idx >= idx {
@@ -373,9 +428,14 @@ impl BuildPlan {
                     user: String::new(),
                     shell: vec!["/bin/sh".to_owned(), "-c".to_owned()],
                     env: BTreeMap::new(),
+                    env_bytes: 0,
+                    label_count: 0,
+                    label_bytes: 0,
                 },
             };
             let mut stage_args: BTreeMap<String, String> = BTreeMap::new();
+            let mut stage_args_bytes = 0usize;
+            let mut stage_expanded_bytes = 0usize;
             let mut cmd_set = false;
             let mut steps: Vec<BuildStep> = Vec::with_capacity(stage.instructions.len());
 
@@ -391,21 +451,43 @@ impl BuildPlan {
                     InstructionKind::Arg(decls) => {
                         let mut resolved_decls = Vec::with_capacity(decls.len());
                         for decl in decls {
-                            let val = if let Some(ov) = opts.build_args.get(&decl.name) {
-                                Some(ov.clone())
-                            } else if let Some(raw_def) = &decl.raw_default {
-                                Some(expand_word(raw_def, &effective, escape)?)
-                            } else if let Some(existing) = stage_args.get(&decl.name) {
-                                Some(existing.clone())
-                            } else if let Some(gv) = global_vars.get(&decl.name) {
-                                Some(gv.clone())
-                            } else {
-                                builtin_platform_args.get(&decl.name).cloned()
+                            let val: Option<Cow<'_, str>> =
+                                if let Some(ov) = opts.build_args.get(&decl.name) {
+                                    Some(Cow::Borrowed(ov.as_str()))
+                                } else if let Some(raw_def) = &decl.raw_default {
+                                    Some(Cow::Owned(expand_word(raw_def, &effective, escape)?))
+                                } else if let Some(existing) = stage_args.get(&decl.name) {
+                                    Some(Cow::Owned(existing.clone()))
+                                } else if let Some(gv) = global_vars.get(&decl.name) {
+                                    Some(Cow::Borrowed(gv.as_str()))
+                                } else {
+                                    builtin_platform_args
+                                        .get(&decl.name)
+                                        .map(|s| Cow::Borrowed(s.as_str()))
+                                };
+                            let owned_val = match val {
+                                Some(v) => {
+                                    stage_args_bytes = check_kv_limits(
+                                        &stage_args,
+                                        stage_args_bytes,
+                                        &decl.name,
+                                        &v,
+                                        &STAGE_ARG_LIMITS,
+                                        (Some(idx), step_idx),
+                                    )?;
+                                    charge_expanded_bytes(
+                                        &mut stage_expanded_bytes,
+                                        decl.name.len().saturating_add(v.len()),
+                                        idx,
+                                        step_idx,
+                                    )?;
+                                    let owned = v.into_owned();
+                                    stage_args.insert(decl.name.clone(), owned.clone());
+                                    Some(owned)
+                                }
+                                None => None,
                             };
-                            if let Some(ref v) = val {
-                                stage_args.insert(decl.name.clone(), v.clone());
-                            }
-                            resolved_decls.push((decl.name.clone(), val));
+                            resolved_decls.push((decl.name.clone(), owned_val));
                         }
                         BuildStepKind::Arg(resolved_decls)
                     }
@@ -413,21 +495,46 @@ impl BuildPlan {
                         let mut resolved = Vec::with_capacity(kvs.len());
                         for kv in kvs {
                             let expanded = expand_kv_value(kv, &effective, escape)?;
+                            env_bytes = check_kv_limits(
+                                &env,
+                                env_bytes,
+                                &kv.key,
+                                &expanded,
+                                &STAGE_ENV_LIMITS,
+                                (Some(idx), step_idx),
+                            )?;
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                kv.key.len().saturating_add(expanded.len()),
+                                idx,
+                                step_idx,
+                            )?;
+                            env.insert(kv.key.clone(), expanded.clone());
                             resolved.push((kv.key.clone(), expanded));
-                        }
-                        for (k, v) in &resolved {
-                            env.insert(k.clone(), v.clone());
                         }
                         BuildStepKind::Env(resolved)
                     }
                     InstructionKind::Workdir(raw) => {
                         let expanded = expand_vars(raw, &effective, escape)?;
                         let next_wd = resolve_workdir(&workdir, &expanded);
+                        check_workdir_len(&next_wd, idx, step_idx)?;
+                        charge_expanded_bytes(
+                            &mut stage_expanded_bytes,
+                            next_wd.len(),
+                            idx,
+                            step_idx,
+                        )?;
                         workdir = next_wd.clone();
                         BuildStepKind::Workdir(next_wd)
                     }
                     InstructionKind::User(raw) => {
                         let expanded = expand_vars(raw, &effective, escape)?;
+                        charge_expanded_bytes(
+                            &mut stage_expanded_bytes,
+                            expanded.len(),
+                            idx,
+                            step_idx,
+                        )?;
                         user = expanded.clone();
                         BuildStepKind::User(expanded)
                     }
@@ -447,6 +554,12 @@ impl BuildPlan {
                             None => CopyFrom::Context,
                             Some(raw_from) => {
                                 let expanded = expand_vars(raw_from, &effective, escape)?;
+                                charge_expanded_bytes(
+                                    &mut stage_expanded_bytes,
+                                    expanded.len(),
+                                    idx,
+                                    step_idx,
+                                )?;
                                 resolve_copy_from(&expanded, idx, &all_stage_names)?
                             }
                         };
@@ -455,17 +568,53 @@ impl BuildPlan {
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        if let Some(ref s) = chown {
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                s.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                        }
                         let chmod = cp
                             .chmod
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        if let Some(ref s) = chmod {
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                s.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                        }
                         let mut exclude = Vec::with_capacity(cp.exclude.len());
                         for pat in &cp.exclude {
-                            exclude.push(expand_vars(pat, &effective, escape)?);
+                            let expanded = expand_vars(pat, &effective, escape)?;
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                expanded.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                            exclude.push(expanded);
                         }
-                        let sources = expand_copy_sources(&cp.sources, &effective, escape)?;
+                        let sources = expand_copy_sources(
+                            &cp.sources,
+                            &effective,
+                            escape,
+                            &mut stage_expanded_bytes,
+                            idx,
+                            step_idx,
+                        )?;
                         let dest = expand_vars(&cp.dest, &effective, escape)?;
+                        charge_expanded_bytes(
+                            &mut stage_expanded_bytes,
+                            dest.len(),
+                            idx,
+                            step_idx,
+                        )?;
                         BuildStepKind::Copy {
                             from,
                             chown,
@@ -483,22 +632,66 @@ impl BuildPlan {
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        if let Some(ref s) = chown {
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                s.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                        }
                         let chmod = add
                             .chmod
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        if let Some(ref s) = chmod {
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                s.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                        }
                         let checksum = add
                             .checksum
                             .as_deref()
                             .map(|s| expand_vars(s, &effective, escape))
                             .transpose()?;
+                        if let Some(ref s) = checksum {
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                s.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                        }
                         let mut exclude = Vec::with_capacity(add.exclude.len());
                         for pat in &add.exclude {
-                            exclude.push(expand_vars(pat, &effective, escape)?);
+                            let expanded = expand_vars(pat, &effective, escape)?;
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                expanded.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                            exclude.push(expanded);
                         }
-                        let sources = expand_copy_sources(&add.sources, &effective, escape)?;
+                        let sources = expand_copy_sources(
+                            &add.sources,
+                            &effective,
+                            escape,
+                            &mut stage_expanded_bytes,
+                            idx,
+                            step_idx,
+                        )?;
                         let dest = expand_vars(&add.dest, &effective, escape)?;
+                        charge_expanded_bytes(
+                            &mut stage_expanded_bytes,
+                            dest.len(),
+                            idx,
+                            step_idx,
+                        )?;
                         BuildStepKind::Add {
                             chown,
                             chmod,
@@ -522,7 +715,14 @@ impl BuildPlan {
                     InstructionKind::Expose(ports) => {
                         let mut expanded = Vec::with_capacity(ports.len());
                         for p in ports {
-                            expanded.push(expand_vars(p, &effective, escape)?);
+                            let val = expand_vars(p, &effective, escape)?;
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                val.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                            expanded.push(val);
                         }
                         BuildStepKind::Expose(expanded)
                     }
@@ -530,6 +730,27 @@ impl BuildPlan {
                         let mut resolved = Vec::with_capacity(kvs.len());
                         for kv in kvs {
                             let expanded = expand_kv_value(kv, &effective, escape)?;
+                            let next_count = label_count.saturating_add(1);
+                            if next_count > MAX_STAGE_LABELS {
+                                return Err(ImageError::BuildPlan(format!(
+                                    "stage {idx} instruction {step_idx} LABEL: count {next_count} exceeds MAX_STAGE_LABELS ({MAX_STAGE_LABELS})"
+                                )));
+                            }
+                            let pair_bytes = kv.key.len().saturating_add(expanded.len());
+                            let next_bytes = label_bytes.saturating_add(pair_bytes);
+                            if next_bytes > MAX_STAGE_LABEL_BYTES {
+                                return Err(ImageError::BuildPlan(format!(
+                                    "stage {idx} instruction {step_idx} LABEL: total size {next_bytes} bytes exceeds MAX_STAGE_LABEL_BYTES ({MAX_STAGE_LABEL_BYTES} bytes)"
+                                )));
+                            }
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                pair_bytes,
+                                idx,
+                                step_idx,
+                            )?;
+                            label_count = next_count;
+                            label_bytes = next_bytes;
                             resolved.push((kv.key.clone(), expanded));
                         }
                         BuildStepKind::Label(resolved)
@@ -537,12 +758,21 @@ impl BuildPlan {
                     InstructionKind::Volume(vols) => {
                         let mut expanded = Vec::with_capacity(vols.len());
                         for v in vols {
-                            expanded.push(expand_vars(v, &effective, escape)?);
+                            let val = expand_vars(v, &effective, escape)?;
+                            charge_expanded_bytes(
+                                &mut stage_expanded_bytes,
+                                val.len(),
+                                idx,
+                                step_idx,
+                            )?;
+                            expanded.push(val);
                         }
                         BuildStepKind::Volume(expanded)
                     }
                     InstructionKind::Stopsignal(sig) => {
-                        BuildStepKind::Stopsignal(expand_vars(sig, &effective, escape)?)
+                        let val = expand_vars(sig, &effective, escape)?;
+                        charge_expanded_bytes(&mut stage_expanded_bytes, val.len(), idx, step_idx)?;
+                        BuildStepKind::Stopsignal(val)
                     }
                     InstructionKind::Healthcheck(hc) => BuildStepKind::Healthcheck(hc.clone()),
                     InstructionKind::Onbuild(inner) => {
@@ -572,6 +802,9 @@ impl BuildPlan {
                 user,
                 shell,
                 env,
+                env_bytes,
+                label_count,
+                label_bytes,
             });
             all_stage_plans.push(BuildStagePlan {
                 stage_index: idx,
@@ -683,18 +916,173 @@ fn expand_kv_value(
     }
 }
 
+struct KvLimits {
+    max_entries: usize,
+    max_bytes: usize,
+    label: &'static str,
+    count_bound: &'static str,
+    bytes_bound: &'static str,
+}
+
+const STAGE_ENV_LIMITS: KvLimits = KvLimits {
+    max_entries: MAX_STAGE_ENV_VARS,
+    max_bytes: MAX_STAGE_ENV_BYTES,
+    label: "ENV",
+    count_bound: "MAX_STAGE_ENV_VARS",
+    bytes_bound: "MAX_STAGE_ENV_BYTES",
+};
+
+const STAGE_ARG_LIMITS: KvLimits = KvLimits {
+    max_entries: MAX_STAGE_ARGS,
+    max_bytes: MAX_STAGE_ARG_BYTES,
+    label: "ARG",
+    count_bound: "MAX_STAGE_ARGS",
+    bytes_bound: "MAX_STAGE_ARG_BYTES",
+};
+
+fn format_kv_location(stage_index: Option<usize>, step_index: usize, label: &str) -> String {
+    match stage_index {
+        Some(stage) => format!("stage {stage} instruction {step_index} {label}"),
+        None => format!("global {label} {step_index}"),
+    }
+}
+
+fn check_kv_limits<K, V>(
+    map: &BTreeMap<K, V>,
+    total_bytes: usize,
+    key: &str,
+    val: &str,
+    limits: &KvLimits,
+    location: (Option<usize>, usize),
+) -> Result<usize, ImageError>
+where
+    K: Ord + Borrow<str>,
+    V: AsRef<str>,
+{
+    let (next_count, next_bytes) = match map.get(key) {
+        Some(old) => (
+            map.len(),
+            (total_bytes - old.as_ref().len()).saturating_add(val.len()),
+        ),
+        None => (
+            map.len().saturating_add(1),
+            total_bytes
+                .saturating_add(key.len())
+                .saturating_add(val.len()),
+        ),
+    };
+    if next_count > limits.max_entries {
+        let loc = format_kv_location(location.0, location.1, limits.label);
+        return Err(ImageError::BuildPlan(format!(
+            "{loc}: count {next_count} exceeds {} ({})",
+            limits.count_bound, limits.max_entries
+        )));
+    }
+    if next_bytes > limits.max_bytes {
+        let loc = format_kv_location(location.0, location.1, limits.label);
+        return Err(ImageError::BuildPlan(format!(
+            "{loc}: total size {next_bytes} bytes exceeds {} ({} bytes)",
+            limits.bytes_bound, limits.max_bytes
+        )));
+    }
+    Ok(next_bytes)
+}
+
+fn charge_expanded_bytes(
+    total: &mut usize,
+    delta: usize,
+    stage_index: usize,
+    step_index: usize,
+) -> Result<(), ImageError> {
+    let next = total.saturating_add(delta);
+    if next > MAX_STAGE_EXPANDED_BYTES {
+        return Err(ImageError::BuildPlan(format!(
+            "stage {stage_index} instruction {step_index}: expanded data size {next} bytes exceeds MAX_STAGE_EXPANDED_BYTES ({MAX_STAGE_EXPANDED_BYTES} bytes)"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
+pub(crate) fn check_workdir_len(
+    wd: &str,
+    stage_index: usize,
+    step_index: usize,
+) -> Result<(), ImageError> {
+    if wd.len() > MAX_STAGE_WORKDIR_BYTES {
+        return Err(ImageError::BuildPlan(format!(
+            "stage {stage_index} instruction {step_index} WORKDIR: path length {} bytes exceeds MAX_STAGE_WORKDIR_BYTES ({MAX_STAGE_WORKDIR_BYTES} bytes)",
+            wd.len()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_stage_config_env(
+    base_env: &[String],
+    additions: &[(String, String)],
+    stage_index: usize,
+    step_index: usize,
+) -> Result<(), ImageError> {
+    let mut env: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut bytes = 0usize;
+    for item in base_env {
+        let (k, v) = item.split_once('=').unwrap_or((item.as_str(), ""));
+        bytes = check_kv_limits(
+            &env,
+            bytes,
+            k,
+            v,
+            &STAGE_ENV_LIMITS,
+            (Some(stage_index), step_index),
+        )?;
+        env.insert(k, v);
+    }
+    for (k, v) in additions {
+        bytes = check_kv_limits(
+            &env,
+            bytes,
+            k.as_str(),
+            v.as_str(),
+            &STAGE_ENV_LIMITS,
+            (Some(stage_index), step_index),
+        )?;
+        env.insert(k.as_str(), v.as_str());
+    }
+    Ok(())
+}
+
 fn expand_copy_sources(
     sources: &[CopySource],
     vars: &BTreeMap<String, String>,
     escape: char,
+    stage_expanded_bytes: &mut usize,
+    stage_index: usize,
+    step_index: usize,
 ) -> Result<Vec<CopySource>, ImageError> {
     let mut out = Vec::with_capacity(sources.len());
     for src in sources {
         match src {
-            CopySource::Path(p) => out.push(CopySource::Path(expand_vars(p, vars, escape)?)),
+            CopySource::Path(p) => {
+                let expanded = expand_vars(p, vars, escape)?;
+                charge_expanded_bytes(
+                    stage_expanded_bytes,
+                    expanded.len(),
+                    stage_index,
+                    step_index,
+                )?;
+                out.push(CopySource::Path(expanded));
+            }
             CopySource::Heredoc(h) => {
                 let content = if h.expand {
-                    expand_vars(&h.content, vars, escape)?
+                    let expanded = expand_vars(&h.content, vars, escape)?;
+                    charge_expanded_bytes(
+                        stage_expanded_bytes,
+                        expanded.len(),
+                        stage_index,
+                        step_index,
+                    )?;
+                    expanded
                 } else {
                     h.content.clone()
                 };
