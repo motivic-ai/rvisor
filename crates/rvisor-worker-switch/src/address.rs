@@ -17,6 +17,9 @@ pub const IPPROTO_ICMPV6: u8 = 58;
 /// Internal DNS suffix for sandbox IDs and tenant-scoped aliases.
 pub const INTERNAL_DNS_SUFFIX: &str = "rvisor.internal";
 
+/// Default `/48` ULA prefix for regional edge ingress addresses (`fd00:7276:0003::/48`).
+pub const DEFAULT_EDGE_INGRESS_PREFIX: [u8; 6] = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x03];
+
 /// TCP header flag bits.
 pub mod tcp_flags {
     pub const FIN: u8 = 0x01;
@@ -43,6 +46,8 @@ pub struct AddressConfig {
     pub private_prefix: [u8; 6],
     /// Separate `/48` prefix for sandbox control endpoints (exec/PTY).
     pub control_prefix: [u8; 6],
+    /// Separate `/48` prefix for regional edge ingress addresses (edge-initiated connections).
+    pub edge_ingress_prefix: [u8; 6],
     /// Switch DNS proxy IPv6 address (reachable on UDP/53 and TCP/53).
     pub dns_ipv6: Ipv6Addr,
     /// Switch DNS proxy IPv4 address (reachable on UDP/53 and TCP/53).
@@ -58,7 +63,9 @@ impl Default for AddressConfig {
             private_prefix: [0xfd, 0x00, 0x72, 0x76, 0x00, 0x00],
             // fd00:7276:0001::/48 (aligned with rvisor-kernel-net & rvisor-infra-edge control prefix)
             control_prefix: [0xfd, 0x00, 0x72, 0x76, 0x00, 0x01],
-            // fd00:7276:0002::53 (outside both private & control /48 prefixes so never collides with any JobId)
+            // fd00:7276:0003::/48 (aligned with rvisor-infra-edge DEFAULT_EDGE_INGRESS_PREFIX_48)
+            edge_ingress_prefix: DEFAULT_EDGE_INGRESS_PREFIX,
+            // fd00:7276:0002::53 (outside private, control & edge-ingress /48 prefixes so never collides with any JobId or edge)
             dns_ipv6: Ipv6Addr::new(0xfd00, 0x7276, 0x0002, 0, 0, 0, 0, 0x0053),
             // 100.64.0.53 (CGNAT range)
             dns_ipv4: Ipv4Addr::new(100, 64, 0, 53),
@@ -69,10 +76,20 @@ impl Default for AddressConfig {
 }
 
 impl AddressConfig {
-    /// Validate that private and control prefixes are distinct.
+    /// Validate that private, control, and edge-ingress prefixes are pairwise distinct
+    /// and that `dns_ipv6` does not lie inside `edge_ingress_prefix`.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.private_prefix == self.control_prefix {
             return Err("private_prefix and control_prefix must be distinct /48 prefixes");
+        }
+        if self.private_prefix == self.edge_ingress_prefix {
+            return Err("private_prefix and edge_ingress_prefix must be distinct /48 prefixes");
+        }
+        if self.control_prefix == self.edge_ingress_prefix {
+            return Err("control_prefix and edge_ingress_prefix must be distinct /48 prefixes");
+        }
+        if self.is_edge_ingress_ipv6(self.dns_ipv6) {
+            return Err("dns_ipv6 must not lie inside edge_ingress_prefix");
         }
         Ok(())
     }
@@ -105,6 +122,12 @@ impl AddressConfig {
     #[inline]
     pub fn is_control_ipv6(&self, ip: Ipv6Addr) -> bool {
         ip.octets()[..6] == self.control_prefix
+    }
+
+    /// Returns `true` if `ip` belongs to the edge-ingress `/48` prefix.
+    #[inline]
+    pub fn is_edge_ingress_ipv6(&self, ip: Ipv6Addr) -> bool {
+        ip.octets()[..6] == self.edge_ingress_prefix
     }
 
     /// Returns `true` if `ip` is one of the switch's DNS proxy listener addresses.
@@ -703,6 +726,28 @@ mod tests {
         assert_eq!(cfg.decode_sandbox_ipv6(ctrl_ip), None);
         assert!(cfg.is_control_ipv6(ctrl_ip));
         assert!(!cfg.is_control_ipv6(priv_ip));
+
+        let edge_ip = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
+        assert!(cfg.is_edge_ingress_ipv6(edge_ip));
+        assert!(!cfg.is_edge_ingress_ipv6(priv_ip));
+        assert!(!cfg.is_edge_ingress_ipv6(ctrl_ip));
+        assert!(!cfg.is_edge_ingress_ipv6(cfg.dns_ipv6));
+
+        let mut dup_priv = cfg.clone();
+        dup_priv.edge_ingress_prefix = dup_priv.private_prefix;
+        assert!(dup_priv.validate().is_err());
+
+        let mut dup_ctrl = cfg.clone();
+        dup_ctrl.edge_ingress_prefix = dup_ctrl.control_prefix;
+        assert!(dup_ctrl.validate().is_err());
+
+        let mut dns_in_edge = cfg.clone();
+        dns_in_edge.dns_ipv6 = edge_ip;
+        assert!(dns_in_edge.validate().is_err());
+
+        let mut edge_over_dns = cfg.clone();
+        edge_over_dns.edge_ingress_prefix = [0xfd, 0x00, 0x72, 0x76, 0x00, 0x02];
+        assert!(edge_over_dns.validate().is_err());
     }
 
     #[test]

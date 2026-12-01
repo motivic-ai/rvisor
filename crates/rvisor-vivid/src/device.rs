@@ -1,0 +1,67 @@
+//! Traits implemented by virtio devices and transport interrupt sinks.
+
+use crate::error::Error;
+use crate::mem::GuestMemory;
+use crate::queue::Queue;
+
+/// Sink used by a [`VirtioDevice`] to assert guest interrupts through its transport.
+pub trait Interrupt {
+    /// Signals that one or more buffers have been placed in a used ring (`VIRTIO_MMIO_INT_VRING`).
+    fn signal_used_queue(&self);
+    /// Signals that the device configuration space or status changed (`VIRTIO_MMIO_INT_CONFIG`).
+    fn signal_config_change(&self);
+}
+
+/// Device-specific behaviour plugged into a [`crate::MmioTransport`].
+pub trait VirtioDevice {
+    /// Virtio device type identifier reported in `DeviceID` (e.g. 2 for block, 3 for console).
+    fn device_type(&self) -> u32;
+
+    /// Device-specific feature bits offered by this device.
+    ///
+    /// The transport automatically adds `VIRTIO_F_VERSION_1` and masks out unimplemented
+    /// transport feature bits.
+    fn features(&self) -> u64;
+
+    /// Maximum queue size for each virtqueue exposed by this device.
+    fn queue_max_sizes(&self) -> &[u16];
+
+    /// Reads bytes from device-specific configuration space starting at `offset`.
+    fn read_config(&self, offset: u64, data: &mut [u8]);
+
+    /// Writes bytes to device-specific configuration space starting at `offset`.
+    fn write_config(&mut self, offset: u64, data: &[u8]);
+
+    /// Configuration atomicity counter reported in `ConfigGeneration` (`0x0fc`).
+    fn config_generation(&self) -> u32 {
+        0
+    }
+
+    /// Called when the driver sets `DRIVER_OK` with the negotiated `features`.
+    ///
+    /// At least one queue is validated and ready if [`Self::queue_max_sizes`] is non-empty.
+    fn activate(&mut self, features: u64) -> Result<(), Error>;
+
+    /// Called when the driver writes `QueueNotify` for `queue` while the device is active.
+    fn queue_notify(
+        &mut self,
+        queue: usize,
+        queues: &mut [Queue],
+        mem: &GuestMemory,
+        irq: &dyn Interrupt,
+    ) -> Result<(), Error>;
+
+    /// Called when host-side activity may allow an active device to make progress without a
+    /// guest queue notification.
+    fn host_event(
+        &mut self,
+        _queues: &mut [Queue],
+        _mem: &GuestMemory,
+        _irq: &dyn Interrupt,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Resets device-internal state after the driver writes `0` to `Status`.
+    fn reset(&mut self);
+}

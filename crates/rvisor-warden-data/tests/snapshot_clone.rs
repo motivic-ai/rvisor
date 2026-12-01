@@ -296,7 +296,7 @@ impl Drop for VfsEnv {
 fn encode_frame_u16(opcode: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let hdr = RawFrameHeader {
         magic: *b"RVDT",
-        version: 1,
+        version: 2,
         flags: 0,
         opcode,
         status: 0,

@@ -71,7 +71,8 @@ pub use hooks::{
 pub use image_build::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner,
     ImageBuildOutcome, ImageBuildStats, MAX_IMAGE_BUILD_SPEC_BYTES, StepNetwork, StepSandbox,
-    StepSandboxError, StepSandboxExit, StepSandboxRequest, exit_record_for_build,
+    StepSandboxError, StepSandboxExit, StepSandboxRequest, WardenStepSandbox,
+    exit_record_for_build,
 };
 pub use imds::{
     DEFAULT_IMDS_POLL_INTERVAL_MS, ImdsClient, ImdsConfig, ImdsEndpoint, ImdsError,

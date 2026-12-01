@@ -106,6 +106,7 @@ impl Personality {
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
+                   --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
@@ -548,6 +549,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
     let mut net = false;
+    let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
 
     let mut i = 0;
@@ -608,6 +610,13 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                             "invalid --net-egress-block value `{raw}` (want <ipv4>:<port>:<count>)"
                         )
                     })?);
+            }
+            "--net-tunnel-bind" => {
+                let raw = next_val("--net-tunnel-bind")?;
+                net_config.tunnel_bind = raw.parse().map_err(|e| {
+                    format!("invalid --net-tunnel-bind value `{raw}` (want <ip:port>): {e}")
+                })?;
+                net_tunnel_bind_set = true;
             }
             "--egress-uplink" => {
                 let raw = next_val("--egress-uplink")?;
@@ -752,8 +761,11 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let blob_dir = blob_dir.ok_or_else(|| "missing required option --blob-dir <dir>".to_owned())?;
     let journal_dir =
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
-    if !net && net_config != NetConfig::default() {
-        return Err("--net-tenant, --net-egress-block, and --egress-uplink* need --net".into());
+    if !net && (net_tunnel_bind_set || net_config != NetConfig::default()) {
+        return Err(
+            "--net-tenant, --net-egress-block, --net-tunnel-bind, and --egress-uplink* need --net"
+                .into(),
+        );
     }
     if net_config.egress_uplink != EgressUplinkMode::Host
         && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
@@ -1056,6 +1068,43 @@ mod tests {
                 parse(&["--net", "--net-egress-block", bad]).is_err(),
                 "{bad}"
             );
+        }
+
+        // `--net-tunnel-bind` parses IPv4 and bracketed IPv6 in both space and `=` forms.
+        assert_eq!(
+            parse(&["--net", "--net-tunnel-bind", "0.0.0.0:45000"]),
+            Ok(Some(NetConfig {
+                tunnel_bind: "0.0.0.0:45000".parse().unwrap(),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-tunnel-bind=[::1]:45001"]),
+            Ok(Some(NetConfig {
+                tunnel_bind: "[::1]:45001".parse().unwrap(),
+                ..NetConfig::default()
+            }))
+        );
+
+        // `--net-tunnel-bind` requires `--net`, even when given the default address.
+        for addr in ["0.0.0.0:45000", "127.0.0.1:0"] {
+            let err = parse(&["--net-tunnel-bind", addr]).unwrap_err();
+            assert!(err.contains("--net"), "{err}");
+        }
+
+        // Malformed or missing `--net-tunnel-bind` values fail with a clear error.
+        let err = parse(&["--net", "--net-tunnel-bind"]).unwrap_err();
+        assert!(err.contains("--net-tunnel-bind"), "{err}");
+        for bad in [
+            "",
+            "not-an-addr",
+            "127.0.0.1",
+            "::1:45001",
+            "127.0.0.1:99999",
+            "localhost:45000",
+        ] {
+            let err = parse(&["--net", "--net-tunnel-bind", bad]).unwrap_err();
+            assert!(err.contains("--net-tunnel-bind"), "{bad}: {err}");
         }
     }
 

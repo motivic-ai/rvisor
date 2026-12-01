@@ -25,7 +25,7 @@ Tiers:
   - `m2`:       `sb.exec(...)` and `sb.exec(..., snapshot=True)` (clean SKIP on HTTP 501 unless `--strict`).
   - `m3`:       `sb.snapshot(...)`, `rvisor.Sandbox(image=snap)`, `sb.fork()`, and `rvisor.Sandbox.resume(...)`
                 (clean SKIP on HTTP 501 unless `--strict`).
-  - `data`:     Binary `RVDT` v1 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
+  - `data`:     Binary `RVDT` v2 data primitives (`Ring`, `Queue`, `Dict`, `Counter`, `Lock`, `RLock`,
                 `RWLock`, `Future`, ephemeral vs named lifetimes) via `from rvisor import rvisor`
                 (clean SKIP if neither `RVISOR_DATA_URL` nor a working `rvisor-infra-data` binary is available).
   - `compute`:  Issue #210 / #212 compute primitives (`Function` remote/spawn/map/bytes, `Workflow` +
@@ -1954,7 +1954,10 @@ def run_data_tier(*, strict: bool) -> list[CaseResult]:
     return results
 
 
-def run_compute_tier(*, strict: bool) -> list[CaseResult]:
+_FUNCTION_CLEANUP_TIMEOUT_SECS = 10.0
+
+
+def run_compute_tier(*, strict: bool, spec_digest: str | None = None) -> list[CaseResult]:
     results: list[CaseResult] = []
     tag = secrets.token_hex(4)
 
@@ -2074,6 +2077,230 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
                             client.delete_function(fn_name)
                         except rvisor.RvisorError:
                             pass
+
+        def case_function_revisions_scale_status_and_conflict() -> str:
+            effective_spec = spec_digest or os.environ.get("RVISOR_SPEC_DIGEST")
+            if not effective_spec:
+                raise rvisor.UnsupportedOperationError(
+                    501,
+                    "no seeded cold-boot spec_digest available for function replica scaling",
+                )
+            fn_name = f"e2e-fn-rev-{tag}"
+            queue_id = 2000 + (int(tag, 16) % 100_000)
+            alt_queue_id = queue_id + 1
+            tid = 60000 + secrets.randbelow(30000)
+            with rvisor.Client() as admin_client:
+                try:
+                    tenant = admin_client.create_tenant(
+                        tid,
+                        name=f"e2e-fn-rev-{tag}",
+                        issue_key=True,
+                    )
+                except (rvisor.NotFoundError, rvisor.UnsupportedOperationError) as exc:
+                    raise rvisor.UnsupportedOperationError(
+                        501,
+                        f"control plane does not implement /v1/tenants for function revision test: {exc}",
+                    ) from exc
+                if not tenant.api_key:
+                    raise AssertionError(f"create_tenant({tid}, issue_key=True) returned no api_key")
+
+                with rvisor.connect(api_url, api_key=tenant.api_key) as tenant_client:
+                    created_ok = False
+                    deleted_ok = False
+                    created_tid = tenant.tenant_id
+                    body_exc: BaseException | None = None
+                    try:
+                        try:
+                            created = tenant_client.create_function(
+                                fn_name,
+                                queue_id,
+                                spec_digest=effective_spec,
+                                tier=rvisor.JobTier.SPOT,
+                                cpu_millis=500,
+                                memory_mib=256,
+                                target_concurrency=2,
+                                max_concurrency=4,
+                                min_replicas=0,
+                                max_replicas=4,
+                            )
+                        except rvisor.NotFoundError as exc:
+                            raise rvisor.UnsupportedOperationError(
+                                501,
+                                f"control plane does not implement /v1/functions (HTTP 404: {exc.message})",
+                            ) from exc
+                        created_ok = True
+                        created_tid = created.tenant_id
+                        if (
+                            created.tenant_id != tid
+                            or created.revision != 1
+                            or created.max_concurrency != 4
+                            or created.next_revision != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected created function revision fields: {created}"
+                            )
+
+                        now_ms = int(time.time() * 1000)
+                        up_sample = rvisor.FunctionQueueSample(
+                            queued=2,
+                            in_flight=0,
+                            oldest_queued_age_ms=50,
+                            sampled_at_unix_ms=now_ms,
+                        )
+                        try:
+                            scaled_up = admin_client.scale_internal_function(
+                                created.tenant_id,
+                                fn_name,
+                                created.revision,
+                                1,
+                                up_sample,
+                            )
+                        except rvisor.ApiError as exc:
+                            if exc.status in (403, 404, 503):
+                                raise rvisor.UnsupportedOperationError(
+                                    501,
+                                    f"/v1/internal/functions/scale unavailable (HTTP {exc.status}: {exc.message})",
+                                ) from exc
+                            raise
+                        if scaled_up.revision != 1 or scaled_up.desired != 1:
+                            raise AssertionError(f"unexpected scale-up response: {scaled_up}")
+
+                        deadline = time.monotonic() + 30.0
+                        ready_rev = None
+                        last_status = None
+                        while time.monotonic() < deadline:
+                            last_status = tenant_client.get_function_status(fn_name)
+                            rev_matches = [r for r in last_status.revisions if r.revision == 1]
+                            if rev_matches and rev_matches[0].ready == 1:
+                                ready_rev = rev_matches[0]
+                                break
+                            time.sleep(0.1)
+                        if ready_rev is None:
+                            raise AssertionError(
+                                f"function {fn_name} rev 1 did not reach ready=1 within 30s; last={last_status}"
+                            )
+                        if (
+                            not ready_rev.current
+                            or ready_rev.sample is None
+                            or ready_rev.sample.queued != 2
+                        ):
+                            raise AssertionError(
+                                f"unexpected revision status after scale-up: {ready_rev}"
+                            )
+
+                        # Patch with wrong expected_revision must raise RevisionConflictError carrying next_revision=2.
+                        try:
+                            tenant_client.update_function(
+                                fn_name,
+                                spec_digest=effective_spec,
+                                queue_object_id=alt_queue_id,
+                                expected_revision=99,
+                            )
+                        except rvisor.RevisionConflictError as exc:
+                            if exc.status != 409 or exc.next_revision != 2:
+                                raise AssertionError(
+                                    f"unexpected RevisionConflictError: status={exc.status}, next={exc.next_revision}"
+                                ) from exc
+                        else:
+                            raise AssertionError(
+                                "expected RevisionConflictError for wrong expected_revision=99"
+                            )
+
+                        down_sample = rvisor.FunctionQueueSample(
+                            queued=0,
+                            in_flight=0,
+                            oldest_queued_age_ms=0,
+                            sampled_at_unix_ms=int(time.time() * 1000),
+                        )
+                        scaled_down = admin_client.scale_internal_function(
+                            created.tenant_id,
+                            fn_name,
+                            created.revision,
+                            0,
+                            down_sample,
+                        )
+                        if scaled_down.desired != 0:
+                            raise AssertionError(f"unexpected scale-down response: {scaled_down}")
+
+                        deadline = time.monotonic() + 30.0
+                        zero_rev = None
+                        while time.monotonic() < deadline:
+                            last_status = tenant_client.get_function_status(fn_name)
+                            rev_matches = [r for r in last_status.revisions if r.revision == 1]
+                            if (
+                                rev_matches
+                                and rev_matches[0].desired == 0
+                                and rev_matches[0].starting == 0
+                                and rev_matches[0].ready == 0
+                                and rev_matches[0].stopping == 0
+                            ):
+                                zero_rev = rev_matches[0]
+                                break
+                            time.sleep(0.1)
+                        if zero_rev is None:
+                            raise AssertionError(
+                                f"function {fn_name} rev 1 did not drain to 0 within 30s; last={last_status}"
+                            )
+
+                        deleted = tenant_client.delete_function(fn_name)
+                        deleted_ok = True
+                        if not deleted.deleted or deleted.name != fn_name:
+                            raise AssertionError(f"unexpected delete_function response: {deleted}")
+
+                        try:
+                            tenant_client.get_function(fn_name)
+                        except rvisor.NotFoundError:
+                            pass
+                        else:
+                            raise AssertionError(f"deleted function {fn_name} still resolved on GET")
+
+                        return (
+                            f"tenant={tid}, name={fn_name}, scale=0->1(ready)->0, conflict_next=2, delete+404=ok"
+                        )
+                    except BaseException as exc:
+                        body_exc = exc
+                        raise
+                    finally:
+                        if created_ok and not deleted_ok:
+                            try:
+                                admin_client.scale_internal_function(
+                                    created_tid,
+                                    fn_name,
+                                    1,
+                                    0,
+                                    rvisor.FunctionQueueSample(
+                                        queued=0,
+                                        in_flight=0,
+                                        oldest_queued_age_ms=0,
+                                        sampled_at_unix_ms=int(time.time() * 1000),
+                                    ),
+                                )
+                            except rvisor.RvisorError:
+                                pass
+                            cleanup_deadline = time.monotonic() + _FUNCTION_CLEANUP_TIMEOUT_SECS
+                            last_del_err: Exception | None = None
+                            while True:
+                                try:
+                                    tenant_client.delete_function(fn_name)
+                                    deleted_ok = True
+                                    break
+                                except rvisor.NotFoundError:
+                                    deleted_ok = True
+                                    break
+                                except rvisor.RvisorError as exc:
+                                    last_del_err = exc
+                                    remaining = cleanup_deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    time.sleep(min(0.25, remaining))
+                            if not deleted_ok:
+                                detail = (
+                                    f"cleanup leaked function pool {fn_name} after "
+                                    f"{_FUNCTION_CLEANUP_TIMEOUT_SECS:g}s: {last_del_err}"
+                                )
+                                if body_exc is not None:
+                                    detail = f"{body_exc}; {detail}"
+                                raise AssertionError(detail) from body_exc
 
         def case_cron_triggers_control_plane_crud() -> str:
             cron_name = f"e2e-cron-{tag}"
@@ -2465,6 +2692,7 @@ def run_compute_tier(*, strict: bool) -> list[CaseResult]:
             ("bare_runtime_admin_only_enforcement", case_bare_runtime_admin_only_enforcement),
             ("snapshot_delete_endpoint_not_found_and_validation", case_snapshot_delete_endpoint_not_found_and_validation),
             ("functions_control_plane_crud", case_functions_control_plane_crud),
+            ("function_revisions_scale_status_and_conflict", case_function_revisions_scale_status_and_conflict),
             ("cron_triggers_control_plane_crud", case_cron_triggers_control_plane_crud),
         ]:
             results.append(_run_case("compute", name, fn, strict=strict))
@@ -3761,7 +3989,7 @@ def main(argv: list[str] | None = None) -> int:
         if "data" in tiers:
             all_results.extend(run_data_tier(strict=args.strict))
         if "compute" in tiers:
-            all_results.extend(run_compute_tier(strict=args.strict))
+            all_results.extend(run_compute_tier(strict=args.strict, spec_digest=spec_digest))
         if "perf" in tiers:
             perf_res, scoreboard = run_perf_tier(
                 iterations=args.perf_iters,
