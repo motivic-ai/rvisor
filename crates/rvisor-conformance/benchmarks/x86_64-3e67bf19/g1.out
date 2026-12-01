@@ -1,0 +1,17 @@
+loadavg start: 8.05 6.83 4.26
+[run 9/9] clock_gettime_test -> passed (pass=9 fail=0 skip=1 crash=0 not_run=0 21023ms)
+[run 9/9] clock_gettime_test -> passed (pass=9 fail=0 skip=1 crash=0 not_run=0 21164ms)
+[run 6/9] write_test -> failed (pass=35 fail=1 skip=0 crash=0 not_run=0 66ms)
+[run 7/9] mmap_test -> failed (pass=118 fail=1 skip=0 crash=0 not_run=0 209ms)
+[run 9/9] clock_gettime_test -> passed (pass=9 fail=0 skip=1 crash=0 not_run=0 21060ms)
+
+Conformance 3-Column Pass Rate (native | runsc | rvisor) [binary_version=v1]:
+  native  binaries=9/9 (100.0%) | subtests=200/201 (99.5%), not_run=0 | wall=21.02s [platform=host]
+  runsc   binaries=9/9 (100.0%) | subtests=200/201 (99.5%), not_run=0 | wall=21.16s [platform=systrap, runsc version release-20261123.2]
+  rvisor  binaries=7/9 (77.8%) | subtests=198/201 (98.5%), not_run=0 | wall=21.06s [platform=systrap, warden-mode=direct, rvisor-warden v1]
+  runsc   passes 200/200 (100.0%) of the subtests that pass natively
+  rvisor  passes 198/200 (99.0%) of the subtests that pass natively
+
+  Wrote 3-column JSON comparison to <out>/g1.json
+exit=0
+loadavg end: 6.64 6.71 4.40

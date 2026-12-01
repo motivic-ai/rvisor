@@ -126,6 +126,12 @@ pub const VERSION_NODES: &[VersionNode] = &[
         profile: AbiProfile::R615,
     },
     VersionNode {
+        version: DriverVersion::new(615, 71, 9),
+        parent: Some(DriverVersion::new(615, 78, 8)),
+        status: DriverSupportStatus::Supported,
+        profile: AbiProfile::R615,
+    },
+    VersionNode {
         version: DriverVersion::new(620, 51, 0),
         parent: Some(DriverVersion::new(615, 78, 8)),
         status: DriverSupportStatus::Unqualified,
@@ -146,6 +152,7 @@ pub const SUPPORTED_VERSIONS: &[DriverVersion] = &[
     DriverVersion::new(580, 196, 11),
     DriverVersion::new(595, 112, 13),
     DriverVersion::new(615, 78, 8),
+    DriverVersion::new(615, 71, 9),
     DriverVersion::new(620, 70, 10),
 ];
 

@@ -37,13 +37,15 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError};
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DomainPattern, DomainRule, EgressBlock,
-    EgressPolicy, InMemoryAliasDirectory, InMemoryLocationDirectory, LocationEntry, ManualClock,
-    MockUpstreamResolver, NicFrame, NicPort, RateLimits, RuleAction, SandboxRegistration,
+    EgressPolicy, EgressSink, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
+    LocationEntry, ManualClock, MockUpstreamResolver, NicFrame, NicPort, PortRange, RateLimits,
+    RuleAction, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, SandboxRegistration,
     SharedMemNicPort, ShmNicError, StandbySwitch, Switch, SwitchConfig, SwitchShmHandoverMeta,
     SwitchUpgradeError, UdpTunnelTransport, UpgradePeerPolicy, WardenNicDriver,
     WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_dns_query,
     build_ipv4_tcp_packet, build_ipv4_udp_packet, build_ipv6_udp_packet, build_tls_client_hello,
-    decode_egress_policy, encode_egress_policy, format_sandbox_internal_name, tcp_flags,
+    decode_egress_policy, encode_egress_policy, format_sandbox_internal_name, hmac_sha256,
+    tcp_flags,
 };
 
 // ============================================================================
@@ -1216,8 +1218,8 @@ fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
 
         // Forge a bogus Phase 2 commit message with invalid HMAC tag.
         let mut forged = vec![0u8; 8 + 32];
-        forged[0..4].copy_from_slice(b"RVSU");
-        forged[4..6].copy_from_slice(&1u16.to_le_bytes());
+        forged[0..4].copy_from_slice(&SWITCH_UPGRADE_MAGIC);
+        forged[4..6].copy_from_slice(&SWITCH_UPGRADE_VERSION.to_le_bytes());
         forged[6] = 2; // MSG_PHASE2_COMMIT
         forged[7] = 0;
         rvisor_ring::send_all_fds(tx.as_fd(), &forged, &[]).unwrap();
@@ -1263,23 +1265,18 @@ fn egress_policy_upgrade_codec_roundtrip() {
     let rich = EgressPolicy {
         default_action: RuleAction::Allow,
         cidr_rules: vec![
-            CidrRule::allow(rvisor_worker_switch::IpCidr::v4(
-                Ipv4Addr::new(10, 0, 0, 0),
-                8,
-            ))
-            .with_proto(CidrProto::Tcp),
-            CidrRule::deny(rvisor_worker_switch::IpCidr::v4(
-                Ipv4Addr::new(192, 168, 1, 0),
-                24,
-            ))
-            .with_proto(CidrProto::Udp),
-            CidrRule::allow(rvisor_worker_switch::IpCidr::v6(
-                "2001:db8::".parse().unwrap(),
-                32,
-            ))
-            .with_proto(CidrProto::Icmp),
-            CidrRule::deny(rvisor_worker_switch::IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0))
-                .with_proto(CidrProto::Any),
+            CidrRule::allow(IpCidr::v4(Ipv4Addr::new(10, 0, 0, 0), 8))
+                .with_proto(CidrProto::Tcp)
+                .with_ports(PortRange { lo: 443, hi: 443 }),
+            CidrRule::deny(IpCidr::v4(Ipv4Addr::new(192, 168, 1, 0), 24))
+                .with_proto(CidrProto::Udp)
+                .with_ports(PortRange {
+                    lo: 1024,
+                    hi: 65535,
+                }),
+            CidrRule::allow(IpCidr::v6("2001:db8::".parse().unwrap(), 32))
+                .with_proto(CidrProto::Icmp),
+            CidrRule::deny(IpCidr::v6(Ipv6Addr::UNSPECIFIED, 0)).with_proto(CidrProto::Any),
         ],
         domain_rules: vec![
             DomainRule {
@@ -1307,9 +1304,175 @@ fn egress_policy_upgrade_codec_roundtrip() {
     let decoded2 = decode_egress_policy(&wire2).unwrap();
     assert_eq!(decoded2, deny_all);
 
+    // Inverted port range fails closed on both encode and decode.
+    let mut bad_ports = EgressPolicy::deny_all();
+    bad_ports.cidr_rules.push(
+        CidrRule::allow(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+            .with_ports(PortRange { lo: 444, hi: 443 }),
+    );
+    assert!(encode_egress_policy(&bad_ports).is_err());
+
+    let mut single_rule = EgressPolicy::deny_all();
+    single_rule.cidr_rules.push(
+        CidrRule::allow(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+            .with_ports(PortRange { lo: 80, hi: 443 }),
+    );
+    let mut bad_wire = encode_egress_policy(&single_rule).unwrap();
+    // Rule layout: default(1) + flags(1) + count(4) + family(1) + ip(4) + prefix(1) + proto(1) + action(1) = 14
+    bad_wire[14..16].copy_from_slice(&444u16.to_le_bytes());
+    bad_wire[16..18].copy_from_slice(&443u16.to_le_bytes());
+    assert!(matches!(
+        decode_egress_policy(&bad_wire),
+        Err(SwitchUpgradeError::InvalidWire(_))
+    ));
+
     // Truncated or trailing-garbage payloads must fail closed.
     assert!(decode_egress_policy(&wire[..wire.len() - 1]).is_err());
     let mut with_trailing = wire.clone();
     with_trailing.push(0);
     assert!(decode_egress_policy(&with_trailing).is_err());
+}
+
+#[test]
+fn upgrade_reader_rejects_v1_envelope() {
+    let key = [0x66; 32];
+    let clock = Arc::new(ManualClock::new(2_000));
+
+    let mut wire = Vec::with_capacity(8 + 32);
+    wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.push(1); // MSG_PHASE1_PREPARE
+    wire.push(0);
+    let tag = hmac_sha256(&key, &wire);
+    wire.extend_from_slice(&tag);
+
+    let (tx, rx) = UnixStream::pair().unwrap();
+    rvisor_ring::send_all_fds(tx.as_fd(), &wire, &[]).unwrap();
+
+    let err = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        clock,
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .err()
+    .expect("v1 envelope must be rejected");
+    assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(1)));
+}
+
+#[test]
+fn upgrade_handover_roundtrips_policy_with_ports() {
+    let key = [0x77; 32];
+    let clock = Arc::new(ManualClock::new(3_000));
+    let public_ip = Ipv4Addr::new(198, 51, 100, 20);
+    let dst_ip = Ipv4Addr::new(203, 0, 113, 7);
+
+    let mut policy = EgressPolicy::deny_all();
+    policy.cidr_rules.push(
+        CidrRule::allow(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+            .with_proto(CidrProto::Tcp)
+            .with_ports(PortRange { lo: 443, hi: 443 }),
+    );
+
+    let old_switch = Arc::new(
+        Switch::new(
+            make_switch_config(1, key),
+            make_udp_transport(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            clock.clone(),
+            Some(Arc::new(CaptureEgressSink::new())),
+        )
+        .unwrap(),
+    );
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    old_switch
+        .register_sandbox(SandboxRegistration {
+            job_id: JobId::new(1, 701),
+            tenant_id: 9,
+            network_id: 22,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: 1_000_000,
+            egress_blocks: vec![EgressBlock {
+                region_id: 1,
+                public_ipv4: public_ip,
+                port_base: 10_000,
+                port_len: 64,
+            }],
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: policy,
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+
+    let (tx, rx) = UnixStream::pair().unwrap();
+    let sw = Arc::clone(&old_switch);
+    let tx_prep = tx.try_clone().unwrap();
+    let prep_thread = thread::spawn(move || sw.send_upgrade_prepare(&tx_prep).unwrap());
+
+    let new_sink = Arc::new(CaptureEgressSink::new());
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        clock,
+        Some(Arc::clone(&new_sink) as Arc<dyn EgressSink>),
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    let prep_summary = prep_thread.join().unwrap();
+    assert_eq!(prep_summary.sandbox_count, 1);
+
+    let sw = Arc::clone(&old_switch);
+    let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
+    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    let commit_summary = commit_thread.join().unwrap();
+    assert_eq!(commit_summary.sandbox_count, 1);
+
+    let mut send_pkt = |pkt: Vec<u8>| -> usize {
+        new_sink.take_all();
+        warden.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+        new_switch.poll_once();
+        new_sink.take_all().len()
+    };
+
+    let tcp_443 = build_ipv4_tcp_packet(
+        public_ip,
+        dst_ip,
+        10_001,
+        443,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let tcp_80 = build_ipv4_tcp_packet(
+        public_ip,
+        dst_ip,
+        10_002,
+        80,
+        1,
+        0,
+        tcp_flags::SYN,
+        65535,
+        &[],
+    );
+    let udp_443 = build_ipv4_udp_packet(public_ip, dst_ip, 10_003, 443, b"x");
+
+    assert_eq!(send_pkt(tcp_443), 1);
+    assert_eq!(send_pkt(tcp_80), 0);
+    assert_eq!(send_pkt(udp_443), 0);
+    assert_eq!(new_switch.stats().egress_policy_drops, 2);
 }
