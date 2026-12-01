@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rvisor_blob::{BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
+use rvisor_blob::split::{WARDEN_BUILD_MAGIC, WardenBuildManifest};
+use rvisor_blob::{BlobError, BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_image::{
     BUILD_INDEX_MAGIC, BuildIndex, IMAGE_BUILD_RECEIPT_MAGIC, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN,
     IMAGE_BUILD_RECEIPT_VERSION, ImageBuildReceipt, ImageConfig, ImageError, IngestOptions,
@@ -105,6 +106,15 @@ fn mutual_rejection_between_build_index_and_receipt() {
     // BuildIndex must reject an RVBR receipt envelope.
     assert!(BuildIndex::from_envelope(&receipt_env).is_err());
 
+    // Signed WardenBuildManifest decoder in rvisor-blob must reject an RVBR receipt envelope.
+    assert!(matches!(
+        WardenBuildManifest::decode(&receipt_env.payload),
+        Err(BlobError::InvalidMagic {
+            expected: WARDEN_BUILD_MAGIC,
+            actual: IMAGE_BUILD_RECEIPT_MAGIC,
+        })
+    ));
+
     // ImageBuildReceipt must reject a BuildIndex (RVBI) envelope by magic.
     let bi_env = store.get_index(&build_index_id).expect("get BuildIndex");
     assert!(!ImageBuildReceipt::is_image_build_receipt(&bi_env));
@@ -156,7 +166,8 @@ fn reject_malformed_magic_version_refs_lengths_and_data_class() {
         })
     ));
 
-    // Wrong version (0 and 2).
+    // Wrong version (0 and 2), including a longer future v2 payload that must report
+    // UnsupportedVersion rather than trailing bytes.
     for bad_v in [0u16, IMAGE_BUILD_RECEIPT_VERSION + 1] {
         let mut bad_ver = valid_env.clone();
         bad_ver.payload[4..6].copy_from_slice(&bad_v.to_le_bytes());
@@ -165,30 +176,53 @@ fn reject_malformed_magic_version_refs_lengths_and_data_class() {
             Err(ImageError::UnsupportedVersion(v)) if v == bad_v
         ));
     }
-
-    // One ref and three refs.
-    let one_ref = IndexEnvelope::new(
-        IndexKind::BuildIndex,
-        vec![image_id],
-        valid_env.payload.clone(),
-    );
+    let mut longer_v2 = valid_env.clone();
+    let future_v = IMAGE_BUILD_RECEIPT_VERSION + 1;
+    longer_v2.payload[4..6].copy_from_slice(&future_v.to_le_bytes());
+    longer_v2.payload.extend_from_slice(&[0u8; 8]);
     assert!(matches!(
-        ImageBuildReceipt::from_envelope(&one_ref),
-        Err(ImageError::InvalidFormat(_))
+        ImageBuildReceipt::from_envelope(&longer_v2),
+        Err(ImageError::UnsupportedVersion(v)) if v == future_v
     ));
 
-    let three_refs = IndexEnvelope::new(
-        IndexKind::BuildIndex,
+    // Zero, one, and three refs.
+    for bad_refs in [
+        Vec::new(),
+        vec![image_id],
         vec![image_id, build_index_id, image_id],
+    ] {
+        let bad_ref_env =
+            IndexEnvelope::new(IndexKind::BuildIndex, bad_refs, valid_env.payload.clone());
+        assert!(matches!(
+            ImageBuildReceipt::from_envelope(&bad_ref_env),
+            Err(ImageError::InvalidFormat(_))
+        ));
+    }
+
+    // Identical image and build_index rejected by both to_envelope and from_envelope.
+    let dup_receipt = ImageBuildReceipt {
+        image: image_id,
+        build_index: image_id,
+        cache_hits: 0,
+        cache_misses: 0,
+        step_snapshots_written: 0,
+    };
+    assert!(matches!(
+        dup_receipt.to_envelope(),
+        Err(ImageError::InvalidFormat(_))
+    ));
+    let dup_env = IndexEnvelope::new(
+        IndexKind::BuildIndex,
+        vec![image_id, image_id],
         valid_env.payload.clone(),
     );
     assert!(matches!(
-        ImageBuildReceipt::from_envelope(&three_refs),
+        ImageBuildReceipt::from_envelope(&dup_env),
         Err(ImageError::InvalidFormat(_))
     ));
 
     // Short payloads.
-    for short_len in [0usize, 3, 4, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN - 1] {
+    for short_len in [0usize, 3, 4, 5, IMAGE_BUILD_RECEIPT_PAYLOAD_LEN - 1] {
         let short_env = IndexEnvelope::new(
             IndexKind::BuildIndex,
             valid_env.refs.clone(),
@@ -203,7 +237,7 @@ fn reject_malformed_magic_version_refs_lengths_and_data_class() {
         ));
     }
 
-    // Long payload.
+    // Long payload (v1).
     let mut long_payload = valid_env.payload.clone();
     long_payload.push(0);
     let long_env = IndexEnvelope::new(IndexKind::BuildIndex, valid_env.refs.clone(), long_payload);
@@ -237,16 +271,30 @@ fn reject_malformed_magic_version_refs_lengths_and_data_class() {
         ));
     }
 
-    // Zero BlobId ref rejected.
-    let zero_env = IndexEnvelope::new(
-        IndexKind::BuildIndex,
-        vec![BlobId::ZERO, build_index_id],
-        valid_env.payload.clone(),
-    );
-    assert!(matches!(
-        ImageBuildReceipt::from_envelope(&zero_env),
-        Err(ImageError::InvalidFormat(_))
-    ));
+    // Zero BlobId ref in slot 0 or slot 1 rejected by both to_envelope and from_envelope.
+    for (bad_img, bad_idx) in [(BlobId::ZERO, build_index_id), (image_id, BlobId::ZERO)] {
+        let zero_receipt = ImageBuildReceipt {
+            image: bad_img,
+            build_index: bad_idx,
+            cache_hits: 0,
+            cache_misses: 0,
+            step_snapshots_written: 0,
+        };
+        assert!(matches!(
+            zero_receipt.to_envelope(),
+            Err(ImageError::InvalidFormat(_))
+        ));
+
+        let zero_env = IndexEnvelope::new(
+            IndexKind::BuildIndex,
+            vec![bad_img, bad_idx],
+            valid_env.payload.clone(),
+        );
+        assert!(matches!(
+            ImageBuildReceipt::from_envelope(&zero_env),
+            Err(ImageError::InvalidFormat(_))
+        ));
+    }
 }
 
 #[test]

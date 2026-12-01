@@ -23,8 +23,8 @@ use rvisor_image::{
 use rvisor_protocol::{Attempt, ExitReason, JobId, PlacementEpoch, RECORD_VERSION};
 use rvisor_worker::{
     CancellableStepRunner, ImageBuildConfig, ImageBuildError, ImageBuildJobRunner, ImageBuildStats,
-    MAX_IMAGE_BUILD_SPEC_BYTES, StepSandbox, StepSandboxExit, StepSandboxRequest,
-    exit_record_for_build,
+    MAX_IMAGE_BUILD_SPEC_BYTES, StepNetwork, StepSandbox, StepSandboxError, StepSandboxExit,
+    StepSandboxRequest, exit_record_for_build,
 };
 
 struct TempDir {
@@ -932,14 +932,15 @@ fn mid_build_deadline_expiry_sets_aborted_by_timeout() {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordedSandboxRequest {
     image: BlobId,
+    export_blob_dir: Option<PathBuf>,
     argv: Vec<String>,
     env: Vec<String>,
     cwd: String,
-    had_deadline: bool,
+    network: StepNetwork,
 }
 
 type SandboxHandler = Box<
-    dyn Fn(&StepSandboxRequest<'_>, &dyn BlobStore) -> Result<StepSandboxExit, String>
+    dyn Fn(&StepSandboxRequest<'_>, &dyn BlobStore) -> Result<StepSandboxExit, StepSandboxError>
         + Send
         + Sync,
 >;
@@ -969,18 +970,68 @@ impl FakeStepSandbox {
 }
 
 impl StepSandbox for FakeStepSandbox {
-    fn run(&self, request: &StepSandboxRequest<'_>) -> Result<StepSandboxExit, String> {
+    fn run(&self, request: &StepSandboxRequest<'_>) -> Result<StepSandboxExit, StepSandboxError> {
         self.requests
             .lock()
             .expect("lock requests")
             .push(RecordedSandboxRequest {
                 image: request.image,
+                export_blob_dir: request.export_blob_dir.map(Path::to_path_buf),
                 argv: request.argv.clone(),
                 env: request.env.clone(),
                 cwd: request.cwd.to_owned(),
-                had_deadline: request.deadline.is_some(),
+                network: request.network,
             });
         (self.handler)(request, self.store.as_ref())
+    }
+}
+
+struct LayeredBlobStore<'a> {
+    upper: LocalDirStore,
+    lower: &'a dyn BlobStore,
+}
+
+impl BlobStore for LayeredBlobStore<'_> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.upper.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get(id) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get(id),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        match self.upper.get_range(id, offset, len) {
+            Ok(bytes) => Ok(bytes),
+            Err(BlobError::NotFound(_)) => self.lower.get_range(id, offset, len),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        match self.upper.head(id)? {
+            Some(meta) => Ok(Some(meta)),
+            None => self.lower.head(id),
+        }
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.upper.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        let mut out = self.upper.list(class)?;
+        let seen: HashSet<BlobId> = out.iter().map(|(id, _)| *id).collect();
+        for (id, meta) in self.lower.list(class)? {
+            if !seen.contains(&id) {
+                out.push((id, meta));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -988,16 +1039,40 @@ fn commit_sandbox_overlay(
     store: &dyn BlobStore,
     base_image: BlobId,
     overlay: &ImageOverlay,
-) -> Result<BlobId, String> {
-    let base_reader = ImageReader::load(store, &base_image).map_err(|e| e.to_string())?;
+) -> Result<BlobId, StepSandboxError> {
+    let base_reader = ImageReader::load(store, &base_image)
+        .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
     let committed = apply_overlay_to_image(
         store,
         Some(&base_reader),
         overlay,
         &IngestOptions::default(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
     Ok(committed.image_id)
+}
+
+fn wait_until_deadline(deadline: Instant, max_wait: Duration) {
+    let target = deadline.min(Instant::now() + max_wait);
+    while let Some(rem) = target.checked_duration_since(Instant::now()) {
+        std::thread::sleep(rem);
+    }
+    assert!(
+        Instant::now() >= deadline,
+        "bounded wait did not reach deadline"
+    );
+}
+
+fn build_index_ids_in_store(store: &LocalDirStore) -> HashSet<BlobId> {
+    store
+        .list(Some(BlobClass::Index))
+        .expect("list index blobs")
+        .into_iter()
+        .filter_map(|(id, _)| {
+            let env = store.get_index(&id).ok()?;
+            (env.kind == IndexKind::BuildIndex).then_some(id)
+        })
+        .collect()
 }
 
 fn make_spec_for_dockerfile(
@@ -1027,6 +1102,8 @@ fn step_sandbox_request_mapping_shell_exec_workdir_env_and_root_users() {
 FROM base:test
 ARG BUILD_VER=default
 ARG ONLY_ARG=from-arg
+ENV APP=1
+ENV APP0=2
 ENV APP_ENV=prod
 WORKDIR /work/sub
 USER root:0
@@ -1045,17 +1122,16 @@ RUN ["/usr/bin/env", "--flag", "arg1"]
         .with_build_arg("BUILD_VER", "42");
     let (spec_id, _) = spec.store(shared.as_ref()).expect("store spec");
 
-    let exported = Arc::new(Mutex::new(Vec::<BlobId>::new()));
-    let exported_cb = Arc::clone(&exported);
+    let step_count = Arc::new(AtomicUsize::new(0));
+    let step_count_cb = Arc::clone(&step_count);
     let sandbox = Arc::new(FakeStepSandbox::new(
         shared.clone(),
         Box::new(move |req, store| {
             let mut ov = ImageOverlay::new();
-            let idx = exported_cb.lock().unwrap().len();
+            let idx = step_count_cb.fetch_add(1, Ordering::SeqCst);
             ov.write_file(format!("/work/sub/step-{idx}.txt"), req.argv.join(" "))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
             let img = commit_sandbox_overlay(store, req.image, &ov)?;
-            exported_cb.lock().unwrap().push(img);
             Ok(StepSandboxExit {
                 status: 0,
                 image: Some(img),
@@ -1073,11 +1149,21 @@ RUN ["/usr/bin/env", "--flag", "arg1"]
     let reqs = sandbox.requests();
     assert_eq!(reqs.len(), 3);
 
+    assert!(reqs[0].export_blob_dir.is_none());
+    assert!(ImageReader::load(shared.as_ref(), &reqs[0].image).is_ok());
+    assert_eq!(reqs[0].network, StepNetwork::Default);
     assert_eq!(reqs[0].argv, vec!["/bin/sh", "-c", "echo shell-default"]);
     assert_eq!(reqs[0].cwd, "/work/sub");
-    let mut sorted_env = reqs[0].env.clone();
-    sorted_env.sort();
-    assert_eq!(reqs[0].env, sorted_env, "env must be sorted by key");
+    let env_keys: Vec<&str> = reqs[0]
+        .env
+        .iter()
+        .map(|entry| entry.split_once('=').expect("KEY=VALUE").0)
+        .collect();
+    let mut sorted_keys = env_keys.clone();
+    sorted_keys.sort();
+    assert_eq!(env_keys, sorted_keys, "env must be sorted by key");
+    assert!(reqs[0].env.contains(&"APP=1".to_owned()));
+    assert!(reqs[0].env.contains(&"APP0=2".to_owned()));
     assert!(reqs[0].env.contains(&"APP_ENV=prod".to_owned()));
     assert!(reqs[0].env.contains(&"BASE_ENV=from-base".to_owned()));
     assert!(reqs[0].env.contains(&"BUILD_VER=42".to_owned()));
@@ -1103,6 +1189,130 @@ RUN ["/usr/bin/env", "--flag", "arg1"]
             "step {idx} artifact missing from final image"
         );
     }
+}
+
+#[test]
+fn step_sandbox_isolated_step_store_export_blob_dir() {
+    let tmp = TempDir::new("sandbox-export-dir");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let step_root = tmp.path().join("step-stores");
+    fs::create_dir_all(&step_root).expect("mkdir step_root");
+    let base_id = build_base_image(&shared, tmp.path());
+
+    let ctx_dir = tmp.path().join("context");
+    fs::create_dir_all(ctx_dir.join("src")).expect("mkdir context");
+    fs::write(
+        ctx_dir.join("Dockerfile"),
+        "FROM base:test\nCOPY src/input.txt /app/input.txt\nRUN use-copied-file\n",
+    )
+    .expect("write Dockerfile");
+    fs::write(ctx_dir.join("src/input.txt"), b"from-copy-step").expect("write input.txt");
+
+    let ctx = ingest_build_context(shared.as_ref(), &ctx_dir, &IngestOptions::default())
+        .expect("ingest context");
+    let spec = ImageBuildSpec::new(ctx.image_id).with_stage_base_blob("base:test", base_id);
+    let (spec_id, _) = spec.store(shared.as_ref()).expect("store spec");
+
+    let step_root_cb = step_root.clone();
+    let sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(move |req, shared_store| {
+            let export_dir = req
+                .export_blob_dir
+                .expect("export_blob_dir must be Some when step_store_root is set");
+            assert!(
+                export_dir.is_dir(),
+                "export_blob_dir must exist during sandbox call: {}",
+                export_dir.display()
+            );
+            assert!(
+                export_dir.starts_with(&step_root_cb),
+                "export_blob_dir {} must live under step_store_root {}",
+                export_dir.display(),
+                step_root_cb.display()
+            );
+            assert!(
+                shared_store
+                    .head(&req.image)
+                    .expect("head shared store")
+                    .is_none(),
+                "COPY step image must exist only in isolated step store"
+            );
+
+            let step_store = LocalDirStore::open(export_dir)
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
+            assert!(
+                step_store
+                    .head(&req.image)
+                    .expect("head step store")
+                    .is_some(),
+                "COPY step image must be readable from export_blob_dir"
+            );
+
+            let layered = LayeredBlobStore {
+                upper: step_store,
+                lower: shared_store,
+            };
+            let reader = ImageReader::load(&layered, &req.image)
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
+            let os_ino = reader
+                .resolve_path("/etc/os-release")
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?
+                .expect("/etc/os-release present in base image");
+            let os_bytes = reader
+                .read_file(&layered, os_ino)
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
+            assert_eq!(os_bytes, b"NAME=rvisor-test-base\n");
+
+            let copy_ino = reader
+                .resolve_path("/app/input.txt")
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?
+                .expect("/app/input.txt present from COPY step");
+            let copy_bytes = reader
+                .read_file(&layered, copy_ino)
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
+            assert_eq!(copy_bytes, b"from-copy-step");
+
+            let mut ov = ImageOverlay::new();
+            ov.write_file("/app/output.txt", b"processed:from-copy-step")
+                .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
+            let img = commit_sandbox_overlay(&layered, req.image, &ov)?;
+            Ok(StepSandboxExit {
+                status: 0,
+                image: Some(img),
+                output_tail: String::new(),
+            })
+        }),
+    ));
+
+    let runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_step_store_root(&step_root),
+    )
+    .with_step_sandbox(sandbox.clone());
+
+    let outcome = runner
+        .execute_job(test_job_id(105), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect("isolated build with StepSandbox should succeed");
+
+    let reqs = sandbox.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].export_blob_dir.is_some());
+    assert!(
+        dir_entries(&step_root).is_empty(),
+        "per-build step store directory must be cleaned up after build"
+    );
+
+    let final_reader =
+        ImageReader::load(shared.as_ref(), &outcome.final_image_id).expect("load final image");
+    let out_ino = final_reader
+        .resolve_path("/app/output.txt")
+        .unwrap()
+        .expect("/app/output.txt present");
+    assert_eq!(
+        final_reader.read_file(shared.as_ref(), out_ino).unwrap(),
+        b"processed:from-copy-step"
+    );
 }
 
 #[test]
@@ -1137,9 +1347,29 @@ fn step_sandbox_refuses_unsupported_run_features_without_calling_sandbox() {
             "--network=host",
         ),
         (
+            "network-HOST",
+            "FROM base:test\nRUN --network=HOST echo hi\n",
+            "--network=HOST",
+        ),
+        (
+            "network-bridge",
+            "FROM base:test\nRUN --network=bridge echo hi\n",
+            "--network=bridge",
+        ),
+        (
             "security-insecure",
             "FROM base:test\nRUN --security=insecure echo hi\n",
             "--security=insecure",
+        ),
+        (
+            "security-INSECURE",
+            "FROM base:test\nRUN --security=INSECURE echo hi\n",
+            "--security=INSECURE",
+        ),
+        (
+            "security-privileged",
+            "FROM base:test\nRUN --security=privileged echo hi\n",
+            "--security=privileged",
         ),
         (
             "heredoc",
@@ -1204,17 +1434,109 @@ fn step_sandbox_refuses_unsupported_run_features_without_calling_sandbox() {
     assert_eq!(runner.stats().failed, cases.len() as u64);
     assert_eq!(runner.stats().succeeded, 0);
 
-    // Allowed flags (`--network=none`, `--security=sandbox`) and root spellings do reach sandbox.
+    // Allowed flags: absent, `--network=default`, `--network=none`, `--security=sandbox`.
     let ok_spec = make_spec_for_dockerfile(
         &shared,
         &tmp.path().join("allowed"),
-        "FROM base:test\nUSER root:root\nRUN --network=none --security=sandbox echo ok\n",
+        concat!(
+            "FROM base:test\n",
+            "USER root:root\n",
+            "RUN echo absent-net\n",
+            "RUN --network=default echo default-net\n",
+            "RUN --network=none --security=sandbox echo none-net\n",
+        ),
         base_id,
     );
     runner
         .execute_job(test_job_id(150), ok_spec, Arc::new(AtomicBool::new(false)))
         .expect("allowed flags and root user must succeed");
-    assert_eq!(sandbox.requests().len(), 1);
+    let reqs = sandbox.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].network, StepNetwork::Default);
+    assert_eq!(reqs[1].network, StepNetwork::Default);
+    assert_eq!(reqs[2].network, StepNetwork::None);
+}
+
+#[test]
+fn step_sandbox_refuses_invalid_env_entries_without_calling_sandbox() {
+    let tmp = TempDir::new("sandbox-invalid-env");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let base_id = build_base_image(&shared, tmp.path());
+
+    let empty_key_base_dir = tmp.path().join("empty-key-base");
+    fs::create_dir_all(&empty_key_base_dir).expect("mkdir empty-key-base");
+    let empty_key_base_id = ingest_dir(
+        shared.as_ref(),
+        &empty_key_base_dir,
+        ImageConfig {
+            env: vec!["=from-base".into()],
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .expect("ingest empty-key base")
+    .image_id;
+
+    let sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| panic!("sandbox must not be called for invalid env")),
+    ));
+    let runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(sandbox.clone());
+
+    let cases: &[(&str, BlobId, &str, &str)] = &[
+        (
+            "eq-in-key",
+            base_id,
+            "FROM base:test\nENV A=real\nENV \"A=B\"=evil\nRUN echo hi\n",
+            "\"A=B\"",
+        ),
+        (
+            "nul-in-key",
+            base_id,
+            "FROM base:test\nENV \"BAD\0KEY\"=val\nRUN echo hi\n",
+            "\"BAD\\0KEY\"",
+        ),
+        (
+            "nul-in-val",
+            base_id,
+            "FROM base:test\nENV BAD_VAL=\"foo\0bar\"\nRUN echo hi\n",
+            "\"BAD_VAL\"",
+        ),
+        (
+            "empty-key",
+            empty_key_base_id,
+            "FROM base:test\nRUN echo hi\n",
+            "\"\"",
+        ),
+    ];
+
+    for (i, (label, stage_base, df, expected_key)) in cases.iter().enumerate() {
+        let spec_id = make_spec_for_dockerfile(&shared, &tmp.path().join(label), df, *stage_base);
+        let err = runner
+            .execute_job(
+                test_job_id(160 + i as u64),
+                spec_id,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect_err(&format!("case {label} must be refused"));
+        let msg = match err {
+            ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+            other => panic!("case {label}: expected Execution(BuildPlan), got {other:?}"),
+        };
+        assert!(
+            msg.contains("stage 0") && msg.contains("step "),
+            "case {label}: error must name stage and step: {msg}"
+        );
+        assert!(
+            msg.contains(expected_key),
+            "case {label}: error must name offending key {expected_key}: {msg}"
+        );
+    }
+
+    assert!(sandbox.requests().is_empty());
+    assert_eq!(runner.stats().failed, cases.len() as u64);
+    assert_eq!(runner.stats().succeeded, 0);
 }
 
 #[test]
@@ -1259,7 +1581,31 @@ fn step_sandbox_error_mapping_nonzero_missing_image_and_err() {
     assert_eq!(runner_nonzero.stats().failed, 1);
     assert_eq!(runner_nonzero.stats().succeeded, 0);
 
-    // 2. Status 0 without an exported image fails with stage, step, and detail.
+    // 1b. Empty output_tail on non-zero status must not leave a trailing ": ".
+    let nonzero_empty_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| {
+            Ok(StepSandboxExit {
+                status: 7,
+                image: None,
+                output_tail: String::new(),
+            })
+        }),
+    ));
+    let runner_nonzero_empty =
+        ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+            .with_step_sandbox(nonzero_empty_sandbox);
+    let err = runner_nonzero_empty
+        .execute_job(test_job_id(203), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("non-zero status with empty tail must fail");
+    let msg = match err {
+        ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+        other => panic!("expected Execution(BuildPlan), got {other:?}"),
+    };
+    assert!(!msg.ends_with(": "), "trailing colon in {msg:?}");
+    assert!(msg.contains("status 7"), "missing status in {msg:?}");
+
+    // 2. Status 0 without an exported image fails with stage, step, and detail (and no trailing ": " when empty).
     let no_image_sandbox = Arc::new(FakeStepSandbox::new(
         shared.clone(),
         Box::new(|_, _| {
@@ -1283,10 +1629,35 @@ fn step_sandbox_error_mapping_nonzero_missing_image_and_err() {
     assert!(msg.contains("export skipped"), "missing tail in {msg:?}");
     assert_eq!(runner_no_img.stats().failed, 1);
 
-    // 3. Sandbox Err(message) fails with stage, step, and message.
+    let no_image_empty_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| {
+            Ok(StepSandboxExit {
+                status: 0,
+                image: None,
+                output_tail: String::new(),
+            })
+        }),
+    ));
+    let runner_no_img_empty = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(no_image_empty_sandbox);
+    let err = runner_no_img_empty
+        .execute_job(test_job_id(204), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("status 0 without image and empty tail must fail");
+    let msg = match err {
+        ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+        other => panic!("expected Execution(BuildPlan), got {other:?}"),
+    };
+    assert!(!msg.ends_with(": "), "trailing colon in {msg:?}");
+
+    // 3. Sandbox Err(Failed(message)) fails with stage, step, and message (and no trailing ": " when empty).
     let err_sandbox = Arc::new(FakeStepSandbox::new(
         shared.clone(),
-        Box::new(|_, _| Err("warden launch failed: ENOMEM".into())),
+        Box::new(|_, _| {
+            Err(StepSandboxError::Failed(
+                "warden launch failed: ENOMEM".into(),
+            ))
+        }),
     ));
     let runner_err = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
         .with_step_sandbox(err_sandbox);
@@ -1303,6 +1674,104 @@ fn step_sandbox_error_mapping_nonzero_missing_image_and_err() {
         "missing error message in {msg:?}"
     );
     assert_eq!(runner_err.stats().failed, 1);
+
+    let err_empty_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| Err(StepSandboxError::Failed(String::new()))),
+    ));
+    let runner_err_empty = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(err_empty_sandbox);
+    let err = runner_err_empty
+        .execute_job(test_job_id(205), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("sandbox Failed with empty message must fail");
+    let msg = match err {
+        ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+        other => panic!("expected Execution(BuildPlan), got {other:?}"),
+    };
+    assert!(!msg.ends_with(": "), "trailing colon in {msg:?}");
+
+    // 4. Status 0 with absent image id, non-RVIM ids (data blob, BuildIndex), and non-zero status
+    //    with Some(valid_image) must all fail without caching anything for the step.
+    let (data_blob_id, _) = shared
+        .put_data(b"not-an-rvim-image")
+        .expect("put data blob");
+    let mut bi = BuildIndex::new();
+    bi.add_base_image(base_id);
+    let build_index_id = bi.store(shared.as_ref()).expect("store BuildIndex");
+    let missing_id = hash_index(b"absent-exported-rvim");
+    let valid_image = commit_sandbox_overlay(shared.as_ref(), base_id, &ImageOverlay::new())
+        .expect("commit valid image");
+
+    let invalid_exit_cases: &[(&str, StepSandboxExit)] = &[
+        (
+            "absent-image",
+            StepSandboxExit {
+                status: 0,
+                image: Some(missing_id),
+                output_tail: String::new(),
+            },
+        ),
+        (
+            "data-blob-id",
+            StepSandboxExit {
+                status: 0,
+                image: Some(data_blob_id),
+                output_tail: String::new(),
+            },
+        ),
+        (
+            "build-index-id",
+            StepSandboxExit {
+                status: 0,
+                image: Some(build_index_id),
+                output_tail: String::new(),
+            },
+        ),
+        (
+            "nonzero-with-valid-image",
+            StepSandboxExit {
+                status: 9,
+                image: Some(valid_image),
+                output_tail: "ignored image".into(),
+            },
+        ),
+    ];
+
+    let build_indices_before = build_index_ids_in_store(&shared);
+    for (i, (label, exit)) in invalid_exit_cases.iter().enumerate() {
+        let exit_clone = exit.clone();
+        let bad_sandbox = Arc::new(FakeStepSandbox::new(
+            shared.clone(),
+            Box::new(move |_, _| Ok(exit_clone.clone())),
+        ));
+        let bad_runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+            .with_step_sandbox(bad_sandbox);
+        let err = bad_runner
+            .execute_job(
+                test_job_id(210 + i as u64),
+                spec_id,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect_err(&format!("case {label} must fail"));
+        assert!(
+            matches!(err, ImageBuildError::Execution(_)),
+            "case {label}: expected Execution error, got {err:?}"
+        );
+        if *label == "nonzero-with-valid-image" {
+            let msg = match err {
+                ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+                other => panic!("case {label}: expected BuildPlan error, got {other:?}"),
+            };
+            assert!(msg.contains("status 9") && msg.contains("ignored image"));
+        }
+        assert_eq!(bad_runner.stats().failed, 1);
+        assert_eq!(bad_runner.stats().succeeded, 0);
+        assert_eq!(
+            build_index_ids_in_store(&shared),
+            build_indices_before,
+            "case {label}: failing step must not persist any BuildIndex or receipt"
+        );
+    }
 }
 
 #[test]
@@ -1318,12 +1787,14 @@ fn step_sandbox_two_stage_build_cache_reuse_and_receipt() {
             let mut ov = ImageOverlay::new();
             if cmd == "build-artifact" {
                 ov.write_file("/out/artifact.txt", b"compiled-by-stage-0")
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
             } else if let Some(ver) = cmd.strip_prefix("finalize ") {
                 ov.write_file("/app/version.txt", ver.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| StepSandboxError::Failed(e.to_string()))?;
             } else {
-                return Err(format!("unexpected command: {cmd:?}"));
+                return Err(StepSandboxError::Failed(format!(
+                    "unexpected command: {cmd:?}"
+                )));
             }
             let img = commit_sandbox_overlay(store, req.image, &ov)?;
             Ok(StepSandboxExit {
@@ -1398,11 +1869,11 @@ RUN finalize v1
         }
     );
 
-    // 2. Unchanged rebuild passing previous `updated_cache_index`: 0 sandbox calls, 3 hits.
+    // 2. Unchanged rebuild chained through receipt1.build_index: 0 sandbox calls, 3 hits.
     sandbox.clear_requests();
     let spec2 = ImageBuildSpec::new(ctx1.image_id)
         .with_stage_base_blob("base:test", base_id)
-        .with_cache_index(out1.updated_cache_index);
+        .with_cache_index(receipt1.build_index);
     let (spec2_id, _) = spec2.store(shared.as_ref()).expect("store spec2");
     let out2 = runner
         .execute_job(test_job_id(301), spec2_id, Arc::new(AtomicBool::new(false)))
@@ -1427,7 +1898,8 @@ RUN finalize v1
         }
     );
 
-    // 3. Edit only the last step's command: 2 hits, 1 miss, sandbox called once.
+    // 3. Edit only the last step's command, chained through receipt2.build_index:
+    //    2 hits, 1 miss, sandbox called once.
     sandbox.clear_requests();
     let df_v2 = df_v1.replace("RUN finalize v1", "RUN finalize v2");
     let ctx2_dir = tmp.path().join("ctx-v2");
@@ -1437,7 +1909,7 @@ RUN finalize v1
         .expect("ingest ctx2");
     let spec3 = ImageBuildSpec::new(ctx2.image_id)
         .with_stage_base_blob("base:test", base_id)
-        .with_cache_index(out1.updated_cache_index);
+        .with_cache_index(receipt2.build_index);
     let (spec3_id, _) = spec3.store(shared.as_ref()).expect("store spec3");
     let out3 = runner
         .execute_job(test_job_id(302), spec3_id, Arc::new(AtomicBool::new(false)))
@@ -1481,8 +1953,8 @@ RUN finalize v1
 }
 
 #[test]
-fn step_sandbox_cancel_and_timeout_during_step_and_precedence() {
-    let tmp = TempDir::new("sandbox-cancel-timeout");
+fn step_sandbox_cancel_during_step_and_precedence() {
+    let tmp = TempDir::new("sandbox-cancel");
     let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
     let base_id = build_base_image(&shared, tmp.path());
     let spec_id = make_spec_for_dockerfile(
@@ -1492,44 +1964,58 @@ fn step_sandbox_cancel_and_timeout_during_step_and_precedence() {
         base_id,
     );
 
-    // 1. Cancel set by the fake during a step yields ImageBuildError::Cancelled.
-    let cancel_sandbox = Arc::new(FakeStepSandbox::new(
+    // 1. Sandbox returning StepSandboxError::Cancelled yields ImageBuildError::Cancelled even
+    //    without the external flag being flipped by the fake.
+    let cancel_err_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|_, _| Err(StepSandboxError::Cancelled)),
+    ));
+    let cancel_err_runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(cancel_err_sandbox.clone());
+    let err = cancel_err_runner
+        .execute_job(test_job_id(400), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("Cancelled sandbox error must return Cancelled");
+    assert!(matches!(err, ImageBuildError::Cancelled));
+    assert_eq!(err.exit_reason(), ExitReason::Killed);
+    assert_eq!(cancel_err_sandbox.requests().len(), 1);
+    assert_eq!(
+        cancel_err_runner.stats(),
+        ImageBuildStats {
+            succeeded: 0,
+            failed: 0,
+            cancelled: 1,
+            total_cache_hits: 0,
+            total_cache_misses: 0,
+        }
+    );
+
+    // 2. Cancel flag set during a step while sandbox returns Failed also maps to Cancelled.
+    let cancel_flag_sandbox = Arc::new(FakeStepSandbox::new(
         shared.clone(),
         Box::new(|req, _| {
             req.cancel.store(true, Ordering::Release);
-            Err("stopped because cancel was set".into())
+            Err(StepSandboxError::Failed(
+                "stopped because cancel was set".into(),
+            ))
         }),
     ));
-    let cancel_runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
-        .with_step_sandbox(cancel_sandbox);
-    let err = cancel_runner
-        .execute_job(test_job_id(400), spec_id, Arc::new(AtomicBool::new(false)))
+    let cancel_flag_runner = ImageBuildJobRunner::new(shared.clone(), ImageBuildConfig::default())
+        .with_step_sandbox(cancel_flag_sandbox.clone());
+    let err = cancel_flag_runner
+        .execute_job(test_job_id(401), spec_id, Arc::new(AtomicBool::new(false)))
         .expect_err("cancelled step must return Cancelled");
     assert!(matches!(err, ImageBuildError::Cancelled));
-    assert_eq!(cancel_runner.stats().cancelled, 1);
-    assert_eq!(cancel_runner.stats().failed, 0);
-
-    // 2. Fake sleeps past short timeout and returns Err -> ImageBuildError::TimedOut.
-    let timeout_sandbox = Arc::new(FakeStepSandbox::new(
-        shared.clone(),
-        Box::new(|req, _| {
-            assert!(req.deadline.is_some(), "deadline must be passed to sandbox");
-            std::thread::sleep(Duration::from_millis(60));
-            Err("timed out in sandbox".into())
-        }),
-    ));
-    let timeout_runner = ImageBuildJobRunner::new(
-        shared.clone(),
-        ImageBuildConfig::default().with_timeout(Duration::from_millis(20)),
-    )
-    .with_step_sandbox(timeout_sandbox);
-    let err = timeout_runner
-        .execute_job(test_job_id(401), spec_id, Arc::new(AtomicBool::new(false)))
-        .expect_err("timeout during step must return TimedOut");
-    assert!(matches!(err, ImageBuildError::TimedOut { .. }));
-    assert_eq!(err.exit_reason(), ExitReason::Killed);
-    assert_eq!(timeout_runner.stats().failed, 1);
-    assert_eq!(timeout_runner.stats().cancelled, 0);
+    assert_eq!(cancel_flag_sandbox.requests().len(), 1);
+    assert_eq!(
+        cancel_flag_runner.stats(),
+        ImageBuildStats {
+            succeeded: 0,
+            failed: 0,
+            cancelled: 1,
+            total_cache_hits: 0,
+            total_cache_misses: 0,
+        }
+    );
 
     // 3. Explicit `with_step_runner` keeps precedence over `with_step_sandbox`.
     let unused_sandbox = Arc::new(FakeStepSandbox::new(
@@ -1544,6 +2030,114 @@ fn step_sandbox_cancel_and_timeout_during_step_and_precedence() {
         .execute_job(test_job_id(402), spec_id, Arc::new(AtomicBool::new(false)))
         .expect("explicit StepRunner should take precedence");
     assert!(unused_sandbox.requests().is_empty());
+}
+
+#[test]
+fn step_sandbox_timeout_during_step() {
+    let tmp = TempDir::new("sandbox-timeout");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let base_id = build_base_image(&shared, tmp.path());
+    let spec_id = make_spec_for_dockerfile(
+        &shared,
+        &tmp.path().join("ctx"),
+        "FROM base:test\nRUN long-task\n",
+        base_id,
+    );
+
+    let timeout_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|req, _| {
+            let deadline = req.deadline.expect("deadline must be passed to sandbox");
+            wait_until_deadline(deadline, Duration::from_secs(5));
+            Err(StepSandboxError::TimedOut)
+        }),
+    ));
+    let timeout_runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_timeout(Duration::from_secs(2)),
+    )
+    .with_step_sandbox(timeout_sandbox.clone());
+
+    let err = timeout_runner
+        .execute_job(test_job_id(403), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("timeout during step must return TimedOut");
+    assert_eq!(
+        timeout_sandbox.requests().len(),
+        1,
+        "sandbox must have been invoked once"
+    );
+    assert!(matches!(err, ImageBuildError::TimedOut { .. }));
+    assert_eq!(err.exit_reason(), ExitReason::Killed);
+    assert_eq!(
+        timeout_runner.stats(),
+        ImageBuildStats {
+            succeeded: 0,
+            failed: 1,
+            cancelled: 0,
+            total_cache_hits: 0,
+            total_cache_misses: 0,
+        }
+    );
+}
+
+#[test]
+fn step_sandbox_nonzero_exit_after_deadline_returns_execution() {
+    let tmp = TempDir::new("sandbox-nonzero-after-deadline");
+    let shared = Arc::new(LocalDirStore::open(tmp.path().join("shared")).expect("open shared"));
+    let base_id = build_base_image(&shared, tmp.path());
+    let spec_id = make_spec_for_dockerfile(
+        &shared,
+        &tmp.path().join("ctx"),
+        "FROM base:test\nRUN fail-after-deadline\n",
+        base_id,
+    );
+
+    let late_fail_sandbox = Arc::new(FakeStepSandbox::new(
+        shared.clone(),
+        Box::new(|req, _| {
+            let deadline = req.deadline.expect("deadline must be passed to sandbox");
+            wait_until_deadline(deadline, Duration::from_secs(5));
+            Ok(StepSandboxExit {
+                status: 42,
+                image: None,
+                output_tail: "failed after deadline".into(),
+            })
+        }),
+    ));
+    let runner = ImageBuildJobRunner::new(
+        shared.clone(),
+        ImageBuildConfig::default().with_timeout(Duration::from_secs(2)),
+    )
+    .with_step_sandbox(late_fail_sandbox.clone());
+
+    let err = runner
+        .execute_job(test_job_id(404), spec_id, Arc::new(AtomicBool::new(false)))
+        .expect_err("non-zero exit after deadline must fail with Execution");
+    assert_eq!(
+        late_fail_sandbox.requests().len(),
+        1,
+        "sandbox must have been invoked once"
+    );
+    assert_eq!(err.exit_reason(), ExitReason::Failed);
+    let msg = match err {
+        ImageBuildError::Execution(ImageError::BuildPlan(m)) => m,
+        other => panic!("expected Execution(BuildPlan), got {other:?}"),
+    };
+    assert!(msg.contains("42"), "missing exit status in {msg:?}");
+    assert!(
+        msg.contains("failed after deadline"),
+        "missing output tail in {msg:?}"
+    );
+    assert_eq!(
+        runner.stats(),
+        ImageBuildStats {
+            succeeded: 0,
+            failed: 1,
+            cancelled: 0,
+            total_cache_hits: 0,
+            total_cache_misses: 0,
+        }
+    );
 }
 
 struct FailReceiptPutStore<S> {

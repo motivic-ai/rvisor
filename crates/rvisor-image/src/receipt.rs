@@ -55,6 +55,11 @@ impl ImageBuildReceipt {
     pub fn to_envelope(&self) -> Result<IndexEnvelope, ImageError> {
         validate_index_ref(&self.image, "image")?;
         validate_index_ref(&self.build_index, "build_index")?;
+        if self.image == self.build_index {
+            return Err(ImageError::InvalidFormat(
+                "ImageBuildReceipt image and build_index must be distinct".into(),
+            ));
+        }
 
         let mut payload = Vec::with_capacity(IMAGE_BUILD_RECEIPT_PAYLOAD_LEN);
         payload.extend_from_slice(&IMAGE_BUILD_RECEIPT_MAGIC);
@@ -93,6 +98,18 @@ impl ImageBuildReceipt {
             });
         }
 
+        if payload.len() < 6 {
+            return Err(ImageError::BufferTooShort {
+                expected: IMAGE_BUILD_RECEIPT_PAYLOAD_LEN,
+                actual: payload.len(),
+            });
+        }
+
+        let version = u16::from_le_bytes([payload[4], payload[5]]);
+        if !(MIN_IMAGE_BUILD_RECEIPT_VERSION..=IMAGE_BUILD_RECEIPT_VERSION).contains(&version) {
+            return Err(ImageError::UnsupportedVersion(version));
+        }
+
         if payload.len() < IMAGE_BUILD_RECEIPT_PAYLOAD_LEN {
             return Err(ImageError::BufferTooShort {
                 expected: IMAGE_BUILD_RECEIPT_PAYLOAD_LEN,
@@ -106,11 +123,6 @@ impl ImageBuildReceipt {
             )));
         }
 
-        let version = u16::from_le_bytes([payload[4], payload[5]]);
-        if !(MIN_IMAGE_BUILD_RECEIPT_VERSION..=IMAGE_BUILD_RECEIPT_VERSION).contains(&version) {
-            return Err(ImageError::UnsupportedVersion(version));
-        }
-
         if env.refs.len() != 2 {
             return Err(ImageError::InvalidFormat(format!(
                 "ImageBuildReceipt requires exactly 2 refs, got {}",
@@ -121,6 +133,11 @@ impl ImageBuildReceipt {
         let build_index = env.refs[1];
         validate_index_ref(&image, "image")?;
         validate_index_ref(&build_index, "build_index")?;
+        if image == build_index {
+            return Err(ImageError::InvalidFormat(
+                "ImageBuildReceipt image and build_index must be distinct".into(),
+            ));
+        }
 
         let cache_hits = u32::from_le_bytes(payload[6..10].try_into().expect("4 bytes"));
         let cache_misses = u32::from_le_bytes(payload[10..14].try_into().expect("4 bytes"));

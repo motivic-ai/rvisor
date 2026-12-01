@@ -48,8 +48,9 @@ pub struct ImageBuildConfig {
     /// deleted automatically via RAII on drop (including on error, cancellation,
     /// or panic).
     pub step_store_root: Option<PathBuf>,
-    /// Optional per-build monotonic timeout checked before starting the build
-    /// and before each uncached `RUN` step.
+    /// Optional per-build monotonic timeout checked before starting the build,
+    /// before each uncached `RUN` step, and forwarded as the deadline in
+    /// [`StepSandboxRequest::deadline`].
     pub timeout: Option<Duration>,
     /// Ingestion options passed through to [`ImageBuildExecutor::with_ingest_options`].
     pub ingest_options: IngestOptions,
@@ -347,15 +348,37 @@ impl StepRunner for CancellableStepRunner {
     }
 }
 
+/// Network mode requested for one uncached `RUN` step.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StepNetwork {
+    /// Default build step networking (`RUN` without `--network` or with
+    /// `--network=default`).
+    ///
+    /// A sandbox with no network attachment runs the step offline; this is the
+    /// case for every sandbox until step sandboxes attach through the worker's
+    /// network path.
+    Default,
+    /// Explicitly disconnected (`RUN --network=none`).
+    None,
+}
+
 /// One guest run for an uncached `RUN` step.
 #[derive(Debug)]
 pub struct StepSandboxRequest<'a> {
     /// Image mounted as the guest's `/`.
     pub image: BlobId,
+    /// Per-build isolated step-store directory when
+    /// [`ImageBuildConfig::step_store_root`] is set, else `None`.
+    ///
+    /// The sandbox must write the exported image there and read from it before
+    /// the shared store; `None` means the shared store takes the export.
+    pub export_blob_dir: Option<&'a Path>,
     pub argv: Vec<String>,
     /// `KEY=VALUE`, sorted by key.
     pub env: Vec<String>,
     pub cwd: &'a str,
+    /// Network mode for the step.
+    pub network: StepNetwork,
     /// The run must stop soon after this is set.
     pub cancel: &'a AtomicBool,
     pub deadline: Option<Instant>,
@@ -373,15 +396,40 @@ pub struct StepSandboxExit {
     pub output_tail: String,
 }
 
+/// Failure reported by [`StepSandbox::run`] when a step did not run to completion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StepSandboxError {
+    /// The sandbox stopped the step because [`StepSandboxRequest::cancel`] was set.
+    Cancelled,
+    /// The sandbox stopped the step because [`StepSandboxRequest::deadline`] elapsed.
+    TimedOut,
+    /// Any other sandbox setup, execution, or export failure.
+    Failed(String),
+}
+
+impl fmt::Display for StepSandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("step sandbox cancelled"),
+            Self::TimedOut => f.write_str("step sandbox timed out"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for StepSandboxError {}
+
 /// Sandbox runner backend for uncached Dockerfile `RUN` steps.
 pub trait StepSandbox: Send + Sync {
-    fn run(&self, request: &StepSandboxRequest<'_>) -> Result<StepSandboxExit, String>;
+    fn run(&self, request: &StepSandboxRequest<'_>) -> Result<StepSandboxExit, StepSandboxError>;
 }
 
 struct SandboxStepRunner {
     sandbox: Arc<dyn StepSandbox>,
+    export_blob_dir: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
+    abort_reason: Arc<AtomicU8>,
 }
 
 fn is_root_user(user: &str) -> bool {
@@ -394,6 +442,14 @@ fn is_root_user(user: &str) -> bool {
     }
 }
 
+fn format_detail(detail: &str) -> String {
+    if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    }
+}
+
 impl StepRunner for SandboxStepRunner {
     fn run_step(&self, ctx: &RunStepContext<'_>) -> Result<RunStepOutput, ImageError> {
         if !ctx.mounts.is_empty() {
@@ -402,17 +458,24 @@ impl StepRunner for SandboxStepRunner {
                 ctx.stage_index, ctx.step_index
             )));
         }
-        if ctx.network == Some("host") {
-            return Err(ImageError::BuildPlan(format!(
-                "stage {} step {} `RUN --network=host` is not supported",
-                ctx.stage_index, ctx.step_index
-            )));
-        }
-        if ctx.security == Some("insecure") {
-            return Err(ImageError::BuildPlan(format!(
-                "stage {} step {} `RUN --security=insecure` is not supported",
-                ctx.stage_index, ctx.step_index
-            )));
+        let network = match ctx.network {
+            None | Some("default") => StepNetwork::Default,
+            Some("none") => StepNetwork::None,
+            Some(other) => {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN --network={other}` is not supported",
+                    ctx.stage_index, ctx.step_index
+                )));
+            }
+        };
+        match ctx.security {
+            None | Some("sandbox") => {}
+            Some(other) => {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN --security={other}` is not supported",
+                    ctx.stage_index, ctx.step_index
+                )));
+            }
         }
         if !ctx.heredocs.is_empty() {
             return Err(ImageError::BuildPlan(format!(
@@ -433,6 +496,17 @@ impl StepRunner for SandboxStepRunner {
             )));
         }
 
+        let mut env = Vec::with_capacity(ctx.env.len());
+        for (k, v) in ctx.env {
+            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+                return Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` has invalid environment variable key {k:?}",
+                    ctx.stage_index, ctx.step_index
+                )));
+            }
+            env.push(format!("{k}={v}"));
+        }
+
         let argv = match ctx.command {
             CommandForm::Exec(args) => args.clone(),
             CommandForm::Shell(script) => {
@@ -445,12 +519,13 @@ impl StepRunner for SandboxStepRunner {
                 argv
             }
         };
-        let env = ctx.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let request = StepSandboxRequest {
             image: ctx.base_image_id,
+            export_blob_dir: self.export_blob_dir.as_deref(),
             argv,
             env,
             cwd: ctx.workdir,
+            network,
             cancel: self.cancel.as_ref(),
             deadline: self.deadline,
         };
@@ -469,11 +544,7 @@ impl StepRunner for SandboxStepRunner {
                 image: None,
                 output_tail,
             }) => {
-                let detail = if output_tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {output_tail}")
-                };
+                let detail = format_detail(&output_tail);
                 Err(ImageError::BuildPlan(format!(
                     "stage {} step {} `RUN` exited 0 without exporting an image{detail}",
                     ctx.stage_index, ctx.step_index
@@ -483,14 +554,34 @@ impl StepRunner for SandboxStepRunner {
                 status,
                 output_tail,
                 ..
-            }) => Err(ImageError::BuildPlan(format!(
-                "stage {} step {} `RUN` exited with status {status}: {output_tail}",
-                ctx.stage_index, ctx.step_index
-            ))),
-            Err(message) => Err(ImageError::BuildPlan(format!(
-                "stage {} step {} `RUN` sandbox failed: {message}",
-                ctx.stage_index, ctx.step_index
-            ))),
+            }) => {
+                let detail = format_detail(&output_tail);
+                Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` exited with status {status}{detail}",
+                    ctx.stage_index, ctx.step_index
+                )))
+            }
+            Err(StepSandboxError::Cancelled) => {
+                self.abort_reason.store(ABORT_CANCELLED, Ordering::Release);
+                Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` aborted: image build cancelled",
+                    ctx.stage_index, ctx.step_index
+                )))
+            }
+            Err(StepSandboxError::TimedOut) => {
+                self.abort_reason.store(ABORT_TIMED_OUT, Ordering::Release);
+                Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` aborted: image build timed out",
+                    ctx.stage_index, ctx.step_index
+                )))
+            }
+            Err(StepSandboxError::Failed(message)) => {
+                let detail = format_detail(&message);
+                Err(ImageError::BuildPlan(format!(
+                    "stage {} step {} `RUN` sandbox failed{detail}",
+                    ctx.stage_index, ctx.step_index
+                )))
+            }
         }
     }
 }
@@ -531,6 +622,10 @@ impl IsolatedStepStore {
     fn store(&self) -> &LocalDirStore {
         &self.store
     }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
 impl Drop for IsolatedStepStore {
@@ -565,7 +660,8 @@ impl ImageBuildJobRunner {
 
     /// Attach a [`StepRunner`] for executing uncached Dockerfile `RUN` steps.
     ///
-    /// When omitted, [`RejectRunStepRunner`] is used (metadata/`COPY`-only
+    /// Takes precedence over [`Self::with_step_sandbox`] when both are set.
+    /// When neither is set, [`RejectRunStepRunner`] is used (metadata/`COPY`-only
     /// builds still succeed, and uncached `RUN` steps fail cleanly).
     pub fn with_step_runner(mut self, step_runner: Arc<dyn StepRunner + Send + Sync>) -> Self {
         self.step_runner = Some(step_runner);
@@ -695,13 +791,18 @@ impl ImageBuildJobRunner {
             None => None,
         };
 
+        let sandbox_abort_reason = Arc::new(AtomicU8::new(ABORT_NONE));
         let mut cancellable_runner = match (&self.step_runner, &self.step_sandbox) {
             (Some(inner), _) => CancellableStepRunner::new(Arc::clone(inner), Arc::clone(&cancel)),
             (None, Some(sandbox)) => CancellableStepRunner::new(
                 Arc::new(SandboxStepRunner {
                     sandbox: Arc::clone(sandbox),
+                    export_blob_dir: isolated_step_store
+                        .as_ref()
+                        .map(|isolated| isolated.dir().to_path_buf()),
                     cancel: Arc::clone(&cancel),
                     deadline,
+                    abort_reason: Arc::clone(&sandbox_abort_reason),
                 }),
                 Arc::clone(&cancel),
             ),
@@ -765,11 +866,15 @@ impl ImageBuildJobRunner {
                 })
             }
             Err(err) => {
-                if cancellable_runner.was_aborted_by_cancel() || cancel.load(Ordering::Acquire) {
+                let sandbox_abort = sandbox_abort_reason.load(Ordering::Acquire);
+                if cancellable_runner.was_aborted_by_cancel()
+                    || sandbox_abort == ABORT_CANCELLED
+                    || cancel.load(Ordering::Acquire)
+                {
                     self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
                     Err(ImageBuildError::Cancelled)
                 } else if cancellable_runner.was_aborted_by_timeout()
-                    || deadline.is_some_and(|d| Instant::now() >= d)
+                    || sandbox_abort == ABORT_TIMED_OUT
                 {
                     self.stats.failed.fetch_add(1, Ordering::Relaxed);
                     Err(ImageBuildError::TimedOut {
@@ -781,6 +886,37 @@ impl ImageBuildJobRunner {
                     Err(ImageBuildError::Execution(err))
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_root_user_spellings() {
+        for accepted in ["", "root", "0", "root:root", "root:0", "0:root", "0:0"] {
+            assert!(is_root_user(accepted), "{accepted:?}");
+        }
+        for rejected in [
+            " root ",
+            "root ",
+            " root",
+            ":0",
+            "0:",
+            "root:",
+            ":root",
+            ":",
+            "0:0:0",
+            "ROOT",
+            "00",
+            "1000",
+            "nobody",
+            "root:1000",
+            "1000:0",
+        ] {
+            assert!(!is_root_user(rejected), "{rejected:?}");
         }
     }
 }
