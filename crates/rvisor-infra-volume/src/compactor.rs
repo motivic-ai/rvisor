@@ -126,8 +126,22 @@ impl VolumeCompactor {
     {
         validate_config(&self.config)?;
 
+        let tenant_id = match service.execute(VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 0,
+            request: VolumeRequest::GetVolumeInfo { volume_id },
+        })? {
+            VolumeResponse::VolumeInfo { config, .. } => config.tenant_id,
+            other => {
+                return Err(VolumeError::InvalidArgument(format!(
+                    "unexpected response to GetVolumeInfo: {other:?}"
+                )));
+            }
+        };
+
         let (session_id, _term, _revoked) = service.open_session(
             volume_id,
+            tenant_id,
             self.config.compactor_job_id,
             self.config.placement_epoch,
             Vec::new(),
