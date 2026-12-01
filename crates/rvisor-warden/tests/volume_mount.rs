@@ -390,6 +390,7 @@ impl TestCluster {
             argv,
             env: vec![],
             tty: false,
+            options: Default::default(),
         };
         let (spec_id, _) = self
             .store
