@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2445,6 +2446,10 @@ impl Switch {
 
     pub(crate) fn policy_token_key(&self) -> &[u8; 32] {
         &self.config.policy_token_key
+    }
+
+    pub(crate) fn tunnel_handover_socket(&self) -> Option<BorrowedFd<'_>> {
+        self.transport.handover_socket()
     }
 
     pub(crate) fn clock_now_ms(&self) -> u64 {
