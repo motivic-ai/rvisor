@@ -2691,7 +2691,7 @@ impl NetSubsystem {
                         let ifindex: i32 = if v4.is_loopback() { 1 } else { 2 };
                         let mut data = Vec::with_capacity(12);
                         data.extend_from_slice(&ifindex.to_ne_bytes());
-                        data.extend_from_slice(&[0u8; 4]);
+                        data.extend_from_slice(&v4.octets());
                         data.extend_from_slice(&v4.octets());
                         extra_cmsgs.push(LinuxCmsg::Raw {
                             level: 0,     // IPPROTO_IP
@@ -3393,10 +3393,10 @@ impl FileOps for InetSocketFileOps {
                 if ethtool_cmd != ETHTOOL_GET_TS_INFO {
                     return Err(net_errno::EOPNOTSUPP);
                 }
-                // `struct ethtool_ts_info` (48 bytes on Linux):
+                // `struct ethtool_ts_info` (44 bytes on Linux: 11 x 4-byte fields):
                 // cmd (u32), so_timestamping (u32), phc_index (i32), tx_types (u32),
                 // tx_reserved[3] (12), rx_filters (u32), rx_reserved[3] (12).
-                let mut tsi = [0u8; 48];
+                let mut tsi = [0u8; 44];
                 tsi[0..4].copy_from_slice(&ETHTOOL_GET_TS_INFO.to_ne_bytes());
                 // SOF_TIMESTAMPING_SOFTWARE | RX_SOFTWARE | TX_SOFTWARE
                 tsi[4..8].copy_from_slice(&0x1au32.to_ne_bytes());

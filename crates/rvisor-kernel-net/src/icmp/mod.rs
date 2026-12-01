@@ -515,12 +515,17 @@ impl IcmpEngine {
             Some(d) => d,
             None => self.remote_ips[idx].ok_or(net_errno::EDESTADDRREQ)?,
         };
-        if ICMP_HDR_LEN.saturating_add(payload.len()) > 65_535 {
-            return Err(net_errno::EMSGSIZE);
-        }
         let mut row = IcmpSockRow::decode(self.rows.row_bytes(idx));
         if dst_ip.version != row.ip_version {
             return Err(net_errno::EAFNOSUPPORT);
+        }
+        let max_exceeded = if row.ip_version == 4 {
+            icmp_packet_len(4, payload.len()) > 65_535
+        } else {
+            ICMP_HDR_LEN.saturating_add(payload.len()) > 65_535
+        };
+        if max_exceeded {
+            return Err(net_errno::EMSGSIZE);
         }
         if row.bound == 0 {
             let eid = self.alloc_echo_id(row.ip_version)?;
@@ -650,15 +655,23 @@ impl IcmpEngine {
         }
         let idx = id.index as usize;
         let row = IcmpSockRow::decode(self.rows.row_bytes(idx));
-        if row.bound != 0 {
-            self.release_echo_id(row.ip_version, row.echo_id);
-        }
         self.rx_queues[idx].clear();
         self.sockopts[idx] = SocketOptions::default();
         self.remote_ips[idx] = None;
         IcmpSockRow::default().encode(self.rows.row_bytes_mut(idx));
         self.write_gen(idx, id.generation.wrapping_add(1));
         self.free_list.push(id.index);
+        if row.bound != 0 {
+            let still_in_use = (0..self.next_slot as usize).any(|i| {
+                let other = IcmpSockRow::decode(self.rows.row_bytes(i));
+                other.bound != 0
+                    && other.ip_version == row.ip_version
+                    && other.echo_id == row.echo_id
+            });
+            if !still_in_use {
+                self.release_echo_id(row.ip_version, row.echo_id);
+            }
+        }
         Ok(())
     }
 
