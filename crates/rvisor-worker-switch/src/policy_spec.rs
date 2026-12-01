@@ -446,7 +446,10 @@ fn validate_domain_pattern(bytes: &[u8]) -> Result<(), NetPolicySpecError> {
         return Err(NetPolicySpecError::InvalidDomainPattern);
     }
     for label in body.split(|&b| b == b'.') {
-        if label.is_empty() {
+        if label.is_empty() || label.len() > 63 {
+            return Err(NetPolicySpecError::InvalidDomainPattern);
+        }
+        if label.starts_with(b"-") || label.ends_with(b"-") {
             return Err(NetPolicySpecError::InvalidDomainPattern);
         }
         if !label
@@ -705,7 +708,8 @@ mod tests {
 
         // Total length over MAX_NET_POLICY_SPEC_BYTES (8192) despite valid rule counts:
         // 40 rules * (2 + 220) = 8800 bytes + 12 header = 8812 bytes.
-        let long_dom = "a".repeat(220);
+        let long_dom = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(28));
+        assert_eq!(long_dom.len(), 220);
         let over_size = NetPolicySpec {
             domain_rules: vec![(RuleAction::Allow, long_dom); 40],
             ..NetPolicySpec::default()
@@ -729,7 +733,9 @@ mod tests {
 
         // Exactly MAX_NET_POLICY_SPEC_BYTES is accepted!
         // Header (12) + 32 domain rules of 253 bytes (32 * 255 = 8160) + 1 domain rule of 18 bytes (20) = 8192.
-        let mut exact_rules = vec![(RuleAction::Allow, "a".repeat(253)); 32];
+        let max_dom = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
+        assert_eq!(max_dom.len(), MAX_NET_POLICY_DOMAIN_LEN);
+        let mut exact_rules = vec![(RuleAction::Allow, max_dom); 32];
         exact_rules.push((RuleAction::Allow, "b".repeat(18)));
         let exact = NetPolicySpec {
             domain_rules: exact_rules,
@@ -893,6 +899,8 @@ mod tests {
         );
         check_both("*.Example.com", NetPolicySpecError::UppercaseDomainPattern);
 
+        let label_64 = "a".repeat(64);
+        let label_64_sub = format!("{label_64}.example.com");
         for invalid in [
             ".example.com",
             "example.com.",
@@ -907,6 +915,15 @@ mod tests {
             "a/b.example.com",
             "a b.example.com",
             "example.com:443",
+            "-example.com",
+            "example-.com",
+            "api.-bad.example.com",
+            "api.bad-.example.com",
+            "*.-example.com",
+            "*.example-.com",
+            "-.example.com",
+            label_64.as_str(),
+            label_64_sub.as_str(),
         ] {
             check_both(invalid, NetPolicySpecError::InvalidDomainPattern);
         }

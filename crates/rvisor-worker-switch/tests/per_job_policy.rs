@@ -12,8 +12,8 @@ use rvisor_worker_switch::{
     InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock,
     MockUpstreamResolver, NetPolicySpec, NicFrame, PortRange, RateLimits, RuleAction,
     SandboxRegistration, Switch, SwitchConfig, UdpTunnelTransport, WardenNicHandle,
-    build_ipv4_tcp_packet, build_ipv4_udp_packet, decode_and_compile, ipv4_header_checksum,
-    tcp_flags,
+    build_ipv4_tcp_packet, build_ipv4_udp_packet, decode_and_compile, internet_checksum,
+    ipv4_header_checksum, tcp_flags,
 };
 
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 42);
@@ -46,6 +46,8 @@ fn icmp_echo(echo_id: u16, dst: Ipv4Addr) -> Vec<u8> {
     pkt.extend_from_slice(&[8, 0, 0, 0, id_hi, id_lo, 0, 1]);
     let ip_sum = ipv4_header_checksum(&pkt[..20]);
     pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    let icmp_sum = internet_checksum(&pkt[20..]);
+    pkt[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
     pkt
 }
 
@@ -90,6 +92,20 @@ fn two_sandboxes_same_tenant_and_network_enforce_distinct_policy_specs() {
     .encode()
     .unwrap();
 
+    // Sandbox C: default allow, deny 203.0.113.0/24 any ports 443..=443.
+    let spec_c_bytes = NetPolicySpec {
+        default_action: RuleAction::Allow,
+        allow_http_host_on_port_80: false,
+        cidr_rules: vec![
+            CidrRule::deny(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+                .with_proto(CidrProto::Any)
+                .with_ports(PortRange { lo: 443, hi: 443 }),
+        ],
+        domain_rules: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+
     let register = |job_id: JobId, port_base: u16, spec_bytes: &[u8]| -> WardenNicHandle {
         let (port, warden) = InMemoryNicPort::pair(256);
         let policy = decode_and_compile(spec_bytes).unwrap();
@@ -118,6 +134,7 @@ fn two_sandboxes_same_tenant_and_network_enforce_distinct_policy_specs() {
 
     let warden_a = register(JobId::new(1, 1), 10_000, &spec_a_bytes);
     let warden_b = register(JobId::new(1, 2), 10_100, &spec_b_bytes);
+    let warden_c = register(JobId::new(1, 3), 400, &spec_c_bytes);
 
     let send = |warden: &WardenNicHandle, frame: Vec<u8>| -> usize {
         sink.take_all();
@@ -153,7 +170,17 @@ fn two_sandboxes_same_tenant_and_network_enforce_distinct_policy_specs() {
     assert_eq!(send(&warden_b, udp_pkt(10_104, target_8, 53)), 1);
     assert_eq!(switch.stats().egress_policy_drops, 5);
 
-    // Metadata remains blocked even under B's default-allow spec.
+    // Sandbox C: port-range deny on any/443 does not match ICMP (even with echo_id 443),
+    // while TCP 443 to 203.0.113.7 is denied.
+    assert_eq!(send(&warden_c, icmp_echo(443, target_7)), 1);
+    assert_eq!(switch.stats().egress_policy_drops, 5);
+
+    assert_eq!(send(&warden_c, tcp_syn(401, target_7, 443)), 0);
+    assert_eq!(switch.stats().egress_policy_drops, 6);
+
+    // Metadata remains blocked even under B's default-allow spec, counted as a protected-range
+    // drop before the sandbox policy runs.
+    assert_eq!(switch.stats().egress_protected_range_drops, 0);
     assert_eq!(
         send(
             &warden_b,
@@ -161,4 +188,6 @@ fn two_sandboxes_same_tenant_and_network_enforce_distinct_policy_specs() {
         ),
         0
     );
+    assert_eq!(switch.stats().egress_protected_range_drops, 1);
+    assert_eq!(switch.stats().egress_policy_drops, 6);
 }

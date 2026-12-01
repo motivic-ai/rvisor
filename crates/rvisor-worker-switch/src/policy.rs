@@ -882,14 +882,7 @@ impl SandboxPolicyEngine {
 
         // 1. Ordered CIDR rules (first match wins).
         for rule in &self.policy.cidr_rules {
-            let ports_match = rule.ports.is_all()
-                || match parsed.transport {
-                    TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. } => {
-                        rule.ports.contains(dst_port)
-                    }
-                    TransportMeta::Icmp { .. } | TransportMeta::Other => false,
-                };
-            if rule.cidr.contains(dst_ip) && rule.proto.matches(parsed.proto) && ports_match {
+            if cidr_rule_matches(rule, parsed) {
                 return match rule.action {
                     RuleAction::Deny => EgressDecision::Deny(PolicyDropReason::CidrDenied),
                     RuleAction::Allow => {
@@ -1119,6 +1112,31 @@ impl SandboxPolicyEngine {
             FlowState::Denied => Some(ExportedVerdict::Denied),
             FlowState::Inspecting(_) => None,
         }
+    }
+}
+
+fn cidr_rule_matches(rule: &CidrRule, parsed: &ParsedIpPacket) -> bool {
+    if !rule.cidr.contains(parsed.dst_ip) {
+        return false;
+    }
+    // IPv6 extension headers are not walked, so behind one the upper-layer protocol is
+    // unknown: a deny rule takes the packet, an allow rule does not.
+    let deny = rule.action == RuleAction::Deny;
+    let proto_unknown = parsed.is_v6
+        && !matches!(
+            parsed.proto,
+            IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ICMP | IPPROTO_ICMPV6
+        );
+    let proto_match = rule.proto.matches(parsed.proto) || (deny && proto_unknown);
+    if rule.ports.is_all() {
+        return proto_match;
+    }
+    match parsed.transport {
+        TransportMeta::Tcp { dst_port, .. } | TransportMeta::Udp { dst_port, .. } => {
+            proto_match && rule.ports.contains(dst_port)
+        }
+        TransportMeta::Icmp { .. } => false,
+        TransportMeta::Other => deny && proto_match,
     }
 }
 
@@ -1859,6 +1877,30 @@ mod tests {
         );
     }
 
+    fn build_ipv4_icmp_echo(src: Ipv4Addr, dst: Ipv4Addr, echo_id: u16) -> Vec<u8> {
+        let mut pkt = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, IPPROTO_ICMP, 0, 0];
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
+        let [id_hi, id_lo] = echo_id.to_be_bytes();
+        pkt.extend_from_slice(&[8, 0, 0, 0, id_hi, id_lo, 0, 1]);
+        let ip_sum = crate::address::ipv4_header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        let icmp_sum = crate::address::internet_checksum(&pkt[20..]);
+        pkt[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
+        pkt
+    }
+
+    fn refragment_ipv4(mut pkt: Vec<u8>, len: usize, more: bool, offset: usize) -> Vec<u8> {
+        pkt.truncate(len);
+        pkt[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        let field = (u16::from(more) << 13) | (offset / 8) as u16;
+        pkt[6..8].copy_from_slice(&field.to_be_bytes());
+        pkt[10..12].copy_from_slice(&[0, 0]);
+        let sum = crate::address::ipv4_header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+        pkt
+    }
+
     #[test]
     fn port_range_matching_and_non_all_never_matches_icmp() {
         assert!(PortRange::ALL.is_all());
@@ -1898,14 +1940,180 @@ mod tests {
             EgressDecision::Deny(PolicyDropReason::CidrDenied)
         );
 
-        let mut icmp = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, IPPROTO_ICMP, 0, 0];
-        icmp.extend_from_slice(&src.octets());
-        icmp.extend_from_slice(&dst.octets());
-        icmp.extend_from_slice(&[8, 0, 0xf7, 0xfe, 0, 1, 0, 0]);
-        let sum = crate::address::ipv4_header_checksum(&icmp[..20]);
-        icmp[10..12].copy_from_slice(&sum.to_be_bytes());
+        let icmp = build_ipv4_icmp_echo(src, dst, 443);
+        assert_eq!(crate::address::internet_checksum(&icmp[20..]), 0);
+        let parsed_icmp = parse_ip_packet(&icmp).unwrap();
         assert_eq!(
+            parsed_icmp.transport,
+            TransportMeta::Icmp {
+                icmp_type: 8,
+                icmp_code: 0,
+                echo_id: Some(443),
+            }
+        );
+        assert_eq!(
+            engine.evaluate_egress(&parsed_icmp, icmp, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+    }
+
+    #[test]
+    fn port_range_deny_fails_closed_on_unreadable_l4() {
+        let policy = EgressPolicy {
+            default_action: RuleAction::Allow,
+            cidr_rules: vec![
+                CidrRule::deny(IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24))
+                    .with_proto(CidrProto::Tcp)
+                    .with_ports(PortRange { lo: 22, hi: 22 }),
+                CidrRule::deny(IpCidr::v6("2001:db8::".parse().unwrap(), 32))
+                    .with_proto(CidrProto::Tcp)
+                    .with_ports(PortRange { lo: 22, hi: 22 }),
+            ],
+            ..EgressPolicy::deny_all()
+        };
+        let mut engine = SandboxPolicyEngine::new(policy);
+
+        let src4 = Ipv4Addr::new(198, 51, 100, 1);
+        let dst4 = Ipv4Addr::new(203, 0, 113, 7);
+        let src6: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let dst6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+
+        // IPv4 tiny first fragment (MF set, 8 bytes of TCP header < 20 bytes) -> Denied.
+        let whole = build_ipv4_tcp_packet(src4, dst4, 40_000, 22, 1, 0, tcp_flags::SYN, 65535, &[]);
+        let tiny_first = refragment_ipv4(whole.clone(), 28, true, 0);
+        let parsed_first = parse_ip_packet(&tiny_first).unwrap();
+        assert_eq!(parsed_first.transport, TransportMeta::Other);
+        assert_eq!(
+            engine.evaluate_egress(&parsed_first, tiny_first, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+
+        // IPv4 non-first fragment (fragment offset != 0, protocol TCP) -> Denied.
+        let mut second = whole[..20].to_vec();
+        second.extend_from_slice(&whole[28..40]);
+        let non_first = refragment_ipv4(second, 32, false, 8);
+        let parsed_second = parse_ip_packet(&non_first).unwrap();
+        assert!(parsed_second.is_non_first_fragment);
+        assert_eq!(parsed_second.transport, TransportMeta::Other);
+        assert_eq!(
+            engine.evaluate_egress(&parsed_second, non_first, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+
+        // IPv6 packet with an 8-byte Hop-by-Hop header before TCP -> Denied.
+        let mut hop = crate::address::build_ipv6_tcp_packet(
+            src6,
+            dst6,
+            40_001,
+            22,
+            1,
+            0,
+            tcp_flags::SYN,
+            65535,
+            &[],
+        );
+        let payload_len = u16::from_be_bytes([hop[4], hop[5]]) + 8;
+        hop[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        hop[6] = 0; // Hop-by-Hop Options
+        hop.splice(40..40, [IPPROTO_TCP, 0, 1, 4, 0, 0, 0, 0]);
+        let parsed_hop = parse_ip_packet(&hop).unwrap();
+        assert!(parsed_hop.is_v6);
+        assert_eq!(parsed_hop.transport, TransportMeta::Other);
+        assert_eq!(
+            engine.evaluate_egress(&parsed_hop, hop, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+
+        // Unfragmented TCP SYN to port 23 -> Allowed.
+        let tcp_23 =
+            build_ipv4_tcp_packet(src4, dst4, 40_002, 23, 1, 0, tcp_flags::SYN, 65535, &[]);
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&tcp_23).unwrap(), tcp_23, 0),
+            EgressDecision::Allow(_)
+        ));
+        let tcp6_23 = crate::address::build_ipv6_tcp_packet(
+            src6,
+            dst6,
+            40_002,
+            23,
+            1,
+            0,
+            tcp_flags::SYN,
+            65535,
+            &[],
+        );
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&tcp6_23).unwrap(), tcp6_23, 0),
+            EgressDecision::Allow(_)
+        ));
+
+        // Unfragmented UDP to port 22 -> Allowed (rule is tcp-only).
+        let udp_22 = crate::address::build_ipv4_udp_packet(src4, dst4, 40_003, 22, b"hi");
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&udp_22).unwrap(), udp_22, 0),
+            EgressDecision::Allow(_)
+        ));
+        let udp6_22 = crate::address::build_ipv6_udp_packet(src6, dst6, 40_003, 22, b"hi");
+        assert!(matches!(
+            engine.evaluate_egress(&parse_ip_packet(&udp6_22).unwrap(), udp6_22, 0),
+            EgressDecision::Allow(_)
+        ));
+
+        // ICMP echo -> Allowed.
+        let icmp = build_ipv4_icmp_echo(src4, dst4, 22);
+        assert!(matches!(
             engine.evaluate_egress(&parse_ip_packet(&icmp).unwrap(), icmp, 0),
+            EgressDecision::Allow(_)
+        ));
+    }
+
+    #[test]
+    fn proto_scoped_rules_fail_closed_behind_ipv6_extension_headers() {
+        let net = IpCidr::v6("2001:db8::".parse().unwrap(), 32);
+        let src: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let hop_by_hop_tcp = || {
+            let mut pkt = crate::address::build_ipv6_tcp_packet(
+                src,
+                dst,
+                40_001,
+                443,
+                1,
+                0,
+                tcp_flags::SYN,
+                65535,
+                &[],
+            );
+            let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) + 8;
+            pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            pkt[6] = 0;
+            pkt.splice(40..40, [IPPROTO_TCP, 0, 1, 4, 0, 0, 0, 0]);
+            pkt
+        };
+
+        let mut deny_tcp = SandboxPolicyEngine::new(EgressPolicy {
+            default_action: RuleAction::Allow,
+            cidr_rules: vec![CidrRule::deny(net).with_proto(CidrProto::Tcp)],
+            ..EgressPolicy::deny_all()
+        });
+        let pkt = hop_by_hop_tcp();
+        assert_eq!(
+            deny_tcp.evaluate_egress(&parse_ip_packet(&pkt).unwrap(), pkt, 0),
+            EgressDecision::Deny(PolicyDropReason::CidrDenied)
+        );
+        let udp = crate::address::build_ipv6_udp_packet(src, dst, 40_002, 443, b"hi");
+        assert!(matches!(
+            deny_tcp.evaluate_egress(&parse_ip_packet(&udp).unwrap(), udp, 0),
+            EgressDecision::Allow(_)
+        ));
+
+        let mut allow_tcp = SandboxPolicyEngine::new(EgressPolicy {
+            cidr_rules: vec![CidrRule::allow(net).with_proto(CidrProto::Tcp)],
+            ..EgressPolicy::deny_all()
+        });
+        let pkt = hop_by_hop_tcp();
+        assert_eq!(
+            allow_tcp.evaluate_egress(&parse_ip_packet(&pkt).unwrap(), pkt, 0),
             EgressDecision::Deny(PolicyDropReason::CidrDenied)
         );
     }

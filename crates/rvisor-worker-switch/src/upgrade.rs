@@ -42,6 +42,10 @@ pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 /// Minimum accepted wire protocol version for switch live-upgrade control messages.
 pub const MIN_SWITCH_UPGRADE_VERSION: u16 = 1;
 
+/// Wire protocol version that introduced per-CIDR-rule destination port ranges
+/// (`port_lo: u16, port_hi: u16` LE after `action`).
+const SWITCH_UPGRADE_PORTS_VERSION: u16 = 2;
+
 /// Latest wire protocol version for switch live-upgrade control messages
 /// (v2 adds `port_lo: u16, port_hi: u16` LE after `action` on each CIDR rule).
 pub const SWITCH_UPGRADE_VERSION: u16 = 2;
@@ -199,7 +203,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v1)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v1/v2)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -767,7 +771,7 @@ impl Switch {
                 .any(|r| !r.ports.is_all())
         });
         let version = if has_ports {
-            SWITCH_UPGRADE_VERSION
+            SWITCH_UPGRADE_PORTS_VERSION
         } else {
             MIN_SWITCH_UPGRADE_VERSION
         };
@@ -1134,7 +1138,7 @@ fn decode_prepare_body(
     version: u16,
     policy_token_key: &[u8; 32],
 ) -> Result<DecodedPrepare, SwitchUpgradeError> {
-    let include_ports = version >= SWITCH_UPGRADE_VERSION;
+    let include_ports = version >= SWITCH_UPGRADE_PORTS_VERSION;
     let mut r = WireReader::new(body);
     let count = r.read_u32()? as usize;
     if count > MAX_UPGRADE_SANDBOXES {
