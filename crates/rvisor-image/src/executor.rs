@@ -560,12 +560,8 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                         .map_or("", |(_, r)| r.config().working_dir.as_str()),
                 ),
             };
-            check_stage_config_env(
-                current_image.as_ref().map(|(_, r)| r),
-                &[],
-                stage.stage_index,
-                0,
-            )?;
+            let cur = current_image.as_ref().map(|(_, r)| r);
+            check_stage_config_env(cur, &[], stage.stage_index, 0)?;
             check_workdir_len(&base_workdir, stage.stage_index, 0)?;
             stage_base_workdirs.insert(stage.stage_index, base_workdir.clone());
 
@@ -574,10 +570,10 @@ impl<'a, S: BlobStore + ?Sized> ImageBuildExecutor<'a, S> {
                 let step = &effective_step(step, &base_workdir, cur);
                 match &step.kind {
                     BuildStepKind::Env(kvs) => {
-                        check_stage_config_env(cur, kvs, stage.stage_index, step.step_index)?;
+                        check_stage_config_env(cur, kvs, stage.stage_index, step.step_index)?
                     }
                     BuildStepKind::Workdir(wd) => {
-                        check_workdir_len(wd, stage.stage_index, step.step_index)?;
+                        check_workdir_len(wd, stage.stage_index, step.step_index)?
                     }
                     _ => {}
                 }

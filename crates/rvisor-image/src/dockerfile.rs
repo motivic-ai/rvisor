@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::build::KvMap;
+use crate::build::{KvMap, PlanBudget};
 use crate::error::ImageError;
 use crate::json::JsonValue;
 
@@ -744,6 +744,7 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
     // Phase 3: Parse instructions into global ARGs + stages.
     let mut global_args: Vec<ArgDecl> = Vec::new();
     let mut global_arg_values = KvMap::default();
+    let mut budget = PlanBudget::default();
     let mut stages: Vec<Stage> = Vec::new();
     let mut stage_name_to_idx: HashMap<String, usize> = HashMap::new();
 
@@ -760,6 +761,7 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
                 directives.escape,
                 &global_arg_values.map,
                 &stage_name_to_idx,
+                &mut budget,
             )?;
             if let Some(name) = &stage.name {
                 let lower = name.to_ascii_lowercase();
@@ -780,18 +782,13 @@ fn parse_dockerfile(input: &str) -> Result<Dockerfile, ImageError> {
                 let decls = parse_arg(stmt.line, rest, directives.escape)?;
                 for decl in decls {
                     if let Some(raw_def) = &decl.raw_default {
-                        let expanded =
-                            expand_word(raw_def, &global_arg_values.map, directives.escape)
-                                .map_err(|e| with_line(e, stmt.line))?;
+                        let n = global_args.len();
+                        let s = expand_word(raw_def, &global_arg_values.map, directives.escape)
+                            .map_err(|e| with_line(e, stmt.line))?;
                         global_arg_values
-                            .insert(&decl.name, &expanded, false, (None, global_args.len()))
-                            .map_err(|e| match e {
-                                ImageError::BuildPlan(message) => ImageError::DockerfileParse {
-                                    line: stmt.line,
-                                    message,
-                                },
-                                other => other,
-                            })?;
+                            .insert(&decl.name, &s, false, (None, n))
+                            .and_then(|()| budget.charge(s.len(), (None, Some(n))))
+                            .map_err(|e| with_line(e, stmt.line))?;
                     }
                     global_args.push(decl);
                 }
@@ -1180,6 +1177,7 @@ fn parse_from(
     escape: char,
     global_args: &BTreeMap<String, String>,
     prior_stages: &HashMap<String, usize>,
+    budget: &mut PlanBudget,
 ) -> Result<Stage, ImageError> {
     let (flags, remainder) = split_leading_flags(rest, escape);
     let mut platform_raw: Option<String> = None;
@@ -1230,13 +1228,14 @@ fn parse_from(
         }
     };
 
-    let platform = match &platform_raw {
-        Some(raw) => Some(expand_vars(raw, global_args, escape).map_err(|e| with_line(e, line))?),
-        None => None,
+    let loc = (Some(stage_index), None);
+    let mut exp = |raw: &str| {
+        expand_vars(raw, global_args, escape)
+            .and_then(|s| budget.charge(s.len(), loc).map(|()| s))
+            .map_err(|e| with_line(e, line))
     };
-
-    let expanded_base =
-        expand_vars(&base_raw, global_args, escape).map_err(|e| with_line(e, line))?;
+    let platform = platform_raw.as_deref().map(&mut exp).transpose()?;
+    let expanded_base = exp(&base_raw)?;
     let base = resolve_stage_base(&expanded_base, prior_stages);
 
     Ok(Stage {
@@ -2033,7 +2032,7 @@ fn has_unquoted_eq(tok: &str, escape: char) -> bool {
 
 fn with_line(err: ImageError, line: usize) -> ImageError {
     match err {
-        ImageError::DockerfileParse { line: 0, message } => {
+        ImageError::DockerfileParse { line: 0, message } | ImageError::BuildPlan(message) => {
             ImageError::DockerfileParse { line, message }
         }
         other => other,

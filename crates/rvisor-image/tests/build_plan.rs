@@ -1250,9 +1250,10 @@ fn workdir_exact_bound_and_one_over_stage_workdir_bytes_cap() {
 fn steps_times_env_bounded_by_plan_retained_bytes_cap() {
     // One ENV just under 1 MiB followed by cheap one-line steps.
     let val_len = MAX_STAGE_ENV_BYTES - 16;
-    let shell_bytes = "/bin/sh".len() + "-c".len();
-    let step0_charge = shell_bytes + val_len;
-    let per_step_charge = (1 + val_len) + shell_bytes;
+    let overhead = 64;
+    let shell_charge = "/bin/sh".len() + "-c".len() + 2 * overhead;
+    let step0_charge = "scratch".len() + shell_charge + val_len;
+    let per_step_charge = (1 + val_len + overhead) + shell_charge;
     let max_extra_steps = (MAX_PLAN_RETAINED_BYTES - step0_charge) / per_step_charge;
 
     let mut under = format!("FROM scratch\nENV A={}\n", "a".repeat(val_len));
@@ -1410,4 +1411,231 @@ CMD ["--serve"]
     assert_eq!(plan.stages.len(), 2);
     assert_eq!(plan.target_stage().name.as_deref(), Some("runtime"));
     assert_eq!(plan.target_stage().steps.len(), 5);
+}
+
+#[test]
+fn stage_inheritance_clone_refused_by_plan_retained_bytes_cap() {
+    let make_df = |children: usize| {
+        let mut src = String::from("FROM scratch AS b\nENV A=0123456789abcde\n");
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        for _ in 0..children {
+            src.push_str("FROM b\n");
+        }
+        src
+    };
+
+    let df_ok = Dockerfile::parse(&make_df(10)).expect("parse small stage inheritance");
+    BuildPlan::compile(&df_ok, &BuildOptions::default())
+        .expect("small count of inherited stages should compile");
+
+    let df_over = Dockerfile::parse(&make_df(70)).expect("parse large stage inheritance");
+    let err = BuildPlan::compile(&df_over, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(err, &["FROM", "MAX_PLAN_RETAINED_BYTES"]);
+}
+
+#[test]
+fn parse_from_expansion_refused_by_plan_retained_bytes_cap() {
+    let make_df = |stages: usize| {
+        let mut src = String::from("ARG A=0123456789abcde\n");
+        for _ in 0..16 {
+            src.push_str("ARG A=$A$A\n");
+        }
+        for _ in 0..stages {
+            src.push_str("FROM --platform=linux/$A $A\n");
+        }
+        src
+    };
+
+    let df_ok = Dockerfile::parse(&make_df(5)).expect("parse small FROM expansion");
+    BuildPlan::compile(&df_ok, &BuildOptions::default())
+        .expect("small count of expanded FROM stages should compile");
+
+    let err = Dockerfile::parse(&make_df(40)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ImageError::DockerfileParse { line, ref message }
+                if line > 17 && message.contains("MAX_PLAN_RETAINED_BYTES")
+        ),
+        "expected DockerfileParse naming FROM line and MAX_PLAN_RETAINED_BYTES, got {err:?}"
+    );
+}
+
+#[test]
+fn shell_empty_elements_structural_overhead_refused_by_plan_retained_bytes_cap() {
+    let make_df = |elems: usize, runs: usize| {
+        let mut src = String::from("FROM scratch\nSHELL [");
+        for i in 0..elems {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str("\"\"");
+        }
+        src.push_str("]\n");
+        for _ in 0..runs {
+            src.push_str("RUN a\n");
+        }
+        src
+    };
+
+    let df_ok = Dockerfile::parse(&make_df(4096, 10)).expect("parse small empty SHELL");
+    BuildPlan::compile(&df_ok, &BuildOptions::default())
+        .expect("small RUN count with empty SHELL elements should compile");
+
+    let df_over = Dockerfile::parse(&make_df(4096, 260)).expect("parse large empty SHELL");
+    let err = BuildPlan::compile(&df_over, &BuildOptions::default()).unwrap_err();
+    assert_build_plan_err(err, &["stage 0", "MAX_PLAN_RETAINED_BYTES"]);
+}
+
+#[test]
+fn global_arg_overwrite_loop_refused_by_parse_and_plan_budgets() {
+    // 1. Parse-time global `ARG A=$A` overwrite loop.
+    let make_loop_df = |overwrites: usize| {
+        let mut src = String::from("ARG A=0123456789abcde\n");
+        for _ in 0..16 {
+            src.push_str("ARG A=$A$A\n");
+        }
+        for _ in 0..overwrites {
+            src.push_str("ARG A=$A\n");
+        }
+        src.push_str("FROM scratch\n");
+        src
+    };
+
+    let df_ok = Dockerfile::parse(&make_loop_df(10)).expect("parse small global ARG loop");
+    BuildPlan::compile(&df_ok, &BuildOptions::default())
+        .expect("small global ARG overwrite count should compile");
+
+    let err_parse = Dockerfile::parse(&make_loop_df(70)).unwrap_err();
+    assert!(
+        matches!(
+            err_parse,
+            ImageError::DockerfileParse { line, ref message }
+                if line > 17 && message.contains("MAX_PLAN_RETAINED_BYTES")
+        ),
+        "expected DockerfileParse naming ARG line and MAX_PLAN_RETAINED_BYTES, got {err_parse:?}"
+    );
+
+    // 2. Compile-time global `ARG A` overwrite loop via `--build-arg`.
+    let make_override_df = |overwrites: usize| {
+        let mut src = String::new();
+        for _ in 0..overwrites {
+            src.push_str("ARG A\n");
+        }
+        src.push_str("FROM scratch\n");
+        src
+    };
+    let opts = BuildOptions::default().with_build_arg("A", "a".repeat(983_040));
+
+    let df_ov_ok =
+        Dockerfile::parse(&make_override_df(10)).expect("parse small global ARG override loop");
+    BuildPlan::compile(&df_ov_ok, &opts).expect("small global ARG override count should compile");
+
+    let df_ov_over =
+        Dockerfile::parse(&make_override_df(70)).expect("parse large global ARG override loop");
+    let err_compile = BuildPlan::compile(&df_ov_over, &opts).unwrap_err();
+    assert_build_plan_err(err_compile, &["global ARG", "MAX_PLAN_RETAINED_BYTES"]);
+
+    // 3. Compile-time global `ARG B=$A` expansion loop fed by `--build-arg A` (expands to ""
+    // at parse time so `Dockerfile::parse` succeeds and `BuildPlan::compile` enforces the cap).
+    let make_compile_exp_df = |overwrites: usize| {
+        let mut src = String::from("ARG A\n");
+        for _ in 0..overwrites {
+            src.push_str("ARG B=$A\n");
+        }
+        src.push_str("FROM scratch\n");
+        src
+    };
+    let opts_half = BuildOptions::default().with_build_arg("A", "a".repeat(500 * 1024));
+    let df_exp_ok =
+        Dockerfile::parse(&make_compile_exp_df(10)).expect("parse small compile ARG expansion");
+    BuildPlan::compile(&df_exp_ok, &opts_half)
+        .expect("small compile global ARG expansion count should compile");
+
+    let df_exp_over =
+        Dockerfile::parse(&make_compile_exp_df(135)).expect("parse large compile ARG expansion");
+    let err_exp = BuildPlan::compile(&df_exp_over, &opts_half).unwrap_err();
+    assert_build_plan_err(err_exp, &["global ARG", "MAX_PLAN_RETAINED_BYTES"]);
+}
+
+#[test]
+fn executor_base_env_workdir_and_stage_arg_edge_cases() {
+    // 1. Bare stage `ARG X` preserves earlier stage default over global `ARG X`.
+    let df = Dockerfile::parse("ARG X=global\nFROM scratch\nARG X=stage\nARG X\nENV OUT=$X\n")
+        .expect("parse stage ARG shadowing Dockerfile");
+    let plan = BuildPlan::compile(&df, &BuildOptions::default()).expect("compile stage ARG test");
+    assert_eq!(
+        plan.stages[0].steps[2].kind,
+        BuildStepKind::Env(vec![("OUT".into(), "stage".into())])
+    );
+
+    // 2. Executor rejects base image already over MAX_STAGE_ENV_BYTES with 0 ENV steps,
+    // allows overwriting an existing base key at exact cap, and rejects base + relative WORKDIR
+    // exceeding MAX_STAGE_WORKDIR_BYTES.
+    let tmp = TempDir::new("exec-edge");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let ctx_dir = TempDir::new("exec-edge-ctx");
+
+    let over_base = ingest_single_binary(
+        &store,
+        "/bin/app",
+        b"x",
+        ImageConfig {
+            env: vec![format!("BIG={}", "a".repeat(MAX_STAGE_ENV_BYTES))],
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    write_file(&ctx_dir.path().join("Dockerfile"), b"FROM base:over\n");
+    let ctx_over = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let err_base_env = ImageBuildExecutor::new(&store)
+        .execute_spec(
+            &ImageBuildSpec::new(ctx_over.image_id)
+                .with_stage_base_blob("base:over", over_base.image_id),
+        )
+        .unwrap_err();
+    assert_build_plan_err(err_base_env, &["stage 0", "MAX_STAGE_ENV_BYTES"]);
+
+    let exact_base = ingest_single_binary(
+        &store,
+        "/bin/app",
+        b"x",
+        ImageConfig {
+            env: vec![format!("K={}", "a".repeat(MAX_STAGE_ENV_BYTES - 1))],
+            working_dir: format!("/{}", "d".repeat(MAX_STAGE_WORKDIR_BYTES - 10)),
+            ..ImageConfig::default()
+        },
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    write_file(
+        &ctx_dir.path().join("Dockerfile"),
+        b"FROM base:exact\nENV K=short\n",
+    );
+    let ctx_ow = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    ImageBuildExecutor::new(&store)
+        .execute_spec(
+            &ImageBuildSpec::new(ctx_ow.image_id)
+                .with_stage_base_blob("base:exact", exact_base.image_id),
+        )
+        .expect("overwriting existing base ENV key at exact cap should succeed");
+
+    write_file(
+        &ctx_dir.path().join("Dockerfile"),
+        b"FROM base:exact\nWORKDIR sub/toolongpath\n",
+    );
+    let ctx_wd = ingest_build_context(&store, ctx_dir.path(), &IngestOptions::default()).unwrap();
+    let err_wd = ImageBuildExecutor::new(&store)
+        .execute_spec(
+            &ImageBuildSpec::new(ctx_wd.image_id)
+                .with_stage_base_blob("base:exact", exact_base.image_id),
+        )
+        .unwrap_err();
+    assert_build_plan_err(
+        err_wd,
+        &["stage 0", "instruction 0", "MAX_STAGE_WORKDIR_BYTES"],
+    );
 }

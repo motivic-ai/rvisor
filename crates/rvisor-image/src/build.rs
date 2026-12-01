@@ -43,8 +43,11 @@ pub const BUILD_STEP_ENTRY_LEN: usize = 36;
 /// Maximum permitted `.dockerignore` file size (4 MiB).
 const MAX_DOCKERIGNORE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Maximum total bytes retained across a compiled [`BuildPlan`] (64 MiB).
+/// Maximum total bytes retained across a compiled [`BuildPlan`] (64 MiB), counting expanded
+/// operands, per-step state snapshots, inherited stage states, and per-element structural overhead.
 pub const MAX_PLAN_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+/// Per-entry structural overhead charged for `BTreeMap` entries and `SHELL` elements.
+const STATE_ENTRY_OVERHEAD_BYTES: usize = 64;
 /// Maximum total bytes (keys plus values) in a stage's effective `ENV` map (1 MiB).
 pub const MAX_STAGE_ENV_BYTES: usize = 1024 * 1024;
 /// Maximum number of `ENV` variables in a stage's effective environment.
@@ -309,10 +312,14 @@ impl BuildPlan {
         let mut declared_global = KvMap::default();
         for (arg_idx, decl) in dockerfile.global_args.iter().enumerate() {
             let val = if let Some(v) = opts.build_args.get(&decl.name) {
-                declared_global.insert(&decl.name, v, false, (None, arg_idx))?
-            } else if let Some(raw) = &decl.raw_default {
-                let expanded = expand_word(raw, &global_vars, escape)?;
-                declared_global.insert(&decl.name, &expanded, false, (None, arg_idx))?
+                declared_global.insert(&decl.name, v, false, (None, arg_idx))?;
+                budget.charge(v.len(), (None, Some(arg_idx)))?;
+                v.clone()
+            } else if let Some(raw_def) = &decl.raw_default {
+                let v = expand_word(raw_def, &global_vars, escape)?;
+                declared_global.insert(&decl.name, &v, false, (None, arg_idx))?;
+                budget.charge(v.len(), (None, Some(arg_idx)))?;
+                v
             } else {
                 continue;
             };
@@ -354,11 +361,8 @@ impl BuildPlan {
         let mut stage_final_states: Vec<StageState> = Vec::with_capacity(dockerfile.stages.len());
 
         for (idx, stage) in dockerfile.stages.iter().enumerate() {
-            let expanded_base = charged(
-                &mut budget,
-                (idx, 0),
-                expand_vars(&stage.base_raw, &global_vars, escape),
-            )?;
+            let expanded_base = expand_vars(&stage.base_raw, &global_vars, escape)?;
+            budget.charge(expanded_base.len(), (Some(idx), None))?;
             if expanded_base.trim().is_empty() {
                 return Err(ImageError::BuildPlan(format!(
                     "stage {} (line {}) `FROM` expanded to empty image reference",
@@ -368,11 +372,8 @@ impl BuildPlan {
             let base = resolve_stage_base(&expanded_base, &prior_stage_names);
             let stage_platform = match &stage.platform_raw {
                 Some(raw_p) => {
-                    let expanded_p = charged(
-                        &mut budget,
-                        (idx, 0),
-                        expand_vars(raw_p, &global_vars, escape),
-                    )?;
+                    let expanded_p = expand_vars(raw_p, &global_vars, escape)?;
+                    budget.charge(expanded_p.len(), (Some(idx), None))?;
                     TargetPlatform::parse(&expanded_p)?
                 }
                 None => opts.target_platform.clone(),
@@ -392,7 +393,10 @@ impl BuildPlan {
                             "stage {idx} cannot derive from stage {parent_idx}"
                         )));
                     }
-                    stage_final_states[parent_idx].clone()
+                    let p = &stage_final_states[parent_idx];
+                    let bytes = state_snapshot_bytes(&p.env, None, &p.workdir, &p.user, &p.shell);
+                    budget.charge(bytes, (Some(idx), None))?;
+                    p.clone()
                 }
                 StageBase::Scratch | StageBase::Image(_) => StageState {
                     workdir: String::new(),
@@ -406,13 +410,9 @@ impl BuildPlan {
             let mut steps: Vec<BuildStep> = Vec::with_capacity(stage.instructions.len());
 
             for (step_idx, instr) in stage.instructions.iter().enumerate() {
-                let (loc, sloc) = ((idx, step_idx), (Some(idx), step_idx));
-                let snap = env.bytes
-                    + stage_args.bytes
-                    + workdir.len()
-                    + user.len()
-                    + shell.iter().map(String::len).sum::<usize>();
-                budget.charge(snap, idx, step_idx)?;
+                let (loc, sloc) = ((Some(idx), Some(step_idx)), (Some(idx), step_idx));
+                let snap = state_snapshot_bytes(&env, Some(&stage_args), &workdir, &user, &shell);
+                budget.charge(snap, loc)?;
 
                 let effective = effective_vars(&stage_args.map, &env.map);
                 let step_workdir = workdir.clone();
@@ -420,39 +420,37 @@ impl BuildPlan {
                 let step_shell = shell.clone();
                 let step_env = env.map.clone();
                 let step_args = stage_args.map.clone();
-                let mut exp =
-                    |s: &str| charged(&mut budget, loc, expand_vars(s, &effective, escape));
+                let mut exp = |s: &str| {
+                    let out = expand_vars(s, &effective, escape)?;
+                    budget.charge(out.len(), loc)?;
+                    Ok(out)
+                };
 
                 let kind = match &instr.kind {
                     InstructionKind::Arg(decls) => {
                         let mut resolved_decls = Vec::with_capacity(decls.len());
                         for decl in decls {
-                            let owned = if let Some(existing) =
-                                stage_args.map.get(&decl.name).filter(|_| {
-                                    !opts.build_args.contains_key(&decl.name)
-                                        && decl.raw_default.is_none()
-                                }) {
-                                Some(charged(&mut budget, loc, Ok(existing.as_str()))?.to_owned())
+                            let owned = if let Some(ov) = opts.build_args.get(&decl.name) {
+                                stage_args.insert(&decl.name, ov, false, sloc)?;
+                                budget.charge(ov.len(), loc)?;
+                                Some(ov.clone())
+                            } else if let Some(raw_def) = &decl.raw_default {
+                                let v = expand_word(raw_def, &effective, escape)?;
+                                stage_args.insert(&decl.name, &v, false, sloc)?;
+                                budget.charge(v.len(), loc)?;
+                                Some(v)
+                            } else if let Some(existing) = stage_args.map.get(&decl.name) {
+                                budget.charge(existing.len(), loc)?;
+                                Some(existing.clone())
+                            } else if let Some(v) = global_vars
+                                .get(&decl.name)
+                                .or_else(|| builtin_platform_args.get(&decl.name))
+                            {
+                                stage_args.insert(&decl.name, v, false, sloc)?;
+                                budget.charge(v.len(), loc)?;
+                                Some(v.clone())
                             } else {
-                                let expanded;
-                                let raw = if let Some(ov) = opts.build_args.get(&decl.name) {
-                                    Some(ov.as_str())
-                                } else if let Some(raw_def) = &decl.raw_default {
-                                    expanded = expand_word(raw_def, &effective, escape)?;
-                                    Some(expanded.as_str())
-                                } else {
-                                    global_vars
-                                        .get(&decl.name)
-                                        .or_else(|| builtin_platform_args.get(&decl.name))
-                                        .map(String::as_str)
-                                };
-                                match raw {
-                                    Some(v) => {
-                                        let v = charged(&mut budget, loc, Ok(v))?;
-                                        Some(stage_args.insert(&decl.name, v, false, sloc)?)
-                                    }
-                                    None => None,
-                                }
+                                None
                             };
                             resolved_decls.push((decl.name.clone(), owned));
                         }
@@ -461,9 +459,9 @@ impl BuildPlan {
                     InstructionKind::Env(kvs) => {
                         let mut resolved = Vec::with_capacity(kvs.len());
                         for kv in kvs {
-                            let val =
-                                charged(&mut budget, loc, expand_kv_value(kv, &effective, escape))?;
-                            let val = env.insert(&kv.key, &val, true, sloc)?;
+                            let val = expand_kv_value(kv, &effective, escape)?;
+                            env.insert(&kv.key, &val, true, sloc)?;
+                            budget.charge(val.len(), loc)?;
                             resolved.push((kv.key.clone(), val));
                         }
                         BuildStepKind::Env(resolved)
@@ -546,8 +544,8 @@ impl BuildPlan {
                     InstructionKind::Label(kvs) => {
                         let mut resolved = Vec::with_capacity(kvs.len());
                         for kv in kvs {
-                            let val =
-                                charged(&mut budget, loc, expand_kv_value(kv, &effective, escape))?;
+                            let val = expand_kv_value(kv, &effective, escape)?;
+                            budget.charge(val.len(), loc)?;
                             resolved.push((kv.key.clone(), val));
                         }
                         BuildStepKind::Label(resolved)
@@ -695,32 +693,45 @@ fn expand_kv_value(
     }
 }
 
-#[derive(Default)]
-struct PlanBudget {
-    used: usize,
+fn state_snapshot_bytes(
+    env: &KvMap,
+    args: Option<&KvMap>,
+    wd: &str,
+    user: &str,
+    shell: &[String],
+) -> usize {
+    let (ab, an) = args.map_or((0, 0), |a| (a.bytes, a.map.len()));
+    let sb = shell.iter().fold(0usize, |a, s| a.saturating_add(s.len()));
+    let oh = env.map.len().saturating_add(an).saturating_add(shell.len());
+    let mut n = env.bytes.saturating_add(ab).saturating_add(wd.len());
+    n = n.saturating_add(user.len()).saturating_add(sb);
+    n.saturating_add(oh.saturating_mul(STATE_ENTRY_OVERHEAD_BYTES))
 }
+
+#[derive(Default)]
+pub(crate) struct PlanBudget(usize);
 
 impl PlanBudget {
-    fn charge(&mut self, bytes: usize, stage: usize, step: usize) -> Result<(), ImageError> {
-        let next = self.used.saturating_add(bytes);
+    pub(crate) fn charge(
+        &mut self,
+        bytes: usize,
+        loc: (Option<usize>, Option<usize>),
+    ) -> Result<(), ImageError> {
+        let next = self.0.saturating_add(bytes);
         if next > MAX_PLAN_RETAINED_BYTES {
+            let pfx = match loc {
+                (Some(s), Some(i)) => format!("stage {s} instruction {i}"),
+                (Some(s), None) => format!("stage {s} FROM"),
+                (None, Some(i)) => format!("global ARG {i}"),
+                (None, None) => "global".into(),
+            };
             return Err(ImageError::BuildPlan(format!(
-                "stage {stage} instruction {step}: retained plan size {next} bytes exceeds MAX_PLAN_RETAINED_BYTES ({MAX_PLAN_RETAINED_BYTES} bytes)"
+                "{pfx}: retained plan size {next} bytes exceeds MAX_PLAN_RETAINED_BYTES ({MAX_PLAN_RETAINED_BYTES} bytes)"
             )));
         }
-        self.used = next;
+        self.0 = next;
         Ok(())
     }
-}
-
-fn charged<T: AsRef<str>>(
-    budget: &mut PlanBudget,
-    loc: (usize, usize),
-    res: Result<T, ImageError>,
-) -> Result<T, ImageError> {
-    let out = res?;
-    budget.charge(out.as_ref().len(), loc.0, loc.1)?;
-    Ok(out)
 }
 
 fn expand_list(
@@ -743,11 +754,11 @@ impl KvMap {
         val: &str,
         is_env: bool,
         loc: (Option<usize>, usize),
-    ) -> Result<String, ImageError> {
+    ) -> Result<(), ImageError> {
         let old = self.map.get(key);
         let count = self.map.len() + usize::from(old.is_none());
         let bytes = match old {
-            Some(v) => (self.bytes - v.len()).saturating_add(val.len()),
+            Some(v) => self.bytes.saturating_sub(v.len()).saturating_add(val.len()),
             None => self.bytes.saturating_add(key.len() + val.len()),
         };
         let (max_n, max_b, kind, n_const) = if is_env {
@@ -769,9 +780,8 @@ impl KvMap {
             }));
         }
         self.bytes = bytes;
-        let owned = val.to_owned();
-        self.map.insert(key.to_owned(), owned.clone());
-        Ok(owned)
+        self.map.insert(key.to_owned(), val.to_owned());
+        Ok(())
     }
 }
 
@@ -792,11 +802,11 @@ pub(crate) fn check_stage_config_env(
     step: usize,
 ) -> Result<(), ImageError> {
     let mut env = KvMap::default();
-    let base_env = base.map_or(&[][..], |r| r.config().env.as_slice());
-    let base_it = base_env
-        .iter()
-        .map(|s| s.split_once('=').unwrap_or((s, "")));
-    for (k, v) in base_it.chain(add.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+    for s in base.map_or(&[][..], |r| r.config().env.as_slice()) {
+        let (k, v) = s.split_once('=').unwrap_or((s, ""));
+        env.insert(k, v, true, (Some(stage), step))?;
+    }
+    for (k, v) in add {
         env.insert(k, v, true, (Some(stage), step))?;
     }
     Ok(())
