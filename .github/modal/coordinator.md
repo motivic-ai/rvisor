@@ -5,7 +5,7 @@ Use one global coordinator per repository. Run it under a process supervisor on 
 ```sh
 umask 077
 uv run .github/modal/runners.py serve --repo motivic-ai/rvisor --app rvisor-ci-runners \
-    --images "$HOME/.config/rvisor-ci/warm.json" --max-runners 8 --heartbeat
+    --images "$HOME/.config/rvisor-ci/warm.json" --max-runners 8 --heartbeat --shards
 ```
 
 After a successful global queue scan, the coordinator publishes `RVISOR_CI_HEARTBEAT` at most once a minute. A GitHub-hosted job checks that the timestamp is less than 180 seconds old before routing ordinary jobs to the default Modal provider. A missing, future, stale, or malformed heartbeat selects the configured Blacksmith matrix. An explicit `ci:modal` label or a Modal workflow dispatch still selects Modal. Queueing the hosted gate adds its scheduling latency to ordinary default-Modal runs. A coordinator failure just after publishing can send new jobs to Modal for the remainder of those three minutes. GitHub fixes a job's runner label when it queues that attempt.
