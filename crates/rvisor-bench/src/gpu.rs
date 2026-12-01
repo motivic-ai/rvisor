@@ -2432,11 +2432,9 @@ fn format_runsc_header(
     runsc_platform: &str,
     rows: &[WorkloadRow],
 ) -> String {
-    if !rows.is_empty()
-        && rows
-            .iter()
-            .all(|r| matches!(r.runsc, ColumnStatus::Empty { .. }))
-        && let ColumnStatus::Empty { reason } = &rows[0].runsc
+    if let [first, rest @ ..] = rows
+        && let ColumnStatus::Empty { reason } = &first.runsc
+        && rest.iter().all(|r| r.runsc == first.runsc)
     {
         return format!("not run ({reason})");
     }
@@ -4959,6 +4957,27 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
                 }],
             ),
             "not run (skipped via --skip-runsc)"
+        );
+        assert_eq!(
+            format_runsc_header(
+                Some("runsc version release-20261123.2"),
+                "systrap",
+                &[
+                    WorkloadRow {
+                        workload: GpuWorkload::CudaPlain,
+                        native: ColumnStatus::empty("nvcc not found in PATH or CUDA_HOME"),
+                        runsc: ColumnStatus::empty("nvcc not found in PATH or CUDA_HOME"),
+                        rvisor: ColumnStatus::empty("nvcc not found in PATH or CUDA_HOME"),
+                    },
+                    WorkloadRow {
+                        workload: GpuWorkload::Torch,
+                        native: ColumnStatus::empty("no --torch-python or TORCH_PYTHON supplied"),
+                        runsc: ColumnStatus::empty("no --torch-python or TORCH_PYTHON supplied"),
+                        rvisor: ColumnStatus::empty("no --torch-python or TORCH_PYTHON supplied"),
+                    },
+                ],
+            ),
+            "runsc version release-20261123.2 (--platform=systrap)"
         );
         let img_no_runsc = format_assembled_image_source(25, 14, false, true);
         assert!(
