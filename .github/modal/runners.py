@@ -431,7 +431,8 @@ def serve(args, app):
                         heartbeat.poll_succeeded(args.images)
                 except OSError as error:
                     print(f"Waiting for the runner manifest to publish a heartbeat: {error}", flush=True)
-            for job, arch, label in jobs:
+            # A job already on a runner from here is reattached before queued work takes the slots.
+            for job, arch, label in sorted(jobs, key=lambda offer: offer[0]["status"] != "in_progress"):
                 count, next_attempt = failures.get(job["id"], (0, 0))
                 if count >= 3 or time.monotonic() < next_attempt:
                     continue
