@@ -77,7 +77,8 @@ fn exec_through_the_agent_channel_returns_output_and_exit_status() {
     unimplemented!()
 }
 
-/// A guest power-off and a guest reset each end the machine loop with a distinct result.
+/// A guest power-off and a guest reset each end the machine loop with a distinct result. On x86-64,
+/// where the first machine has no ACPI, power-off is the agent saying so and then resetting.
 #[test]
 #[ignore = "acceptance: V0 power-off and reset"]
 fn guest_power_off_and_reset_are_reported_distinctly() {
