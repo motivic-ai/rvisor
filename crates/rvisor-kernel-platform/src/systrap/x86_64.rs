@@ -5817,6 +5817,14 @@ impl DyingStubs {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6696,6 +6704,12 @@ pub struct SeccompTrapPlatform {
     vcpus: ShardedMap<VcpuId, VcpuState>,
     ut_index: Arc<UtIndex>,
     dying: DyingStubs,
+    #[cfg(test)]
+    destroy_fast_count: AtomicU64,
+    #[cfg(test)]
+    destroy_fallback_count: AtomicU64,
+    #[cfg(test)]
+    destroy_shared_blocking_count: AtomicU64,
 }
 
 impl SeccompTrapPlatform {
@@ -6744,6 +6758,12 @@ impl SeccompTrapPlatform {
             vcpus: ShardedMap::new(),
             ut_index: Arc::default(),
             dying: DyingStubs::default(),
+            #[cfg(test)]
+            destroy_fast_count: AtomicU64::new(0),
+            #[cfg(test)]
+            destroy_fallback_count: AtomicU64::new(0),
+            #[cfg(test)]
+            destroy_shared_blocking_count: AtomicU64::new(0),
         })
     }
 
@@ -7367,19 +7387,21 @@ impl Platform for SeccompTrapPlatform {
     }
 
     fn destroy_address_space(&self, space: SpaceId) -> Result<(), PlatformError> {
-        let stub = self.get_space(space)?;
-        if let Err(cur) = stub.handover_state.compare_exchange(
-            HANDOVER_IDLE,
-            HANDOVER_DESTROYING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            return Err(match cur {
-                HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
-                    PlatformError::InvalidArgument
-                }
-                _ => PlatformError::Backend(Errno::EBUSY.raw()),
-            });
+        {
+            let stub = self.get_space(space)?;
+            if let Err(cur) = stub.handover_state.compare_exchange(
+                HANDOVER_IDLE,
+                HANDOVER_DESTROYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                return Err(match cur {
+                    HANDOVER_COMMITTED | HANDOVER_STAGED | HANDOVER_DESTROYING => {
+                        PlatformError::InvalidArgument
+                    }
+                    _ => PlatformError::Backend(Errno::EBUSY.raw()),
+                });
+            }
         }
         let Some(stub) = self.spaces.remove(space, space.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
@@ -7405,9 +7427,22 @@ impl Platform for SeccompTrapPlatform {
         // have lost them by then. It is reaped by a later sweep, unless a concurrent call
         // still holds the stub and needs to see it dead.
         match Arc::try_unwrap(stub) {
-            Ok(stub) if stub.revoke_guest_memory_and_kill() => drop(self.dying.sweep(Some(stub))),
-            Ok(stub) => drop(stub),
-            Err(stub) => stub.terminate_and_reap(),
+            Ok(stub) if stub.revoke_guest_memory_and_kill() => {
+                #[cfg(test)]
+                self.destroy_fast_count.fetch_add(1, Ordering::Relaxed);
+                drop(self.dying.sweep(Some(stub)));
+            }
+            Ok(stub) => {
+                #[cfg(test)]
+                self.destroy_fallback_count.fetch_add(1, Ordering::Relaxed);
+                drop(stub);
+            }
+            Err(stub) => {
+                #[cfg(test)]
+                self.destroy_shared_blocking_count
+                    .fetch_add(1, Ordering::Relaxed);
+                stub.terminate_and_reap();
+            }
         }
         Ok(())
     }
@@ -8773,5 +8808,429 @@ mod tests {
         drained.sort_unstable();
         assert_eq!(drained, expected);
         assert!(map.drain_values().is_empty());
+    }
+
+    fn is_our_child(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let rest = stat.rsplit_once(')')?.1.to_owned();
+                rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+            })
+            .is_some_and(|ppid| ppid == std::process::id())
+    }
+
+    // Read-only on purpose: a `wait4` here could reap another test's child if the pid was reused.
+    fn assert_pid_fully_reaped(pid: i32) {
+        assert!(
+            !is_our_child(pid),
+            "stub pid {pid} still has our pid as ppid in /proc/{pid}/stat"
+        );
+    }
+
+    fn guest_vma_lines(pid: i32, limit: u64) -> Option<Vec<String>> {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+        if maps.is_empty() {
+            return None;
+        }
+        Some(
+            maps.lines()
+                .filter(|line| {
+                    line.split_once('-')
+                        .and_then(|(lo, _)| u64::from_str_radix(lo, 16).ok())
+                        .is_some_and(|lo| lo < limit)
+                })
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn destroy_address_space_takes_nonblocking_path_when_unshared() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::{PAGE_SIZE, X86_64};
+        use rvisor_kernel_core::Host;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let code_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc_backing");
+        // `mov eax, 39; syscall` (getpid).
+        let code: [u8; 7] = [0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05];
+        // SAFETY: `code_reg.base` is a freshly allocated writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+
+        // Unrun space destroyed with no other holder must take the non-blocking path.
+        let s1 = plat.new_address_space().expect("new_address_space 1");
+        let pid1 = plat.stub_pid(s1).expect("stub_pid 1");
+        plat.destroy_address_space(s1)
+            .expect("destroy_address_space 1");
+        assert_eq!(
+            plat.destroy_fast_count.load(Ordering::Relaxed),
+            1,
+            "expected non-blocking destroy path for unshared space 1"
+        );
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            0
+        );
+
+        // Space that ran guest code and whose vCPU finished must also take the non-blocking path.
+        let s2 = plat.new_address_space().expect("new_address_space 2");
+        let pid2 = plat.stub_pid(s2).expect("stub_pid 2");
+        plat.map(
+            s2,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let mut regs = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, s2, &mut regs), Ok(Exit::Syscall));
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(s2)
+            .expect("destroy_address_space 2");
+        assert_eq!(
+            plat.destroy_fast_count.load(Ordering::Relaxed),
+            2,
+            "expected non-blocking destroy path for unshared space 2"
+        );
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            0
+        );
+
+        drop(plat);
+        assert_pid_fully_reaped(pid1);
+        assert_pid_fully_reaped(pid2);
+        host.release_region(code_reg.id).expect("release_region");
+    }
+
+    #[test]
+    fn destroy_address_space_blocks_when_vcpu_is_running_and_unblocks_run() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::{PAGE_SIZE, X86_64};
+        use rvisor_kernel_core::Host;
+        use std::time::{Duration, Instant};
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat =
+            Arc::new(SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform"));
+        let code_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc code backing");
+        let data_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc data backing");
+        // `mov qword ptr [rdi], 1; .L: jmp .L`
+        let code: [u8; 9] = [0x48, 0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe];
+        // SAFETY: `code_reg.base` is a freshly allocated writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        plat.map(
+            space,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        plat.map(
+            space,
+            GuestRange::new(0x0040_1000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map data");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let plat_bg = Arc::clone(&plat);
+        let worker = std::thread::spawn(move || {
+            let mut regs = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+            regs.rdi = 0x0040_1000;
+            let res = plat_bg.run(vcpu, space, &mut regs);
+            let _ = tx.send(res);
+        });
+
+        let start = Instant::now();
+        // SAFETY: `data_reg.base` is a live, page-aligned `PAGE_SIZE` backing owned by `host`.
+        let marker = unsafe { &*(data_reg.base as *const AtomicU64) };
+        while marker.load(Ordering::Acquire) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "vCPU never entered guest spin loop"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let destroy_start = Instant::now();
+        plat.destroy_address_space(space)
+            .expect("destroy_address_space while vCPU running");
+        assert!(
+            destroy_start.elapsed() < Duration::from_secs(5),
+            "destroy_address_space hung: {:?}",
+            destroy_start.elapsed()
+        );
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            1,
+            "expected blocking destroy arm while another thread holds the space"
+        );
+        assert_eq!(plat.destroy_fast_count.load(Ordering::Relaxed), 0);
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+
+        let run_res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Platform::run hung after destroy_address_space");
+        worker.join().expect("join vCPU thread");
+        assert!(
+            run_res.is_err(),
+            "Platform::run must return Err on destroyed space, got {run_res:?}"
+        );
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
+    }
+
+    #[test]
+    fn destroy_address_space_churn_bounds_dying_stubs_and_reaps_all_on_drop() {
+        const ROUNDS: usize = 256;
+        let plat = SeccompTrapPlatform::new().expect("platform");
+        let mut pids = Vec::with_capacity(ROUNDS);
+
+        for _ in 0..ROUNDS {
+            let space = plat.new_address_space().expect("new_address_space");
+            pids.push(plat.stub_pid(space).expect("stub_pid"));
+            plat.destroy_address_space(space)
+                .expect("destroy_address_space");
+            let queued = plat.dying.len();
+            assert!(
+                queued <= MAX_DYING_STUBS,
+                "dying queue grew to {queued} > MAX_DYING_STUBS ({MAX_DYING_STUBS})"
+            );
+            let unreaped_children = pids.iter().filter(|&&p| is_our_child(p)).count();
+            assert!(
+                unreaped_children <= MAX_DYING_STUBS,
+                "{unreaped_children} unreaped child stubs > MAX_DYING_STUBS ({MAX_DYING_STUBS})"
+            );
+        }
+
+        assert_eq!(
+            plat.destroy_fast_count.load(Ordering::Relaxed),
+            ROUNDS as u64
+        );
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            0
+        );
+
+        drop(plat);
+        for pid in pids {
+            assert_pid_fully_reaped(pid);
+        }
+    }
+
+    #[test]
+    fn destroy_address_space_revokes_guest_frames_before_returning() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::x86_64::{PAGE_SIZE, X86_64};
+        use rvisor_kernel_core::Host;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry(Arc::clone(&registry)).expect("platform");
+        let code_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc code backing");
+        let data_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc data backing");
+        let tramp_reg = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc trampoline backing");
+
+        // `mov rax, [rdi]; mov [rdi], rsi; mov eax, 39; syscall`
+        let code: [u8; 13] = [
+            0x48, 0x8b, 0x07, // mov rax, [rdi]
+            0x48, 0x89, 0x37, // mov [rdi], rsi
+            0xb8, 0x27, 0x00, 0x00, 0x00, // mov eax, 39
+            0x0f, 0x05, // syscall
+        ];
+        // SAFETY: `code_reg.base` is a freshly allocated writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_reg.base as *mut u8, code.len());
+        }
+        // SAFETY: `data_reg.base` is a live, page-aligned `PAGE_SIZE` backing owned by `host`.
+        let data_word = unsafe { &*(data_reg.base as *const AtomicU64) };
+
+        // Part A: verify the `CMD_MUNMAP(0, stub_base)` step of `revoke_guest_memory_and_kill`
+        // revokes every guest VMA (user_mappable and vdso_reserved) and flushes TLBs BEFORE
+        // `SIGKILL` is sent.
+        let s1 = plat.new_address_space().expect("new_address_space 1");
+        let pid1 = plat.stub_pid(s1).expect("stub_pid 1");
+        plat.map(
+            s1,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code 1");
+        plat.map(
+            s1,
+            GuestRange::new(0x0040_1000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map data 1");
+        plat.map(
+            s1,
+            GuestRange::new(X86_64_LAYOUT.sigreturn_trampoline_page, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: tramp_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map tramp 1");
+
+        let vcpu1 = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu 1");
+        data_word.store(0xdead_beef_cafe_babe, Ordering::Release);
+        let mut regs = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        regs.rdi = 0x0040_1000;
+        regs.rsi = 0x1122_3344_5566_7788;
+        assert_eq!(plat.run(vcpu1, s1, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(data_word.load(Ordering::Acquire), 0x1122_3344_5566_7788);
+
+        let stub_base = {
+            let stub = plat.get_space(s1).expect("get_space 1");
+            let before =
+                guest_vma_lines(pid1, stub.stub_base).expect("live stub must have /proc/pid/maps");
+            assert!(
+                before.len() >= 3,
+                "expected at least 3 guest VMAs before revoke, got {before:?}"
+            );
+            {
+                let mut mm = stub.lock_mm();
+                stub.mm_rpc_locked(&mut mm, CMD_MUNMAP, [0, stub.stub_base, 0, 0, 0, 0], None)
+                    .expect("CMD_MUNMAP(0, stub_base)");
+            }
+            let after = guest_vma_lines(pid1, stub.stub_base)
+                .expect("stub still alive before SIGKILL must have /proc/pid/maps");
+            assert!(
+                after.is_empty(),
+                "guest VMAs remained after CMD_MUNMAP(0, stub_base): {after:?}"
+            );
+            stub.stub_base
+        };
+        let mut regs_after = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        regs_after.rdi = 0x0040_1000;
+        assert_eq!(
+            plat.run(vcpu1, s1, &mut regs_after),
+            Ok(Exit::Fault {
+                addr: 0x0040_0000,
+                access: Access::EXEC,
+            })
+        );
+        plat.destroy_vcpu(vcpu1).expect("destroy_vcpu 1");
+        plat.destroy_address_space(s1)
+            .expect("destroy_address_space 1");
+        assert_eq!(plat.destroy_fast_count.load(Ordering::Relaxed), 1);
+        assert!(stub_base >= X86_64_LAYOUT.guest_max_addr);
+
+        // Part B: end-to-end on the non-blocking `destroy_address_space` path — immediately
+        // after return, no guest VMA below `guest_max_addr` can remain in `/proc/{pid}/maps`.
+        let s2 = plat.new_address_space().expect("new_address_space 2");
+        let pid2 = plat.stub_pid(s2).expect("stub_pid 2");
+        plat.map(
+            s2,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code 2");
+        plat.map(
+            s2,
+            GuestRange::new(0x0040_1000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map data 2");
+        let vcpu2 = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu 2");
+        let mut regs2 = X86_64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        regs2.rdi = 0x0040_1000;
+        regs2.rsi = 0x9988_7766_5544_3322;
+        assert_eq!(plat.run(vcpu2, s2, &mut regs2), Ok(Exit::Syscall));
+        assert_eq!(data_word.load(Ordering::Acquire), 0x9988_7766_5544_3322);
+        plat.destroy_vcpu(vcpu2).expect("destroy_vcpu 2");
+
+        plat.destroy_address_space(s2)
+            .expect("destroy_address_space 2");
+        assert_eq!(plat.destroy_fast_count.load(Ordering::Relaxed), 2);
+        assert_eq!(plat.destroy_fallback_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            plat.destroy_shared_blocking_count.load(Ordering::Relaxed),
+            0
+        );
+        if let Some(remaining) = guest_vma_lines(pid2, X86_64_LAYOUT.guest_max_addr) {
+            assert!(
+                remaining.is_empty(),
+                "guest VMAs remained after non-blocking destroy_address_space: {remaining:?}"
+            );
+        }
+
+        drop(plat);
+        assert_pid_fully_reaped(pid1);
+        assert_pid_fully_reaped(pid2);
+        host.release_region(tramp_reg.id).expect("release tramp");
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
     }
 }
