@@ -206,6 +206,9 @@ fn run_image_build_supervisor(args: &[String]) -> Result<(), String> {
     finish_exit(server, &args.exit_journal, record)
 }
 
+/// Run the image build directly against the worker's shared blob store (no per-build step
+/// store) so step images can be reused across workers; blobs of a failed build remain
+/// unreferenced and are left to collection.
 #[allow(clippy::type_complexity)]
 fn launch_image_build(
     args: &SupervisorArgs,

@@ -66,12 +66,12 @@ pub(crate) fn write_result_atomic(job_dir: &Path, result: BlobId) -> io::Result<
 }
 
 /// Read and validate the build result [`BlobId`] from `<job_dir>/result`, returning `None`
-/// if missing, truncated, trailing-garbage, zero, or carrying an invalid blob tag.
+/// if missing, truncated, trailing-garbage, zero, or carrying an invalid or non-index blob tag.
 pub(crate) fn read_result(job_dir: &Path) -> Option<BlobId> {
     let bytes = fs::read(result_path(job_dir)).ok()?;
     let arr: [u8; BlobId::WIRE_LEN] = bytes.try_into().ok()?;
     let id = BlobId::from_bytes(arr);
-    if id.is_zero() || id.tag.algorithm().is_err() {
+    if id.is_zero() || id.tag.algorithm().is_err() || !id.tag.is_index() {
         return None;
     }
     Some(id)
@@ -168,6 +168,14 @@ mod tests {
         let mut bad_tag = id.to_bytes();
         bad_tag[0] = 0xFF;
         fs::write(&path, bad_tag).unwrap();
+        assert_eq!(read_result(&tmp.0), None);
+
+        // Valid algorithm with non-index (data) blob tag is rejected.
+        let data_id = BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+            [0x7Au8; 32],
+        );
+        write_result_atomic(&tmp.0, data_id).unwrap();
         assert_eq!(read_result(&tmp.0), None);
     }
 }

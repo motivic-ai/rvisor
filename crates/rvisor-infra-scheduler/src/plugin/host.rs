@@ -2906,7 +2906,7 @@ mod tests {
     }
 
     #[test]
-    fn place_batch_short_circuits_image_build_without_wasm_fallback() {
+    fn place_batch_short_circuits_workflow_and_places_image_build_without_wasm_fallback() {
         let now = Instant::now();
         let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
         let mut table = WorkerTable::with_capacity(2);

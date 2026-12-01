@@ -1770,32 +1770,7 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     assert_eq!(workers[0].free_cpu_millis, 3000);
     assert_eq!(workers[0].free_memory_mib, 8192 - 512);
 
-    // 2. A Moved exit for an ImageBuild job must be refused (no ExitAck, job stays Running).
-    send_frame(
-        &mut w_stream,
-        &WorkerMessage::ExitReport(ExitReport {
-            lease_term: w_join.lease_term,
-            record: ExitRecord {
-                record_version: RECORD_VERSION,
-                job_id: build_item.job_id,
-                reason: ExitReason::Moved,
-                worker_id: w_join.worker_id,
-                epoch: build_item.epoch,
-                attempt: build_item.attempt,
-                exit_code: 0,
-                exited_at_unix_ms: now + 50,
-            },
-            result: BlobId::ZERO,
-        }),
-        12,
-    );
-    assert!(
-        try_read_frame(&mut w_stream, Duration::from_millis(120)).is_none(),
-        "ExitReason::Moved must be refused for JobKind::ImageBuild"
-    );
-    assert_eq!(shared_log.query_job(build_job).state, JobState::Running);
-
-    // 3. ExitReport with non-zero receipt BlobId is persisted via append_exit_with_result
+    // 2. ExitReport with non-zero receipt BlobId is persisted via append_exit_with_result
     //    and visible via query_job.
     let receipt_id = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -1835,6 +1810,157 @@ fn places_image_build_with_spec_records_exit_result_and_refuses_invalid_builds()
     assert_eq!(workers_after[0].active_jobs, 0);
     assert_eq!(workers_after[0].free_cpu_millis, 4000);
     assert_eq!(workers_after[0].free_memory_mib, 8192);
+
+    // 3. A Moved exit for an ImageBuild job is recorded as Failed (-1, no result),
+    //    acknowledged, and frees the job's capacity so a queued job that did not fit can place.
+    let mut moved_build_req = build_req;
+    moved_build_req.request_id = [0xF6; 16];
+    moved_build_req.cpu_millis = 3500;
+    moved_build_req.memory_mib = 6144;
+    let moved_build_job = shared_log
+        .append_create(None, moved_build_req, now)
+        .expect("append moved ImageBuild create")
+        .job_id;
+
+    let moved_build_item = match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.items.len(), 1);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch for moved_build_job, got {other:?}"),
+    };
+    assert_eq!(moved_build_item.job_id, moved_build_job);
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: moved_build_item.request_id,
+            job_id: moved_build_item.job_id,
+            attempt: moved_build_item.attempt,
+            decision: AdmitDecision::Admitted,
+        }),
+        14,
+    );
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: moved_build_item.request_id,
+            job_id: moved_build_item.job_id,
+            attempt: moved_build_item.attempt,
+            epoch: moved_build_item.epoch,
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: "unix:///tmp/image-build-moved.sock".into(),
+            },
+        }),
+        15,
+    );
+    let moved_ready = shared_log.wait_ready(moved_build_job, 3_000);
+    assert!(moved_ready.ready);
+    assert_eq!(moved_ready.state, JobState::Running);
+
+    // A 1000m job does not fit while moved_build_job holds 3500m of the 4000m worker.
+    let waiting_job = shared_log
+        .append_create(
+            None,
+            make_create([0xF7; 16], JobTier::OnDemand, now + 60_000),
+            now,
+        )
+        .expect("append waiting job")
+        .job_id;
+    assert!(
+        try_read_frame(&mut w_stream, Duration::from_millis(120)).is_none(),
+        "waiting job must not fit while moved_build_job holds 3500m CPU"
+    );
+
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::ExitReport(ExitReport {
+            lease_term: w_join.lease_term,
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: moved_build_item.job_id,
+                reason: ExitReason::Moved,
+                worker_id: w_join.worker_id,
+                epoch: moved_build_item.epoch,
+                attempt: moved_build_item.attempt,
+                exit_code: 0,
+                exited_at_unix_ms: now + 150,
+            },
+            result: receipt_id,
+        }),
+        16,
+    );
+
+    // Expect both ExitAck for moved_build_job and SpawnBatch for waiting_job (in either order).
+    let mut got_ack = false;
+    let mut waiting_item = None;
+    for _ in 0..2 {
+        match read_frame(&mut w_stream) {
+            WorkerMessage::ExitAck {
+                job_id,
+                attempt,
+                epoch,
+            } => {
+                assert_eq!(job_id, moved_build_item.job_id);
+                assert_eq!(attempt, moved_build_item.attempt);
+                assert_eq!(epoch, moved_build_item.epoch);
+                got_ack = true;
+            }
+            WorkerMessage::SpawnBatch(batch) => {
+                assert_eq!(batch.items.len(), 1);
+                assert_eq!(batch.items[0].job_id, waiting_job);
+                waiting_item = Some(batch.items[0]);
+            }
+            other => panic!("unexpected frame after Moved ImageBuild exit: {other:?}"),
+        }
+    }
+    assert!(got_ack, "worker must receive ExitAck for Moved ImageBuild");
+    let waiting_item = waiting_item.expect("waiting job must place once capacity is freed");
+
+    let moved_status = shared_log.query_job(moved_build_job);
+    assert_eq!(moved_status.state, JobState::Exited);
+    let moved_exit = moved_status.exit.expect("moved exit record present");
+    assert_eq!(moved_exit.reason, ExitReason::Failed);
+    assert_eq!(moved_exit.exit_code, -1);
+    assert_eq!(moved_status.result, None);
+
+    // Finish waiting_job cleanly so capacity returns to full before the remaining checks.
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: waiting_item.request_id,
+            job_id: waiting_item.job_id,
+            attempt: waiting_item.attempt,
+            decision: AdmitDecision::Admitted,
+        }),
+        17,
+    );
+    send_frame(
+        &mut w_stream,
+        &WorkerMessage::ExitReport(ExitReport {
+            lease_term: w_join.lease_term,
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: waiting_item.job_id,
+                reason: ExitReason::Exited,
+                worker_id: w_join.worker_id,
+                epoch: waiting_item.epoch,
+                attempt: waiting_item.attempt,
+                exit_code: 0,
+                exited_at_unix_ms: now + 200,
+            },
+            result: BlobId::ZERO,
+        }),
+        18,
+    );
+    assert_eq!(
+        read_frame(&mut w_stream),
+        WorkerMessage::ExitAck {
+            job_id: waiting_item.job_id,
+            attempt: waiting_item.attempt,
+            epoch: waiting_item.epoch,
+        }
+    );
+    assert_eq!(sched.total_reservations(), 0);
 
     // 4. Invalid ImageBuild records (missing spec digest, Resume mode, manifest digest)
     //    are refused and never placed, without blocking a subsequent Sandbox.

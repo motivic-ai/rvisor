@@ -4002,7 +4002,7 @@ fn handle_exit_report(
     correlation_id: u64,
     report: ExitReport,
 ) {
-    let rec = report.record;
+    let mut rec = report.record;
 
     // Authenticate `ExitReport.record.worker_id` against the authenticated session
     // `worker_id` to prevent cross-worker exit spoofing.
@@ -4010,7 +4010,10 @@ fn handle_exit_report(
         return;
     }
 
-    // Image builds are never moved; refuse any `Moved` exit reported for one.
+    let mut result = (!report.result.is_zero()).then_some(report.result);
+
+    // Image builds are never moved; record a `Moved` report for one as `Failed`
+    // with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
         let is_image_build = shared
             .lock_state()
@@ -4019,14 +4022,15 @@ fn handle_exit_report(
             .is_some_and(|j| j.request.kind == JobKind::ImageBuild);
         if is_image_build {
             eprintln!(
-                "rvisor-infra-scheduler: refusing ExitReason::Moved for JobKind::ImageBuild {}:{} from worker {}",
+                "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for JobKind::ImageBuild {}:{} from worker {}",
                 rec.job_id.shard, rec.job_id.sequence, session_worker_id
             );
-            return;
+            rec.reason = ExitReason::Failed;
+            rec.exit_code = -1;
+            result = None;
         }
     }
 
-    let result = (!report.result.is_zero()).then_some(report.result);
     if commit_exit(shared, rec, result) {
         let ack = WorkerMessage::ExitAck {
             job_id: rec.job_id,
