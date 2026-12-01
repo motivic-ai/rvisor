@@ -1132,8 +1132,8 @@ fn execute_slot_batch(
     // calls with `JobKind::ImageBuild` refuse cleanly with `worker_id: None`, zero
     // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
     let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
-        JobKind::Sandbox => false,
-        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => true,
+        JobKind::Sandbox | JobKind::Function => false,
+        JobKind::ImageBuild | JobKind::Workflow => true,
     });
     if has_unsupported_kind {
         let mut schedulable_indices = Vec::with_capacity(b);
@@ -1147,7 +1147,7 @@ fn execute_slot_batch(
 
         for (idx, req) in requests.iter().enumerate() {
             match req.request.kind {
-                JobKind::Sandbox => {
+                JobKind::Sandbox | JobKind::Function => {
                     schedulable_indices.push(idx);
                     schedulable_reqs.push(req.clone());
                     decisions.push(PlacementDecision {
@@ -1158,7 +1158,7 @@ fn execute_slot_batch(
                         fallback_reason: FallbackReason::None,
                     });
                 }
-                JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
+                JobKind::ImageBuild | JobKind::Workflow => {
                     decisions.push(PlacementDecision {
                         job_id: req.job_id,
                         worker_id: None,

@@ -771,6 +771,15 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
         ControlMessage::AppendExit {
             leader_term: LeaderTerm(3),
             record: exit,
+            result: None,
+        },
+        ControlMessage::AppendExit {
+            leader_term: LeaderTerm(3),
+            record: exit,
+            result: Some(BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xDD; 32],
+            )),
         },
         ControlMessage::AppendExitReply {
             outcome: Some(ExitOutcome::Recorded {
@@ -863,6 +872,10 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit_count: 1,
             last_snapshot: Some([0x77; 32]),
             incarnation: 2,
+            result: Some(BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0x88; 32],
+            )),
         },
         ControlMessage::QueryJobReply {
             found: false,
@@ -878,6 +891,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             exit_count: 0,
             last_snapshot: None,
             incarnation: 0,
+            result: None,
         },
         ControlMessage::ListJobs,
         ControlMessage::ListJobsReply {
@@ -955,11 +969,16 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
                         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
                         [0xBB; 32],
                     )),
+                    result_blob: Some(BlobId::new(
+                        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                        [0xEE; 32],
+                    )),
                 },
                 LiveJobRoot {
                     job_id: JobId::new(2, 10),
                     manifest_blob: None,
                     spec_blob: None,
+                    result_blob: None,
                 },
             ],
         },
@@ -1682,20 +1701,21 @@ fn critic_6_wal_replay_rejects_zero_index_non_monotonic_wrong_shard_and_moved_ex
         .encode()
         .unwrap()
         .to_vec();
-        let bad_exit = exit_rec.encode().unwrap().to_vec();
+        let mut bad_exit = exit_rec.encode().unwrap().to_vec();
+        bad_exit.push(0);
         let wal = build_wal(
             shard,
             1,
             &[(1, 1, create_payload), (2, 2, place), (3, 3, bad_exit)],
         );
         fs::write(tmp.0.join("wal.log"), wal).unwrap();
-        assert!(
-            matches!(
-                ShardLog::open(&tmp.0, shard, term).err().unwrap(),
-                LogError::Corruption(_)
+        match ShardLog::open(&tmp.0, shard, term).err().unwrap() {
+            LogError::Corruption(msg) => assert!(
+                !msg.contains("payload"),
+                "WAL exit case {label} must fail in replay, not on its length: {msg}"
             ),
-            "expected Corruption for WAL exit case {label}"
-        );
+            other => panic!("expected Corruption for WAL exit case {label}, got {other:?}"),
+        }
     }
 }
 
@@ -2003,16 +2023,19 @@ fn critic_7_live_job_roots_tracks_pending_placed_zero_digests_exit_and_resume() 
                 job_id: j1,
                 manifest_blob: Some(BlobId::new(tag, [0xA1; 32])),
                 spec_blob: Some(BlobId::new(tag, [0xB1; 32])),
+                result_blob: None,
             },
             LiveJobRoot {
                 job_id: j2,
                 manifest_blob: None,
                 spec_blob: Some(BlobId::new(tag, [0xB2; 32])),
+                result_blob: None,
             },
             LiveJobRoot {
                 job_id: j3,
                 manifest_blob: None,
                 spec_blob: None,
+                result_blob: None,
             },
         ]
     );
@@ -2052,6 +2075,7 @@ fn critic_7_live_job_roots_tracks_pending_placed_zero_digests_exit_and_resume() 
             job_id: j2,
             manifest_blob: Some(BlobId::new(tag, [0xC2; 32])),
             spec_blob: Some(BlobId::new(tag, [0xD2; 32])),
+            result_blob: None,
         }
     );
 }
@@ -2716,8 +2740,7 @@ fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
 
 #[test]
 fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
-    // QueryJobReply with last_snapshot = None omits trailing bytes so older decoders accept it,
-    // and decoding a legacy frame with no trailing bytes yields last_snapshot = None.
+    // QueryJobReply always encodes last_snapshot, incarnation, and result with strict length.
     let reply_none = ControlMessage::QueryJobReply {
         found: true,
         job_id: JobId::new(1, 5),
@@ -2732,10 +2755,18 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit_count: 0,
         last_snapshot: None,
         incarnation: 0,
+        result: None,
     };
     let bytes_none = reply_none.encode_frame(1).unwrap();
     let (_, decoded_none) = ControlMessage::decode_frame(&bytes_none).unwrap();
     assert_eq!(decoded_none, reply_none);
+
+    // Truncating the trailing result byte (or earlier) is rejected with BufferTooShort.
+    let truncated_payload = &bytes_none[ControlFrameHeader::WIRE_LEN..bytes_none.len() - 1];
+    assert!(matches!(
+        ControlMessage::decode_payload(16, truncated_payload),
+        Err(WireError::BufferTooShort { .. })
+    ));
 
     let reply_some = ControlMessage::QueryJobReply {
         found: true,
@@ -2751,12 +2782,37 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         exit_count: 1,
         last_snapshot: Some([0xEE; 32]),
         incarnation: 0,
+        result: None,
     };
     let bytes_some = reply_some.encode_frame(2).unwrap();
-    // Adding Some(digest) appends exactly 1 presence byte + 32 digest bytes.
-    assert_eq!(bytes_some.len(), bytes_none.len() + 33);
+    // Adding Some(digest) replaces the 1-byte None tag with 1 + 32 bytes (+32 bytes).
+    assert_eq!(bytes_some.len(), bytes_none.len() + 32);
     let (_, decoded_some) = ControlMessage::decode_frame(&bytes_some).unwrap();
     assert_eq!(decoded_some, reply_some);
+
+    let reply_with_result = ControlMessage::QueryJobReply {
+        found: true,
+        job_id: JobId::new(1, 5),
+        state: JobState::Pending,
+        create_request: Some(make_create([0x91; 16], 10_000)),
+        placement: None,
+        ready: false,
+        control_endpoint: String::new(),
+        failed_code: 0,
+        failed_message: String::new(),
+        exit: None,
+        exit_count: 0,
+        last_snapshot: None,
+        incarnation: 0,
+        result: Some(BlobId::new(
+            BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            [0xDD; 32],
+        )),
+    };
+    let bytes_result = reply_with_result.encode_frame(2).unwrap();
+    assert_eq!(bytes_result.len(), bytes_none.len() + BlobId::WIRE_LEN);
+    let (_, decoded_result) = ControlMessage::decode_frame(&bytes_result).unwrap();
+    assert_eq!(decoded_result, reply_with_result);
 
     // Explicitly verify RemoveManifestOwner and RemoveManifestOwnerReply wire round-trip.
     let req = ControlMessage::RemoveManifestOwner {
@@ -2881,16 +2937,19 @@ fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
                 job_id: live_job,
                 manifest_blob: Some(BlobId::new(tag, [0x11; 32])),
                 spec_blob: Some(BlobId::new(tag, [0x12; 32])),
+                result_blob: None,
             },
             LiveJobRoot {
                 job_id: stopped_job,
                 manifest_blob: Some(BlobId::new(tag, m_stop)),
                 spec_blob: None,
+                result_blob: None,
             },
             LiveJobRoot {
                 job_id: JobId::new(shard, 0),
                 manifest_blob: Some(BlobId::new(tag, m_fork)),
                 spec_blob: None,
+                result_blob: None,
             },
         ]
     );
@@ -3014,4 +3073,561 @@ fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_is
     assert!(!log.manifest_owned(20, &m_shared));
     assert_eq!(log.job(job_b1).unwrap().last_snapshot, None);
     assert!(log.live_job_roots().is_empty());
+}
+
+#[test]
+fn append_exit_with_result_validation_stale_duplicate_and_non_terminal_moved() {
+    let shard = 5u16;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(shard, term);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r_stale = BlobId::new(tag, [0x40; 32]);
+    let r1 = BlobId::new(tag, [0x41; 32]);
+    let r2 = BlobId::new(tag, [0x42; 32]);
+    let bad_alg = BlobId::new(BlobTag(9), [0x43; 32]);
+
+    let job_id = log
+        .append_create(term, make_create([0xC1; 16], 50_000), 1_000)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+
+    let exit_e1 = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        reason: ExitReason::Exited,
+        exited_at_unix_ms: 1_500,
+    };
+
+    // Zero or unknown-algorithm result is refused and writes nothing.
+    let idx_before = log.log_index();
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e1, Some(BlobId::ZERO)),
+        Err(LogError::Wire(WireError::InvalidField(
+            "exit.result must be non-zero"
+        )))
+    ));
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e1, Some(bad_alg)),
+        Err(LogError::Wire(WireError::InvalidDiscriminant {
+            field: "blob_tag.algorithm",
+            value: 9,
+        }))
+    ));
+    assert_eq!(log.log_index(), idx_before);
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Placed);
+    assert_eq!(log.job(job_id).unwrap().result, None);
+
+    // NonTerminalMoved (with open move intent) does not store a result.
+    log.append_placement(
+        term,
+        PlacementRecord {
+            kind: PlacementKind::MoveIntent,
+            ..PlacementRecord::assigned(job_id, 20, Attempt(2), PlacementEpoch(2), 2, 200)
+        },
+    )
+    .unwrap();
+    let moved_e1 = ExitRecord {
+        reason: ExitReason::Moved,
+        ..exit_e1
+    };
+    let idx_before_move = log.log_index();
+    assert_eq!(
+        log.append_exit_with_result(term, moved_e1, Some(r_stale))
+            .unwrap(),
+        ExitOutcome::NonTerminalMoved { record: moved_e1 }
+    );
+    assert_eq!(log.log_index(), idx_before_move);
+    assert_eq!(log.job(job_id).unwrap().result, None);
+
+    // Commit move to worker 20 (attempt 2, epoch 2).
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_id, 20, Attempt(2), PlacementEpoch(2), 2, 200),
+    )
+    .unwrap();
+
+    // Stale exit from epoch 1 carrying a result is rejected and leaves no result.
+    let idx_before_stale = log.log_index();
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e1, Some(r_stale)),
+        Err(LogError::StaleExit { .. })
+    ));
+    assert_eq!(log.log_index(), idx_before_stale);
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Placed);
+    assert_eq!(log.job(job_id).unwrap().result, None);
+
+    // Current placement's exit with a different result is recorded with that result.
+    let exit_e2 = ExitRecord {
+        worker_id: 20,
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
+        exited_at_unix_ms: 2_000,
+        ..exit_e1
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e2, Some(r1))
+            .unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert_eq!(log.job(job_id).unwrap().state, JobState::Exited);
+    assert_eq!(log.job(job_id).unwrap().result, Some(r1));
+
+    // Duplicate exit keeps the first result regardless of what caller passes.
+    let idx_after_exit = log.log_index();
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e2, Some(r2))
+            .unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_e2, None).unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert_eq!(log.log_index(), idx_after_exit);
+    assert_eq!(log.job(job_id).unwrap().result, Some(r1));
+
+    // Duplicate exit on a job recorded with None keeps None even when retry passes Some.
+    let job_none = log
+        .append_create(term, make_create([0xC2; 16], 50_000), 2_100)
+        .unwrap()
+        .job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job_none, 20, Attempt(1), PlacementEpoch(1), 2, 200),
+    )
+    .unwrap();
+    let exit_none = ExitRecord {
+        job_id: job_none,
+        worker_id: 20,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        ..exit_e1
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_none, None).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert!(matches!(
+        log.append_exit_with_result(term, exit_none, Some(r2))
+            .unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+    assert_eq!(log.job(job_none).unwrap().result, None);
+}
+
+#[test]
+fn terminal_exit_that_cancels_a_stop_replaces_its_result() {
+    let shard = 5u16;
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(shard, term);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r1 = BlobId::new(tag, [0x51; 32]);
+    let r2 = BlobId::new(tag, [0x52; 32]);
+
+    for (seed, cancel_reason, cancel_result) in [
+        (0xD1u8, ExitReason::Killed, None),
+        (0xD2u8, ExitReason::Exited, Some(r2)),
+    ] {
+        let job_id = log
+            .append_create(term, make_create([seed; 16], 50_000), 1_000)
+            .unwrap()
+            .job_id;
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+        )
+        .unwrap();
+        let stop = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 1_500,
+        };
+        assert!(matches!(
+            log.append_exit_with_result(term, stop, Some(r1)).unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+        assert_eq!(log.job(job_id).unwrap().result, Some(r1));
+
+        let cancel = ExitRecord {
+            reason: cancel_reason,
+            exited_at_unix_ms: 1_600,
+            ..stop
+        };
+        assert!(matches!(
+            log.append_exit_with_result(term, cancel, cancel_result)
+                .unwrap(),
+            ExitOutcome::Recorded { .. }
+        ));
+        let entry = log.job(job_id).unwrap();
+        assert_eq!(entry.last_exit.map(|e| e.reason), Some(cancel_reason));
+        assert_eq!(entry.result, cancel_result);
+    }
+}
+
+#[test]
+fn from_snapshot_rejects_a_result_on_a_job_that_has_not_exited() {
+    let shard = 2u16;
+    let jid = JobId::new(shard, 1);
+    let result = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x61; 32],
+    );
+    let placed = PlacementRecord::assigned(jid, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+
+    for (state, placement) in [(JobState::Pending, None), (JobState::Placed, Some(placed))] {
+        let mut p = Vec::new();
+        p.extend_from_slice(&shard.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&1u64.to_le_bytes()); // leader_term
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_sequence
+        p.extend_from_slice(&1u64.to_le_bytes()); // log_index
+        p.extend_from_slice(&0u64.to_le_bytes()); // dedup entries
+        p.extend_from_slice(&1u64.to_le_bytes()); // jobs
+        p.extend_from_slice(&jid.to_le_bytes());
+        p.push(state as u8);
+        p.push(0x10 | u8::from(placement.is_some()));
+        p.extend_from_slice(&2u64.to_le_bytes()); // next_epoch
+        p.extend_from_slice(&0u64.to_le_bytes()); // exit_count
+        p.extend_from_slice(&0u64.to_le_bytes()); // total_exits
+        p.extend_from_slice(&1u64.to_le_bytes()); // incarnation
+        p.extend_from_slice(&1u64.to_le_bytes()); // created_log_index
+        p.extend_from_slice(&1u64.to_le_bytes()); // updated_log_index
+        p.extend_from_slice(&make_create([0x62; 16], 10_000).encode().unwrap());
+        if let Some(cp) = &placement {
+            p.extend_from_slice(&cp.encode().unwrap());
+        }
+        p.extend_from_slice(&result.to_bytes());
+
+        match ShardLog::from_snapshot(&build_snapshot(&p)).err().unwrap() {
+            LogError::Corruption(msg) => {
+                assert!(msg.contains("result"), "{state:?}: {msg}");
+            }
+            other => panic!("expected Corruption for {state:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_roots() {
+    let tmp = TempDir::new("rvisor-log-job-result");
+    let shard = 6u16;
+    let term = LeaderTerm(1);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r1 = BlobId::new(tag, [0x51; 32]);
+    let r2 = BlobId::new(tag, [0x52; 32]);
+    let r_stop = BlobId::new(tag, [0x53; 32]);
+    let m_stop = [0x61; 32];
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+
+    // Job 1: exits normally with result r1, then resumes and exits with r2.
+    let mut req1 = make_create([0xD1; 16], 50_000);
+    req1.manifest_digest = [0x11; 32];
+    req1.spec_digest = [0x12; 32];
+    let job1 = log.append_create(term, req1, 1_000).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+
+    log.append_exit_with_result(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: job1,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: 2_000,
+        },
+        Some(r1),
+    )
+    .unwrap();
+    assert_eq!(
+        log.live_job_roots(),
+        vec![LiveJobRoot {
+            job_id: job1,
+            manifest_blob: None,
+            spec_blob: None,
+            result_blob: Some(r1),
+        }]
+    );
+
+    // Job 2: stopped job (ExitReason::Moved + last_snapshot) with a result gets both
+    // manifest_blob and result_blob on its single LiveJobRoot entry.
+    let mut req2 = make_create([0xD2; 16], 50_000);
+    req2.manifest_digest = [0x21; 32];
+    req2.spec_digest = [0x00; 32];
+    let job2 = log.append_create(term, req2, 2_100).unwrap().job_id;
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job2, 10, Attempt(1), PlacementEpoch(1), 1, 100),
+    )
+    .unwrap();
+    assert!(log.record_manifest_owner(term, job2, m_stop).unwrap());
+    log.append_exit_with_result(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: job2,
+            worker_id: 10,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            reason: ExitReason::Moved,
+            exited_at_unix_ms: 2_200,
+        },
+        Some(r_stop),
+    )
+    .unwrap();
+
+    let mut roots = log.live_job_roots();
+    roots.sort_by_key(|r| r.job_id);
+    assert_eq!(
+        roots,
+        vec![
+            LiveJobRoot {
+                job_id: job1,
+                manifest_blob: None,
+                spec_blob: None,
+                result_blob: Some(r1),
+            },
+            LiveJobRoot {
+                job_id: job2,
+                manifest_blob: Some(BlobId::new(tag, m_stop)),
+                spec_blob: None,
+                result_blob: Some(r_stop),
+            },
+        ]
+    );
+
+    // Survives WAL replay (reopen persistent log without compaction).
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(log.job(job1).unwrap().result, Some(r1));
+    assert_eq!(log.job(job2).unwrap().result, Some(r_stop));
+
+    // Survives in-memory snapshot encode/decode.
+    let snap = log.encode_snapshot().unwrap();
+    let restored = ShardLog::from_snapshot(&snap).unwrap();
+    assert_eq!(restored.job(job1).unwrap().result, Some(r1));
+    assert_eq!(restored.job(job2).unwrap().result, Some(r_stop));
+
+    // Survives compaction + persistent reopen.
+    log.compact(3_000).unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(log.job(job1).unwrap().result, Some(r1));
+    assert_eq!(log.job(job2).unwrap().result, Some(r_stop));
+
+    // Resume starts a new incarnation and clears result; next exit stores the new result.
+    let mut resume1 = make_resume([0xD3; 16], job1, 50_000);
+    resume1.manifest_digest = [0x31; 32];
+    resume1.spec_digest = [0x00; 32];
+    log.append_create(term, resume1, 4_000).unwrap();
+    assert_eq!(log.job(job1).unwrap().result, None);
+    log.append_placement(
+        term,
+        PlacementRecord::assigned(job1, 10, Attempt(2), PlacementEpoch(2), 1, 100),
+    )
+    .unwrap();
+    log.append_exit_with_result(
+        term,
+        ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: job1,
+            worker_id: 10,
+            epoch: PlacementEpoch(2),
+            attempt: Attempt(2),
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: 4_500,
+        },
+        Some(r2),
+    )
+    .unwrap();
+    assert_eq!(log.job(job1).unwrap().result, Some(r2));
+
+    // WAL replay preserves the cleared-then-replaced result across resume.
+    log.sync().unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(log.job(job1).unwrap().result, Some(r2));
+}
+
+#[test]
+fn append_exit_with_result_rpc_round_trip_encoding_bounds_and_query_job_over_tcp() {
+    let shard = 7u16;
+    let term = LeaderTerm(1);
+    let tag = BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index);
+    let r_stale = BlobId::new(tag, [0x72; 32]);
+    let result_blob = BlobId::new(tag, [0x73; 32]);
+    let dup_blob = BlobId::new(tag, [0x74; 32]);
+
+    // Strict AppendExit RPC payload bounds (msg_type = 8).
+    let sample_exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(shard, 1),
+        worker_id: 1,
+        epoch: PlacementEpoch(2),
+        attempt: Attempt(2),
+        exit_code: 0,
+        reason: ExitReason::Exited,
+        exited_at_unix_ms: 2_000,
+    };
+    let none_frame = ControlMessage::AppendExit {
+        leader_term: term,
+        record: sample_exit,
+        result: None,
+    }
+    .encode_frame(1)
+    .unwrap();
+    let none_payload = &none_frame[ControlFrameHeader::WIRE_LEN..];
+    assert_eq!(none_payload.len(), 8 + ExitRecord::WIRE_LEN + 1);
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &none_payload[..none_payload.len() - 1]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+    let mut overlong_none = none_payload.to_vec();
+    overlong_none.push(0);
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &overlong_none),
+        Err(WireError::TrailingBytes(1))
+    ));
+    let mut bad_disc = none_payload.to_vec();
+    *bad_disc.last_mut().unwrap() = 2;
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &bad_disc),
+        Err(WireError::InvalidDiscriminant {
+            field: "append_exit.result_present",
+            value: 2,
+        })
+    ));
+
+    let some_frame = ControlMessage::AppendExit {
+        leader_term: term,
+        record: sample_exit,
+        result: Some(result_blob),
+    }
+    .encode_frame(2)
+    .unwrap();
+    let some_payload = &some_frame[ControlFrameHeader::WIRE_LEN..];
+    assert_eq!(
+        some_payload.len(),
+        8 + ExitRecord::WIRE_LEN + 1 + BlobId::WIRE_LEN
+    );
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &some_payload[..8 + ExitRecord::WIRE_LEN + 1]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &some_payload[..some_payload.len() - 1]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+    let mut overlong_some = some_payload.to_vec();
+    overlong_some.push(0);
+    assert!(matches!(
+        ControlMessage::decode_payload(8, &overlong_some),
+        Err(WireError::TrailingBytes(1))
+    ));
+
+    // Over TCP RPC: zero result refused, stale exit with result rejected without poisoning,
+    // current exit recorded and exposed via query_job and live_job_roots.
+    let shared = SharedShardLog::new(ShardLog::in_memory(shard, term));
+    let mut server = LogServer::bind("127.0.0.1:0", shared).unwrap();
+    let addr = server.local_addr();
+    let timeout = Duration::from_secs(5);
+    let mut client = LogClient::connect(addr, timeout).unwrap();
+
+    let mut req = make_create([0xE1; 16], 50_000);
+    req.manifest_digest = [0x01; 32];
+    req.spec_digest = [0x00; 32];
+    let job_id = client
+        .append_create(Some(term), req, 1_000)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    client
+        .append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 1, Attempt(2), PlacementEpoch(2), 1, 100),
+        )
+        .unwrap()
+        .unwrap();
+
+    let cur_exit = ExitRecord {
+        job_id,
+        ..sample_exit
+    };
+    let stale_exit = ExitRecord {
+        job_id,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        ..sample_exit
+    };
+
+    assert!(
+        client
+            .append_exit_with_result(term, cur_exit, Some(BlobId::ZERO))
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        client
+            .append_exit_with_result(term, stale_exit, Some(r_stale))
+            .unwrap()
+            .is_err()
+    );
+    let before = client.query_job(job_id).unwrap();
+    assert_eq!(before.state, JobState::Placed);
+    assert_eq!(before.result, None);
+
+    assert!(matches!(
+        client
+            .append_exit_with_result(term, cur_exit, Some(result_blob))
+            .unwrap()
+            .unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+    assert!(matches!(
+        client
+            .append_exit_with_result(term, cur_exit, Some(dup_blob))
+            .unwrap()
+            .unwrap(),
+        ExitOutcome::Deduplicated { .. }
+    ));
+
+    let status = client.query_job(job_id).unwrap();
+    assert_eq!(status.state, JobState::Exited);
+    assert_eq!(status.result, Some(result_blob));
+    assert_eq!(
+        client.live_job_roots().unwrap(),
+        vec![LiveJobRoot {
+            job_id,
+            manifest_blob: None,
+            spec_blob: None,
+            result_blob: Some(result_blob),
+        }]
+    );
+
+    drop(client);
+    server.shutdown();
 }

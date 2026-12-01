@@ -3131,7 +3131,7 @@ impl MockNvidiaBroker {
         }
     }
 
-    /// Behave like an `N - 1` broker that never sends poll-readiness notifications.
+    /// Disable poll-readiness notifications on this mock transport.
     #[must_use]
     pub fn without_poll_notifier(mut self) -> Self {
         self.poll_notify = None;
