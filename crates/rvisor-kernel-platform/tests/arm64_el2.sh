@@ -5,7 +5,7 @@
 #
 #   bash crates/rvisor-kernel-platform/tests/arm64_el2.sh [cargo test selectors]
 #
-# The selectors default to `--test acceptance_kvm_arm64`. Needs curl, cpio, python3, and either
+# The selectors default to `--test kvm_machine_arm64`. Needs curl, cpio, python3, and either
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -15,7 +15,7 @@ kernel_url=https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/netboot-
 kernel_sha256=9e24e2ae4db247fe7f05034b7b2d351a0c8b1e5cb0f174e58789476493fd0b97
 kernel=$PWD/target/el2/vmlinuz-virt
 busybox=target/fixtures/aarch64-linux-musl/busybox
-[ $# -gt 0 ] || set -- --test acceptance_kvm_arm64
+[ $# -gt 0 ] || set -- --test kvm_machine_arm64
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
