@@ -23,8 +23,9 @@ use rvisor_infra_registry::{
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, LeafSvid,
-    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TwoLoopAuthority,
-    build_mtls_client_config, build_mtls_server_config, extract_peer_svid, now_unix_secs,
+    PeerPolicy, RotatingSvidStore, SvidId, SvidRole, SvidRoleKind, TrustBundleStore,
+    TwoLoopAuthority, build_mtls_client_config, build_mtls_server_config, extract_peer_svid,
+    now_unix_secs,
 };
 use rvisor_infra_volume::{
     ExtentBacking, ExtentDelta, LeaseMode, ListenEndpoint, LocalWalVolumeLog,
@@ -871,5 +872,155 @@ fn registry_cli_binary_mtls_and_raft_volume_gc_end_to_end() {
     assert!(
         store.head(&orphan_blob).unwrap().is_none(),
         "unreferenced orphan blob must be swept by GC"
+    );
+}
+
+#[test]
+fn cli_registry_mtls_live_pem_hot_reload_survives_bad_write_and_full_root_rotation() {
+    let dir = TempDir::new("cli-live-reload");
+    let now = now_unix_secs();
+    let mut authority = TwoLoopAuthority::new(
+        TRUST_DOMAIN,
+        now,
+        DEFAULT_ROOT_TTL_SECS,
+        DEFAULT_INTERMEDIATE_TTL_SECS,
+    )
+    .unwrap();
+
+    let reg_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "registry-reload")).unwrap();
+    let worker_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-reload")).unwrap();
+    let wrong_svid =
+        SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "registry-other")).unwrap();
+
+    // Generation 1 credentials (Root G1).
+    let reg_leaf_g1 = authority
+        .issue_leaf(&reg_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g1 = authority
+        .issue_leaf(&worker_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let g1_bundle = authority.trust_bundle_store().current();
+    let g1_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g1).unwrap()),
+        TrustBundleStore::new((*g1_bundle).clone()),
+        PeerPolicy::exact(reg_svid.clone()),
+    )
+    .unwrap();
+
+    let (cert_path, key_path, bundle_path) =
+        write_svid_pems(dir.path(), "reg", &reg_leaf_g1, &authority);
+    let blob_dir = dir.join("blobs");
+    let state_dir = dir.join("state");
+    let addr_file = dir.join("reg.addr");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-registry"))
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--addr-file",
+            addr_file.to_str().unwrap(),
+            "--tls-cert",
+            cert_path.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+            "--tls-trust-bundle",
+            bundle_path.to_str().unwrap(),
+            "--tls-trust-domain",
+            TRUST_DOMAIN,
+            "--tls-region",
+            REGION,
+            "--tls-reload-interval-ms",
+            "25",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rvisor-infra-registry");
+    let _child = ChildGuard(Some(child));
+
+    let bound_addr = wait_addr_file(&addr_file, Duration::from_secs(10));
+    let reg_sni = parse_server_name("registry.rvisor.internal").unwrap();
+    let g1_client = RegistryMtlsClient::new(
+        bound_addr,
+        reg_sni.clone(),
+        g1_client_tls,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+
+    // 1. G1 client succeeds before rotation.
+    let resp = g1_client.request("GET", "/healthz", &[]).unwrap();
+    assert_eq!(resp.status, 200);
+
+    // 2. Corrupt key write + wrong SPIFFE identity write must fail safe (G1 stays active).
+    let saved_key = fs::read(&key_path).unwrap();
+    fs::write(
+        &key_path,
+        "-----BEGIN PRIVATE KEY-----\ncorrupt\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        g1_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+    fs::write(&key_path, &saved_key).unwrap();
+
+    let wrong_leaf = authority
+        .issue_leaf(&wrong_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let _ = write_svid_pems(dir.path(), "reg", &wrong_leaf, &authority);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        g1_client.request("GET", "/healthz", &[]).unwrap().status,
+        200
+    );
+
+    // 3. Full Loop 1 Root CA rotation + Loop 2 leaf renewal + G1 retirement without restart.
+    authority
+        .rotate_root(now, DEFAULT_ROOT_TTL_SECS, DEFAULT_INTERMEDIATE_TTL_SECS)
+        .unwrap();
+    let reg_leaf_g2 = authority
+        .issue_leaf(&reg_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    let worker_leaf_g2 = authority
+        .issue_leaf(&worker_svid, now, DEFAULT_LEAF_TTL_SECS)
+        .unwrap();
+    authority.retire_previous_root();
+
+    let g2_bundle = authority.trust_bundle_store().current();
+    assert_eq!(g2_bundle.anchors().len(), 1, "only G2 root remains");
+    let g2_client_tls = build_mtls_client_config(
+        Arc::new(RotatingSvidStore::new(&worker_leaf_g2).unwrap()),
+        TrustBundleStore::new((*g2_bundle).clone()),
+        PeerPolicy::exact(reg_svid),
+    )
+    .unwrap();
+    let g2_client =
+        RegistryMtlsClient::new(bound_addr, reg_sni, g2_client_tls, Duration::from_secs(2))
+            .unwrap();
+
+    let _ = write_svid_pems(dir.path(), "reg", &reg_leaf_g2, &authority);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match g2_client.request("GET", "/healthz", &[]) {
+            Ok(resp) if resp.status == 200 => break,
+            _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+            Err(e) => panic!("G2 client did not succeed after registry PEM hot-reload: {e}"),
+            Ok(resp) => panic!("unexpected status {} after hot-reload", resp.status),
+        }
+    }
+
+    // Retired G1 client must now be rejected.
+    assert!(
+        g1_client.request("GET", "/healthz", &[]).is_err(),
+        "retired G1 client must be rejected after G2 trust-bundle hot-reload"
     );
 }

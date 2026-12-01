@@ -25,9 +25,9 @@ use rvisor_infra_log::raft::{
 };
 use rvisor_infra_svid::SvidRoleKind;
 use rvisor_infra_volume::{
-    ListenEndpoint, LocalWalVolumeLog, RaftVolumeLog, SystemClock, VolumeLog, VolumeRaftMtlsConfig,
-    VolumeRaftStateMachine, VolumeServer, VolumeService, VolumeServiceConfig,
-    load_svid_from_pem_files,
+    DEFAULT_SVID_RELOAD_INTERVAL_MS, ListenEndpoint, LocalWalVolumeLog, RaftVolumeLog, SystemClock,
+    VolumeLog, VolumeRaftMtlsConfig, VolumeRaftStateMachine, VolumeServer, VolumeService,
+    VolumeServiceConfig, load_svid_from_pem_files,
 };
 use rvisor_protocol::BINARY_VERSION_TAG;
 
@@ -71,6 +71,7 @@ struct TlsCliArgs {
     cluster: Option<String>,
     server_name: String,
     client_roles: Vec<SvidRoleKind>,
+    reload_interval_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,7 +105,7 @@ fn usage() -> &'static str {
 [--raft-lease-reads|--no-raft-lease-reads] [--raft-lease-margin-ms <ms>] \
 [--raft-compact-every <entries>] [--shutdown-transfer-ms <ms>]] \
 [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> --tls-trust-domain <domain> --tls-region <region> \
-[--tls-cluster <name>] [--tls-server-name <sni>] [--tls-client-roles <csv>]] \
+[--tls-cluster <name>] [--tls-server-name <sni>] [--tls-client-roles <csv>] [--tls-reload-interval-ms <ms>]] \
 [-V|--version] [-h|--help]"
 }
 
@@ -203,6 +204,7 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
     let mut tls_cluster: Option<String> = None;
     let mut tls_server_name: Option<String> = None;
     let mut tls_client_roles: Option<Vec<SvidRoleKind>> = None;
+    let mut tls_reload_interval_ms: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -313,6 +315,13 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
             "--tls-cluster" => tls_cluster = Some(next_val()?),
             "--tls-server-name" => tls_server_name = Some(next_val()?),
             "--tls-client-roles" => tls_client_roles = Some(parse_role_list(&next_val()?)?),
+            "--tls-reload-interval-ms" => {
+                let val = next_val()?;
+                tls_reload_interval_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --tls-reload-interval-ms value: {val}"))?,
+                );
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -401,7 +410,8 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
         || tls_region.is_some()
         || tls_cluster.is_some()
         || tls_server_name.is_some()
-        || tls_client_roles.is_some();
+        || tls_client_roles.is_some()
+        || tls_reload_interval_ms.is_some();
     let tls = if any_tls {
         let cert_path = tls_cert.ok_or("mTLS requires --tls-cert <pem>")?;
         let key_path = tls_key.ok_or("mTLS requires --tls-key <pem>")?;
@@ -441,6 +451,7 @@ fn parse_args(args: &[String]) -> Result<ParseAction, String> {
             cluster: tls_cluster,
             server_name,
             client_roles,
+            reload_interval_ms: tls_reload_interval_ms.unwrap_or(DEFAULT_SVID_RELOAD_INTERVAL_MS),
         })
     } else {
         None
@@ -661,7 +672,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    let (rvvm_tls_cfg, raft_peer_mtls) = match &cli.tls {
+    let (rvvm_tls_cfg, raft_peer_mtls, _svid_reloader) = match &cli.tls {
         Some(tls) => {
             let material = load_svid_from_pem_files(
                 &tls.cert_path,
@@ -670,6 +681,20 @@ fn run() -> Result<(), String> {
                 &tls.trust_domain,
             )
             .map_err(|e| format!("failed to load mTLS SVID material: {e}"))?;
+            let reloader = if tls.reload_interval_ms > 0 {
+                Some(
+                    material
+                        .spawn_pem_reloader(
+                            tls.cert_path.clone(),
+                            tls.key_path.clone(),
+                            tls.trust_bundle_path.clone(),
+                            Duration::from_millis(tls.reload_interval_ms),
+                        )
+                        .map_err(|e| format!("failed to start SVID PEM reloader: {e}"))?,
+                )
+            } else {
+                None
+            };
             let mut mtls_cfg = VolumeRaftMtlsConfig::new(
                 material.resolver,
                 material.trust_bundle,
@@ -692,9 +717,9 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
-            (Some(server_tls), peer_mtls)
+            (Some(server_tls), peer_mtls, reloader)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
     let store = Arc::new(
@@ -1003,6 +1028,44 @@ mod tests {
         assert_eq!(
             tls.client_roles,
             vec![SvidRoleKind::Worker, SvidRoleKind::Log]
+        );
+        assert_eq!(tls.reload_interval_ms, DEFAULT_SVID_RELOAD_INTERVAL_MS);
+
+        // Explicit --tls-reload-interval-ms (including 0 to disable) parses cleanly.
+        let ParseAction::Run(cli_reload) = parse(&[
+            "--blob-dir",
+            "/tmp/b",
+            "--state-dir",
+            "/tmp/s",
+            "--tls-cert",
+            "/tmp/c.pem",
+            "--tls-key",
+            "/tmp/k.pem",
+            "--tls-trust-bundle",
+            "/tmp/ca.pem",
+            "--tls-trust-domain",
+            "rvisor.internal",
+            "--tls-region",
+            "us-west-2",
+            "--tls-reload-interval-ms",
+            "0",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_reload.tls.expect("tls").reload_interval_ms, 0);
+
+        // --tls-reload-interval-ms alone fails closed without required TLS flags.
+        assert!(
+            parse(&[
+                "--blob-dir",
+                "/tmp/b",
+                "--state-dir",
+                "/tmp/s",
+                "--tls-reload-interval-ms",
+                "100"
+            ])
+            .is_err()
         );
 
         // Bad role name rejected.
