@@ -22,12 +22,18 @@ rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journa
 
 ### Root Export at Exit (`--export-root <file>`)
 
-Accepted with direct `--image` mode and control-socket mode (`--job-dir` / `--control-socket`), rejected with `--run` / `--rootfs`:
+Rejected with `--run` / `--rootfs`. Who asks for the export differs by mode:
+
+- **Direct `--image` mode:** the flag asks. `--export-root <file>` exports on exit status `0`.
+- **Control-socket mode:** the cold-boot spec asks (`ColdBootOptions::export_root`); the flag only names the file. With `--job-dir` the file defaults to `<job-dir>/root-export.id`. A spec that asks for an export on a warden with neither is refused at start, and a spec that does not ask leaves no file. A spec that asks for an export on a warden started with `--volume` is refused at start as well, like `--export-root` with `--volume` in direct mode. A warden from the pre-started pool therefore needs no per-job flag. A restore from a manifest never exports.
+
+In both:
 
 - Any stale `<file>` is removed at warden startup before the guest runs.
 - The warden mounts nothing at `/tmp` and does not create it: what the guest writes there lands in the root and is exported, and the image's own `/tmp` content is visible, as in a Docker build. Without `--export-root`, `/tmp` is a fresh `tmpfs`.
 - On a normal guest exit with status `0` from an `RVIM` image root, the warden exports the root overlay (data blobs written before the index blob; an untouched root exports the base image id) and atomically writes `<66-hex-BlobId>\n` to `<file>` (usable directly as `--image $(cat <file>)`). The parent directory of `<file>` must already exist.
-- `--export-blob-dir <dir>` (valid only with `--export-root`): reads try `<dir>` before the base store (`--blob-dir` or `--pager-socket`) with no read-through promotion, and the export writes only to `<dir>` (the exported index may reference base data blobs stored only in the base store). When absent, export writes to the store the image was loaded from.
+- `--export-blob-dir <dir>` (valid only with `--export-root` or `--job-dir`): reads try `<dir>` before the base store (`--blob-dir` or `--pager-socket`) with no read-through promotion, and the export writes only to `<dir>` (the exported index may reference base data blobs stored only in the base store). When absent, export writes to the store the image was loaded from.
+- **Cold-boot spec options (`ColdBootOptions`):** the warden applies `cwd` (as `--cwd`, including relative `argv[0]` resolution) and `export_root`, and refuses a spec that sets `user`, `net_policy` or `volume_mounts`, naming them. An option moves from refused to applied in the pull request that implements it; `net_policy` moves when the worker enforces it, since a warden that accepted it today would drop it silently.
 - Direct `--image` mode also accepts repeatable `--env KEY=VALUE` (merged over the image `env`, flag value wins on duplicate keys) and `--cwd <path>` (absolute path replacing the image's `working_dir` for both `chdir` and relative `argv[0]` resolution; launch fails before the guest runs if missing).
 - In control-socket mode, `<file>` is written before `--exit-journal` is atomically renamed into place and before `WardenControlMessage::Exited` is emitted, so any reader observing either sees the file already present.
 - An absent `<file>` means no image was produced (non-zero exit, signal, kill, or export failure). In direct `--image` mode, an export failure after exit `0` logs to stderr and exits `125`.

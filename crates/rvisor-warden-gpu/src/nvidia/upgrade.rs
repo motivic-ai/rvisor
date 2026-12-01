@@ -33,7 +33,7 @@ use super::{
 };
 
 const UPGRADE_WIRE_MAGIC: &[u8; 8] = b"RVNVUPG\0";
-const UPGRADE_WIRE_VERSION: u32 = 1;
+const UPGRADE_WIRE_VERSION: u32 = 2;
 
 const MAX_UPGRADE_FDS: usize = 65_536;
 const MAX_UPGRADE_OBJECTS: usize = 1_048_576;
@@ -220,7 +220,7 @@ impl NvidiaUpgradeState {
             }
         };
 
-        let fd_count = dec.len(MAX_UPGRADE_FDS, 22, "open_fds")?;
+        let fd_count = dec.len(MAX_UPGRADE_FDS, 23, "open_fds")?;
         let mut open_fds = Vec::with_capacity(fd_count);
         for _ in 0..fd_count {
             open_fds.push(decode_passthrough_fd(&mut dec)?);
@@ -462,7 +462,32 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let open_fds = self.passthrough.open_fds();
+        let mapped_uvm_fds: BTreeSet<GuestFd> = self
+            .uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|&(fd, _)| fd)
+            .collect();
+        let mut open_fds = self.passthrough.open_fds();
+        let mut matched_uvm_fds = BTreeSet::new();
+        for fd in &mut open_fds {
+            if mapped_uvm_fds.contains(&fd.guest_fd) {
+                if fd.device_kind != VirtualDeviceKind::NvidiaUvm {
+                    return Err(invalid_upgrade(format!(
+                        "uvm_mappings guest_fd {} has non-UVM kind {:?}",
+                        fd.guest_fd.0, fd.device_kind
+                    )));
+                }
+                fd.uvm_mappings_untracked = true;
+                matched_uvm_fds.insert(fd.guest_fd);
+            }
+        }
+        if matched_uvm_fds.len() != mapped_uvm_fds.len() {
+            return Err(invalid_upgrade(
+                "uvm_mappings references an unopened guest_fd",
+            ));
+        }
         let uvm_initialized_with_sharing =
             self.uvm_initialized_with_sharing.load(Ordering::Acquire);
 
@@ -557,6 +582,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                         fd.guest_fd.0, fd.virtual_minor
                     )));
                 }
+            }
+            if fd.uvm_mappings_untracked && fd.device_kind != VirtualDeviceKind::NvidiaUvm {
+                return Err(invalid_upgrade(format!(
+                    "open_fd guest_fd {} has uvm_mappings_untracked on non-UVM kind {:?}",
+                    fd.guest_fd.0, fd.device_kind
+                )));
             }
             fd_by_guest.insert(fd.guest_fd, fd.device_kind);
             open_broker_fds.insert(fd.broker_fd);
@@ -810,6 +841,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             os_desc: Mutex::new(os_desc),
             pinned: Mutex::new(pinned),
             client_fds: Mutex::new(state.client_fds),
+            uvm_mappings: Mutex::new(BTreeMap::new()),
+            next_uvm_mapping_id: std::sync::atomic::AtomicU64::new(1),
         })
     }
 }
@@ -1090,6 +1123,7 @@ fn encode_passthrough_fd(enc: &mut WireEncoder, fd: &PassthroughFd) {
     enc.u32(fd.capabilities.0);
     enc.u32(fd.open_flags);
     enc.bool(fd.non_savable);
+    enc.bool(fd.uvm_mappings_untracked);
 }
 
 fn decode_passthrough_fd(dec: &mut WireDecoder<'_>) -> Result<PassthroughFd, PassthroughError> {
@@ -1114,6 +1148,7 @@ fn decode_passthrough_fd(dec: &mut WireDecoder<'_>) -> Result<PassthroughFd, Pas
     let capabilities = CapabilityMask(dec.u32()?);
     let open_flags = dec.u32()?;
     let non_savable = dec.bool()?;
+    let uvm_mappings_untracked = dec.bool()?;
     Ok(PassthroughFd {
         guest_fd,
         broker_fd,
@@ -1122,6 +1157,7 @@ fn decode_passthrough_fd(dec: &mut WireDecoder<'_>) -> Result<PassthroughFd, Pas
         capabilities,
         open_flags,
         non_savable,
+        uvm_mappings_untracked,
     })
 }
 

@@ -1,6 +1,6 @@
 //! x86-64 Vivid machine construction and vCPU execution loop.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::io::{Read, Seek};
 use std::os::fd::AsFd;
@@ -23,7 +23,7 @@ use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
 use crate::loader::{EM_X86_64, load_elf_kernel};
 use crate::mem::GuestMemory;
-use crate::mmio::MmioTransport;
+use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY};
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{KERNEL_MIN_ADDR, VIRTIO_MMIO_SIZE, ram_regions, virtio_mmio_addr};
 
@@ -200,6 +200,15 @@ pub enum MachineExit {
     },
 }
 
+/// Exit counters observed by vCPU threads on an [`X86_64Machine`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExitCounters {
+    /// Total `VmExit::Mmio` exits handled by vCPU threads.
+    pub mmio_exits: u64,
+    /// `VmExit::Mmio` exits that were 4-byte writes to a device's `QueueNotify` register.
+    pub queue_notify_exits: u64,
+}
+
 /// Configuration for building an x86-64 Vivid machine.
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
@@ -237,6 +246,7 @@ struct MmioDeviceSlot {
     end: u64,
     transport: Mutex<MmioTransport>,
     irq: IrqFdInterrupt,
+    notify: EventFd,
     console_handle: Option<ConsoleHandle>,
 }
 
@@ -389,6 +399,8 @@ struct EndState {
 struct SharedState {
     cmdline: String,
     stop_flag: AtomicBool,
+    mmio_exits: AtomicU64,
+    queue_notify_exits: AtomicU64,
     end_lock: Mutex<EndState>,
     end_cv: Condvar,
     console_output: ConsoleOutput,
@@ -416,6 +428,9 @@ impl SharedState {
         if should_kick {
             for kicker in &self.kickers {
                 kicker.kick();
+            }
+            for dev in &self.devices {
+                let _ = dev.notify.signal();
             }
             self.end_cv.notify_all();
             self.console_output.notify_closed();
@@ -456,18 +471,60 @@ fn drain_console(
     output: &ConsoleOutput,
     mem: &GuestMemory,
     irq: &dyn Interrupt,
-) {
+) -> bool {
     let mut buf = [0u8; CONSOLE_DRAIN_CHUNK];
+    let mut more = false;
     for _ in 0..CONSOLE_DRAIN_MAX_PASSES {
         let n = handle.read_output(&mut buf);
         if n == 0 {
-            break;
+            return more;
         }
         if let Some(bytes) = buf.get(..n) {
             output.push(bytes);
         }
-        if transport.is_active() {
-            transport.host_event(mem, irq);
+        more = transport.is_active() && transport.host_event(mem, irq);
+    }
+    more || handle.output_len() > 0
+}
+
+fn device_loop(shared: Arc<SharedState>, slot_idx: usize) {
+    let Some(dev) = shared.devices.get(slot_idx) else {
+        return;
+    };
+
+    while !shared.stop_flag.load(Ordering::SeqCst) {
+        if dev.notify.wait().is_err() {
+            break;
+        }
+        if shared.stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let more = {
+            let mut transport = lock_unpoison(&dev.transport);
+            let queue_count = transport.queues().len();
+            let mut more = false;
+            for q_idx in 0..queue_count {
+                if transport.notify_queue(q_idx, &shared.mem, &dev.irq) {
+                    more = true;
+                }
+            }
+            if let Some(handle) = &dev.console_handle
+                && drain_console(
+                    &mut transport,
+                    handle,
+                    &shared.console_output,
+                    &shared.mem,
+                    &dev.irq,
+                )
+            {
+                more = true;
+            }
+            more
+        };
+
+        if more && !shared.stop_flag.load(Ordering::SeqCst) {
+            let _ = dev.notify.signal();
         }
     }
 }
@@ -480,6 +537,7 @@ fn handle_mmio(
     write: bool,
     data: &[u8; 8],
 ) -> Result<(), PlatformError> {
+    shared.mmio_exits.fetch_add(1, Ordering::Relaxed);
     let access_len = usize::from(len);
     let access_end = addr.checked_add(u64::from(len));
     let slot = access_end.and_then(|end| {
@@ -491,19 +549,13 @@ fn handle_mmio(
 
     if let Some(dev) = slot {
         let offset = addr - dev.base;
+        if write && len == 4 && offset == REG_QUEUE_NOTIFY {
+            shared.queue_notify_exits.fetch_add(1, Ordering::Relaxed);
+        }
         let mut transport = lock_unpoison(&dev.transport);
         if write {
             if let Some(slice) = data.get(..access_len) {
                 transport.write(offset, slice, &shared.mem, &dev.irq);
-            }
-            if let Some(handle) = &dev.console_handle {
-                drain_console(
-                    &mut transport,
-                    handle,
-                    &shared.console_output,
-                    &shared.mem,
-                    &dev.irq,
-                );
             }
         } else {
             let mut out = [0u8; 8];
@@ -691,13 +743,22 @@ pub struct PreparedMachine {
 }
 
 impl PreparedMachine {
-    /// Spawns one host thread per vCPU and starts executing the guest.
+    /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
     pub fn start(self) -> Result<X86_64Machine, Error> {
+        let dev_count = self.shared.devices.len();
         let vcpu_count = self.shared.machine.vcpus.len();
         let mut running = X86_64Machine {
             shared: self.shared,
-            threads: Vec::with_capacity(vcpu_count),
+            threads: Vec::with_capacity(dev_count + vcpu_count),
         };
+        for idx in 0..dev_count {
+            let shared = Arc::clone(&running.shared);
+            let handle = thread::Builder::new()
+                .name(format!("vivid-dev-{idx}"))
+                .spawn(move || device_loop(shared, idx))
+                .map_err(|e| Error::ThreadSpawn(e.kind()))?;
+            running.threads.push(handle);
+        }
         for idx in 0..vcpu_count {
             let shared = Arc::clone(&running.shared);
             let handle = thread::Builder::new()
@@ -710,10 +771,11 @@ impl PreparedMachine {
     }
 }
 
-/// A running x86-64 Vivid machine owning its KVM handles, devices, guest memory, and vCPU threads.
+/// A running x86-64 Vivid machine owning its KVM handles, devices, guest memory, and worker
+/// threads (vCPU and device threads).
 ///
-/// Dropping this value stops and joins every vCPU thread before releasing any descriptor or
-/// guest-memory mapping.
+/// Dropping this value stops and joins every vCPU and device thread before releasing any
+/// descriptor or guest-memory mapping.
 pub struct X86_64Machine {
     shared: Arc<SharedState>,
     threads: Vec<JoinHandle<()>>,
@@ -780,12 +842,21 @@ impl X86_64Machine {
             .vm
             .irqfd(console_irq_line, console_irq_fd.as_fd())
             .map_err(Error::Platform)?;
+        let console_notify_fd = EventFd::new().map_err(Error::Platform)?;
+        let console_notify_addr = console_base
+            .checked_add(REG_QUEUE_NOTIFY)
+            .ok_or(Error::Device("virtio-mmio console notify address overflow"))?;
+        machine
+            .vm
+            .ioeventfd(console_notify_addr, 4, console_notify_fd.as_fd())
+            .map_err(Error::Platform)?;
         let console_transport = MmioTransport::new(Box::new(console_dev))?;
         devices.push(MmioDeviceSlot {
             base: console_base,
             end: console_end,
             transport: Mutex::new(console_transport),
             irq: IrqFdInterrupt { fd: console_irq_fd },
+            notify: console_notify_fd,
             console_handle: Some(console_handle),
         });
         mmio_specs.push((console_base, console_irq_line));
@@ -805,12 +876,21 @@ impl X86_64Machine {
                 .vm
                 .irqfd(blk_irq_line, blk_irq_fd.as_fd())
                 .map_err(Error::Platform)?;
+            let blk_notify_fd = EventFd::new().map_err(Error::Platform)?;
+            let blk_notify_addr = blk_base
+                .checked_add(REG_QUEUE_NOTIFY)
+                .ok_or(Error::Device("virtio-mmio block notify address overflow"))?;
+            machine
+                .vm
+                .ioeventfd(blk_notify_addr, 4, blk_notify_fd.as_fd())
+                .map_err(Error::Platform)?;
             let blk_transport = MmioTransport::new(Box::new(block_dev))?;
             devices.push(MmioDeviceSlot {
                 base: blk_base,
                 end: blk_end,
                 transport: Mutex::new(blk_transport),
                 irq: IrqFdInterrupt { fd: blk_irq_fd },
+                notify: blk_notify_fd,
                 console_handle: None,
             });
             mmio_specs.push((blk_base, blk_irq_line));
@@ -857,6 +937,8 @@ impl X86_64Machine {
         let shared = Arc::new(SharedState {
             cmdline,
             stop_flag: AtomicBool::new(false),
+            mmio_exits: AtomicU64::new(0),
+            queue_notify_exits: AtomicU64::new(0),
             end_lock: Mutex::new(EndState { result: None }),
             end_cv: Condvar::new(),
             console_output: ConsoleOutput::new(output_cap),
@@ -883,6 +965,15 @@ impl X86_64Machine {
     #[inline]
     pub fn cmdline(&self) -> &str {
         &self.shared.cmdline
+    }
+
+    /// Returns relaxed vCPU exit counters observed so far.
+    #[inline]
+    pub fn exit_counters(&self) -> ExitCounters {
+        ExitCounters {
+            mmio_exits: self.shared.mmio_exits.load(Ordering::Relaxed),
+            queue_notify_exits: self.shared.queue_notify_exits.load(Ordering::Relaxed),
+        }
     }
 
     /// Returns a handle to the bounded virtio console output capture buffer.
@@ -915,7 +1006,8 @@ impl X86_64Machine {
 
     /// Waits until the machine ends or `deadline` passes.
     ///
-    /// When the machine has ended, joins every vCPU thread before returning `Some(exit)`.
+    /// When the machine has ended, joins every vCPU and device thread before returning
+    /// `Some(exit)`.
     pub fn wait_exit(&mut self, deadline: Instant) -> Option<MachineExit> {
         let mut end = lock_unpoison(&self.shared.end_lock);
         loop {
@@ -941,8 +1033,8 @@ impl X86_64Machine {
         }
     }
 
-    /// Requests the machine to stop, kicks and joins every vCPU thread, and returns the single
-    /// recorded [`MachineExit`].
+    /// Requests the machine to stop, kicks and joins every vCPU and device thread, and returns
+    /// the single recorded [`MachineExit`].
     pub fn stop(&mut self) -> MachineExit {
         self.shared.request_end(MachineExit::Stopped);
         self.join_threads();

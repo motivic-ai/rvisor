@@ -1333,6 +1333,11 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
             .body
             .contains(r#""key_authorization":"challenge-xyz.jwk-thumbprint""#)
     );
+    assert!(
+        get_acme.body.contains(r#""directory_epoch":""#),
+        "the edge's ACME lookup carries the directory epoch: {}",
+        get_acme.body
+    );
 
     // Neither Tenant 2 nor Tenant 1 can self-verify custom domains (B7)!
     let wrong_tenant_verify = http_send(

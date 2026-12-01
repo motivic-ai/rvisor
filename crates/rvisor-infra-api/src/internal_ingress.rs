@@ -16,6 +16,15 @@
 //! - `GET /v1/internal/ingress/service-auth?service_id=<id>` and
 //!   `POST /v1/internal/ingress/service-auth/verify` (Admin or `ingress_signer_token`;
 //!   see [`crate::service_auth`])
+//! - `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>[&epoch=<16-hex>]`
+//!   (Admin, `ingress_signer_token`, or scoped service router token)
+//!
+//! Every JSON response under `/v1/internal/ingress/` (and the edge's two lookups,
+//! `GET /v1/ingress/lookup` and `GET /v1/ingress/acme/<host>/<token>`) that carries
+//! `directory_version` also carries `directory_epoch` (16 lower-case hex digits).
+//! Versions compare only within one epoch; passing `epoch` on `/version` answers at once
+//! without parking when the epoch differs. Each API process holds its own in-memory
+//! directory, counter, and epoch.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -33,7 +42,7 @@ use rvisor_protocol::{JobId, TenantId};
 use crate::directory::{
     CertificateMaterial, DirectoryError, DomainKind, IngressDirectory, IngressLookupOutcome,
     IngressLookupRecord, IngressServiceLookup, IngressTarget, PLATFORM_WILDCARD_TENANT_ID,
-    ReplicaEndpoint, ReplicaState, normalize_dns_label,
+    ReplicaEndpoint, ReplicaState, normalize_dns_label, parse_directory_epoch,
 };
 use crate::functions::{DEFAULT_MAX_REPLICAS, DEFAULT_TARGET_CONCURRENCY};
 use crate::http::{HttpRequest, HttpResponse};
@@ -1243,7 +1252,8 @@ pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> H
     if (req.path == "/v1/internal/ingress/certs/fetch" || req.path == SERVICE_AUTH_VERIFY_PATH)
         && signer_auth.router_scope().is_some()
     {
-        return router_scope_forbidden(Some(state.ingress.directory_version()));
+        let dir_epoch = state.ingress.directory_epoch_hex();
+        return router_scope_forbidden(Some((state.ingress.directory_version(), &dir_epoch)));
     }
 
     if req.method != "POST" {
@@ -1416,10 +1426,18 @@ fn handle_internal_ingress_wakeup(
     scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch,
+            );
         }
     };
 
@@ -1430,6 +1448,7 @@ fn handle_internal_ingress_wakeup(
             "invalid_request",
             "`service_id` must be a non-empty string",
             dir_ver,
+            &dir_epoch,
         );
     };
     let service_id = service_id_raw.trim();
@@ -1440,6 +1459,7 @@ fn handle_internal_ingress_wakeup(
             "invalid_request",
             "`service_id` must not be empty",
             dir_ver,
+            &dir_epoch,
         );
     }
 
@@ -1453,6 +1473,7 @@ fn handle_internal_ingress_wakeup(
                     "invalid_request",
                     "`timeout_ms` must be an unsigned integer",
                     dir_ver,
+                    &dir_epoch,
                 );
             }
         },
@@ -1469,6 +1490,7 @@ fn handle_internal_ingress_wakeup(
                     "invalid_request",
                     "`hostname` must be a non-empty string when provided",
                     dir_ver,
+                    &dir_epoch,
                 );
             }
         },
@@ -1485,6 +1507,7 @@ fn handle_internal_ingress_wakeup(
                 "invalid_request",
                 "`wait` must be a boolean",
                 dir_ver,
+                &dir_epoch,
             );
         }
     };
@@ -1499,6 +1522,7 @@ fn handle_internal_ingress_wakeup(
                     "invalid_request",
                     "`queued` must be an unsigned integer",
                     dir_ver,
+                    &dir_epoch,
                 );
             }
         },
@@ -1515,6 +1539,7 @@ fn handle_internal_ingress_wakeup(
                     "invalid_request",
                     "`in_flight` must be an unsigned integer",
                     dir_ver,
+                    &dir_epoch,
                 );
             }
         },
@@ -1523,17 +1548,27 @@ fn handle_internal_ingress_wakeup(
 
     if let Some(scope) = scope {
         if service_id != scope.service_id {
-            return router_scope_forbidden(Some(dir_ver));
+            return router_scope_forbidden(Some((dir_ver, &dir_epoch)));
         }
         match state.ingress.service_auth(service_id) {
             Some((owner_tid, _, _)) if owner_tid == scope.tenant_id => {}
-            Some((_, _, cur_ver)) => return router_scope_forbidden(Some(cur_ver)),
-            None => return router_scope_forbidden(Some(state.ingress.directory_version())),
+            Some((_, _, cur_ver)) => return router_scope_forbidden(Some((cur_ver, &dir_epoch))),
+            None => {
+                return router_scope_forbidden(Some((
+                    state.ingress.directory_version(),
+                    &dir_epoch,
+                )));
+            }
         }
         if let Some(ref host) = hostname {
             match state.ingress.lookup(host) {
                 IngressLookupOutcome::Resolved(ref rec) if scope.allows_lookup(rec) => {}
-                _ => return router_scope_forbidden(Some(state.ingress.directory_version())),
+                _ => {
+                    return router_scope_forbidden(Some((
+                        state.ingress.directory_version(),
+                        &dir_epoch,
+                    )));
+                }
             }
         }
     }
@@ -1552,6 +1587,7 @@ fn handle_internal_ingress_wakeup(
             Ok((final_ver, _)) => {
                 let mut out = JsonObject::new();
                 out.insert("directory_version".into(), JsonValue::from(final_ver));
+                out.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
                 HttpResponse::json(202, "Accepted", &JsonValue::Object(out))
             }
             Err(err) => map_wakeup_error(err, &state.ingress),
@@ -1575,6 +1611,7 @@ fn handle_internal_ingress_wakeup(
                     "wakeup_not_ready",
                     &format!("service `{service_id}` is not ready"),
                     res.directory_version,
+                    &dir_epoch,
                 )
                 .with_header("Retry-After", "1");
             }
@@ -1586,6 +1623,7 @@ fn handle_internal_ingress_wakeup(
                 "directory_version".into(),
                 JsonValue::from(res.directory_version),
             );
+            out.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
             HttpResponse::json(200, "OK", &JsonValue::Object(out))
         }
         Err(err) => map_wakeup_error(err, &state.ingress),
@@ -1593,6 +1631,7 @@ fn handle_internal_ingress_wakeup(
 }
 
 fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> HttpResponse {
+    let dir_epoch = ingress.directory_epoch_hex();
     match err {
         IngressWakeupError::ServiceNotFound {
             service_id,
@@ -1603,6 +1642,7 @@ fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> Http
             "service_not_found",
             &format!("service `{service_id}` not found in ingress directory"),
             directory_version,
+            &dir_epoch,
         ),
         IngressWakeupError::Timeout {
             service_id,
@@ -1615,6 +1655,7 @@ fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> Http
                 "wakeup_timeout",
                 &format!("timed out waiting for ready replica for service `{service_id}`"),
                 directory_version,
+                &dir_epoch,
             );
             resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
         }
@@ -1629,6 +1670,7 @@ fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> Http
                 "wakeup_unavailable",
                 &message,
                 directory_version,
+                &dir_epoch,
             );
             resp.with_header("Retry-After", retry_after_secs.unwrap_or(1).to_string())
         }
@@ -1638,12 +1680,13 @@ fn map_wakeup_error(err: IngressWakeupError, ingress: &IngressDirectory) -> Http
             "invalid_request",
             &msg,
             ingress.directory_version(),
+            &dir_epoch,
         ),
     }
 }
 
 // ----------------------------------------------------------------------------
-// Endpoint 2B: `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>`
+// Endpoint 2B: `GET /v1/internal/ingress/version?after=<u64>&timeout_ms=<u64>[&epoch=<16-hex>]`
 // ----------------------------------------------------------------------------
 
 fn parse_required_u64_query(req: &HttpRequest, name: &str) -> Result<u64, String> {
@@ -1657,30 +1700,64 @@ fn parse_required_u64_query(req: &HttpRequest, name: &str) -> Result<u64, String
         .map_err(|_| format!("invalid `{name}` query parameter `{raw}`"))
 }
 
-fn directory_version_response(version: u64) -> HttpResponse {
+fn directory_version_response(version: u64, epoch_hex: &str) -> HttpResponse {
     let mut out = JsonObject::new();
     out.insert("directory_version".into(), JsonValue::from(version));
+    out.insert("directory_epoch".into(), JsonValue::from(epoch_hex));
     HttpResponse::json(200, "OK", &JsonValue::Object(out))
 }
 
 fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch();
+    let dir_epoch_hex = state.ingress.directory_epoch_hex();
     let after = match parse_required_u64_query(req, "after") {
         Ok(v) => v,
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch_hex,
+            );
         }
     };
     let timeout_ms = match parse_required_u64_query(req, "timeout_ms") {
         Ok(v) => v.min(MAX_VERSION_WAIT_TIMEOUT_MS),
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch_hex,
+            );
+        }
+    };
+    let req_epoch = match req
+        .query_param("epoch")
+        .map(parse_directory_epoch)
+        .transpose()
+    {
+        Ok(e) => e,
+        Err(msg) => {
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch_hex,
+            );
         }
     };
 
     let cur_ver = state.ingress.directory_version();
-    if cur_ver > after || timeout_ms == 0 {
-        return directory_version_response(cur_ver);
+    if req_epoch.is_some_and(|e| e != dir_epoch) || cur_ver > after || timeout_ms == 0 {
+        return directory_version_response(cur_ver, &dir_epoch_hex);
     }
 
     let Some(_slot) = state.version_waiters.try_acquire() else {
@@ -1690,6 +1767,7 @@ fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpR
             "too_many_waiters",
             "maximum concurrent ingress version waiters reached",
             state.ingress.directory_version(),
+            &dir_epoch_hex,
         )
         .with_header("Retry-After", "1");
     };
@@ -1706,10 +1784,11 @@ fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpR
             "server_shutting_down",
             "API server is shutting down",
             ver,
+            &dir_epoch_hex,
         )
         .with_header("Retry-After", "1");
     }
-    directory_version_response(ver)
+    directory_version_response(ver, &dir_epoch_hex)
 }
 
 // ----------------------------------------------------------------------------
@@ -1718,10 +1797,18 @@ fn handle_internal_ingress_version(req: &HttpRequest, state: &ApiState) -> HttpR
 
 fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch,
+            );
         }
     };
 
@@ -1736,6 +1823,7 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
             "invalid_request",
             "`hostname` must be a non-empty string",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1746,6 +1834,7 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
             "invalid_request",
             "`tenant_id` must be an unsigned integer",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1756,6 +1845,7 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
             "invalid_request",
             "`cert_id` must be an unsigned integer",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1774,6 +1864,7 @@ fn handle_internal_cert_fetch(req: &HttpRequest, state: &ApiState) -> HttpRespon
         "directory_version".into(),
         JsonValue::from(lookup.directory_version),
     );
+    out.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
     out.insert(
         "cert_chain_pem".into(),
         JsonValue::from(material.cert_chain_pem),
@@ -1795,10 +1886,18 @@ fn handle_internal_ingress_sign(
     scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
     let dir_ver = state.ingress.directory_version();
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let obj = match parse_json_body_object(req) {
         Ok(o) => o,
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_request", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_request",
+                &msg,
+                dir_ver,
+                &dir_epoch,
+            );
         }
     };
 
@@ -1813,6 +1912,7 @@ fn handle_internal_ingress_sign(
             "invalid_request",
             "`hostname` must be a non-empty string",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1823,6 +1923,7 @@ fn handle_internal_ingress_sign(
             "invalid_request",
             "`tenant_id` must be an unsigned integer",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1833,6 +1934,7 @@ fn handle_internal_ingress_sign(
             "invalid_request",
             "`cert_id` must be an unsigned integer",
             dir_ver,
+            &dir_epoch,
         );
     };
 
@@ -1843,12 +1945,20 @@ fn handle_internal_ingress_sign(
             "invalid_scheme",
             "`scheme` must be `ecdsa_p256_sha256`, `ecdsa_p384_sha384` or `ed25519`",
             dir_ver,
+            &dir_epoch,
         );
     };
     let scheme = match IngressSignScheme::parse(scheme_raw) {
         Ok(s) => s,
         Err(msg) => {
-            return error_with_dir_version(400, "Bad Request", "invalid_scheme", &msg, dir_ver);
+            return error_with_dir_version(
+                400,
+                "Bad Request",
+                "invalid_scheme",
+                &msg,
+                dir_ver,
+                &dir_epoch,
+            );
         }
     };
 
@@ -1859,6 +1969,7 @@ fn handle_internal_ingress_sign(
             "invalid_signing_payload",
             "`payload_b64` must be a standard base64 string",
             dir_ver,
+            &dir_epoch,
         );
     };
     // Pre-check exact Base64 length before allocating a decoded buffer so oversized
@@ -1877,6 +1988,7 @@ fn handle_internal_ingress_sign(
                 payload_b64.len()
             ),
             dir_ver,
+            &dir_epoch,
         );
     }
     let payload = match base64_decode(payload_b64) {
@@ -1888,6 +2000,7 @@ fn handle_internal_ingress_sign(
                 "invalid_signing_payload",
                 &format!("invalid `payload_b64`: {msg}"),
                 dir_ver,
+                &dir_epoch,
             );
         }
     };
@@ -1902,6 +2015,7 @@ fn handle_internal_ingress_sign(
             "invalid_signing_payload",
             &msg,
             dir_ver,
+            &dir_epoch,
         );
     }
 
@@ -1922,6 +2036,7 @@ fn handle_internal_ingress_sign(
             "signer_not_configured",
             "no remote TLS signing backend is configured on this API server",
             lookup.directory_version,
+            &dir_epoch,
         );
     };
 
@@ -1946,6 +2061,7 @@ fn handle_internal_ingress_sign(
             "directory_version".into(),
             JsonValue::from(lookup.directory_version),
         );
+        err_obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
         return HttpResponse::json(429, "Too Many Requests", &JsonValue::Object(err_obj))
             .with_header("Retry-After", retry_after_secs.to_string());
     }
@@ -1965,6 +2081,7 @@ fn handle_internal_ingress_sign(
             "empty_signature",
             "remote signer backend returned an empty signature",
             lookup.directory_version,
+            &dir_epoch,
         ),
         Ok(signature) => {
             let mut out = JsonObject::new();
@@ -1984,6 +2101,7 @@ fn handle_internal_ingress_sign(
             "signer_unavailable",
             &msg,
             lookup.directory_version,
+            &dir_epoch,
         ),
         Err(IngressSignError::UnsupportedScheme(msg)) => error_with_dir_version(
             400,
@@ -1991,6 +2109,7 @@ fn handle_internal_ingress_sign(
             "unsupported_scheme",
             &msg,
             lookup.directory_version,
+            &dir_epoch,
         ),
         Err(IngressSignError::BackendFailed(msg)) => error_with_dir_version(
             502,
@@ -1998,6 +2117,7 @@ fn handle_internal_ingress_sign(
             "signer_failed",
             &msg,
             lookup.directory_version,
+            &dir_epoch,
         ),
     }
 }
@@ -2011,12 +2131,16 @@ fn resolve_verified_cert_for_internal_signer(
     req_cert_id: u64,
     scope: Option<&RouterTokenScope>,
 ) -> Result<(IngressLookupRecord, CertificateMaterial), HttpResponse> {
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let lookup = match state.ingress.lookup(raw_host) {
         IngressLookupOutcome::Resolved(rec) => {
             if let Some(scope) = scope
                 && !scope.allows_lookup(&rec)
             {
-                return Err(router_scope_forbidden(Some(rec.directory_version)));
+                return Err(router_scope_forbidden(Some((
+                    rec.directory_version,
+                    &dir_epoch,
+                ))));
             }
             rec
         }
@@ -2027,6 +2151,7 @@ fn resolve_verified_cert_for_internal_signer(
                 "invalid_hostname",
                 &format!("invalid hostname `{raw_host}`"),
                 directory_version,
+                &dir_epoch,
             ));
         }
         IngressLookupOutcome::ReservedDomain {
@@ -2034,7 +2159,10 @@ fn resolve_verified_cert_for_internal_signer(
             directory_version,
         } => {
             if scope.is_some() {
-                return Err(router_scope_forbidden(Some(directory_version)));
+                return Err(router_scope_forbidden(Some((
+                    directory_version,
+                    &dir_epoch,
+                ))));
             }
             return Err(error_with_dir_version(
                 403,
@@ -2042,6 +2170,7 @@ fn resolve_verified_cert_for_internal_signer(
                 "reserved_domain",
                 &format!("hostname `{hostname}` is reserved for control-plane use"),
                 directory_version,
+                &dir_epoch,
             ));
         }
         IngressLookupOutcome::BlockedUnverified {
@@ -2050,7 +2179,10 @@ fn resolve_verified_cert_for_internal_signer(
             reason,
         } => {
             if scope.is_some() {
-                return Err(router_scope_forbidden(Some(directory_version)));
+                return Err(router_scope_forbidden(Some((
+                    directory_version,
+                    &dir_epoch,
+                ))));
             }
             return Err(error_with_dir_version(
                 403,
@@ -2058,6 +2190,7 @@ fn resolve_verified_cert_for_internal_signer(
                 "domain_not_verified",
                 &format!("custom domain `{hostname}` is not verified ({reason})"),
                 directory_version,
+                &dir_epoch,
             ));
         }
         IngressLookupOutcome::BlockedRevoked {
@@ -2065,7 +2198,10 @@ fn resolve_verified_cert_for_internal_signer(
             directory_version,
         } => {
             if scope.is_some() {
-                return Err(router_scope_forbidden(Some(directory_version)));
+                return Err(router_scope_forbidden(Some((
+                    directory_version,
+                    &dir_epoch,
+                ))));
             }
             return Err(error_with_dir_version(
                 403,
@@ -2073,6 +2209,7 @@ fn resolve_verified_cert_for_internal_signer(
                 "domain_revoked",
                 &format!("custom domain `{hostname}` has been revoked"),
                 directory_version,
+                &dir_epoch,
             ));
         }
         IngressLookupOutcome::NotFound {
@@ -2080,7 +2217,10 @@ fn resolve_verified_cert_for_internal_signer(
             directory_version,
         } => {
             if scope.is_some() {
-                return Err(router_scope_forbidden(Some(directory_version)));
+                return Err(router_scope_forbidden(Some((
+                    directory_version,
+                    &dir_epoch,
+                ))));
             }
             return Err(error_with_dir_version(
                 404,
@@ -2088,6 +2228,7 @@ fn resolve_verified_cert_for_internal_signer(
                 "not_found",
                 &format!("ingress route for `{hostname}` not found"),
                 directory_version,
+                &dir_epoch,
             ));
         }
     };
@@ -2102,7 +2243,10 @@ fn resolve_verified_cert_for_internal_signer(
             && req_tenant_id == PLATFORM_WILDCARD_TENANT_ID);
     if !tenant_allowed {
         if scope.is_some() {
-            return Err(router_scope_forbidden(Some(lookup.directory_version)));
+            return Err(router_scope_forbidden(Some((
+                lookup.directory_version,
+                &dir_epoch,
+            ))));
         }
         return Err(error_with_dir_version(
             403,
@@ -2110,6 +2254,7 @@ fn resolve_verified_cert_for_internal_signer(
             "tenant_mismatch",
             "requested tenant_id does not own this ingress hostname",
             lookup.directory_version,
+            &dir_epoch,
         ));
     }
 
@@ -2120,7 +2265,7 @@ fn resolve_verified_cert_for_internal_signer(
         Ok(mat) => mat,
         Err(err) => {
             let current_ver = state.ingress.directory_version();
-            return Err(map_cert_fetch_error(&err, current_ver));
+            return Err(map_cert_fetch_error(&err, current_ver, &dir_epoch));
         }
     };
 
@@ -2133,9 +2278,10 @@ fn resolve_verified_cert_for_internal_signer(
                 && req_tenant_id == lookup.tenant_id));
     if !mat_tenant_allowed {
         if scope.is_some() {
-            return Err(router_scope_forbidden(Some(
+            return Err(router_scope_forbidden(Some((
                 state.ingress.directory_version(),
-            )));
+                &dir_epoch,
+            ))));
         }
         return Err(error_with_dir_version(
             403,
@@ -2143,6 +2289,7 @@ fn resolve_verified_cert_for_internal_signer(
             "tenant_mismatch",
             "certificate tenant does not match requested tenant_id",
             state.ingress.directory_version(),
+            &dir_epoch,
         ));
     }
 
@@ -2152,17 +2299,19 @@ fn resolve_verified_cert_for_internal_signer(
             IngressLookupOutcome::Resolved(ref cur) if scope.allows_lookup(cur)
         );
         if !still_owned {
-            return Err(router_scope_forbidden(Some(
+            return Err(router_scope_forbidden(Some((
                 state.ingress.directory_version(),
-            )));
+                &dir_epoch,
+            ))));
         }
     }
 
     if req_cert_id != 0 && material.cert_id != req_cert_id {
         if scope.is_some() {
-            return Err(router_scope_forbidden(Some(
+            return Err(router_scope_forbidden(Some((
                 state.ingress.directory_version(),
-            )));
+                &dir_epoch,
+            ))));
         }
         return Err(error_with_dir_version(
             404,
@@ -2173,13 +2322,18 @@ fn resolve_verified_cert_for_internal_signer(
                 req_tenant_id, req_cert_id, lookup.hostname
             ),
             state.ingress.directory_version(),
+            &dir_epoch,
         ));
     }
 
     Ok((lookup, material))
 }
 
-fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpResponse {
+fn map_cert_fetch_error(
+    err: &DirectoryError,
+    directory_version: u64,
+    directory_epoch: &str,
+) -> HttpResponse {
     match err {
         DirectoryError::CertificateNotFound { .. } => error_with_dir_version(
             404,
@@ -2187,6 +2341,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "cert_not_found",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::DomainNotFound(_) => error_with_dir_version(
             404,
@@ -2194,6 +2349,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "not_found",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::DomainRevoked(_) => error_with_dir_version(
             403,
@@ -2201,6 +2357,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "domain_revoked",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::DomainNotVerified(_) => error_with_dir_version(
             403,
@@ -2208,6 +2365,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "domain_not_verified",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::ReservedControlPlaneDomain(_) => error_with_dir_version(
             403,
@@ -2215,6 +2373,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "reserved_domain",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::InvalidHostname(_)
         | DirectoryError::InvalidAlias(_)
@@ -2225,6 +2384,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "invalid_request",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::Forbidden(_)
         | DirectoryError::UnauthorizedSigner
@@ -2234,6 +2394,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "forbidden",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::DomainAlreadyClaimed(_) => error_with_dir_version(
             409,
@@ -2241,6 +2402,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "domain_claimed",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
         DirectoryError::RngFailed(_) => error_with_dir_version(
             500,
@@ -2248,6 +2410,7 @@ fn map_cert_fetch_error(err: &DirectoryError, directory_version: u64) -> HttpRes
             "internal_error",
             &err.to_string(),
             directory_version,
+            directory_epoch,
         ),
     }
 }
@@ -2258,6 +2421,7 @@ fn error_with_dir_version(
     code: &str,
     message: &str,
     directory_version: u64,
+    directory_epoch: &str,
 ) -> HttpResponse {
     let mut obj = JsonObject::new();
     obj.insert("error".into(), JsonValue::from(code));
@@ -2266,6 +2430,7 @@ fn error_with_dir_version(
         "directory_version".into(),
         JsonValue::from(directory_version),
     );
+    obj.insert("directory_epoch".into(), JsonValue::from(directory_epoch));
     HttpResponse::json(status, reason, &JsonValue::Object(obj))
 }
 

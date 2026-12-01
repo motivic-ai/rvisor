@@ -657,6 +657,7 @@ pub(crate) fn handle_internal_service_auth_snapshot(
     state: &ApiState,
     scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
+    let dir_epoch = state.ingress.directory_epoch_hex();
     let Some(service_id) = req
         .query_param("service_id")
         .filter(|s| !s.trim().is_empty())
@@ -666,19 +667,19 @@ pub(crate) fn handle_internal_service_auth_snapshot(
     if let Some(scope) = scope
         && service_id != scope.service_id
     {
-        return router_scope_forbidden(Some(state.ingress.directory_version()));
+        return router_scope_forbidden(Some((state.ingress.directory_version(), &dir_epoch)));
     }
     let Some(snap) = service_auth_snapshot(&state.ingress, &state.service_tokens, service_id)
     else {
         if scope.is_some() {
-            return router_scope_forbidden(Some(state.ingress.directory_version()));
+            return router_scope_forbidden(Some((state.ingress.directory_version(), &dir_epoch)));
         }
         return service_not_found(state);
     };
     if let Some(scope) = scope
         && snap.tenant_id != scope.tenant_id
     {
-        return router_scope_forbidden(Some(snap.directory_version));
+        return router_scope_forbidden(Some((snap.directory_version, &dir_epoch)));
     }
     let tokens: Vec<JsonValue> = snap
         .tokens
@@ -713,6 +714,7 @@ pub(crate) fn handle_internal_service_auth_snapshot(
         "directory_version".into(),
         JsonValue::from(snap.directory_version),
     );
+    obj.insert("directory_epoch".into(), JsonValue::from(dir_epoch));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj)).with_header("Cache-Control", "no-store")
 }
 
@@ -770,6 +772,10 @@ pub(crate) fn handle_internal_service_auth_verify(
         "directory_version".into(),
         JsonValue::from(state.ingress.directory_version()),
     );
+    out.insert(
+        "directory_epoch".into(),
+        JsonValue::from(state.ingress.directory_epoch_hex()),
+    );
     HttpResponse::json(200, "OK", &JsonValue::Object(out))
 }
 
@@ -780,6 +786,10 @@ fn service_not_found(state: &ApiState) -> HttpResponse {
     obj.insert(
         "directory_version".into(),
         JsonValue::from(state.ingress.directory_version()),
+    );
+    obj.insert(
+        "directory_epoch".into(),
+        JsonValue::from(state.ingress.directory_epoch_hex()),
     );
     HttpResponse::json(404, "Not Found", &JsonValue::Object(obj))
 }

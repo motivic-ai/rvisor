@@ -228,10 +228,19 @@ fn run_direct_snapshot_roundtrip(
     let boot = resolve_direct_elf(&args.elf_path, &args.guest_args)?;
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
 
+    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
+    let tty = host_tty.as_ref().and_then(HostTerminal::size).or(args.tty);
+    let fs = SandboxFsConfig {
+        stderr_passthrough: true,
+        tty,
+        ..SandboxFsConfig::default()
+    };
+
     let console = ReadyConsoleGuard::install();
-    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_on_backend(
+    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_with_fs(
         args.platform,
         boot,
+        fs,
     )?));
 
     let deadline = Instant::now() + SNAPSHOT_READY_TIMEOUT;
@@ -277,6 +286,7 @@ fn run_direct_snapshot_roundtrip(
     let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
     let mut restored = BoundedSandbox(Some(restored));
     check_teardown("restored", &restored.kill_and_wait("restored")?)?;
+    drop(host_tty);
     drop(console);
 
     let manifest_hex = hex_encode(&snap.manifest_id.digest);
