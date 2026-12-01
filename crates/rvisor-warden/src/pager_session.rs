@@ -541,6 +541,36 @@ impl WardenPagerBlobStore {
         self.call_with_reconnect_locked(&mut client, |c| c.prefetch(targets))
     }
 
+    /// Forward an opaque `RVVM` volume RPC frame through the pager daemon's volume relay.
+    ///
+    /// Acquires only `self.client` (preserving `client -> state` lock order) and transparently
+    /// reconnects on pager transport/disconnect failures.
+    pub fn volume_relay_call(
+        &self,
+        volume_id: u64,
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, PagerError> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.volume_relay_call(volume_id, seq, payload)
+        })
+    }
+
+    /// Upload a `BlobClass::Data` payload through the connected `PagerDaemon` and return its
+    /// content-addressed [`BlobId`] and [`BlobMeta`].
+    pub fn put_data_blob(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), PagerError> {
+        let mut temp_file = create_unlinked_upload_file()?;
+        if !data.is_empty() {
+            temp_file.write_all(data)?;
+        }
+        self.pager_puts.fetch_add(1, Ordering::Relaxed);
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        self.call_with_reconnect_locked(&mut client, |c| {
+            c.put_fd(BlobClass::Data, temp_file.as_fd(), 0, data.len() as u64)
+        })
+    }
+
     /// Unpin `blob_id` at the pager daemon and evict any locally cached open FD for it.
     pub fn unpin_blob(&self, blob_id: BlobId) -> Result<(), PagerError> {
         let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());

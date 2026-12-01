@@ -27,6 +27,7 @@ rvisor-warden-data = { workspace = true }
 rvisor-warden-gpu = { workspace = true }
 rvisor-warden-guestfs = { workspace = true }
 rvisor-warden-snapshot = { workspace = true }
+rvisor-warden-volume = { workspace = true }
 rvisor-worker-pager = { workspace = true }
 rvisor-worker-switch = { workspace = true }
 rvisor-ring = { workspace = true }
@@ -38,6 +39,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 rvisor-infra-data = { workspace = true }
+rvisor-infra-volume = { workspace = true }
 rvisor-kernel-arch = { workspace = true }
 rvisor-worker = { workspace = true }
 rvisor-worker-data = { workspace = true }

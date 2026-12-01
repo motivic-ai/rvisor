@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
+use rvisor_blob::VolumeMountSpec;
 use rvisor_kernel_abi::errno::Errno;
 #[cfg(target_os = "linux")]
 use rvisor_kernel_core::RegionId;
@@ -34,7 +35,7 @@ use rvisor_kernel_mm::{FileBacking, MmManager};
 use rvisor_kernel_platform::BackingRegistry;
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
-use rvisor_protocol::{JobId, JobTier};
+use rvisor_protocol::{JobId, JobTier, PlacementEpoch};
 use rvisor_warden_control::{HostCgroupSnapshot, HostMemoryEvents};
 use rvisor_warden_data::{
     DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, DataFile, DataScope, LeaseGuardian,
@@ -53,9 +54,11 @@ use crate::cgroup::{
 use crate::cli::validate_data_namespace;
 use crate::error::WardenError;
 use crate::image::ResolvedColdBoot;
+use crate::pager_session::WardenPagerBlobStore;
 use crate::rootfs::RvimExtentImageSource;
 use crate::services::NicSource;
 use crate::tty::{TtyConsole, TtyHandle, TtySize};
+use crate::volume::MountedVolumes;
 
 /// Guest-visible `/run/rvisor/data` backend installed on a sandbox.
 #[derive(Clone)]
@@ -321,6 +324,12 @@ pub struct SandboxFsConfig {
     pub export_root_at_exit: bool,
     /// Initial working directory, overriding the image config's `working_dir`.
     pub cwd: Option<String>,
+    /// Shared volumes mounted over the sandbox's pager session on cold boot (`--volume`).
+    pub volume_mounts: Vec<VolumeMountSpec>,
+    /// Pager session shared with image blob reads for volume RPC relay and extent I/O.
+    pub volume_pager: Option<Arc<WardenPagerBlobStore>>,
+    /// Placement epoch passed to `SharedVolumeMount` when mounting `volume_mounts`.
+    pub volume_placement_epoch: PlacementEpoch,
 }
 
 impl Default for SandboxFsConfig {
@@ -342,6 +351,9 @@ impl Default for SandboxFsConfig {
             guest_cgroup_dir: None,
             export_root_at_exit: false,
             cwd: None,
+            volume_mounts: Vec::new(),
+            volume_pager: None,
+            volume_placement_epoch: PlacementEpoch(1),
         }
     }
 }
@@ -413,6 +425,7 @@ pub struct SandboxFs {
     installed_gpus: Option<Arc<InstalledSandboxGpus>>,
     cgroup_controller: Option<Arc<CgroupController>>,
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
+    volumes: Option<MountedVolumes>,
     live: bool,
 }
 
@@ -484,6 +497,7 @@ impl SandboxFs {
             installed_gpus: None,
             cgroup_controller: None,
             host_cgroup_bridge: None,
+            volumes: None,
             live: true,
         };
 
@@ -571,6 +585,24 @@ impl SandboxFs {
                 .map_err(fs_err("install /run/rvisor/data"))?;
             sandbox.data_file = Some(data_file);
         }
+        if !config.volume_mounts.is_empty() {
+            let pager = config.volume_pager.ok_or_else(|| {
+                WardenError::Volume(
+                    "mounting shared volumes requires a connected pager session".into(),
+                )
+            })?;
+            let mounted = MountedVolumes::mount_all(
+                &sandbox.vfs,
+                thread,
+                sandbox.fs_ctx,
+                &config.volume_mounts,
+                config.guest.job_id,
+                config.volume_placement_epoch,
+                pager,
+                |dir| sandbox.mkdir_p_checked(thread, dir),
+            )?;
+            sandbox.volumes = Some(mounted);
+        }
         match config.tty {
             Some(size) => sandbox.tty = Some(TtyConsole::install(&sandbox, thread, size)?),
             None => sandbox.install_console(thread, tasks, config.stderr_passthrough)?,
@@ -627,6 +659,11 @@ impl SandboxFs {
         console_fds: Option<&ConsoleFdSnapshot>,
     ) -> Result<(Self, RestoredVfsState), WardenError> {
         config.validate_export_root()?;
+        if !config.volume_mounts.is_empty() {
+            return Err(WardenError::Snapshot(SnapshotError::InvalidArgument(
+                "restoring a sandbox with mounted shared volumes is not supported yet".into(),
+            )));
+        }
         if config.data_socket.is_some() && config.data_worker_socket.is_some() {
             return Err(WardenError::Cli(
                 "`--data-socket` and `--data-worker-socket` are mutually exclusive".into(),
@@ -927,6 +964,7 @@ impl SandboxFs {
             installed_gpus: installed_gpus_out,
             cgroup_controller: cgroup_controller_out,
             host_cgroup_bridge: host_cgroup_bridge_out,
+            volumes: None,
             live: true,
         };
 
@@ -1544,6 +1582,7 @@ impl SandboxFs {
         };
         FsSnapshotGuard {
             tty: self.tty.is_some(),
+            has_volumes: self.volumes.is_some(),
             root_is_tmpfs: self.extent_root.is_none(),
             image: self
                 .extent_root
@@ -1762,29 +1801,40 @@ impl SandboxFs {
             .map_or(0, WardenDataFile::detach_for_clone)
     }
 
-    /// Close every guest FD and release the root, the stdin wait queue and any
-    /// `ExtentFs` file contents. Call after the address space is destroyed and
-    /// before the `MmManager` is dropped.
-    pub fn teardown(mut self, thread: &RegisteredThread) {
-        self.release(thread);
+    /// Close every guest FD, publish and unmount any shared volumes, and release
+    /// the root, the stdin wait queue and any `ExtentFs` file contents. Call after
+    /// the address space is destroyed and before the `MmManager` is dropped.
+    ///
+    /// Returns a human-readable summary if a mounted shared volume failed its final
+    /// publish (`sync_mount` or final close).
+    pub fn teardown(mut self, thread: &RegisteredThread) -> Option<String> {
+        let volume_sync_error = self.release(thread);
         // Unmapping the ~150 table regions takes about a millisecond; keep it off the
         // guest-exit path.
         let _ = thread::Builder::new()
             .name("warden-vfs-drop".into())
             .spawn(move || drop(self));
+        volume_sync_error
     }
 
-    fn release(&mut self, thread: &RegisteredThread) {
+    fn release(&mut self, thread: &RegisteredThread) -> Option<String> {
         if !std::mem::take(&mut self.live) {
-            return;
+            return None;
         }
         self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
+        if let Some(volumes) = self.volumes.as_mut() {
+            volumes.stop_recalls();
+        }
         self.vfs.close_all_fds(thread, &self.fd_table);
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
+        let volume_sync_error = self
+            .volumes
+            .take()
+            .and_then(|volumes| volumes.sync_and_unmount(&self.vfs, thread));
         if let Some(Err(errno)) = self.extent_root.as_ref().map(|efs| efs.unmount(thread)) {
             eprintln!("rvisor-warden: ExtentFs root unmount left mapped file contents: {errno:?}");
         }
@@ -1792,6 +1842,7 @@ impl SandboxFs {
             .tasks()
             .wait_table()
             .destroy_queue(self.stdin_queue, thread);
+        volume_sync_error
     }
 }
 
@@ -2127,6 +2178,7 @@ pub(crate) struct CapturedVfsBlobs {
 #[derive(Clone)]
 pub struct FsSnapshotGuard {
     tty: bool,
+    has_volumes: bool,
     root_is_tmpfs: bool,
     image: Option<(Weak<ExtentFs>, Arc<RvimExtentImageSource>)>,
     vfs: Weak<Vfs>,
@@ -2422,6 +2474,9 @@ impl FsSnapshotGuard {
         if self.tty {
             return Some("the sandbox has a terminal");
         }
+        if self.has_volumes {
+            return Some("the sandbox has mounted shared volumes");
+        }
         if !(self.root_is_tmpfs || allow_fs_capture && self.image.is_some()) {
             return Some("the root filesystem is not captured");
         }
@@ -2491,6 +2546,7 @@ impl FsSnapshotGuard {
     pub(crate) fn detached() -> Self {
         Self {
             tty: false,
+            has_volumes: false,
             root_is_tmpfs: true,
             image: None,
             vfs: Weak::new(),
@@ -3380,5 +3436,37 @@ mod tests {
         assert!(resolve_backing_region(&registry, anon_region).is_none());
         registry.unregister(anon_region);
         assert!(resolve_backing_region(&registry, RegionId(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn fs_snapshot_guard_refuses_all_parts_when_volumes_mounted() {
+        let mut guard = FsSnapshotGuard::detached();
+        guard.has_volumes = true;
+
+        let err = guard.check().expect_err("check() must refuse volumes");
+        assert!(
+            matches!(err, SnapshotError::InvalidArgument(ref m) if m.contains("mounted shared volumes")),
+            "unexpected error: {err:?}"
+        );
+
+        let all_combos = [
+            SnapshotParts(0),
+            SnapshotParts::FILESYSTEM,
+            SnapshotParts::MEMORY,
+            SnapshotParts::GPU,
+            SnapshotParts::FS_AND_MEMORY,
+            SnapshotParts(SnapshotParts::FILESYSTEM.0 | SnapshotParts::GPU.0),
+            SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
+            SnapshotParts::ALL,
+        ];
+        for parts in all_combos {
+            let err = guard
+                .check_for_parts(parts)
+                .expect_err("check_for_parts must refuse volumes");
+            assert!(
+                matches!(err, SnapshotError::InvalidArgument(ref m) if m.contains("mounted shared volumes")),
+                "unexpected error for {parts:?}: {err:?}"
+            );
+        }
     }
 }

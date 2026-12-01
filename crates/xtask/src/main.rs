@@ -882,6 +882,7 @@ fn build_arm64_fixtures_with_targets(root: &Path, installed: &[String]) -> Resul
         ),
         ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
+        ("fixtures/volume_io.rs", "volume-io"),
     ];
 
     if installed.iter().any(|t| t == MUSL_ARM64_TARGET) {
@@ -950,6 +951,7 @@ fn build_x86_64_fixtures_with_targets(
         ),
         ("fixtures/vdso_clock.rs", "vdso-clock"),
         ("fixtures/proc_model.rs", "proc-model"),
+        ("fixtures/volume_io.rs", "volume-io"),
     ];
 
     if installed.iter().any(|t| t == MUSL_X86_64_TARGET) {

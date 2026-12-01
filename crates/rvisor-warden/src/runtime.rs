@@ -135,6 +135,8 @@ pub struct SandboxCompletion {
     pub live_frames_after_teardown: usize,
     /// Exported `RVIM` root image id on guest exit 0 when `export_root_at_exit` was set.
     pub root_export: Option<Result<BlobId, String>>,
+    /// Summary of any shared volume final publish failure during teardown.
+    pub volume_sync_error: Option<String>,
 }
 
 /// Allocate a process-wide unique [`VcpuId`] so multiple sandboxes or in-process
@@ -1801,7 +1803,7 @@ impl RunningSandbox {
                     drop(kernel);
                     drop(spawner);
 
-                    fs.teardown(&thread);
+                    let volume_sync_error = fs.teardown(&thread);
                     // Drop `MmManager` explicitly before sampling `pool.live_frames()` so the
                     // shared trampoline extent is released as well. Because `teardown_gate` is
                     // now closed and `LiveSnapshotState` only holds a `Weak<MmManager>`, the
@@ -1828,6 +1830,7 @@ impl RunningSandbox {
                         stats,
                         live_frames_after_teardown,
                         root_export,
+                        volume_sync_error,
                     });
                 }) {
                 Ok(handle) => handle,
@@ -2271,6 +2274,7 @@ impl RunningSandbox {
                     stats: None,
                     live_frames_after_teardown: 0,
                     root_export: None,
+                    volume_sync_error: None,
                 })
             }
         }

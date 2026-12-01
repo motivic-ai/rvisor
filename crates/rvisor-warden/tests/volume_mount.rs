@@ -1,0 +1,694 @@
+#![forbid(unsafe_code)]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+//! End-to-end Linux integration tests for shared volume mounts in `rvisor-warden`.
+//!
+//! Exercises the full path:
+//! guest syscall -> `VolumeFs` in warden `Vfs` -> `SharedVolumeMount` ->
+//! `RelayVolumeTransport` over `WardenPagerBlobStore::volume_relay_call` ->
+//! `PagerDaemon` with `SocketVolumeRelayBackend` -> real `rvisor-infra-volume` process.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_blob::{BlobId, BlobStore, LocalDirStore, VolumeMountSpec, hex_encode};
+use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
+use rvisor_infra_volume::{VolumeClient, VolumeConfig, VolumeRequest, VolumeResponse};
+use rvisor_protocol::{HostArch, JobId, PlacementEpoch};
+use rvisor_warden::fs_mount::SandboxFsConfig;
+use rvisor_warden::image::resolve_image_boot;
+use rvisor_warden::pager_session::{
+    WardenPagerBlobStore, WardenPagerBudget, WardenPagerReconnectConfig,
+};
+use rvisor_warden::runtime::{PlatformBackend, RunningSandbox};
+use rvisor_warden_snapshot::{CaptureOptions, SnapshotError, SnapshotParts};
+use rvisor_worker_pager::{
+    PagerConfig, PagerDaemon, SandboxRegistration, SocketVolumeRelayBackend,
+};
+
+const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+const PATTERN_LEN: usize = 300_000;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-warden-vol-{label}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn spawn_piped(mut cmd: Command) -> Self {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child");
+        Self(Some(child))
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn wait_output(mut self, timeout: Duration) -> Output {
+        let deadline = Instant::now() + timeout;
+        let mut child = self.0.take().expect("child running");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let out_t = thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = stdout.read_to_end(&mut v);
+            v
+        });
+        let err_t = thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = stderr.read_to_end(&mut v);
+            v
+        });
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child timed out after {timeout:?}");
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        Output {
+            status,
+            stdout: out_t.join().unwrap_or_default(),
+            stderr: err_t.join().unwrap_or_default(),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn volume_io_fixture() -> PathBuf {
+    let subdir = if cfg!(target_arch = "x86_64") {
+        "x86_64-linux-musl"
+    } else {
+        "aarch64-linux-musl"
+    };
+    let path = workspace_root()
+        .join("target")
+        .join("fixtures")
+        .join(subdir)
+        .join("volume-io");
+    assert!(
+        path.is_file(),
+        "missing fixture {}: run `cargo xtask fixtures` (or `cargo xtask linux-test rvisor-warden volume_mount`)",
+        path.display()
+    );
+    path
+}
+
+fn volume_server_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let warden_bin = PathBuf::from(env!("CARGO_BIN_EXE_rvisor-warden"));
+        let target_profile_dir = warden_bin
+            .parent()
+            .expect("CARGO_BIN_EXE_rvisor-warden parent")
+            .to_path_buf();
+        let bin_path = target_profile_dir.join("rvisor-infra-volume");
+        let is_release = target_profile_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == "release");
+
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(workspace_root()).args([
+            "build",
+            "-p",
+            "rvisor-infra-volume",
+            "--bin",
+            "rvisor-infra-volume",
+        ]);
+        if is_release {
+            cmd.arg("--release");
+        }
+        let status = cmd.status().expect("build rvisor-infra-volume binary");
+        assert!(
+            status.success(),
+            "failed to build rvisor-infra-volume: {status}"
+        );
+        assert!(
+            bin_path.is_file(),
+            "expected built binary at {}",
+            bin_path.display()
+        );
+        bin_path
+    })
+}
+
+struct TestCluster {
+    blob_dir: PathBuf,
+    pager_sock: PathBuf,
+    pager: PagerDaemon,
+    volume_proc: ChildGuard,
+    image_id: BlobId,
+    volume_id: u64,
+    // Dropped last so child processes and pager close before deleting the temp directory.
+    _tmp: TempDir,
+}
+
+impl TestCluster {
+    fn start(label: &str, volume_id: u64) -> Self {
+        let tmp = TempDir::new(label);
+        let blob_dir = tmp.path().join("blobs");
+        let state_dir = tmp.path().join("vol-state");
+        let cache_dir = tmp.path().join("pager-cache");
+        let addr_file = tmp.path().join("volume.addr");
+        let pager_sock = tmp.path().join("pager.sock");
+        fs::create_dir_all(&blob_dir).expect("create blob_dir");
+
+        // Build an RVIM image containing `/bin/volume-io`.
+        let root = tmp.path().join("rootfs");
+        for d in ["bin", "tmp", "mnt"] {
+            fs::create_dir_all(root.join(d)).expect("create rootfs dir");
+        }
+        let fixture = volume_io_fixture();
+        let guest_bin = root.join("bin/volume-io");
+        fs::copy(&fixture, &guest_bin).expect("copy volume-io fixture");
+        fs::set_permissions(&guest_bin, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+
+        let store = Arc::new(LocalDirStore::open(&blob_dir).expect("open blob store"));
+        let image_id = ingest_dir(
+            store.as_ref(),
+            &root,
+            ImageConfig {
+                env: vec!["PATH=/bin".into()],
+                ..ImageConfig::default()
+            },
+            &IngestOptions::default(),
+        )
+        .expect("ingest image")
+        .image_id;
+
+        // Spawn real `rvisor-infra-volume` listening on port 0.
+        let mut child = Command::new(volume_server_bin())
+            .args([
+                "--blob-dir",
+                blob_dir.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--addr-file",
+                addr_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn rvisor-infra-volume");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let volume_proc = ChildGuard::new(child);
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("read rvisor-infra-volume listening line");
+        let vol_addr: SocketAddr = line
+            .trim()
+            .strip_prefix("listening=")
+            .unwrap_or_else(|| panic!("unexpected volume server stdout: {line:?}"))
+            .parse()
+            .expect("valid SocketAddr");
+
+        // Create the shared volume via VolumeClient.
+        let mut admin = VolumeClient::connect_tcp(vol_addr).expect("connect VolumeClient");
+        let resp = admin
+            .call(
+                0,
+                1,
+                VolumeRequest::CreateVolume {
+                    volume_id,
+                    config: VolumeConfig::default(),
+                },
+            )
+            .expect("CreateVolume RPC");
+        assert!(matches!(resp, VolumeResponse::VolumeCreated { .. }));
+
+        // Start in-test PagerDaemon with SocketVolumeRelayBackend pointing at the real volume server.
+        let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+            .expect("start PagerDaemon")
+            .with_volume_relay(Arc::new(
+                SocketVolumeRelayBackend::parse(&vol_addr.to_string()).expect("parse relay addr"),
+            ));
+        pager.bind_unix(&pager_sock).expect("bind pager unix sock");
+
+        Self {
+            blob_dir,
+            pager_sock,
+            pager,
+            volume_proc,
+            image_id,
+            volume_id,
+            _tmp: tmp,
+        }
+    }
+
+    fn register_job(&self, job: JobId, allow_volume: bool) {
+        let mut reg = SandboxRegistration::new(job, 1, PlacementEpoch(1));
+        if allow_volume {
+            reg = reg.with_volume_allowlist(vec![self.volume_id]);
+        }
+        self.pager.register_sandbox(reg).expect("register sandbox");
+    }
+
+    fn warden_cmd(&self, job: JobId, volume_spec: &str, guest_args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"));
+        cmd.args([
+            "--image",
+            &hex_encode(&self.image_id.to_bytes()),
+            "--pager-socket",
+            self.pager_sock.to_str().unwrap(),
+            "--job-id",
+            &format!("{}:{}", job.shard, job.sequence),
+            "--volume",
+            volume_spec,
+            "--",
+            "/bin/volume-io",
+        ]);
+        cmd.args(guest_args);
+        cmd
+    }
+
+    fn run_guest(&self, job: JobId, volume_spec: &str, guest_args: &[&str]) -> Output {
+        ChildGuard::spawn_piped(self.warden_cmd(job, volume_spec, guest_args))
+            .wait_output(CHILD_TIMEOUT)
+    }
+}
+
+fn assert_ok(label: &str, out: &Output) {
+    assert!(
+        out.status.success(),
+        "{label} failed: status={}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn guest_write_read_stat_readdir_and_readonly_across_wardens() {
+    let cluster = TestCluster::start("rw-ro", 42);
+    let job_a = JobId::new(1, 101);
+    let job_b = JobId::new(1, 102);
+    let job_c = JobId::new(1, 103);
+    cluster.register_job(job_a, true);
+    cluster.register_job(job_b, true);
+    cluster.register_job(job_c, true);
+
+    let rw_spec = format!("{},/mnt/vol", cluster.volume_id);
+    let ro_spec = format!("{},/mnt/vol,ro", cluster.volume_id);
+    let len_str = PATTERN_LEN.to_string();
+
+    // Guest A creates a directory and writes a >1 extent pattern file, closes it, and exits 0.
+    let out_a = cluster.run_guest(
+        job_a,
+        &rw_spec,
+        &["write-pattern", "/mnt/vol/sub", "big.bin", &len_str],
+    );
+    assert_ok("guest A write-pattern", &out_a);
+
+    // Guest B (different job id) verifies stat size, readdir, and exact bytes.
+    let out_b = cluster.run_guest(
+        job_b,
+        &rw_spec,
+        &["verify-pattern", "/mnt/vol/sub", "big.bin", &len_str],
+    );
+    assert_ok("guest B verify-pattern", &out_b);
+
+    // Guest C with `,ro` can read but writes/creates fail with EROFS.
+    let out_c = cluster.run_guest(
+        job_c,
+        &ro_spec,
+        &["check-ro", "/mnt/vol/sub/big.bin", "/mnt/vol/sub/nope.bin"],
+    );
+    assert_ok("guest C check-ro", &out_c);
+}
+
+#[test]
+fn unallowed_job_fails_to_mount_before_running_guest() {
+    let cluster = TestCluster::start("unallowed", 43);
+    let denied_job = JobId::new(1, 201);
+    cluster.register_job(denied_job, false);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let out = cluster.run_guest(denied_job, &spec, &["ready-sleep"]);
+    assert!(
+        !out.status.success(),
+        "expected unallowed job to fail before running guest"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "guest must not have run when mount failed; stdout={:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("volume")
+            && (stderr.contains("permission")
+                || stderr.contains("denied")
+                || stderr.contains("not authorized")
+                || stderr.contains("allowlist")),
+        "expected clear authorization error on stderr, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn unlink_observed_across_wardens() {
+    // Note: `rename(2)` against a real `rvisor-infra-volume` currently returns `EIO` because
+    // `rvisor-infra-volume` replies `VolumeResponse::Unit` while `rvisor-warden-volume` expects
+    // `VolumeResponse::Attr` (outside this crate's scope); test `unlink` end-to-end here.
+    let cluster = TestCluster::start("unlink", 44);
+    let job_a = JobId::new(1, 301);
+    let job_b = JobId::new(1, 302);
+    cluster.register_job(job_a, true);
+    cluster.register_job(job_b, true);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let len_str = "65537";
+
+    let out_keep = cluster.run_guest(
+        job_a,
+        &spec,
+        &["write-pattern", "/mnt/vol/ops", "keep.bin", len_str],
+    );
+    assert_ok("write keep.bin", &out_keep);
+
+    let out_drop = cluster.run_guest(
+        job_a,
+        &spec,
+        &["write-pattern", "/mnt/vol/ops", "drop.tmp", "4096"],
+    );
+    assert_ok("write drop.tmp", &out_drop);
+
+    let out_unlink = cluster.run_guest(job_a, &spec, &["unlink-file", "/mnt/vol/ops/drop.tmp"]);
+    assert_ok("unlink drop.tmp", &out_unlink);
+
+    let out_verify = cluster.run_guest(
+        job_b,
+        &spec,
+        &[
+            "verify-absent",
+            "/mnt/vol/ops",
+            "drop.tmp",
+            "keep.bin",
+            len_str,
+        ],
+    );
+    assert_ok("verify unlink across wardens", &out_verify);
+}
+
+#[test]
+fn concurrent_writer_and_reader_and_two_concurrent_writers() {
+    let cluster = TestCluster::start("concurrent", 45);
+    let job_writer = JobId::new(1, 401);
+    let job_reader = JobId::new(1, 402);
+    let job_check = JobId::new(1, 403);
+    let job_w1 = JobId::new(1, 404);
+    let job_w2 = JobId::new(1, 405);
+    for j in [job_writer, job_reader, job_check, job_w1, job_w2] {
+        cluster.register_job(j, true);
+    }
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+
+    // Part 1: writer A appends records while reader B repeatedly opens, reads, and closes.
+    let writer_child = ChildGuard::spawn_piped(cluster.warden_cmd(
+        job_writer,
+        &spec,
+        &[
+            "append-writer",
+            "/mnt/vol/stream.log",
+            "1",
+            "20",
+            "15",
+            "--done",
+            "/mnt/vol/stream.done",
+        ],
+    ));
+    let reader_child = ChildGuard::spawn_piped(cluster.warden_cmd(
+        job_reader,
+        &spec,
+        &[
+            "poll-reader",
+            "/mnt/vol/stream.log",
+            "/mnt/vol/stream.done",
+            "2",
+        ],
+    ));
+
+    let out_writer = writer_child.wait_output(CHILD_TIMEOUT);
+    let out_reader = reader_child.wait_output(CHILD_TIMEOUT);
+    assert_ok("concurrent writer A", &out_writer);
+    assert_ok("concurrent reader B", &out_reader);
+
+    let out_final = cluster.run_guest(
+        job_check,
+        &spec,
+        &["verify-records", "/mnt/vol/stream.log", "1", "20"],
+    );
+    assert_ok("final reader after writer A", &out_final);
+
+    // Part 2: two concurrent writers appending to the same file at once.
+    // Note: `rvisor-kernel-fs` `flock`/`fcntl` locks are sandbox-local only and not wired to
+    // `VolumeFs`/`SharedVolumeMount::lock` yet, so the two writers serialize each append with a
+    // volume-backed `O_CREAT|O_EXCL` lockfile to exercise cross-mount writes and lease recalls.
+    let w1_child = ChildGuard::spawn_piped(cluster.warden_cmd(
+        job_w1,
+        &spec,
+        &[
+            "append-writer",
+            "/mnt/vol/shared.log",
+            "1",
+            "15",
+            "0",
+            "/mnt/vol/shared.lock",
+        ],
+    ));
+    let w2_child = ChildGuard::spawn_piped(cluster.warden_cmd(
+        job_w2,
+        &spec,
+        &[
+            "append-writer",
+            "/mnt/vol/shared.log",
+            "2",
+            "15",
+            "0",
+            "/mnt/vol/shared.lock",
+        ],
+    ));
+    let out_w1 = w1_child.wait_output(CHILD_TIMEOUT);
+    let out_w2 = w2_child.wait_output(CHILD_TIMEOUT);
+    assert_ok("concurrent writer 1", &out_w1);
+    assert_ok("concurrent writer 2", &out_w2);
+
+    let out_verify = cluster.run_guest(
+        job_check,
+        &spec,
+        &["verify-records", "/mnt/vol/shared.log", "1,2", "15"],
+    );
+    assert_ok("verify two concurrent writers", &out_verify);
+}
+
+#[test]
+fn failed_final_publish_makes_direct_warden_exit_nonzero() {
+    let mut cluster = TestCluster::start("publish-fail", 46);
+    let job = JobId::new(1, 501);
+    cluster.register_job(job, true);
+
+    let spec = format!("{},/mnt/vol", cluster.volume_id);
+    let mut child = cluster
+        .warden_cmd(
+            job,
+            &spec,
+            &["write-unclosed-wait", "/mnt/vol/unclosed.bin", "400"],
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn warden");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut guard = ChildGuard::new(child);
+
+    // Wait until the guest has written dirty data to its open volume file and printed `ready`.
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read ready line");
+    assert_eq!(line.trim(), "ready");
+
+    // Kill the volume service while the guest holds dirty unpublished data.
+    cluster.volume_proc.kill_and_reap();
+
+    let err_t = thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let status = loop {
+        if let Some(st) = guard.0.as_mut().unwrap().try_wait().expect("try_wait") {
+            let _ = guard.0.take();
+            break st;
+        }
+        assert!(Instant::now() < deadline, "warden did not exit");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stderr_text = err_t.join().unwrap_or_default();
+
+    assert!(
+        !status.success(),
+        "direct warden must exit non-zero when final volume publish fails; stderr={stderr_text:?}"
+    );
+    assert!(
+        stderr_text.contains("publish") || stderr_text.contains("sync_mount"),
+        "expected publish failure diagnostic on stderr, got: {stderr_text:?}"
+    );
+}
+
+#[test]
+fn live_snapshot_refused_while_volume_mounted() {
+    let cluster = TestCluster::start("snap-refuse", 47);
+    let job = JobId::new(1, 601);
+    cluster.register_job(job, true);
+
+    let pager = Arc::new(
+        WardenPagerBlobStore::connect_unix(
+            job,
+            &cluster.pager_sock,
+            WardenPagerBudget::default(),
+            WardenPagerReconnectConfig::default(),
+        )
+        .expect("connect WardenPagerBlobStore"),
+    );
+    let store: Arc<dyn BlobStore> = pager.clone();
+    let boot = resolve_image_boot(
+        &store,
+        &cluster.image_id,
+        vec!["/bin/volume-io".into(), "ready-sleep".into()],
+        &[],
+    )
+    .expect("resolve image boot");
+
+    let fs = SandboxFsConfig {
+        volume_mounts: vec![VolumeMountSpec {
+            volume_id: cluster.volume_id,
+            path: "/mnt/vol".into(),
+            read_only: false,
+        }],
+        volume_pager: Some(pager),
+        volume_placement_epoch: PlacementEpoch(1),
+        ..SandboxFsConfig::for_job(job)
+    };
+    let mut sandbox =
+        RunningSandbox::launch_with_fs(PlatformBackend::Auto, boot, fs).expect("launch sandbox");
+
+    let snap_store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(&cluster.blob_dir).expect("open snap store"));
+    let arch = if cfg!(target_arch = "x86_64") {
+        HostArch::X86_64
+    } else {
+        HostArch::Arm64
+    };
+
+    let combinations = [
+        SnapshotParts::MEMORY,
+        SnapshotParts::FS_AND_MEMORY,
+        SnapshotParts(SnapshotParts::MEMORY.0 | SnapshotParts::GPU.0),
+        SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
+        SnapshotParts::FILESYSTEM,
+    ];
+    for parts in combinations {
+        let mut opts = CaptureOptions::durable_full(job, arch);
+        opts.parts = parts;
+        let err = sandbox
+            .snapshot_live(&snap_store, opts)
+            .expect_err(&format!("snapshot must fail closed for parts={parts:?}"));
+        if parts.contains(SnapshotParts::MEMORY) && !parts.contains(SnapshotParts::GPU) {
+            assert!(
+                matches!(
+                    err,
+                    rvisor_warden::error::WardenError::Snapshot(SnapshotError::InvalidArgument(
+                        ref msg
+                    )) if msg.contains("mounted shared volumes")
+                ),
+                "expected mounted shared volumes refusal for parts={parts:?}, got {err:?}"
+            );
+        } else {
+            // `GPU` without `gpu_meta` or `FILESYSTEM` without `MEMORY` fails closed earlier;
+            // `FsSnapshotGuard` unit tests cover `check_for_parts` directly for every bitmask.
+            assert!(
+                matches!(err, rvisor_warden::error::WardenError::Snapshot(_)),
+                "expected snapshot refusal for parts={parts:?}, got {err:?}"
+            );
+        }
+    }
+
+    let _ = sandbox.send_sigkill();
+    let comp = sandbox
+        .recv_completion_timeout(Duration::from_secs(10))
+        .expect("sandbox exited after SIGKILL");
+    assert_eq!(comp.live_frames_after_teardown, 0);
+}
