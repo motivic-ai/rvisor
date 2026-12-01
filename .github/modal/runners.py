@@ -21,9 +21,10 @@ import modal
 HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
 RUNNER = """set -eu
-IFS= read -r jit
+IFS= read -r -t 120 jit
 cd /home/runner/actions
-exec sudo -Hu runner env PATH="/home/runner/.cargo/bin:$PATH" ./run.sh --jitconfig "$jit"
+exec sudo -Hu runner env PATH="/home/runner/.cargo/bin:$PATH" \
+    bash -c 'umask 022; exec ./run.sh --jitconfig "$1"' bash "$jit"
 """
 
 
@@ -82,9 +83,20 @@ def provision(repo, app, images, job, arch, label):
     # The single-use JIT bootstrap is the only registration material sent to the VM.
     # Neither the local GitHub token nor the Modal profile is in its environment.
     name = f"rvisor-modal-{job['id']}"
-    sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", RUNNER, name=name)
+    try:
+        sb = vm(app, arch, modal.Image.from_id(images[arch]), "bash", "-c", RUNNER, name=name)
+    except modal.exception.AlreadyExistsError:
+        # A previous supervisor may have delivered the JIT config just before restarting.
+        return
     runner_id = None
     try:
+        # We now own the unique VM name. Recover an offline registration left by a
+        # previous supervisor that died before delivery or just after VM teardown.
+        previous = gh(f"repos/{repo}/actions/runners?name={name}")["runners"]
+        for runner in previous:
+            if (runner["name"] == name and runner["status"] == "offline" and not runner["busy"]
+                    and label in [item["name"] for item in runner["labels"]]):
+                gh(f"repos/{repo}/actions/runners/{runner['id']}", method="DELETE", missing_ok=True)
         config = gh(f"repos/{repo}/actions/runners/generate-jitconfig", {
             "name": name, "runner_group_id": 1, "labels": [label], "work_folder": "_work",
         })
@@ -101,6 +113,8 @@ def provision(repo, app, images, job, arch, label):
                 if current["status"] == "queued" and time.monotonic() - start > 300:
                     raise RuntimeError(f"runner did not pick up job {job['id']}")
             time.sleep(10)
+        if gh(f"repos/{repo}/actions/jobs/{job['id']}")["status"] == "queued":
+            raise RuntimeError(f"runner exited before accepting job {job['id']}")
     finally:
         try:
             sb.terminate()
@@ -135,7 +149,7 @@ def queued(repo, run_id, workflow_id):
                 label = f"rvisor-modal-{run['id']}-{run['run_attempt']}-{arch}"
                 if job["name"] == f"Linux ({arch})" and job["labels"] == [label]:
                     jobs.append((job, arch, label))
-    return jobs, bool(run_id and runs[0]["status"] == "completed")
+    return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
 
 def serve(args, app):
@@ -150,8 +164,13 @@ def serve(args, app):
                 if future.done():
                     future.result()
                     del active[job_id]
-            jobs, finished = queued(args.repo, args.run, workflow_id)
-            if finished and not active:
+            if len(active) >= args.max_runners:
+                time.sleep(10)
+                continue
+            jobs, conclusion = queued(args.repo, args.run, workflow_id)
+            if conclusion and not active:
+                if conclusion != "success":
+                    raise SystemExit(f"GitHub run {args.run}: {conclusion}")
                 return
             for job, arch, label in jobs:
                 if job["id"] not in active and len(active) < args.max_runners:

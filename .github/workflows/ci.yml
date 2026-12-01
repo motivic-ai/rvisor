@@ -59,6 +59,10 @@ jobs:
       - name: Configure Modal VM build parallelism
         if: startsWith(runner.name, 'rvisor-modal-')
         run: |
+          expected='${{ matrix.arch }}'
+          if [[ "$expected" == arm64 ]]; then expected=aarch64; fi
+          uname -sm
+          test "$(uname -m)" = "$expected"
           echo 'CARGO_BUILD_JOBS=8' >> "$GITHUB_ENV"
           echo 'RVISOR_TEST_THREADS=4' >> "$GITHUB_ENV"
 
