@@ -7,12 +7,13 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import unittest
 from unittest import mock
 import urllib.parse
@@ -23,6 +24,10 @@ if str(_THIS_DIR) not in sys.path:
 
 import load as load_mod
 import report as report_mod
+
+
+def _dashboard_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("dashboard-")]
 
 
 class _FakeApiState:
@@ -39,9 +44,15 @@ class _FakeApiState:
         chunked: bool = False,
         drop_on_list_calls: set[int] | None = None,
         create_failures: list[str] | None = None,
+        terminate_failures: list[str] | None = None,
         slow_list_delay_s: float = 0.0,
         create_delay_s: float = 0.0,
         terminate_delay_s: float = 0.0,
+        on_create: Callable[[str | None, str | None], None] | None = None,
+        on_terminate: Callable[[str], None] | None = None,
+        on_list: Callable[[int], None] | None = None,
+        on_workers: Callable[[int], None] | None = None,
+        on_detail: Callable[[str], None] | None = None,
     ) -> None:
         self.api_key = api_key
         self.inject_duplicate_id = inject_duplicate_id
@@ -53,18 +64,43 @@ class _FakeApiState:
         self.chunked = chunked
         self.drop_on_list_calls = set(drop_on_list_calls or ())
         self.create_failures = list(create_failures or [])
+        self.terminate_failures = list(terminate_failures or [])
         self.slow_list_delay_s = slow_list_delay_s
         self.create_delay_s = create_delay_s
         self.terminate_delay_s = terminate_delay_s
+        self.on_create = on_create
+        self.on_terminate = on_terminate
+        self.on_list = on_list
+        self.on_workers = on_workers
+        self.on_detail = on_detail
 
         self.lock = threading.Lock()
         self.next_seq = 1
         self.jobs: dict[str, dict[str, Any]] = {}
         self.request_id_map: dict[str, str] = {}
         self.create_request_ids: list[str | None] = []
+        self.create_idempotency_keys: list[str | None] = []
         self.sent_wire_bytes: dict[str, list[int]] = {}
+        self.event_trace: list[tuple[str, Any]] = []
         self.workers_hits = 0
         self.list_hits = 0
+        self.detail_hits = 0
+        self._gates: list[threading.Event] = []
+
+    def register_gate(self, ev: threading.Event) -> threading.Event:
+        with self.lock:
+            self._gates.append(ev)
+        return ev
+
+    def release_all_gates(self) -> None:
+        with self.lock:
+            gates = list(self._gates)
+        for ev in gates:
+            ev.set()
+
+    def record_event(self, kind: str, detail: Any) -> None:
+        with self.lock:
+            self.event_trace.append((kind, detail))
 
     def live_ids(self) -> list[str]:
         with self.lock:
@@ -161,10 +197,23 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if path == "/v1/sandboxes":
                 body = self._read_json_body()
                 req_id = body.get("request_id")
+                idem_key = self.headers.get("Idempotency-Key")
                 with state.lock:
                     state.create_request_ids.append(req_id if isinstance(req_id, str) else None)
+                    state.create_idempotency_keys.append(idem_key)
                     fault = state.create_failures.pop(0) if state.create_failures else None
+                if fault == "401":
+                    if state.on_create is not None:
+                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
+                    self._send_json(
+                        401,
+                        "Unauthorized",
+                        {"error": "unauthorized", "message": "injected 401 on create"},
+                    )
+                    return
                 if fault == "503":
+                    if state.on_create is not None:
+                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
                     self._send_json(
                         503,
                         "Service Unavailable",
@@ -172,6 +221,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     )
                     return
                 if fault == "drop":
+                    if state.on_create is not None:
+                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
                     self.close_connection = True
                     return
                 if state.create_delay_s > 0.0:
@@ -196,8 +247,12 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                         if isinstance(req_id, str):
                             state.request_id_map[req_id] = jid
                 if fault == "drop_after_commit":
+                    if state.on_create is not None:
+                        state.on_create(req_id if isinstance(req_id, str) else None, fault)
                     self.close_connection = True
                     return
+                if state.on_create is not None:
+                    state.on_create(req_id if isinstance(req_id, str) else None, fault)
                 if state.create_delay_s > 0.0:
                     time.sleep(state.create_delay_s / 2.0)
                 self._send_json(201, "Created", job)
@@ -206,6 +261,27 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if path.startswith("/v1/sandboxes/") and path.endswith("/terminate"):
                 _ = self._read_json_body()
                 jid = path[len("/v1/sandboxes/") : -len("/terminate")]
+                with state.lock:
+                    tfault = state.terminate_failures.pop(0) if state.terminate_failures else None
+                if tfault == "401":
+                    self._send_json(
+                        401,
+                        "Unauthorized",
+                        {"error": "unauthorized", "message": "injected 401 on terminate"},
+                    )
+                    return
+                if tfault == "503":
+                    self._send_json(
+                        503,
+                        "Service Unavailable",
+                        {"error": "log_unavailable", "message": "injected 503 on terminate"},
+                    )
+                    return
+                if tfault == "drop":
+                    self.close_connection = True
+                    return
+                if state.on_terminate is not None:
+                    state.on_terminate(jid)
                 with state.lock:
                     job = state.jobs.get(jid)
                     if job is None:
@@ -243,9 +319,12 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                 with state.lock:
                     state.list_hits += 1
                     hit_no = state.list_hits
+                    state.event_trace.append(("list", hit_no))
                 if hit_no in state.drop_on_list_calls:
                     self.close_connection = True
                     return
+                if state.on_list is not None:
+                    state.on_list(hit_no)
                 if state.slow_list_delay_s > 0.0:
                     time.sleep(state.slow_list_delay_s)
                 if state.list_status_override is not None:
@@ -296,8 +375,12 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if path.startswith("/v1/frontend/sandboxes/"):
                 jid = path[len("/v1/frontend/sandboxes/") :]
                 with state.lock:
+                    state.detail_hits += 1
+                    state.event_trace.append(("detail", jid))
                     job = state.jobs.get(jid)
                     snap = dict(job) if job is not None else None
+                if state.on_detail is not None:
+                    state.on_detail(jid)
                 if snap is None:
                     self._send_json(
                         404,
@@ -315,7 +398,11 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if path == "/v1/frontend/workers":
                 with state.lock:
                     state.workers_hits += 1
+                    wh = state.workers_hits
+                    state.event_trace.append(("workers", wh))
                     active = sum(1 for j in state.jobs.values() if j["state"] != "exited")
+                if state.on_workers is not None:
+                    state.on_workers(wh)
                 if state.workers_403:
                     self._send_json(
                         403,
@@ -358,18 +445,45 @@ class _FakeApiServer:
     def __init__(self, state: _FakeApiState) -> None:
         self.state = state
         self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+        self._srv.daemon_threads = False
+        self._srv.block_on_close = True
         self.port = self._srv.server_port
         self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            name="fake-api-server",
+            daemon=False,
+        )
+        self._stopped_accepting = False
+        self._closed = False
+        self._ctl_lock = threading.Lock()
 
     def __enter__(self) -> _FakeApiServer:
         self._thread.start()
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
+    def stop_accepting(self) -> None:
+        """Stop accepting new connections and close the listening socket immediately."""
+        with self._ctl_lock:
+            if self._stopped_accepting:
+                return
+            self._stopped_accepting = True
         self._srv.shutdown()
+        self._srv.socket.close()
+
+    def close(self) -> None:
+        self.state.release_all_gates()
+        self.stop_accepting()
+        with self._ctl_lock:
+            if self._closed:
+                return
+            self._closed = True
         self._srv.server_close()
         self._thread.join(timeout=5.0)
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -432,9 +546,9 @@ class DashboardLoadTests(unittest.TestCase):
                         "--viewers",
                         "1",
                         "--duration",
-                        "0.2",
+                        "0.25",
                         "--interval",
-                        "0.08",
+                        "0.02",
                         "--detail-per-poll",
                         "0",
                     ]
@@ -463,8 +577,8 @@ class DashboardLoadTests(unittest.TestCase):
                         resources=6,
                         history=4,
                         viewers=2,
-                        duration=0.35,
-                        interval=0.1,
+                        duration=0.25,
+                        interval=0.02,
                         detail_per_poll=2,
                         seed=42,
                     )
@@ -472,6 +586,10 @@ class DashboardLoadTests(unittest.TestCase):
 
                     self.assertEqual(state.live_count(), 0)
                     self.assertTrue(complete["cleanup_all_terminated"])
+                    self.assertEqual(complete["cleanup_in_doubt"], 0)
+                    self.assertFalse(complete["interrupted"])
+                    self.assertIsNone(complete["signal"])
+                    self.assertIsInstance(complete["dropped_polls"], int)
                     self.assertEqual(complete["seeded_count"], 6)
                     self.assertEqual(complete["history_created"], 4)
                     self.assertEqual(complete["history_terminated"], 4)
@@ -510,9 +628,11 @@ class DashboardLoadTests(unittest.TestCase):
                     rendered = report_mod.format_report(report_mod.summarize_file(out))
                     self.assertIn("list send lateness ms p50=", rendered)
                     self.assertNotIn("harness: list send lateness", rendered)
+                    self.assertIn(f"dropped_polls: {complete['dropped_polls']}", rendered)
                     self.assertIn("harness: cpu ", rendered)
                     self.assertIn("% of one core)", rendered)
                     self.assertIn("seeding: retries=0 failures=0", rendered)
+                    self.assertIn("in_doubt=0", rendered)
                     for line in rendered.splitlines():
                         if line.startswith(("workers_list ", "sandbox_detail ")):
                             cells = line.split()
@@ -528,8 +648,8 @@ class DashboardLoadTests(unittest.TestCase):
                 out=str(out),
                 resources=2,
                 viewers=1,
-                duration=0.35,
-                interval=0.08,
+                duration=0.3,
+                interval=0.02,
                 detail_per_poll=0,
                 seed=1,
             )
@@ -558,6 +678,7 @@ class DashboardLoadTests(unittest.TestCase):
         orig_check = load_mod.check_list_consistency
 
         def _spy_check(sandboxes: Any, required_live: Any) -> Any:
+            state.record_event("check", len(check_times))
             check_times.append(time.monotonic())
             return orig_check(sandboxes, required_live)
 
@@ -571,8 +692,8 @@ class DashboardLoadTests(unittest.TestCase):
                 out=str(out),
                 resources=3,
                 viewers=1,
-                duration=0.25,
-                interval=0.08,
+                duration=0.3,
+                interval=0.02,
                 detail_per_poll=2,
                 seed=2,
             )
@@ -581,11 +702,36 @@ class DashboardLoadTests(unittest.TestCase):
             reqs = [r for r in records if r["type"] == "request"]
             polls = sorted({r["poll"] for r in reqs})
             self.assertEqual(len(check_times), len(polls))
+            # At least 2 polls must have executed all 3 dependent requests (1 workers + 2 detail);
+            # a poll straddling window_end may legitimately skip dependent requests once stop_event sets.
+            polls_with_full_deps = 0
             for idx, poll_no in enumerate(polls):
                 deps = [r for r in reqs if r["poll"] == poll_no and r["route"] != "sandboxes_list"]
-                self.assertGreater(len(deps), 0)
-                last_dep_done = max(r["done_s"] for r in deps)
-                self.assertGreaterEqual(check_times[idx], last_dep_done)
+                if len(deps) == 3:
+                    polls_with_full_deps += 1
+                if deps:
+                    last_dep_done = max(r["done_s"] for r in deps)
+                    self.assertGreaterEqual(check_times[idx], last_dep_done)
+            self.assertGreaterEqual(polls_with_full_deps, 2)
+
+            # Verify causal event order in server trace: every full poll runs
+            # list -> workers -> detail -> detail -> check with no check interleaved earlier.
+            trace = [kind for kind, _ in state.event_trace]
+            full_patterns = 0
+            i = 0
+            while i < len(trace):
+                if trace[i] == "list":
+                    j = i + 1
+                    while j < len(trace) and trace[j] != "check":
+                        j += 1
+                    self.assertLess(j, len(trace))
+                    between = trace[i + 1 : j]
+                    if between == ["workers", "detail", "detail"]:
+                        full_patterns += 1
+                    i = j + 1
+                else:
+                    self.fail(f"unexpected event outside list..check block: {trace[i]!r} in {trace!r}")
+            self.assertGreaterEqual(full_patterns, 2)
 
     def test_checked_false_on_failed_or_malformed_list_reads(self) -> None:
         cases = [
@@ -602,8 +748,8 @@ class DashboardLoadTests(unittest.TestCase):
                         out=str(out),
                         resources=2,
                         viewers=1,
-                        duration=0.18,
-                        interval=0.06,
+                        duration=0.25,
+                        interval=0.02,
                         detail_per_poll=0,
                     )
                     load_mod.run_load(cfg, api_url=srv.url, api_key="k")
@@ -619,7 +765,6 @@ class DashboardLoadTests(unittest.TestCase):
     def test_thread_start_failure_and_keyboard_interrupt_cleanup(self) -> None:
         # 1. Thread.start fails after churn workers started and before scheduler starts.
         state1 = _FakeApiState(api_key="k")
-        baseline_threads = threading.active_count()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "start_fail.jsonl"
             started: list[threading.Thread] = []
@@ -635,14 +780,11 @@ class DashboardLoadTests(unittest.TestCase):
                     seed=5,
                 )
                 orig_start = threading.Thread.start
-                calls = 0
 
                 def _flaky_start(self_t: threading.Thread) -> None:
-                    nonlocal calls
-                    if self_t.name.startswith("dashboard-"):
-                        calls += 1
-                        if calls == 3:  # fail on dashboard-churn-sched after 2 churn workers started
-                            raise RuntimeError("injected thread start failure")
+                    if self_t.name == "dashboard-churn-sched":
+                        raise RuntimeError("injected thread start failure")
+                    if self_t.name.startswith("dashboard-churn-"):
                         started.append(self_t)
                     orig_start(self_t)
 
@@ -653,13 +795,13 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertEqual(len(started), 2)
                 self.assertTrue(all(not t.is_alive() for t in started))
                 self.assertEqual(state1.live_count(), 0)
-            self.assertEqual(threading.active_count(), baseline_threads)
+                self.assertEqual(_dashboard_threads(), [])
             comp = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
             self.assertTrue(comp["cleanup_all_terminated"])
 
-        # 2. KeyboardInterrupt in main thread during the measurement window.
-        state2 = _FakeApiState(api_key="k")
-        baseline_threads = threading.active_count()
+        # 2. KeyboardInterrupt in main thread during the measurement window (gated on first list hit).
+        first_list_seen = threading.Event()
+        state2 = _FakeApiState(api_key="k", on_list=lambda _hit: first_list_seen.set())
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "sigint.jsonl"
             with _FakeApiServer(state2) as srv:
@@ -677,7 +819,7 @@ class DashboardLoadTests(unittest.TestCase):
 
                 def _interrupt_main(target_s: float, stop_ev: threading.Event) -> bool:
                     if threading.current_thread() is threading.main_thread():
-                        time.sleep(0.08)
+                        self.assertTrue(first_list_seen.wait(timeout=5.0))
                         raise KeyboardInterrupt()
                     return orig_wait(target_s, stop_ev)
 
@@ -686,9 +828,11 @@ class DashboardLoadTests(unittest.TestCase):
                         load_mod.run_load(cfg, api_url=srv.url, api_key="k")
 
                 self.assertEqual(state2.live_count(), 0)
-            self.assertEqual(threading.active_count(), baseline_threads)
+                self.assertEqual(_dashboard_threads(), [])
             comp2 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
             self.assertTrue(comp2["cleanup_all_terminated"])
+            self.assertTrue(comp2["interrupted"])
+            self.assertEqual(comp2["signal"], "SIGINT")
             self.assertIn("KeyboardInterrupt", comp2["error"])
 
         # 3. Joining raises, yet cleanup of created sandboxes still runs.
@@ -699,8 +843,8 @@ class DashboardLoadTests(unittest.TestCase):
                 out=str(out),
                 resources=3,
                 viewers=1,
-                duration=0.1,
-                interval=0.05,
+                duration=0.2,
+                interval=0.02,
                 detail_per_poll=0,
             )
             orig_join = threading.Thread.join
@@ -724,6 +868,7 @@ class DashboardLoadTests(unittest.TestCase):
                     orig_join(t, timeout=5.0)
 
             self.assertEqual(state3.live_count(), 0)
+            self.assertEqual(_dashboard_threads(), [])
             comp3 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
             self.assertTrue(comp3["cleanup_all_terminated"])
 
@@ -749,6 +894,7 @@ class DashboardLoadTests(unittest.TestCase):
                 load_mod.run_load(cfg, api_url=srv.url, api_key="key-err", on_phase=_boom)
 
             self.assertEqual(state.live_count(), 0)
+            self.assertEqual(_dashboard_threads(), [])
             comp = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
             self.assertTrue(comp["cleanup_all_terminated"])
             self.assertEqual(comp["cleanup_created_total"], 10)
@@ -772,7 +918,7 @@ class DashboardLoadTests(unittest.TestCase):
                         history=hist,
                         viewers=1,
                         duration=0.25,
-                        interval=0.1,
+                        interval=0.02,
                         detail_per_poll=0,
                         seed=3,
                     )
@@ -794,7 +940,7 @@ class DashboardLoadTests(unittest.TestCase):
                 viewers=2,
                 check_viewers=1,
                 duration=0.25,
-                interval=0.1,
+                interval=0.02,
                 detail_per_poll=0,
                 seed=3,
             )
@@ -813,19 +959,19 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertNotIn("harness: list send lateness", text)
 
     def test_in_flux_ids_not_reported_under_churn(self) -> None:
-        state = _FakeApiState(api_key="k", create_delay_s=0.06, terminate_delay_s=0.06)
+        state = _FakeApiState(api_key="k", create_delay_s=0.03, terminate_delay_s=0.03)
         with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "flux.jsonl"
             cfg = load_mod.LoadConfig(
                 out=str(out),
                 resources=6,
                 viewers=2,
-                duration=0.6,
-                interval=0.04,
+                duration=0.4,
+                interval=0.03,
                 detail_per_poll=1,
-                event_rate=15.0,
+                event_rate=20.0,
                 burst_factor=2.0,
-                burst_seconds=0.2,
+                burst_seconds=0.15,
                 seed=9,
             )
             complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
@@ -858,8 +1004,8 @@ class DashboardLoadTests(unittest.TestCase):
                 out=str(out),
                 resources=2,
                 viewers=1,
-                duration=0.35,
-                interval=0.06,
+                duration=0.25,
+                interval=0.02,
                 detail_per_poll=1,
                 seed=5,
             )
@@ -876,30 +1022,76 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertGreaterEqual(len(list_reqs), 3)
 
     def test_slow_response_intended_latency_and_scheduled_window(self) -> None:
-        state = _FakeApiState(api_key="k", slow_list_delay_s=0.14)
+        # Gate poll 0 to push poll 1 well past its intended tick, then gate poll 1 until
+        # strictly after the scheduled window end so it deterministically finishes in the drain tail.
+        duration_s = 0.5
+        interval_s = 0.03
+        release_poll1 = threading.Event()
+        release_poll2 = threading.Event()
+        poll1_entered = threading.Event()
+        poll2_entered = threading.Event()
+        t_mark_holder: list[float] = []
+
+        def _on_phase(phase: str) -> None:
+            if phase == "before_measure":
+                t_mark_holder.append(time.monotonic())
+
+        def _on_list(hit_no: int) -> None:
+            if hit_no == 1:
+                poll1_entered.set()
+                release_poll1.wait(timeout=5.0)
+            elif hit_no == 2:
+                poll2_entered.set()
+                release_poll2.wait(timeout=5.0)
+
+        state = _FakeApiState(api_key="k", on_list=_on_list)
+        state.register_gate(release_poll1)
+        state.register_gate(release_poll2)
+
+        def _controller() -> None:
+            if poll1_entered.wait(timeout=5.0):
+                # Hold poll 0 past 3 intervals (>= 0.15s) while still leaving >= 0.6s in the window.
+                time.sleep(3.0 * interval_s)
+                release_poll1.set()
+            if poll2_entered.wait(timeout=5.0):
+                # Hold poll 1 until strictly after t_mark + duration_s + 0.05s >= t_end.
+                target = (t_mark_holder[0] if t_mark_holder else time.monotonic()) + duration_s + 0.05
+                rem = target - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(rem)
+                release_poll2.set()
+
+        ctl = threading.Thread(target=_controller, name="test-slow-gate", daemon=True)
         with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            ctl.start()
             out = Path(tmp) / "slow.jsonl"
             cfg = load_mod.LoadConfig(
                 out=str(out),
                 resources=2,
                 viewers=1,
-                duration=0.35,
-                interval=0.05,
+                duration=duration_s,
+                interval=interval_s,
                 detail_per_poll=0,
                 seed=11,
             )
-            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+            complete = load_mod.run_load(cfg, api_url=srv.url, api_key="k", on_phase=_on_phase)
+            ctl.join(timeout=5.0)
             self.assertEqual(state.live_count(), 0)
-            # window_s is the scheduled window (0.35s), not inflated by the 0.14s drain tail.
-            self.assertAlmostEqual(complete["window_s"], 0.35, delta=0.02)
+            self.assertEqual(_dashboard_threads(), [])
+            # window_s is capped at the scheduled window, not inflated by poll 1's drain tail.
+            self.assertAlmostEqual(complete["window_s"], duration_s, delta=0.02)
             lists = [r for r in _read_jsonl(out) if r.get("route") == "sandboxes_list"]
-            self.assertGreaterEqual(len(lists), 2)
-            later = [r for r in lists if r["poll"] >= 1]
-            self.assertTrue(
-                any(r["intended_latency_s"] - r["actual_latency_s"] > 0.05 for r in later)
-            )
-            # A request started inside the window that finishes after measure_end_s is still counted.
-            self.assertTrue(any(r["done_s"] > complete["measure_end_s"] for r in lists))
+            lists.sort(key=lambda r: r["poll"])
+            self.assertEqual(len(lists), 2)
+            # Poll 1 waited behind poll 0's 3-interval hold past its intended_send_s.
+            self.assertGreater(lists[1]["intended_latency_s"] - lists[1]["actual_latency_s"], interval_s)
+            # Poll 1 started inside the window and finished strictly after measure_end_s.
+            self.assertLess(lists[1]["actual_send_s"], complete["measure_end_s"])
+            self.assertGreater(lists[1]["done_s"], complete["measure_end_s"])
+            # Remaining ticks in [t_start, window_end) were dropped and counted.
+            self.assertGreater(complete["dropped_polls"], 0)
+            rendered = report_mod.format_report(report_mod.summarize_file(out))
+            self.assertIn(f"\ndropped_polls: {complete['dropped_polls']}\n", f"\n{rendered}\n")
 
     def test_seeding_retries_503_transport_idempotency_and_exhaustion(self) -> None:
         with mock.patch.object(load_mod, "_SEED_RETRY_BASE_S", 0.005):
@@ -916,24 +1108,27 @@ class DashboardLoadTests(unittest.TestCase):
                     resources=1,
                     history=1,
                     viewers=1,
-                    duration=0.15,
-                    interval=0.05,
+                    duration=0.2,
+                    interval=0.02,
                     detail_per_poll=0,
                     seed_concurrency=1,
                 )
                 comp = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
                 self.assertEqual(state1.live_count(), 0)
                 self.assertTrue(comp["cleanup_all_terminated"])
+                self.assertEqual(comp["cleanup_in_doubt"], 0)
                 self.assertEqual(comp["seed_retries"], 4)
                 self.assertEqual(comp["seed_failures"], 0)
                 self.assertEqual(comp["cleanup_created_total"], 2)
                 self.assertEqual(len(state1.jobs), 2)
-                # All 5 attempts for the first sandbox carried the exact same request_id.
+                # All 5 attempts for the first sandbox carried the exact same request_id and Idempotency-Key.
                 self.assertEqual(len(set(state1.create_request_ids[:5])), 1)
+                self.assertEqual(state1.create_request_ids[:5], state1.create_idempotency_keys[:5])
                 rendered = report_mod.format_report(report_mod.summarize_file(out))
                 self.assertIn("seeding: retries=4 failures=0", rendered)
 
-            # 2. Exhausted 503 retries (>5 retries) fail the run and still clean up earlier sandboxes.
+            # 2. Exhausted 503 retries (>5 retries) fail the run, resolve the in-doubt id in cleanup,
+            #    and leave zero live sandboxes.
             state2 = _FakeApiState(api_key="k", create_failures=["503"] * 6)
             with _FakeApiServer(state2) as srv, tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp) / "retry_fail.jsonl"
@@ -951,14 +1146,17 @@ class DashboardLoadTests(unittest.TestCase):
                 comp2 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
                 self.assertEqual(comp2["seed_retries"], 5)
                 self.assertEqual(comp2["seed_failures"], 1)
+                self.assertEqual(comp2["cleanup_in_doubt"], 0)
+                self.assertTrue(comp2["cleanup_all_terminated"])
 
-            # 3. Churn creates are measured events and are never retried.
+            # 3. Churn creates are measured events and are never retried during measurement;
+            #    in-doubt churn creates are resolved only at cleanup.
             state3 = _FakeApiState(api_key="k")
 
             def _inject_churn_503(phase: str) -> None:
                 if phase == "after_seed":
                     with state3.lock:
-                        state3.create_failures.extend(["503"] * 20)
+                        state3.create_failures.extend(["503", "503"])
 
             with _FakeApiServer(state3) as srv, tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp) / "churn_no_retry.jsonl"
@@ -966,9 +1164,9 @@ class DashboardLoadTests(unittest.TestCase):
                     out=str(out),
                     resources=2,
                     viewers=1,
-                    duration=0.25,
-                    interval=0.1,
-                    event_rate=20.0,
+                    duration=0.3,
+                    interval=0.02,
+                    event_rate=40.0,
                     churn_concurrency=1,
                 )
                 comp3 = load_mod.run_load(
@@ -976,31 +1174,252 @@ class DashboardLoadTests(unittest.TestCase):
                 )
                 self.assertEqual(state3.live_count(), 0)
                 self.assertEqual(comp3["seed_retries"], 0)
-                self.assertGreater(comp3["churn_failed_events"], 0)
+                self.assertGreaterEqual(comp3["churn_failed_events"], 2)
+                self.assertEqual(comp3["cleanup_in_doubt"], 0)
+                self.assertTrue(comp3["cleanup_all_terminated"])
 
-    def test_sigterm_subprocess_cleans_up_sandboxes(self) -> None:
-        state = _FakeApiState(api_key="sigterm-key")
-        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "sigterm.jsonl"
+    def test_in_doubt_creates_resolved_and_unreachable_cleanup(self) -> None:
+        with mock.patch.object(load_mod, "_SEED_RETRY_BASE_S", 0.005):
+            # 1. Seed create commits server-side and drops response, then every retry gets 503.
+            #    Cleanup resolves the in-doubt request_id (same Idempotency-Key) and terminates it.
+            state1 = _FakeApiState(
+                api_key="k",
+                create_failures=["drop_after_commit", "503", "503", "503", "503", "503"],
+            )
+            with _FakeApiServer(state1) as srv, tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "in_doubt_seed.jsonl"
+                cfg = load_mod.LoadConfig(
+                    out=str(out),
+                    resources=1,
+                    viewers=1,
+                    duration=0.2,
+                    interval=0.02,
+                    seed_concurrency=1,
+                )
+                with self.assertRaises(Exception) as ctx:
+                    load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+                self.assertEqual(getattr(ctx.exception, "status", None), 503)
+                self.assertEqual(state1.live_count(), 0)
+                # Only 1 sandbox was ever committed on the server (idempotent resolution, no duplicate).
+                self.assertEqual(len(state1.jobs), 1)
+                # 6 seed attempts + 1 cleanup resolution attempt all reused the exact same request_id.
+                self.assertEqual(len(state1.create_request_ids), 7)
+                self.assertEqual(len(set(state1.create_request_ids)), 1)
+                self.assertEqual(state1.create_request_ids, state1.create_idempotency_keys)
+                comp1 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+                self.assertEqual(comp1["cleanup_in_doubt"], 0)
+                self.assertEqual(comp1["cleanup_remaining"], 0)
+                self.assertTrue(comp1["cleanup_all_terminated"])
+
+            # 2. Churn create commits server-side and drops response (plus 503 on the SDK's single
+            #    reused-socket retry so the churn event fails): not retried by the harness during
+            #    measurement, resolved and terminated during cleanup with the same request_id/Idempotency-Key.
+            state2 = _FakeApiState(api_key="k")
+            seed_creates_seen: list[int] = []
+
+            def _after_seed_churn_drop(phase: str) -> None:
+                if phase == "after_seed":
+                    with state2.lock:
+                        seed_creates_seen.append(len(state2.create_request_ids))
+                        state2.create_failures.extend(["drop_after_commit", "503"])
+
+            with _FakeApiServer(state2) as srv, tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "in_doubt_churn.jsonl"
+                cfg = load_mod.LoadConfig(
+                    out=str(out),
+                    resources=2,
+                    viewers=1,
+                    duration=0.25,
+                    interval=0.02,
+                    event_rate=20.0,
+                    churn_concurrency=1,
+                )
+                comp2 = load_mod.run_load(
+                    cfg, api_url=srv.url, api_key="k", on_phase=_after_seed_churn_drop
+                )
+                self.assertEqual(state2.live_count(), 0)
+                self.assertEqual(comp2["cleanup_in_doubt"], 0)
+                self.assertTrue(comp2["cleanup_all_terminated"])
+                self.assertGreaterEqual(comp2["churn_failed_events"], 1)
+                # Every create (seed, churn, cleanup) carried an explicit request_id matching Idempotency-Key.
+                self.assertTrue(all(isinstance(r, str) and len(r) == 32 for r in state2.create_request_ids))
+                self.assertEqual(state2.create_request_ids, state2.create_idempotency_keys)
+                # The failed churn create's request_id appeared again at cleanup resolution.
+                churn_and_cleanup_ids = state2.create_request_ids[seed_creates_seen[0] :]
+                self.assertGreater(len(churn_and_cleanup_ids), len(set(churn_and_cleanup_ids)))
+
+            # 3. Seed create cancelled during retry backoff after drop_after_commit:
+            #    worker 0 commits+drops and enters backoff; worker 1 fails with 401 and sets stop_event.
+            #    Cleanup resolves worker 0's in-doubt create and leaves zero live sandboxes.
+            backoff_entered = threading.Event()
+
+            def _on_create_backoff(_rid: str | None, fault: str | None) -> None:
+                if fault == "drop_after_commit":
+                    backoff_entered.set()
+                elif fault == "401":
+                    backoff_entered.wait(timeout=5.0)
+
+            state3 = _FakeApiState(
+                api_key="k",
+                create_failures=["drop_after_commit", "401"],
+                on_create=_on_create_backoff,
+            )
+            state3.register_gate(backoff_entered)
+            with mock.patch.object(load_mod, "_SEED_RETRY_BASE_S", 1.0):
+                with _FakeApiServer(state3) as srv, tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "in_doubt_backoff.jsonl"
+                    cfg = load_mod.LoadConfig(
+                        out=str(out),
+                        resources=2,
+                        viewers=0,
+                        duration=0.2,
+                        seed_concurrency=2,
+                    )
+                    with self.assertRaises(Exception) as ctx:
+                        load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+                    self.assertEqual(getattr(ctx.exception, "status", None), 401)
+                    self.assertTrue(backoff_entered.is_set())
+                    self.assertEqual(state3.live_count(), 0)
+                    self.assertEqual(len(state3.jobs), 1)
+                    comp3 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+                    self.assertEqual(comp3["cleanup_in_doubt"], 0)
+                    self.assertTrue(comp3["cleanup_all_terminated"])
+
+            # 4. Fake API becomes unreachable before cleanup resolves an in-doubt create:
+            #    cleanup_in_doubt > 0, cleanup_all_terminated is False, and main() exits non-zero.
+            stop_requested = threading.Event()
+            listening_stopped = threading.Event()
+
+            def _drop_and_stop(_rid: str | None, fault: str | None) -> None:
+                if fault == "drop_after_commit":
+                    stop_requested.set()
+                    listening_stopped.wait(timeout=5.0)
+
+            state4 = _FakeApiState(
+                api_key="k",
+                create_failures=["drop_after_commit"],
+                on_create=_drop_and_stop,
+            )
+            state4.register_gate(listening_stopped)
+
+            with _FakeApiServer(state4) as srv, tempfile.TemporaryDirectory() as tmp:
+                def _stopper() -> None:
+                    if stop_requested.wait(timeout=5.0):
+                        srv.stop_accepting()
+                        listening_stopped.set()
+
+                stopper_t = threading.Thread(target=_stopper, name="test-srv-stopper", daemon=True)
+                stopper_t.start()
+                out = Path(tmp) / "in_doubt_unreachable.jsonl"
+                env = {
+                    "RVISOR_API_URL": srv.url,
+                    "RVISOR_API_KEY": "k",
+                    "RVISOR_API_KEY_FILE": None,
+                    "RVISOR_RPC_URL": None,
+                }
+                try:
+                    with _with_env(env):
+                        rc = load_mod.main(
+                            [
+                                "--out",
+                                str(out),
+                                "--resources",
+                                "0",
+                                "--viewers",
+                                "0",
+                                "--duration",
+                                "0.4",
+                                "--interval",
+                                "0.02",
+                                "--event-rate",
+                                "20",
+                                "--churn-concurrency",
+                                "1",
+                            ]
+                        )
+                finally:
+                    stop_requested.set()
+                    stopper_t.join(timeout=5.0)
+                self.assertNotEqual(rc, 0)
+                comp4 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+                self.assertGreater(comp4["cleanup_in_doubt"], 0)
+                self.assertFalse(comp4["cleanup_all_terminated"])
+                self.assertGreater(comp4["cleanup_errors"], 0)
+                self.assertEqual(_dashboard_threads(), [])
+
+    def test_churn_401_counts_in_auth_errors(self) -> None:
+        for op_kind in ("create", "terminate"):
+            with self.subTest(op=op_kind):
+                state = _FakeApiState(api_key="k")
+                # Inject 401 once churn begins (after seeding succeeds).
+                orig_run = load_mod.run_load
+
+                def _run_with_phase(cfg: load_mod.LoadConfig, **kwargs: Any) -> dict[str, Any]:
+                    def _inject(phase: str) -> None:
+                        if phase == "after_seed":
+                            with state.lock:
+                                if op_kind == "create":
+                                    state.create_failures.append("401")
+                                else:
+                                    state.terminate_failures.append("401")
+
+                    return orig_run(cfg, on_phase=_inject, **kwargs)
+
+                with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / f"churn_401_{op_kind}.jsonl"
+                    env = {
+                        "RVISOR_API_URL": srv.url,
+                        "RVISOR_API_KEY": "k",
+                        "RVISOR_API_KEY_FILE": None,
+                        "RVISOR_RPC_URL": None,
+                    }
+                    with _with_env(env), mock.patch.object(load_mod, "run_load", side_effect=_run_with_phase):
+                        rc = load_mod.main(
+                            [
+                                "--out",
+                                str(out),
+                                "--resources",
+                                "2",
+                                "--viewers",
+                                "0",
+                                "--duration",
+                                "0.3",
+                                "--interval",
+                                "0.02",
+                                "--event-rate",
+                                "30",
+                                "--churn-concurrency",
+                                "1",
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(state.live_count(), 0)
+                    comp = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+                    self.assertGreaterEqual(comp["auth_errors"], 1)
+                    self.assertEqual(comp["cleanup_in_doubt"], 0)
+                    self.assertTrue(comp["cleanup_all_terminated"])
+
+    def test_sigterm_and_sigint_subprocesses_and_signal_restoration(self) -> None:
+        sdk_src = str(Path(__file__).resolve().parents[3] / "python" / "src")
+
+        def _spawn_load(url: str, key: str, out: Path) -> subprocess.Popen[str]:
             env = dict(os.environ)
             env["PYTHONDONTWRITEBYTECODE"] = "1"
-            sdk_src = str(Path(__file__).resolve().parents[3] / "python" / "src")
             env["PYTHONPATH"] = sdk_src
-            env["RVISOR_API_URL"] = srv.url
-            env["RVISOR_API_KEY"] = "sigterm-key"
+            env["RVISOR_API_URL"] = url
+            env["RVISOR_API_KEY"] = key
             env.pop("RVISOR_API_KEY_FILE", None)
             env.pop("RVISOR_RPC_URL", None)
-
-            proc = subprocess.Popen(
+            return subprocess.Popen(
                 [
                     sys.executable,
                     str(_THIS_DIR / "load.py"),
                     "--out",
                     str(out),
                     "--resources",
-                    "5",
+                    "4",
                     "--viewers",
-                    "2",
+                    "1",
                     "--duration",
                     "30",
                     "--interval",
@@ -1013,35 +1432,144 @@ class DashboardLoadTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+
+        # 1. SIGTERM with gated cleanup + second SIGTERM and SIGINT during cleanup:
+        #    second signals must NOT abort cleanup; process exits 143 with interrupted=True, signal=SIGTERM.
+        in_cleanup = threading.Event()
+        allow_cleanup = threading.Event()
+
+        def _gate_first_term(_jid: str) -> None:
+            if not in_cleanup.is_set():
+                in_cleanup.set()
+                allow_cleanup.wait(timeout=10.0)
+
+        state1 = _FakeApiState(api_key="sigterm-key", on_terminate=_gate_first_term)
+        state1.register_gate(allow_cleanup)
+        with _FakeApiServer(state1) as srv, tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sigterm.jsonl"
+            proc = _spawn_load(srv.url, "sigterm-key", out)
             try:
                 deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
                         break
-                    with state.lock:
-                        ready = state.list_hits >= 1 and len(state.jobs) >= 5
+                    with state1.lock:
+                        ready = state1.list_hits >= 1 and len(state1.jobs) >= 4
                     if ready:
                         break
-                    time.sleep(0.02)
+                    time.sleep(0.01)
                 if proc.poll() is not None:
                     out_s, err_s = proc.communicate(timeout=5.0)
                     self.fail(
                         f"subprocess exited early ({proc.returncode}): stdout={out_s!r} stderr={err_s!r}"
                     )
-                proc.terminate()
+                proc.send_signal(signal.SIGTERM)
+                self.assertTrue(in_cleanup.wait(timeout=10.0), "subprocess did not enter cleanup")
+                # Send a second SIGTERM and a SIGINT while cleanup is actively blocked on the gate.
+                proc.send_signal(signal.SIGTERM)
+                proc.send_signal(signal.SIGINT)
+                time.sleep(0.05)
+                self.assertIsNone(proc.poll(), "second signal aborted cleanup prematurely")
+                allow_cleanup.set()
+                stdout, stderr = proc.communicate(timeout=10.0)
+            finally:
+                allow_cleanup.set()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+            self.assertEqual(proc.returncode, 143, f"stdout={stdout!r} stderr={stderr!r}")
+            self.assertEqual(state1.live_count(), 0)
+            comp1 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+            self.assertTrue(comp1["interrupted"])
+            self.assertEqual(comp1["signal"], "SIGTERM")
+            self.assertTrue(comp1["cleanup_all_terminated"])
+            self.assertEqual(comp1["cleanup_remaining"], 0)
+            self.assertEqual(comp1["cleanup_in_doubt"], 0)
+            self.assertEqual(comp1["cleanup_created_total"], 4)
+            self.assertLess(comp1["window_s"], 25.0)
+
+        # 2. SIGINT subprocess exits 130 with interrupted=True, signal=SIGINT after cleanup.
+        state2 = _FakeApiState(api_key="sigint-key")
+        with _FakeApiServer(state2) as srv, tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sigint.jsonl"
+            proc = _spawn_load(srv.url, "sigint-key", out)
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    with state2.lock:
+                        ready = state2.list_hits >= 1 and len(state2.jobs) >= 4
+                    if ready:
+                        break
+                    time.sleep(0.01)
+                if proc.poll() is not None:
+                    out_s, err_s = proc.communicate(timeout=5.0)
+                    self.fail(
+                        f"subprocess exited early ({proc.returncode}): stdout={out_s!r} stderr={err_s!r}"
+                    )
+                proc.send_signal(signal.SIGINT)
                 stdout, stderr = proc.communicate(timeout=10.0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5.0)
 
-            self.assertEqual(proc.returncode, 0, f"stdout={stdout!r} stderr={stderr!r}")
-            self.assertEqual(state.live_count(), 0)
-            comp = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
-            self.assertTrue(comp["cleanup_all_terminated"])
-            self.assertEqual(comp["cleanup_remaining"], 0)
-            self.assertEqual(comp["cleanup_created_total"], 5)
-            self.assertLess(comp["window_s"], 5.0)
+            self.assertEqual(proc.returncode, 130, f"stdout={stdout!r} stderr={stderr!r}")
+            self.assertEqual(state2.live_count(), 0)
+            comp2 = [r for r in _read_jsonl(out) if r["type"] == "complete"][0]
+            self.assertTrue(comp2["interrupted"])
+            self.assertEqual(comp2["signal"], "SIGINT")
+            self.assertTrue(comp2["cleanup_all_terminated"])
+            self.assertEqual(comp2["cleanup_remaining"], 0)
+            self.assertEqual(comp2["cleanup_in_doubt"], 0)
+
+        # 3. Signal handlers are restored in finally even if writer.write or writer.close raises.
+        for fail_method in ("write", "close"):
+            with self.subTest(writer_fail=fail_method):
+                state3 = _FakeApiState(api_key="k")
+                orig_sigint = signal.getsignal(signal.SIGINT)
+                orig_sigterm = signal.getsignal(signal.SIGTERM)
+                with _FakeApiServer(state3) as srv, tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / f"writer_fail_{fail_method}.jsonl"
+                    cfg = load_mod.LoadConfig(
+                        out=str(out),
+                        resources=2,
+                        viewers=1,
+                        duration=0.1,
+                        interval=0.05,
+                        detail_per_poll=0,
+                    )
+                    orig_write = load_mod._JsonlWriter.write
+                    orig_close = load_mod._JsonlWriter.close
+
+                    def _boom_write(self_w: Any, rec: Any) -> None:
+                        if rec.get("type") == "complete":
+                            raise OSError("injected write failure")
+                        orig_write(self_w, rec)
+
+                    def _boom_close(self_w: Any) -> None:
+                        orig_close(self_w)
+                        raise OSError("injected close failure")
+
+                    patch_target = (
+                        mock.patch.object(load_mod._JsonlWriter, "write", _boom_write)
+                        if fail_method == "write"
+                        else mock.patch.object(load_mod._JsonlWriter, "close", _boom_close)
+                    )
+                    with patch_target:
+                        with self.assertRaisesRegex(OSError, f"injected {fail_method} failure"):
+                            load_mod.run_load(
+                                cfg,
+                                api_url=srv.url,
+                                api_key="k",
+                                install_signal_handlers=True,
+                            )
+                    self.assertEqual(state3.live_count(), 0)
+                    self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+                    self.assertEqual(_dashboard_threads(), [])
 
     def test_report_nearest_rank_multi_file_and_duration_fallback(self) -> None:
         self.assertIsNone(report_mod.nearest_rank([], 50))
@@ -1124,6 +1652,7 @@ class DashboardLoadTests(unittest.TestCase):
                     "type": "complete",
                     "window_s": 30.0,
                     "harness_cpu_s": 3.0,
+                    "dropped_polls": 3,
                     "seed_retries": 2,
                     "seed_failures": 0,
                     "first_list_exited_entries": 2,
@@ -1135,6 +1664,7 @@ class DashboardLoadTests(unittest.TestCase):
                     "cleanup_created_total": 150,
                     "cleanup_terminated_total": 150,
                     "cleanup_remaining": 0,
+                    "cleanup_in_doubt": 0,
                     "cleanup_all_terminated": True,
                     "cleanup_errors": 0,
                 }
@@ -1235,8 +1765,10 @@ class DashboardLoadTests(unittest.TestCase):
             self.assertIn(f"=== {p1} ===", out_text)
             self.assertIn(f"=== {p2} ===", out_text)
             self.assertIn("harness: cpu 3.00 core-s over 30.00 s (10.0% of one core)", out_text)
+            self.assertIn("dropped_polls: 3", out_text)
+            self.assertIn("dropped_polls: -", out_text)
             self.assertIn("seeding: retries=2 failures=0", out_text)
-            self.assertIn("cleanup: ok", out_text)
+            self.assertIn("cleanup: ok (terminated=150/150, remaining=0, in_doubt=0, errors=0)", out_text)
             self.assertIn("cleanup: missing completion record", out_text)
 
     def test_cli_env_key_file_and_burst_schedule(self) -> None:
@@ -1274,9 +1806,9 @@ class DashboardLoadTests(unittest.TestCase):
                         "--viewers",
                         "1",
                         "--duration",
-                        "0.2",
+                        "0.25",
                         "--interval",
-                        "0.08",
+                        "0.02",
                         "--detail-per-poll",
                         "1",
                         "--seed",

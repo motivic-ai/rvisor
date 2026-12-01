@@ -10,10 +10,12 @@ from datetime import datetime, timezone
 import http.client
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import queue
 import random
+import select
 import signal
 import socket
 import ssl
@@ -187,30 +189,55 @@ class _JsonlWriter:
 
 
 class LifecycleTracker:
-    """Thread-safe tracker of sandbox create/terminate timestamps and live pool."""
+    """Thread-safe tracker of sandbox create/terminate timestamps, live pool, and in-doubt creates."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._all_created: set[str] = set()
         self._terminated_ok: set[str] = set()
+        self._in_doubt: set[str] = set()
         self._live_ids: list[str] = []
         self._live_pos: dict[str, int] = {}
         # job_id -> [create_done_s, term_start_s | None] for measurement-relevant ids
         self._active_windows: dict[str, list[float | None]] = {}
 
-    def record_history_created(self, job_id: str) -> None:
+    def register_in_doubt(self, request_id: str) -> None:
         with self._lock:
+            self._in_doubt.add(request_id)
+
+    def clear_in_doubt(self, request_id: str) -> None:
+        with self._lock:
+            self._in_doubt.discard(request_id)
+
+    def in_doubt_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._in_doubt)
+
+    def record_history_created(self, job_id: str, *, request_id: str | None = None) -> None:
+        with self._lock:
+            if request_id is not None:
+                self._in_doubt.discard(request_id)
             self._all_created.add(job_id)
 
-    def record_created_live(self, job_id: str) -> float:
+    def record_created_live(self, job_id: str, *, request_id: str | None = None) -> float:
         with self._lock:
             done_s = time.monotonic()
+            if request_id is not None:
+                self._in_doubt.discard(request_id)
             self._all_created.add(job_id)
             if job_id not in self._live_pos:
                 self._live_pos[job_id] = len(self._live_ids)
                 self._live_ids.append(job_id)
             self._active_windows[job_id] = [done_s, None]
             return done_s
+
+    def resolve_in_doubt_created(self, request_id: str, job_id: str) -> bool:
+        """Move an in-doubt create to known created, returning True if it still needs termination."""
+        with self._lock:
+            self._in_doubt.discard(request_id)
+            self._all_created.add(job_id)
+            self._remove_live_locked(job_id)
+            return job_id not in self._terminated_ok
 
     def pick_live_id(self, rng: random.Random) -> str | None:
         with self._lock:
@@ -297,7 +324,57 @@ def check_list_consistency(
     return violations, exited_count
 
 
-def _wait_until(target_s: float, stop_event: threading.Event) -> bool:
+class _StopEvent:
+    """Signal-safe, lock-free stop event backed by a level-triggered non-blocking pipe."""
+
+    def __init__(self) -> None:
+        self._flag = False
+        self._r_fd, self._w_fd = os.pipe()
+        os.set_blocking(self._r_fd, False)
+        os.set_blocking(self._w_fd, False)
+        self._closed = False
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def set(self) -> None:
+        was_set = self._flag
+        self._flag = True
+        if not was_set and not self._closed:
+            try:
+                os.write(self._w_fd, b"\x01")
+            except OSError:
+                pass
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._flag:
+            return True
+        if timeout is not None and timeout <= 0.0:
+            return self._flag
+        try:
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(self._r_fd, select.POLLIN)
+                poller.poll(None if timeout is None else timeout * 1000.0)
+            else:
+                select.select([self._r_fd], [], [], timeout)
+        except (OSError, ValueError):
+            pass
+        return self._flag
+
+    def close(self) -> None:
+        self._flag = True
+        if self._closed:
+            return
+        self._closed = True
+        for fd in (self._w_fd, self._r_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _wait_until(target_s: float, stop_event: _StopEvent | threading.Event) -> bool:
     while not stop_event.is_set():
         rem = target_s - time.monotonic()
         if rem <= 0.0:
@@ -362,6 +439,46 @@ def _terminate_with_retry(
                 delay *= 2.0
                 continue
             raise
+
+
+def _is_definitive_create_rejection(
+    exc: Exception,
+    api_error_cls: type[Exception],
+) -> bool:
+    """True when an HTTP 4xx error on the first attempt guarantees no sandbox was committed."""
+    if not isinstance(exc, api_error_cls):
+        return False
+    status = getattr(exc, "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429)
+
+
+def _resolve_in_doubt_create(
+    client: Any,
+    api_error_cls: type[Exception],
+    request_id: str,
+    attempts: int = 3,
+) -> str:
+    """Re-send an in-doubt create with the same request_id/Idempotency-Key to learn its job_id."""
+    delay = 0.05
+    for idx in range(attempts):
+        try:
+            return str(client.create_sandbox(request_id=request_id).job_id)
+        except api_error_cls as exc:
+            if (
+                getattr(exc, "status", None) in (408, 409, 429, 500, 502, 503, 504)
+                and idx + 1 < attempts
+            ):
+                time.sleep(delay)
+                delay *= 2.0
+                continue
+            raise
+        except Exception:
+            if idx + 1 < attempts:
+                time.sleep(delay)
+                delay *= 2.0
+                continue
+            raise
+    raise RuntimeError(f"failed to resolve in-doubt create {request_id}")
 
 
 def _make_request_record(
@@ -446,7 +563,7 @@ def run_load(
     )
     writer = _JsonlWriter(config.out)
     tracker = LifecycleTracker()
-    stop_event = threading.Event()
+    stop_event = _StopEvent()
     master_rng = random.Random(config.seed)
 
     writer.write(
@@ -461,8 +578,12 @@ def run_load(
     )
 
     prev_signals: dict[int, Any] = {}
+    interrupted_signal: int | None = None
     if install_signal_handlers and threading.current_thread() is threading.main_thread():
-        def _handle_stop(_signum: int, _frame: Any) -> None:
+        def _handle_stop(signum: int, _frame: Any) -> None:
+            nonlocal interrupted_signal
+            if interrupted_signal is None:
+                interrupted_signal = signum
             stop_event.set()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -488,6 +609,8 @@ def run_load(
     workers_skipped = False
     auth_err_lock = threading.Lock()
     auth_errors = 0
+    dropped_polls_lock = threading.Lock()
+    dropped_polls = 0
 
     churn_intended_events = 0
     churn_intended_rate = 0.0
@@ -501,16 +624,26 @@ def run_load(
     churn_queue: queue.Queue[tuple[int, str, float, bool] | None] = queue.Queue()
     run_error: str | None = None
 
-    def _create_seed_sandbox() -> str | None:
+    def _create_seed_sandbox() -> tuple[str, str] | None:
         nonlocal seed_retries, seed_failures
+        if stop_event.is_set():
+            return None
         req_id = generate_request_id()
         delay = _SEED_RETRY_BASE_S
+        registered = False
         for attempt in range(_SEED_MAX_RETRIES + 1):
             if stop_event.is_set():
                 return None
+            if not registered:
+                tracker.register_in_doubt(req_id)
+                registered = True
             try:
-                return client.create_sandbox(request_id=req_id).job_id
+                return req_id, client.create_sandbox(request_id=req_id).job_id
             except Exception as exc:
+                if isinstance(exc, ApiError):
+                    _note_status(exc.status)
+                if attempt == 0 and _is_definitive_create_rejection(exc, ApiError):
+                    tracker.clear_in_doubt(req_id)
                 retryable = (
                     (isinstance(exc, ApiError) and exc.status == 503)
                     or isinstance(exc, (TransportError, OSError, http.client.HTTPException))
@@ -529,19 +662,21 @@ def run_load(
         return None
 
     def _create_history_one() -> bool:
-        jid = _create_seed_sandbox()
-        if jid is None:
+        created = _create_seed_sandbox()
+        if created is None:
             return False
-        tracker.record_history_created(jid)
+        req_id, jid = created
+        tracker.record_history_created(jid, request_id=req_id)
         _terminate_with_retry(client, ApiError, jid)
         tracker.record_terminated_ok(jid)
         return True
 
     def _seed_one() -> bool:
-        jid = _create_seed_sandbox()
-        if jid is None:
+        created = _create_seed_sandbox()
+        if created is None:
             return False
-        tracker.record_created_live(jid)
+        req_id, jid = created
+        tracker.record_created_live(jid, request_id=req_id)
         return True
 
     def _record_first_exited(exited_count: int) -> None:
@@ -557,7 +692,7 @@ def run_load(
                 auth_errors += 1
 
     def _viewer_loop(viewer_idx: int, viewer_seed: int, t_start: float, window_end: float) -> None:
-        nonlocal workers_skipped
+        nonlocal workers_skipped, dropped_polls
         rng = random.Random(viewer_seed)
         vclient = _ViewerClient(resolved_url, resolved_key, config.timeout)
         phase = (viewer_idx / max(1, config.viewers)) * config.interval
@@ -664,6 +799,21 @@ def run_load(
                 poll_idx += 1
         finally:
             vclient.close()
+            eff_end = min(time.monotonic(), window_end)
+            rem_span = eff_end - (t_start + phase)
+            if rem_span > 0.0:
+                est_total = max(poll_idx, int(rem_span / config.interval))
+                while (
+                    est_total > poll_idx
+                    and t_start + phase + (est_total - 1) * config.interval >= eff_end
+                ):
+                    est_total -= 1
+                while t_start + phase + est_total * config.interval < eff_end:
+                    est_total += 1
+                dropped = est_total - poll_idx
+                if dropped > 0:
+                    with dropped_polls_lock:
+                        dropped_polls += dropped
 
     def _churn_worker(worker_seed: int, window_end: float) -> None:
         nonlocal churn_attempted, churn_succeeded, churn_failed
@@ -690,11 +840,20 @@ def run_load(
                     tracker.record_terminated_ok(job_id)
                 else:
                     actual_op = "create"
+                    req_id = generate_request_id()
+                    tracker.register_in_doubt(req_id)
                     actual_send_s = time.monotonic()
-                    job_id = client.create_sandbox().job_id
-                    tracker.record_created_live(job_id)
+                    try:
+                        job_id = client.create_sandbox(request_id=req_id).job_id
+                    except Exception as exc:
+                        if _is_definitive_create_rejection(exc, ApiError):
+                            tracker.clear_in_doubt(req_id)
+                        raise
+                    tracker.record_created_live(job_id, request_id=req_id)
                 ok = True
             except Exception as exc:
+                if isinstance(exc, ApiError):
+                    _note_status(exc.status)
                 err_msg = f"{type(exc).__name__}: {exc}"
             done_s = time.monotonic()
             with churn_stats_lock:
@@ -737,7 +896,10 @@ def run_load(
         if count <= 0 or stop_event.is_set():
             return 0
         done = 0
-        with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
+        with ThreadPoolExecutor(
+            max_workers=config.seed_concurrency,
+            thread_name_prefix="dashboard-seed",
+        ) as pool:
             futs = [pool.submit(fn) for _ in range(count)]
             try:
                 for fut in as_completed(futs):
@@ -812,6 +974,8 @@ def run_load(
             measure_end_s = min(time.monotonic(), t_end)
             cpu_end_s = time.process_time()
     except BaseException as exc:
+        if isinstance(exc, KeyboardInterrupt) and interrupted_signal is None:
+            interrupted_signal = int(signal.SIGINT)
         run_error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
@@ -829,62 +993,112 @@ def run_load(
                 run_error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            remaining = tracker.unterminated_ids()
-            cleanup_errors = 0
-            if remaining:
-                def _cleanup_one(jid: str) -> bool:
-                    tracker.mark_term_started(jid)
+            try:
+                remaining = tracker.unterminated_ids()
+                cleanup_errors = 0
+                if remaining:
+                    def _cleanup_one(jid: str) -> bool:
+                        tracker.mark_term_started(jid)
+                        try:
+                            _terminate_with_retry(client, ApiError, jid, attempts=3)
+                            tracker.record_terminated_ok(jid)
+                            return True
+                        except Exception:
+                            return False
+
+                    with ThreadPoolExecutor(
+                        max_workers=config.seed_concurrency,
+                        thread_name_prefix="dashboard-cleanup",
+                    ) as pool:
+                        for ok in pool.map(_cleanup_one, remaining):
+                            if not ok:
+                                cleanup_errors += 1
+
+                in_doubt = tracker.in_doubt_ids()
+                if in_doubt:
+                    def _resolve_in_doubt_one(req_id: str) -> bool:
+                        try:
+                            jid = _resolve_in_doubt_create(client, ApiError, req_id, attempts=3)
+                        except Exception:
+                            return False
+                        needs_term = tracker.resolve_in_doubt_created(req_id, jid)
+                        if not needs_term:
+                            return True
+                        try:
+                            _terminate_with_retry(client, ApiError, jid, attempts=3)
+                            tracker.record_terminated_ok(jid)
+                            return True
+                        except Exception:
+                            return False
+
+                    with ThreadPoolExecutor(
+                        max_workers=config.seed_concurrency,
+                        thread_name_prefix="dashboard-cleanup",
+                    ) as pool:
+                        for ok in pool.map(_resolve_in_doubt_one, in_doubt):
+                            if not ok:
+                                cleanup_errors += 1
+
+                created_total, terminated_total = tracker.counts()
+                still_remaining = len(tracker.unterminated_ids())
+                still_in_doubt = len(tracker.in_doubt_ids())
+                window_s = (
+                    max(0.0, measure_end_s - measure_start_s) if measure_start_s > 0.0 else 0.0
+                )
+                harness_cpu_s = (
+                    max(0.0, cpu_end_s - cpu_start_s) if measure_start_s > 0.0 else 0.0
+                )
+                signal_name: str | None = None
+                if interrupted_signal is not None:
                     try:
-                        _terminate_with_retry(client, ApiError, jid, attempts=3)
-                        tracker.record_terminated_ok(jid)
-                        return True
-                    except Exception:
-                        return False
-
-                with ThreadPoolExecutor(max_workers=config.seed_concurrency) as pool:
-                    for ok in pool.map(_cleanup_one, remaining):
-                        if not ok:
-                            cleanup_errors += 1
-
-            created_total, terminated_total = tracker.counts()
-            still_remaining = len(tracker.unterminated_ids())
-            window_s = (
-                max(0.0, measure_end_s - measure_start_s) if measure_start_s > 0.0 else 0.0
-            )
-            harness_cpu_s = (
-                max(0.0, cpu_end_s - cpu_start_s) if measure_start_s > 0.0 else 0.0
-            )
-            complete = {
-                "type": "complete",
-                "measure_start_s": measure_start_s,
-                "measure_end_s": measure_end_s,
-                "window_s": window_s,
-                "harness_cpu_s": harness_cpu_s,
-                "seeded_count": seeded_count,
-                "seed_retries": seed_retries,
-                "seed_failures": seed_failures,
-                "history_created": history_created,
-                "history_terminated": history_terminated,
-                "first_list_exited_entries": first_list_exited,
-                "auth_errors": auth_errors,
-                "churn_intended_events": churn_intended_events,
-                "churn_intended_rate_per_s": churn_intended_rate,
-                "churn_attempted_events": churn_attempted,
-                "churn_succeeded_events": churn_succeeded,
-                "churn_failed_events": churn_failed,
-                "churn_achieved_rate_per_s": (churn_succeeded / window_s) if window_s > 0.0 else 0.0,
-                "cleanup_created_total": created_total,
-                "cleanup_terminated_total": terminated_total,
-                "cleanup_remaining": still_remaining,
-                "cleanup_all_terminated": still_remaining == 0,
-                "cleanup_errors": cleanup_errors,
-                "error": run_error,
-            }
-            writer.write(complete)
-            writer.close()
-            client.close()
-            for sig, prev in prev_signals.items():
-                signal.signal(sig, prev)
+                        signal_name = signal.Signals(interrupted_signal).name
+                    except ValueError:
+                        signal_name = f"SIG{interrupted_signal}"
+                complete = {
+                    "type": "complete",
+                    "measure_start_s": measure_start_s,
+                    "measure_end_s": measure_end_s,
+                    "window_s": window_s,
+                    "harness_cpu_s": harness_cpu_s,
+                    "dropped_polls": dropped_polls,
+                    "seeded_count": seeded_count,
+                    "seed_retries": seed_retries,
+                    "seed_failures": seed_failures,
+                    "history_created": history_created,
+                    "history_terminated": history_terminated,
+                    "first_list_exited_entries": first_list_exited,
+                    "auth_errors": auth_errors,
+                    "churn_intended_events": churn_intended_events,
+                    "churn_intended_rate_per_s": churn_intended_rate,
+                    "churn_attempted_events": churn_attempted,
+                    "churn_succeeded_events": churn_succeeded,
+                    "churn_failed_events": churn_failed,
+                    "churn_achieved_rate_per_s": (
+                        (churn_succeeded / window_s) if window_s > 0.0 else 0.0
+                    ),
+                    "cleanup_created_total": created_total,
+                    "cleanup_terminated_total": terminated_total,
+                    "cleanup_remaining": still_remaining,
+                    "cleanup_in_doubt": still_in_doubt,
+                    "cleanup_all_terminated": (still_remaining == 0 and still_in_doubt == 0),
+                    "cleanup_errors": cleanup_errors,
+                    "interrupted": interrupted_signal is not None,
+                    "signal": signal_name,
+                    "error": run_error,
+                }
+                try:
+                    writer.write(complete)
+                finally:
+                    try:
+                        writer.close()
+                    finally:
+                        try:
+                            client.close()
+                        finally:
+                            stop_event.close()
+            finally:
+                for sig, prev in prev_signals.items():
+                    signal.signal(sig, prev)
 
     return complete
 
@@ -944,8 +1158,17 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--burst-factor must be >= 1.0")
     try:
         complete = run_load(LoadConfig(**vars(args)), install_signal_handlers=True)
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(f"dashboard_load error: {exc}", file=sys.stderr)
+        return 1
+    if complete.get("interrupted"):
+        sig_name = complete.get("signal")
+        if sig_name == "SIGINT":
+            return 130
+        if sig_name == "SIGTERM":
+            return 143
         return 1
     if (
         not complete.get("cleanup_all_terminated")

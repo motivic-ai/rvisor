@@ -62,6 +62,7 @@ class FileSummary:
     window_s: float | None = None
     seed_retries: int = 0
     seed_failures: int = 0
+    dropped_polls: int | None = None
 
 
 def summarize_file(path: str | Path) -> FileSummary:
@@ -189,6 +190,12 @@ def summarize_file(path: str | Path) -> FileSummary:
     raw_cpu = complete.get("harness_cpu_s")
     harness_cpu_s = float(raw_cpu) if isinstance(raw_cpu, (int, float)) else None
     window_s = float(comp_dur) if isinstance(comp_dur, (int, float)) else None
+    raw_dropped = complete.get("dropped_polls")
+    dropped_polls = (
+        int(raw_dropped)
+        if isinstance(raw_dropped, int) and not isinstance(raw_dropped, bool)
+        else None
+    )
 
     return FileSummary(
         path=str(path),
@@ -220,6 +227,7 @@ def summarize_file(path: str | Path) -> FileSummary:
         window_s=window_s,
         seed_retries=int(complete.get("seed_retries", 0)),
         seed_failures=int(complete.get("seed_failures", 0)),
+        dropped_polls=dropped_polls,
     )
 
 
@@ -293,6 +301,8 @@ def format_report(summary: FileSummary) -> str:
         f"p50={_fmt_ms(p50)} p99={_fmt_ms(p99)} max={_fmt_ms(mx)}; "
         f"list reads checked={summary.list_reads_checked}"
     )
+    dropped_str = "-" if summary.dropped_polls is None else str(summary.dropped_polls)
+    lines.append(f"dropped_polls: {dropped_str}")
 
     if summary.harness_cpu_s is not None and summary.window_s is not None:
         pct = (100.0 * summary.harness_cpu_s / summary.window_s) if summary.window_s > 0.0 else 0.0
@@ -326,10 +336,12 @@ def format_report(summary: FileSummary) -> str:
     comp = summary.complete
     if comp:
         status_s = "ok" if comp.get("cleanup_all_terminated") else "incomplete"
+        in_doubt = comp.get("cleanup_in_doubt")
+        in_doubt_part = f", in_doubt={in_doubt}" if in_doubt is not None else ""
         lines.append(
             f"cleanup: {status_s} "
             f"(terminated={comp.get('cleanup_terminated_total')}/{comp.get('cleanup_created_total')}, "
-            f"remaining={comp.get('cleanup_remaining')}, "
+            f"remaining={comp.get('cleanup_remaining')}{in_doubt_part}, "
             f"errors={comp.get('cleanup_errors')})"
         )
     else:
