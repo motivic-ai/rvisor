@@ -97,8 +97,8 @@ pub use tunnel::{
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
 };
 pub use upgrade::{
-    MIN_SWITCH_UPGRADE_VERSION, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch,
-    SwitchUpgradeError, UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary,
-    decode_egress_policy, encode_egress_policy,
+    SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch, SwitchUpgradeError,
+    UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
+    encode_egress_policy,
 };
 pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

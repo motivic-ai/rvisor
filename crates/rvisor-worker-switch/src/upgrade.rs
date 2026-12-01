@@ -39,15 +39,7 @@ use crate::tunnel::TunnelTransport;
 /// Wire magic bytes for switch live-upgrade control messages (`"RVSU"`).
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
-/// Minimum accepted wire protocol version for switch live-upgrade control messages.
-pub const MIN_SWITCH_UPGRADE_VERSION: u16 = 1;
-
-/// Wire protocol version that introduced per-CIDR-rule destination port ranges
-/// (`port_lo: u16, port_hi: u16` LE after `action`).
-const SWITCH_UPGRADE_PORTS_VERSION: u16 = 2;
-
-/// Latest wire protocol version for switch live-upgrade control messages
-/// (v2 adds `port_lo: u16, port_hi: u16` LE after `action` on each CIDR rule).
+/// Wire protocol version for switch live-upgrade control messages.
 pub const SWITCH_UPGRADE_VERSION: u16 = 2;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
@@ -203,7 +195,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v1/v2)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v2)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -368,11 +360,7 @@ fn decode_cidr_proto(b: u8) -> Result<CidrProto, SwitchUpgradeError> {
     }
 }
 
-fn write_egress_policy(
-    out: &mut Vec<u8>,
-    policy: &EgressPolicy,
-    include_ports: bool,
-) -> Result<(), SwitchUpgradeError> {
+fn write_egress_policy(out: &mut Vec<u8>, policy: &EgressPolicy) -> Result<(), SwitchUpgradeError> {
     if policy.cidr_rules.len() > MAX_POLICY_RULES || policy.domain_rules.len() > MAX_POLICY_RULES {
         return Err(SwitchUpgradeError::InvalidWire(
             "egress policy rule count exceeds upgrade bound",
@@ -418,13 +406,11 @@ fn write_egress_policy(
         }
         out.push(encode_cidr_proto(rule.proto));
         out.push(encode_rule_action(rule.action));
-        if include_ports {
-            if rule.ports.lo > rule.ports.hi {
-                return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
-            }
-            out.extend_from_slice(&rule.ports.lo.to_le_bytes());
-            out.extend_from_slice(&rule.ports.hi.to_le_bytes());
+        if rule.ports.lo > rule.ports.hi {
+            return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
         }
+        out.extend_from_slice(&rule.ports.lo.to_le_bytes());
+        out.extend_from_slice(&rule.ports.hi.to_le_bytes());
     }
 
     out.extend_from_slice(&(policy.domain_rules.len() as u32).to_le_bytes());
@@ -452,10 +438,7 @@ fn write_egress_policy(
     Ok(())
 }
 
-fn read_egress_policy(
-    r: &mut WireReader<'_>,
-    include_ports: bool,
-) -> Result<EgressPolicy, SwitchUpgradeError> {
+fn read_egress_policy(r: &mut WireReader<'_>) -> Result<EgressPolicy, SwitchUpgradeError> {
     let default_action = decode_rule_action(r.read_u8()?)?;
     let flags = r.read_u8()?;
     if (flags & !0b11) != 0 {
@@ -497,21 +480,16 @@ fn read_egress_policy(
         };
         let proto = decode_cidr_proto(r.read_u8()?)?;
         let action = decode_rule_action(r.read_u8()?)?;
-        let ports = if include_ports {
-            let lo = r.read_u16()?;
-            let hi = r.read_u16()?;
-            if lo > hi {
-                return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
-            }
-            PortRange { lo, hi }
-        } else {
-            PortRange::ALL
-        };
+        let lo = r.read_u16()?;
+        let hi = r.read_u16()?;
+        if lo > hi {
+            return Err(SwitchUpgradeError::InvalidWire("CIDR port range lo > hi"));
+        }
         cidr_rules.push(CidrRule {
             cidr,
             proto,
             action,
-            ports,
+            ports: PortRange { lo, hi },
         });
     }
 
@@ -568,17 +546,17 @@ fn read_egress_policy(
     })
 }
 
-/// Losslessly encode an [`EgressPolicy`] into the switch-upgrade v2 wire format.
+/// Losslessly encode an [`EgressPolicy`] into the switch-upgrade wire format.
 pub fn encode_egress_policy(policy: &EgressPolicy) -> Result<Vec<u8>, SwitchUpgradeError> {
     let mut out = Vec::new();
-    write_egress_policy(&mut out, policy, true)?;
+    write_egress_policy(&mut out, policy)?;
     Ok(out)
 }
 
-/// Decode an [`EgressPolicy`] from the switch-upgrade v2 wire format.
+/// Decode an [`EgressPolicy`] from the switch-upgrade wire format.
 pub fn decode_egress_policy(buf: &[u8]) -> Result<EgressPolicy, SwitchUpgradeError> {
     let mut r = WireReader::new(buf);
-    let policy = read_egress_policy(&mut r, true)?;
+    let policy = read_egress_policy(&mut r)?;
     r.finish()?;
     Ok(policy)
 }
@@ -638,12 +616,7 @@ fn read_location_entries(
     Ok(out)
 }
 
-fn seal_envelope(
-    version: u16,
-    msg_type: u8,
-    body: &[u8],
-    key: &[u8; 32],
-) -> Result<Vec<u8>, SwitchUpgradeError> {
+fn seal_envelope(msg_type: u8, body: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, SwitchUpgradeError> {
     let total = ENVELOPE_HEADER_LEN + body.len() + HMAC_TAG_LEN;
     if total > MAX_UPGRADE_PAYLOAD_BYTES {
         return Err(SwitchUpgradeError::InvalidWire(
@@ -652,7 +625,7 @@ fn seal_envelope(
     }
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
-    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&SWITCH_UPGRADE_VERSION.to_le_bytes());
     out.push(msg_type);
     out.push(0u8); // reserved
     out.extend_from_slice(body);
@@ -667,7 +640,7 @@ fn open_envelope<'a>(
     wire: &'a [u8],
     expected_msg_type: u8,
     key: &[u8; 32],
-) -> Result<(u16, &'a [u8]), SwitchUpgradeError> {
+) -> Result<&'a [u8], SwitchUpgradeError> {
     if wire.len() < ENVELOPE_HEADER_LEN + HMAC_TAG_LEN {
         return Err(SwitchUpgradeError::InvalidWire(
             "switch upgrade envelope too short",
@@ -679,7 +652,7 @@ fn open_envelope<'a>(
         ));
     }
     let version = u16::from_le_bytes([wire[4], wire[5]]);
-    if !(MIN_SWITCH_UPGRADE_VERSION..=SWITCH_UPGRADE_VERSION).contains(&version) {
+    if version != SWITCH_UPGRADE_VERSION {
         return Err(SwitchUpgradeError::UnsupportedVersion(version));
     }
     if wire[6] != expected_msg_type {
@@ -698,7 +671,7 @@ fn open_envelope<'a>(
     let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
     hmac::verify(&hmac_key, signed, tag).map_err(|_| SwitchUpgradeError::AuthFailed)?;
 
-    Ok((version, &signed[ENVELOPE_HEADER_LEN..]))
+    Ok(&signed[ENVELOPE_HEADER_LEN..])
 }
 
 // ============================================================================
@@ -763,19 +736,6 @@ impl Switch {
             ));
         }
 
-        // Emit v1 whenever no rule uses a non-ALL port range so old-binary handovers keep working.
-        let has_ports = snap.sandboxes.iter().any(|sb| {
-            sb.egress_policy
-                .cidr_rules
-                .iter()
-                .any(|r| !r.ports.is_all())
-        });
-        let version = if has_ports {
-            SWITCH_UPGRADE_PORTS_VERSION
-        } else {
-            MIN_SWITCH_UPGRADE_VERSION
-        };
-
         let mut body = Vec::new();
         body.extend_from_slice(&(snap.sandboxes.len() as u32).to_le_bytes());
 
@@ -812,7 +772,7 @@ impl Switch {
                 write_ip_addr(&mut body, dip.ip);
             }
 
-            write_egress_policy(&mut body, &sb.egress_policy, has_ports)?;
+            write_egress_policy(&mut body, &sb.egress_policy)?;
 
             body.extend_from_slice(&sb.rate_limits.bytes_per_sec.to_le_bytes());
             body.extend_from_slice(&sb.rate_limits.burst_bytes.to_le_bytes());
@@ -830,7 +790,7 @@ impl Switch {
 
         write_location_entries(&mut body, &snap.location_entries)?;
 
-        let envelope = seal_envelope(version, MSG_PHASE1_PREPARE, &body, self.policy_token_key())?;
+        let envelope = seal_envelope(MSG_PHASE1_PREPARE, &body, self.policy_token_key())?;
         send_all_fds(sock, &envelope, &[])?;
 
         for sb in &snap.sandboxes {
@@ -890,12 +850,7 @@ impl Switch {
 
         write_location_entries(&mut body, &snap.location_entries)?;
 
-        let envelope = seal_envelope(
-            MIN_SWITCH_UPGRADE_VERSION,
-            MSG_PHASE2_COMMIT,
-            &body,
-            self.policy_token_key(),
-        )?;
+        let envelope = seal_envelope(MSG_PHASE2_COMMIT, &body, self.policy_token_key())?;
         send_all_fds(sock, &envelope, &[])?;
 
         Ok(UpgradeCommitSummary {
@@ -983,8 +938,8 @@ impl StandbySwitch {
             ));
         }
 
-        let (version, body) = open_envelope(&wire, MSG_PHASE1_PREPARE, &config.policy_token_key)?;
-        let decoded = decode_prepare_body(body, version, &config.policy_token_key)?;
+        let body = open_envelope(&wire, MSG_PHASE1_PREPARE, &config.policy_token_key)?;
+        let decoded = decode_prepare_body(body, &config.policy_token_key)?;
 
         let mut sandboxes = Vec::with_capacity(decoded.sandboxes.len());
         for meta in decoded.sandboxes {
@@ -1058,8 +1013,7 @@ impl StandbySwitch {
             ));
         }
 
-        let (_version, body) =
-            open_envelope(&wire, MSG_PHASE2_COMMIT, &self.config.policy_token_key)?;
+        let body = open_envelope(&wire, MSG_PHASE2_COMMIT, &self.config.policy_token_key)?;
         let commit = decode_commit_body(body)?;
 
         let mut prepared_by_id: HashMap<JobId, PreparedSandbox> = self
@@ -1135,10 +1089,8 @@ impl StandbySwitch {
 
 fn decode_prepare_body(
     body: &[u8],
-    version: u16,
     policy_token_key: &[u8; 32],
 ) -> Result<DecodedPrepare, SwitchUpgradeError> {
-    let include_ports = version >= SWITCH_UPGRADE_PORTS_VERSION;
     let mut r = WireReader::new(body);
     let count = r.read_u32()? as usize;
     if count > MAX_UPGRADE_SANDBOXES {
@@ -1188,7 +1140,7 @@ fn decode_prepare_body(
             dedicated_ingress_ips.push(DedicatedIngressIp { region_id, ip });
         }
 
-        let egress_policy = read_egress_policy(&mut r, include_ports)?;
+        let egress_policy = read_egress_policy(&mut r)?;
 
         let rate_limits = RateLimits {
             bytes_per_sec: r.read_u64()?,

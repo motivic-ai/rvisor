@@ -525,15 +525,8 @@ impl EgressPolicy {
     /// Compute a canonical SHA-256 digest of this policy (used to bind sealed
     /// policy state tokens so a warden cannot replay tokens from a wider policy).
     pub fn digest(&self) -> [u8; SHA256_LEN] {
-        // Keep the v1 domain tag and byte stream when every CIDR rule covers all ports, so
-        // digests of pre-port policies remain unchanged across live upgrades.
-        let has_ports = self.cidr_rules.iter().any(|r| !r.ports.is_all());
         let mut h = Sha256::new();
-        h.update(if has_ports {
-            b"rvisor-egress-policy-v2"
-        } else {
-            b"rvisor-egress-policy-v1"
-        });
+        h.update(b"rvisor-egress-policy-v2");
         h.update(&[
             match self.default_action {
                 RuleAction::Allow => 1,
@@ -564,10 +557,8 @@ impl EgressPolicy {
                     h.update(&addr.octets());
                 }
             }
-            if has_ports {
-                h.update(&rule.ports.lo.to_le_bytes());
-                h.update(&rule.ports.hi.to_le_bytes());
-            }
+            h.update(&rule.ports.lo.to_le_bytes());
+            h.update(&rule.ports.hi.to_le_bytes());
         }
         h.update(&(self.domain_rules.len() as u32).to_le_bytes());
         for rule in &self.domain_rules {
@@ -1876,6 +1867,25 @@ mod tests {
             unseal_sandbox_state(&token, JobId::new(1, 100), 42, &policy.digest(), &secret),
             Err(StateTokenError::IdentityMismatch)
         );
+
+        // Token sealed under one CIDR port range is refused under another
+        let cidr = IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24);
+        let mut p_443 = EgressPolicy::deny_all();
+        p_443
+            .cidr_rules
+            .push(CidrRule::allow(cidr).with_ports(PortRange { lo: 443, hi: 443 }));
+        let p_all = EgressPolicy::allow_cidrs([cidr]);
+        let mut port_state = state.clone();
+        port_state.policy_digest = p_443.digest();
+        let port_token = seal_sandbox_state(&port_state, &secret);
+        assert_eq!(
+            unseal_sandbox_state(&port_token, port_state.job_id, 42, &p_443.digest(), &secret),
+            Ok(port_state)
+        );
+        assert_eq!(
+            unseal_sandbox_state(&port_token, state.job_id, 42, &p_all.digest(), &secret),
+            Err(StateTokenError::PolicyMismatch)
+        );
     }
 
     fn build_ipv4_icmp_echo(src: Ipv4Addr, dst: Ipv4Addr, echo_id: u16) -> Vec<u8> {
@@ -2120,28 +2130,53 @@ mod tests {
     }
 
     #[test]
-    fn digest_changes_with_ports_and_preserves_v1_for_all_ports() {
-        let cidr = IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24);
-        let all_ports = EgressPolicy::allow_cidrs([cidr]);
+    fn digest_distinguishes_cidr_rule_fields() {
+        let cidr_a = IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 24);
+        let cidr_b = IpCidr::v4(Ipv4Addr::new(203, 0, 113, 0), 25);
+        let base_rule = CidrRule::allow(cidr_a)
+            .with_proto(CidrProto::Tcp)
+            .with_ports(PortRange { lo: 443, hi: 443 });
 
-        // Recompute the exact pre-port v1 digest to assert backward compatibility.
-        let mut h = Sha256::new();
-        h.update(b"rvisor-egress-policy-v1");
-        h.update(&[0, 1, 1]);
-        h.update(&1u32.to_le_bytes());
-        h.update(&[1, 0, 4, 24]);
-        h.update(&Ipv4Addr::new(203, 0, 113, 0).octets());
-        h.update(&0u32.to_le_bytes());
-        assert_eq!(all_ports.digest(), h.finalize());
+        let with_rule = |rule: CidrRule| {
+            let mut p = EgressPolicy::deny_all();
+            p.cidr_rules.push(rule);
+            p
+        };
 
-        let mut p443 = EgressPolicy::deny_all();
-        p443.cidr_rules
-            .push(CidrRule::allow(cidr).with_ports(PortRange { lo: 443, hi: 443 }));
-        let mut p80 = EgressPolicy::deny_all();
-        p80.cidr_rules
-            .push(CidrRule::allow(cidr).with_ports(PortRange { lo: 80, hi: 80 }));
+        let base = with_rule(base_rule);
+        assert_eq!(base.digest(), with_rule(base_rule).digest());
 
-        assert_ne!(all_ports.digest(), p443.digest());
-        assert_ne!(p443.digest(), p80.digest());
+        let all_ports = with_rule(base_rule.with_ports(PortRange::ALL));
+        assert_eq!(
+            all_ports.digest(),
+            with_rule(base_rule.with_ports(PortRange::ALL)).digest()
+        );
+
+        // Differing only in port range
+        let diff_port = with_rule(base_rule.with_ports(PortRange { lo: 80, hi: 80 }));
+        let diff_port_hi = with_rule(base_rule.with_ports(PortRange { lo: 443, hi: 444 }));
+        assert_ne!(base.digest(), all_ports.digest());
+        assert_ne!(base.digest(), diff_port.digest());
+        assert_ne!(base.digest(), diff_port_hi.digest());
+
+        // Differing only in protocol
+        let diff_proto = with_rule(base_rule.with_proto(CidrProto::Udp));
+        assert_ne!(base.digest(), diff_proto.digest());
+
+        // Differing only in action
+        let diff_action = with_rule(
+            CidrRule::deny(cidr_a)
+                .with_proto(CidrProto::Tcp)
+                .with_ports(PortRange { lo: 443, hi: 443 }),
+        );
+        assert_ne!(base.digest(), diff_action.digest());
+
+        // Differing only in CIDR
+        let diff_cidr = with_rule(
+            CidrRule::allow(cidr_b)
+                .with_proto(CidrProto::Tcp)
+                .with_ports(PortRange { lo: 443, hi: 443 }),
+        );
+        assert_ne!(base.digest(), diff_cidr.digest());
     }
 }
