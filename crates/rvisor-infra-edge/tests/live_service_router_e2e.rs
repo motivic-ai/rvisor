@@ -14,8 +14,10 @@
 //!    wake any replica.
 //! 3. **Scale-from-zero + generated URL over remote-signed TLS 1.3:** A TLS 1.3 request with a
 //!    valid `rvst_...` token while 0 replicas are running is held in `ScaleFromZeroCoordinator`,
-//!    calls `POST /v1/internal/ingress/wakeup`, reconciles the newly registered replica into
-//!    `ServicePool`, forwards the request, and returns `200 OK` with the replica's response body.
+//!    posts non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`), watches
+//!    `GET /v1/internal/ingress/version` until the newly registered replica raises the directory
+//!    version, reconciles it into `ServicePool`, forwards the request, and returns `200 OK` with
+//!    the replica's response body.
 //! 4. **Verified custom domain over remote-signed TLS 1.3 (multi-cert SNI):** A TLS 1.3 request
 //!    with SNI equal to the DNS-TXT-verified custom domain receives the custom domain's leaf cert
 //!    signed remotely via `rvisor-infra-api` using the scoped `rvrt_...` token and returns `200 OK`.

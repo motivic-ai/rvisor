@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::api_client::{
-    ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiIngressTarget,
-    ApiReplicaState, ApiReplicaWakeup, AsyncRemoteSignerConfig, AsyncRemoteSignerPool,
-    HttpRemoteSignBackend, ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
+    ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiReplicaWakeup,
+    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, DirectoryVersionWatcher, HttpRemoteSignBackend,
+    ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
 };
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
@@ -43,7 +43,7 @@ use crate::port_blocks::{
 };
 use crate::proxy_tier::{
     BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
-    ScaleFromZeroCoordinator, ServicePool, WakeDemand, WakeupError,
+    ScaleFromZeroCoordinator, ServicePool,
 };
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
@@ -518,52 +518,6 @@ fn parse_tls_cert_arg(flag: &str, raw: &str) -> Result<ParsedTlsCert, String> {
     })
 }
 
-/// Bridges [`ApiReplicaWakeup`] into the live [`ServicePool`] owned by `ServiceRouter` so that
-/// when `POST /v1/internal/ingress/wakeup` returns a ready replica, the router's pool immediately
-/// receives it and held requests resume without waiting for an external sync loop.
-struct PoolReconcilingWakeup {
-    inner: ApiReplicaWakeup,
-    directory: Arc<ApiIngressDirectory>,
-    pool: Arc<ServicePool>,
-}
-
-impl ReplicaWakeup for PoolReconcilingWakeup {
-    fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
-        let resp = self
-            .inner
-            .wakeup_service(service_id, demand)
-            .map_err(|e| WakeupError(e.to_string()))?;
-
-        self.directory
-            .observe_directory_version(resp.directory_version);
-        let invalidated_hosts = self.directory.invalidate_service(service_id);
-        for host in &invalidated_hosts {
-            if let Ok(resolved) = self.directory.resolve_hostname(host)
-                && resolved.service_id == service_id
-            {
-                self.pool
-                    .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
-            }
-            if let Some(lookup) = self.directory.cached_lookup(host)
-                && let ApiIngressTarget::ReplicaPool(target) = lookup.target
-            {
-                for rep in target.replicas {
-                    if rep.state == ApiReplicaState::Healthy {
-                        self.pool
-                            .upsert_replica_state(rep.job_id, rep.endpoint, true, None);
-                    }
-                }
-            }
-        }
-        // Always ensure the replica explicitly returned by `/v1/internal/ingress/wakeup` is
-        // active on the router's pool even if no hostname was previously cached in `directory`.
-        self.pool
-            .upsert_replica_state(resp.job_id, resp.endpoint, true, None);
-
-        Ok(())
-    }
-}
-
 fn configure_api_client_token(
     mut client: ApiClientConfig,
     token: &str,
@@ -700,6 +654,9 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     if scale_from_zero && api_addr.is_none() {
         return Err("--scale-from-zero requires --api ADDR".to_owned());
     }
+    if scale_from_zero && !api_host_check {
+        return Err("--scale-from-zero requires --api-host-check".to_owned());
+    }
     if tls_remote_signer && api_addr.is_none() {
         return Err("--tls-remote-signer requires --api ADDR".to_owned());
     }
@@ -765,10 +722,10 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         pool.add_replica(JobId::new(1, (idx as u64) + 1), *addr);
     }
 
-    let api_directory = if api_host_check || scale_from_zero {
+    let api_directory = if api_host_check {
         let client = api_client_cfg
             .clone()
-            .expect("validated --api required for --api-host-check / --scale-from-zero");
+            .expect("validated --api required for --api-host-check");
         let mut dir_cfg = ApiIngressDirectoryConfig::new(client);
         if let Some(ttl_ms) = host_cache_ttl_ms {
             let ttl = Duration::from_millis(ttl_ms);
@@ -779,19 +736,15 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let service_hosts = if api_host_check {
-        api_directory
-            .as_ref()
-            .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>)
-    } else {
-        None
-    };
+    let service_hosts = api_directory
+        .as_ref()
+        .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>);
 
     let scale_from_zero_cfg = if scale_from_zero {
         let dir = Arc::clone(
             api_directory
                 .as_ref()
-                .expect("api_directory created for --scale-from-zero"),
+                .expect("api_directory created for --api-host-check"),
         );
         let addr = api_addr.expect("validated --api required for --scale-from-zero");
         let wakeup_client = if let Some(wakeup_tok) = parse_str_flag(args, "--wakeup-token") {
@@ -802,12 +755,15 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let inner_wakeup = ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir));
-        let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(PoolReconcilingWakeup {
-            inner: inner_wakeup,
-            directory: dir,
-            pool: Arc::clone(&pool),
-        });
+        let watcher = Arc::new(DirectoryVersionWatcher::new(
+            wakeup_client.clone(),
+            Arc::clone(&dir),
+        ));
+        let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(ApiReplicaWakeup::with_watcher(
+            wakeup_client,
+            Arc::clone(&dir),
+            Arc::clone(&watcher),
+        ));
         let coord = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout,
@@ -815,6 +771,25 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
             },
             Arc::clone(&wakeup),
         ));
+        let dir_cb = Arc::clone(&dir);
+        let pool_cb = Arc::clone(&pool);
+        let coord_weak = Arc::downgrade(&coord);
+        watcher.set_on_refresh(Arc::new(move |svc_id| {
+            if svc_id != pool_cb.service_id() {
+                return;
+            }
+            if let Some(resolved_pool) = dir_cb.get_service_pool(svc_id) {
+                pool_cb.set_hold_settings(resolved_pool.hold_timeout(), resolved_pool.max_held());
+                for (job_id, endpoint) in resolved_pool.eligible_replicas() {
+                    pool_cb.upsert_replica_state(job_id, endpoint, true, None);
+                }
+            }
+            if pool_cb.eligible_replica_count() > 0
+                && let Some(coord) = coord_weak.upgrade()
+            {
+                coord.notify_replica_ready(svc_id);
+            }
+        }));
         Some((coord, wakeup))
     } else {
         None
@@ -1085,7 +1060,7 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--api-host-check] [--host-cache-ttl-ms MS] [--auth-poll-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
