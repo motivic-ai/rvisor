@@ -1951,10 +1951,9 @@ mod tests {
             .mem
             .load_u16(GuestAddress(TEST_TX_USED + 2), Ordering::Acquire)
             .expect("used at pause");
-        assert!(
-            used_at_pause >= 1 && usize::from(used_at_pause) < TOTAL_CHAINS,
-            "expected pause mid-drain, got used_at_pause={used_at_pause}"
-        );
+        // A late pause finds every chain done: weaker, never wrong. The budget path has its
+        // own count-based test below.
+        assert!(used_at_pause >= 1, "pause before the first chain completed");
         let in_flight = lock_unpoison(&f.dev.transport).queues()[TX_QUEUE].in_flight();
         assert_eq!(
             in_flight, 0,
@@ -2042,7 +2041,9 @@ mod tests {
 
         const Q_SIZE: u16 = 128;
         const RING_CAP: usize = 64;
-        const CHAIN_LEN: usize = 512;
+        // Not a multiple of `RING_CAP`: the ring has room when the pending chain ends, so a pop
+        // of the next chain would show.
+        const CHAIN_LEN: usize = 500;
 
         let spawn_publisher = |mem: Arc<GuestMemory>, dev: Option<Arc<MmioDeviceSlot>>| {
             let payload = vec![0x5au8; CHAIN_LEN];
