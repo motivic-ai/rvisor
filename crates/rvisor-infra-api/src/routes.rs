@@ -113,6 +113,8 @@ pub(crate) struct ApiState {
     pub(crate) attaches: console::AttachSlots,
     /// Key shared with workers that signs console requests (`rvisor_protocol::peer_auth`).
     pub(crate) peer_key: Option<ring::hmac::Key>,
+    /// HMAC-SHA256 key deriving sandbox tunnel tokens (`--tunnel-token-key-file` or random).
+    pub(crate) tunnel_token_key: ring::hmac::Key,
     /// Optional Ed25519 attach ticket issuer for `POST /v1/sandboxes/<id>/attach-ticket`.
     pub(crate) attach_ticket_issuer: Option<std::sync::Arc<AttachTicketIssuer>>,
     /// TTL (in ms) for issued attach tickets.

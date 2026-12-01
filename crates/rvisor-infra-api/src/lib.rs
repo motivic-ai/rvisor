@@ -107,7 +107,7 @@ pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
     TenancyError, TenantQuotaSnapshot, TenantRecord, TenantRegistry, TierQuota, TierQuotaUsage,
 };
-pub use tunnels::TUNNEL_WATCH_INTERVAL;
+pub use tunnels::{MIN_TUNNEL_TOKEN_KEY_LEN, TUNNEL_TOKEN_DOMAIN, TUNNEL_WATCH_INTERVAL};
 pub use workflows::{
     CreateWorkflowInput, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
     MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_HISTORICAL_RUNS_PER_WORKFLOW,
@@ -223,6 +223,9 @@ pub struct ApiConfig {
     pub attach_ticket_edge_addr: Option<String>,
     /// Interval between background tunnel reconciliation rounds (default [`TUNNEL_WATCH_INTERVAL`]).
     pub tunnel_watch_interval: Duration,
+    /// Optional HMAC-SHA256 key bytes deriving sandbox tunnel tokens (`--tunnel-token-key-file`);
+    /// must be at least [`MIN_TUNNEL_TOKEN_KEY_LEN`] bytes when set. Drawn randomly at start if `None`.
+    pub tunnel_token_key: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -278,6 +281,10 @@ impl fmt::Debug for ApiConfig {
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
             .field("tunnel_watch_interval", &self.tunnel_watch_interval)
+            .field(
+                "tunnel_token_key",
+                &self.tunnel_token_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -318,12 +325,19 @@ impl ApiConfig {
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
             tunnel_watch_interval: TUNNEL_WATCH_INTERVAL,
+            tunnel_token_key: None,
         }
     }
 
     /// Override the background tunnel reconciliation interval (primarily for tests).
     pub fn with_tunnel_watch_interval(mut self, interval: Duration) -> Self {
         self.tunnel_watch_interval = interval;
+        self
+    }
+
+    /// Configure the HMAC-SHA256 key used to derive sandbox tunnel tokens.
+    pub fn with_tunnel_token_key(mut self, key: Option<Vec<u8>>) -> Self {
+        self.tunnel_token_key = key;
         self
     }
 
@@ -599,6 +613,29 @@ impl ApiServer {
             }
         };
 
+        let tunnel_token_key = match config.tunnel_token_key {
+            Some(ref bytes) => {
+                if bytes.len() < MIN_TUNNEL_TOKEN_KEY_LEN {
+                    backend.shutdown();
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "tunnel_token_key must be at least {MIN_TUNNEL_TOKEN_KEY_LEN} bytes"
+                        ),
+                    ));
+                }
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes)
+            }
+            None => {
+                let mut key = [0u8; MIN_TUNNEL_TOKEN_KEY_LEN];
+                if let Err(msg) = tenancy::fill_random_bytes(&mut key) {
+                    backend.shutdown();
+                    return Err(io::Error::other(msg));
+                }
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key)
+            }
+        };
+
         let state = Arc::new(ApiState {
             backend,
             admin_key,
@@ -632,6 +669,7 @@ impl ApiServer {
                 .peer_key
                 .as_deref()
                 .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k)),
+            tunnel_token_key,
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,

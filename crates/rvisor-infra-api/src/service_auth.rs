@@ -266,10 +266,7 @@ impl ServiceTokenStore {
         let mut rand = [0u8; 12 + 32 + 16];
         fill_random_bytes(&mut rand).map_err(ServiceAuthError::RngFailed)?;
         let token_id = encode_hex(&rand[..12]);
-        let token = format!(
-            "{SERVICE_TOKEN_PREFIX}{token_id}.{}",
-            encode_hex(&rand[12..44])
-        );
+        let token = format_service_token(&token_id, &encode_hex(&rand[12..44]));
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&rand[44..]);
         let metadata = ServiceTokenMetadata {
@@ -329,14 +326,16 @@ impl ServiceTokenStore {
         owned
     }
 
-    /// Atomically revoke every token scoped to `service_id` for `tenant_id` and issue a
-    /// fresh one, leaving one live token for that service.
-    pub fn replace_service_token(
+    /// Atomically replace every token scoped to `service_id` for `tenant_id` with one
+    /// caller-derived token (storing only a fresh random salt and its salted SHA-256).
+    pub(crate) fn set_derived_service_token(
         &self,
         tenant_id: TenantId,
         service_id: &str,
+        token_id: &str,
+        token: &str,
         label: &str,
-    ) -> Result<IssuedServiceToken, ServiceAuthError> {
+    ) -> Result<(), ServiceAuthError> {
         let label = label.trim();
         if label.len() > MAX_SERVICE_TOKEN_LABEL_LEN || label.bytes().any(|b| b.is_ascii_control())
         {
@@ -344,26 +343,24 @@ impl ServiceTokenStore {
                 "label must be at most {MAX_SERVICE_TOKEN_LABEL_LEN} bytes without control characters"
             )));
         }
-        let mut rand = [0u8; 12 + 32 + 16];
-        fill_random_bytes(&mut rand).map_err(ServiceAuthError::RngFailed)?;
-        let token_id = encode_hex(&rand[..12]);
-        let token = format!(
-            "{SERVICE_TOKEN_PREFIX}{token_id}.{}",
-            encode_hex(&rand[12..44])
-        );
+        if parse_service_token_id(token) != Some(token_id) {
+            return Err(ServiceAuthError::InvalidInput(
+                "derived service token does not match its token_id".to_owned(),
+            ));
+        }
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&rand[44..]);
+        fill_random_bytes(&mut salt).map_err(ServiceAuthError::RngFailed)?;
         let metadata = ServiceTokenMetadata {
-            token_id: token_id.clone(),
+            token_id: token_id.to_owned(),
             tenant_id,
             scope: ServiceTokenScope::Service(service_id.to_owned()),
             label: label.to_owned(),
             created_at_unix_ms: now_unix_ms(),
         };
         let stored = StoredToken {
-            metadata: metadata.clone(),
+            metadata,
             salt,
-            hash: service_token_hash(&salt, &token),
+            hash: service_token_hash(&salt, token),
         };
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -378,7 +375,7 @@ impl ServiceTokenStore {
         if count.saturating_sub(doomed.len()) >= MAX_SERVICE_TOKENS_PER_TENANT {
             return Err(ServiceAuthError::TooManyTokens(tenant_id));
         }
-        if guard.tokens.contains_key(&token_id) {
+        if guard.tokens.contains_key(token_id) && !doomed.iter().any(|id| id == token_id) {
             return Err(ServiceAuthError::RngFailed(
                 "service token id collision".to_owned(),
             ));
@@ -386,8 +383,8 @@ impl ServiceTokenStore {
         for id in &doomed {
             guard.remove(id);
         }
-        guard.insert(token_id, stored);
-        Ok(IssuedServiceToken { metadata, token })
+        guard.insert(token_id.to_owned(), stored);
+        Ok(())
     }
 
     /// Drop every token scoped to a service that no longer exists.
@@ -424,6 +421,24 @@ impl ServiceTokenStore {
         .then(|| stored.metadata.clone())
     }
 
+    /// Check `token` strictly scoped to `Service(service_id)` (excluding workspace tokens).
+    pub(crate) fn verify_service_only(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+        token: &str,
+    ) -> Option<ServiceTokenMetadata> {
+        let token_id = parse_service_token_id(token)?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let stored = guard.tokens.get(token_id)?;
+        let computed = service_token_hash(&stored.salt, token);
+        let hash_ok = constant_time_eq(&computed, &stored.hash);
+        (hash_ok
+            && stored.metadata.tenant_id == tenant_id
+            && matches!(&stored.metadata.scope, ServiceTokenScope::Service(s) if s == service_id))
+        .then(|| stored.metadata.clone())
+    }
+
     pub fn hashes_for(&self, tenant_id: TenantId, service_id: &str) -> Vec<ServiceTokenHash> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = guard
@@ -438,6 +453,33 @@ impl ServiceTokenStore {
         out.sort_by(|a, b| a.token_id.cmp(&b.token_id));
         out
     }
+
+    /// Return hashes strictly scoped to `Service(service_id)` (excluding workspace tokens).
+    pub(crate) fn service_only_hashes_for(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+    ) -> Vec<ServiceTokenHash> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = guard
+            .of_tenant(tenant_id)
+            .filter(
+                |t| matches!(&t.metadata.scope, ServiceTokenScope::Service(s) if s == service_id),
+            )
+            .map(|t| ServiceTokenHash {
+                token_id: t.metadata.token_id.clone(),
+                salt: t.salt,
+                hash: t.hash,
+            })
+            .collect();
+        out.sort_by(|a, b| a.token_id.cmp(&b.token_id));
+        out
+    }
+}
+
+/// Format a service token in the wire shape `rvst_<token_id>.<secret_hex>`.
+pub(crate) fn format_service_token(token_id: &str, secret_hex: &str) -> String {
+    format!("{SERVICE_TOKEN_PREFIX}{token_id}.{secret_hex}")
 }
 
 fn scope_covers(scope: &ServiceTokenScope, service_id: &str) -> bool {
@@ -472,7 +514,8 @@ pub fn authorize_service_request(
     presented: Option<&str>,
 ) -> ServiceAuthDecision {
     let service_id = service_id.trim();
-    let Some((tenant_id, mode, _)) = directory.service_auth(service_id) else {
+    let Some((tenant_id, mode, _, is_job_owned)) = directory.service_auth_details(service_id)
+    else {
         return ServiceAuthDecision::Denied("service_not_found");
     };
     if !mode.requires_token() {
@@ -484,7 +527,12 @@ pub fn authorize_service_request(
     let Some(token) = presented else {
         return ServiceAuthDecision::Denied("missing_token");
     };
-    match tokens.verify(tenant_id, service_id, token) {
+    let verified = if is_job_owned {
+        tokens.verify_service_only(tenant_id, service_id, token)
+    } else {
+        tokens.verify(tenant_id, service_id, token)
+    };
+    match verified {
         Some(meta) => ServiceAuthDecision::Allowed {
             tenant_id,
             token_id: Some(meta.token_id),
@@ -499,13 +547,19 @@ pub fn service_auth_snapshot(
     service_id: &str,
 ) -> Option<ServiceAuthSnapshot> {
     let service_id = service_id.trim();
-    let (tenant_id, auth_mode, directory_version) = directory.service_auth(service_id)?;
+    let (tenant_id, auth_mode, directory_version, is_job_owned) =
+        directory.service_auth_details(service_id)?;
     let token_version = tokens.version(tenant_id);
+    let hashes = if is_job_owned {
+        tokens.service_only_hashes_for(tenant_id, service_id)
+    } else {
+        tokens.hashes_for(tenant_id, service_id)
+    };
     Some(ServiceAuthSnapshot {
         service_id: service_id.to_owned(),
         tenant_id,
         auth_mode,
-        tokens: tokens.hashes_for(tenant_id, service_id),
+        tokens: hashes,
         token_version,
         directory_version,
     })
