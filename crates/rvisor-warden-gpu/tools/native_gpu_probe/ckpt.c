@@ -240,9 +240,9 @@ static int hold_verify(struct hold *h) {
     return copy_ok && mismatches == 0;
 }
 
-static int hold_main(size_t mib) {
+static int hold_main(size_t mib, int managed) {
     struct hold h = {0};
-    if (!hold_alloc(&h, mib, 0)) return 1;
+    if (!hold_alloc(&h, mib, managed)) return 1;
     printf("READY pid=%d mib=%zu\n", getpid(), mib);
     fflush(stdout);
     char line[64];
@@ -1080,7 +1080,7 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     size_t mib = argc > 2 ? strtoul(argv[2], NULL, 10) : 256;
     if (!strcmp(mode, "symbols")) return symbols();
-    if (!strcmp(mode, "hold")) return hold_main(mib);
+    if (!strcmp(mode, "hold")) return hold_main(mib, argc > 3 && !strcmp(argv[3], "managed"));
     if (!strcmp(mode, "state")) {
         if (argc < 3) {
             fprintf(stderr, "usage: ckpt state <pid>\n");

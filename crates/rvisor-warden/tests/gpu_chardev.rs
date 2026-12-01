@@ -597,10 +597,10 @@ fn control_socket_boots_refuses_snapshot_and_terminates_a_gpu_sandbox() {
         .unwrap();
     match read_frame(&mut conn) {
         WardenControlMessage::Error { message, .. } => assert!(
-            message.contains("live GPU checkpoint driver unavailable on this host"),
+            message.contains("rvisor-gpu-checkpoint") && message.contains("missing"),
             "{message}"
         ),
-        other => panic!("live GPU snapshot without host driver must be refused, got {other:?}"),
+        other => panic!("live GPU snapshot without guest helper must be refused, got {other:?}"),
     }
 
     let kill = WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 });

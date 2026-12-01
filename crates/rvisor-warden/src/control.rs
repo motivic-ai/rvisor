@@ -25,7 +25,7 @@ use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
-use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
+use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -33,6 +33,7 @@ use rvisor_warden_snapshot::{
 use crate::cgroup::HostCgroupBridge;
 use crate::cli::ControlSocketArgs;
 use crate::error::{WardenError, warden_error_codes};
+use crate::exec::GuestExecutor;
 use crate::fs_mount::SandboxFsConfig;
 use crate::image::{ResolvedColdBoot, resolve_cold_boot_from_store};
 use crate::runtime::{
@@ -270,6 +271,7 @@ where
     }
 
     let cmd_server = Arc::clone(&server);
+    let terminate_tx = event_tx.clone();
     let cmd_tx = event_tx;
     match thread::Builder::new()
         .name("warden-cmd-watch".into())
@@ -314,9 +316,11 @@ where
         blob_dir: args.blob_dir.clone(),
         identity: start_req,
         snapshotter: sandbox.live_snapshotter(),
-        gpus: args.gpus.is_some(),
+        executor: sandbox.executor.clone(),
+        gpus: args.gpus.clone(),
         installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
+        terminate_tx,
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
     };
@@ -506,12 +510,17 @@ fn start_sandbox_from_manifest(
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let manifest = SnapshotManifest::load(store.as_ref(), &req.manifest)?;
     check_minimum_warden_build(u64::from(manifest.min_build), WARDEN_BINARY_VERSION)?;
-    let gpu_manifest_validated = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
+    let gpu_image = crate::gpu_snapshot::validate_gpu_manifest_for_restore(
         &manifest,
         args.gpus.as_ref(),
         store.as_ref(),
-    )?
-    .is_some();
+    )?;
+    let gpu_remapping = match (&gpu_image, args.gpus.as_ref()) {
+        (Some(image), Some(target_gpus)) => Some(
+            crate::gpu_snapshot::compute_gpu_restore_remapping(image, target_gpus)?,
+        ),
+        _ => None,
+    };
     let invalid = |msg: &str| WardenError::Snapshot(SnapshotError::InvalidManifest(msg.into()));
     let options = match req.mode {
         SpawnMode::Resume if manifest.job_id == req.job_id => {
@@ -523,11 +532,6 @@ fn start_sandbox_from_manifest(
         SpawnMode::Resume => return Err(invalid("resume must keep the manifest's job id")),
         SpawnMode::Clone => return Err(invalid("clone must name a new job id")),
     };
-    if gpu_manifest_validated {
-        return Err(WardenError::Gpu(
-            crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("restore"),
-        ));
-    }
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
@@ -535,6 +539,7 @@ fn start_sandbox_from_manifest(
         data_namespace: args.data_namespace.clone(),
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         export_root_at_exit: args.export_root.is_some(),
+        gpus: args.gpus.clone(),
         ..SandboxFsConfig::default()
     };
     let (sandbox, _info) = RunningSandbox::restore_on_backend_with_fs(
@@ -544,6 +549,15 @@ fn start_sandbox_from_manifest(
         options,
         fs,
     )?;
+    if let Some(ref remapping) = gpu_remapping
+        && let Err(msg) =
+            crate::gpu_snapshot::run_gpu_checkpoint_resume(&sandbox.executor, Some(remapping))
+    {
+        fence_gpu_proxy(&sandbox.installed_gpus_weak());
+        let _ = sandbox.send_sigkill();
+        drop(sandbox);
+        return Err(WardenError::Gpu(msg));
+    }
     Ok(sandbox)
 }
 
@@ -667,9 +681,11 @@ struct SnapshotRunner {
     blob_dir: PathBuf,
     identity: StartIdentity,
     snapshotter: LiveSnapshotter,
-    gpus: bool,
+    executor: GuestExecutor,
+    gpus: Option<SandboxGpus>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
+    terminate_tx: mpsc::Sender<MonitorEvent>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -681,7 +697,7 @@ impl SnapshotRunner {
         } else {
             let installed = self.installed_gpus.as_ref().and_then(Weak::upgrade);
             let check = crate::gpu_snapshot::validate_control_snapshot_request(
-                self.gpus,
+                self.gpus.is_some(),
                 installed.as_deref(),
                 request.parts,
             );
@@ -709,9 +725,12 @@ impl SnapshotRunner {
         let server = self.server.clone();
         let blob_dir = self.blob_dir.clone();
         let snapshotter = self.snapshotter.clone();
-        let has_gpus = self.gpus;
+        let executor = self.executor.clone();
+        let gpus = self.gpus.clone();
+        let installed_gpus = self.installed_gpus.clone();
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
+        let terminate_tx = self.terminate_tx.clone();
         let job_id = self.identity.job_id;
         let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
         let spawned = thread::Builder::new()
@@ -720,12 +739,15 @@ impl SnapshotRunner {
                 take_snapshot(
                     &blob_dir,
                     &snapshotter,
-                    has_gpus,
+                    &executor,
+                    gpus.as_ref(),
+                    &installed_gpus,
                     job_id,
                     request,
                     &ending,
+                    &terminate_tx,
                     &mut |result| {
-                        if !holds {
+                        if !holds || result.is_err() {
                             busy.store(false, Ordering::Release);
                         }
                         let _ = server.notify_snapshot_result(client_id, correlation_id, result);
@@ -757,26 +779,44 @@ impl SnapshotRunner {
 
 type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 
+fn fence_gpu_proxy(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
+    #[cfg(target_os = "linux")]
+    if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade)
+        && let Some(proxy) = gpus.nvidia_proxy()
+    {
+        proxy.trigger_lease_fence();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = installed_gpus;
+}
+
+fn fence_and_terminate_sandbox(
+    installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
+    terminate_tx: &mpsc::Sender<MonitorEvent>,
+) {
+    fence_gpu_proxy(installed_gpus);
+    let _ = terminate_tx.send(MonitorEvent::Command(ControlCommand::Terminate(
+        WardenTerminate { grace_ms: 0 },
+    )));
+}
+
 /// Take the snapshot `request` asks for and `reply` once. A `Stop`/`Move` snapshot
 /// replies with the world still stopped, then holds it until the sandbox is told to
 /// end (the worker's `Terminate`) or [`STOP_HOLD`] passes, and kills the guest before
 /// it can run past the captured point; its exit is then recorded as `Moved`.
+#[allow(clippy::too_many_arguments)]
 fn take_snapshot(
     blob_dir: &Path,
     snapshotter: &LiveSnapshotter,
-    has_gpus: bool,
+    executor: &GuestExecutor,
+    gpus: Option<&SandboxGpus>,
+    installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
     job_id: JobId,
     request: WardenSnapshot,
     ending: &SandboxEnding,
+    terminate_tx: &mpsc::Sender<MonitorEvent>,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
-    if has_gpus {
-        let msg = crate::gpu_snapshot::probe_live_gpu_checkpoint_driver_unavailable("checkpoint");
-        return reply(Err((
-            warden_error_codes::SNAPSHOT_FAILED,
-            truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
-        )));
-    }
     let store: Arc<dyn BlobStore> = match LocalDirStore::open(blob_dir) {
         Ok(store) => Arc::new(store),
         Err(err) => return reply(Err(wire_error(&WardenError::from(err)))),
@@ -784,31 +824,107 @@ fn take_snapshot(
     let mut options = CaptureOptions::durable_full(job_id, HOST_ARCH);
     options.min_build = SNAPSHOT_BUILD;
     options.parts = rvisor_warden_snapshot::SnapshotParts(u32::from(request.parts.0));
-    let result = if matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-        let mut replied = false;
-        let result = snapshotter.snapshot_and_end(&store, options, &mut |committed| {
-            let message = committed_message(committed);
-            let end = message.is_ok();
-            let moved = end && ending.claim_moved();
-            reply(message.map_err(|err| wire_error(&err)));
-            replied = true;
-            if moved {
-                ending.wait_requested(STOP_HOLD);
-            }
-            end
-        });
-        if replied {
-            return;
+
+    let gpu_quiesced = if let Some(gpus) = gpus {
+        let gpu_image = match crate::gpu_snapshot::build_helper_gpu_snapshot_image(gpus) {
+            Ok(img) => img,
+            Err(err) => return reply(Err(wire_error(&err))),
+        };
+        if let Err(msg) = crate::gpu_snapshot::run_gpu_checkpoint_quiesce(executor) {
+            return reply(Err((
+                warden_error_codes::SNAPSHOT_FAILED,
+                truncate_wire_error(&msg, MAX_WIRE_ERROR_BYTES),
+            )));
         }
-        result
+        match crate::gpu_snapshot::pack_gpu_snapshot_meta(&gpu_image, store.as_ref()) {
+            Ok(meta) => options.gpu_meta = Some(meta),
+            Err(err) => {
+                let err = WardenError::Snapshot(err);
+                let out = match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
+                    Ok(()) => wire_error(&err),
+                    Err(resume_err) => {
+                        fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                        (
+                            warden_error_codes::SNAPSHOT_FAILED,
+                            truncate_wire_error(
+                                &format!("{err}; rollback {resume_err}"),
+                                MAX_WIRE_ERROR_BYTES,
+                            ),
+                        )
+                    }
+                };
+                return reply(Err(out));
+            }
+        }
+        true
     } else {
-        snapshotter.snapshot_live(&store, options)
+        false
     };
-    reply(
-        result
-            .and_then(|committed| committed_message(&committed))
-            .map_err(|err| wire_error(&err)),
-    );
+
+    let result =
+        if matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move) {
+            let mut replied = false;
+            let mut msg_err: Option<WardenError> = None;
+            let result = snapshotter.snapshot_and_end(&store, options, &mut |committed| {
+                match committed_message(committed) {
+                    Ok(message) => {
+                        let moved = ending.claim_moved();
+                        reply(Ok(message));
+                        replied = true;
+                        if moved {
+                            ending.wait_requested(STOP_HOLD);
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        msg_err = Some(err);
+                        false
+                    }
+                }
+            });
+            if replied {
+                return;
+            }
+            match msg_err {
+                Some(err) => Err(err),
+                None => result.and_then(|committed| committed_message(&committed)),
+            }
+        } else {
+            snapshotter
+                .snapshot_live(&store, options)
+                .and_then(|committed| committed_message(&committed))
+        };
+
+    if gpu_quiesced {
+        match result {
+            Ok(message) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
+                Ok(()) => reply(Ok(message)),
+                Err(resume_err) => {
+                    fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                    reply(Err((
+                        warden_error_codes::SNAPSHOT_FAILED,
+                        truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
+                    )));
+                }
+            },
+            Err(snap_err) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
+                Ok(()) => reply(Err(wire_error(&snap_err))),
+                Err(resume_err) => {
+                    fence_and_terminate_sandbox(installed_gpus, terminate_tx);
+                    reply(Err((
+                        warden_error_codes::SNAPSHOT_FAILED,
+                        truncate_wire_error(
+                            &format!("{snap_err}; rollback {resume_err}"),
+                            MAX_WIRE_ERROR_BYTES,
+                        ),
+                    )));
+                }
+            },
+        }
+        return;
+    }
+
+    reply(result.map_err(|err| wire_error(&err)));
 }
 
 fn committed_message(

@@ -1578,14 +1578,32 @@ impl Drop for RunscRootGuard {
 }
 
 #[derive(Clone, Debug)]
-struct DiscoveredGpu {
-    minor: u32,
-    host_gpu_id: u32,
-    host_uuid: String,
-    pci: String,
-    pci_vendor_id: Option<u16>,
-    pci_device_id: Option<u16>,
-    model: String,
+pub(crate) struct DiscoveredGpu {
+    pub(crate) minor: u32,
+    pub(crate) host_gpu_id: u32,
+    pub(crate) host_uuid: String,
+    pub(crate) pci: String,
+    pub(crate) pci_vendor_id: Option<u16>,
+    pub(crate) pci_device_id: Option<u16>,
+    pub(crate) model: String,
+}
+
+impl DiscoveredGpu {
+    pub(crate) fn to_warden_gpu_spec(&self) -> String {
+        let mut spec = format!(
+            "minor={},id={:#x},uuid={},pci={}",
+            self.minor, self.host_gpu_id, self.host_uuid, self.pci
+        );
+        if let (Some(v), Some(d)) = (self.pci_vendor_id, self.pci_device_id)
+            && d != 0
+        {
+            spec.push_str(&format!(",pci-id={v:04x}:{d:04x}"));
+        }
+        if !self.model.is_empty() {
+            spec.push_str(&format!(",model={}", self.model.replace(',', " ")));
+        }
+        spec
+    }
 }
 
 fn read_kernel_release() -> String {
@@ -1604,7 +1622,7 @@ fn read_nvidia_driver_version() -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
+pub(crate) fn discover_host_gpu0() -> Result<DiscoveredGpu, String> {
     let gpus_dir = Path::new("/proc/driver/nvidia/gpus");
     let mut entries: Vec<PathBuf> = fs::read_dir(gpus_dir)
         .map_err(|e| format!("failed to read {}: {e}", gpus_dir.display()))?
@@ -1695,7 +1713,7 @@ fn read_hex_u16(path: &Path) -> Option<u16> {
     u16::from_str_radix(s, 16).ok()
 }
 
-fn resolve_sibling_bin(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_sibling_bin(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
@@ -1769,7 +1787,7 @@ fn find_cuda_stubs_dir(cuda_home: &Path) -> Option<PathBuf> {
     None
 }
 
-fn build_ckpt_probe(
+pub(crate) fn build_ckpt_probe(
     probe_src_dir: &Path,
     out: &Path,
     stop: &AtomicBool,
@@ -1801,6 +1819,25 @@ fn build_ckpt_probe(
     }
 }
 
+pub(crate) fn build_ckpt_ptx(
+    probe_src_dir: &Path,
+    out: &Path,
+    stop: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let src = probe_src_dir.join("ckpt_kernel.cu");
+    if !src.is_file() {
+        return Err(format!("ckpt kernel source not found at {}", src.display()));
+    }
+    let nvcc = find_nvcc().ok_or_else(|| "nvcc not found in CUDA_HOME or PATH".to_owned())?;
+    let mut cmd = Command::new(&nvcc);
+    cmd.arg("-ptx").arg("-o").arg(out).arg(&src);
+    match run_cmd_capture_both(cmd, Duration::from_secs(60), stop, false, || {}) {
+        Ok(_) if out.is_file() => Ok(out.to_path_buf()),
+        Ok(_) => Err(format!("nvcc did not produce {}", out.display())),
+        Err(e) => Err(format!("nvcc -ptx ckpt_kernel.cu failed: {e}")),
+    }
+}
+
 fn resolve_ckpt_helper_bin(config: &GpuBenchConfig) -> Result<PathBuf, String> {
     if let Some(p) = resolve_sibling_bin(None, "rvisor-gpu-checkpoint") {
         return Ok(p);
@@ -1816,7 +1853,7 @@ fn resolve_ckpt_helper_bin(config: &GpuBenchConfig) -> Result<PathBuf, String> {
     Err("rvisor-gpu-checkpoint binary not found beside rvisor-bench".to_owned())
 }
 
-fn resolve_probe_src_dir() -> PathBuf {
+pub(crate) fn resolve_probe_src_dir() -> PathBuf {
     const REL: &str = "crates/rvisor-warden-gpu/tools/native_gpu_probe";
     let direct = PathBuf::from(REL);
     if direct.is_dir() {
@@ -1827,10 +1864,10 @@ fn resolve_probe_src_dir() -> PathBuf {
         .join(REL)
 }
 
-struct AssembledGuestImage {
-    rootfs: PathBuf,
-    blob_dir: PathBuf,
-    image_id: String,
+pub(crate) struct AssembledGuestImage {
+    pub(crate) rootfs: PathBuf,
+    pub(crate) blob_dir: PathBuf,
+    pub(crate) image_id: String,
     file_count: usize,
     driver_entries: usize,
 }
@@ -1971,6 +2008,48 @@ fn assemble_guest_image(
     host_argvs: &BTreeMap<GpuWorkload, Result<Vec<String>, String>>,
     stop: &AtomicBool,
 ) -> Result<AssembledGuestImage, String> {
+    assemble_guest_image_with_extras(tmp_dir, driver, workloads, host_argvs, &[], stop)
+}
+
+pub(crate) fn assemble_ckpt_guest_image(
+    tmp_dir: &Path,
+    driver: &str,
+    ckpt_bin: &Path,
+    helper_bin: &Path,
+    ptx_file: Option<&Path>,
+    stop: &AtomicBool,
+) -> Result<AssembledGuestImage, String> {
+    let mut host_argvs = BTreeMap::new();
+    host_argvs.insert(
+        GpuWorkload::CkptCycle,
+        Ok(vec![
+            ckpt_bin.display().to_string(),
+            "cycle".to_owned(),
+            helper_bin.display().to_string(),
+        ]),
+    );
+    let mut extras = Vec::new();
+    if let Some(ptx) = ptx_file {
+        extras.push((ptx, "/bench/ckpt_kernel.ptx"));
+    }
+    assemble_guest_image_with_extras(
+        tmp_dir,
+        driver,
+        &[GpuWorkload::CkptCycle],
+        &host_argvs,
+        &extras,
+        stop,
+    )
+}
+
+fn assemble_guest_image_with_extras(
+    tmp_dir: &Path,
+    driver: &str,
+    workloads: &[GpuWorkload],
+    host_argvs: &BTreeMap<GpuWorkload, Result<Vec<String>, String>>,
+    extra_data_files: &[(&Path, &str)],
+    stop: &AtomicBool,
+) -> Result<AssembledGuestImage, String> {
     let image_bin = resolve_sibling_bin(None, "rvisor-image")
         .ok_or_else(|| "rvisor-image binary not found beside rvisor-bench".to_owned())?;
     let arch = DriverLayerArch::host_default()
@@ -2021,6 +2100,10 @@ fn assemble_guest_image(
     }
     let first_guest_exe = first_guest_exe
         .ok_or_else(|| "no supported ELF workload available to assemble guest image".to_owned())?;
+
+    for &(host_path, guest_path) in extra_data_files {
+        copy_deref_to_rootfs(host_path, &rootfs, Path::new(guest_path), false)?;
+    }
 
     let mut dl_cfg = DriverLayerConfig::new("/", driver, arch, CapabilityMask::DEFAULT_COMPUTE);
     dl_cfg.extra_host_lib_dirs = discover_extra_nvidia_lib_dirs();

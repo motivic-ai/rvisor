@@ -560,6 +560,7 @@ fn gpu_bench_packages(subcmd: &str, args: &[String]) -> Vec<&'static str> {
             if !has_flag(args, "--gpuio-broker") && !has_flag(args, "--broker-bin") {
                 pkgs.push("rvisor-warden-gpuio");
             }
+            pkgs.push("rvisor-image");
         }
         _ => {}
     }
@@ -2831,13 +2832,16 @@ mod tests {
         );
         assert_eq!(
             pkgs("gpu-snapshot", &[]),
-            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
         );
         assert!(pkgs("gpu-snapshot", &["--self-test"]).is_empty());
-        assert!(pkgs("gpu-snapshot", &["--warden", "/w", "--gpuio-broker", "/b"]).is_empty());
+        assert_eq!(
+            pkgs("gpu-snapshot", &["--warden", "/w", "--gpuio-broker", "/b"]),
+            vec!["rvisor-image"]
+        );
         assert_eq!(
             pkgs("gpu-snapshot", &["--warden=/w", "--gpuio-broker=/b"]),
-            vec!["rvisor-warden", "rvisor-warden-gpuio"]
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
         );
     }
 }

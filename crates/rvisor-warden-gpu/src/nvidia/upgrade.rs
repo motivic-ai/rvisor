@@ -810,6 +810,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             os_desc: Mutex::new(os_desc),
             pinned: Mutex::new(pinned),
             client_fds: Mutex::new(state.client_fds),
+            uvm_mappings: Mutex::new(BTreeMap::new()),
+            next_uvm_mapping_id: std::sync::atomic::AtomicU64::new(1),
         })
     }
 }

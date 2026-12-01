@@ -164,6 +164,9 @@ fn is_compute_plumbing(class: ClassId) -> bool {
         c::BLACKWELL_USERMODE_A,
         c::GF100_SUBDEVICE_MASTER,
         c::RM_USER_SHARED_DATA,
+        c::NV2081_BINAPI,
+        c::NV50_THIRD_PARTY_P2P,
+        c::NV_CONFIDENTIAL_COMPUTE,
     ]
     .contains(&class)
 }
@@ -372,9 +375,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 if q.h_app_client.0 != 0 {
                     self.require_client(q.h_app_client.0)?;
                 }
-                Tracked::Object(RmObjectKind::MiscNonRestorable {
-                    class_id: class.raw(),
-                })
+                Tracked::Object(RmObjectKind::ComputeContext)
             }
             IoctlKind::Custom(HandlerKind::RmAllocSubdevice) => {
                 let parent = self.with_object_tree(|t| {

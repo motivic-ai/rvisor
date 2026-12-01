@@ -1209,6 +1209,10 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     pinned: Mutex<PinnedExtentTracker>,
     /// The descriptor each root client was allocated through, which owns it in the driver.
     client_fds: Mutex<BTreeMap<u32, BrokerFdId>>,
+    /// Live `/dev/nvidia-uvm` mappings recorded via [`NvidiaDeviceFile::mmap`], keyed by
+    /// a monotonic id so `munmap`/drop removes the exact mapping.
+    uvm_mappings: Mutex<BTreeMap<u64, (GuestFd, u64)>>,
+    next_uvm_mapping_id: AtomicU64,
 }
 
 impl<B: BrokerTransport> NvidiaProxy<B> {
@@ -1311,6 +1315,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             os_desc: Mutex::new(os_desc::OsDescriptors::default()),
             pinned: Mutex::new(PinnedExtentTracker::new()),
             client_fds: Mutex::new(BTreeMap::new()),
+            uvm_mappings: Mutex::new(BTreeMap::new()),
+            next_uvm_mapping_id: AtomicU64::new(1),
         }
     }
 
@@ -1530,11 +1536,51 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 });
             }
         }
+        // Plain CUDA opens `/dev/nvidia-uvm` and maps one 2 MiB region; extra or
+        // differently sized mappings indicate managed memory (or >1 context) and
+        // must refuse before locking so `cuCheckpointProcessCheckpoint` is not called.
+        const EXPECTED_PLAIN_UVM_MAP_BYTES: u64 = 2048 * 1024;
+        let mut uvm_by_fd: BTreeMap<GuestFd, (usize, u64)> = BTreeMap::new();
+        for &(fd, len) in self
+            .uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let entry = uvm_by_fd.entry(fd).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(len);
+        }
+        for (fd, (count, total_bytes)) in uvm_by_fd {
+            if !(count == 1 && total_bytes == EXPECTED_PLAIN_UVM_MAP_BYTES) {
+                blockers.push(NonCheckpointableReason::UvmAllocation {
+                    client: RmClientHandle(0),
+                    object: RmObjectHandle(fd.0),
+                    bytes: total_bytes,
+                });
+            }
+        }
         if blockers.is_empty() {
             Ok(())
         } else {
             Err(blockers)
         }
+    }
+
+    pub(crate) fn record_uvm_mapping(&self, fd: GuestFd, len: u64) -> u64 {
+        let id = self.next_uvm_mapping_id.fetch_add(1, Ordering::Relaxed);
+        self.uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (fd, len));
+        id
+    }
+
+    pub(crate) fn remove_uvm_mapping(&self, id: u64) {
+        self.uvm_mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     /// Open `/dev/nvidiactl` (gated while snapshot gate is armed).
@@ -3582,5 +3628,51 @@ mod tests {
             .unwrap();
         gate.open();
         assert_eq!(gate.state(), GateState::Open);
+    }
+
+    #[test]
+    fn uvm_mmap_tracking_distinguishes_plain_from_managed() {
+        let gpu = HostGpuConfig {
+            host_minor: 0,
+            host_gpu_id: 0x100,
+            pci_domain: 0,
+            pci_bus: 0x03,
+            pci_slot: 0,
+            pci_function: 0,
+            pci_vendor_id: 0x10DE,
+            pci_device_id: 0x2330,
+            model_name: "NVIDIA H100 80GB HBM3".into(),
+            driver_version: "580.196.11".into(),
+            uuid: GpuUuid([1; 16]),
+            total_vram_bytes: 80 << 30,
+            mig_slice: None,
+            guest_uuid: None,
+            guest_pci: None,
+        };
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let fd = GuestFd(105);
+
+        // Plain CUDA: one 2 MiB UVM mapping is checkpointable.
+        let plain_id = proxy.record_uvm_mapping(fd, 2048 * 1024);
+        assert!(proxy.check_checkpointable().is_ok());
+
+        // Managed allocation: a second mapping on the same UVM fd refuses pre-lock.
+        let managed_id = proxy.record_uvm_mapping(fd, 64 * 1024 * 1024);
+        let blockers = proxy.check_checkpointable().unwrap_err();
+        assert!(matches!(
+            blockers.as_slice(),
+            [NonCheckpointableReason::UvmAllocation { bytes, .. }] if *bytes == 66 * 1024 * 1024
+        ));
+
+        // Unmapping the managed region restores checkpointability.
+        proxy.remove_uvm_mapping(managed_id);
+        assert!(proxy.check_checkpointable().is_ok());
+
+        proxy.remove_uvm_mapping(plain_id);
+        assert!(proxy.check_checkpointable().is_ok());
     }
 }

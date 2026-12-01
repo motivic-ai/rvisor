@@ -467,11 +467,15 @@ fn map_warden_device_io(
 struct MappingHold<B: BrokerTransport> {
     registry: Arc<dyn DeviceRegistry>,
     device_id: u32,
+    uvm_mapping_id: Option<u64>,
     _lease: Arc<FdLease<B>>,
 }
 
 impl<B: BrokerTransport> Drop for MappingHold<B> {
     fn drop(&mut self) {
+        if let Some(id) = self.uvm_mapping_id {
+            self._lease.proxy.remove_uvm_mapping(id);
+        }
         self.registry.unregister(self.device_id);
     }
 }
@@ -595,6 +599,8 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
         #[cfg(not(target_os = "linux"))]
         let io = None;
         let device_id = registry.register(fd)?;
+        let uvm_mapping_id =
+            (ctx.backend_aux == NODE_UVM).then(|| self.proxy.record_uvm_mapping(guest_fd, req.len));
         Ok(DeviceMapping {
             device_id,
             offset: req.offset,
@@ -605,6 +611,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             hold: Arc::new(MappingHold {
                 registry: Arc::clone(registry),
                 device_id,
+                uvm_mapping_id,
                 _lease: lease,
             }),
         })

@@ -395,7 +395,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         &fs_contexts,
                         &fd_table_refs,
                         &live_tgids,
-                        capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
+                        false,
                     )?
                 {
                     if let Some(root_blob) = image_root {
