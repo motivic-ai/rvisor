@@ -54,7 +54,7 @@ use crate::walk::LookupFlags;
 pub const VFS_SNAPSHOT_MAGIC: [u8; 8] = *b"RVFS0001";
 
 /// Current wire-format version for [`VfsSnapshot`].
-pub const VFS_SNAPSHOT_VERSION: u32 = 1;
+pub const VFS_SNAPSHOT_VERSION: u32 = 2;
 
 // Strict decode bounds preventing OOM / panics on corrupt or adversarial inputs.
 const MAX_MOUNTS: usize = 4_096;
@@ -64,6 +64,7 @@ const MAX_PATH_LEN: usize = PATH_MAX;
 const MAX_NAME_LEN: usize = NAME_MAX;
 const MAX_FILE_PAYLOAD_LEN: usize = 256 * 1024 * 1024;
 const MAX_PIPE_DATA_LEN: usize = MAX_PIPE_CAPACITY;
+const MAX_UNIX_SOCKET_DATA_LEN: usize = 4_096;
 const MAX_FS_CONTEXTS: usize = 65_536;
 const MAX_PIPES: usize = 65_536;
 const MAX_EVENTFDS: usize = 65_536;
@@ -233,6 +234,8 @@ pub enum OpenFileTarget {
     EventFd { eventfd_idx: u32 },
     /// `epoll` instance.
     Epoll { epoll_idx: u32 },
+    /// Capturable `AF_UNIX` socket state (opaque bytes owned by the socket `FileOps`).
+    UnixSocket { data: Vec<u8> },
 }
 
 /// Snapshot of one deduplicated `OpenFileDescription`.
@@ -656,6 +659,29 @@ impl VfsSnapshot {
                                     idx
                                 };
                             OpenFileTarget::Epoll { epoll_idx }
+                        }
+                        FileKind::UNIX_SOCKET => {
+                            let Some(ops) = vfs.ops_registry().get(FileKind::UNIX_SOCKET) else {
+                                return Err(VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail: "no FileOps registered for UNIX_SOCKET".to_owned(),
+                                });
+                            };
+                            let data = ops
+                                .snapshot_capture(meta.backend_id, meta.backend_aux)
+                                .map_err(|detail| VfsSnapshotError::UnsupportedFileKind {
+                                    kind,
+                                    fd: Some(fd),
+                                    detail,
+                                })?;
+                            if data.is_empty() || data.len() > MAX_UNIX_SOCKET_DATA_LEN {
+                                return Err(VfsSnapshotError::Corrupt(format!(
+                                    "captured UNIX_SOCKET state length {} out of bounds",
+                                    data.len()
+                                )));
+                            }
+                            OpenFileTarget::UnixSocket { data }
                         }
                         other => {
                             return Err(VfsSnapshotError::UnsupportedFileKind {
@@ -1349,6 +1375,37 @@ impl VfsSnapshot {
                     },
                     None,
                 ),
+                OpenFileTarget::UnixSocket { data } => {
+                    let Some(ops) = vfs.ops_registry().get(FileKind::UNIX_SOCKET) else {
+                        return Err(VfsSnapshotError::UnsupportedFileKind {
+                            kind: FileKind::UNIX_SOCKET,
+                            fd: None,
+                            detail: "no FileOps registered for UNIX_SOCKET".to_owned(),
+                        });
+                    };
+                    let (backend_id, backend_aux) = ops
+                        .snapshot_restore(thread, data)
+                        .map_err(VfsSnapshotError::Corrupt)?;
+                    let spec = FileDescSpec {
+                        kind: FileKind::UNIX_SOCKET,
+                        flags,
+                        mount: Handle::INVALID,
+                        dentry: Handle::INVALID,
+                        inode: Handle::INVALID,
+                        backend_id,
+                        backend_aux,
+                    };
+                    match vfs.file_table().alloc(thread, spec) {
+                        Ok(fh) => {
+                            guard.restored_ofds.push(fh);
+                            continue;
+                        }
+                        Err(e) => {
+                            ops.abort_open(thread, backend_id, backend_aux);
+                            return Err(e.into());
+                        }
+                    }
+                }
             };
 
             let fh = match vfs.file_table().alloc(thread, spec) {
@@ -2090,6 +2147,14 @@ impl VfsSnapshot {
                         )));
                     }
                 }
+                OpenFileTarget::UnixSocket { data } => {
+                    if data.is_empty() || data.len() > MAX_UNIX_SOCKET_DATA_LEN {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "ofd {i} invalid unix socket payload length {}",
+                            data.len()
+                        )));
+                    }
+                }
             }
         }
 
@@ -2172,7 +2237,7 @@ impl VfsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Binary Wire Format Codec (`RVFS0001`, version 1)
+// Binary Wire Format Codec (`RVFS0001`, version 2)
 // ---------------------------------------------------------------------------
 
 struct Encoder {
@@ -2460,6 +2525,10 @@ impl VfsSnapshot {
                     e.u8(5);
                     e.u32(*epoll_idx);
                 }
+                OpenFileTarget::UnixSocket { data } => {
+                    e.u8(7);
+                    e.bytes(data);
+                }
             }
         }
 
@@ -2697,6 +2766,9 @@ impl VfsSnapshot {
                 },
                 5 => OpenFileTarget::Epoll {
                     epoll_idx: d.u32()?,
+                },
+                7 => OpenFileTarget::UnixSocket {
+                    data: d.bytes(MAX_UNIX_SOCKET_DATA_LEN, "unix socket payload")?,
                 },
                 t => {
                     return Err(VfsSnapshotError::Corrupt(format!(

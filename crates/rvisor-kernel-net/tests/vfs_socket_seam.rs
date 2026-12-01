@@ -5022,3 +5022,613 @@ fn tcp_recvmsg_orders_so_timestamp_before_tcp_inq() {
         sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Listening abstract AF_UNIX socket snapshot & restore through VfsSnapshot
+// ---------------------------------------------------------------------------
+
+fn new_restored_net_sandbox(
+    seq: u64,
+) -> (
+    Arc<QuiescenceDomain>,
+    Arc<Vfs>,
+    RegisteredThread,
+    Arc<NetSubsystem>,
+) {
+    ensure_test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let vfs = Vfs::new(Arc::clone(&domain)).unwrap();
+    let net = NetSubsystem::new_default(SandboxId::new(1, seq));
+    net.register_with_vfs(&vfs);
+    (domain, vfs, thread, net)
+}
+
+#[test]
+fn unix_listening_abstract_seqpacket_snapshot_restore() {
+    let sb = TestSandbox::new(701);
+    let listen_creds = PeerCredentials {
+        pid: 1,
+        uid: 1000,
+        gid: 1001,
+    };
+    let listener = sb
+        .net
+        .socket_with_creds(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+            listen_creds,
+        )
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"cuda-uvmfd-ns1-1").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+    // SO_PASSCRED = 16, SO_RCVTIMEO = 20
+    sb.net
+        .setsockopt(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            listener,
+            SOL_SOCKET,
+            16,
+            &1i32.to_ne_bytes(),
+        )
+        .unwrap();
+    let mut rcvtimeo = [0u8; 16];
+    rcvtimeo[0..8].copy_from_slice(&3i64.to_ne_bytes());
+    rcvtimeo[8..16].copy_from_slice(&500_000i64.to_ne_bytes());
+    sb.net
+        .setsockopt(
+            &sb.vfs, &sb.thread, &sb.fds, listener, SOL_SOCKET, 20, &rcvtimeo,
+        )
+        .unwrap();
+    sb.net
+        .listen_with_creds(&sb.vfs, &sb.thread, &sb.fds, listener, 8, listen_creds)
+        .unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let wire = snap.encode();
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&wire).unwrap();
+    assert_eq!(snap, decoded);
+
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(702);
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    assert_eq!(held_lock_count(), 0);
+    let fds2 = &restored.fd_tables[&1];
+
+    assert_eq!(fds2.get_fd_flags(listener).unwrap(), FD_CLOEXEC);
+    let lpin = fds2
+        .get_and_pin(&thread2, vfs2.file_table(), listener)
+        .unwrap();
+    {
+        let pin = thread2.pin();
+        assert!(
+            vfs2.file_table()
+                .status_flags(&pin, lpin.handle())
+                .unwrap()
+                .contains(OpenFlags::NONBLOCK)
+        );
+    }
+    vfs2.unpin_file(&thread2, lpin);
+    assert_eq!(
+        net2.getsockname(&vfs2, &thread2, fds2, listener).unwrap(),
+        addr
+    );
+
+    let mut opt_buf = [0u8; 16];
+    // SO_ACCEPTCONN = 30
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            30,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 1);
+    // SO_PASSCRED = 16
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            16,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()), 1);
+    // SO_RCVTIMEO = 20
+    let n = net2
+        .getsockopt(
+            &vfs2,
+            &thread2,
+            fds2,
+            listener,
+            SOL_SOCKET,
+            20,
+            &mut opt_buf,
+        )
+        .unwrap();
+    assert_eq!(&opt_buf[..n], &rcvtimeo);
+
+    // Connect a new SOCK_SEQPACKET client inside the restored namespace and exchange packets.
+    let client = net2
+        .socket(&vfs2, &thread2, fds2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.connect(&vfs2, &thread2, fds2, client, &addr).unwrap();
+    let (accepted, _) = net2.accept4(&vfs2, &thread2, fds2, listener, 0).unwrap();
+
+    // Verify SO_PEERCRED = 17 on client reflects the restored listener credentials.
+    let mut cred_buf = [0u8; 12];
+    let n = net2
+        .getsockopt(&vfs2, &thread2, fds2, client, SOL_SOCKET, 17, &mut cred_buf)
+        .unwrap();
+    assert_eq!(n, 12);
+    assert_eq!(
+        PeerCredentials::from_le_bytes(&cred_buf).unwrap(),
+        listen_creds
+    );
+
+    net2.sendto(
+        &vfs2,
+        &thread2,
+        fds2,
+        client,
+        b"ping-1",
+        MsgFlags::EMPTY,
+        None,
+    )
+    .unwrap();
+    net2.sendto(
+        &vfs2,
+        &thread2,
+        fds2,
+        client,
+        b"ping-2",
+        MsgFlags::EMPTY,
+        None,
+    )
+    .unwrap();
+    let mut buf = [0u8; 32];
+    let r1 = net2
+        .recvmsg(
+            &vfs2,
+            &thread2,
+            fds2,
+            accepted,
+            &mut buf,
+            MsgFlags::EMPTY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(&buf[..r1.bytes], b"ping-1");
+    let r2 = net2
+        .recvmsg(
+            &vfs2,
+            &thread2,
+            fds2,
+            accepted,
+            &mut buf,
+            MsgFlags::EMPTY,
+            0,
+        )
+        .unwrap();
+    assert_eq!(&buf[..r2.bytes], b"ping-2");
+
+    net2.sendto(
+        &vfs2,
+        &thread2,
+        fds2,
+        accepted,
+        b"pong",
+        MsgFlags::EMPTY,
+        None,
+    )
+    .unwrap();
+    let r3 = net2
+        .recvmsg(&vfs2, &thread2, fds2, client, &mut buf, MsgFlags::EMPTY, 0)
+        .unwrap();
+    assert_eq!(&buf[..r3.bytes], b"pong");
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(net2.unix().live_count(), 0);
+}
+
+#[test]
+fn unix_listening_abstract_stream_snapshot_restore() {
+    let sb = TestSandbox::new(703);
+    let listener = sb
+        .net
+        .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"rvisor-stream-listener").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+        .unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(704);
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    let fds2 = &restored.fd_tables[&1];
+
+    let client = net2
+        .socket(&vfs2, &thread2, fds2, AF_UNIX as i32, SOCK_STREAM, 0)
+        .unwrap();
+    net2.connect(&vfs2, &thread2, fds2, client, &addr).unwrap();
+    let (accepted, _) = net2.accept4(&vfs2, &thread2, fds2, listener, 0).unwrap();
+
+    net2.sendto(
+        &vfs2,
+        &thread2,
+        fds2,
+        client,
+        b"hello-stream",
+        MsgFlags::EMPTY,
+        None,
+    )
+    .unwrap();
+    let mut buf = [0u8; 32];
+    let n = vfs2.read(&thread2, fds2, accepted, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"hello-stream");
+
+    vfs2.close_all_fds(&thread2, fds2);
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(net2.unix().live_count(), 0);
+}
+
+#[test]
+fn unix_listening_abstract_shared_across_fd_tables() {
+    let sb = TestSandbox::new(705);
+
+    let listener = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET | SOCK_NONBLOCK,
+            0,
+        )
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"shared-listener").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+        .unwrap();
+
+    // Share the same open file description with a second FdTable at fd 15 (like fork/dup2).
+    let fds_child = sb.vfs.clone_fd_table(&sb.thread, &sb.fds).unwrap();
+    sb.vfs.dup2(&sb.thread, &fds_child, listener, 15).unwrap();
+    fds_child.set_fd_flags(15, FD_CLOEXEC).unwrap();
+    sb.vfs.close(&sb.thread, &fds_child, listener).unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds), (2, &fds_child)],
+    )
+    .unwrap();
+    assert_eq!(snap.open_files.len(), 1);
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(706);
+    let restored = decoded.restore(&vfs2, &thread2).unwrap();
+    assert_eq!(net2.unix().live_count(), 1);
+
+    let p2 = &restored.fd_tables[&1];
+    let c2 = &restored.fd_tables[&2];
+    assert_eq!(p2.get_fd_flags(listener).unwrap(), 0);
+    assert_eq!(c2.get_fd_flags(15).unwrap(), FD_CLOEXEC);
+
+    // Connect two clients and accept one through each FdTable.
+    let cl1 = net2
+        .socket(&vfs2, &thread2, p2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    let cl2 = net2
+        .socket(&vfs2, &thread2, p2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.connect(&vfs2, &thread2, p2, cl1, &addr).unwrap();
+    net2.connect(&vfs2, &thread2, p2, cl2, &addr).unwrap();
+
+    let (a1, _) = net2.accept4(&vfs2, &thread2, p2, listener, 0).unwrap();
+    let (a2, _) = net2.accept4(&vfs2, &thread2, c2, 15, 0).unwrap();
+    assert_ne!(a1, listener);
+
+    // Closing parent's listener fd keeps the shared listener alive via child's fd 15.
+    vfs2.close(&thread2, p2, listener).unwrap();
+    let cl3 = net2
+        .socket(&vfs2, &thread2, p2, AF_UNIX as i32, SOCK_SEQPACKET, 0)
+        .unwrap();
+    net2.connect(&vfs2, &thread2, p2, cl3, &addr).unwrap();
+    let (a3, _) = net2.accept4(&vfs2, &thread2, c2, 15, 0).unwrap();
+
+    for fd in [a1, cl1, cl2, cl3] {
+        vfs2.close(&thread2, p2, fd).unwrap();
+    }
+    for fd in [a2, a3, 15] {
+        vfs2.close(&thread2, c2, fd).unwrap();
+    }
+    vfs2.unpin_fs_context(&thread2, restored.fs_contexts[&1]);
+    assert_eq!(net2.unix().live_count(), 0);
+    sb.vfs.close_all_fds(&sb.thread, &fds_child);
+}
+
+#[test]
+fn unix_snapshot_refuses_non_listening_abstract_states() {
+    let assert_refused = |sb: &TestSandbox, expected_fd: u32, expected_substr: &str| {
+        let err = rvisor_kernel_fs::VfsSnapshot::capture(
+            &sb.vfs,
+            &sb.thread,
+            &[(1, sb.fs_ctx)],
+            &[(1, &sb.fds)],
+        )
+        .unwrap_err();
+        match err {
+            rvisor_kernel_fs::VfsSnapshotError::UnsupportedFileKind { kind, fd, detail } => {
+                assert_eq!(kind, rvisor_kernel_fs::FileKind::UNIX_SOCKET);
+                assert_eq!(fd, Some(expected_fd));
+                assert!(
+                    detail.contains(expected_substr),
+                    "expected detail containing {expected_substr:?}, got {detail:?}"
+                );
+            }
+            other => panic!("expected UnsupportedFileKind, got {other:?}"),
+        }
+    };
+
+    // 1. Connected pair (socketpair).
+    {
+        let sb = TestSandbox::new(710);
+        let (a, b) = sb
+            .net
+            .socketpair(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                AF_UNIX as i32,
+                SOCK_SEQPACKET,
+                0,
+            )
+            .unwrap();
+        assert_refused(&sb, a, "connected");
+        sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, b).unwrap();
+    }
+
+    // 2. Listening abstract socket with a pending connection in accept queue.
+    {
+        let sb = TestSandbox::new(711);
+        let listener = sb
+            .net
+            .socket(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                AF_UNIX as i32,
+                SOCK_SEQPACKET,
+                0,
+            )
+            .unwrap();
+        let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"pending-listener").unwrap());
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+            .unwrap();
+        sb.net
+            .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+            .unwrap();
+        let client = sb
+            .net
+            .socket(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                AF_UNIX as i32,
+                SOCK_SEQPACKET,
+                0,
+            )
+            .unwrap();
+        sb.net
+            .connect(&sb.vfs, &sb.thread, &sb.fds, client, &addr)
+            .unwrap();
+        assert_refused(&sb, listener, "pending connections");
+        sb.vfs.close(&sb.thread, &sb.fds, client).unwrap();
+        sb.vfs.close(&sb.thread, &sb.fds, listener).unwrap();
+    }
+
+    // 3. Path-bound listening socket.
+    {
+        let sb = TestSandbox::new(712);
+        let listener = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+            .unwrap();
+        let addr = LinuxSockAddr::Unix(UnixAddr::pathname(b"/sock_test").unwrap());
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+            .unwrap();
+        sb.net
+            .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+            .unwrap();
+        assert_refused(&sb, listener, "path-bound");
+        sb.vfs.close(&sb.thread, &sb.fds, listener).unwrap();
+    }
+
+    // 4. Datagram socket (bound to abstract name).
+    {
+        let sb = TestSandbox::new(713);
+        let dgram = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_DGRAM, 0)
+            .unwrap();
+        let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"dgram-sock").unwrap());
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, dgram, &addr)
+            .unwrap();
+        assert_refused(&sb, dgram, "datagram");
+        sb.vfs.close(&sb.thread, &sb.fds, dgram).unwrap();
+    }
+
+    // 5. Unbound socket.
+    {
+        let sb = TestSandbox::new(714);
+        let sock = sb
+            .net
+            .socket(&sb.vfs, &sb.thread, &sb.fds, AF_UNIX as i32, SOCK_STREAM, 0)
+            .unwrap();
+        assert_refused(&sb, sock, "unbound");
+        sb.vfs.close(&sb.thread, &sb.fds, sock).unwrap();
+    }
+
+    // 6. Bound abstract socket not listening.
+    {
+        let sb = TestSandbox::new(715);
+        let sock = sb
+            .net
+            .socket(
+                &sb.vfs,
+                &sb.thread,
+                &sb.fds,
+                AF_UNIX as i32,
+                SOCK_SEQPACKET,
+                0,
+            )
+            .unwrap();
+        let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"bound-not-listening").unwrap());
+        sb.net
+            .bind(&sb.vfs, &sb.thread, &sb.fds, sock, &addr)
+            .unwrap();
+        assert_refused(&sb, sock, "non-listening");
+        sb.vfs.close(&sb.thread, &sb.fds, sock).unwrap();
+    }
+}
+
+#[test]
+fn unix_snapshot_rejects_corrupt_or_truncated_record() {
+    let sb = TestSandbox::new(720);
+    let listener = sb
+        .net
+        .socket(
+            &sb.vfs,
+            &sb.thread,
+            &sb.fds,
+            AF_UNIX as i32,
+            SOCK_SEQPACKET,
+            0,
+        )
+        .unwrap();
+    let addr = LinuxSockAddr::Unix(UnixAddr::abstract_name(b"corrupt-test").unwrap());
+    sb.net
+        .bind(&sb.vfs, &sb.thread, &sb.fds, listener, &addr)
+        .unwrap();
+    sb.net
+        .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
+        .unwrap();
+
+    let snap = rvisor_kernel_fs::VfsSnapshot::capture(
+        &sb.vfs,
+        &sb.thread,
+        &[(1, sb.fs_ctx)],
+        &[(1, &sb.fds)],
+    )
+    .unwrap();
+    let orig_data = match &snap.open_files[0].target {
+        rvisor_kernel_fs::OpenFileTarget::UnixSocket { data } => data.clone(),
+        other => panic!("expected UnixSocket target, got {other:?}"),
+    };
+
+    // Every truncated prefix must fail (empty at decode, non-empty at restore).
+    for len in 0..orig_data.len() {
+        let mut mutated = snap.clone();
+        mutated.open_files[0].target = rvisor_kernel_fs::OpenFileTarget::UnixSocket {
+            data: orig_data[..len].to_vec(),
+        };
+        if len == 0 {
+            assert!(matches!(
+                rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()),
+                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
+            ));
+        } else {
+            let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()).unwrap();
+            let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(721);
+            assert!(matches!(
+                decoded.restore(&vfs2, &thread2),
+                Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
+            ));
+            assert_eq!(net2.unix().live_count(), 0);
+        }
+    }
+
+    // Bad magic, bad sock_type, zero backlog, and trailing byte must all fail restore.
+    let mut bad_magic = orig_data.clone();
+    bad_magic[0] ^= 0xFF;
+    let mut bad_type = orig_data.clone();
+    bad_type[4] = 9;
+    let mut zero_backlog = orig_data.clone();
+    zero_backlog[5..9].copy_from_slice(&0u32.to_le_bytes());
+    let mut with_trailing = orig_data.clone();
+    with_trailing.push(0);
+
+    for bad in [bad_magic, bad_type, zero_backlog, with_trailing] {
+        let mut mutated = snap.clone();
+        mutated.open_files[0].target = rvisor_kernel_fs::OpenFileTarget::UnixSocket { data: bad };
+        let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&mutated.encode()).unwrap();
+        let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(722);
+        assert!(matches!(
+            decoded.restore(&vfs2, &thread2),
+            Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
+        ));
+        assert_eq!(net2.unix().live_count(), 0);
+    }
+
+    // Duplicate abstract name in two OFDs must fail restore and roll back the first socket.
+    let mut dup_snap = snap.clone();
+    dup_snap.open_files.push(dup_snap.open_files[0].clone());
+    dup_snap.fd_tables[0]
+        .entries
+        .push(rvisor_kernel_fs::FdEntrySnapshot {
+            fd: listener + 1,
+            ofd_id: 1,
+            fd_flags: 0,
+        });
+    let decoded = rvisor_kernel_fs::VfsSnapshot::decode(&dup_snap.encode()).unwrap();
+    let (_d2, vfs2, thread2, net2) = new_restored_net_sandbox(723);
+    assert!(matches!(
+        decoded.restore(&vfs2, &thread2),
+        Err(rvisor_kernel_fs::VfsSnapshotError::Corrupt(_))
+    ));
+    assert_eq!(net2.unix().live_count(), 0);
+    assert_eq!(held_lock_count(), 0);
+}

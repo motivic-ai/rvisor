@@ -18,6 +18,8 @@ use rvisor_kernel_core::{Platform, VcpuConfig, VcpuId, init_host, try_host};
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{CgroupController, VfsSnapshot};
 use rvisor_kernel_mm::MmManager;
+use rvisor_kernel_net::addr::JobId as NetJobId;
+use rvisor_kernel_net::vfs_seam::NetSubsystem;
 use rvisor_kernel_platform::{BackingRegistry, ConsoleSink};
 use rvisor_kernel_sys::{
     ElfLoadSpec, Executable, GuestMm, Kernel, KernelConfig, NewTask, RunLoopError, RunLoopStats,
@@ -813,7 +815,7 @@ impl RunningSandbox {
             Vec::new(),
             vdso_fast_path,
             None,
-            net_config,
+            (net_config.0, net_config.1, None),
         )
     }
 
@@ -1343,7 +1345,7 @@ impl RunningSandbox {
 
         // 3. Build SandboxFs: restore `RVFS0001` if present in `manifest.fs_roots`,
         //    otherwise fall back to a clean empty SandboxFs (legacy manifests).
-        let (fs, extra_tasks) = if let Some(rvfs_ref) = restored
+        let (fs, extra_tasks, prebuilt_net) = if let Some(rvfs_ref) = restored
             .manifest
             .fs_roots
             .iter()
@@ -1357,6 +1359,10 @@ impl RunningSandbox {
                     "invalid RVFS0001 VFS snapshot: {err}"
                 )))
             })?;
+            let net = NetSubsystem::new_default(NetJobId::new(
+                restored.effective_job_id.shard,
+                restored.effective_job_id.sequence,
+            ));
             let (fs, restored_vfs) = SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
@@ -1367,6 +1373,7 @@ impl RunningSandbox {
                 init_resources.fs_context_id.max(1),
                 init_resources.fd_table_id.max(1),
                 console_fds.as_ref(),
+                |vfs| net.register_with_vfs(vfs),
             )?;
 
             // Wire each extra live task's restored FdTable and FsContext (sharing pins).
@@ -1403,7 +1410,7 @@ impl RunningSandbox {
             for (_, ctx_h) in restored_vfs.fs_contexts {
                 fs.vfs().unpin_fs_context(&setup_thread, ctx_h);
             }
-            (fs, extra_tasks)
+            (fs, extra_tasks, Some(net))
         } else {
             let fs = match SandboxFs::build(
                 &setup_thread,
@@ -1429,7 +1436,7 @@ impl RunningSandbox {
                     fs_ctx,
                 });
             }
-            (fs, extra_tasks)
+            (fs, extra_tasks, None)
         };
 
         let manifest_hex = format_blob_id_hex(&restored.manifest_id);
@@ -1513,7 +1520,7 @@ impl RunningSandbox {
             restored.backings,
             vdso_fast_path,
             Some(restore_event),
-            (info.effective_job_id, nic),
+            (info.effective_job_id, nic, prebuilt_net),
         )?;
 
         Ok((sandbox, info))
@@ -1544,14 +1551,24 @@ impl RunningSandbox {
         backings: Vec<Arc<rvisor_warden_snapshot::SnapshotExtentBacking>>,
         vdso_fast_path: bool,
         restore_event: Option<RestoreGuestfsEvent>,
-        (job_id, nic): (rvisor_protocol::JobId, Option<NicSource>),
+        (job_id, nic, prebuilt_net): (
+            rvisor_protocol::JobId,
+            Option<NicSource>,
+            Option<Arc<NetSubsystem>>,
+        ),
     ) -> Result<Self, WardenError> {
         let (vdso, net) = match mm
             .platform_space(as_handle)
             .map_err(WardenError::Mm)
             .and_then(|_| {
                 let vdso = GuestVdso::start(mm.as_ref(), Arc::clone(&tasks), vdso_fast_path)?;
-                let net = match NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()) {
+                let net_res = match prebuilt_net {
+                    Some(net) => {
+                        NetServices::attach_registered(net, &fs, &mut setup_thread, nic.as_ref())
+                    }
+                    None => NetServices::attach(&fs, &mut setup_thread, job_id, nic.as_ref()),
+                };
+                let net = match net_res {
                     Ok(net) => net,
                     Err(err) => {
                         if let Some(v) = vdso {
