@@ -39,18 +39,17 @@ Owns: `crates/rvisor-warden-gpu` (`#![forbid(unsafe_code)]`) and `crates/rvisor-
 
 ## In flight
 
-As of 2026-12-01 18:55Z. Phase 2 software is on `main` with its control-swath halves (PRs #1251, #1278), and so are Phase 3 Steps 14 (PRs #1322, #1337, #1423, #1549), 15 (PRs #1436, #1552), 16 (PR #1536), 18 (PR #1551), and 19 (PR #1550), plus driver `615.71.09` in the ABI tree (PR #1397), the native L40S probe record (PR #1412), and single-version `RVGI` v6 (PR #1537). Open gpu work:
+As of 2026-12-01 19:03Z. Phase 2 software is on `main` with its control-swath halves (PRs #1251, #1278), and so are Phase 3 Steps 14 (PRs #1322, #1337, #1423, #1549), 15 (PRs #1436, #1552), 16 (PR #1536), 18 (PRs #1551, #1576), and 19 (PR #1550), plus driver `615.71.09` in the ABI tree (PR #1397), the native L40S probe record (PR #1412), and single-version `RVGI` v6 (PR #1537). Open gpu work:
 
 | item | where |
 |---|---|
-| Review follow-ups to the ring's time-bounded spin (Step 18): the client's spin stops on a cancelled slot, a malformed knob value warns once, tests for worker revoke and bounded waits, `--idle-cost` fails when its broker has died | PR #1576 (independently reviewed; queued) |
+| Review follow-ups to the checkpoint helper (Step 15): `quiesce` undoes what it locked when a panic unwinds and says so, the failure line carries the panic's location, `serve` keeps its panic output, a non-UTF-8 value test, a narrower public surface | PR #1597 (independent review outstanding) |
 | Opt-in scoreboard workload `ckpt_cycle`: a CUDA checkpoint cycle with target and `rvisor-gpu-checkpoint` both inside the sandbox; passes in all three columns including `rvisor-warden` | PR #1589 (first version independently reviewed on its earlier branch; a confirmation review of the port onto `main` and devex's sign-off, issue #1590, are outstanding; evidence and host-side observation on #1457) |
 | Where a live GPU snapshot is issued in `rvisor-warden`, which still refuses every snapshot and restore of a GPU sandbox (Step 20) | issue #1457 (decided 2026-12-01 for option A, the helper in the guest; gpu writes the warden side as a `[gpu][kernel]` pull request with kernel review; not started; the issue stays open until a worker-driven checkpoint, restore and post-restore CUDA workload passes) |
 
 Non-blocking follow-up changes not yet opened:
 - Scoreboard (`#1536`) review notes (tests for three missed invariants, `RunscContainerGuard` early-abort race and exit-137 reporting, `unescape_mountinfo_field` octal bound, fallback header lines, column-order rotation) and devex's two `xtask` notes (`#1470`: `--flag=value` matching in `has_flag`, skipping release builds without `--require-gpu`); it touches the same functions as PR #1589 and follows it.
 - Trace audit (`#1550`) review notes (fallback without `strace` when both `setsid` and `--kill-on-exit` are absent, `NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS` by-name refusal test and Step 5 test setup, deduplicating Go quote/delimiter scanning in `extract_gvisor_nvproxy.py`).
-- Checkpoint helper (`#1552`) review notes (RAII undo guard for a panic between first `lock` and end of `quiesce`, keeping panic location and leaving `serve` stderr alone, value-position non-UTF-8 test, narrowing `run_main` docs / `send_and_recv` / `recorded_remaps` visibility).
 
 Hardware gates:
 
@@ -172,7 +171,7 @@ All 14 backlog pull requests across Steps 1–9 (#362, #435, #476, #477, #489, #
 18. **Ring wait bounded by time, not by a count of pause instructions** *(size: small; on `main`: PR #1551)*
     - **Goal:** both sides of the broker ring now spin for a bounded time before `FUTEX_WAIT`, checking the clock every `16` iterations (`SPIN_CLOCK_STRIDE`), with interim default `20 us` (`DEFAULT_SPIN_BUDGET_NS`) and measurement knobs `RVISOR_GPUIO_SPIN_NS` / `RVISOR_GPUIO_SPIN`. Committed L40S record in `crates/rvisor-warden-gpuio/BENCHMARKS.md` ("Ring pre-sleep spin: a time bound against the count of 256 (gpu roadmap Step 18)"): see "In flight" above for decided, interim, and undecided items.
     - **Crates / files:** `crates/rvisor-warden-gpuio/src/ring.rs`, `crates/rvisor-warden-gpuio/examples/ipc_bench/`, `crates/rvisor-warden-gpu/tools/{native_gpu_probe.sh,native_gpu_scoreboard.sh}`, `crates/rvisor-warden-gpuio/BENCHMARKS.md`.
-    - **Remaining:** PR #1576 (the review follow-ups from #1551; independently reviewed, queued); `20 us` vs. `50 us` stays open pending real-workload call duration distributions between `20` and `50 us`. Storage and data were notified about their count-bounded rings (#1520, closed; tracked in #1546 and #1533).
+    - **Remaining:** the review follow-ups from #1551 are on `main` (PR #1576); `20 us` vs. `50 us` stays open pending real-workload call duration distributions between `20` and `50 us`. Storage and data were notified about their count-bounded rings (#1520, closed; tracked in #1546 and #1533).
     - **Depends on:** complete on `main` (interim `20 us` default).
 
 19. **Name the R615 calls the tables do not know, and split the worklist by what gVisor allows** *(size: small; on `main`: PR #1550)*
