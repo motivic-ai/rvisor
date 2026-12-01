@@ -1512,7 +1512,8 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
     ///
     /// Inspects the RM object tree (UVM, graphics, video, MIG refs, IMEX,
     /// shareable exports, multicast, misc non-restorable), MIG slice assignment,
-    /// and open non-savable device FDs.
+    /// open non-savable device FDs, and `/dev/nvidia-uvm` mappings (including any
+    /// UVM descriptor whose pre-upgrade mappings are no longer tracked).
     pub fn check_checkpointable(&self) -> Result<(), Vec<NonCheckpointableReason>> {
         let mut blockers = Vec::new();
         if let Err(obj_blockers) = self.with_object_tree(|t| t.check_checkpointable()) {
@@ -1527,13 +1528,22 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 });
             }
         }
+        let mut untracked_uvm_fds = BTreeSet::new();
         for fd in self.passthrough.open_fds() {
             if fd.non_savable {
                 blockers.push(NonCheckpointableReason::NonSavableDeviceFd {
                     guest_fd: fd.guest_fd,
                 });
             }
+            if fd.uvm_mappings_untracked {
+                untracked_uvm_fds.insert(fd.guest_fd);
+                blockers.push(NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                    guest_fd: fd.guest_fd,
+                });
+            }
         }
+        // Plain CUDA on driver 615.71.09 maps one 2 MiB range per `/dev/nvidia-uvm` descriptor;
+        // this check protects an honest process from breaking its own context, not the host from the guest.
         const PLAIN_UVM_MAP_BYTES: u64 = 2 << 20;
         let mut uvm_by_fd: BTreeMap<GuestFd, (usize, u64)> = BTreeMap::new();
         for &(fd, len) in self
@@ -1547,7 +1557,9 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             entry.1 = entry.1.saturating_add(len);
         }
         for (guest_fd, (count, bytes)) in uvm_by_fd {
-            if !(count == 1 && bytes == PLAIN_UVM_MAP_BYTES) {
+            if !untracked_uvm_fds.contains(&guest_fd)
+                && !(count == 1 && bytes == PLAIN_UVM_MAP_BYTES)
+            {
                 blockers.push(NonCheckpointableReason::UvmMappings {
                     guest_fd,
                     count,
@@ -3521,6 +3533,24 @@ impl BrokerTransport for MockNvidiaBroker {
         Ok(10_000 + fd.0)
     }
 
+    #[cfg(all(test, unix))]
+    fn export_device_fd(&self, fd: BrokerFdId) -> Result<std::os::fd::OwnedFd, PassthroughError> {
+        if !self
+            .open_fds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&fd)
+        {
+            return Err(PassthroughError::UnknownBrokerFd(fd));
+        }
+        std::os::unix::net::UnixStream::pair()
+            .map(|(a, _)| a.into())
+            .map_err(|e| PassthroughError::BrokerErrno {
+                op: "export_device_fd",
+                errno: e.raw_os_error().unwrap_or(5),
+            })
+    }
+
     fn map_transient(
         &self,
         extent: ExtentRun,
@@ -3686,5 +3716,101 @@ mod tests {
         );
         proxy.remove_uvm_mapping(half2);
         assert!(proxy.check_checkpointable().is_ok());
+    }
+
+    #[test]
+    fn upgrade_round_trip_preserves_uvm_mapping_checkpointability() {
+        use crate::passthrough::BrokerRole;
+
+        let round_trip = |proxy: &NvidiaProxy<MockNvidiaBroker>| {
+            let state = proxy.export_upgrade_state().unwrap();
+            let wire = state.encode().unwrap();
+            let decoded = NvidiaUpgradeState::decode(&wire).unwrap();
+            let next = NvidiaProxy::from_upgrade_state(
+                MockNvidiaBroker::new(vec![]),
+                decoded,
+                BrokerRole::Active,
+            )
+            .unwrap();
+            for fd in next.passthrough().open_fds() {
+                next.passthrough()
+                    .broker()
+                    .open_fds
+                    .write()
+                    .unwrap()
+                    .insert(fd.broker_fd, "/dev/nvidia-uvm".into());
+            }
+            next
+        };
+
+        // 1. Open UVM descriptor with no mapping stays checkpointable across upgrade.
+        let p_none = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![]),
+            vec![],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let _uvm_none = p_none.open_uvm(0).unwrap();
+        assert!(p_none.check_checkpointable().is_ok());
+        let p_none_after = round_trip(&p_none);
+        assert!(p_none_after.check_checkpointable().is_ok());
+
+        // 2. One plain 2 MiB mapping exports cleanly, refuses on the new proxy until the
+        //    UVM descriptor is closed, survives a second upgrade, and allows a fresh UVM fd.
+        let p_plain = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![]),
+            vec![],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let uvm_plain = p_plain.open_uvm(0).unwrap();
+        p_plain.record_uvm_mapping(uvm_plain.guest_fd, 2 << 20);
+        assert!(p_plain.check_checkpointable().is_ok());
+
+        let p_plain_after = round_trip(&p_plain);
+        assert_eq!(
+            p_plain_after.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                guest_fd: uvm_plain.guest_fd,
+            }]
+        );
+        let p_plain_chained = round_trip(&p_plain_after);
+        assert_eq!(
+            p_plain_chained.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                guest_fd: uvm_plain.guest_fd,
+            }]
+        );
+        p_plain_chained.close_fd(uvm_plain.guest_fd).unwrap();
+        assert!(p_plain_chained.check_checkpointable().is_ok());
+        let fresh_uvm = p_plain_chained.open_uvm(0).unwrap();
+        p_plain_chained.record_uvm_mapping(fresh_uvm.guest_fd, 2 << 20);
+        assert!(p_plain_chained.check_checkpointable().is_ok());
+
+        // 3. Plain + managed mapping refuses before upgrade and must still refuse after upgrade.
+        let p_managed = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![]),
+            vec![],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let uvm_managed = p_managed.open_uvm(0).unwrap();
+        p_managed.record_uvm_mapping(uvm_managed.guest_fd, 2 << 20);
+        p_managed.record_uvm_mapping(uvm_managed.guest_fd, 64 << 20);
+        assert!(matches!(
+            p_managed.check_checkpointable().unwrap_err().as_slice(),
+            [NonCheckpointableReason::UvmMappings {
+                count: 2,
+                bytes,
+                ..
+            }] if *bytes == (66 << 20)
+        ));
+
+        let p_managed_after = round_trip(&p_managed);
+        assert_eq!(
+            p_managed_after.check_checkpointable().unwrap_err(),
+            vec![NonCheckpointableReason::UvmMappingsUntrackedAfterUpgrade {
+                guest_fd: uvm_managed.guest_fd,
+            }]
+        );
+        p_managed_after.close_fd(uvm_managed.guest_fd).unwrap();
+        assert!(p_managed_after.check_checkpointable().is_ok());
     }
 }

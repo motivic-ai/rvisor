@@ -334,6 +334,7 @@ mod tests {
                 open_flags: 2,
                 capabilities: CapabilityMask::DEFAULT_COMPUTE,
                 non_savable: false,
+                uvm_mappings_untracked: false,
             })
             .collect();
         NvidiaUpgradeState {

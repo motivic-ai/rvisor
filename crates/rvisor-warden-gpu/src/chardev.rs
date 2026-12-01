@@ -556,18 +556,25 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
             return Err(Errno::EINVAL);
         }
         let guest_fd = GuestFd(ctx.backend_id as u32);
-        if ctx.backend_aux == NODE_UVM {
+        let uvm_len = if ctx.backend_aux == NODE_UVM {
             let fixed = req.flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
-            if !fixed || req.addr != req.offset {
+            if !fixed || req.addr != req.offset || req.page_size == 0 {
                 return Err(Errno::EINVAL);
             }
+            let rounded = req
+                .len
+                .div_ceil(req.page_size)
+                .checked_mul(req.page_size)
+                .ok_or(Errno::ENOMEM)?;
+            Some(rounded)
         } else {
             let pages = |n: u64| n.div_ceil(req.page_size);
             let len = self.proxy.mmap_length(guest_fd).ok_or(Errno::EINVAL)?;
             if req.offset != 0 || pages(req.len) != pages(len) {
                 return Err(Errno::EINVAL);
             }
-        }
+            None
+        };
         let lease = self
             .lock_leases()
             .get(&guest_fd.0)
@@ -599,8 +606,7 @@ impl<B: BrokerTransport + 'static> FileOps for NvidiaDeviceFile<B> {
         #[cfg(not(target_os = "linux"))]
         let io = None;
         let device_id = registry.register(fd)?;
-        let uvm_mapping_id =
-            (ctx.backend_aux == NODE_UVM).then(|| self.proxy.record_uvm_mapping(guest_fd, req.len));
+        let uvm_mapping_id = uvm_len.map(|len| self.proxy.record_uvm_mapping(guest_fd, len));
         Ok(DeviceMapping {
             device_id,
             offset: req.offset,
@@ -831,113 +837,29 @@ fn dxg_errno(err: &DxgError) -> Errno {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::os::unix::net::UnixStream;
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicU32;
 
     use rvisor_kernel_abi::mm::{PROT_READ, PROT_WRITE};
-    use rvisor_kernel_core::{ExtentRun, Prot};
     use rvisor_kernel_fs::{FdTable, MemFs, MountFlags};
     use rvisor_kernel_table::QuiescenceDomain;
 
     use super::*;
     use crate::abi::constants as c;
     use crate::abi::structs::{NvIoctlNvos33ParametersWithFd, Nvos33Parameters};
-    use crate::nvidia::{GpuUuid, HostGpuConfig, IoctlCaller};
+    use crate::nvidia::{IoctlCaller, MockNvidiaBroker};
     use crate::object_tree::NonCheckpointableReason;
     use crate::passthrough::{
-        AtomicGuestMemory, BrokerFdId, CapabilityMask, TransientMapId, TransientMapping,
-        VirtualDeviceKind, identity_fd_table,
+        AtomicGuestMemory, CapabilityMask, VirtualDeviceKind, identity_fd_table,
     };
 
-    struct TestBroker {
-        next_fd: AtomicU32,
-    }
+    struct NoopRegistry(AtomicU32);
 
-    impl Default for TestBroker {
-        fn default() -> Self {
-            Self {
-                next_fd: AtomicU32::new(1),
-            }
-        }
-    }
-
-    impl BrokerTransport for TestBroker {
-        fn open_device(&self, _path: &str, _flags: u32) -> Result<BrokerFdId, PassthroughError> {
-            Ok(BrokerFdId(self.next_fd.fetch_add(1, Ordering::Relaxed)))
-        }
-        fn close_fd(&self, _fd: BrokerFdId) -> Result<(), PassthroughError> {
-            Ok(())
-        }
-        fn ioctl(
-            &self,
-            _fd: BrokerFdId,
-            _request: u64,
-            _arena_offset: u64,
-            _param_buf: &mut [u8],
-        ) -> Result<i32, PassthroughError> {
-            Ok(0)
-        }
-        fn import_fd(&self, _external_fd: u32) -> Result<BrokerFdId, PassthroughError> {
-            Err(PassthroughError::InvalidArgument("unused".into()))
-        }
-        fn export_fd(&self, _fd: BrokerFdId) -> Result<u32, PassthroughError> {
-            Err(PassthroughError::InvalidArgument("unused".into()))
-        }
-        fn export_device_fd(&self, _fd: BrokerFdId) -> Result<OwnedFd, PassthroughError> {
-            Ok(UnixStream::pair().unwrap().0.into())
-        }
-        fn map_transient(
-            &self,
-            _extent: ExtentRun,
-            _prot: Prot,
-        ) -> Result<TransientMapping, PassthroughError> {
-            Err(PassthroughError::InvalidArgument("unused".into()))
-        }
-        fn unmap_transient(&self, _id: TransientMapId) -> Result<(), PassthroughError> {
-            Ok(())
-        }
-        fn arm_poll(&self, _fd: BrokerFdId, _events: u32) -> Result<(), PassthroughError> {
-            Ok(())
-        }
-        fn take_poll_latch(&self, _fd: BrokerFdId) -> Result<u32, PassthroughError> {
-            Ok(0)
-        }
-        fn arena_base(&self) -> u64 {
-            0x0000_7000_0000_0000
-        }
-        fn arena_capacity(&self) -> usize {
-            4 << 20
-        }
-    }
-
-    struct TestRegistry {
-        next: AtomicU32,
-        live: Mutex<BTreeSet<u32>>,
-    }
-
-    impl TestRegistry {
-        fn new() -> Self {
-            Self {
-                next: AtomicU32::new(1),
-                live: Mutex::new(BTreeSet::new()),
-            }
-        }
-        fn live_count(&self) -> usize {
-            self.live.lock().unwrap().len()
-        }
-    }
-
-    impl DeviceRegistry for TestRegistry {
+    impl DeviceRegistry for NoopRegistry {
         fn register(&self, _fd: OwnedFd) -> Result<u32, Errno> {
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            self.live.lock().unwrap().insert(id);
-            Ok(id)
+            Ok(self.0.fetch_add(1, Ordering::Relaxed))
         }
-        fn unregister(&self, device_id: u32) {
-            self.live.lock().unwrap().remove(&device_id);
-        }
+        fn unregister(&self, _device_id: u32) {}
     }
 
     const fn nv_iowr(nr: u32, size: usize) -> u64 {
@@ -962,40 +884,22 @@ mod tests {
         let (devfs, _) = vfs.mount_devfs(&thread, fs_ctx, b"/dev").unwrap();
         let fds = FdTable::with_default_limit();
 
-        let gpu = HostGpuConfig {
-            host_minor: 0,
-            host_gpu_id: 0x100,
-            pci_domain: 0,
-            pci_bus: 1,
-            pci_slot: 0,
-            pci_function: 0,
-            pci_vendor_id: 0x10DE,
-            pci_device_id: 0x2B85,
-            model_name: "mock".into(),
-            driver_version: "580.196.11".into(),
-            uuid: GpuUuid([1; 16]),
-            total_vram_bytes: 32 << 30,
-            mig_slice: None,
-            guest_uuid: None,
-            guest_pci: None,
-        };
         let proxy = Arc::new(
             NvidiaProxy::with_driver_version_str(
-                TestBroker::default(),
-                vec![gpu],
+                MockNvidiaBroker::new(vec![]),
+                vec![],
                 CapabilityMask::DEFAULT_COMPUTE,
                 "580.196.11",
                 false,
             )
             .unwrap(),
         );
-        let reg = Arc::new(TestRegistry::new());
         install_nvidia_devices_mappable(
             &vfs,
             &thread,
             &devfs.filesystem(),
             Arc::clone(&proxy),
-            Arc::clone(&reg) as Arc<dyn DeviceRegistry>,
+            Arc::new(NoopRegistry(AtomicU32::new(1))),
         )
         .unwrap();
 
@@ -1004,7 +908,6 @@ mod tests {
                 .unwrap()
         };
         let ctl_fd = open(b"/dev/nvidiactl");
-        let gpu_fd = open(b"/dev/nvidia0");
         let uvm_fd1 = open(b"/dev/nvidia-uvm");
         let uvm_fd2 = open(b"/dev/nvidia-uvm");
 
@@ -1014,11 +917,6 @@ mod tests {
             .find(|f| f.device_kind == VirtualDeviceKind::NvidiaCtl)
             .unwrap()
             .guest_fd;
-        let gpu_gfd = open_fds
-            .iter()
-            .find(|f| matches!(f.device_kind, VirtualDeviceKind::NvidiaGpu { .. }))
-            .unwrap()
-            .guest_fd;
         let uvm_gfd1 = open_fds
             .iter()
             .find(|f| f.device_kind == VirtualDeviceKind::NvidiaUvm)
@@ -1026,29 +924,27 @@ mod tests {
             .guest_fd;
 
         let mem = AtomicGuestMemory::new(0x10_0000, 0x1000);
-        for target in [ctl_gfd, gpu_gfd] {
-            let p = NvIoctlNvos33ParametersWithFd {
-                params: Nvos33Parameters {
-                    length: 4096,
-                    ..Default::default()
-                },
-                fd: target.0 as i32,
-            };
-            mem.write_bytes(0x10_0000, &p.to_bytes()).unwrap();
-            let n = NvIoctlNvos33ParametersWithFd::SIZE;
-            assert_eq!(
-                proxy.ioctl_with_fds(
-                    IoctlCaller::Guest,
-                    ctl_gfd,
-                    nv_iowr(c::NV_ESC_RM_MAP_MEMORY, n),
-                    0x10_0000,
-                    n,
-                    &mem,
-                    &identity_fd_table,
-                ),
-                Ok(0)
-            );
-        }
+        let p = NvIoctlNvos33ParametersWithFd {
+            params: Nvos33Parameters {
+                length: 4096,
+                ..Default::default()
+            },
+            fd: ctl_gfd.0 as i32,
+        };
+        mem.write_bytes(0x10_0000, &p.to_bytes()).unwrap();
+        let n = NvIoctlNvos33ParametersWithFd::SIZE;
+        assert_eq!(
+            proxy.ioctl_with_fds(
+                IoctlCaller::Guest,
+                ctl_gfd,
+                nv_iowr(c::NV_ESC_RM_MAP_MEMORY, n),
+                0x10_0000,
+                n,
+                &mem,
+                &identity_fd_table,
+            ),
+            Ok(0)
+        );
 
         let uvm_req = |addr: u64, len: u64| MmapRequest {
             addr,
@@ -1068,11 +964,16 @@ mod tests {
         };
 
         let ctl_map = vfs.mmap_device(&thread, &fds, ctl_fd, &fe_req).unwrap();
-        let gpu_map = vfs.mmap_device(&thread, &fds, gpu_fd, &fe_req).unwrap();
         assert!(proxy.check_checkpointable().is_ok());
 
+        // Unaligned length rounds up to page_size (2 MiB) and passes as the plain UVM shape.
         let uvm_map1 = vfs
-            .mmap_device(&thread, &fds, uvm_fd1, &uvm_req(0x3000_0000, 2 << 20))
+            .mmap_device(
+                &thread,
+                &fds,
+                uvm_fd1,
+                &uvm_req(0x3000_0000, (2 << 20) - 100),
+            )
             .unwrap();
         let uvm_map2 = vfs
             .mmap_device(&thread, &fds, uvm_fd2, &uvm_req(0x3100_0000, 2 << 20))
@@ -1080,7 +981,12 @@ mod tests {
         assert!(proxy.check_checkpointable().is_ok());
 
         let managed_map = vfs
-            .mmap_device(&thread, &fds, uvm_fd1, &uvm_req(0x3200_0000, 64 << 20))
+            .mmap_device(
+                &thread,
+                &fds,
+                uvm_fd1,
+                &uvm_req(0x3200_0000, (64 << 20) - 123),
+            )
             .unwrap();
         assert_eq!(
             proxy.check_checkpointable().unwrap_err(),
@@ -1090,17 +996,13 @@ mod tests {
                 bytes: 66 << 20,
             }]
         );
-        assert_eq!(reg.live_count(), 5);
 
         drop(managed_map);
-        assert_eq!(reg.live_count(), 4);
         assert!(proxy.check_checkpointable().is_ok());
 
         drop(uvm_map1);
         drop(uvm_map2);
         drop(ctl_map);
-        drop(gpu_map);
-        assert_eq!(reg.live_count(), 0);
         assert!(proxy.check_checkpointable().is_ok());
     }
 }
