@@ -111,14 +111,24 @@ class Guest:
 
 def host_call(args, platform, argv):
     bits = ['python3', '-c', (HERE / 'host.py').read_text()]
-    if platform == 'runsc':
+    if platform == 'runsc' or args.io_scopes:
         bits = ['sudo', '-n', *bits]
     cmd = ['ssh', '-T', '--', args.host, shlex.join(bits)] if args.host else bits
     config = dict(root=args.host_root, platform=platform, argv=argv, timeout=args.timeout, memory=args.memory)
+    if args.io_scopes:
+        config['io_monitor'] = (HERE / 'io_account.py').read_text()
     response = subprocess.run(cmd, input=json.dumps(config), text=True, capture_output=True, timeout=args.timeout+20)
     if response.returncode:
         raise ValueError(response.stderr[-800:])
     return json.loads(response.stdout)
+
+
+def observe_scopes(args, provider):
+    scopes = json.loads(args.io_scopes.read_text())[provider]
+    cmd = ['sudo', '-n', 'python3', '-c', (HERE / 'io_account.py').read_text(), 'sample', json.dumps(scopes)]
+    if args.host:
+        cmd = ['ssh', '-T', '--', args.host, shlex.join(cmd)]
+    return json.loads(subprocess.check_output(cmd, text=True, timeout=10))
 
 
 def check_host_tools(args, packed):
@@ -144,6 +154,7 @@ def main():
     p.add_argument('--bundle', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--runs', type=int, default=5)
+    p.add_argument('--io-scopes', type=Path, help='optional SDK worker cgroup globs for an independent I/O accounting pass')
     p.add_argument('--memory', type=int, default=2048)
     p.add_argument('--timeout', type=int, default=60)
     p.add_argument('--rvisor-image', default='ubuntu')
@@ -178,7 +189,15 @@ def main():
                     row = dict(kind='sample', run=i+1, platform=platform, workload=name)
                     start = time.monotonic()
                     try:
-                        response = guests[platform].run(jobs[name]) if platform in guests else host_call(args, platform, jobs[name])
+                        if platform in guests:
+                            prior = observe_scopes(args, platform) if args.io_scopes else None
+                            response = guests[platform].run(jobs[name])
+                            if prior is not None:
+                                after = observe_scopes(args, platform)
+                                time.sleep(1)
+                                response['block_io'] = {'before':prior, 'return':after, 'settle':observe_scopes(args, platform)}
+                        else:
+                            response = host_call(args, platform, jobs[name])
                         row.update(response)
                         if response['exit_code']:
                             raise ValueError('workload exit ' + str(response['exit_code']))

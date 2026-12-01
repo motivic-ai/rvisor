@@ -36,10 +36,15 @@ def execute(config):
                    '--ignore-cgroups', '--network=none', '--overlay2=none', 'run', '--bundle', str(bundle), 'bench-' + uuid.uuid4().hex]
         unit = 'runtime-workload-' + uuid.uuid4().hex + '.scope'
         scope = ['systemd-run', '--scope', '--quiet', '--unit=' + unit, '-p', 'CPUQuota=100%', '-p', f'MemoryMax={config["memory"]}M']
+        if config.get('io_monitor'):
+            scope += ['-p', 'IOAccounting=yes']
+            cmd = ['python3', '-c', config['io_monitor'], 'exec', *cmd]
         if os.geteuid() != 0:
             scope.append('--user')
         try:
             proc = subprocess.run([*scope, '--', *cmd], cwd=work, text=True, errors='replace', capture_output=True, timeout=config['timeout'])
+            if config.get('io_monitor') and proc.returncode == 0:
+                return json.loads(proc.stdout)
             return {'exit_code': proc.returncode, 'stdout': proc.stdout, 'stderr': proc.stderr}
         except subprocess.TimeoutExpired as err:
             systemctl = ['systemctl'] if os.geteuid() == 0 else ['systemctl', '--user']
