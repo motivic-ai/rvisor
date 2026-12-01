@@ -84,7 +84,7 @@ def gh(path, payload=None, method=None, *, missing_ok=False):
 
 def vm(app, arch, image, *args, **kwargs):
     return modal.Sandbox.create(
-        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(4096, 32768),
+        *args, app=app, image=image, runtime="vm", cpu=(2, 12), memory=(16384, 32768),
         timeout=2700, experimental_options={"performance_sensitive": True} if arch == "x86_64" else {},
         **kwargs,
     )

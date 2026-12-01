@@ -93,7 +93,9 @@ def commands(revision, arch, *, source=None):
 
 
 def devices(sb):
-    run_guest(sb, "chgrp runner /dev/net/tun\nchmod g+rw /dev/net/tun\n", login=False)
+    # The same machine settings start.sh gives the job's own VM.
+    run_guest(sb, "chgrp runner /dev/net/tun\nchmod g+rw /dev/net/tun\n"
+                  "sysctl -q -w net.ipv4.tcp_mem='92568 123424 185136'\n", login=False)
 
 
 def digest(names):
