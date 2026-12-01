@@ -9,6 +9,7 @@
 use core::ffi::{c_int, c_long, c_void};
 use std::os::fd::RawFd;
 
+use rvisor_kernel_abi::signal::SIG_SETMASK;
 use rvisor_kernel_core::PlatformError;
 
 // ---------------------------------------------------------------------------
@@ -184,6 +185,35 @@ pub(super) fn kvm_ioctl(fd: RawFd, req: c_long, arg: c_long) -> Result<c_long, i
     }
 }
 
+struct SignalBlockGuard {
+    old_mask: u64,
+}
+
+impl SignalBlockGuard {
+    fn block_all() -> Result<Self, i32> {
+        let all_masked = !0u64;
+        let mut old_mask = 0u64;
+        crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&all_masked), Some(&mut old_mask))?;
+        Ok(Self { old_mask })
+    }
+}
+
+impl Drop for SignalBlockGuard {
+    fn drop(&mut self) {
+        let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.old_mask), None);
+    }
+}
+
+// Block all signals around KVM_RESET_DIRTY_RINGS: the kernel stops early on a
+// pending signal, returns the partial count as success, and can leave entries
+// reset without re-write-protecting their pages, so retrying cannot recover
+// them.
+pub(super) fn reset_dirty_rings(vm_fd: RawFd) -> Result<usize, i32> {
+    let _sig_guard = SignalBlockGuard::block_all()?;
+    let cleared = kvm_ioctl(vm_fd, KVM_RESET_DIRTY_RINGS, 0)?;
+    usize::try_from(cleared).map_err(|_| EIO)
+}
+
 pub(super) fn alloc_anon_ram(len: usize) -> Result<usize, PlatformError> {
     // SAFETY: `len` is non-zero and page-aligned; allocates swappable private anonymous memory.
     let ptr = unsafe {
@@ -208,5 +238,51 @@ pub(super) fn unmap_ram(base: usize, len: usize) {
         unsafe {
             let _ = munmap(base as *mut c_void, len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rvisor_kernel_abi::signal::{SIGKILL, SIGSTOP, SIGUSR1, SIGUSR2};
+
+    use super::*;
+
+    fn current_sigmask() -> u64 {
+        let mut mask = 0u64;
+        crate::sys::rt_sigprocmask(SIG_SETMASK, None, Some(&mut mask))
+            .expect("read current signal mask");
+        mask
+    }
+
+    struct RestoreMaskOnDrop(u64);
+
+    impl Drop for RestoreMaskOnDrop {
+        fn drop(&mut self) {
+            let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.0), None);
+        }
+    }
+
+    #[test]
+    fn signal_block_guard_blocks_all_and_restores_previous_mask() {
+        let all_blockable = !((1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1)));
+        let initial_mask = current_sigmask();
+        let _restore = RestoreMaskOnDrop(initial_mask);
+
+        {
+            let _guard = SignalBlockGuard::block_all().expect("block_all");
+            assert_eq!(current_sigmask(), all_blockable);
+        }
+        assert_eq!(current_sigmask(), initial_mask);
+
+        let preset = (1u64 << (SIGUSR1 - 1)) | (1u64 << (SIGUSR2 - 1));
+        crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&preset), None)
+            .expect("set preset signal mask");
+        assert_eq!(current_sigmask(), preset);
+
+        {
+            let _guard = SignalBlockGuard::block_all().expect("block_all with preset");
+            assert_eq!(current_sigmask(), all_blockable);
+        }
+        assert_eq!(current_sigmask(), preset);
     }
 }
