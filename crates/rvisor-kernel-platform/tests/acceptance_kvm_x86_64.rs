@@ -6,6 +6,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use core::ffi::{c_int, c_long};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -14,7 +15,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rvisor_kernel_abi::signal::{BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
+use rvisor_kernel_abi::signal::{
+    BUS_ADRALN, SI_KERNEL, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, SIGUSR1,
+};
 use rvisor_kernel_arch::x86_64::{
     FpState, PAGE_SIZE, SIGRETURN_TRAMPOLINE, X86_64, X86_64_LAYOUT, XFEATURE_MASK_FPSSE,
     XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256,
@@ -5416,4 +5419,208 @@ fn kvm_x86_64_repeated_ring3_kicks_preserve_state_and_advance() {
             .expect("KvmPlatform::with_registry_without_sync_regs");
     assert!(!kvm_no_sync.has_sync_regs());
     run_repeated_ring3_kicks_case(Arc::new(kvm_no_sync));
+}
+
+const SYS_GETTID: c_long = 186;
+const SYS_TGKILL: c_long = 234;
+
+unsafe extern "C" {
+    #[link_name = "syscall"]
+    fn host_syscall(num: c_long, ...) -> c_long;
+}
+
+fn current_tid() -> c_int {
+    // SAFETY: `SYS_gettid` takes no arguments and always returns the calling thread ID.
+    unsafe { host_syscall(SYS_GETTID) as c_int }
+}
+
+fn send_signal_to_thread(tid: c_int, sig: c_int) {
+    let pid = std::process::id() as c_int;
+    // SAFETY: `SYS_tgkill` takes integer thread-group ID, thread ID, and signal number.
+    unsafe {
+        let _ = host_syscall(SYS_TGKILL, pid as c_long, tid as c_long, sig as c_long);
+    }
+}
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn read_bytes(base: usize, offset: usize, dst: &mut [u8]) {
+    // SAFETY: Caller passes an active host backing mapping covering `[offset..offset + dst.len())`.
+    unsafe {
+        core::ptr::copy_nonoverlapping((base + offset) as *const u8, dst.as_mut_ptr(), dst.len());
+    }
+}
+
+fn apply_dirty_ranges(copy: &mut [u8], base: usize, region: RegionId, ranges: &[DirtyRange]) {
+    for r in ranges {
+        if r.region != region {
+            continue;
+        }
+        let start = (r.page_offset as usize) * PAGE;
+        let len = (r.page_count as usize) * PAGE;
+        read_bytes(base, start, &mut copy[start..start + len]);
+    }
+}
+
+#[test]
+fn kvm_take_dirty_survives_signals_during_the_ring_reset() {
+    let Some(probe) = try_kvm() else {
+        return;
+    };
+    if probe.dirty_mode() != KvmDirtyMode::DirtyRing {
+        eprintln!(
+            "skipping KVM dirty-ring test: host KVM dirty mode is {:?}, not DirtyRing",
+            probe.dirty_mode()
+        );
+        return;
+    }
+    drop(probe);
+
+    run_bounded(Duration::from_secs(20), move |note| {
+        const TARGET_PAGES: usize = 3000;
+        const FIRST_TARGET_PAGE: usize = 17;
+        const DATA_LEN: usize = 16 * 1024 * 1024; // 4096 pages (8 x 2 MiB)
+
+        let host = LinuxHost::new();
+        let kvm =
+            KvmPlatform::with_registry_and_dirty_mode(host.registry(), KvmDirtyMode::DirtyRing)
+                .expect("KvmPlatform(DirtyRing)");
+
+        let code_reg = host.alloc_backing(PAGE).expect("alloc code");
+        write_bytes(code_reg.base, 0, &DIRTY_LOOP_CODE);
+        let data_reg = host.alloc_backing(DATA_LEN).expect("alloc 16 MiB data");
+
+        let space = kvm.new_address_space().expect("new_address_space");
+        let vcpu = kvm
+            .new_vcpu(&VcpuConfig {
+                id: VcpuId(0),
+                ..Default::default()
+            })
+            .expect("new_vcpu");
+
+        let code_va = 0x0040_0000u64;
+        let data_va = 0x0080_0000u64;
+        kvm.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+        kvm.map(
+            space,
+            GuestRange::new(data_va, DATA_LEN as u64),
+            MapSource::Extents(ExtentRun {
+                region: data_reg.id,
+                offset: 0,
+                len: DATA_LEN as u64,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map 16 MiB data");
+
+        let mut warm = X86_64::init_user_regs(code_va, 0x0041_0000);
+        warm.rsi = 0;
+        assert_eq!(kvm.run(vcpu, space, &mut warm).unwrap(), Exit::Syscall);
+
+        kvm.set_dirty_tracking(true)
+            .expect("set_dirty_tracking(true)");
+
+        let mut copy = vec![0u8; DATA_LEN];
+        read_bytes(data_reg.base, 0, &mut copy);
+
+        note("pass 1: guest writes 3000 pages".into());
+        let mut regs1 = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs1.rdi = data_va + (FIRST_TARGET_PAGE as u64) * PAGE_SIZE;
+        regs1.rsi = TARGET_PAGES as u64;
+        regs1.rdx = PAGE_SIZE;
+        regs1.rcx = 0x11;
+        assert_eq!(kvm.run(vcpu, space, &mut regs1).unwrap(), Exit::Syscall);
+        assert_eq!(regs1.rsi, 0, "pass 1 must write all {TARGET_PAGES} pages");
+
+        note("take_dirty under SIGUSR1 storm".into());
+        let target_tid = current_tid();
+        let stop_storm = AtomicBool::new(false);
+        let signals_sent = AtomicU64::new(0);
+        let dirty1 = std::thread::scope(|s| {
+            let storm = s.spawn(|| {
+                while !stop_storm.load(Ordering::Relaxed) {
+                    send_signal_to_thread(target_tid, SIGUSR1);
+                    signals_sent.fetch_add(1, Ordering::Release);
+                }
+            });
+            let _stop_storm = SetOnDrop(&stop_storm);
+
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while signals_sent.load(Ordering::Acquire) < 32 && Instant::now() < wait_deadline {
+                std::thread::yield_now();
+            }
+            assert!(
+                signals_sent.load(Ordering::Acquire) >= 32,
+                "signal storm thread did not start"
+            );
+
+            let dirty = kvm.take_dirty().expect("take_dirty under SIGUSR1 storm");
+
+            stop_storm.store(true, Ordering::Release);
+            storm.join().expect("storm thread panicked");
+            dirty
+        });
+        apply_dirty_ranges(&mut copy, data_reg.base, data_reg.id, &dirty1.ranges);
+
+        note("pass 2: guest overwrites the same 3000 pages".into());
+        let mut regs2 = X86_64::init_user_regs(code_va, 0x0041_0000);
+        regs2.rdi = data_va + (FIRST_TARGET_PAGE as u64) * PAGE_SIZE;
+        regs2.rsi = TARGET_PAGES as u64;
+        regs2.rdx = PAGE_SIZE;
+        regs2.rcx = 0x22;
+        assert_eq!(kvm.run(vcpu, space, &mut regs2).unwrap(), Exit::Syscall);
+        assert_eq!(regs2.rsi, 0, "pass 2 must write all {TARGET_PAGES} pages");
+
+        note("final take_dirty".into());
+        let dirty2 = kvm.take_dirty().expect("final take_dirty");
+        apply_dirty_ranges(&mut copy, data_reg.base, data_reg.id, &dirty2.ranges);
+
+        let mut actual = vec![0u8; DATA_LEN];
+        read_bytes(data_reg.base, 0, &mut actual);
+        if copy != actual {
+            let total_pages = DATA_LEN / PAGE;
+            let mismatched_pages: usize = (0..total_pages)
+                .filter(|&p| {
+                    let s = p * PAGE;
+                    copy[s..s + PAGE] != actual[s..s + PAGE]
+                })
+                .count();
+            let target_mismatched: usize = (FIRST_TARGET_PAGE..FIRST_TARGET_PAGE + TARGET_PAGES)
+                .filter(|&p| {
+                    let s = p * PAGE;
+                    copy[s..s + PAGE] != actual[s..s + PAGE]
+                })
+                .count();
+            panic!(
+                "monitor copy diverged from guest memory: {mismatched_pages} mismatched pages total \
+                 ({target_mismatched}/{TARGET_PAGES} target pages lost; \
+                 dirty1_pages={}, dirty2_pages={})",
+                expand_dirty_ranges(&dirty1.ranges, data_reg.id).len(),
+                expand_dirty_ranges(&dirty2.ranges, data_reg.id).len(),
+            );
+        }
+
+        kvm.set_dirty_tracking(false)
+            .expect("set_dirty_tracking(false)");
+        kvm.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        kvm.destroy_address_space(space).expect("destroy space");
+        host.release_region(data_reg.id).expect("release data");
+        host.release_region(code_reg.id).expect("release code");
+    });
 }

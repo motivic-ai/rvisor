@@ -20,6 +20,7 @@ pub enum Personality {
     Gpuio,
     Data,
     Bare,
+    ImageBuild,
 }
 
 impl Personality {
@@ -32,6 +33,7 @@ impl Personality {
             "gpuio" => Some(Self::Gpuio),
             "data" => Some(Self::Data),
             "bare" => Some(Self::Bare),
+            "image-build" => Some(Self::ImageBuild),
             _ => None,
         }
     }
@@ -60,6 +62,7 @@ impl Personality {
             Self::Gpuio => "gpuio",
             Self::Data => "data",
             Self::Bare => "bare",
+            Self::ImageBuild => "image-build",
         }
     }
 
@@ -67,7 +70,7 @@ impl Personality {
     pub const fn usage(self) -> &'static str {
         match self {
             Self::Worker => {
-                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data|bare>] [OPTIONS]\n\n\
+                "Usage: rvisor-worker [--personality <worker|pager|switch|gpuio|data|bare|image-build>] [OPTIONS]\n\n\
                  Per-machine worker bundle supervisor.\n\n\
                  Required options (worker personality):\n\
                    --control-plane <host:port>   Control-plane endpoint to join\n\
@@ -103,6 +106,7 @@ impl Personality {
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
+                   --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
@@ -137,6 +141,12 @@ impl Personality {
                  --exit-journal <path> --job-dir <dir>\n\n\
                  Started by the worker for one bare job: runs the job's executable with no \
                  warden, kills it when the lease runs out, and speaks the warden control protocol.\n"
+            }
+            Self::ImageBuild => {
+                "Usage: rvisor-worker --personality image-build --control-socket <path> --blob-dir <dir> \
+                 --exit-journal <path> --job-dir <dir>\n\n\
+                 Started by the worker for one image build job: executes the build spec against \
+                 the shared blob store, persists the receipt id, and speaks the warden control protocol.\n"
             }
         }
     }
@@ -473,18 +483,19 @@ where
             i += 1;
             let Some(val) = raw.get(i) else {
                 return Err(
-                    "--personality requires a value (worker|pager|switch|gpuio|data|bare)".into(),
+                    "--personality requires a value (worker|pager|switch|gpuio|data|bare|image-build)"
+                        .into(),
                 );
             };
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, bare, or image-build)"
                 )
             })?;
         } else if !after_double_dash && let Some(val) = arg.strip_prefix("--personality=") {
             personality = Personality::parse(val).ok_or_else(|| {
                 format!(
-                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, or bare)"
+                    "unknown --personality `{val}` (expected worker, pager, switch, gpuio, data, bare, or image-build)"
                 )
             })?;
         } else {
@@ -538,6 +549,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
     let mut net = false;
+    let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
 
     let mut i = 0;
@@ -598,6 +610,13 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                             "invalid --net-egress-block value `{raw}` (want <ipv4>:<port>:<count>)"
                         )
                     })?);
+            }
+            "--net-tunnel-bind" => {
+                let raw = next_val("--net-tunnel-bind")?;
+                net_config.tunnel_bind = raw.parse().map_err(|e| {
+                    format!("invalid --net-tunnel-bind value `{raw}` (want <ip:port>): {e}")
+                })?;
+                net_tunnel_bind_set = true;
             }
             "--egress-uplink" => {
                 let raw = next_val("--egress-uplink")?;
@@ -742,8 +761,11 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let blob_dir = blob_dir.ok_or_else(|| "missing required option --blob-dir <dir>".to_owned())?;
     let journal_dir =
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
-    if !net && net_config != NetConfig::default() {
-        return Err("--net-tenant, --net-egress-block, and --egress-uplink* need --net".into());
+    if !net && (net_tunnel_bind_set || net_config != NetConfig::default()) {
+        return Err(
+            "--net-tenant, --net-egress-block, --net-tunnel-bind, and --egress-uplink* need --net"
+                .into(),
+        );
     }
     if net_config.egress_uplink != EgressUplinkMode::Host
         && (!net_config.egress_uplink_allow.is_empty() || !net_config.egress_uplink_deny.is_empty())
@@ -845,6 +867,7 @@ pub fn main_entry() -> i32 {
                 }
             },
             Personality::Bare => crate::bare::run_bare_main(&args),
+            Personality::ImageBuild => crate::bare::run_image_build_main(&args),
             Personality::Worker => unreachable!("RunPersonality is only produced for non-worker"),
         },
         Ok(CliAction::RunWorker(config)) => match crate::worker::run(config) {
@@ -1045,6 +1068,43 @@ mod tests {
                 parse(&["--net", "--net-egress-block", bad]).is_err(),
                 "{bad}"
             );
+        }
+
+        // `--net-tunnel-bind` parses IPv4 and bracketed IPv6 in both space and `=` forms.
+        assert_eq!(
+            parse(&["--net", "--net-tunnel-bind", "0.0.0.0:45000"]),
+            Ok(Some(NetConfig {
+                tunnel_bind: "0.0.0.0:45000".parse().unwrap(),
+                ..NetConfig::default()
+            }))
+        );
+        assert_eq!(
+            parse(&["--net", "--net-tunnel-bind=[::1]:45001"]),
+            Ok(Some(NetConfig {
+                tunnel_bind: "[::1]:45001".parse().unwrap(),
+                ..NetConfig::default()
+            }))
+        );
+
+        // `--net-tunnel-bind` requires `--net`, even when given the default address.
+        for addr in ["0.0.0.0:45000", "127.0.0.1:0"] {
+            let err = parse(&["--net-tunnel-bind", addr]).unwrap_err();
+            assert!(err.contains("--net"), "{err}");
+        }
+
+        // Malformed or missing `--net-tunnel-bind` values fail with a clear error.
+        let err = parse(&["--net", "--net-tunnel-bind"]).unwrap_err();
+        assert!(err.contains("--net-tunnel-bind"), "{err}");
+        for bad in [
+            "",
+            "not-an-addr",
+            "127.0.0.1",
+            "::1:45001",
+            "127.0.0.1:99999",
+            "localhost:45000",
+        ] {
+            let err = parse(&["--net", "--net-tunnel-bind", bad]).unwrap_err();
+            assert!(err.contains("--net-tunnel-bind"), "{bad}: {err}");
         }
     }
 
@@ -1436,5 +1496,22 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn personality_image_build_extracts_and_forwards_rest() {
+        let act = parse_args(
+            "rvisor-worker",
+            ["--personality", "image-build", "--socket", "/a"],
+        )
+        .expect("image-build personality");
+        assert_eq!(
+            act,
+            CliAction::RunPersonality {
+                personality: Personality::ImageBuild,
+                args: vec!["--socket".into(), "/a".into()],
+            }
+        );
+        assert_eq!(Personality::ImageBuild.name(), "image-build");
     }
 }

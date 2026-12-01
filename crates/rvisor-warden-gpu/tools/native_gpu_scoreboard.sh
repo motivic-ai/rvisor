@@ -80,6 +80,8 @@ build_columns() {
             local _ns_list _ns
             IFS=',' read -ra _ns_list <<< "$SPLIT_SPIN_NS"
             for _ns in "${_ns_list[@]}"; do
+                _ns="${_ns#"${_ns%%[![:space:]]*}"}"
+                _ns="${_ns%"${_ns##*[![:space:]]}"}"
                 [ -n "$_ns" ] && SPLIT_COLS+=("interposed-ns-$_ns")
             done
         fi
@@ -155,6 +157,8 @@ if [ "$SELF_TEST" = 1 ]; then
     [ "${COLUMNS[*]}" = "native runsc-systrap runsc-kvm interposed" ] || { echo "FAIL default columns: ${COLUMNS[*]}"; exit 1; }
     SCOREBOARD_SPLIT=1 SPLIT_SPIN_NS="10000,50000" build_columns
     [ "${COLUMNS[*]}" = "native runsc-systrap runsc-kvm interposed passthrough interposed-spin interposed-ns-10000 interposed-ns-50000 interposed-pinned" ] || { echo "FAIL split columns: ${COLUMNS[*]}"; exit 1; }
+    SCOREBOARD_SPLIT=1 SPLIT_SPIN_NS=$' 10000 ,\t50000 , ' build_columns
+    [ "${COLUMNS[*]}" = "native runsc-systrap runsc-kvm interposed passthrough interposed-spin interposed-ns-10000 interposed-ns-50000 interposed-pinned" ] || { echo "FAIL split columns whitespace: ${COLUMNS[*]}"; exit 1; }
     column_variant interposed-spin
     [ "${VARIANT[*]}" = "RVISOR_GPUIO_SPIN=4096" ] || { echo "FAIL interposed-spin variant: ${VARIANT[*]}"; exit 1; }
     column_variant interposed-ns-10000
