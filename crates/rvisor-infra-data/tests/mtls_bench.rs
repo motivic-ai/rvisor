@@ -9,13 +9,13 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_infra_data::{
-    BinWriter, BoundAddress, CreateOrOpenReq, DataClient, DataServer, DataServerHandle,
+    BinWriter, BoundAddress, CreateOrOpenReq, DataClient, DataError, DataServer, DataServerHandle,
     DataService, ListenEndpoint, ObjectKind, Opcode,
 };
 use rvisor_infra_svid::{
@@ -170,6 +170,83 @@ fn proc_rss_kib_and_threads() -> (u64, usize) {
     (rss, threads)
 }
 
+/// Opens for every worker at once. Unlike a `Barrier`, a worker that died before reaching it
+/// strands nobody.
+#[derive(Default)]
+struct StartGate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StartGate {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Returns once every worker has reported its connect result, or at the first failure: a connect
+/// error, or a worker that died without reporting. Workers drop their sender after reporting.
+fn await_connected(rx: &mpsc::Receiver<Result<(), String>>, workers: usize) -> Result<(), String> {
+    for _ in 0..workers {
+        match rx.recv() {
+            Ok(result) => result?,
+            Err(_) => return Err("a worker thread died while connecting".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Releases the workers and returns the measured interval in seconds. After a failed connect it
+/// only releases them, with `stop` already set so none sends a request.
+fn open_and_measure(
+    connected: &Result<(), String>,
+    gate: &StartGate,
+    measuring: &AtomicBool,
+    stop: &AtomicBool,
+) -> f64 {
+    if connected.is_err() {
+        stop.store(true, Ordering::Release);
+        gate.open();
+        return 0.0;
+    }
+    gate.open();
+    thread::sleep(WARMUP);
+    let t_start = Instant::now();
+    measuring.store(true, Ordering::Release);
+    thread::sleep(MEASURE);
+    stop.store(true, Ordering::Release);
+    t_start.elapsed().as_secs_f64()
+}
+
+/// Joins every worker and stops the server, then reports a connect failure or a worker's panic.
+fn finish_workers<T>(
+    joins: Vec<thread::JoinHandle<Option<T>>>,
+    handle: DataServerHandle,
+    connected: Result<(), String>,
+    what: &str,
+) -> Vec<T> {
+    let joined: Vec<_> = joins.into_iter().map(thread::JoinHandle::join).collect();
+    handle.shutdown();
+    if let Err(err) = connected {
+        panic!("{what}: a client failed to connect ({err})");
+    }
+    joined
+        .into_iter()
+        .map(|j| match j {
+            Ok(sample) => sample.expect("every worker connected"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+        .collect()
+}
+
 fn trials_from_env() -> usize {
     std::env::var("MTLS_BENCH_TRIALS")
         .ok()
@@ -210,27 +287,30 @@ fn run_dict_get_case(
     payload_buf.write_bytes(b"k0007");
     let req_payload = Arc::new(payload_buf.as_slice().to_vec());
 
-    let start_barrier = Arc::new(Barrier::new(clients + 1));
+    let gate = Arc::new(StartGate::default());
+    let (connected_tx, connected_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let measuring = Arc::new(AtomicBool::new(false));
     let mut joins = Vec::with_capacity(clients);
 
     for _ in 0..clients {
-        let b = Arc::clone(&start_barrier);
+        let gate = Arc::clone(&gate);
+        let tx = connected_tx.clone();
         let st = Arc::clone(&stop);
         let ms = Arc::clone(&measuring);
         let pl = Arc::clone(&req_payload);
         let ccfg = Arc::clone(&fixture.client_cfg);
         joins.push(thread::spawn(move || {
-            let mut c = match mode {
-                TransportMode::Plain => DataClient::connect_tcp(addr).unwrap(),
-                TransportMode::Mtls => {
-                    DataClient::connect_tcp_tls_default_name(addr, ccfg).unwrap()
-                }
+            let connected = match mode {
+                TransportMode::Plain => DataClient::connect_tcp(addr),
+                TransportMode::Mtls => DataClient::connect_tcp_tls_default_name(addr, ccfg),
             };
+            let _ = tx.send(connected.as_ref().map(|_| ()).map_err(ToString::to_string));
+            drop(tx);
             let mut ops = 0u64;
             let mut lats = Vec::with_capacity(16_384);
-            b.wait();
+            gate.wait();
+            let mut c = connected.ok()?;
             while !st.load(Ordering::Relaxed) {
                 let rec = ms.load(Ordering::Relaxed);
                 let t0 = if rec { Some(Instant::now()) } else { None };
@@ -248,26 +328,21 @@ fn run_dict_get_case(
                     }
                 }
             }
-            (ops, lats)
+            Some((ops, lats))
         }));
     }
+    drop(connected_tx);
 
-    start_barrier.wait();
-    thread::sleep(WARMUP);
-    let t_start = Instant::now();
-    measuring.store(true, Ordering::Release);
-    thread::sleep(MEASURE);
-    stop.store(true, Ordering::Release);
-    let elapsed = t_start.elapsed().as_secs_f64();
+    let connected = await_connected(&connected_rx, clients);
+    let elapsed = open_and_measure(&connected, &gate, &measuring, &stop);
 
     let mut total_ops = 0u64;
     let mut all_lats = Vec::new();
-    for j in joins {
-        let (o, mut l) = j.join().unwrap();
+    let what = format!("{clients} {} clients", mode.label());
+    for (o, mut l) in finish_workers(joins, handle, connected, &what) {
         total_ops += o;
         all_lats.append(&mut l);
     }
-    handle.shutdown();
     all_lats.sort_unstable();
     WorkloadSample {
         rate: total_ops as f64 / elapsed,
@@ -294,27 +369,30 @@ fn run_counter_add_case(
     payload_buf.write_i64(1);
     let req_payload = Arc::new(payload_buf.as_slice().to_vec());
 
-    let start_barrier = Arc::new(Barrier::new(clients + 1));
+    let gate = Arc::new(StartGate::default());
+    let (connected_tx, connected_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let measuring = Arc::new(AtomicBool::new(false));
     let mut joins = Vec::with_capacity(clients);
 
     for _ in 0..clients {
-        let b = Arc::clone(&start_barrier);
+        let gate = Arc::clone(&gate);
+        let tx = connected_tx.clone();
         let st = Arc::clone(&stop);
         let ms = Arc::clone(&measuring);
         let pl = Arc::clone(&req_payload);
         let ccfg = Arc::clone(&fixture.client_cfg);
         joins.push(thread::spawn(move || {
-            let mut c = match mode {
-                TransportMode::Plain => DataClient::connect_tcp(addr).unwrap(),
-                TransportMode::Mtls => {
-                    DataClient::connect_tcp_tls_default_name(addr, ccfg).unwrap()
-                }
+            let connected = match mode {
+                TransportMode::Plain => DataClient::connect_tcp(addr),
+                TransportMode::Mtls => DataClient::connect_tcp_tls_default_name(addr, ccfg),
             };
+            let _ = tx.send(connected.as_ref().map(|_| ()).map_err(ToString::to_string));
+            drop(tx);
             let mut ops = 0u64;
             let mut lats = Vec::with_capacity(16_384);
-            b.wait();
+            gate.wait();
+            let mut c = connected.ok()?;
             while !st.load(Ordering::Relaxed) {
                 let rec = ms.load(Ordering::Relaxed);
                 let t0 = if rec { Some(Instant::now()) } else { None };
@@ -332,26 +410,21 @@ fn run_counter_add_case(
                     }
                 }
             }
-            (ops, lats)
+            Some((ops, lats))
         }));
     }
+    drop(connected_tx);
 
-    start_barrier.wait();
-    thread::sleep(WARMUP);
-    let t_start = Instant::now();
-    measuring.store(true, Ordering::Release);
-    thread::sleep(MEASURE);
-    stop.store(true, Ordering::Release);
-    let elapsed = t_start.elapsed().as_secs_f64();
+    let connected = await_connected(&connected_rx, clients);
+    let elapsed = open_and_measure(&connected, &gate, &measuring, &stop);
 
     let mut total_ops = 0u64;
     let mut all_lats = Vec::new();
-    for j in joins {
-        let (o, mut l) = j.join().unwrap();
+    let what = format!("{clients} {} clients", mode.label());
+    for (o, mut l) in finish_workers(joins, handle, connected, &what) {
         total_ops += o;
         all_lats.append(&mut l);
     }
-    handle.shutdown();
     all_lats.sort_unstable();
     WorkloadSample {
         rate: total_ops as f64 / elapsed,
@@ -534,38 +607,43 @@ fn run_scaling_tier(
     payload_buf.write_bytes(b"k0");
     let req_payload = Arc::new(payload_buf.as_slice().to_vec());
 
-    let connected_barrier = Arc::new(Barrier::new(WORKERS + 1));
-    let start_barrier = Arc::new(Barrier::new(WORKERS + 1));
+    let gate = Arc::new(StartGate::default());
+    let (connected_tx, connected_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let measuring = Arc::new(AtomicBool::new(false));
     let mut joins = Vec::with_capacity(WORKERS);
 
     let hs_wall_start = Instant::now();
     for _ in 0..WORKERS {
-        let cb = Arc::clone(&connected_barrier);
-        let sb = Arc::clone(&start_barrier);
+        let gate = Arc::clone(&gate);
+        let tx = connected_tx.clone();
         let st = Arc::clone(&stop);
         let ms = Arc::clone(&measuring);
         let pl = Arc::clone(&req_payload);
         let ccfg = Arc::clone(&fixture.client_cfg);
         joins.push(thread::spawn(move || {
-            let mut conns = Vec::with_capacity(conns_per_worker);
-            let mut hs_lats = Vec::with_capacity(conns_per_worker);
-            for _ in 0..conns_per_worker {
-                let t0 = Instant::now();
-                let mut c = match mode {
-                    TransportMode::Plain => DataClient::connect_tcp(addr).unwrap(),
-                    TransportMode::Mtls => {
-                        DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&ccfg)).unwrap()
-                    }
-                };
-                // Force full server-side TLS 1.3 handshake completion before recording handshake latency.
-                let _ = c.ping(1).unwrap();
-                hs_lats.push(t0.elapsed().as_nanos() as u64);
-                conns.push(c);
-            }
-            cb.wait();
-            sb.wait();
+            let connected = (|| -> Result<_, DataError> {
+                let mut conns = Vec::with_capacity(conns_per_worker);
+                let mut hs_lats = Vec::with_capacity(conns_per_worker);
+                for _ in 0..conns_per_worker {
+                    let t0 = Instant::now();
+                    let mut c = match mode {
+                        TransportMode::Plain => DataClient::connect_tcp(addr)?,
+                        TransportMode::Mtls => {
+                            DataClient::connect_tcp_tls_default_name(addr, Arc::clone(&ccfg))?
+                        }
+                    };
+                    // Force full server-side TLS 1.3 handshake completion before recording handshake latency.
+                    c.ping(1)?;
+                    hs_lats.push(t0.elapsed().as_nanos() as u64);
+                    conns.push(c);
+                }
+                Ok((conns, hs_lats))
+            })();
+            let _ = tx.send(connected.as_ref().map(|_| ()).map_err(ToString::to_string));
+            drop(tx);
+            gate.wait();
+            let (mut conns, hs_lats) = connected.ok()?;
 
             let mut ops = 0u64;
             let mut op_lats = Vec::with_capacity(8192);
@@ -588,32 +666,30 @@ fn run_scaling_tier(
                 }
             }
             drop(conns);
-            (ops, op_lats, hs_lats)
+            Some((ops, op_lats, hs_lats))
         }));
     }
+    drop(connected_tx);
 
-    connected_barrier.wait();
+    let connected = await_connected(&connected_rx, WORKERS);
     let hs_wall_ms = hs_wall_start.elapsed().as_secs_f64() * 1_000.0;
     let (rss_peak, threads_peak) = proc_rss_kib_and_threads();
 
-    start_barrier.wait();
-    thread::sleep(WARMUP);
-    let t_start = Instant::now();
-    measuring.store(true, Ordering::Release);
-    thread::sleep(MEASURE);
-    stop.store(true, Ordering::Release);
-    let elapsed = t_start.elapsed().as_secs_f64();
+    let elapsed = open_and_measure(&connected, &gate, &measuring, &stop);
 
     let mut total_ops = 0u64;
     let mut all_op_lats = Vec::new();
     let mut all_hs_lats = Vec::new();
-    for j in joins {
-        let (o, mut ol, mut hl) = j.join().unwrap();
+    let what = format!(
+        "{total_conns} {} connections (about {} file descriptors in one process, see `ulimit -n`)",
+        mode.label(),
+        2 * total_conns + 64
+    );
+    for (o, mut ol, mut hl) in finish_workers(joins, handle, connected, &what) {
         total_ops += o;
         all_op_lats.append(&mut ol);
         all_hs_lats.append(&mut hl);
     }
-    handle.shutdown();
 
     all_op_lats.sort_unstable();
     all_hs_lats.sort_unstable();
