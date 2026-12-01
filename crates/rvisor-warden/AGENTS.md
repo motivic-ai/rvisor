@@ -17,8 +17,12 @@ Keep the crate `#![forbid(unsafe_code)]`.
 ## CLI Contract (Used by Black-Box Tests)
 
 ```sh
-rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path>
+rvisor-warden --control-socket <unix-socket-path> --blob-dir <dir> --exit-journal <file-path> [--ready-from-guest]
 ```
+
+## Guest-Driven Readiness (`--ready-from-guest`)
+
+By default `WardenControlMessage::Ready` is emitted as soon as the guest is launched. With `--ready-from-guest`, cold boots (`StartColdBoot`) hold `Ready` until the guest writes `1` (or `1\n`) to `/run/rvisor/ready`; `Ready` is then sent on the warden's control thread (never from the guest write syscall). Commands arriving before readiness (`Terminate`, `QueryStatus`, `RenewLease`) continue to work normally. If the guest exits without declaring readiness, the exit journal is written atomically and `Exited` is sent without a preceding `Ready`. `StartFromManifest` restores still send `Ready` at launch regardless of the flag.
 
 ## Needs Merged First
 

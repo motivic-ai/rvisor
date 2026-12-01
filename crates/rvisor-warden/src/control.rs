@@ -26,6 +26,7 @@ use rvisor_warden_control::{
     WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::InstalledSandboxGpus;
+use rvisor_warden_guestfs::GuestReadySink;
 use rvisor_warden_snapshot::{
     CaptureOptions, CommittedSnapshot, RestoreOptions, SnapshotError, SnapshotManifest,
 };
@@ -175,7 +176,7 @@ where
 
     // Phase 1: Wait in `Idle` until a valid `StartColdBoot` or `StartFromManifest`
     // starts a sandbox, or a `Terminate` / host stop signal ends the idle warden cleanly.
-    let (start_req, mut sandbox) = loop {
+    let (start_req, mut sandbox, hold_ready) = loop {
         if host_signals.is_triggered() {
             cleanup.shutdown_and_join();
             return Ok(ControlRunOutcome {
@@ -188,7 +189,9 @@ where
             Ok(None) => continue,
             Ok(Some(ControlCommand::StartColdBoot(req))) => {
                 match start_sandbox_from_blob_dir(args, &req, &nic, &mut launcher) {
-                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
+                    Ok(sandbox) => {
+                        break (StartIdentity::from(&req), sandbox, args.ready_from_guest);
+                    }
                     Err(err) => {
                         eprintln!("rvisor-warden: cold boot failed: {err}");
                         notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
@@ -197,7 +200,7 @@ where
             }
             Ok(Some(ControlCommand::StartFromManifest(req))) => {
                 match start_sandbox_from_manifest(args, &req, &nic, server.lease_fence()) {
-                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox),
+                    Ok(sandbox) => break (StartIdentity::from(&req), sandbox, false),
                     Err(err) => {
                         eprintln!("rvisor-warden: start from manifest failed: {err}");
                         notify_start_failed_bounded(&server, err.error_code(), &err.to_string());
@@ -266,7 +269,7 @@ where
     }
 
     let cmd_server = Arc::clone(&server);
-    let cmd_tx = event_tx;
+    let cmd_tx = event_tx.clone();
     match thread::Builder::new()
         .name("warden-cmd-watch".into())
         .spawn(move || {
@@ -290,14 +293,34 @@ where
         }
     }
 
-    // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
-    // polling guest completion so `Ready` can never be overtaken by `Exited` even
-    // for an instantaneous guest binary.
-    if let Err(err) = server.notify_ready() {
-        let _ = sandbox.send_sigkill();
-        drop(sandbox);
-        cleanup.shutdown_and_join();
-        return Err(WardenError::Control(err));
+    // Phase 2: By default, transition control server to `Running` and reply `Ready`
+    // BEFORE polling guest completion so `Ready` can never be overtaken by `Exited`.
+    // With `--ready-from-guest` on cold boot, hold `Ready` until `/run/rvisor/ready`
+    // is written (checked atomically with sink install so an early write is never missed).
+    let mut ready_sent = false;
+    if hold_ready {
+        let already_ready = sandbox
+            .guestfs()
+            .set_ready_sink(Some(Arc::new(ReadyChannelSink(event_tx))));
+        if already_ready {
+            sandbox.guestfs().set_ready_sink(None);
+            if let Err(err) = server.notify_ready() {
+                let _ = sandbox.send_sigkill();
+                drop(sandbox);
+                cleanup.shutdown_and_join();
+                return Err(WardenError::Control(err));
+            }
+            ready_sent = true;
+        }
+    } else {
+        drop(event_tx);
+        if let Err(err) = server.notify_ready() {
+            let _ = sandbox.send_sigkill();
+            drop(sandbox);
+            cleanup.shutdown_and_join();
+            return Err(WardenError::Control(err));
+        }
+        ready_sent = true;
     }
 
     // Phase 3: Supervise the running guest on a unified event channel driven by
@@ -325,6 +348,19 @@ where
         let mut drained_done = None;
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
+                MonitorEvent::GuestReady => {
+                    if !ready_sent {
+                        ready_sent = true;
+                        sandbox.guestfs().set_ready_sink(None);
+                        if let Err(err) = server.notify_ready() {
+                            snapshots.join();
+                            let _ = sandbox.send_sigkill();
+                            drop(sandbox);
+                            cleanup.shutdown_and_join();
+                            return Err(WardenError::Control(err));
+                        }
+                    }
+                }
                 MonitorEvent::GuestDone(comp) => {
                     drained_done = Some(comp);
                     break;
@@ -368,6 +404,19 @@ where
         };
         let wait = compute_next_wait(&term_state, active_fence);
         match event_rx.recv_timeout(wait) {
+            Ok(MonitorEvent::GuestReady) => {
+                if !ready_sent {
+                    ready_sent = true;
+                    sandbox.guestfs().set_ready_sink(None);
+                    if let Err(err) = server.notify_ready() {
+                        snapshots.join();
+                        let _ = sandbox.send_sigkill();
+                        drop(sandbox);
+                        cleanup.shutdown_and_join();
+                        return Err(WardenError::Control(err));
+                    }
+                }
+            }
             Ok(MonitorEvent::GuestDone(comp)) => break comp,
             Ok(MonitorEvent::Command(cmd)) => {
                 on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots);
@@ -388,6 +437,7 @@ where
     // Ensure the guest runner and bridge thread have fully joined (stub processes
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
+    sandbox.guestfs().set_ready_sink(None);
     snapshots.join();
     sandbox.finish_after_completion();
     if let Some(h) = cleanup.guest_bridge.take() {
@@ -818,8 +868,17 @@ impl SandboxEnding {
 }
 
 enum MonitorEvent {
+    GuestReady,
     GuestDone(SandboxCompletion),
     Command(ControlCommand),
+}
+
+struct ReadyChannelSink(mpsc::Sender<MonitorEvent>);
+
+impl GuestReadySink for ReadyChannelSink {
+    fn on_ready(&self) {
+        let _ = self.0.send(MonitorEvent::GuestReady);
+    }
 }
 
 #[derive(Default)]

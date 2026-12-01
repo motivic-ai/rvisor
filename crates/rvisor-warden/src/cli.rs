@@ -56,6 +56,9 @@ pub struct ControlSocketArgs {
     pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
+    /// `--ready-from-guest`: on cold boot, hold `Ready` until the guest writes `1` to
+    /// `/run/rvisor/ready`. `StartFromManifest` restores still send `Ready` at launch.
+    pub ready_from_guest: bool,
 }
 
 /// Arguments for direct standalone ELF execution (`--run`).
@@ -172,6 +175,7 @@ where
     let mut snapshot_roundtrip_dir: Option<PathBuf> = None;
     let mut tty = false;
     let mut tty_size: Option<PathBuf> = None;
+    let mut ready_from_guest = false;
     let mut gpu_flags = GpuFlags::default();
     let mut image: Option<PathBuf> = None;
     let mut pager_socket: Option<PathBuf> = None;
@@ -252,6 +256,10 @@ where
                 }
                 "--tty" => {
                     tty = true;
+                    continue;
+                }
+                "--ready-from-guest" => {
+                    ready_from_guest = true;
                     continue;
                 }
                 "--tty-size" => {
@@ -381,9 +389,10 @@ where
             || rootfs.is_some()
             || snapshot_roundtrip_dir.is_some()
             || tty.is_some()
+            || ready_from_guest
         {
             return Err(
-                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, or `--tty`"
+                "`--image` cannot be combined with `--run`, `--rootfs`, `--job-dir`, `--control-socket`, `--exit-journal`, `--snapshot-roundtrip`, `--tty`, or `--ready-from-guest`"
                     .into(),
             );
         }
@@ -424,9 +433,9 @@ where
     }
 
     if let Some(elf_path) = run_elf {
-        if has_control_flags || pager_socket.is_some() {
+        if has_control_flags || pager_socket.is_some() || ready_from_guest {
             return Err(
-                "`--run` cannot be combined with `--job-dir`, `--control-socket`, `--blob-dir`, `--exit-journal`, or `--pager-socket`"
+                "`--run` cannot be combined with `--job-dir`, `--control-socket`, `--blob-dir`, `--exit-journal`, `--pager-socket`, or `--ready-from-guest`"
                     .into(),
             );
         }
@@ -495,6 +504,9 @@ where
     }
 
     if !has_control_flags {
+        if ready_from_guest {
+            return Err("`--ready-from-guest` is only valid in control-socket mode".into());
+        }
         return Err(
             "missing required mode: pass `--job-dir <dir> --blob-dir <dir>` (or `--control-socket <path> --blob-dir <dir> --exit-journal <path>`) or `--run <elf-path>`"
                 .into(),
@@ -540,6 +552,7 @@ where
         data_namespace,
         guest_cgroup,
         gpus,
+        ready_from_guest,
     }))
 }
 
@@ -636,12 +649,13 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path>] [--nic-socket <unix-socket-path>] [--ready-from-guest]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq>) [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --job-dir <dir> defaults --control-socket to <dir>/warden.sock and --exit-journal to <dir>/exit.journal\n\
+     --ready-from-guest holds Ready on cold boot until the guest writes 1 to /run/rvisor/ready\n\
      --guest-cgroup <path> mirrors host nested cgroup v2 limits, PSI, and memory.events into /sys/fs/cgroup\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
@@ -692,6 +706,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                ready_from_guest: false,
             })
         );
         let WardenCommand::ControlSocket(with_nic) = parse_args([
@@ -699,11 +714,13 @@ mod tests {
             "--blob-dir=/tmp/blobs",
             "--exit-journal=/tmp/exit.journal",
             "--nic-socket=/tmp/w.nic",
+            "--ready-from-guest",
         ])
         .unwrap() else {
             panic!("expected control-socket mode");
         };
         assert_eq!(with_nic.nic_socket, Some(PathBuf::from("/tmp/w.nic")));
+        assert!(with_nic.ready_from_guest);
     }
 
     #[test]
@@ -1218,6 +1235,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                ready_from_guest: false,
             })
         );
 
@@ -1422,5 +1440,13 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_ready_from_guest_outside_control_mode() {
+        let hex = format!("01{}", "ab".repeat(32));
+        assert!(parse_args(["--ready-from-guest"]).is_err());
+        assert!(parse_args(["--run", "/bin/guest", "--ready-from-guest"]).is_err());
+        assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--ready-from-guest",]).is_err());
     }
 }
