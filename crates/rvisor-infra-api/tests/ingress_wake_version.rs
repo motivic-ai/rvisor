@@ -1,0 +1,453 @@
+#![forbid(unsafe_code)]
+
+//! Black-box HTTP integration tests for Issue #1375:
+//! 1. Non-blocking `POST /v1/internal/ingress/wakeup` (`"wait": false`) and idempotent demand.
+//! 2. Per-service `hold_timeout_ms` and `max_held` settings in `IngressTarget::ReplicaPool`.
+//! 3. Directory version long-poll `GET /v1/internal/ingress/version`.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rvisor_infra_api::{
+    ApiBackend, ApiConfig, ApiServer, IngressDirectory, IngressWakeupError, IngressWakeupHandler,
+    IngressWakeupRequest, IngressWakeupResult, TenantQuotaMode, TenantRecord, TenantRegistry,
+};
+use rvisor_infra_log::{ShardLog, SharedShardLog};
+use rvisor_protocol::LeaderTerm;
+
+const ADMIN_KEY: &str = "wake-version-admin-key-01";
+const TENANT_ID: u64 = 10;
+
+struct Resp {
+    status: u16,
+    body: String,
+}
+
+fn http_req_timeout(
+    addr: SocketAddr,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &str,
+    read_timeout: Duration,
+) -> Resp {
+    let mut s = TcpStream::connect(addr).expect("connect api");
+    s.set_read_timeout(Some(read_timeout)).unwrap();
+    let auth = match token {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    Resp {
+        status,
+        body: resp_body.to_owned(),
+    }
+}
+
+fn http_req(addr: SocketAddr, token: Option<&str>, method: &str, path: &str, body: &str) -> Resp {
+    http_req_timeout(addr, token, method, path, body, Duration::from_secs(5))
+}
+
+fn json_u64(body: &str, key: &str) -> Option<u64> {
+    let needle = format!(r#""{key}":"#);
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
+}
+
+fn start_api(wakeup: Option<Arc<dyn IngressWakeupHandler>>) -> (ApiServer, String) {
+    let tenants = TenantRegistry::new();
+    tenants
+        .create_tenant(TenantRecord::new(
+            TENANT_ID,
+            "tenant-wake",
+            TenantQuotaMode::HomeShard,
+        ))
+        .unwrap();
+    let tenant_key = tenants
+        .issue_api_key(TENANT_ID, "k1")
+        .unwrap()
+        .plaintext_key;
+
+    let mut cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::EmbeddedLog(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    )
+    .with_api_key(Some(ADMIN_KEY.into()))
+    .with_tenants(tenants)
+    .with_ingress(IngressDirectory::new("apps.rvisor.local").unwrap());
+    if let Some(h) = wakeup {
+        cfg = cfg.with_ingress_wakeup_handler(h);
+    }
+    let srv = ApiServer::start(cfg).expect("start api");
+    (srv, tenant_key)
+}
+
+#[derive(Default)]
+struct RecordingScaleHandler {
+    scaled: Mutex<Vec<(String, u32, u32, u64)>>,
+}
+
+impl RecordingScaleHandler {
+    fn take_scaled(&self) -> Vec<(String, u32, u32, u64)> {
+        std::mem::take(&mut *self.scaled.lock().unwrap())
+    }
+}
+
+impl IngressWakeupHandler for RecordingScaleHandler {
+    fn wakeup_service(
+        &self,
+        request: &IngressWakeupRequest,
+        ingress: &IngressDirectory,
+    ) -> Result<IngressWakeupResult, IngressWakeupError> {
+        Err(IngressWakeupError::Timeout {
+            service_id: request.service_id.clone(),
+            directory_version: ingress.directory_version(),
+            retry_after_secs: Some(1),
+        })
+    }
+
+    fn scale_service(
+        &self,
+        request: &IngressWakeupRequest,
+        desired: u32,
+        delta: u32,
+        ingress: &IngressDirectory,
+    ) -> Result<u64, IngressWakeupError> {
+        self.scaled.lock().unwrap().push((
+            request.service_id.clone(),
+            desired,
+            delta,
+            request.queued,
+        ));
+        Ok(ingress.directory_version())
+    }
+}
+
+#[test]
+fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking() {
+    // 1. Default handler: non-blocking returns 202 immediately with directory_version and
+    //    records the exact same demand as the blocking path.
+    let (api, _tenant_key) = start_api(None);
+    let addr = api.local_addr();
+
+    // Create a function pool for `svc-cold` with target_concurrency=2 and max_replicas=4.
+    let fn_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"svc-cold","tenant_id":10,"image":"app:v1","queue_object_id":1,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+    );
+    assert_eq!(fn_resp.status, 201, "body={}", fn_resp.body);
+
+    // Register cold replica-pool ingress route (0 replicas, scale_from_zero=true).
+    let route_resp = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"cold.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-cold","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(route_resp.status, 201, "body={}", route_resp.body);
+    let ver = json_u64(&route_resp.body, "directory_version").unwrap();
+
+    // Also register a second cold service to compare blocking vs non-blocking demand recording.
+    let route_block = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(route_block.status, 201, "body={}", route_block.body);
+    let ver = json_u64(&route_block.body, "directory_version")
+        .unwrap()
+        .max(ver);
+
+    // Blocking path (no `wait` field) records demand and times out with 504 as before.
+    let blk = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-blk","queued":3,"timeout_ms":40}"#,
+    );
+    assert_eq!(blk.status, 504, "body={}", blk.body);
+    let blk_demand = api.wake_demand("svc-blk");
+    // Blocking demand expired after its 40ms timeout, so re-check with a longer blocking wake
+    // interrupted by a ready replica.
+    let _ = blk_demand;
+
+    // Non-blocking wake (`"wait": false`) returns 202 immediately (well under timeout_ms=10000).
+    let t0 = Instant::now();
+    let nb1 = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-cold","queued":3,"timeout_ms":10000,"wait":false}"#,
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(nb1.status, 202, "body={}", nb1.body);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "non-blocking wake blocked for {elapsed:?}"
+    );
+    assert_eq!(json_u64(&nb1.body, "directory_version"), Some(ver));
+    assert!(!nb1.body.contains("endpoint"), "body={}", nb1.body);
+    assert!(!nb1.body.contains("job_id"), "body={}", nb1.body);
+    assert!(!nb1.body.contains("ready"), "body={}", nb1.body);
+
+    // ceil(3 / 2) = 2 replicas desired and starting.
+    let d1 = api.wake_demand("svc-cold").expect("demand recorded");
+    assert_eq!(d1.desired_replicas, 2);
+    assert_eq!(d1.starting_replicas, 2);
+    assert_eq!(d1.peak_queued, 3);
+
+    // Blocking path with the same queued=3 on a service with the same pool config records the
+    // exact same desired=2 before returning 200 once a replica becomes ready.
+    let fn_blk = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"svc-blk","tenant_id":10,"image":"app:v1","queue_object_id":2,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+    );
+    assert_eq!(fn_blk.status, 201, "body={}", fn_blk.body);
+
+    let bg_addr = addr;
+    let updater = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        let up = http_req(
+            bg_addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/v1/ingress/routes",
+            r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:9","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
+        );
+        assert_eq!(up.status, 201, "body={}", up.body);
+    });
+    let blk_ok = http_req(
+        addr,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-blk","queued":3,"timeout_ms":2000,"wait":true}"#,
+    );
+    updater.join().unwrap();
+    assert_eq!(blk_ok.status, 200, "body={}", blk_ok.body);
+    assert!(
+        blk_ok.body.contains(r#""ready":true"#),
+        "body={}",
+        blk_ok.body
+    );
+    assert!(
+        blk_ok.body.contains(r#""endpoint":"127.0.0.1:19001""#),
+        "body={}",
+        blk_ok.body
+    );
+    let d_blk = api
+        .wake_demand("svc-blk")
+        .expect("blocking demand recorded");
+    assert_eq!(d_blk.desired_replicas, d1.desired_replicas);
+
+    // Invalid `"wait"` values -> 400 Bad Request.
+    for bad_body in [
+        r#"{"service_id":"svc-cold","wait":"no"}"#,
+        r#"{"service_id":"svc-cold","wait":0}"#,
+        r#"{"service_id":"svc-cold","wait":null}"#,
+        r#"{"service_id":"svc-cold","queued":"bad","wait":false}"#,
+        r#"{"service_id":"svc-cold","in_flight":-1,"wait":false}"#,
+    ] {
+        let bad = http_req(
+            addr,
+            Some(ADMIN_KEY),
+            "POST",
+            "/v1/internal/ingress/wakeup",
+            bad_body,
+        );
+        assert_eq!(bad.status, 400, "req={bad_body} resp={}", bad.body);
+    }
+
+    drop(api);
+
+    // 2. Custom scale handler verifies idempotent demand, delta calculation, max_replicas cap,
+    //    ready-capacity no-op, and expired-timeout no-op.
+    let recorder = Arc::new(RecordingScaleHandler::default());
+    let (api2, _) = start_api(Some(Arc::clone(&recorder) as Arc<dyn IngressWakeupHandler>));
+    let addr2 = api2.local_addr();
+
+    let fn2 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/functions",
+        r#"{"name":"svc-scale","tenant_id":10,"image":"app:v1","queue_object_id":3,"target_concurrency":2,"min_replicas":0,"max_replicas":4}"#,
+    );
+    assert_eq!(fn2.status, 201, "body={}", fn2.body);
+    let r2 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"scale.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-scale","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(r2.status, 201, "body={}", r2.body);
+
+    // timeout_ms=0 (demand timeout already passed) -> 202, changes nothing.
+    let expired = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":4,"timeout_ms":0,"wait":false}"#,
+    );
+    assert_eq!(expired.status, 202, "body={}", expired.body);
+    assert!(recorder.take_scaled().is_empty());
+    assert!(api2.wake_demand("svc-scale").is_none());
+
+    // queued=3, target=2 -> ceil(3/2)=2, delta=2.
+    let p1 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":3,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p1.status, 202, "body={}", p1.body);
+    assert_eq!(
+        recorder.take_scaled(),
+        vec![("svc-scale".to_owned(), 2, 2, 3)]
+    );
+
+    // Repeat with same queued=3 -> starts nothing more.
+    let p2 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":3,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p2.status, 202, "body={}", p2.body);
+    assert!(recorder.take_scaled().is_empty());
+
+    // Repeat with smaller queued=1 -> starts nothing more.
+    let p3 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":1,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p3.status, 202, "body={}", p3.body);
+    assert!(recorder.take_scaled().is_empty());
+
+    // Larger queued=5 -> ceil(5/2)=3, starting=2 already counted -> delta=1!
+    let p4 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":5,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p4.status, 202, "body={}", p4.body);
+    assert_eq!(
+        recorder.take_scaled(),
+        vec![("svc-scale".to_owned(), 3, 1, 5)]
+    );
+
+    // Huge queued=100 -> clamped to max_replicas=4, delta=1 (4 - 3).
+    let p5 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":100,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p5.status, 202, "body={}", p5.body);
+    assert_eq!(
+        recorder.take_scaled(),
+        vec![("svc-scale".to_owned(), 4, 1, 100)]
+    );
+
+    // Even larger queued=500 -> already at max_replicas=4, starts nothing more.
+    let p6 = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-scale","queued":500,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p6.status, 202, "body={}", p6.body);
+    assert!(recorder.take_scaled().is_empty());
+    assert_eq!(api2.wake_demand("svc-scale").unwrap().desired_replicas, 4);
+
+    // Service that already has ready capacity -> 202 with version and changes nothing.
+    let r_warm = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:1","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"1:2","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
+    );
+    assert_eq!(r_warm.status, 201, "body={}", r_warm.body);
+    let warm_ver = json_u64(&r_warm.body, "directory_version").unwrap();
+
+    let p_warm = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-warm","queued":2,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p_warm.status, 202, "body={}", p_warm.body);
+    assert_eq!(json_u64(&p_warm.body, "directory_version"), Some(warm_ver));
+    assert!(recorder.take_scaled().is_empty());
+    assert!(api2.wake_demand("svc-warm").is_none());
+
+    // Service with scale_from_zero=false and 0 replicas -> 503 even with wait=false.
+    let r_nosfz = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/ingress/routes",
+        r#"{"hostname":"nosfz.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-nosfz","tenant_id":10,"network_id":10,"scale_from_zero":false,"drain_timeout_ms":5000,"replicas":[]}}"#,
+    );
+    assert_eq!(r_nosfz.status, 201, "body={}", r_nosfz.body);
+    let p_nosfz = http_req(
+        addr2,
+        Some(ADMIN_KEY),
+        "POST",
+        "/v1/internal/ingress/wakeup",
+        r#"{"service_id":"svc-nosfz","queued":2,"timeout_ms":5000,"wait":false}"#,
+    );
+    assert_eq!(p_nosfz.status, 503, "body={}", p_nosfz.body);
+    assert!(recorder.take_scaled().is_empty());
+    assert!(api2.wake_demand("svc-nosfz").is_none());
+}

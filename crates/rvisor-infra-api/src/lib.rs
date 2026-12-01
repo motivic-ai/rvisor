@@ -68,7 +68,7 @@ pub use internal_ingress::{
     DefaultIngressWakeupHandler, IngressRemoteSigner, IngressSignError, IngressSignRateLimit,
     IngressSignRequest, IngressSignScheme, IngressWakeupError, IngressWakeupHandler,
     IngressWakeupRequest, IngressWakeupResult, MAX_SIGN_RATE_LIMITER_BUCKETS,
-    MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, TLS13_CERT_VERIFY_SPACES,
+    MAX_WAKEUP_TIMEOUT_MS, RingIngressRemoteSigner, ServiceWakeDemand, TLS13_CERT_VERIFY_SPACES,
     TLS13_SERVER_CERT_VERIFY_CONTEXT, TLS13_SERVER_CERT_VERIFY_PREFIX_LEN,
     TLS13_SERVER_CERT_VERIFY_SHA256_LEN, TLS13_SERVER_CERT_VERIFY_SHA384_LEN,
     build_tls13_server_cert_verify_payload, validate_tls13_server_cert_verify_payload,
@@ -113,7 +113,7 @@ pub use workflows::{
 };
 
 use backend::LogBackend;
-use internal_ingress::SignRateLimiter;
+use internal_ingress::{SignRateLimiter, WakeDemandTracker};
 use routes::{AdminKeyHash, ApiState, DEFAULT_WAIT_TIMEOUT_MS, dispatch_request};
 
 /// Default maximum number of concurrently handled HTTP/1.1 client connections.
@@ -563,6 +563,7 @@ impl ApiServer {
             functions: Arc::new(FunctionPoolStore::default()),
             workflows: config.workflows,
             ingress_wakeup_handler: config.ingress_wakeup_handler,
+            wake_demand: WakeDemandTracker::new(),
             ingress_remote_signer: config.ingress_remote_signer,
             ingress_sign_limiter: SignRateLimiter::new(config.ingress_sign_rate_limit),
             cron_triggers: config.cron_triggers,
@@ -755,6 +756,11 @@ impl ApiServer {
     /// Access the server's live [`WorkflowStore`].
     pub fn workflows(&self) -> &WorkflowStore {
         &self.state.workflows
+    }
+
+    /// Return the currently active (non-expired) wake demand recorded for `service_id`, if any.
+    pub fn wake_demand(&self, service_id: &str) -> Option<ServiceWakeDemand> {
+        self.state.wake_demand.get(service_id, Instant::now())
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

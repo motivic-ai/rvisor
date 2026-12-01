@@ -1357,7 +1357,7 @@ mod tests {
 
     use crate::backend::{ApiBackend, LogBackend};
     use crate::directory::{CertificateKeySource, IngressDirectory, TenantAliasDirectory};
-    use crate::internal_ingress::{IngressSignRateLimit, SignRateLimiter};
+    use crate::internal_ingress::{IngressSignRateLimit, SignRateLimiter, WakeDemandTracker};
     use crate::routes::AdminKeyHash;
     use crate::tenancy::TenantRegistry;
 
@@ -1377,6 +1377,7 @@ mod tests {
             functions: Arc::new(crate::functions::FunctionPoolStore::default()),
             workflows: crate::workflows::WorkflowStore::new(),
             ingress_wakeup_handler: None,
+            wake_demand: WakeDemandTracker::new(),
             ingress_remote_signer: None,
             ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
             cron_triggers: crate::cron::CronTriggerStore::new(),
