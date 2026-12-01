@@ -1876,7 +1876,7 @@ fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes()
 }
 
 #[test]
-fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_sandboxes() {
+fn refuses_workflow_job_kind_by_name_without_spawning_or_blocking_sandboxes() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
     let shared_log = sched.shared_log().expect("embedded log").clone();
@@ -1889,7 +1889,7 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
     let now = now_unix_ms();
 
     let mut refused = Vec::new();
-    for (i, kind) in [JobKind::Function, JobKind::Workflow]
+    for (i, kind) in [JobKind::ImageBuild, JobKind::Workflow]
         .into_iter()
         .enumerate()
     {
@@ -1897,7 +1897,7 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
         req.kind = kind;
         let job = shared_log
             .append_create(None, req, now)
-            .expect("append compute create")
+            .expect("append unsupported create")
             .job_id;
         refused.push((kind, job, req));
     }
@@ -1935,6 +1935,50 @@ fn refuses_function_and_workflow_job_kinds_by_name_without_spawning_or_blocking_
             Err(UnsupportedJobKind::new(kind))
         );
     }
+}
+
+#[test]
+fn places_function_job_as_cold_boot_with_spec_and_tenant() {
+    let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
+        .expect("start scheduler");
+    let shared_log = sched.shared_log().expect("embedded log").clone();
+    let (mut w_stream, w_join) = join_worker(
+        sched.local_addr(),
+        "function-worker-1",
+        default_probe(HostArch::X86_64, false),
+    );
+    wait_for_worker_count(&sched, 1, Duration::from_secs(1));
+    let now = now_unix_ms();
+
+    let spec_digest = [0xAB; 32];
+    let mut fn_req = make_create([0xEA; 16], JobTier::Spot, now + 60_000);
+    fn_req.kind = JobKind::Function;
+    fn_req.tenant_id = 4242;
+    fn_req.spec_digest = spec_digest;
+    fn_req.manifest_digest = [0u8; 32];
+    let fn_job = shared_log
+        .append_create(None, fn_req, now)
+        .expect("append Function create")
+        .job_id;
+
+    let spawn_item = match read_frame(&mut w_stream) {
+        WorkerMessage::SpawnBatch(batch) => {
+            assert_eq!(batch.lease_term, w_join.lease_term);
+            assert_eq!(batch.items.len(), 1);
+            batch.items[0]
+        }
+        other => panic!("expected SpawnBatch for function job, got {other:?}"),
+    };
+    assert_eq!(spawn_item.job_id, fn_job);
+    assert_eq!(spawn_item.tenant_id, 4242);
+    assert_eq!(
+        spawn_item.source,
+        rvisor_protocol::SpawnSource::ColdBoot {
+            spec: rvisor_protocol::BlobId::new(fn_req.blob_tag, spec_digest),
+        }
+    );
+    assert!(sched.refused_job_reason(fn_job).is_none());
+    assert_eq!(sched.unsupported_kind_refusals(), 0);
 }
 
 /// A worker whose session drops ends its placements once that session's lease lapses, unless a

@@ -332,7 +332,7 @@ impl fmt::Display for UnsupportedJobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unsupported job kind {}: scheduler only places JobKind::Sandbox",
+            "unsupported job kind {}: scheduler only places JobKind::Sandbox and JobKind::Function",
             self.kind_name()
         )
     }
@@ -361,10 +361,8 @@ impl fmt::Display for RefusalKind {
 /// [`JobKind`] variant fails to compile until explicitly handled.
 pub const fn validate_schedulable_kind(kind: JobKind) -> Result<(), UnsupportedJobKind> {
     match kind {
-        JobKind::Sandbox => Ok(()),
-        JobKind::ImageBuild | JobKind::Function | JobKind::Workflow => {
-            Err(UnsupportedJobKind::new(kind))
-        }
+        JobKind::Sandbox | JobKind::Function => Ok(()),
+        JobKind::ImageBuild | JobKind::Workflow => Err(UnsupportedJobKind::new(kind)),
     }
 }
 
@@ -4401,7 +4399,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                         // Exhaustive match on `JobKind` (no wildcard arm): future variants
                         // fail to compile until explicitly handled.
                         match item.request.kind {
-                            JobKind::Sandbox => {
+                            JobKind::Sandbox | JobKind::Function => {
                                 stage_trace::emit("sched_seen", item.job_id);
                                 let batch_promote_at = match item.request.flags.tier() {
                                     Ok(JobTier::Batch) => Some(batch_promote_at(
@@ -4434,8 +4432,7 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                                 state.enqueue_pending_back(item.job_id);
                                 woke = true;
                             }
-                            kind
-                            @ (JobKind::ImageBuild | JobKind::Function | JobKind::Workflow) => {
+                            kind @ (JobKind::ImageBuild | JobKind::Workflow) => {
                                 let err = UnsupportedJobKind::new(kind);
                                 if state.record_refused_job(
                                     item.job_id,
@@ -4648,6 +4645,7 @@ mod tests {
     #[test]
     fn validate_schedulable_kind_and_build_spawn_item_refuse_image_build_by_name() {
         assert_eq!(validate_schedulable_kind(JobKind::Sandbox), Ok(()));
+        assert_eq!(validate_schedulable_kind(JobKind::Function), Ok(()));
         let err = validate_schedulable_kind(JobKind::ImageBuild).unwrap_err();
         assert_eq!(err, UnsupportedJobKind::new(JobKind::ImageBuild));
         assert_eq!(err.kind_name(), "JobKind::ImageBuild");
@@ -4667,6 +4665,22 @@ mod tests {
         .expect("JobKind::Sandbox should build SpawnItem");
         assert_eq!(item.job_id, JobId::new(0, 1));
 
+        let fn_req = JobCreateRequest {
+            tenant_id: 99,
+            spec_digest: [0x55; 32],
+            ..sample_create_request(JobKind::Function)
+        };
+        let fn_item = build_spawn_item(JobId::new(0, 4), &fn_req, Attempt(1), PlacementEpoch(1))
+            .expect("JobKind::Function should build SpawnItem");
+        assert_eq!(fn_item.job_id, JobId::new(0, 4));
+        assert_eq!(fn_item.tenant_id, 99);
+        assert_eq!(
+            fn_item.source,
+            SpawnSource::ColdBoot {
+                spec: BlobId::new(fn_req.blob_tag, [0x55; 32]),
+            }
+        );
+
         let build_req = sample_create_request(JobKind::ImageBuild);
         let build_err =
             build_spawn_item(JobId::new(0, 2), &build_req, Attempt(1), PlacementEpoch(1))
@@ -4680,19 +4694,14 @@ mod tests {
         let refusal = RefusalKind::UnsupportedJobKind(JobKind::ImageBuild);
         assert!(refusal.to_string().contains("JobKind::ImageBuild"));
 
-        for (kind, name) in [
-            (JobKind::Function, "JobKind::Function"),
-            (JobKind::Workflow, "JobKind::Workflow"),
-        ] {
-            let err = validate_schedulable_kind(kind).unwrap_err();
-            assert_eq!(err.kind_name(), name);
-            assert!(err.to_string().contains(name));
-            let req = sample_create_request(kind);
-            assert_eq!(
-                build_spawn_item(JobId::new(0, 3), &req, Attempt(1), PlacementEpoch(1)),
-                Err(UnsupportedJobKind::new(kind))
-            );
-        }
+        let wf_err = validate_schedulable_kind(JobKind::Workflow).unwrap_err();
+        assert_eq!(wf_err.kind_name(), "JobKind::Workflow");
+        assert!(wf_err.to_string().contains("JobKind::Workflow"));
+        let wf_req = sample_create_request(JobKind::Workflow);
+        assert_eq!(
+            build_spawn_item(JobId::new(0, 3), &wf_req, Attempt(1), PlacementEpoch(1)),
+            Err(UnsupportedJobKind::new(JobKind::Workflow))
+        );
     }
 
     #[test]
