@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
 use rvisor_worker::{
     AttemptSeries, CgroupSeriesFds, CgroupSeriesSample, JobSeriesStore, SERIES_EXITED_RETENTION,
-    SERIES_MAX_EXITED, SERIES_MAX_POINTS, SERIES_READ_BUF_LEN, SeriesRead, job_cgroup_dir_name,
+    SERIES_MAX_EXITED, SERIES_MAX_POINTS, SERIES_POINT_INTERVAL, SERIES_READ_BUF_LEN, SeriesRead,
+    job_cgroup_dir_name,
 };
 
 const LIVE_COUNTS: [usize; 3] = [100, 1_000, 5_000];
@@ -93,33 +94,47 @@ fn create_fake_cgroup_dirs(root: &std::path::Path, count: usize) -> Vec<PathBuf>
     dirs
 }
 
-fn make_full_attempt_series() -> AttemptSeries {
-    let mut series = AttemptSeries::new(0);
-    for step in 1..=SERIES_MAX_POINTS as u64 {
+fn make_pre_halve_attempt_series(point_interval: Duration) -> AttemptSeries {
+    let interval_ms = u64::try_from(point_interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let mut series = AttemptSeries::with_interval(0, point_interval, false);
+    for step in 1..SERIES_MAX_POINTS as u64 {
         let sample = CgroupSeriesSample {
             current_memory_bytes: Some(40 * 1024 * 1024 + step * 4096),
             interval_peak_bytes: Some(64 * 1024 * 1024 + step * 4096),
             cpu_usage_usec: Some(step * 500_000),
         };
-        series.record_sample(step * 10_000, &sample);
+        series.record_sample(step * interval_ms, &sample);
     }
-    assert_eq!(series.columns().len(), SERIES_MAX_POINTS);
+    assert_eq!(series.columns().len(), SERIES_MAX_POINTS - 1);
     series
 }
 
-fn bench_single_halving() -> (Duration, Duration, Duration) {
-    let template = make_full_attempt_series();
+fn bench_single_halving(point_interval: Duration) -> (Duration, Duration, Duration) {
+    let interval_ms = u64::try_from(point_interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let template = make_pre_halve_attempt_series(point_interval);
+    let trigger_t = SERIES_MAX_POINTS as u64 * interval_ms;
+    let trigger_sample = CgroupSeriesSample {
+        current_memory_bytes: Some(40 * 1024 * 1024 + SERIES_MAX_POINTS as u64 * 4096),
+        interval_peak_bytes: Some(64 * 1024 * 1024 + SERIES_MAX_POINTS as u64 * 4096),
+        cpu_usage_usec: Some(SERIES_MAX_POINTS as u64 * 500_000),
+    };
     for _ in 0..50 {
         let mut s = template.clone();
-        s.halve();
+        s.record_sample(trigger_t, &trigger_sample);
+        debug_assert_eq!(s.columns().len(), SERIES_MAX_POINTS / 2);
         black_box(s.columns().len());
     }
     let mut durations = Vec::with_capacity(SINGLE_HALVE_ITERS);
     for _ in 0..SINGLE_HALVE_ITERS {
         let mut s = template.clone();
         let t0 = Instant::now();
-        s.halve();
+        s.record_sample(trigger_t, &trigger_sample);
         durations.push(t0.elapsed());
+        debug_assert_eq!(s.columns().len(), SERIES_MAX_POINTS / 2);
         black_box(s.columns().len());
     }
     durations.sort_unstable();
@@ -133,6 +148,14 @@ fn bench_single_halving() -> (Duration, Duration, Duration) {
 fn main() {
     raise_nofile_soft_limit_to_hard();
 
+    let point_interval = std::env::var("RVISOR_SERIES_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(SERIES_POINT_INTERVAL, Duration::from_millis);
+    let interval_ms = u64::try_from(point_interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+
     println!("=== rvisor-worker JobSeriesStore & held-FD cgroup sampling benchmark ===");
     println!(
         "note: fake cgroup files live in a fresh temp dir (tmpfs or disk, not real cgroupfs); \
@@ -143,7 +166,7 @@ fn main() {
          (excluding allocator metadata); each live attempt holds 3 cgroup descriptors."
     );
 
-    let (halve_p50, halve_p99, halve_mean) = bench_single_halving();
+    let (halve_p50, halve_p99, halve_mean) = bench_single_halving(point_interval);
     println!(
         "single_halve (720 -> 360 points, N={SINGLE_HALVE_ITERS}): p50={:.2} us  p99={:.2} us  mean={:.2} us",
         halve_p50.as_secs_f64() * 1e6,
@@ -161,8 +184,8 @@ fn main() {
         "sample_p50(ms)",
         "append_p50(us)",
         "halve_all(us)",
-        "read720_p50(us)",
-        "read720_p99(us)",
+        "read719_p50(us)",
+        "read719_p99(us)",
         "mem_per_att(B)",
     );
 
@@ -171,6 +194,7 @@ fn main() {
         let clock_ref = Arc::clone(&clock_ms);
         let store = JobSeriesStore::with_config(
             true,
+            point_interval,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             Arc::new(move || clock_ref.load(Ordering::Acquire)),
@@ -179,7 +203,7 @@ fn main() {
         let mut batch = Vec::with_capacity(n);
         for (i, dir) in fake_dirs[..n].iter().enumerate() {
             let job_id = JobId::new(0, i as u64 + 1);
-            let fds = Arc::new(CgroupSeriesFds::open(dir));
+            let fds = Arc::new(CgroupSeriesFds::open(dir).expect("open fake cgroup fds"));
             assert_eq!(
                 fds.open_fd_count(),
                 3,
@@ -213,7 +237,7 @@ fn main() {
                                 samples_buf: &mut Vec<_>,
                                 stack_buf: &mut [u8; SERIES_READ_BUF_LEN]|
          -> usize {
-            store.collect_due_fds(10_000, due_fds);
+            store.collect_due_fds(interval_ms, due_fds);
             debug_assert_eq!(due_fds.len(), n);
             samples_buf.clear();
             for (job_id, attempt, fds) in due_fds.iter() {
@@ -250,9 +274,9 @@ fn main() {
         sample_durs.sort_unstable();
         let sample_p50 = percentile(&sample_durs, 50);
 
-        // 2. Populate N live attempts to full SERIES_MAX_POINTS (720) series.
-        for step in 1..=SERIES_MAX_POINTS as u64 {
-            let t_ms = step * 10_000;
+        // 2. Populate N live attempts to SERIES_MAX_POINTS - 1 (719) points (capacity = 720).
+        for step in 1..SERIES_MAX_POINTS as u64 {
+            let t_ms = step * interval_ms;
             clock_ms.store(t_ms, Ordering::Release);
             for (_, _, s) in &mut batch {
                 s.cpu_usage_usec = Some(step * 500_000);
@@ -260,16 +284,16 @@ fn main() {
             store.record_samples_batch(&batch, t_ms);
         }
 
-        // 3. Computed resident memory per live attempt at full 720-point series.
+        // 3. Computed resident memory per live attempt at full capacity (720 slots).
         let total_live_bytes = store.computed_live_bytes();
         let mem_per_attempt_bytes = total_live_bytes / n;
 
-        // 4. Full-range read of 720 points.
+        // 4. Full-range read of maximum live series (719 points).
         for i in 0..READ_WARMUP {
             let job_id = JobId::new(0, (i % n) as u64 + 1);
             let res = store.read(job_id, Attempt(1), 0, u64::MAX);
             if let SeriesRead::Points { columns, .. } = &res {
-                debug_assert_eq!(columns.len(), SERIES_MAX_POINTS);
+                debug_assert_eq!(columns.len(), SERIES_MAX_POINTS - 1);
             }
             black_box(res);
         }
@@ -280,7 +304,7 @@ fn main() {
             let res = store.read(job_id, Attempt(1), 0, u64::MAX);
             read_durs.push(t0.elapsed());
             if let SeriesRead::Points { columns, .. } = &res {
-                assert_eq!(columns.len(), SERIES_MAX_POINTS);
+                assert_eq!(columns.len(), SERIES_MAX_POINTS - 1);
             } else {
                 panic!("expected full series read");
             }
@@ -290,20 +314,21 @@ fn main() {
         let read_p50 = percentile(&read_durs, 50);
         let read_p99 = percentile(&read_durs, 99);
 
-        // 5. Halving round across all N full attempts (720 -> 360 + append 1 = 361, interval=20s).
-        let mut t_ms = (SERIES_MAX_POINTS as u64 + 1) * 10_000;
+        // 5. Halving round across all N attempts (719 + 1 = 720 -> halves immediately to 360).
+        let mut t_ms = SERIES_MAX_POINTS as u64 * interval_ms;
         clock_ms.store(t_ms, Ordering::Release);
         for (_, _, s) in &mut batch {
-            s.cpu_usage_usec = Some((SERIES_MAX_POINTS as u64 + 1) * 500_000);
+            s.cpu_usage_usec = Some(SERIES_MAX_POINTS as u64 * 500_000);
         }
         let halve_round_start = Instant::now();
         store.record_samples_batch(&batch, t_ms);
         let halve_round_dur = halve_round_start.elapsed();
 
-        // 6. Steady-state append round (capacity already 720, len 361..566, zero allocations).
-        let mut step = SERIES_MAX_POINTS as u64 + 2;
+        // 6. Steady-state append round (capacity already 720, len 360..565, zero allocations).
+        let doubled_ms = interval_ms.saturating_mul(2);
+        let mut step = SERIES_MAX_POINTS as u64 + 1;
         for _ in 0..APPEND_WARMUP_ROUNDS {
-            t_ms += 20_000;
+            t_ms += doubled_ms;
             clock_ms.store(t_ms, Ordering::Release);
             for (_, _, s) in &mut batch {
                 s.cpu_usage_usec = Some(step * 500_000);
@@ -313,7 +338,7 @@ fn main() {
         }
         let mut append_durs = Vec::with_capacity(APPEND_TIMED_ROUNDS);
         for _ in 0..APPEND_TIMED_ROUNDS {
-            t_ms += 20_000;
+            t_ms += doubled_ms;
             clock_ms.store(t_ms, Ordering::Release);
             for (_, _, s) in &mut batch {
                 s.cpu_usage_usec = Some(step * 500_000);

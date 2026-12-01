@@ -2024,7 +2024,13 @@ fn live_linux_cgroup_v2_memory_peak_interval_reset_per_fd() {
         .expect("move helper child into live cgroup v2");
 
         let job_dir = hook.job_dir_for(job_id, 1, epoch).expect("tracked job dir");
-        let fds = CgroupSeriesFds::open(&job_dir);
+        let Some(fds) = CgroupSeriesFds::open(&job_dir) else {
+            eprintln!(
+                "SKIP: `{}` missing memory.current or cpu.stat (memory/cpu controllers unavailable)",
+                job_dir.display()
+            );
+            return;
+        };
         if !fds.has_exact_peak() {
             eprintln!(
                 "SKIP: `{}/memory.peak` could not be opened read-write (kernel older than 6.12 or missing)",

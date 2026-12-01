@@ -865,19 +865,55 @@ impl WorkerShared {
         if ctx.runtime == JobRuntime::Bare {
             self.job_series
                 .register_bare(ctx.job_id, ctx.attempt, ctx.epoch);
-        } else if let Some(dir) = self
+        } else if let Some(fds) = self
             .cgroup_hook
             .as_ref()
             .and_then(|hook| hook.guest_cgroup_path(ctx.job_id, ctx.attempt.0, ctx.epoch))
+            .and_then(|dir| CgroupSeriesFds::open(&dir))
         {
-            let fds = Arc::new(CgroupSeriesFds::open(&dir));
-            self.job_series
-                .register_live_with_fds(ctx.job_id, ctx.attempt, ctx.epoch, fds);
+            self.job_series.register_live_with_fds(
+                ctx.job_id,
+                ctx.attempt,
+                ctx.epoch,
+                Arc::new(fds),
+            );
         } else {
             self.job_series
                 .register_live(ctx.job_id, ctx.attempt, ctx.epoch);
         }
         Ok(())
+    }
+
+    /// Register a re-attached live attempt with the series store (starting a
+    /// fresh series from re-attach; earlier pre-restart history is not persisted).
+    pub(crate) fn register_reattached_job_series(&self, record: &ActiveSandboxRecord) {
+        if record.runtime == JobRuntime::Bare {
+            self.job_series
+                .register_bare(record.job_id, record.attempt, record.epoch);
+        } else if let Some(fds) = self
+            .cgroup_hook
+            .as_ref()
+            .and_then(|hook| {
+                hook.existing_guest_cgroup_path(record.job_id, record.attempt.0, record.epoch)
+            })
+            .and_then(|dir| CgroupSeriesFds::open(&dir))
+        {
+            self.job_series.register_live_with_fds(
+                record.job_id,
+                record.attempt,
+                record.epoch,
+                Arc::new(fds),
+            );
+        } else {
+            self.job_series
+                .register_live(record.job_id, record.attempt, record.epoch);
+        }
+    }
+
+    /// Discard a live attempt's series entry and drop its held descriptors
+    /// (used before retry cgroup teardown and on re-attach rollback).
+    pub(crate) fn discard_job_series(&self, job_id: JobId, attempt: Attempt) {
+        self.job_series.discard_live(job_id, attempt);
     }
 
     /// Read the bounded CPU and memory series for `(job_id, attempt)` within
@@ -1694,14 +1730,23 @@ impl WorkerShared {
     }
 
     pub(crate) fn rollback_reattached_in_memory(&self, job_id: JobId) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state.sandboxes.remove(&job_id) {
-            state.release(entry.record.limits);
-            state
-                .request_index
-                .remove(&(entry.record.request_id, entry.record.attempt));
+        let attempt = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let attempt = if let Some(entry) = state.sandboxes.remove(&job_id) {
+                state.release(entry.record.limits);
+                state
+                    .request_index
+                    .remove(&(entry.record.request_id, entry.record.attempt));
+                Some(entry.record.attempt)
+            } else {
+                None
+            };
+            state.exposure.unregister_job(job_id);
+            attempt
+        };
+        if let Some(attempt) = attempt {
+            self.job_series.discard_live(job_id, attempt);
         }
-        state.exposure.unregister_job(job_id);
     }
 
     pub(crate) fn detach_net(&self, job_id: JobId) {
@@ -6480,7 +6525,8 @@ mod tests {
     fn telemetry_loop_samples_fake_cgroup_into_series_and_retains_after_exit() {
         use crate::cgroup::job_cgroup_dir_name;
         use crate::job_series::{
-            SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SeriesColumns, SeriesRead,
+            SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_POINT_INTERVAL, SeriesColumns,
+            SeriesRead,
         };
 
         let tmp = TestTempDir::new("rvisor-unit-telemetry-series");
@@ -6506,6 +6552,7 @@ mod tests {
         let clock_ref = Arc::clone(&clock_ms);
         let series_store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             Arc::new(move || clock_ref.load(Ordering::Acquire)),
@@ -6864,6 +6911,854 @@ mod tests {
                     cpu_usec_total: vec![1_000_000, 2_000_000, 2_400_000],
                     memory_bytes: vec![80 * 1024 * 1024, 30 * 1024 * 1024, 50 * 1024 * 1024],
                     memory_peak_bytes: vec![80 * 1024 * 1024, 80 * 1024 * 1024, 50 * 1024 * 1024],
+                },
+            }
+        );
+
+        // Partial open (missing cpu.stat) holds no FDs, is never polled, and answers NeverSampled.
+        let partial_job_id = JobId::new(3, 80);
+        let partial_cg_dir = cg_root.join(job_cgroup_dir_name(partial_job_id, attempt.0, epoch));
+        fs::create_dir_all(&partial_cg_dir).unwrap();
+        fs::write(partial_cg_dir.join("memory.current"), "4096\n").unwrap();
+        fs::write(partial_cg_dir.join("memory.peak"), "8192\n").unwrap();
+        shared
+            .run_after_spawn_hooks(&JobSpawnContext {
+                job_id: partial_job_id,
+                tenant_id: 1,
+                attempt,
+                epoch,
+                pid: 4299,
+                uid: 1000,
+                cpu_millis: 1000,
+                memory_mib: 128,
+                runtime: JobRuntime::Rvisor,
+                is_prestarted_pool: false,
+            })
+            .expect("after_spawn with partial cgroup files");
+        assert!(
+            shared
+                .job_series()
+                .fds_for_live(partial_job_id, attempt)
+                .is_none(),
+            "partial open must hold no FDs"
+        );
+        let mut due = Vec::new();
+        shared
+            .job_series()
+            .collect_due_fds(clock_ms.load(Ordering::Acquire) + 60_000, &mut due);
+        assert!(
+            due.is_empty(),
+            "partial open attempt must never be polled on ticks"
+        );
+        assert_eq!(
+            shared.read_job_series(partial_job_id, attempt, 0, u64::MAX),
+            SeriesRead::NeverSampled
+        );
+    }
+
+    #[test]
+    fn reattached_jobs_are_sampled_take_exit_sample_and_unregister_on_rollback() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        use rvisor_warden_control::{WardenControlMessage, WardenStatus};
+
+        use crate::cgroup::job_cgroup_dir_name;
+        use crate::job_series::{
+            SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_POINT_INTERVAL, SeriesColumns,
+            SeriesRead,
+        };
+        use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame};
+
+        let tmp = TestTempDir::new("rvisor-unit-reattach-series");
+        let cg_root = tmp.0.join("cg-root");
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::write(cg_root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.procs"), "").unwrap();
+
+        let cg_hook = Arc::new(
+            CgroupV2Hook::open(
+                &cg_root,
+                CgroupPolicy {
+                    kill_drain_timeout: Duration::from_millis(5),
+                    ..CgroupPolicy::default()
+                },
+            )
+            .expect("open fake cgroup root"),
+        );
+
+        let t0 = 1_750_000_000_000u64;
+        let clock_ms = Arc::new(AtomicU64::new(t0));
+        let clock_ref = Arc::clone(&clock_ms);
+        let series_store = JobSeriesStore::with_config(
+            true,
+            SERIES_POINT_INTERVAL,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+
+        let mut shared_inner = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_inner.telemetry_interval_ms = 0;
+        shared_inner.cgroup_hook = Some(Arc::clone(&cg_hook));
+        shared_inner.job_series = series_store;
+        shared_inner.job_lifecycle_hooks = vec![Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>];
+        let shared = Arc::new(shared_inner);
+
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(2);
+        let cg_job = JobId::new(4, 1);
+        let bare_job = JobId::new(4, 2);
+        let missing_job = JobId::new(4, 3);
+        let rollback_job = JobId::new(4, 4);
+
+        // Pre-existing on-disk cgroup directory from before restart (`cg_hook.active` is empty).
+        let cg_dir = cg_root.join(job_cgroup_dir_name(cg_job, attempt.0, epoch));
+        fs::create_dir_all(&cg_dir).unwrap();
+        fs::write(cg_dir.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        fs::write(
+            cg_dir.join("memory.current"),
+            format!("{}\n", 16 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            cg_dir.join("memory.peak"),
+            format!("{}\n", 48 * 1024 * 1024u64),
+        )
+        .unwrap();
+
+        let mut server_threads = Vec::new();
+        let mut exit_txs = Vec::new();
+        let mut sup_handles = Vec::new();
+
+        for (jid, req_byte, runtime) in [
+            (cg_job, 0x41u8, JobRuntime::Rvisor),
+            (bare_job, 0x42u8, JobRuntime::Bare),
+            (missing_job, 0x43u8, JobRuntime::Rvisor),
+        ] {
+            let (sock_path, exit_journal_path) = shared.sandbox_paths(jid, attempt, epoch);
+            let active = ActiveSandboxRecord {
+                job_id: jid,
+                request_id: [req_byte; 16],
+                attempt,
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 1000,
+                    memory_mib: 128,
+                },
+                deadline_unix_ms: u64::MAX,
+                control_socket_path: sock_path.clone(),
+                exit_journal_path,
+                runtime,
+                is_image_build: false,
+            };
+            let listener = UnixListener::bind(&sock_path).expect("bind fake warden socket");
+            let (tx, rx) = mpsc::channel::<ExitRecord>();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept reattach");
+                let mut reader = WardenFrameReader::new();
+                let FrameRead::Frame(hdr, WardenControlMessage::QueryStatus) =
+                    reader.read_next(&mut stream).expect("read QueryStatus")
+                else {
+                    panic!("expected QueryStatus");
+                };
+                write_warden_frame(
+                    &mut stream,
+                    &WardenControlMessage::Status(WardenStatus::Running),
+                    hdr.correlation_id,
+                )
+                .expect("write Status(Running)");
+                if let Ok(rec) = rx.recv() {
+                    let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
+                }
+            });
+
+            let RecoveryOutcome::StillAlive(reattached) =
+                crate::supervisor::probe_and_reattach(&active)
+            else {
+                panic!("expected StillAlive for {jid:?}");
+            };
+            shared.register_live_sandbox(
+                active,
+                Arc::clone(&reattached.control),
+                PreemptionOutcome::Move,
+                0,
+                false,
+                runtime != JobRuntime::Bare,
+            );
+            let handle =
+                spawn_reattached_supervisor(Arc::clone(&shared), reattached).expect("spawn");
+            sup_handles.push(handle);
+            server_threads.push(server);
+            exit_txs.push((jid, tx));
+        }
+
+        // Drive telemetry loop: after 10 s the re-attached cgroup job is sampled.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut cp_server, _) = listener.accept().unwrap();
+        cp_server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cp_writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+
+        let loop_shared = Arc::clone(&shared);
+        let loop_writer = Arc::clone(&cp_writer);
+        let tel_thread = thread::spawn(move || run_telemetry_loop(loop_shared, loop_writer));
+
+        clock_ms.fetch_add(10_000, Ordering::AcqRel);
+        shared.request_immediate_telemetry();
+        let (_, msg) = read_worker_frame(&mut cp_server)
+            .expect("read telemetry frame")
+            .expect("expected TelemetryBatch");
+        assert!(matches!(msg, WorkerMessage::TelemetryBatch(_)));
+
+        assert_eq!(
+            shared.read_job_series(cg_job, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: false,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000],
+                    cpu_usec_total: vec![1_000_000],
+                    memory_bytes: vec![16 * 1024 * 1024],
+                    memory_peak_bytes: vec![48 * 1024 * 1024],
+                },
+            }
+        );
+        assert!(
+            fs::read_to_string(cg_dir.join("memory.peak"))
+                .unwrap()
+                .starts_with('1'),
+            "re-attached job must reset memory.peak through held descriptor"
+        );
+        assert_eq!(
+            shared.read_job_series(bare_job, attempt, 0, u64::MAX),
+            SeriesRead::RuntimeHasNoCgroup
+        );
+        assert_eq!(
+            shared.read_job_series(missing_job, attempt, 0, u64::MAX),
+            SeriesRead::NeverSampled
+        );
+        assert!(
+            shared
+                .job_series()
+                .fds_for_live(missing_job, attempt)
+                .is_none()
+        );
+
+        {
+            let mut wake = shared
+                .telemetry_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wake.shutdown = true;
+        }
+        shared.telemetry_cv.notify_all();
+        tel_thread.join().unwrap();
+
+        // Exit takes final sample before cgroup teardown and drops FDs.
+        clock_ms.fetch_add(5_000, Ordering::AcqRel);
+        fs::write(cg_dir.join("cpu.stat"), "usage_usec 1500000\n").unwrap();
+        fs::write(
+            cg_dir.join("memory.current"),
+            format!("{}\n", 20 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            cg_dir.join("memory.peak"),
+            format!("{}\n", 36 * 1024 * 1024u64),
+        )
+        .unwrap();
+
+        for (jid, tx) in exit_txs {
+            tx.send(ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: jid,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch,
+                attempt,
+                exit_code: 0,
+                exited_at_unix_ms: t0 + 15_000,
+            })
+            .unwrap();
+        }
+        for h in sup_handles {
+            h.join().unwrap();
+        }
+        for s in server_threads {
+            s.join().unwrap();
+        }
+
+        assert!(shared.job_series().fds_for_live(cg_job, attempt).is_none());
+        assert_eq!(
+            shared.read_job_series(cg_job, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: false,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 15_000],
+                    cpu_usec_total: vec![1_000_000, 1_500_000],
+                    memory_bytes: vec![16 * 1024 * 1024, 20 * 1024 * 1024],
+                    memory_peak_bytes: vec![48 * 1024 * 1024, 36 * 1024 * 1024],
+                },
+            }
+        );
+        assert_eq!(
+            shared.read_job_series(bare_job, attempt, 0, u64::MAX),
+            SeriesRead::RuntimeHasNoCgroup
+        );
+        assert_eq!(
+            shared.read_job_series(missing_job, attempt, 0, u64::MAX),
+            SeriesRead::NeverSampled
+        );
+
+        // Rollback unregisters the re-attached attempt (including nested `<job_dir>/guest`)
+        // and drops its descriptors.
+        let rb_dir = cg_root
+            .join(job_cgroup_dir_name(rollback_job, attempt.0, epoch))
+            .join("guest");
+        fs::create_dir_all(&rb_dir).unwrap();
+        fs::write(rb_dir.join("cpu.stat"), "usage_usec 10\n").unwrap();
+        fs::write(rb_dir.join("memory.current"), "4096\n").unwrap();
+        fs::write(rb_dir.join("memory.peak"), "8192\n").unwrap();
+        let (rb_sock, rb_exit) = shared.sandbox_paths(rollback_job, attempt, epoch);
+        let rb_rec = ActiveSandboxRecord {
+            job_id: rollback_job,
+            request_id: [0x44; 16],
+            attempt,
+            epoch,
+            worker_id: 1,
+            limits: JobLimits {
+                cpu_millis: 1000,
+                memory_mib: 128,
+            },
+            deadline_unix_ms: u64::MAX,
+            control_socket_path: rb_sock,
+            exit_journal_path: rb_exit,
+            runtime: JobRuntime::Rvisor,
+            is_image_build: false,
+        };
+        shared.register_live_sandbox(
+            rb_rec.clone(),
+            Arc::new(SandboxControl::new()),
+            PreemptionOutcome::Move,
+            0,
+            false,
+            true,
+        );
+        shared.register_reattached_job_series(&rb_rec);
+        let rb_fds = shared
+            .job_series()
+            .fds_for_live(rollback_job, attempt)
+            .expect("re-attached nested guest cgroup must open FDs");
+        let rb_weak = Arc::downgrade(&rb_fds);
+        drop(rb_fds);
+        assert!(rb_weak.upgrade().is_some());
+        shared.rollback_reattached_in_memory(rollback_job);
+        assert!(
+            rb_weak.upgrade().is_none(),
+            "rollback must drop held descriptors"
+        );
+        assert_eq!(
+            shared.read_job_series(rollback_job, attempt, 0, u64::MAX),
+            SeriesRead::Expired
+        );
+    }
+
+    #[test]
+    fn gpu_retry_series_fake_warden_helper() {
+        use std::os::unix::net::UnixListener;
+
+        use rvisor_warden_control::WardenControlMessage;
+
+        use crate::wire::{FrameRead, WardenFrameReader, write_warden_frame};
+
+        let Ok(sock_path) = std::env::var("RVISOR_TEST_GPU_RETRY_SERIES_SOCKET") else {
+            return;
+        };
+        let attempt_file =
+            std::env::var("RVISOR_TEST_GPU_RETRY_SERIES_ATTEMPT").expect("attempt file env");
+        let attempt_num: u32 = fs::read_to_string(&attempt_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+            + 1;
+        fs::write(&attempt_file, format!("{attempt_num}\n")).expect("write attempt count");
+
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind fake warden socket");
+        let (mut stream, _) = listener.accept().expect("accept worker");
+        let mut reader = WardenFrameReader::new();
+        let FrameRead::Frame(hdr, msg) = reader.read_next(&mut stream).expect("read start") else {
+            panic!("expected StartColdBoot");
+        };
+        let WardenControlMessage::StartColdBoot(start) = msg else {
+            panic!("expected StartColdBoot, got {msg:?}");
+        };
+
+        if attempt_num == 1 {
+            // Drop socket after StartColdBoot so `after_spawn_ran == true` hits RetryableFailure.
+            drop(stream);
+            std::process::exit(1);
+        }
+
+        write_warden_frame(
+            &mut stream,
+            &WardenControlMessage::Ready,
+            hdr.correlation_id,
+        )
+        .expect("send Ready");
+
+        // Wait for Terminate from the test, then send clean Exited.
+        loop {
+            match reader.read_next(&mut stream) {
+                Ok(FrameRead::Frame(_, WardenControlMessage::Terminate { .. })) => {
+                    let rec = ExitRecord {
+                        record_version: rvisor_protocol::RECORD_VERSION,
+                        job_id: start.job_id,
+                        reason: ExitReason::Exited,
+                        worker_id: start.worker_id,
+                        epoch: start.epoch,
+                        attempt: start.attempt,
+                        exit_code: 0,
+                        exited_at_unix_ms: now_unix_ms(),
+                    };
+                    let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
+                    break;
+                }
+                Ok(FrameRead::Timeout) => continue,
+                _ => break,
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_retry_drops_live_series_fds_before_cgroup_teardown_and_reregisters() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use rvisor_protocol::{BlobId, BlobTag, SpawnItem, SpawnMode, SpawnSource};
+        use rvisor_warden_gpu::inventory::parse_gpu_uuid;
+        use rvisor_warden_gpu::scrub::GpuSlotKey;
+
+        use crate::cgroup::job_cgroup_dir_name;
+        use crate::gpu_broker::{
+            DeviceCgroupFactory, DeviceCgroupHandle, DeviceRule, GpuBrokerConfig, GpuBrokerManager,
+        };
+        use crate::hooks::{GpuCleanupHook, GpuCleanupReason, GpuCleanupReport, GpuScrubAdapter};
+        use crate::job_series::{
+            SERIES_EXITED_RETENTION, SERIES_MAX_EXITED, SERIES_POINT_INTERVAL, SeriesColumns,
+            SeriesRead,
+        };
+
+        #[derive(Debug)]
+        struct NoopDeviceCgroup(PathBuf);
+        impl DeviceCgroupHandle for NoopDeviceCgroup {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn confine(&self, _cmd: &mut std::process::Command) -> io::Result<()> {
+                Ok(())
+            }
+            fn kill(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn remove(self: Box<Self>) -> io::Result<()> {
+                let _ = fs::remove_dir_all(&self.0);
+                Ok(())
+            }
+            fn into_path(self: Box<Self>) -> PathBuf {
+                self.0
+            }
+        }
+
+        #[derive(Debug)]
+        struct NoopDeviceCgroupFactory;
+        impl DeviceCgroupFactory for NoopDeviceCgroupFactory {
+            fn create(
+                &self,
+                parent: &Path,
+                name: &str,
+                _rules: &[DeviceRule],
+            ) -> io::Result<Box<dyn DeviceCgroupHandle>> {
+                let p = parent.join(name);
+                fs::create_dir_all(&p)?;
+                Ok(Box::new(NoopDeviceCgroup(p)))
+            }
+            fn adopt(&self, path: PathBuf) -> Box<dyn DeviceCgroupHandle> {
+                Box::new(NoopDeviceCgroup(path))
+            }
+        }
+
+        #[derive(Debug)]
+        struct SingleSlotAdapter {
+            slot: GpuSlotKey,
+        }
+        impl GpuScrubAdapter for SingleSlotAdapter {
+            fn on_job_assign(&self, _job_id: JobId, _device_minors: &[u32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn acquire_clean_slots(
+                &self,
+                _job_id: JobId,
+                count: u16,
+            ) -> Result<Vec<GpuSlotKey>, String> {
+                assert_eq!(count, 1);
+                Ok(vec![self.slot])
+            }
+            fn register_gpuio_broker(&self, _job_id: JobId, _broker_socket: PathBuf) {}
+            fn on_job_cleanup(&self, job_id: JobId, _reason: GpuCleanupReason) -> GpuCleanupReport {
+                GpuCleanupReport {
+                    job_id,
+                    slots_marked_dirty: 1,
+                    brokers_detached: 1,
+                }
+            }
+            fn on_worker_drain(&self) -> usize {
+                0
+            }
+        }
+
+        struct BrokerGuard {
+            mgr: Arc<GpuBrokerManager>,
+            job_id: JobId,
+        }
+        impl Drop for BrokerGuard {
+            fn drop(&mut self) {
+                let _ = self.mgr.cleanup_job(self.job_id);
+            }
+        }
+
+        struct SeriesOrderProbeHook {
+            cg_root: PathBuf,
+            shared_slot: Mutex<Option<std::sync::Weak<WorkerShared>>>,
+            after_spawn_count: Mutex<usize>,
+            fds_present_at_exit_hook: Mutex<Vec<bool>>,
+        }
+        impl JobLifecycleHook for SeriesOrderProbeHook {
+            fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+                let dir =
+                    self.cg_root
+                        .join(job_cgroup_dir_name(ctx.job_id, ctx.attempt.0, ctx.epoch));
+                fs::write(dir.join("cpu.stat"), "usage_usec 3000000\n")?;
+                fs::write(
+                    dir.join("memory.current"),
+                    format!("{}\n", 24 * 1024 * 1024u64),
+                )?;
+                fs::write(
+                    dir.join("memory.peak"),
+                    format!("{}\n", 56 * 1024 * 1024u64),
+                )?;
+                *self.after_spawn_count.lock().unwrap() += 1;
+                Ok(())
+            }
+
+            fn on_exit_committed(&self, job_id: JobId, attempt: u32, _epoch: PlacementEpoch) {
+                let present = self
+                    .shared_slot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|s| {
+                        s.job_series()
+                            .fds_for_live(job_id, Attempt(attempt))
+                            .is_some()
+                    });
+                self.fds_present_at_exit_hook.lock().unwrap().push(present);
+            }
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-gpu-retry-series");
+        let cg_root = tmp.0.join("cg-root");
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::write(cg_root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        fs::write(cg_root.join("cgroup.procs"), "").unwrap();
+
+        let sysfs = tmp.0.join("sysfs");
+        let write_sysfs = |rel: &str, body: &str| {
+            let p = sysfs.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+        let uuid_str = "GPU-11111111-2222-3333-4444-555555555555";
+        write_sysfs(
+            "proc/devices",
+            "Character devices:\n195 nvidia\n236 nvidia-uvm\n510 nvidia-caps\n\nBlock devices:\n",
+        );
+        write_sysfs(
+            "proc/driver/nvidia/version",
+            "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.105.08  Release Build\n",
+        );
+        write_sysfs(
+            "proc/driver/nvidia/gpus/0000:01:00.0/information",
+            &format!(
+                "Model: \t\t NVIDIA H100 80GB HBM3\n\
+                 IRQ: \t\t 42\n\
+                 GPU UUID: \t {uuid_str}\n\
+                 Video BIOS: \t 96.00.89.00.01\n\
+                 Bus Type: \t PCIe\n\
+                 Bus Location: \t 0000:01:00.0\n\
+                 Device Minor: \t 0\n\
+                 GPU Excluded: \t No\n"
+            ),
+        );
+        write_sysfs("sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+        write_sysfs("sys/bus/pci/devices/0000:01:00.0/device", "0x2330\n");
+
+        let broker_cgroups = tmp.0.join("broker-cg");
+        let broker_state = tmp.0.join("broker-state");
+        let driver_layer = tmp.0.join("driver-layer");
+        fs::create_dir_all(&broker_cgroups).unwrap();
+        fs::create_dir_all(&broker_state).unwrap();
+        fs::create_dir_all(&driver_layer).unwrap();
+
+        let broker_script = tmp.0.join("fake-broker.sh");
+        fs::write(&broker_script, "#!/bin/sh\necho READY\nexec sleep 60\n").unwrap();
+        fs::set_permissions(&broker_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let attempt_file = tmp.0.join("warden-attempt.txt");
+        let test_exe = std::env::current_exe().expect("current_exe");
+        let warden_script = tmp.0.join("fake-warden.sh");
+        fs::write(
+            &warden_script,
+            format!(
+                "#!/bin/sh\n\
+                 SOCK=\"\"\n\
+                 PREV=\"\"\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$PREV\" = \"--control-socket\" ]; then SOCK=\"$arg\"; fi\n\
+                   PREV=\"$arg\"\n\
+                 done\n\
+                 export RVISOR_TEST_GPU_RETRY_SERIES_SOCKET=\"$SOCK\"\n\
+                 export RVISOR_TEST_GPU_RETRY_SERIES_ATTEMPT=\"{attempt}\"\n\
+                 exec \"{exe}\" --exact worker::tests::gpu_retry_series_fake_warden_helper --nocapture\n",
+                attempt = attempt_file.display(),
+                exe = test_exe.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&warden_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uid = crate::hooks::current_process_uid();
+        let (broker_uid, broker_gid) = if uid == 0 { (65534, 65534) } else { (uid, uid) };
+        let mut broker_cfg = GpuBrokerConfig::new(
+            &broker_cgroups,
+            &broker_state,
+            &broker_script,
+            broker_uid,
+            broker_gid,
+        );
+        broker_cfg.sysfs_root = sysfs;
+        broker_cfg.nvidia_driver_layer = Some(driver_layer);
+        let broker_mgr = Arc::new(GpuBrokerManager::with_cgroup_factory(
+            broker_cfg,
+            Arc::new(NoopDeviceCgroupFactory),
+        ));
+
+        let cg_hook = Arc::new(
+            CgroupV2Hook::open(
+                &cg_root,
+                CgroupPolicy {
+                    kill_drain_timeout: Duration::from_millis(5),
+                    ..CgroupPolicy::default()
+                },
+            )
+            .expect("open fake cgroup root"),
+        );
+        let probe_hook = Arc::new(SeriesOrderProbeHook {
+            cg_root: cg_root.clone(),
+            shared_slot: Mutex::new(None),
+            after_spawn_count: Mutex::new(0),
+            fds_present_at_exit_hook: Mutex::new(Vec::new()),
+        });
+
+        let t0 = 1_760_000_000_000u64;
+        let clock_ms = Arc::new(AtomicU64::new(t0));
+        let clock_ref = Arc::clone(&clock_ms);
+        let series_store = JobSeriesStore::with_config(
+            true,
+            SERIES_POINT_INTERVAL,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+
+        let slot = GpuSlotKey::whole_gpu(0, parse_gpu_uuid(uuid_str).unwrap());
+        let mut shared_inner = Arc::try_unwrap(make_test_shared(
+            &tmp,
+            test_worker_state(60_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        shared_inner.warden_bin = warden_script;
+        shared_inner.cgroup_hook = Some(Arc::clone(&cg_hook));
+        shared_inner.job_series = series_store;
+        // Forward after_spawn: cg_hook creates dir, probe_hook writes fake files, then job_series opens FDs.
+        // Reverse on_exit_committed: probe_hook checks FDs are gone BEFORE cg_hook removes the dir.
+        shared_inner.job_lifecycle_hooks = vec![
+            Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>,
+            Arc::clone(&probe_hook) as Arc<dyn JobLifecycleHook>,
+        ];
+        shared_inner.gpu_broker = Some(Arc::clone(&broker_mgr));
+        shared_inner.hooks.gpu_cleanup = GpuCleanupHook::new(Arc::new(SingleSlotAdapter { slot }));
+        let shared = Arc::new(shared_inner);
+        *probe_hook.shared_slot.lock().unwrap() = Some(Arc::downgrade(&shared));
+
+        let job_id = JobId::new(9, 1);
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(1);
+        let _broker_guard = BrokerGuard {
+            mgr: Arc::clone(&broker_mgr),
+            job_id,
+        };
+
+        let (sock_path, exit_journal_path) = shared.sandbox_paths(job_id, attempt, epoch);
+        let control = Arc::new(SandboxControl::new());
+        shared.register_live_sandbox(
+            ActiveSandboxRecord {
+                job_id,
+                request_id: [0x91; 16],
+                attempt,
+                epoch,
+                worker_id: 1,
+                limits: JobLimits {
+                    cpu_millis: 1000,
+                    memory_mib: 128,
+                },
+                deadline_unix_ms: u64::MAX,
+                control_socket_path: sock_path.clone(),
+                exit_journal_path: exit_journal_path.clone(),
+                runtime: JobRuntime::Rvisor,
+                is_image_build: false,
+            },
+            Arc::clone(&control),
+            PreemptionOutcome::Terminate,
+            0,
+            true,
+            false,
+        );
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cp_client = TcpStream::connect(cp_listener.local_addr().unwrap()).unwrap();
+        let (mut cp_server, _) = cp_listener.accept().unwrap();
+        cp_server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let reply_writer = Arc::new(FrameWriter::with_protocol_version(
+            cp_client,
+            PROTOCOL_VERSION,
+        ));
+
+        let item = SpawnItem {
+            request_id: [0x91; 16],
+            job_id,
+            tenant_id: 1,
+            attempt,
+            epoch,
+            limits: JobLimits {
+                cpu_millis: 1000,
+                memory_mib: 128,
+            },
+            mode: SpawnMode::Clone,
+            source: SpawnSource::ColdBoot {
+                spec: BlobId::new(BlobTag(1), [0xAB; 32]),
+            },
+            deadline_unix_ms: now_unix_ms() + 30_000,
+        };
+        let spec = FreshLaunchSpec {
+            item,
+            worker_id: 1,
+            correlation_id: 1,
+            reply_writer,
+            control: Arc::clone(&control),
+            socket_path: sock_path,
+            exit_journal_path,
+            blob_dir: shared.blob_dir.clone(),
+            warden_bin: shared.warden_bin.clone(),
+            inherit_warden_stdout: false,
+            warden_protocol_version: PROTOCOL_VERSION,
+            max_warden_protocol_version: PROTOCOL_VERSION,
+            prestarted: None,
+            gpu_count: 1,
+            console: None,
+            job_dir: None,
+        };
+        let sup_handle = spawn_fresh_supervisor(Arc::clone(&shared), spec).expect("spawn");
+
+        // Wait for Ready from the retried attempt.
+        let (_, msg) = read_worker_frame(&mut cp_server)
+            .expect("read ready frame")
+            .expect("expected SpawnReadyEvent");
+        let WorkerMessage::SpawnReadyEvent(ev) = msg else {
+            panic!("expected SpawnReadyEvent, got {msg:?}");
+        };
+        assert!(
+            matches!(ev.outcome, ReadyOutcome::Ready { .. }),
+            "expected Ready after GPU retry, got {:?}",
+            ev.outcome
+        );
+
+        // Retried attempt must be registered with fresh live FDs and sample cleanly.
+        assert!(
+            shared.job_series().fds_for_live(job_id, attempt).is_some(),
+            "restarted attempt must re-register live series descriptors"
+        );
+        clock_ms.fetch_add(10_000, Ordering::AcqRel);
+        let mut due_fds = Vec::new();
+        let mut samples_buf = Vec::new();
+        shared.sample_job_series_round(&mut due_fds, &mut samples_buf);
+
+        // Terminate cleanly and wait for supervisor exit.
+        clock_ms.fetch_add(2_000, Ordering::AcqRel);
+        let cg_dir = cg_root.join(job_cgroup_dir_name(job_id, attempt.0, epoch));
+        fs::write(cg_dir.join("cpu.stat"), "usage_usec 3500000\n").unwrap();
+        fs::write(
+            cg_dir.join("memory.current"),
+            format!("{}\n", 28 * 1024 * 1024u64),
+        )
+        .unwrap();
+        fs::write(
+            cg_dir.join("memory.peak"),
+            format!("{}\n", 40 * 1024 * 1024u64),
+        )
+        .unwrap();
+        let _ = control.request_terminate(1_000);
+        sup_handle.join().unwrap();
+
+        assert_eq!(*probe_hook.after_spawn_count.lock().unwrap(), 2);
+        let fds_at_exit = probe_hook.fds_present_at_exit_hook.lock().unwrap().clone();
+        assert_eq!(
+            fds_at_exit,
+            vec![false, false],
+            "live series descriptors must be dropped BEFORE on_exit_committed on retry and exit"
+        );
+        assert_eq!(
+            shared.read_job_series(job_id, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: false,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![t0 + 10_000, t0 + 12_000],
+                    cpu_usec_total: vec![3_000_000, 3_500_000],
+                    memory_bytes: vec![24 * 1024 * 1024, 28 * 1024 * 1024],
+                    memory_peak_bytes: vec![56 * 1024 * 1024, 40 * 1024 * 1024],
                 },
             }
         );

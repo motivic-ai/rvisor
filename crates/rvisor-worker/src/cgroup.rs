@@ -271,6 +271,23 @@ impl CgroupV2Hook {
             })
     }
 
+    /// Return the existing guest cgroup directory path on disk for a re-attached
+    /// placement `(job_id, attempt, epoch)`, if present.
+    pub fn existing_guest_cgroup_path(
+        &self,
+        job_id: JobId,
+        attempt: u32,
+        epoch: PlacementEpoch,
+    ) -> Option<PathBuf> {
+        let job_dir = self.root.join(job_cgroup_dir_name(job_id, attempt, epoch));
+        let dir = if self.policy.nested_warden_guest || job_dir.join("guest").is_dir() {
+            job_dir.join("guest")
+        } else {
+            job_dir
+        };
+        dir.is_dir().then_some(dir)
+    }
+
     /// Sample memory, CPU time, and PSI stall telemetry for an active job placement.
     ///
     /// Reads `<job_dir>/guest` when nested `warden`/`guest` mode is active for this job,
@@ -567,16 +584,17 @@ pub struct CgroupSeriesSample {
 /// Held cgroup v2 descriptors for sampling one live attempt's series without
 /// per-sample path resolution or open/close syscalls.
 ///
-/// Holds up to three descriptors: `memory.current` (read-only), `memory.peak`
-/// (read-write, so Linux 6.12+ `"1"` writes reset the watermark for subsequent
-/// reads through this descriptor), and `cpu.stat` (read-only). When `memory.peak`
-/// cannot be opened read-write, `memory_peak` is `None` and the attempt has no
-/// kernel interval peak.
+/// Holds `memory.current` (read-only), `cpu.stat` (read-only), and optionally
+/// `memory.peak` (read-write, so Linux 6.12+ `"1"` writes reset the watermark
+/// for subsequent reads through this descriptor). When either `memory.current`
+/// or `cpu.stat` cannot be opened, [`Self::open`] returns `None` and holds no
+/// descriptors. When only `memory.peak` cannot be opened read-write,
+/// `memory_peak` is `None` and the attempt has no kernel interval peak.
 #[derive(Debug)]
 pub struct CgroupSeriesFds {
-    memory_current: Option<File>,
+    memory_current: File,
     memory_peak: Option<File>,
-    cpu_stat: Option<File>,
+    cpu_stat: File,
 }
 
 /// Stack buffer size for reading `memory.current`, `memory.peak`, and `cpu.stat`
@@ -585,19 +603,23 @@ pub const SERIES_READ_BUF_LEN: usize = 1024;
 
 impl CgroupSeriesFds {
     /// Open per-attempt series descriptors inside `cgroup_dir`.
-    pub fn open(cgroup_dir: &Path) -> Self {
-        let memory_current = File::open(cgroup_dir.join("memory.current")).ok();
+    ///
+    /// Returns `None` (holding no descriptors) if either `memory.current` or
+    /// `cpu.stat` cannot be opened. A missing or read-only `memory.peak` alone
+    /// succeeds with [`Self::has_exact_peak`] returning `false`.
+    pub fn open(cgroup_dir: &Path) -> Option<Self> {
+        let memory_current = File::open(cgroup_dir.join("memory.current")).ok()?;
+        let cpu_stat = File::open(cgroup_dir.join("cpu.stat")).ok()?;
         let memory_peak = OpenOptions::new()
             .read(true)
             .write(true)
             .open(cgroup_dir.join("memory.peak"))
             .ok();
-        let cpu_stat = File::open(cgroup_dir.join("cpu.stat")).ok();
-        Self {
+        Some(Self {
             memory_current,
             memory_peak,
             cpu_stat,
-        }
+        })
     }
 
     /// Returns `true` when `memory.peak` is open read-write for exact kernel
@@ -606,11 +628,9 @@ impl CgroupSeriesFds {
         self.memory_peak.is_some()
     }
 
-    /// Number of currently open descriptors held (0..=3).
+    /// Number of currently open descriptors held (2 or 3).
     pub fn open_fd_count(&self) -> usize {
-        usize::from(self.memory_current.is_some())
-            + usize::from(self.memory_peak.is_some())
-            + usize::from(self.cpu_stat.is_some())
+        2 + usize::from(self.memory_peak.is_some())
     }
 
     /// Sample `memory.current`, `memory.peak`, and `cpu.stat` at offset 0 into a
@@ -624,10 +644,7 @@ impl CgroupSeriesFds {
         reset_peak: bool,
         buf: &mut [u8; SERIES_READ_BUF_LEN],
     ) -> CgroupSeriesSample {
-        let current_memory_bytes = self
-            .memory_current
-            .as_ref()
-            .and_then(|f| read_u64_at_zero(f, buf));
+        let current_memory_bytes = read_u64_at_zero(&self.memory_current, buf);
         let interval_peak_bytes = self.memory_peak.as_ref().and_then(|f| {
             let peak = read_u64_at_zero(f, buf)?;
             if reset_peak
@@ -641,10 +658,7 @@ impl CgroupSeriesFds {
             }
             Some(peak)
         });
-        let cpu_usage_usec = self
-            .cpu_stat
-            .as_ref()
-            .and_then(|f| read_cpu_stat_at_zero(f, buf));
+        let cpu_usage_usec = read_cpu_stat_at_zero(&self.cpu_stat, buf);
         CgroupSeriesSample {
             current_memory_bytes,
             interval_peak_bytes,
@@ -1480,7 +1494,7 @@ mod tests {
         )
         .unwrap();
 
-        let fds = CgroupSeriesFds::open(&tmp.0);
+        let fds = CgroupSeriesFds::open(&tmp.0).expect("open all three cgroup series files");
         assert!(fds.has_exact_peak());
         assert_eq!(fds.open_fd_count(), 3);
 
@@ -1513,7 +1527,7 @@ mod tests {
         fs::create_dir(&no_peak_dir).unwrap();
         fs::write(no_peak_dir.join("memory.current"), "8388608\n").unwrap();
         fs::write(no_peak_dir.join("cpu.stat"), "usage_usec 1234\n").unwrap();
-        let fds_no_peak = CgroupSeriesFds::open(&no_peak_dir);
+        let fds_no_peak = CgroupSeriesFds::open(&no_peak_dir).expect("open without memory.peak");
         assert!(!fds_no_peak.has_exact_peak());
         assert_eq!(fds_no_peak.open_fd_count(), 2);
         assert_eq!(
@@ -1537,7 +1551,7 @@ mod tests {
         fs::write(ro_dir.join("cpu.stat"), "usage_usec 4321\n").unwrap();
 
         if crate::hooks::current_process_uid() != 0 {
-            let fds_ro = CgroupSeriesFds::open(&ro_dir);
+            let fds_ro = CgroupSeriesFds::open(&ro_dir).expect("open with read-only memory.peak");
             assert!(!fds_ro.has_exact_peak());
             assert_eq!(fds_ro.open_fd_count(), 2);
             assert_eq!(
@@ -1553,5 +1567,22 @@ mod tests {
         let mut perms = fs::metadata(&ro_peak).unwrap().permissions();
         perms.set_mode(0o644);
         fs::set_permissions(&ro_peak, perms).unwrap();
+    }
+
+    #[test]
+    fn cgroup_series_fds_rejects_partial_open_when_memory_current_or_cpu_stat_missing() {
+        let tmp = TempDir::new("rvisor-cg-series-partial");
+
+        let no_mem = tmp.0.join("no-mem");
+        fs::create_dir(&no_mem).unwrap();
+        fs::write(no_mem.join("memory.peak"), "8192\n").unwrap();
+        fs::write(no_mem.join("cpu.stat"), "usage_usec 100\n").unwrap();
+        assert!(CgroupSeriesFds::open(&no_mem).is_none());
+
+        let no_cpu = tmp.0.join("no-cpu");
+        fs::create_dir(&no_cpu).unwrap();
+        fs::write(no_cpu.join("memory.current"), "4096\n").unwrap();
+        fs::write(no_cpu.join("memory.peak"), "8192\n").unwrap();
+        assert!(CgroupSeriesFds::open(&no_cpu).is_none());
     }
 }

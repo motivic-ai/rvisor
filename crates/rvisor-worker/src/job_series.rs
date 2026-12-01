@@ -22,7 +22,9 @@
 //! (4096) exited attempts, evicting the oldest exited attempts first and never a
 //! live attempt.
 //!
-//! Nothing is persisted: a worker restart loses all series.
+//! Nothing is persisted: a worker restart or live upgrade loses earlier
+//! history, and re-attached live attempts start a fresh series from the time
+//! they are re-attached.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem;
@@ -46,7 +48,11 @@ pub const SERIES_EXITED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Global cap on retained exited attempt series, evicted oldest-exited first.
 pub const SERIES_MAX_EXITED: usize = 4096;
 
-const SERIES_POINT_INTERVAL_MS: u64 = 10_000;
+fn duration_to_interval_ms(interval: Duration) -> u64 {
+    u64::try_from(interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
 
 /// Wall-clock source returning Unix epoch milliseconds.
 pub type SeriesClock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -162,10 +168,20 @@ impl AttemptSeries {
 
     /// Create a fresh empty series with an explicit `peaks_sampled` flag.
     pub fn with_peaks_sampled(started_at_unix_ms: u64, peaks_sampled: bool) -> Self {
+        Self::with_interval(started_at_unix_ms, SERIES_POINT_INTERVAL, peaks_sampled)
+    }
+
+    /// Create a fresh empty series with an explicit point interval and `peaks_sampled` flag.
+    pub fn with_interval(
+        started_at_unix_ms: u64,
+        point_interval: Duration,
+        peaks_sampled: bool,
+    ) -> Self {
+        let interval_ms = duration_to_interval_ms(point_interval);
         Self {
             columns: SeriesColumns::default(),
-            interval_ms: SERIES_POINT_INTERVAL_MS,
-            next_sample_ms: started_at_unix_ms.saturating_add(SERIES_POINT_INTERVAL_MS),
+            interval_ms,
+            next_sample_ms: started_at_unix_ms.saturating_add(interval_ms),
             last_cpu_usec: 0,
             last_memory_bytes: None,
             peaks_sampled,
@@ -223,7 +239,14 @@ impl AttemptSeries {
         self.interval_ms = self.interval_ms.saturating_mul(2);
     }
 
-    fn emit_point(&mut self, t_unix_ms: u64, cpu_usec: u64, memory_bytes: u64, peak_bytes: u64) {
+    fn emit_point(
+        &mut self,
+        t_unix_ms: u64,
+        cpu_usec: u64,
+        memory_bytes: u64,
+        peak_bytes: u64,
+        halve_when_full: bool,
+    ) {
         let cpu_usec_total = cpu_usec.max(self.last_cpu_usec);
         self.last_cpu_usec = cpu_usec_total;
         let memory_peak_bytes = peak_bytes.max(memory_bytes);
@@ -244,13 +267,21 @@ impl AttemptSeries {
         }
         self.columns
             .push(t_unix_ms, cpu_usec_total, memory_bytes, memory_peak_bytes);
+        if halve_when_full && self.columns.len() >= SERIES_MAX_POINTS {
+            self.halve();
+        }
     }
 
     /// Record one cgroup sample taken at `t_unix_ms` (once per interval).
     ///
     /// A sample missing either CPU time or memory produces no point for this
-    /// interval (a gap), never a zero.
+    /// interval (a gap), never a zero. Advances `next_sample_ms` by whole steps
+    /// on the attempt's fixed grid, re-anchoring only if the clock stepped
+    /// backwards or more than one whole step was missed.
     pub fn record_sample(&mut self, t_unix_ms: u64, sample: &CgroupSeriesSample) {
+        let scheduled_ms = self.next_sample_ms;
+        let old_interval_ms = self.interval_ms;
+
         let prev_mem = self.last_memory_bytes;
         self.last_memory_bytes = sample.current_memory_bytes;
 
@@ -262,9 +293,28 @@ impl AttemptSeries {
                     prev_mem.unwrap_or(mem).max(mem)
                 }
             };
-            self.emit_point(t_unix_ms, cpu, mem, peak);
+            self.emit_point(t_unix_ms, cpu, mem, peak, true);
         }
-        self.next_sample_ms = t_unix_ms.saturating_add(self.interval_ms);
+
+        self.next_sample_ms = if t_unix_ms < scheduled_ms
+            || t_unix_ms >= scheduled_ms.saturating_add(old_interval_ms)
+        {
+            t_unix_ms.saturating_add(self.interval_ms)
+        } else {
+            scheduled_ms.saturating_add(self.interval_ms)
+        };
+    }
+
+    fn fold_late_sample_peak(&mut self, sample: &CgroupSeriesSample) {
+        let peak = match (sample.interval_peak_bytes, sample.current_memory_bytes) {
+            (Some(p), Some(m)) => p.max(m),
+            (Some(p), None) => p,
+            (None, Some(m)) => m,
+            (None, None) => return,
+        };
+        if let Some(last_peak) = self.columns.memory_peak_bytes.last_mut() {
+            *last_peak = (*last_peak).max(peak);
+        }
     }
 
     fn finish(&mut self, t_unix_ms: u64, final_sample: Option<&CgroupSeriesSample>) {
@@ -278,7 +328,7 @@ impl AttemptSeries {
                     self.last_memory_bytes.unwrap_or(mem).max(mem)
                 }
             };
-            self.emit_point(t_unix_ms, cpu, mem, peak);
+            self.emit_point(t_unix_ms, cpu, mem, peak, false);
         }
         self.columns.shrink_to_fit();
     }
@@ -398,6 +448,7 @@ impl SeriesTable {
 /// retention holds no file descriptors.
 pub struct JobSeriesStore {
     cgroup_enabled: bool,
+    point_interval: Duration,
     retention_ms: u64,
     max_exited: usize,
     clock: SeriesClock,
@@ -405,19 +456,22 @@ pub struct JobSeriesStore {
 }
 
 impl JobSeriesStore {
-    /// Create a store using the system wall clock and default retention bounds.
+    /// Create a store using the system wall clock, [`SERIES_POINT_INTERVAL`],
+    /// and default retention bounds.
     pub fn new(cgroup_enabled: bool) -> Self {
         Self::with_config(
             cgroup_enabled,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             Arc::new(now_unix_ms),
         )
     }
 
-    /// Create a store with an injected clock and custom retention bounds.
+    /// Create a store with a custom point interval, retention bounds, and clock.
     pub fn with_config(
         cgroup_enabled: bool,
+        point_interval: Duration,
         retention: Duration,
         max_exited: usize,
         clock: SeriesClock,
@@ -425,6 +479,7 @@ impl JobSeriesStore {
         let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
         Self {
             cgroup_enabled,
+            point_interval,
             retention_ms,
             max_exited,
             clock,
@@ -442,25 +497,33 @@ impl JobSeriesStore {
         self.cgroup_enabled
     }
 
+    /// Configured initial spacing between emitted points.
+    pub fn point_interval(&self) -> Duration {
+        self.point_interval
+    }
+
     /// Register a live cgroup-backed attempt without attached file descriptors.
     pub fn register_live(&self, job_id: JobId, attempt: Attempt, epoch: PlacementEpoch) {
         if !self.cgroup_enabled {
             return;
         }
         let now_ms = (self.clock)();
-        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let key = (job_id, attempt);
-        table.exited.remove(&key);
-        table.live.insert(
-            key,
-            LiveAttemptEntry {
-                epoch,
-                kind: LiveAttemptKind::Cgroup {
-                    series: AttemptSeries::new(now_ms),
-                    fds: None,
+        let replaced = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let key = (job_id, attempt);
+            table.exited.remove(&key);
+            table.live.insert(
+                key,
+                LiveAttemptEntry {
+                    epoch,
+                    kind: LiveAttemptKind::Cgroup {
+                        series: AttemptSeries::with_interval(now_ms, self.point_interval, false),
+                        fds: None,
+                    },
                 },
-            },
-        );
+            )
+        };
+        drop(replaced);
     }
 
     /// Register a live cgroup-backed attempt along with its held cgroup file
@@ -477,19 +540,26 @@ impl JobSeriesStore {
         }
         let peaks_sampled = !fds.has_exact_peak();
         let now_ms = (self.clock)();
-        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let key = (job_id, attempt);
-        table.exited.remove(&key);
-        table.live.insert(
-            key,
-            LiveAttemptEntry {
-                epoch,
-                kind: LiveAttemptKind::Cgroup {
-                    series: AttemptSeries::with_peaks_sampled(now_ms, peaks_sampled),
-                    fds: Some(fds),
+        let replaced = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let key = (job_id, attempt);
+            table.exited.remove(&key);
+            table.live.insert(
+                key,
+                LiveAttemptEntry {
+                    epoch,
+                    kind: LiveAttemptKind::Cgroup {
+                        series: AttemptSeries::with_interval(
+                            now_ms,
+                            self.point_interval,
+                            peaks_sampled,
+                        ),
+                        fds: Some(fds),
+                    },
                 },
-            },
-        );
+            )
+        };
+        drop(replaced);
     }
 
     /// Register a live bare attempt (no cgroup; reads answer [`SeriesRead::RuntimeHasNoCgroup`]).
@@ -497,16 +567,33 @@ impl JobSeriesStore {
         if !self.cgroup_enabled {
             return;
         }
-        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let key = (job_id, attempt);
-        table.exited.remove(&key);
-        table.live.insert(
-            key,
-            LiveAttemptEntry {
-                epoch,
-                kind: LiveAttemptKind::Bare,
-            },
-        );
+        let replaced = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let key = (job_id, attempt);
+            table.exited.remove(&key);
+            table.live.insert(
+                key,
+                LiveAttemptEntry {
+                    epoch,
+                    kind: LiveAttemptKind::Bare,
+                },
+            )
+        };
+        drop(replaced);
+    }
+
+    /// Discard a live attempt and drop its held descriptors outside the table
+    /// write lock without retaining an exited entry (used on retry teardown and
+    /// re-attach rollback).
+    pub fn discard_live(&self, job_id: JobId, attempt: Attempt) {
+        if !self.cgroup_enabled {
+            return;
+        }
+        let removed = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            table.live.remove(&(job_id, attempt))
+        };
+        drop(removed);
     }
 
     /// Collect cloned descriptor handles for every live cgroup attempt due for a
@@ -549,23 +636,32 @@ impl JobSeriesStore {
     }
 
     /// Record one telemetry sample for a live attempt at the current wall clock.
+    ///
+    /// If the attempt has just moved to the exited set (tick racing exit),
+    /// folds the sample's peak into that series' final point.
     pub fn record_sample(&self, job_id: JobId, attempt: Attempt, sample: &CgroupSeriesSample) {
         if !self.cgroup_enabled {
             return;
         }
         let now_ms = (self.clock)();
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = table.live.get_mut(&(job_id, attempt))
-            && let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind
+        let key = (job_id, attempt);
+        if let Some(entry) = table.live.get_mut(&key) {
+            if let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind {
+                series.record_sample(now_ms, sample);
+            }
+        } else if let Some(exited) = table.exited.get_mut(&key)
+            && let ExitedAttemptKind::Cgroup(series) = &mut exited.kind
         {
-            series.record_sample(now_ms, sample);
+            series.fold_late_sample_peak(sample);
         }
     }
 
     /// Record one round of telemetry samples under a single write lock.
     ///
     /// Allocates nothing per sample in the steady state once series capacities
-    /// are established.
+    /// are established. Samples for attempts that just moved to the exited set
+    /// fold their peak into that series' final point.
     pub fn record_samples_batch(
         &self,
         samples: &[(JobId, Attempt, CgroupSeriesSample)],
@@ -576,16 +672,22 @@ impl JobSeriesStore {
         }
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         for (job_id, attempt, sample) in samples {
-            if let Some(entry) = table.live.get_mut(&(*job_id, *attempt))
-                && let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind
+            let key = (*job_id, *attempt);
+            if let Some(entry) = table.live.get_mut(&key) {
+                if let LiveAttemptKind::Cgroup { series, .. } = &mut entry.kind {
+                    series.record_sample(now_unix_ms, sample);
+                }
+            } else if let Some(exited) = table.exited.get_mut(&key)
+                && let ExitedAttemptKind::Cgroup(series) = &mut exited.kind
             {
-                series.record_sample(now_unix_ms, sample);
+                series.fold_late_sample_peak(sample);
             }
         }
     }
 
-    /// Mark a cgroup-backed attempt exited, dropping its held descriptors and
-    /// recording an optional final sample before moving it to exited retention.
+    /// Mark a cgroup-backed attempt exited, dropping its held descriptors
+    /// outside the store write lock and recording an optional final sample
+    /// before moving it to exited retention.
     pub fn finish_attempt(
         &self,
         job_id: JobId,
@@ -597,27 +699,30 @@ impl JobSeriesStore {
             return;
         }
         let now_ms = (self.clock)();
-        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let key = (job_id, attempt);
-        let Some(entry) = table.live.remove(&key) else {
-            return;
+        let dropped_fds = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let key = (job_id, attempt);
+            let Some(entry) = table.live.remove(&key) else {
+                return;
+            };
+            let (exited_kind, fds) = match entry.kind {
+                LiveAttemptKind::Cgroup { mut series, fds } => {
+                    series.finish(now_ms, final_sample);
+                    (ExitedAttemptKind::Cgroup(series), fds)
+                }
+                LiveAttemptKind::Bare => (ExitedAttemptKind::Bare, None),
+            };
+            table.insert_exited(
+                key,
+                epoch,
+                exited_kind,
+                now_ms,
+                self.retention_ms,
+                self.max_exited,
+            );
+            fds
         };
-        let exited_kind = match entry.kind {
-            LiveAttemptKind::Cgroup { mut series, fds } => {
-                drop(fds);
-                series.finish(now_ms, final_sample);
-                ExitedAttemptKind::Cgroup(series)
-            }
-            LiveAttemptKind::Bare => ExitedAttemptKind::Bare,
-        };
-        table.insert_exited(
-            key,
-            epoch,
-            exited_kind,
-            now_ms,
-            self.retention_ms,
-            self.max_exited,
-        );
+        drop(dropped_fds);
     }
 
     /// Mark a bare attempt exited, retaining its `RuntimeHasNoCgroup` marker
@@ -627,19 +732,23 @@ impl JobSeriesStore {
             return;
         }
         let now_ms = (self.clock)();
-        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let key = (job_id, attempt);
-        let Some(_) = table.live.remove(&key) else {
-            return;
+        let removed = {
+            let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
+            let key = (job_id, attempt);
+            let Some(entry) = table.live.remove(&key) else {
+                return;
+            };
+            table.insert_exited(
+                key,
+                epoch,
+                ExitedAttemptKind::Bare,
+                now_ms,
+                self.retention_ms,
+                self.max_exited,
+            );
+            entry
         };
-        table.insert_exited(
-            key,
-            epoch,
-            ExitedAttemptKind::Bare,
-            now_ms,
-            self.retention_ms,
-            self.max_exited,
-        );
+        drop(removed);
     }
 
     /// Read the points for `(job_id, attempt)` within `[t0_unix_ms, t1_unix_ms]`.
@@ -776,6 +885,7 @@ mod tests {
         let clock = FakeClock::new(1_000_000);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -869,6 +979,7 @@ mod tests {
         let clock = FakeClock::new(1_000_000);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -876,7 +987,7 @@ mod tests {
         let job = JobId::new(1, 15);
         let attempt = Attempt(1);
         let epoch = PlacementEpoch(1);
-        let fds = Arc::new(CgroupSeriesFds::open(&tmp.0));
+        let fds = Arc::new(CgroupSeriesFds::open(&tmp.0).expect("open fake cgroup fds"));
         let weak_fds = Arc::downgrade(&fds);
         store.register_live_with_fds(job, attempt, epoch, fds);
 
@@ -912,6 +1023,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -967,6 +1079,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -974,10 +1087,15 @@ mod tests {
         let job = JobId::new(2, 1);
         let attempt = Attempt(1);
         let epoch = PlacementEpoch(5);
-        store.register_live_with_fds(job, attempt, epoch, Arc::new(CgroupSeriesFds::open(&tmp.0)));
+        store.register_live_with_fds(
+            job,
+            attempt,
+            epoch,
+            Arc::new(CgroupSeriesFds::open(&tmp.0).expect("open fake cgroup fds")),
+        );
 
-        // Fill exactly SERIES_MAX_POINTS (720) at 10 s intervals.
-        for i in 1..=SERIES_MAX_POINTS as u64 {
+        // Fill SERIES_MAX_POINTS - 1 (719) points at 10 s intervals (just before halving).
+        for i in 1..SERIES_MAX_POINTS as u64 {
             clock.set(i * 10_000);
             let peak = if i % 2 == 1 { i * 1000 + 500 } else { i * 1000 };
             store.record_sample(
@@ -994,21 +1112,25 @@ mod tests {
             ..
         } = store.read(job, attempt, 0, u64::MAX)
         else {
-            panic!("expected points at bound");
+            panic!("expected points before bound");
         };
         assert_eq!(before_interval, 10_000);
         assert!(!before_sampled);
-        assert_eq!(before_cols.len(), SERIES_MAX_POINTS);
+        assert_eq!(before_cols.len(), SERIES_MAX_POINTS - 1);
         assert_eq!(before_cols.t_unix_ms[0], 10_000);
-        assert_eq!(*before_cols.t_unix_ms.last().unwrap(), 7_200_000);
+        assert_eq!(*before_cols.t_unix_ms.last().unwrap(), 7_190_000);
 
-        // One more interval triggers halving (720 -> 360) and appends the 361st point.
-        let trigger_t = (SERIES_MAX_POINTS as u64 + 1) * 10_000;
+        // The 720th point fills the series and halves at once (720 -> 360, interval = 20 s).
+        let trigger_i = SERIES_MAX_POINTS as u64;
+        let trigger_t = trigger_i * 10_000;
+        let trigger_cpu = trigger_i * 100;
+        let trigger_mem = trigger_i * 1000;
+        let trigger_peak = trigger_mem;
         clock.set(trigger_t);
         store.record_sample(
             job,
             attempt,
-            &sample(Some(72_100), Some(999_000), Some(1_000_000)),
+            &sample(Some(trigger_cpu), Some(trigger_mem), Some(trigger_peak)),
         );
 
         let SeriesRead::Points {
@@ -1020,16 +1142,12 @@ mod tests {
             panic!("expected points after halving");
         };
         assert_eq!(after_interval, 20_000);
-        assert_eq!(after_cols.len(), SERIES_MAX_POINTS / 2 + 1);
+        assert_eq!(after_cols.len(), SERIES_MAX_POINTS / 2);
         assert!(after_cols.len() <= SERIES_MAX_POINTS);
         assert_eq!(after_cols.t_unix_ms[0], before_cols.t_unix_ms[1]);
-        assert_eq!(
-            after_cols.t_unix_ms[SERIES_MAX_POINTS / 2 - 1],
-            *before_cols.t_unix_ms.last().unwrap()
-        );
         assert_eq!(*after_cols.t_unix_ms.last().unwrap(), trigger_t);
 
-        for k in 0..(SERIES_MAX_POINTS / 2) {
+        for k in 0..(SERIES_MAX_POINTS / 2 - 1) {
             let a = 2 * k;
             let b = a + 1;
             assert_eq!(after_cols.t_unix_ms[k], before_cols.t_unix_ms[b]);
@@ -1040,16 +1158,27 @@ mod tests {
                 before_cols.memory_peak_bytes[a].max(before_cols.memory_peak_bytes[b])
             );
         }
+        let last_k = SERIES_MAX_POINTS / 2 - 1;
+        let prev_odd = SERIES_MAX_POINTS - 2;
+        assert_eq!(after_cols.t_unix_ms[last_k], trigger_t);
+        assert_eq!(after_cols.cpu_usec_total[last_k], trigger_cpu);
+        assert_eq!(after_cols.memory_bytes[last_k], trigger_mem);
+        assert_eq!(
+            after_cols.memory_peak_bytes[last_k],
+            before_cols.memory_peak_bytes[prev_odd].max(trigger_peak)
+        );
         for w in after_cols.t_unix_ms.windows(2) {
-            assert!(w[0] < w[1], "timestamps must stay strictly increasing");
+            assert_eq!(w[1] - w[0], 20_000, "timestamps must stay on the 20 s grid");
         }
         for w in after_cols.cpu_usec_total.windows(2) {
             assert!(w[0] <= w[1], "CPU counter must stay monotonic");
         }
 
-        // Next sample is not due until the doubled 20 s interval elapses.
+        // Next sample is not due until the doubled 20 s interval elapses from trigger_t.
         let mut due = Vec::new();
         store.collect_due_fds(trigger_t + 10_000, &mut due);
+        assert!(due.is_empty());
+        store.collect_due_fds(trigger_t + 19_999, &mut due);
         assert!(due.is_empty());
         store.collect_due_fds(trigger_t + 20_000, &mut due);
         assert_eq!(due.len(), 1);
@@ -1060,6 +1189,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -1119,7 +1249,8 @@ mod tests {
     fn exited_retention_and_cap_evict_oldest_exited_and_never_live() {
         let clock = FakeClock::new(0);
         let retention = Duration::from_secs(60);
-        let store = JobSeriesStore::with_config(true, retention, 2, clock.clock());
+        let store =
+            JobSeriesStore::with_config(true, SERIES_POINT_INTERVAL, retention, 2, clock.clock());
 
         let live_job = JobId::new(4, 1);
         let ex1 = JobId::new(4, 2);
@@ -1203,6 +1334,7 @@ mod tests {
         let clock = FakeClock::new(1_000);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -1247,6 +1379,7 @@ mod tests {
         // Store running without a cgroup hook -> RuntimeHasNoCgroup for every read.
         let no_cg = JobSeriesStore::with_config(
             false,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -1262,6 +1395,7 @@ mod tests {
         let clock = FakeClock::new(0);
         let store = JobSeriesStore::with_config(
             true,
+            SERIES_POINT_INTERVAL,
             SERIES_EXITED_RETENTION,
             SERIES_MAX_EXITED,
             clock.clock(),
@@ -1299,5 +1433,279 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn halving_preserves_exact_grid_across_first_and_second_halving() {
+        let mut series = AttemptSeries::new(1_000_000);
+        let mut cpu = 0u64;
+
+        // First 719 samples on the 10 s grid.
+        for step in 1..SERIES_MAX_POINTS as u64 {
+            let t = series.next_sample_ms();
+            assert!(!series.is_due(t - 1));
+            assert!(series.is_due(t));
+            cpu += 100;
+            series.record_sample(t, &sample(Some(cpu), Some(4096), Some(8192 + step)));
+        }
+        assert_eq!(series.interval_ms(), 10_000);
+        assert_eq!(series.columns().len(), SERIES_MAX_POINTS - 1);
+        for w in series.columns().t_unix_ms.windows(2) {
+            assert_eq!(w[1] - w[0], 10_000);
+        }
+
+        // 720th point triggers immediate first halving (720 -> 360, interval = 20 s).
+        let t_halve1 = series.next_sample_ms();
+        assert_eq!(t_halve1, 1_000_000 + 7_200_000);
+        cpu += 100;
+        series.record_sample(t_halve1, &sample(Some(cpu), Some(4096), Some(99_999)));
+        assert_eq!(series.interval_ms(), 20_000);
+        assert_eq!(series.columns().len(), SERIES_MAX_POINTS / 2);
+        assert_eq!(series.next_sample_ms(), t_halve1 + 20_000);
+        for w in series.columns().t_unix_ms.windows(2) {
+            assert_eq!(
+                w[1] - w[0],
+                20_000,
+                "every adjacent pair after first halving must differ by 20 s"
+            );
+        }
+
+        // Next 359 samples on the 20 s grid (len 361..=719).
+        for step in 0..(SERIES_MAX_POINTS / 2 - 1) as u64 {
+            let t = series.next_sample_ms();
+            assert!(!series.is_due(t - 1));
+            assert!(series.is_due(t));
+            cpu += 200;
+            series.record_sample(t, &sample(Some(cpu), Some(4096), Some(16_384 + step)));
+        }
+        assert_eq!(series.interval_ms(), 20_000);
+        assert_eq!(series.columns().len(), SERIES_MAX_POINTS - 1);
+        for w in series.columns().t_unix_ms.windows(2) {
+            assert_eq!(
+                w[1] - w[0],
+                20_000,
+                "every adjacent pair before second halving must differ by 20 s"
+            );
+        }
+
+        // 720th point triggers immediate second halving (720 -> 360, interval = 40 s).
+        let t_halve2 = series.next_sample_ms();
+        assert_eq!(t_halve2, 1_000_000 + 14_400_000);
+        cpu += 200;
+        series.record_sample(t_halve2, &sample(Some(cpu), Some(4096), Some(88_888)));
+        assert_eq!(series.interval_ms(), 40_000);
+        assert_eq!(series.columns().len(), SERIES_MAX_POINTS / 2);
+        assert_eq!(series.next_sample_ms(), t_halve2 + 40_000);
+        for w in series.columns().t_unix_ms.windows(2) {
+            assert_eq!(
+                w[1] - w[0],
+                40_000,
+                "every adjacent pair after second halving must differ by 40 s"
+            );
+        }
+
+        // Appending after the second halving keeps the exact 40 s spacing.
+        let t_after2 = series.next_sample_ms();
+        assert_eq!(t_after2, t_halve2 + 40_000);
+        cpu += 400;
+        series.record_sample(t_after2, &sample(Some(cpu), Some(4096), Some(32_768)));
+        assert_eq!(series.columns().len(), SERIES_MAX_POINTS / 2 + 1);
+        for w in series.columns().t_unix_ms.windows(2) {
+            assert_eq!(
+                w[1] - w[0],
+                40_000,
+                "post-second-halving point must cover a full 40 s step"
+            );
+        }
+    }
+
+    #[test]
+    fn late_ticks_up_to_900ms_for_one_hour_produce_no_drift() {
+        let start_ms = 5_000_000u64;
+        let mut series = AttemptSeries::new(start_ms);
+
+        // Simulate 1 hour (360 intervals of 10 s) where every tick arrives up to 900 ms late.
+        for k in 1..=360u64 {
+            let scheduled = start_ms + k * 10_000;
+            let late_ms = if k % 3 == 0 {
+                900
+            } else {
+                ((k * 251) % 900) + 1
+            };
+            let tick_t = scheduled + late_ms;
+            assert!(
+                !series.is_due(scheduled - 1),
+                "interval {k} must not be due before its scheduled grid time"
+            );
+            assert!(
+                series.is_due(tick_t),
+                "interval {k} must be due at {tick_t} (scheduled {scheduled})"
+            );
+            series.record_sample(tick_t, &sample(Some(k * 1_000), Some(8192), Some(16_384)));
+            assert_eq!(
+                series.next_sample_ms(),
+                scheduled + 10_000,
+                "next_sample_ms must stay on the fixed grid at interval {k}"
+            );
+        }
+
+        assert_eq!(series.columns().len(), 360);
+        assert_eq!(series.next_sample_ms(), start_ms + 3_610_000);
+
+        // Missed > 1 whole step re-anchors and leaves a gap; backward clock also re-anchors.
+        let stalled_t = start_ms + 3_645_000;
+        series.record_sample(stalled_t, &sample(Some(400_000), Some(8192), Some(16_384)));
+        assert_eq!(series.next_sample_ms(), stalled_t + 10_000);
+
+        let backward_t = stalled_t - 20_000;
+        series.record_sample(backward_t, &sample(Some(400_000), Some(8192), Some(16_384)));
+        assert_eq!(series.next_sample_ms(), backward_t + 10_000);
+    }
+
+    #[test]
+    fn late_sample_after_exit_folds_higher_peak_into_final_point() {
+        let clock = FakeClock::new(1_000_000);
+        let store = JobSeriesStore::with_config(
+            true,
+            SERIES_POINT_INTERVAL,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            clock.clock(),
+        );
+        let job = JobId::new(7, 1);
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(4);
+        store.register_live(job, attempt, epoch);
+
+        // First regular point.
+        clock.set(1_010_000);
+        store.record_sample(
+            job,
+            attempt,
+            &sample(Some(1_000), Some(10 * 1024 * 1024), Some(20 * 1024 * 1024)),
+        );
+
+        // Simulate tick reading+resetting a high peak (120 MiB) just before exit.
+        let earlier_tick_sample =
+            sample(Some(1_900), Some(30 * 1024 * 1024), Some(120 * 1024 * 1024));
+
+        // Attempt finishes first with a lower post-reset peak (45 MiB).
+        clock.set(1_020_050);
+        store.finish_attempt(
+            job,
+            attempt,
+            epoch,
+            Some(&sample(
+                Some(2_050),
+                Some(42 * 1024 * 1024),
+                Some(45 * 1024 * 1024),
+            )),
+        );
+
+        // The racing tick now records its earlier sample batch.
+        store.record_samples_batch(&[(job, attempt, earlier_tick_sample)], 1_020_000);
+
+        // Final point carries the higher peak (120 MiB) and nothing else from the late sample.
+        assert_eq!(
+            store.read(job, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: false,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![1_010_000, 1_020_050],
+                    cpu_usec_total: vec![1_000, 2_050],
+                    memory_bytes: vec![10 * 1024 * 1024, 42 * 1024 * 1024],
+                    memory_peak_bytes: vec![20 * 1024 * 1024, 120 * 1024 * 1024],
+                },
+            }
+        );
+
+        // A subsequent late sample with a lower peak does not lower the final point's peak.
+        store.record_sample(
+            job,
+            attempt,
+            &sample(Some(9_999), Some(1024), Some(50 * 1024 * 1024)),
+        );
+        assert_eq!(
+            store.read(job, attempt, 0, u64::MAX),
+            SeriesRead::Points {
+                epoch,
+                interval_ms: 10_000,
+                peaks_sampled: false,
+                columns: SeriesColumns {
+                    t_unix_ms: vec![1_010_000, 1_020_050],
+                    cpu_usec_total: vec![1_000, 2_050],
+                    memory_bytes: vec![10 * 1024 * 1024, 42 * 1024 * 1024],
+                    memory_peak_bytes: vec![20 * 1024 * 1024, 120 * 1024 * 1024],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn custom_point_interval_governs_schedule_and_halving() {
+        let tmp = TempDir::new("rvisor-series-custom-interval");
+        fs::write(tmp.0.join("memory.current"), "4096\n").unwrap();
+        fs::write(tmp.0.join("memory.peak"), "8192\n").unwrap();
+        fs::write(tmp.0.join("cpu.stat"), "usage_usec 100\n").unwrap();
+
+        let clock = FakeClock::new(100_000);
+        let interval = Duration::from_secs(2);
+        let store = JobSeriesStore::with_config(
+            true,
+            interval,
+            SERIES_EXITED_RETENTION,
+            SERIES_MAX_EXITED,
+            clock.clock(),
+        );
+        assert_eq!(store.point_interval(), interval);
+
+        let job = JobId::new(8, 1);
+        let attempt = Attempt(1);
+        let epoch = PlacementEpoch(1);
+        store.register_live_with_fds(
+            job,
+            attempt,
+            epoch,
+            Arc::new(CgroupSeriesFds::open(&tmp.0).expect("open fake cgroup fds")),
+        );
+
+        let mut due = Vec::new();
+        store.collect_due_fds(101_999, &mut due);
+        assert!(due.is_empty());
+        store.collect_due_fds(102_000, &mut due);
+        assert_eq!(due.len(), 1);
+        due.clear();
+
+        // Fill through the 720th point on the 2 s grid -> halves to 4 s.
+        for step in 1..=SERIES_MAX_POINTS as u64 {
+            let t = 100_000 + step * 2_000;
+            clock.set(t);
+            store.record_sample(
+                job,
+                attempt,
+                &sample(Some(step * 10), Some(4096), Some(8192)),
+            );
+        }
+        let SeriesRead::Points {
+            interval_ms,
+            columns,
+            ..
+        } = store.read(job, attempt, 0, u64::MAX)
+        else {
+            panic!("expected points after halving");
+        };
+        assert_eq!(interval_ms, 4_000);
+        assert_eq!(columns.len(), SERIES_MAX_POINTS / 2);
+        for w in columns.t_unix_ms.windows(2) {
+            assert_eq!(w[1] - w[0], 4_000);
+        }
+
+        let halved_at = 100_000 + SERIES_MAX_POINTS as u64 * 2_000;
+        store.collect_due_fds(halved_at + 3_999, &mut due);
+        assert!(due.is_empty());
+        store.collect_due_fds(halved_at + 4_000, &mut due);
+        assert_eq!(due.len(), 1);
     }
 }
