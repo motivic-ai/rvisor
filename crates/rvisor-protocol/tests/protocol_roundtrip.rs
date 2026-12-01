@@ -3,16 +3,17 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
-    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
-    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
-    MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
-    PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
-    SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
-    TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
-    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
+    DrainResponse, EXIT_RESULT_PROTOCOL_VERSION, ExitReason, ExitRecord, ExitReport, FrameHeader,
+    HashAlgorithm, HostArch, HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime,
+    JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN,
+    MIN_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch,
+    PlacementKind, PlacementRecord, PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason,
+    SPAWN_BARE_PROTOCOL_VERSION, SPAWN_IMAGE_BUILD_PROTOCOL_VERSION, SPAWN_TENANT_PROTOCOL_VERSION,
+    SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse, TerminateStatus,
+    WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
+    WardenStartFromManifest, WardenStatus, WardenTerminate, WireError, WorkerMessage,
+    deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
     negotiate_protocol_version,
 };
 
@@ -567,14 +568,164 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         );
     }
     let mut unknown = frame.clone();
-    unknown[tag_at] = 3;
+    unknown[tag_at] = 4;
     assert_eq!(
         WorkerMessage::decode_frame(&unknown),
         Err(WireError::InvalidDiscriminant {
             field: "spawn_item.source",
-            value: 3
+            value: 4
         })
     );
+}
+
+#[test]
+fn spawn_source_image_build_has_its_own_wire_tag() {
+    let item = SpawnItem {
+        request_id: [10; 16],
+        job_id: JobId::new(1, 2),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        source: SpawnSource::ImageBuild {
+            spec: BlobId::new(
+                BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                [0xEE; 32],
+            ),
+        },
+        mode: SpawnMode::Clone,
+        limits: JobLimits::default(),
+        deadline_unix_ms: 1,
+        tenant_id: 7,
+    };
+    let batch = WorkerMessage::SpawnBatch(SpawnBatch {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        items: vec![item],
+    });
+    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
+    let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
+    assert_eq!(frame[tag_at], 3);
+    assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+
+    // The tag exists from version 3: no older frame is built with it or read with it.
+    assert_eq!(SPAWN_IMAGE_BUILD_PROTOCOL_VERSION, 3);
+    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
+    for version in [1, 2] {
+        assert_eq!(
+            batch.encode_frame_with_version(version, 1),
+            Err(WireError::UnsupportedVersion(version))
+        );
+        let mut older = frame.clone();
+        older[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&older),
+            Err(WireError::InvalidDiscriminant {
+                field: "spawn_item.source",
+                value: 3
+            })
+        );
+    }
+}
+
+#[test]
+fn exit_report_result_wire_layout_and_version_gating() {
+    assert_eq!(EXIT_RESULT_PROTOCOL_VERSION, 3);
+    let lease_term = LeaseTerm(5);
+    let record = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(2, 100),
+        reason: ExitReason::Exited,
+        worker_id: 77,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_900_000_010_000,
+    };
+    let mut base_payload = Vec::with_capacity(8 + ExitRecord::WIRE_LEN);
+    base_payload.extend_from_slice(&lease_term.0.to_le_bytes());
+    base_payload.extend_from_slice(&record.encode().unwrap());
+
+    // Zero result encodes identically to the pre-change layout at versions 2 and 3.
+    let zero_msg = WorkerMessage::ExitReport(ExitReport {
+        lease_term,
+        record,
+        result: BlobId::ZERO,
+    });
+    for version in [2u16, 3u16] {
+        let frame = zero_msg.encode_frame_with_version(version, 42).unwrap();
+        let mut golden = FrameHeader {
+            version,
+            msg_type: 12,
+            payload_len: base_payload.len() as u32,
+            correlation_id: 42,
+        }
+        .encode()
+        .to_vec();
+        golden.extend_from_slice(&base_payload);
+        assert_eq!(frame, golden);
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
+        assert_eq!(hdr.version, version);
+        assert_eq!(decoded, zero_msg);
+    }
+
+    // Non-zero result round-trips at version 3 and fails below EXIT_RESULT_PROTOCOL_VERSION.
+    let result = BlobId::new(
+        BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        [0x77; 32],
+    );
+    let result_msg = WorkerMessage::ExitReport(ExitReport {
+        lease_term,
+        record,
+        result,
+    });
+    let v3_frame = result_msg.encode_frame_with_version(3, 43).unwrap();
+    assert_eq!(
+        v3_frame.len(),
+        FrameHeader::WIRE_LEN + base_payload.len() + BlobId::WIRE_LEN
+    );
+    assert_eq!(
+        &v3_frame[v3_frame.len() - BlobId::WIRE_LEN..],
+        &result.to_bytes()
+    );
+    assert_eq!(
+        WorkerMessage::decode_frame(&v3_frame).unwrap().1,
+        result_msg
+    );
+
+    assert_eq!(
+        result_msg.encode_frame(43),
+        Err(WireError::UnsupportedVersion(2))
+    );
+    for version in [1u16, 2u16] {
+        assert_eq!(
+            result_msg.encode_frame_with_version(version, 43),
+            Err(WireError::UnsupportedVersion(version))
+        );
+        let mut older = v3_frame.clone();
+        older[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&older),
+            Err(WireError::TrailingBytes(BlobId::WIRE_LEN))
+        );
+    }
+
+    // 33 trailing zero bytes are rejected (a zero result must be omitted).
+    let mut zero_trailing = base_payload.clone();
+    zero_trailing.extend_from_slice(&[0u8; BlobId::WIRE_LEN]);
+    assert_eq!(
+        WorkerMessage::decode_payload(3, 12, &zero_trailing),
+        Err(WireError::InvalidField("exit_report.result"))
+    );
+
+    // Any 1..=32 trailing bytes (or more than 33) are rejected as TrailingBytes.
+    for extra in (1..BlobId::WIRE_LEN).chain(std::iter::once(BlobId::WIRE_LEN + 1)) {
+        let mut bad = base_payload.clone();
+        bad.resize(base_payload.len() + extra, 0xAA);
+        assert_eq!(
+            WorkerMessage::decode_payload(3, 12, &bad),
+            Err(WireError::TrailingBytes(extra))
+        );
+    }
 }
 
 #[test]
@@ -704,6 +855,22 @@ fn worker_and_warden_messages_roundtrip() {
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 9,
                 },
+                SpawnItem {
+                    request_id: [4; 16],
+                    job_id: JobId::new(2, 103),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    source: SpawnSource::ImageBuild {
+                        spec: BlobId::new(idx_tag, [0xEE; 32]),
+                    },
+                    mode: SpawnMode::Clone,
+                    limits: JobLimits {
+                        cpu_millis: 500,
+                        memory_mib: 128,
+                    },
+                    deadline_unix_ms: 1_900_000_000_000,
+                    tenant_id: 9,
+                },
             ],
         }),
         WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
@@ -782,6 +949,21 @@ fn worker_and_warden_messages_roundtrip() {
                 exit_code: 0,
                 exited_at_unix_ms: 1_900_000_010_000,
             },
+            result: BlobId::ZERO,
+        }),
+        WorkerMessage::ExitReport(ExitReport {
+            lease_term: LeaseTerm(5),
+            record: ExitRecord {
+                record_version: RECORD_VERSION,
+                job_id: JobId::new(2, 103),
+                reason: ExitReason::Exited,
+                worker_id: 77,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: 1_900_000_020_000,
+            },
+            result: BlobId::new(idx_tag, [0xFE; 32]),
         }),
         WorkerMessage::ExitAck {
             job_id,

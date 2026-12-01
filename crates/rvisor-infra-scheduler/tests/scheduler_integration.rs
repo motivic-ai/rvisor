@@ -307,6 +307,7 @@ fn standalone_remote_log_mode_end_to_end() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 50,
             },
+            result: BlobId::ZERO,
         }),
         4,
     );
@@ -750,6 +751,7 @@ fn protocol_rejection_rejoin_superseding_and_stale_exit_ack() {
             exit_code: 137,
             exited_at_unix_ms: now + 10,
         },
+        result: BlobId::ZERO,
     });
     send_frame(&mut new_conn, &stale_exit, 88);
     assert_eq!(
@@ -886,6 +888,7 @@ fn manifest_resume_drain_and_terminate_forwarding() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 20,
             },
+            result: BlobId::ZERO,
         }),
         70,
     );
@@ -1158,6 +1161,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 exit_code: 137,
                 exited_at_unix_ms: now + 50,
             },
+            result: BlobId::ZERO,
         }),
         99,
     );
@@ -1187,6 +1191,7 @@ fn cross_worker_spoofed_exit_report_is_rejected() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
+            result: BlobId::ZERO,
         }),
         100,
     );
@@ -1370,6 +1375,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                     exit_code: 0,
                     exited_at_unix_ms: now + u64::from(round) * 10,
                 },
+                result: BlobId::ZERO,
             }),
             u64::from(round) * 10,
         );
@@ -1440,6 +1446,7 @@ fn rapid_exit_and_immediate_resume_neither_clobbers_nor_leaks_capacity() {
                 exit_code: 0,
                 exited_at_unix_ms: now + 999,
             },
+            result: BlobId::ZERO,
         }),
         999,
     );
@@ -1811,6 +1818,7 @@ fn refuses_image_build_job_kind_by_name_without_spawning_or_blocking_sandboxes()
                 exit_code: 0,
                 exited_at_unix_ms: now + 100,
             },
+            result: BlobId::ZERO,
         }),
         12,
     );
