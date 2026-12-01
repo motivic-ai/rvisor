@@ -25,6 +25,7 @@
 //! # }
 //! ```
 
+pub mod agent;
 pub mod cgroup;
 pub mod error;
 pub mod events;
