@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker, split_fixed};
+use rvisor_blob::{BlobId, BlobStore, DEFAULT_BLOB_CAP, ExtentPacker};
 use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_core::kind::{AddressSpace, FileContent, Task};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
@@ -1051,9 +1051,12 @@ impl SnapshotEngine {
                 guest_cpu.arch()
             )));
         }
-        if options.blob_cap < PAGE_SIZE || !options.blob_cap.is_multiple_of(PAGE_SIZE) {
+        if options.blob_cap < PAGE_SIZE
+            || options.blob_cap > u32::MAX as usize
+            || !options.blob_cap.is_multiple_of(PAGE_SIZE)
+        {
             return Err(SnapshotError::InvalidArgument(format!(
-                "CaptureOptions.blob_cap ({}) must be >= PAGE_SIZE ({PAGE_SIZE}) and page-aligned",
+                "CaptureOptions.blob_cap ({}) must be page-aligned and between PAGE_SIZE ({PAGE_SIZE}) and u32::MAX",
                 options.blob_cap
             )));
         }
@@ -2733,6 +2736,63 @@ fn commit_memory_delta(
     Ok(new_root)
 }
 
+#[derive(Default)]
+struct FullMemoryChunk {
+    object_id: u64,
+    page_start: u64,
+    extents: Vec<(Option<ExtentId>, u32, bool)>,
+    bytes: Vec<u8>,
+}
+
+impl FullMemoryChunk {
+    fn flush(
+        &mut self,
+        store: &dyn BlobStore,
+        entries: &mut Vec<ExtentEntry>,
+        clean: &mut HashMap<u64, HashMap<u64, CleanPageRecord>>,
+        written: &mut HashSet<BlobId>,
+        stats: &mut SnapshotCommitStats,
+    ) -> Result<(), SnapshotError> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        let (blob_id, _) = store.put_data(&self.bytes)?;
+        let len = self.bytes.len() as u32;
+        written.insert(blob_id);
+        stats.data_bytes_written += u64::from(len);
+        stats.memory_data_bytes_written += u64::from(len);
+        entries.push(ExtentEntry::new(
+            self.object_id,
+            self.page_start,
+            self.extents.len() as u32,
+            ExtentBacking::Blob {
+                blob_id,
+                blob_offset: 0,
+                len,
+            },
+        ));
+        let clean = clean.entry(self.object_id).or_default();
+        for (i, (extent_id, extent_page, is_resident)) in self.extents.drain(..).enumerate() {
+            if is_resident {
+                clean.insert(
+                    self.page_start + i as u64,
+                    CleanPageRecord {
+                        extent_id,
+                        extent_page,
+                        backing: ExtentBacking::Blob {
+                            blob_id,
+                            blob_offset: (i * PAGE_SIZE) as u32,
+                            len: PAGE_SIZE as u32,
+                        },
+                    },
+                );
+            }
+        }
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_memory_full(
     store: &Arc<dyn BlobStore>,
@@ -2743,17 +2803,41 @@ fn commit_memory_full(
     surviving_lazy_ranges: &HashMap<u64, Vec<LazyBackedRange>>,
     stats: &mut SnapshotCommitStats,
 ) -> Result<BlobId, SnapshotError> {
-    struct LivePageData {
+    // Hold page locations only. The frozen extent (or the prior tree's immutable
+    // blob) already owns the bytes until commit completes.
+    enum PageSource<'a> {
+        Resident(&'a FrozenRunSource, u32),
+        Blob(BlobId, u32, u32),
+    }
+
+    impl PageSource<'_> {
+        fn read(
+            &self,
+            pool: &ExtentPool,
+            store: &dyn BlobStore,
+            buf: &mut [u8; PAGE_SIZE],
+        ) -> Result<(), SnapshotError> {
+            match self {
+                Self::Resident(source, rel) => read_frozen_page(pool, source, *rel, buf),
+                Self::Blob(id, offset, len) => {
+                    let (data, padding) = buf.split_at_mut(*len as usize);
+                    store.get_range_into(id, u64::from(*offset), data)?;
+                    padding.fill(0);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    struct LivePageData<'a> {
         extent_id: Option<ExtentId>,
         extent_page: u32,
         is_resident: bool,
         discardable: bool,
-        bytes: Vec<u8>,
+        source: PageSource<'a>,
     }
 
-    // Collect all live pages `(object_id, page) -> LivePageData`,
-    // including untouched lazy pages streamed from `surviving_lazy_ranges` ONLY.
-    let mut live_pages: BTreeMap<(u64, u64), LivePageData> = BTreeMap::new();
+    let mut live_pages = BTreeMap::new();
     let mut page_buf = [0u8; PAGE_SIZE];
 
     for run in frozen_runs {
@@ -2766,7 +2850,6 @@ fn commit_memory_full(
                 FrozenRunSource::Extent(slice) => (Some(slice.extent), slice.start_page + rel),
                 FrozenRunSource::CopiedBytes(_) => (None, 0),
             };
-            read_frozen_page(pool, &run.source, rel, &mut page_buf)?;
             stats.dirty_pages_scanned += 1;
             stats.dirty_pages_committed += 1;
             live_pages.insert(
@@ -2776,7 +2859,7 @@ fn commit_memory_full(
                     extent_page,
                     is_resident: true,
                     discardable: run.discardable,
-                    bytes: page_buf.to_vec(),
+                    source: PageSource::Resident(&run.source, rel),
                 },
             );
         }
@@ -2802,20 +2885,32 @@ fn commit_memory_full(
                             if live_pages.contains_key(&(oid, p)) {
                                 continue;
                             }
-                            if let Some(bytes) = reader.read_page_bytes(oid, p)? {
-                                stats.dirty_pages_scanned += 1;
-                                stats.dirty_pages_committed += 1;
-                                live_pages.insert(
-                                    (oid, p),
-                                    LivePageData {
-                                        extent_id: None,
-                                        extent_page: 0,
-                                        is_resident: false,
-                                        discardable: false,
-                                        bytes,
-                                    },
-                                );
-                            }
+                            let source = match ext.backing.subslice_pages(rel, 1)? {
+                                ExtentBacking::Zero { .. } => continue,
+                                ExtentBacking::Blob {
+                                    blob_id,
+                                    blob_offset,
+                                    len,
+                                } => PageSource::Blob(blob_id, blob_offset, len),
+                                ExtentBacking::Peer { .. } => {
+                                    return Err(SnapshotError::InvalidExtentTree(
+                                        "cannot read unhashed peer extent directly from BlobStore"
+                                            .into(),
+                                    ));
+                                }
+                            };
+                            stats.dirty_pages_scanned += 1;
+                            stats.dirty_pages_committed += 1;
+                            live_pages.insert(
+                                (oid, p),
+                                LivePageData {
+                                    extent_id: None,
+                                    extent_page: 0,
+                                    is_resident: false,
+                                    discardable: false,
+                                    source,
+                                },
+                            );
                         }
                     }
                     cursor = cursor.saturating_add(u64::from(span));
@@ -2827,7 +2922,6 @@ fn commit_memory_full(
     let mut entries: Vec<ExtentEntry> = Vec::with_capacity(live_pages.len());
     let mut new_clean: HashMap<u64, HashMap<u64, CleanPageRecord>> = HashMap::new();
     let mut written_blobs: HashSet<BlobId> = HashSet::new();
-    let mut placed: HashSet<(u64, u64)> = HashSet::new();
     let mut discard = ZeroDiscard::new(pool, options);
 
     // Step 1 (optional BlobProfile hot-first layout): pack hot profile ranges
@@ -2842,14 +2936,11 @@ fn commit_memory_full(
                     break;
                 };
                 let key = (range.object_id, p);
-                if placed.contains(&key) {
-                    continue;
-                }
-                let Some(page_data) = live_pages.get(&key) else {
+                let Some(page_data) = live_pages.remove(&key) else {
                     continue;
                 };
-                placed.insert(key);
-                if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
+                page_data.source.read(pool, store.as_ref(), &mut page_buf)?;
+                if options.fold_zero_pages && is_all_zero(&page_buf) {
                     stats.zero_pages_folded += 1;
                     discard.push(
                         page_data.discardable,
@@ -2872,7 +2963,7 @@ fn commit_memory_full(
                     }
                     continue;
                 }
-                let _ = packer.push(&page_data.bytes)?;
+                let _ = packer.push(&page_buf)?;
                 hot_order.push((
                     key.0,
                     key.1,
@@ -2911,21 +3002,12 @@ fn commit_memory_full(
         }
     }
 
-    // Step 2: Emit remaining (or all, when no BlobProfile) live contiguous runs
-    // cut by fixed offset (`split_fixed`) at `options.blob_cap`!
-    struct ContigRun {
-        object_id: u64,
-        page_start: u64,
-        extents: Vec<(Option<ExtentId>, u32, bool)>,
-        bytes: Vec<u8>,
-    }
-
-    let mut contig_runs: Vec<ContigRun> = Vec::new();
-    for (&(oid, page), page_data) in &live_pages {
-        if placed.contains(&(oid, page)) {
-            continue;
-        }
-        if options.fold_zero_pages && is_all_zero(&page_data.bytes) {
+    // Preserve fixed-offset cuts within each logical run, writing a chunk as
+    // soon as it reaches the blob cap or the next page is discontinuous.
+    let mut chunk = FullMemoryChunk::default();
+    for ((oid, page), page_data) in live_pages {
+        page_data.source.read(pool, store.as_ref(), &mut page_buf)?;
+        if options.fold_zero_pages && is_all_zero(&page_buf) {
             stats.zero_pages_folded += 1;
             discard.push(
                 page_data.discardable,
@@ -2948,71 +3030,37 @@ fn commit_memory_full(
             }
             continue;
         }
-        if let Some(last) = contig_runs.last_mut()
-            && last.object_id == oid
-            && last.page_start.checked_add(last.extents.len() as u64) == Some(page)
+        if chunk.object_id != oid
+            || chunk.page_start.checked_add(chunk.extents.len() as u64) != Some(page)
+            || chunk.bytes.len() == options.blob_cap
         {
-            last.extents.push((
-                page_data.extent_id,
-                page_data.extent_page,
-                page_data.is_resident,
-            ));
-            last.bytes.extend_from_slice(&page_data.bytes);
-        } else {
-            contig_runs.push(ContigRun {
-                object_id: oid,
-                page_start: page,
-                extents: vec![(
-                    page_data.extent_id,
-                    page_data.extent_page,
-                    page_data.is_resident,
-                )],
-                bytes: page_data.bytes.clone(),
-            });
+            chunk.flush(
+                store.as_ref(),
+                &mut entries,
+                &mut new_clean,
+                &mut written_blobs,
+                stats,
+            )?;
         }
+        if chunk.bytes.is_empty() {
+            chunk.object_id = oid;
+            chunk.page_start = page;
+        }
+        chunk.bytes.extend_from_slice(&page_buf);
+        chunk.extents.push((
+            page_data.extent_id,
+            page_data.extent_page,
+            page_data.is_resident,
+        ));
     }
+    chunk.flush(
+        store.as_ref(),
+        &mut entries,
+        &mut new_clean,
+        &mut written_blobs,
+        stats,
+    )?;
     stats.zero_pages_discarded += discard.finish();
-
-    for run in contig_runs {
-        let slices = split_fixed(store.as_ref(), &run.bytes, options.blob_cap)?;
-        let obj_clean = new_clean.entry(run.object_id).or_default();
-        let mut rel_page = 0usize;
-        for slice in slices {
-            written_blobs.insert(slice.blob_id);
-            stats.data_bytes_written += slice.len as u64;
-            stats.memory_data_bytes_written += slice.len as u64;
-            let count = (slice.len as usize) / PAGE_SIZE;
-            let backing = ExtentBacking::Blob {
-                blob_id: slice.blob_id,
-                blob_offset: slice.offset,
-                len: slice.len,
-            };
-            entries.push(ExtentEntry::new(
-                run.object_id,
-                run.page_start + (rel_page as u64),
-                count as u32,
-                backing,
-            ));
-            for i in 0..count {
-                let (ext_id, ext_page, is_resident) = run.extents[rel_page + i];
-                if is_resident {
-                    obj_clean.insert(
-                        run.page_start + ((rel_page + i) as u64),
-                        CleanPageRecord {
-                            extent_id: ext_id,
-                            extent_page: ext_page,
-                            backing: ExtentBacking::Blob {
-                                blob_id: slice.blob_id,
-                                blob_offset: slice.offset + ((i * PAGE_SIZE) as u32),
-                                len: PAGE_SIZE as u32,
-                            },
-                        },
-                    );
-                }
-            }
-            rel_page += count;
-        }
-    }
 
     entries.sort_by_key(|e| (e.object_id, e.page_start));
     stats.memory_data_blobs_written = written_blobs.len() as u64;
