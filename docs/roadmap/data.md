@@ -37,7 +37,7 @@
 Work started from the roadmap scrum (`#1362`, start notice `#1363`). Nothing below is on `main` yet.
 
 - **Relay SVID rotation on the canonical loader** (branch `data/relay-svid-rotation`): `rvisor-worker-data` drops its crate-local PEM loader for `rvisor_infra_svid::pem` and reloads its leaf and trust bundle on `SIGHUP` and on `--tls-reload-interval-ms`. The same consolidation for `rvisor-infra-data` follows as its own pull request.
-- **Comparable primitive workloads and a history checker** (branch `data/primitive-workloads`): one Python workload definition over a thin adapter interface, a checker for loss, duplication and stale fencing tokens, and a three-node leader-kill test. Devex writes the Modal adapter and the open-loop fleet driver against the interface in `#1368`. Cross-worker saturation rows in `BENCHMARKS.md` follow from fleet runs.
+- **Comparable primitive workloads and a history checker** (branch `data/primitive-workloads`): one Python workload definition over a thin adapter interface, a checker for loss, duplication and stale fencing tokens, and a three-node leader-kill test. Devex writes the Modal adapter and the open-loop fleet driver against the interface settled in `#1367`. Cross-worker saturation rows in `BENCHMARKS.md` follow from fleet runs.
 - **One input `Queue` per Function revision** (`#1369`): naming, stats and delete rule proposed to control and devex; no data wire change.
 
 Gated, not started:
@@ -166,7 +166,7 @@ Following the hardware findings from issues `#710` and `#972`, **every Phase 2 i
 Open:
 - **The owner (open product questions):** the SDK word for cross-region consistency (`consistency='regional' | 'global'`), and whether `RWLock` stays a top-level SDK commitment.
 - **The owner:** whether data objects appear in the dashboard inventory.
-- **devex (`#1368`):** confirm the workload adapter contract for the parity harness and the Modal adapter.
+- **devex (`#1367`, addressed to data):** the parity workload file and adapter interface; data closes it when the workload pull request is on `main`.
 - **control, devex (`#1369`):** the Function revision identifier, and who creates and deletes the per-revision input queue.
 
 Answered and closed:
