@@ -10,7 +10,7 @@ The [SDK lifecycle benchmark](sdk_lifecycle/README.md) runs create, a guest read
 
 The Mac client was an Apple M5 running macOS 26.5.1 arm64 and Python 3.14.8. The Linux server was an Intel Xeon 6975P-C with 743.8 GiB RAM, Ubuntu 24.04.5 LTS x86_64, kernel 7.0.0-1017-aws. The Rust binaries used the repository's rustc 1.100.0 (`0ef1bc386`) and the release profile. Runs were sequential per host across two warm local stacks with the client on the Mac. The results below are the rvisor samples.
 
-The integration build was commit `27327b0a7ea2` with source tree `45deb924594a52467aad944ff27e61a53682aa50`, reproduced by merging shell `16adff54`, exec `b12c8e57` and snapshot `97d38ed9` on `70d1e597`. The measuring scripts were at `a51fe554`. Both scenarios used one CPU, 512 MiB and a warmed x86_64 rootfs from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`. The fixture alias `ubuntu` resolved to that pinned Python image.
+The integration build was commit `8f27b6b9cef066da82f5212e2a90185c743ca94e` with source tree `8e7ccc37fbec044044d789300bb130bd1803e417`, reproduced by merging shell `16adff54`, exec `b12c8e57` and snapshot `730803d6` on `70d1e597`. The measuring scripts were at `5e67549b`. Both scenarios used one CPU, 512 MiB and a warmed x86_64 rootfs from `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`. The fixture alias `ubuntu` resolved to that pinned Python image.
 
 Set the local stack URLs and supply disjoint cgroups covering the rvisor control-plane services and the worker/sandbox parent as described in the SDK lifecycle benchmark guide. The recorded run interleaved both platforms. With shared flags in a Bash array, the commands were
 
@@ -19,8 +19,8 @@ bench=crates/rvisor-bench/sdk_lifecycle/bench.py
 common=(--platform both --measurement both --rvisor-image ubuntu
         --modal-app "$LOCAL_MODAL_APP" --cgroups "$CGROUPS_JSON"
         --ssh "$WORKER_HOST" --observer-sudo)
-python "$bench" "${common[@]}" --scenario lifecycle --runs 9 --out target/validated-lifecycle.jsonl
-python "$bench" "${common[@]}" --scenario create-exec --runs 11 --out target/validated-create-exec.jsonl
+python "$bench" "${common[@]}" --scenario lifecycle --runs 9 --out target/reviewed-lifecycle.jsonl
+python "$bench" "${common[@]}" --scenario create-exec --runs 11 --out target/reviewed-create-exec.jsonl
 ```
 
 The following output is from `bench.py --report`. The resource samples include all CPU consumed inside the selected cgroups across the observer window. Absolute cgroup memory includes the services already running at phase entry. Both terminal tables report sampled medians. The latency ranges give the smallest and largest observed wall times.
@@ -28,56 +28,56 @@ The following output is from `bench.py --report`. The resource samples include a
 ```text
 rvisor  resources  (medians of complete runs)
 phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB   server core-ms   cgroup peak MiB   peak above start MiB
-create             9      77.054 71.40..126.03                    1.600                  33.66           63.815            606.71                  19.74
-ready_proof        9     172.102 145.31..252.39                   0.499                  33.66          149.000            680.68                  67.73
-exec               9     135.451 120.39..158.11                   0.471                  33.66          131.603            688.88                   7.94
-snapshot           9     109.142 93.13..153.01                    0.307                  33.66           77.183            786.84                 106.38
-terminate_source   9      61.361 57.01..111.00                    0.964                  33.66           17.923            769.87                   0.25
-restore            9      61.253 54.88..133.59                    0.316                  33.66           40.072            641.67                  14.16
-restored_proof     9     135.278 127.41..169.26                   0.460                  33.66           75.522            680.59                  38.52
-restored_exec      9      60.130 54.60..69.15                     0.404                  33.66           64.483            691.67                  10.63
-terminate_restored  9      60.896 54.49..136.02                    0.784                  33.66           14.285            691.41                   0.25
+create             9      78.791 71.76..141.91                    1.746                  33.66           63.895            607.70                  20.16
+ready_proof        9     201.961 126.67..248.19                   0.618                  33.66          151.478            681.39                  68.94
+exec               9     135.065 117.42..183.73                   0.671                  33.66          129.356            689.29                   7.89
+snapshot           9      95.431 90.90..147.64                    0.471                  33.66           75.073            784.30                 110.39
+terminate_source   9      65.164 56.85..129.39                    1.465                  33.66           17.116            770.83                   0.18
+restore            9      68.046 58.46..131.49                    0.627                  33.66           38.316            640.96                  14.38
+restored_proof     9     135.288 130.81..190.82                   0.823                  33.66           74.683            680.46                  39.21
+restored_exec      9      64.851 56.67..141.62                    0.631                  33.66           63.274            690.81                  10.86
+terminate_restored  9      64.335 40.40..125.60                    1.386                  33.66           13.595            690.56                   0.04
 
 rvisor  timing  (medians of complete runs)
 phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB
-create             9      75.852 70.91..101.08                    1.552                  33.64
-ready_proof        9     222.304 183.36..277.69                   0.430                  33.64
-exec               9     136.187 126.18..193.40                   0.457                  33.64
-snapshot           9      96.290 87.55..102.33                    0.375                  33.64
-terminate_source   9      60.579 56.84..69.93                     1.250                  33.64
-restore            9      57.732 53.25..63.64                     0.374                  33.64
-restored_proof     9     129.552 118.27..184.35                   0.488                  33.64
-restored_exec      9      62.185 56.30..71.47                     0.431                  33.64
-terminate_restored  9      60.414 54.87..126.58                    0.883                  33.64
+create             9      78.464 70.71..141.89                    1.580                  33.62
+ready_proof        9     195.737 167.01..225.88                   0.482                  33.62
+exec               9     124.947 121.97..178.06                   0.673                  33.62
+snapshot           9      95.554 88.03..168.06                    0.318                  33.62
+terminate_source   9      61.026 59.29..133.13                    1.479                  33.62
+restore            9      66.269 59.13..131.84                    0.597                  33.62
+restored_proof     9     134.943 126.42..172.31                   0.503                  33.62
+restored_exec      9      64.002 56.80..77.08                     0.412                  33.62
+terminate_restored  9      63.590 53.66..119.89                    1.222                  33.62
 
 rvisor  resources  (medians of complete runs)
 phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB   server core-ms   cgroup peak MiB   peak above start MiB
-create_exec       11     108.229 95.33..172.16                    1.979                  33.64           47.012            937.02                  15.58
-terminate         11      35.332 32.84..100.07                    0.652                  33.64            8.087            936.50                   0.17
+create_exec       11     119.819 109.98..193.78                   2.101                  33.72           45.482            936.86                  15.40
+terminate         11      37.210 30.80..98.17                     0.711                  33.72            7.527            936.15                   0.24
 
 rvisor  timing  (medians of complete runs)
 phase              n     wall ms        wall range ms    client core-ms    client peak RSS MiB
-create_exec       11     108.501 95.07..159.51                    1.751                  33.61
-terminate         11      35.724 29.36..95.97                     0.435                  33.61
+create_exec       11     117.661 99.22..177.49                    1.856                  33.66
+terminate         11      41.297 31.16..128.54                    0.530                  33.66
 ```
 
-Across nine resource runs, sampled peak `rvisor-warden` PSS was 145.01 MiB during snapshot (144.73–146.40 MiB), 16.52 MiB during the restore call (16.45–16.65 MiB), and 53.38 MiB during the first restored guest challenge (53.25–53.55 MiB). All nine windows in each phase observed the warden. The challenge reads and hashes the 32 MiB buffer inside the restored process.
+Across nine resource runs, sampled peak `rvisor-warden` PSS was 145.02 MiB during snapshot (144.77–145.71 MiB), 16.48 MiB during the restore call (16.39–16.68 MiB), and 53.41 MiB during the first restored guest challenge (53.38–53.67 MiB). All nine windows in each phase observed the warden. The challenge reads and hashes the 32 MiB buffer inside the restored process.
 
 The PTY trials used the default `rvisor shell --image ubuntu` launch against the same server. The Mac release binaries were built from `70d1e597` (baseline, SHA-256 `b53b5cf640643d618643b7a6515dd5a4f52e1429888ecd2d49d357f9e79bff6a`) and `16adff54` (candidate, SHA-256 `ed987bab6a4b555ecb37857e2ba1e2fe3dcf07d091aefc1811b33710e7359cef`). Each of the 21 alternating pairs produced a prompt and returned guest exit status 7.
 
 ```sh
 python crates/rvisor-bench/sdk_lifecycle/shell_tti.py \
   --baseline "$BASELINE_RVISOR" --candidate "$CANDIDATE_RVISOR" \
-  --image ubuntu --runs 21 --prompt 'root@localhost:~# ' --out target/validated-shell.jsonl
+  --image ubuntu --runs 21 --prompt 'root@localhost:~# ' --out target/reviewed-shell.jsonl
 ```
 
 ```text
 binary       n     TTI p50 ms [min..max]     exit p50 ms [min..max]
-candidate   21      86.22 [79.70..181.30]      32.15 [30.23..34.69]
-baseline    21     112.66 [103.75..182.27]      32.55 [30.97..105.17]
+candidate   21      87.07 [79.08..153.40]      35.09 [31.12..100.58]
+baseline    21     118.66 [104.62..187.52]      34.06 [32.20..100.42]
 ```
 
-The candidate showed a shorter TTI in 15 of 21 pairs. The median paired reduction was 25.81 ms.
+The candidate showed a shorter TTI in 17 of 21 pairs. The median paired reduction was 30.44 ms.
 
 ## Environment & Metadata
 
