@@ -258,8 +258,7 @@ otherwise `3` if any workload is incomplete, otherwise `0`.
 `cross_host_run.py` starts one `rvisor-infra-data` node on each of three or more
 hosts over ssh, runs `data_workloads run` with the selected workloads from
 another host, kills the leader with `SIGKILL` after `--kill-after` seconds of
-load, writes the mark file, lets the run go on for `--after-kill` seconds and
-returns its exit status:
+load, writes the mark file and lets the run go on for `--after-kill` seconds:
 
 ```sh
 python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
@@ -267,17 +266,45 @@ python3 crates/rvisor-infra-data/workloads/cross_host_run.py \
     --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT
 ```
 
-`ADDR` is the address the other hosts reach that node at. The binary is built
-beforehand (`cargo build --release -p rvisor-infra-data`) and copied to the same
-path on every node host; the client host needs a checkout and `python3`. Ports
-are picked free on each node just before it starts.
+What it needs:
+
+- Non-interactive ssh (`BatchMode`) from the machine it runs on to every host,
+  and Linux with `python3` on every host, the node hosts included: the script
+  starts, inspects and stops everything through a small Python helper it sends
+  over ssh.
+- `ADDR`, the IPv4 address the other hosts reach that node at.
+- The service binary, built beforehand (`cargo build --release -p rvisor-infra-data`)
+  and copied to the same path on every node host, and a checkout of this
+  repository on the client host.
+
+Ports are picked free on each node just before it starts; a node that then fails
+to bind ends the run with exit status 2.
+
+Exit status: that of `data_workloads run` (0, 1 or 3, as above) when the run
+happened as described: every node was up, the leader was killed while the
+workloads ran, and every workload has acknowledged operations before the kill
+and, in a clean run, after it. Anything else is exit status 2: a bad argument, a
+failed ssh, a node or the client not running when the leader is to be killed, a
+client that ended some other way or left no summary, the script interrupted or
+sent `SIGTERM`.
+
+On every exit the script stops what it started, by the pid and start time it
+recorded for each process, and removes the nodes' `state` directories. It leaves
+a run directory under `--work-dir` on each host: `pid`, `stdout.log` and
+`stderr.log` for each node, and those plus `hist/` (the histories and
+`summary.json`) for the client. It does not delete them.
+
+`tests/python_workloads.rs` runs the script in CI with an `ssh` stand-in that
+runs each command on the same machine: a clean run, a node binary that does not
+exist, and `SIGTERM` part-way. `tests/test_cross_host_run.py` covers the
+arguments and the exit status.
 
 This is the three-node leader-kill test of `tests/python_workloads.rs` with a
 real network between the members and `fdatasync` on each member's own disk. It
 is a correctness run: a handful of closed-loop Python clients does not load the
 service, so its operation counts are not throughput figures. Open-loop load,
 many client processes and the comparison with another runtime belong to the
-driver in `crates/rvisor-bench` (#1368).
+parity driver in `crates/rvisor-bench/parity`.
 
 #### Recorded run (evidence that the run is clean across hosts; nothing was decided from it)
 
@@ -289,33 +316,38 @@ driver in `crates/rvisor-bench` (#1368).
       --node USER@NODE1=ADDR1 --node USER@NODE2=ADDR2 --node USER@NODE3=ADDR3 \
       --client USER@CLIENT --node-bin PATH/rvisor-infra-data --src PATH/CHECKOUT --work-dir DIR
   ```
-- **Commit:** `61f5f3e9` (this script and package on `58867ebd` of `main`) for the workload
-  package on the client host, and for the node binary, a `--release` build with
-  `rustc 1.100.0 (0ef1bc386 2026-11-09)` copied to the three node hosts (one checksum on all three).
-- **Machines:** four x86-64 virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3,
-  reaching each other over an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with
-  743 GiB, and two with 64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client:
-  192 vCPU `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and
-  tests (1-minute load averages of 2 to 9 on the node hosts when the run started).
-- **Result:** exit status 0. All six workloads ran for 300 s with no violation and none
-  incomplete; the leader was killed 120 s in and another node led afterwards. The 16 rejected
-  and 3 or 4 ambiguous operations per workload are the ones in flight around the kill.
-  `ring_redelivered` is the server-cursor reader being handed retained entries again after the
-  leader change (#1440). Three earlier runs of the same shape, one with an earlier form of the
-  script, were also clean; they are not recorded here.
+- **Commit:** `68461bc5`, a commit of pull request #1602's branch on `58867ebd` of `main` (the
+  pull request is squashed when it merges, so the id is found through the pull request). The
+  script and the checkout on the client host were at that commit. The node binary was a
+  `--release` build made at `61f5f3e9`, an earlier commit of the same branch, with
+  `rustc 1.100.0 (0ef1bc386 2026-11-09)`, one checksum on the three node hosts; nothing the
+  binary is built from differs between the two commits (they differ in this directory and in
+  `tests/python_workloads.rs`). Later commits of the pull request change this file only.
+- **Machines:** the script ran on an arm64 macOS laptop (Python 3.14). The four hosts are x86-64
+  virtual machines in one cloud region, Ubuntu 24.04.5, Python 3.12.3, reaching each other over
+  an overlay network. Nodes: 96 vCPU `Intel(R) Xeon(R) 6975P-C` with 743 GiB, and two with
+  64 vCPU `Intel(R) Xeon(R) Platinum 8488C` and about 248 GiB. Client: 192 vCPU
+  `Intel(R) Xeon(R) 6975P-C` with 371 GiB. All four are shared with other builds and tests
+  (1-minute load averages of 4 to 10 on the node hosts when the run started).
+- **Result:** exit status 0. All six workloads ran for about 304 s with no violation and none
+  incomplete; the leader was killed 124 s after the workloads started and another node led
+  afterwards. The 20 or 21 rejected and 3 or 4 ambiguous operations per workload are the ones in
+  flight around the kill. `ring_redelivered` is the server-cursor reader being handed retained
+  entries again after the leader change (#1440). Earlier runs of the same shape with earlier
+  forms of the script were also clean; they are not recorded here.
 - **Not shown by it:** throughput (see above), behaviour under a partition or a slow disk, more
-  than one fault, arm64.
+  than one fault, arm64 hosts.
 
 ```text
-14:03:19 3 nodes started; leader is node 2
-14:03:20 workloads started on the client host; 120s until the leader is killed
-14:05:25 killed the leader, node 2, and wrote the mark
-14:08:31 workloads finished with exit status 0; leader is now node 1
-RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=76901 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=35564 ok_after_mark=41337 duration_s=300.0987
-RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38551 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17580 ok_after_mark=20971 duration_s=301.6168 order_inversions=0
-RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38598 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17585 ok_after_mark=21013 duration_s=301.8035 order_inversions=0
-RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38556 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17605 ok_after_mark=20951 duration_s=300.1004
-RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=18981 rejected=13 ambiguous=3 violations=0 incomplete=0 ok_before_mark=7986 ok_after_mark=10995 duration_s=300.7256 stale_writes_refused=748 lock_takeovers=1191
-RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=192495 rejected=16 ambiguous=4 violations=0 incomplete=0 ok_before_mark=84524 ok_after_mark=107971 duration_s=300.0894 ring_redelivered=17563 lag_events=0
-histories and summary.json: <work-dir>/data-workloads-run-1ff5850c/client/hist on the client host
+14:48:21 3 nodes started; leader is node 1
+14:48:22 workloads started on the client host; 120s until the leader is killed
+14:50:26 killed the leader, node 1, and wrote the mark
+RESULT workload=dict_rw consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=76836 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=34613 ok_after_mark=42223 duration_s=303.82
+RESULT workload=queue_mpmc consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38344 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17162 ok_after_mark=21182 duration_s=304.3178 order_inversions=0
+RESULT workload=queue_revisions consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38408 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17141 ok_after_mark=21267 duration_s=304.775 order_inversions=0
+RESULT workload=counter_contend consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=38312 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=17162 ok_after_mark=21150 duration_s=303.8158
+RESULT workload=lock_fencing consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=19195 rejected=21 ambiguous=3 violations=0 incomplete=0 ok_before_mark=7983 ok_after_mark=11212 duration_s=304.3577 stale_writes_refused=771 lock_takeovers=1208
+RESULT workload=ring_fanout consistency=linearizable durability=raft runtime=rvisor rvisor_consistency=regional ok=199363 rejected=20 ambiguous=4 violations=0 incomplete=0 ok_before_mark=85725 ok_after_mark=113638 duration_s=303.8259 ring_redelivered=16976 lag_events=0
+histories and summary.json: <work-dir>/data-workloads-run-d1532521/client/hist on the client host
+14:53:38 workloads finished with exit status 0; leader is now node 3
 ```
