@@ -8,6 +8,8 @@ use std::sync::Arc;
 use rvisor_kernel_abi::signal::SIGUSR1;
 use rvisor_kernel_core::PlatformError;
 
+use super::dirty_ring::VcpuDirtyRing;
+use super::guest_ram::RamMapping;
 use super::sys::{
     EAGAIN, EINTR, EIO, KVM_EXIT_DIRTY_RING_FULL, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT,
     KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN,
@@ -24,6 +26,21 @@ use super::sys::{
 };
 use super::vm::{Kvm, RamSlots, RunPage, Vm};
 
+/// One host page of guest RAM written since the previous [`Machine::take_dirty`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirtyPage {
+    /// The memslot number given to [`Vm::set_ram`].
+    pub slot: u32,
+    /// Page index within that slot's [`super::guest_ram::GuestRam`], in units of [`dirty_page_bytes()`].
+    pub page: u64,
+}
+
+/// The size of the page [`DirtyPage`] counts in: the host page size.
+#[inline]
+pub fn dirty_page_bytes() -> u64 {
+    crate::sys::host_page_size() as u64
+}
+
 /// A built KVM machine owning its vCPUs, interrupt controller handle,
 /// construction configuration, and VM.
 pub struct Machine<A: MachineArch + ?Sized> {
@@ -38,6 +55,142 @@ pub struct Machine<A: MachineArch + ?Sized> {
     /// drop in declaration order, and the vCPUs and interrupt controller must
     /// close before the VM.
     pub vm: Vm,
+}
+
+impl<A: MachineArch + ?Sized> Machine<A> {
+    /// Begins tracking host-page writes to guest RAM by both the guest (via
+    /// KVM dirty rings) and the monitor (via [`super::guest_ram::GuestRam`]).
+    ///
+    /// Returns [`PlatformError::InvalidArgument`] if tracking is already active.
+    pub fn start_dirty_tracking(&self) -> Result<(), PlatformError> {
+        let mut state = self.vm.lock_ram_slots();
+        if state.tracking {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let mut updated_slots = Vec::new();
+        for (&slot, entry) in &state.slots {
+            if entry.read_only {
+                continue;
+            }
+            if let Err(err) = self.vm.set_slot_dirty_logging(slot, entry, true) {
+                for prev_slot in updated_slots {
+                    if let Some(prev_entry) = state.slots.get(&prev_slot) {
+                        let _ = self.vm.set_slot_dirty_logging(prev_slot, prev_entry, false);
+                    }
+                }
+                return Err(err);
+            }
+            updated_slots.push(slot);
+        }
+
+        for entry in state.slots.values() {
+            entry.mapping.take_written(|_| {});
+        }
+        for vcpu in &self.vcpus {
+            vcpu.harvest_dirty_ring(|_, _| {});
+        }
+        if let Err(err) = self.vm.reset_dirty_rings() {
+            for prev_slot in updated_slots {
+                if let Some(prev_entry) = state.slots.get(&prev_slot) {
+                    let _ = self.vm.set_slot_dirty_logging(prev_slot, prev_entry, false);
+                }
+            }
+            return Err(err);
+        }
+
+        state.tracking = true;
+        Ok(())
+    }
+
+    /// Stops dirty-page tracking, clearing `KVM_MEM_LOG_DIRTY_PAGES` on all
+    /// writable slots and discarding buffered ring entries and written bits.
+    ///
+    /// Returns [`PlatformError::InvalidArgument`] if tracking is not active.
+    pub fn stop_dirty_tracking(&self) -> Result<(), PlatformError> {
+        let mut state = self.vm.lock_ram_slots();
+        if !state.tracking {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        for (&slot, entry) in &state.slots {
+            if entry.read_only {
+                continue;
+            }
+            self.vm.set_slot_dirty_logging(slot, entry, false)?;
+        }
+
+        for vcpu in &self.vcpus {
+            vcpu.harvest_dirty_ring(|_, _| {});
+        }
+        self.vm.reset_dirty_rings()?;
+
+        for entry in state.slots.values() {
+            entry.mapping.take_written(|_| {});
+        }
+
+        state.tracking = false;
+        Ok(())
+    }
+
+    /// Appends every host page of guest RAM written since the previous
+    /// `take_dirty` (or [`Self::start_dirty_tracking`]) to `out`, sorted and
+    /// de-duplicated within the slice appended by this call while leaving any
+    /// pre-existing elements in `out` untouched.
+    ///
+    /// May be called while vCPUs are inside [`VcpuFd::run`]. When `run` returns
+    /// [`VmExit::DirtyRingFull`], the monitor calls `take_dirty` and runs the
+    /// vCPU again.
+    ///
+    /// Returns [`PlatformError::InvalidArgument`] if tracking is not active.
+    pub fn take_dirty(&self, out: &mut Vec<DirtyPage>) -> Result<(), PlatformError> {
+        let state = self.vm.lock_ram_slots();
+        if !state.tracking {
+            return Err(PlatformError::InvalidArgument);
+        }
+
+        let start_len = out.len();
+
+        for vcpu in &self.vcpus {
+            vcpu.harvest_dirty_ring(|slot, page| {
+                if state.slots.contains_key(&slot) {
+                    out.push(DirtyPage { slot, page });
+                }
+            });
+        }
+
+        // Reset KVM dirty rings before returning any pages so harvested pages
+        // are write-protected again before the caller can read or copy them.
+        if let Err(err) = self.vm.reset_dirty_rings() {
+            out.truncate(start_len);
+            return Err(err);
+        }
+
+        let mut groups: Vec<(&Arc<RamMapping>, Vec<u32>)> = Vec::with_capacity(state.slots.len());
+        for (&slot, entry) in &state.slots {
+            if let Some((_, slots)) = groups
+                .iter_mut()
+                .find(|(mapping, _)| Arc::ptr_eq(mapping, &entry.mapping))
+            {
+                slots.push(slot);
+            } else {
+                groups.push((&entry.mapping, vec![slot]));
+            }
+        }
+        for (mapping, slots) in groups {
+            mapping.take_written(|page| {
+                for &slot in &slots {
+                    out.push(DirtyPage { slot, page });
+                }
+            });
+        }
+
+        let mut appended = out.split_off(start_len);
+        appended.sort_unstable();
+        appended.dedup();
+        out.append(&mut appended);
+        Ok(())
+    }
 }
 
 /// Architecture-specific KVM machine construction and boot interface.
@@ -216,10 +369,14 @@ impl VcpuGuard<'_> {
     }
 }
 
-/// Owned KVM vCPU descriptor paired with its mapped `struct kvm_run` page.
+/// Owned KVM vCPU descriptor paired with its mapped `struct kvm_run` page
+/// and per-vCPU dirty ring.
 pub struct VcpuFd {
     fd: OwnedFd,
     index: u32,
+    // `dirty_ring` must precede `kick` (which owns `_ram_slots`): struct fields
+    // drop in declaration order, and the dirty-ring VMA pins the kernel's VM.
+    dirty_ring: VcpuDirtyRing,
     kick: Arc<VcpuKickState>,
     exclusive: exclusive::VcpuExclusive<VcpuState>,
     has_run: AtomicBool,
@@ -232,10 +389,17 @@ const _: () = {
 };
 
 impl VcpuFd {
-    pub(super) fn new(fd: OwnedFd, index: u32, run: RunPage, ram_slots: RamSlots) -> Self {
+    pub(super) fn new(
+        fd: OwnedFd,
+        index: u32,
+        run: RunPage,
+        dirty_ring: VcpuDirtyRing,
+        ram_slots: RamSlots,
+    ) -> Self {
         Self {
             fd,
             index,
+            dirty_ring,
             kick: Arc::new(VcpuKickState {
                 run_tid: AtomicI32::new(0),
                 kick_pending: AtomicBool::new(false),
@@ -248,6 +412,10 @@ impl VcpuFd {
             }),
             has_run: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn harvest_dirty_ring(&self, on_entry: impl FnMut(u32, u64)) -> usize {
+        self.dirty_ring.harvest(on_entry)
     }
 
     pub(super) fn lock(&self) -> Result<VcpuGuard<'_>, PlatformError> {

@@ -14,8 +14,9 @@ use super::dirty_ring::DIRTY_RING_PREFERRED_BYTES;
 use super::guest_ram::{GuestRam, RamMapping};
 use super::sys::{
     EACCES, EINVAL, ENODEV, ENOENT, ENOSYS, ENXIO, EPERM, KVM_API_VERSION, KVM_CAP_DIRTY_LOG_RING,
-    KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM, KVM_ENABLE_CAP, KVM_GET_API_VERSION,
-    KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD, KVM_MEM_READONLY, KVM_RUN_MIN_MMAP_SIZE,
+    KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
+    KVM_ENABLE_CAP, KVM_GET_API_VERSION, KVM_GET_VCPU_MMAP_SIZE, KVM_IOEVENTFD, KVM_IRQFD,
+    KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, KVM_RESET_DIRTY_RINGS, KVM_RUN_MIN_MMAP_SIZE,
     KVM_RUN_OFF_EXIT_REASON, KVM_RUN_OFF_IMMEDIATE_EXIT, KVM_SET_USER_MEMORY_REGION, KvmEnableCap,
     KvmIoeventfd, KvmIrqfd, KvmUserspaceMemoryRegion, MAP_FAILED, MAP_SHARED, PROT_READ,
     PROT_WRITE, errno_to_platform_error, kvm_ioctl, last_errno, mmap, unmap_ram,
@@ -28,7 +29,19 @@ unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
 }
 
-pub(super) type RamSlots = Arc<Mutex<HashMap<u32, Arc<RamMapping>>>>;
+pub(super) struct RamSlotEntry {
+    pub(super) mapping: Arc<RamMapping>,
+    pub(super) guest_addr: u64,
+    pub(super) read_only: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RamSlotsState {
+    pub(super) slots: HashMap<u32, RamSlotEntry>,
+    pub(super) tracking: bool,
+}
+
+pub(super) type RamSlots = Arc<Mutex<RamSlotsState>>;
 
 /// The KVM system device (`/dev/kvm`), API version checked.
 pub struct Kvm {
@@ -82,7 +95,7 @@ impl Kvm {
         let fd = unsafe { OwnedFd::from_raw_fd(raw_vm as RawFd) };
         Ok(Vm {
             fd,
-            ram_slots: Arc::new(Mutex::new(HashMap::new())),
+            ram_slots: Arc::new(Mutex::new(RamSlotsState::default())),
         })
     }
 
@@ -119,13 +132,17 @@ impl Vm {
             return Err(PlatformError::InvalidArgument);
         }
 
-        let mut slots = self
+        let mut state = self
             .ram_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut flags = if read_only { KVM_MEM_READONLY } else { 0 };
+        if state.tracking && !read_only {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
         let mem = KvmUserspaceMemoryRegion {
             slot,
-            flags: if read_only { KVM_MEM_READONLY } else { 0 },
+            flags,
             guest_phys_addr: guest_addr,
             memory_size: mem_size,
             userspace_addr: ram.userspace_addr(),
@@ -136,7 +153,14 @@ impl Vm {
             (&raw const mem) as c_long,
         )
         .map_err(errno_to_platform_error)?;
-        slots.insert(slot, ram.clone_mapping());
+        state.slots.insert(
+            slot,
+            RamSlotEntry {
+                mapping: ram.clone_mapping(),
+                guest_addr,
+                read_only,
+            },
+        );
         Ok(())
     }
 
@@ -195,31 +219,78 @@ impl Vm {
         Arc::clone(&self.ram_slots)
     }
 
-    /// Enable the per-vCPU dirty ring; returns the ring size in bytes, or `None` if unsupported or refused.
-    pub(super) fn enable_dirty_ring(&self, max_bytes: c_long) -> Option<usize> {
+    pub(super) fn lock_ram_slots(&self) -> std::sync::MutexGuard<'_, RamSlotsState> {
+        self.ram_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn set_slot_dirty_logging(
+        &self,
+        slot: u32,
+        entry: &RamSlotEntry,
+        enable: bool,
+    ) -> Result<(), PlatformError> {
+        let mut flags = if entry.read_only { KVM_MEM_READONLY } else { 0 };
+        if enable && !entry.read_only {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
+        let mem = KvmUserspaceMemoryRegion {
+            slot,
+            flags,
+            guest_phys_addr: entry.guest_addr,
+            memory_size: entry.mapping.len(),
+            userspace_addr: entry.mapping.userspace_addr(),
+        };
+        kvm_ioctl(
+            self.fd.as_raw_fd(),
+            KVM_SET_USER_MEMORY_REGION,
+            (&raw const mem) as c_long,
+        )
+        .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    pub(super) fn reset_dirty_rings(&self) -> Result<(), PlatformError> {
+        kvm_ioctl(self.fd.as_raw_fd(), KVM_RESET_DIRTY_RINGS, 0)
+            .map_err(errno_to_platform_error)?;
+        Ok(())
+    }
+
+    /// Enable the per-vCPU dirty ring; prefers `KVM_CAP_DIRTY_LOG_RING_ACQ_REL`
+    /// over `KVM_CAP_DIRTY_LOG_RING`, returning the ring size in bytes or `None`
+    /// if neither capability is supported or accepted.
+    pub(super) fn enable_dirty_ring(&self) -> Option<usize> {
         let page_size = crate::sys::host_page_size();
-        let candidate_bytes = usize::try_from(max_bytes)
-            .ok()
-            .filter(|&n| n >= page_size)
-            .map(|n| {
-                let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
-                (1usize << capped.ilog2()).max(page_size)
-            });
-        candidate_bytes.and_then(|ring_bytes| {
+        for cap_id in [KVM_CAP_DIRTY_LOG_RING_ACQ_REL, KVM_CAP_DIRTY_LOG_RING] {
+            let max_bytes = self.check_extension(cap_id);
+            let Some(ring_bytes) = usize::try_from(max_bytes)
+                .ok()
+                .filter(|&n| n >= page_size)
+                .map(|n| {
+                    let capped = n.min(DIRTY_RING_PREFERRED_BYTES);
+                    (1usize << capped.ilog2()).max(page_size)
+                })
+            else {
+                continue;
+            };
             let cap = KvmEnableCap {
-                cap: KVM_CAP_DIRTY_LOG_RING as u32,
+                cap: cap_id as u32,
                 flags: 0,
                 args: [ring_bytes as u64, 0, 0, 0],
                 pad: [0; 64],
             };
-            kvm_ioctl(
+            if kvm_ioctl(
                 self.fd.as_raw_fd(),
                 KVM_ENABLE_CAP,
                 (&raw const cap) as c_long,
             )
-            .ok()
-            .map(|_| ring_bytes)
-        })
+            .is_ok()
+            {
+                return Some(ring_bytes);
+            }
+        }
+        None
     }
 
     pub(super) fn create_vcpu(&self, index: u32) -> Result<OwnedFd, i32> {
