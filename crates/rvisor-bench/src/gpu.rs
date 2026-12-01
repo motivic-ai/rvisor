@@ -351,7 +351,11 @@ impl GpuScoreboardReport {
     /// Render a GitHub-style Markdown 3-column scoreboard table.
     pub fn render_table(&self) -> String {
         let driver = self.driver_version.as_deref().unwrap_or("none");
-        let runsc_ver = self.runsc_version.as_deref().unwrap_or("not available");
+        let runsc_hdr = format_runsc_header(
+            self.runsc_version.as_deref(),
+            &self.runsc_platform,
+            &self.rows,
+        );
         let mut out = String::new();
         out.push_str(
             "=== rvisor 3-column GPU scoreboard (native | runsc --nvproxy | rvisor-warden) ===\n",
@@ -367,8 +371,8 @@ impl GpuScoreboardReport {
             self.warmup
         ));
         out.push_str(&format!(
-            "runsc: {} (--platform={}) | rvisor-warden: --platform={}\n",
-            runsc_ver, self.runsc_platform, self.rvisor_platform
+            "runsc: {runsc_hdr} | rvisor-warden: --platform={}\n",
+            self.rvisor_platform
         ));
         if let Some(ref src) = self.image_source {
             out.push_str(&format!("guest image: {src}\n"));
@@ -1003,38 +1007,29 @@ fn run_self_test(config: &GpuBenchConfig) -> Result<GpuScoreboardReport, String>
         return Err("self-test ckpt_cycle failed to reject malformed OK prefix".to_owned());
     }
 
-    let three_cols = [
-        ScoreboardColumn::Native,
-        ScoreboardColumn::Runsc,
-        ScoreboardColumn::Rvisor,
-    ];
-    if rotated_columns(&three_cols, 0)
-        != [
-            ScoreboardColumn::Native,
-            ScoreboardColumn::Runsc,
-            ScoreboardColumn::Rvisor,
-        ]
-        || rotated_columns(&three_cols, 1)
-            != [
-                ScoreboardColumn::Runsc,
-                ScoreboardColumn::Rvisor,
-                ScoreboardColumn::Native,
-            ]
-        || rotated_columns(&three_cols, 2)
-            != [
-                ScoreboardColumn::Rvisor,
-                ScoreboardColumn::Native,
-                ScoreboardColumn::Runsc,
-            ]
-        || rotated_columns(&three_cols, 3) != three_cols
+    use ScoreboardColumn::{Native, Runsc, Rvisor};
+    let three = [Native, Runsc, Rvisor];
+    for (round, want) in [
+        three,
+        [Runsc, Rvisor, Native],
+        [Rvisor, Native, Runsc],
+        three,
+    ]
+    .into_iter()
+    .enumerate()
     {
-        return Err("self-test 3-column rotation mismatch".to_owned());
+        if rotated_columns(&three, round) != want {
+            return Err("self-test 3-column rotation mismatch".to_owned());
+        }
     }
-    let two_cols = [ScoreboardColumn::Native, ScoreboardColumn::Rvisor];
-    if rotated_columns(&two_cols, 0) != [ScoreboardColumn::Native, ScoreboardColumn::Rvisor]
-        || rotated_columns(&two_cols, 1) != [ScoreboardColumn::Rvisor, ScoreboardColumn::Native]
-    {
-        return Err("self-test 2-column rotation mismatch".to_owned());
+    let two = [Native, Rvisor];
+    for (round, want) in [two, [Rvisor, Native]].into_iter().enumerate() {
+        if rotated_columns(&two, round) != want {
+            return Err("self-test 2-column rotation mismatch".to_owned());
+        }
+    }
+    if rotated_columns(&[Native], 5) != [Native] || !rotated_columns(&[], 0).is_empty() {
+        return Err("self-test edge-case rotation mismatch".to_owned());
     }
 
     // 3. Verify NVTRACE_STATS / RVISOR_NV_STATS parser.
@@ -1555,12 +1550,6 @@ impl RunscContainerGuard {
                     self.runsc_root.display()
                 );
             }
-        }
-    }
-
-    fn cleanup_on_abort(&self) {
-        if self.active {
-            self.delete_container();
         }
     }
 
@@ -2358,9 +2347,11 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
 
     let image_source = if let Some(ref res) = assembled {
         match res {
-            Ok(img) => Some(format!(
-                "assembled by benchmark ({} files, {} driver-layer entries, imported via rvisor-image; shared by runsc and rvisor-warden)",
-                img.file_count, img.driver_entries
+            Ok(img) => Some(format_assembled_image_source(
+                img.file_count,
+                img.driver_entries,
+                runsc_ctx.is_ok(),
+                rvisor_ctx.is_ok(),
             )),
             Err(e) => Some(format!("auto-assembly failed: {e}")),
         }
@@ -2436,74 +2427,74 @@ fn run_live_gpu_scoreboard(config: &GpuBenchConfig) -> Result<GpuScoreboardRepor
     })
 }
 
+fn format_runsc_header(
+    runsc_version: Option<&str>,
+    runsc_platform: &str,
+    rows: &[WorkloadRow],
+) -> String {
+    if !rows.is_empty()
+        && rows
+            .iter()
+            .all(|r| matches!(r.runsc, ColumnStatus::Empty { .. }))
+        && let ColumnStatus::Empty { reason } = &rows[0].runsc
+    {
+        return format!("not run ({reason})");
+    }
+    format!(
+        "{} (--platform={runsc_platform})",
+        runsc_version.unwrap_or("not available")
+    )
+}
+
+fn format_assembled_image_source(
+    file_count: usize,
+    driver_entries: usize,
+    runsc_available: bool,
+    rvisor_available: bool,
+) -> String {
+    let users = match (runsc_available, rvisor_available) {
+        (true, true) => "shared by runsc and rvisor-warden",
+        (false, true) => "used by rvisor-warden",
+        (true, false) => "used by runsc",
+        (false, false) => "unused",
+    };
+    format!(
+        "assembled by benchmark ({file_count} files, {driver_entries} driver-layer entries, imported via rvisor-image; {users})"
+    )
+}
+
 fn format_guest_env(
     assembled_ok: Option<bool>,
     has_rootfs: bool,
     runsc_available: bool,
     rvisor_available: bool,
 ) -> String {
-    match assembled_ok {
-        Some(true) if runsc_available && rvisor_available => {
-            "empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); native: host env + CUDA_CACHE_DISABLE=1"
-                .to_owned()
+    let native = "native: host env + CUDA_CACHE_DISABLE=1";
+    let std_env = format!("PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1");
+    if runsc_available && rvisor_available {
+        if assembled_ok == Some(true) {
+            return format!(
+                "empty (runsc & rvisor-warden; rvisor-warden --image has no --env flag and rvisor-image import --format dir writes empty ImageConfig.env); {native}"
+            );
         }
-        Some(true) => {
-            let rvisor = if rvisor_available {
-                "rvisor-warden: empty (rvisor-image import --format dir writes empty ImageConfig.env)"
-            } else {
-                "rvisor-warden: not run"
-            };
-            let runsc = if runsc_available {
-                "runsc: empty (assembled guest rootfs)"
-            } else {
-                "runsc: not run"
-            };
-            format!("{rvisor}; {runsc}; native: host env + CUDA_CACHE_DISABLE=1")
-        }
-        Some(false) => {
-            let runsc = if runsc_available {
-                format!(
-                    "runsc: host / fallback with PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1"
-                )
-            } else {
-                "runsc: not run".to_owned()
-            };
-            format!(
-                "rvisor-warden: not run (guest image assembly failed); {runsc}; native: host env + CUDA_CACHE_DISABLE=1"
-            )
-        }
-        None if has_rootfs && runsc_available && rvisor_available => {
-            format!(
-                "PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1 (runsc & rvisor-warden); native: host env + CUDA_CACHE_DISABLE=1"
-            )
-        }
-        None if has_rootfs => {
-            let rvisor = if rvisor_available {
-                format!("rvisor-warden: PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1")
-            } else {
-                "rvisor-warden: not run".to_owned()
-            };
-            let runsc = if runsc_available {
-                format!("runsc: PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1")
-            } else {
-                "runsc: not run".to_owned()
-            };
-            format!("{rvisor}; {runsc}; native: host env + CUDA_CACHE_DISABLE=1")
-        }
-        None => {
-            let rvisor = if rvisor_available {
-                "rvisor-warden: from explicit --image config"
-            } else {
-                "rvisor-warden: not run"
-            };
-            let runsc = if runsc_available {
-                format!("runsc: PATH={STANDARD_GUEST_PATH}, CUDA_CACHE_DISABLE=1")
-            } else {
-                "runsc: not run".to_owned()
-            };
-            format!("{rvisor}; {runsc}; native: host env + CUDA_CACHE_DISABLE=1")
+        if assembled_ok.is_none() && has_rootfs {
+            return format!("{std_env} (runsc & rvisor-warden); {native}");
         }
     }
+    let rvisor = match assembled_ok {
+        Some(false) => "not run (guest image assembly failed)",
+        _ if !rvisor_available => "not run",
+        Some(true) => "empty (rvisor-image import --format dir writes empty ImageConfig.env)",
+        None if has_rootfs => std_env.as_str(),
+        None => "from explicit --image config",
+    };
+    let runsc = match assembled_ok {
+        _ if !runsc_available => "not run".to_owned(),
+        Some(true) => "empty (assembled guest rootfs)".to_owned(),
+        Some(false) => format!("host / fallback with {std_env}"),
+        None => std_env.clone(),
+    };
+    format!("rvisor-warden: {rvisor}; runsc: {runsc}; {native}")
 }
 
 fn format_timed_intervals(runsc: Result<bool, &str>, rvisor: Result<(), &str>) -> String {
@@ -3007,7 +2998,13 @@ fn run_workload_row(
             return Ok(WorkloadRow {
                 workload,
                 native: ColumnStatus::empty(reason.clone()),
-                runsc: ColumnStatus::empty(reason.clone()),
+                runsc: ColumnStatus::empty(
+                    runsc_ctx
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or_else(|| reason.clone()),
+                ),
                 rvisor: ColumnStatus::empty(reason),
             });
         }
@@ -3235,7 +3232,7 @@ fn run_one_runsc(
     cmd.args(["run", "--bundle"]).arg(&bundle).arg(&cid);
 
     let res = run_cmd_capture_raw(cmd, outer_timeout, stop, ctx.use_sudo, || {
-        guard.cleanup_on_abort();
+        guard.delete_container();
     });
     guard.cleanup();
     res
@@ -4853,7 +4850,7 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
 
         let root = tmp.path().join("runsc-root");
         let mut guard = RunscContainerGuard::new(stub, root, "cid-42".to_owned(), false);
-        guard.cleanup_on_abort();
+        guard.delete_container();
         assert!(guard.active);
         guard.cleanup();
         assert!(!guard.active);
@@ -4949,51 +4946,24 @@ nvstat 1 pid=101 mode=interposed ioctls=213 ioctl_ns=60000000 samples=213 droppe
             env_asm_fail_no_runsc.contains("runsc: not run"),
             "{env_asm_fail_no_runsc}"
         );
-    }
 
-    #[test]
-    fn column_rotation_cycles_start_column_per_round() {
-        let all = [
-            ScoreboardColumn::Native,
-            ScoreboardColumn::Runsc,
-            ScoreboardColumn::Rvisor,
-        ];
         assert_eq!(
-            rotated_columns(&all, 0),
-            vec![
-                ScoreboardColumn::Native,
-                ScoreboardColumn::Runsc,
-                ScoreboardColumn::Rvisor,
-            ]
+            format_runsc_header(
+                None,
+                "systrap",
+                &[WorkloadRow {
+                    workload: GpuWorkload::NvidiaSmi,
+                    native: ColumnStatus::empty("n/a"),
+                    runsc: ColumnStatus::empty("skipped via --skip-runsc"),
+                    rvisor: ColumnStatus::empty("n/a"),
+                }],
+            ),
+            "not run (skipped via --skip-runsc)"
         );
-        assert_eq!(
-            rotated_columns(&all, 1),
-            vec![
-                ScoreboardColumn::Runsc,
-                ScoreboardColumn::Rvisor,
-                ScoreboardColumn::Native,
-            ]
+        let img_no_runsc = format_assembled_image_source(25, 14, false, true);
+        assert!(
+            img_no_runsc.ends_with("; used by rvisor-warden)") && !img_no_runsc.contains("runsc"),
+            "{img_no_runsc}"
         );
-        assert_eq!(
-            rotated_columns(&all, 2),
-            vec![
-                ScoreboardColumn::Rvisor,
-                ScoreboardColumn::Native,
-                ScoreboardColumn::Runsc,
-            ]
-        );
-        assert_eq!(rotated_columns(&all, 3), all.to_vec());
-
-        let two = [ScoreboardColumn::Native, ScoreboardColumn::Rvisor];
-        assert_eq!(rotated_columns(&two, 0), two.to_vec());
-        assert_eq!(
-            rotated_columns(&two, 1),
-            vec![ScoreboardColumn::Rvisor, ScoreboardColumn::Native]
-        );
-        assert_eq!(
-            rotated_columns(&[ScoreboardColumn::Native], 5),
-            vec![ScoreboardColumn::Native]
-        );
-        assert!(rotated_columns(&[], 0).is_empty());
     }
 }

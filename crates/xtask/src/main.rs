@@ -527,16 +527,16 @@ fn host_has_nvidia_gpu() -> bool {
 }
 
 fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Vec<&'static str> {
-    if !has_nvidia_gpu
-        || args
-            .iter()
-            .any(|a| matches!(a.as_str(), "-h" | "--help" | "--self-test"))
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "--self-test"))
     {
         return Vec::new();
     }
     let has_opt = |name: &str| flag_value(args, name).is_some();
     let mut pkgs = Vec::new();
     match subcmd {
+        "gpu" if !has_nvidia_gpu => {}
         "gpu" => {
             let wants_ckpt = flag_value(args, "--workloads").is_some_and(|w| {
                 w.split(',').any(|tok| {
@@ -2797,7 +2797,6 @@ mod tests {
         assert!(pkgs("gpu", &[], false).is_empty());
         assert!(pkgs("gpu", &["--require-gpu"], false).is_empty());
         assert!(pkgs("gpu", &["--workloads=ckpt_cycle"], false).is_empty());
-        assert!(pkgs("gpu-snapshot", &[], false).is_empty());
 
         assert_eq!(
             pkgs("gpu", &[], true),
@@ -2867,27 +2866,19 @@ mod tests {
             ),
             vec!["rvisor-warden-gpuio"]
         );
-        assert_eq!(
-            pkgs("gpu-snapshot", &[], true),
-            vec!["rvisor-warden", "rvisor-warden-gpuio"]
-        );
-        assert!(pkgs("gpu-snapshot", &["--self-test"], true).is_empty());
-        assert!(
-            pkgs(
-                "gpu-snapshot",
+        for has_gpu in [false, true] {
+            assert_eq!(
+                pkgs("gpu-snapshot", &[], has_gpu),
+                vec!["rvisor-warden", "rvisor-warden-gpuio"]
+            );
+            for args in [
+                &["--self-test"][..],
                 &["--warden", "/w", "--gpuio-broker", "/b"],
-                true
-            )
-            .is_empty()
-        );
-        assert!(pkgs("gpu-snapshot", &["--warden=/w", "--gpuio-broker=/b"], true).is_empty());
-        assert!(
-            pkgs(
-                "gpu-snapshot",
+                &["--warden=/w", "--gpuio-broker=/b"],
                 &["--warden-bin=/w", "--broker-bin=/b"],
-                true
-            )
-            .is_empty()
-        );
+            ] {
+                assert!(pkgs("gpu-snapshot", args, has_gpu).is_empty());
+            }
+        }
     }
 }
