@@ -1,4 +1,4 @@
-"""Adapter over the `rvisor` Python SDK (`RVDT` v1) supporting multi-node Raft failover.
+"""Adapter over the `rvisor` Python SDK (`RVDT`) supporting multi-node Raft failover.
 
 Maps `NotLeaderError`, `DrainingError`, and pre-send connect refusals onto `Rejected`
 (updating the active target endpoint to the hinted leader or next member) and maps
@@ -42,7 +42,7 @@ _LOCK_WAIT_TIMEOUT_MARKER = "ms to acquire lock for '"
 def _is_lock_wait_timeout(exc: Exception) -> bool:
     """Return True iff `exc` is a definite `LockAcquire` wait-deadline expiry.
 
-    `RVDT` v1 returns status 16 (`Timeout`) for both lock-wait expiry (definite
+    `RVDT` returns status 16 (`Timeout`) for both lock-wait expiry (definite
     non-grant) and Raft proposal / WAL commit timeouts (ambiguous). Neither the
     wire protocol nor `rvisor.errors` exposes a distinct code for wait-deadline
     expiry, so the exact server message match is isolated here.

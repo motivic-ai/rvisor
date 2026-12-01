@@ -1,4 +1,4 @@
-"""Modal-style Python SDK data primitives over binary `RVDT` v1.
+"""Modal-style Python SDK data primitives over binary `RVDT` v2.
 
 Primitives:
 - `Ring`: bounded append-log ring buffer with per-reader cursors & lag detection.

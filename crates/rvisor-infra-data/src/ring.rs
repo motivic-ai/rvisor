@@ -1033,7 +1033,7 @@ impl FrozenRing {
         self.estimated_bytes
     }
 
-    /// Encode this frozen ring into the canonical `RVDS` v2 ring body format.
+    /// Encode this frozen ring into the canonical `RVDS` v3 ring body format.
     pub fn encode(mut self, spiller: &BlobSpiller, w: &mut BinWriter) -> Result<(), DataError> {
         w.write_u64(self.earliest_seq);
         w.write_u64(self.tail_seq);

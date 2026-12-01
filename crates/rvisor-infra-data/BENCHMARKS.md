@@ -7445,3 +7445,478 @@ DictPut 64B 16c P=1          |     3100 [   2819-   3198] |     3110 [   3077-  
 DictGet 64B 16c P=1 (lease)  |   149591 [ 144985- 171083] |   134826 [ 132795- 174694] |     0.901x |  109.9 / 119.7  |  168.3 / 176.8 
 RingAppend 64B B=64 16c      |   191027 [ 176293- 191429] |   188671 [ 184285- 192797] |     0.988x | 5331.8 / 5397.4 | 6474.3 / 5886.1
 ```
+
+## Queue message maximum wait: cost for queues that do not use it, and for those that do (#1384; about 1.5% on the multi-reader row when unused, a few percent when used; accepted)
+
+`QueuePut` may carry `max_wait_ms` (`WIRE_PROTOCOL.md`, Queue). The wait is per message because a caller's cold-start budget is per call; a per-queue wait was not built, so this section measures what the per-message form costs, not a choice between the two.
+
+- **Commands**, from the repository root, at each commit:
+  ```sh
+  cargo test --release -p rvisor-infra-data --test bench bench_tcp_loopback_scoreboard -- --ignored --nocapture --test-threads=1
+  cargo test --release -p rvisor-infra-data --test bench bench_queue_max_wait -- --ignored --nocapture --test-threads=1
+  ```
+  The runs below executed the test binary those commands build, directly, with the same arguments after the `--`, so that no `cargo` start-up sat between the two sides of a pair.
+- **Commits:** change `3379f96c` (the pull request for #1384 as reviewed) against its parent `02015d80` on `main`. Each was built in its own checkout on the same machine. `bench_queue_max_wait` exists only at the change.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release` test profile.
+- **Machine:** x86-64, 64 vCPU `Intel(R) Xeon(R) Platinum 8488C`, 248 GiB RAM, Linux `7.0.0-1014-aws`. A shared, virtualised host with other builds running: the 1-minute load average at the start and end of each set is given with it. Not bare metal, not quiet.
+- **Entry size:** `size_of::<QueueEntry>()` is 64 bytes at the change and 56 at the parent (`expire_at_ms: u64` is stored in the entry).
+
+### Unused: the existing queue rows, change against parent
+
+Pairs alternate which side runs first. Two sets of 30 and 30 pairs were run back to back. The scoreboard asserts that its single-reader row beats its multi-reader row; on this host that fails now and then at either commit (three of the parent's 60 runs here, none of the change's), after both rows are printed, and the runs ignore it.
+
+| Set | Pairs | Load avg (start, end) | Row | Parent median [q1, q3] msgs/s | Change median [q1, q3] msgs/s | Same-pair change / parent: median [q1, q3] (min, max) | Change faster in |
+|---|---:|---|---|---:|---:|---|---:|
+| 1 | 30 | 6.75, 4.25 | put+get single-reader (64 B, batch 256) | 2,751,436 [2,543,325, 2,994,712] | 2,770,800 [2,657,874, 2,946,231] | 1.011 [0.978, 1.057] (0.781, 2.438) | 16/30 |
+| 1 | 30 | 6.75, 4.25 | put+get+ack multi-reader (64 B, batch 256) | 1,932,522 [1,903,095, 1,954,861] | 1,911,757 [1,878,723, 1,916,720] | 0.986 [0.969, 0.996] (0.241, 1.350) | 7/30 |
+| 2 | 30 | 4.25, 6.50 | put+get single-reader (64 B, batch 256) | 2,812,188 [2,573,074, 2,949,164] | 2,752,366 [2,641,627, 2,920,599] | 1.010 [0.936, 1.052] (0.821, 5.357) | 16/30 |
+| 2 | 30 | 4.25, 6.50 | put+get+ack multi-reader (64 B, batch 256) | 1,943,369 [1,908,125, 1,958,502] | 1,905,650 [1,876,115, 1,929,713] | 0.985 [0.961, 0.999] (0.924, 4.077) | 8/30 |
+
+- **Reading.** The multi-reader row is slower with the change in both sets: median same-pair ratios of 0.986 and 0.985, the interquartile range below 1.0 in both, and the change faster in 7 and 8 of 30 pairs. That is a cost of about 1.5% for a queue that never uses a wait. The single-reader row shows none: medians of 1.011 and 1.010 with 1.0 inside the interquartile range, and the change faster in 16 of 30 pairs in both sets.
+- **Decided:** the per-message wait goes in with this cost. #1384 needs the wait per message, and about 1.5% on one row is accepted for it. Nothing here compares it with another way of storing the expiry time, so this does not say the cost is as low as it could be.
+- **Not settled:** where the multi-reader cost comes from (the 8 bytes per entry, or the checks on the get and ack paths). Earlier revisions of this section measured earlier commits of the pull request against another parent; those runs are not comparable with these and are not repeated here.
+
+### Used: `bench_queue_max_wait` at the change (9 runs, after set 2; load average 6.50 before and 6.12 after)
+
+Case (a) puts with no wait, case (b) gives every put a wait of one hour that never expires during the run, case (c) fills a queue with 102,400 messages in interleaved batches of 128, of which 76,800 expire at deadlines staggered across the drain: the clock is a manual one, advanced 10 ms before each of the 100 gets.
+
+| Case | Row | Median [min, max] msgs/s | (b) / (a) in the same run: median [min, max] | (b) faster in |
+|---|---|---:|---|---:|
+| (a) no wait | put+get single-reader | 3,036,023 [2,354,511, 3,112,466] | | |
+| (b) unexpired wait | put+get single-reader | 2,879,030 [2,525,977, 2,911,961] | 0.942 [0.818, 1.223] | 3/9 |
+| (a) no wait | put+get+ack multi-reader | 1,924,944 [1,872,467, 1,944,473] | | |
+| (b) unexpired wait | put+get+ack multi-reader | 1,871,107 [1,515,981, 1,906,993] | 0.973 [0.810, 1.008] | 1/9 |
+| (c) 75% expiring | put | 2,689,174 [1,037,849, 2,741,306] | | |
+| (c) 75% expiring | drain, over all messages put | 2,729,201 [2,494,507, 4,206,479] | | |
+| (c) 75% expiring | drain, over the 25,600 delivered | 682,300 [623,627, 1,051,620] | | |
+
+- **Reading.** With a wait on every put, (b) is slower than (a) in 6 of 9 runs on the single-reader row and in 8 of 9 on the multi-reader row, with median ratios of 0.942 and 0.973. So using waits costs a few percent on these rows; single runs range from 0.81 to 1.22, so the size is not settled. Within a run (a) always executes before (b); the order was not varied. Case (c) has no comparison: it shows the drain of a mostly expiring queue completing at these rates and says nothing about what another removal scheme would cost.
+- **Not measured:** durable or Raft-replicated queues with waits, arm64, a quiet or bare-metal machine, several consumers on one expiring queue.
+
+### Raw output, set 1 (30 pairs; `change` is `3379f96c`, `base` is `02015d80`)
+
+```text
+load average: 6.75, 7.48, 7.67
+--- trial 1: change ---
+Queue put+get single-reader (64B, batch=256):    2727244 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896424 msgs/s (single-reader speedup: 1.44x)
+--- trial 1: base ---
+Queue put+get single-reader (64B, batch=256):    2883041 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1947672 msgs/s (single-reader speedup: 1.48x)
+--- trial 2: base ---
+Queue put+get single-reader (64B, batch=256):    3031480 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934168 msgs/s (single-reader speedup: 1.57x)
+--- trial 2: change ---
+Queue put+get single-reader (64B, batch=256):    2910374 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912119 msgs/s (single-reader speedup: 1.52x)
+--- trial 3: change ---
+Queue put+get single-reader (64B, batch=256):    2778463 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1865315 msgs/s (single-reader speedup: 1.49x)
+--- trial 3: base ---
+Queue put+get single-reader (64B, batch=256):    2919239 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1928596 msgs/s (single-reader speedup: 1.51x)
+--- trial 4: base ---
+Queue put+get single-reader (64B, batch=256):    2595719 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1914609 msgs/s (single-reader speedup: 1.36x)
+--- trial 4: change ---
+Queue put+get single-reader (64B, batch=256):    2543833 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1886696 msgs/s (single-reader speedup: 1.35x)
+--- trial 5: change ---
+Queue put+get single-reader (64B, batch=256):    2786677 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1918457 msgs/s (single-reader speedup: 1.45x)
+--- trial 5: base ---
+Queue put+get single-reader (64B, batch=256):    2905876 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1967390 msgs/s (single-reader speedup: 1.48x)
+--- trial 6: base ---
+Queue put+get single-reader (64B, batch=256):    2731180 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1962248 msgs/s (single-reader speedup: 1.39x)
+--- trial 6: change ---
+Queue put+get single-reader (64B, batch=256):    2832640 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1861215 msgs/s (single-reader speedup: 1.52x)
+--- trial 7: change ---
+Queue put+get single-reader (64B, batch=256):    2639062 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915180 msgs/s (single-reader speedup: 1.38x)
+--- trial 7: base ---
+Queue put+get single-reader (64B, batch=256):    1082409 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876821 msgs/s (single-reader speedup: 0.58x)
+single-reader fast path (1082409) should beat competing multi-reader (1876821)
+--- trial 8: base ---
+Queue put+get single-reader (64B, batch=256):    3010440 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942215 msgs/s (single-reader speedup: 1.55x)
+--- trial 8: change ---
+Queue put+get single-reader (64B, batch=256):    2696085 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1935224 msgs/s (single-reader speedup: 1.39x)
+--- trial 9: change ---
+Queue put+get single-reader (64B, batch=256):    2999418 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1913736 msgs/s (single-reader speedup: 1.57x)
+--- trial 9: base ---
+Queue put+get single-reader (64B, batch=256):    3014826 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1909049 msgs/s (single-reader speedup: 1.58x)
+--- trial 10: base ---
+Queue put+get single-reader (64B, batch=256):    3002936 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1417013 msgs/s (single-reader speedup: 2.12x)
+--- trial 10: change ---
+Queue put+get single-reader (64B, batch=256):    2958312 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912680 msgs/s (single-reader speedup: 1.55x)
+--- trial 11: change ---
+Queue put+get single-reader (64B, batch=256):    2660341 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1863605 msgs/s (single-reader speedup: 1.43x)
+--- trial 11: base ---
+Queue put+get single-reader (64B, batch=256):    2565010 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942537 msgs/s (single-reader speedup: 1.32x)
+--- trial 12: base ---
+Queue put+get single-reader (64B, batch=256):    2928996 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927637 msgs/s (single-reader speedup: 1.52x)
+--- trial 12: change ---
+Queue put+get single-reader (64B, batch=256):    3005935 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1854704 msgs/s (single-reader speedup: 1.62x)
+--- trial 13: change ---
+Queue put+get single-reader (64B, batch=256):    3044810 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1912886 msgs/s (single-reader speedup: 1.59x)
+--- trial 13: base ---
+Queue put+get single-reader (64B, batch=256):    2351768 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930875 msgs/s (single-reader speedup: 1.22x)
+--- trial 14: base ---
+Queue put+get single-reader (64B, batch=256):    3022590 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1901110 msgs/s (single-reader speedup: 1.59x)
+--- trial 14: change ---
+Queue put+get single-reader (64B, batch=256):    2952965 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1886947 msgs/s (single-reader speedup: 1.56x)
+--- trial 15: change ---
+Queue put+get single-reader (64B, batch=256):    2800282 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890101 msgs/s (single-reader speedup: 1.48x)
+--- trial 15: base ---
+Queue put+get single-reader (64B, batch=256):    2760939 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1898266 msgs/s (single-reader speedup: 1.45x)
+--- trial 16: base ---
+Queue put+get single-reader (64B, batch=256):    3002770 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1950203 msgs/s (single-reader speedup: 1.54x)
+--- trial 16: change ---
+Queue put+get single-reader (64B, batch=256):    2985892 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1870244 msgs/s (single-reader speedup: 1.60x)
+--- trial 17: change ---
+Queue put+get single-reader (64B, batch=256):    2624758 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1878784 msgs/s (single-reader speedup: 1.40x)
+--- trial 17: base ---
+Queue put+get single-reader (64B, batch=256):    2605241 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1875081 msgs/s (single-reader speedup: 1.39x)
+--- trial 18: base ---
+Queue put+get single-reader (64B, batch=256):    2670593 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930215 msgs/s (single-reader speedup: 1.38x)
+--- trial 18: change ---
+Queue put+get single-reader (64B, batch=256):    2737165 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1911395 msgs/s (single-reader speedup: 1.43x)
+--- trial 19: change ---
+Queue put+get single-reader (64B, batch=256):    2763138 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1917233 msgs/s (single-reader speedup: 1.44x)
+--- trial 19: base ---
+Queue put+get single-reader (64B, batch=256):    2392076 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1951947 msgs/s (single-reader speedup: 1.23x)
+--- trial 20: base ---
+Queue put+get single-reader (64B, batch=256):    2073556 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959159 msgs/s (single-reader speedup: 1.06x)
+--- trial 20: change ---
+Queue put+get single-reader (64B, batch=256):    2655934 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1918770 msgs/s (single-reader speedup: 1.38x)
+--- trial 21: change ---
+Queue put+get single-reader (64B, batch=256):    2988427 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1925183 msgs/s (single-reader speedup: 1.55x)
+--- trial 21: base ---
+Queue put+get single-reader (64B, batch=256):    2275619 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1885903 msgs/s (single-reader speedup: 1.21x)
+--- trial 22: base ---
+Queue put+get single-reader (64B, batch=256):    2536097 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1964506 msgs/s (single-reader speedup: 1.29x)
+--- trial 22: change ---
+Queue put+get single-reader (64B, batch=256):    2698091 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1925240 msgs/s (single-reader speedup: 1.40x)
+--- trial 23: change ---
+Queue put+get single-reader (64B, batch=256):    2528676 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1914660 msgs/s (single-reader speedup: 1.32x)
+--- trial 23: base ---
+Queue put+get single-reader (64B, batch=256):    2749134 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959017 msgs/s (single-reader speedup: 1.40x)
+--- trial 24: base ---
+Queue put+get single-reader (64B, batch=256):    1291803 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1958481 msgs/s (single-reader speedup: 0.66x)
+single-reader fast path (1291803) should beat competing multi-reader (1958481)
+--- trial 24: change ---
+Queue put+get single-reader (64B, batch=256):    2657051 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     472545 msgs/s (single-reader speedup: 5.62x)
+--- trial 25: change ---
+Queue put+get single-reader (64B, batch=256):    2948517 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1878703 msgs/s (single-reader speedup: 1.57x)
+--- trial 25: base ---
+Queue put+get single-reader (64B, batch=256):    2994088 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955832 msgs/s (single-reader speedup: 1.53x)
+--- trial 26: base ---
+Queue put+get single-reader (64B, batch=256):    2622545 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1941249 msgs/s (single-reader speedup: 1.35x)
+--- trial 26: change ---
+Queue put+get single-reader (64B, batch=256):    2678437 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942884 msgs/s (single-reader speedup: 1.38x)
+--- trial 27: change ---
+Queue put+get single-reader (64B, batch=256):    2554471 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1917739 msgs/s (single-reader speedup: 1.33x)
+--- trial 27: base ---
+Queue put+get single-reader (64B, batch=256):    2133607 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1871967 msgs/s (single-reader speedup: 1.14x)
+--- trial 28: base ---
+Queue put+get single-reader (64B, batch=256):    2753739 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1884991 msgs/s (single-reader speedup: 1.46x)
+--- trial 28: change ---
+Queue put+get single-reader (64B, batch=256):    2843137 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1859967 msgs/s (single-reader speedup: 1.53x)
+--- trial 29: change ---
+Queue put+get single-reader (64B, batch=256):    2387355 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1913043 msgs/s (single-reader speedup: 1.25x)
+--- trial 29: base ---
+Queue put+get single-reader (64B, batch=256):    3055506 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1920353 msgs/s (single-reader speedup: 1.59x)
+--- trial 30: base ---
+Queue put+get single-reader (64B, batch=256):    2994920 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1968861 msgs/s (single-reader speedup: 1.52x)
+--- trial 30: change ---
+Queue put+get single-reader (64B, batch=256):    2939372 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896356 msgs/s (single-reader speedup: 1.55x)
+load average: 4.25, 5.98, 7.04
+```
+
+### Raw output, set 2 (30 pairs; `change` is `3379f96c`, `base` is `02015d80`)
+
+```text
+load average: 4.25, 5.98, 7.04
+--- trial 1: change ---
+Queue put+get single-reader (64B, batch=256):    3045010 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1951056 msgs/s (single-reader speedup: 1.56x)
+--- trial 1: base ---
+Queue put+get single-reader (64B, batch=256):    3003364 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1950873 msgs/s (single-reader speedup: 1.54x)
+--- trial 2: base ---
+Queue put+get single-reader (64B, batch=256):    2440763 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1932852 msgs/s (single-reader speedup: 1.26x)
+--- trial 2: change ---
+Queue put+get single-reader (64B, batch=256):    2894447 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1910501 msgs/s (single-reader speedup: 1.52x)
+--- trial 3: change ---
+Queue put+get single-reader (64B, batch=256):    2183664 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1850932 msgs/s (single-reader speedup: 1.18x)
+--- trial 3: base ---
+Queue put+get single-reader (64B, batch=256):    2335598 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1959174 msgs/s (single-reader speedup: 1.19x)
+--- trial 4: base ---
+Queue put+get single-reader (64B, batch=256):    2610022 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1899078 msgs/s (single-reader speedup: 1.37x)
+--- trial 4: change ---
+Queue put+get single-reader (64B, batch=256):    3008509 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890824 msgs/s (single-reader speedup: 1.59x)
+--- trial 5: change ---
+Queue put+get single-reader (64B, batch=256):    2515228 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1860578 msgs/s (single-reader speedup: 1.35x)
+--- trial 5: base ---
+Queue put+get single-reader (64B, batch=256):    2499392 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1953006 msgs/s (single-reader speedup: 1.28x)
+--- trial 6: base ---
+Queue put+get single-reader (64B, batch=256):    2823446 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1846945 msgs/s (single-reader speedup: 1.53x)
+--- trial 6: change ---
+Queue put+get single-reader (64B, batch=256):    2604205 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934011 msgs/s (single-reader speedup: 1.35x)
+--- trial 7: change ---
+Queue put+get single-reader (64B, batch=256):    3009268 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1915526 msgs/s (single-reader speedup: 1.57x)
+--- trial 7: base ---
+Queue put+get single-reader (64B, batch=256):    2853109 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1946988 msgs/s (single-reader speedup: 1.47x)
+--- trial 8: base ---
+Queue put+get single-reader (64B, batch=256):     509647 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1943805 msgs/s (single-reader speedup: 0.26x)
+single-reader fast path (509647) should beat competing multi-reader (1943805)
+--- trial 8: change ---
+Queue put+get single-reader (64B, batch=256):    2730055 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1933740 msgs/s (single-reader speedup: 1.41x)
+--- trial 9: change ---
+Queue put+get single-reader (64B, batch=256):    2862728 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1866027 msgs/s (single-reader speedup: 1.53x)
+--- trial 9: base ---
+Queue put+get single-reader (64B, batch=256):    2977789 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1885594 msgs/s (single-reader speedup: 1.58x)
+--- trial 10: base ---
+Queue put+get single-reader (64B, batch=256):    3033447 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1970541 msgs/s (single-reader speedup: 1.54x)
+--- trial 10: change ---
+Queue put+get single-reader (64B, batch=256):    2945358 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1843411 msgs/s (single-reader speedup: 1.60x)
+--- trial 11: change ---
+Queue put+get single-reader (64B, batch=256):    2961841 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1910715 msgs/s (single-reader speedup: 1.55x)
+--- trial 11: base ---
+Queue put+get single-reader (64B, batch=256):    2837294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1964542 msgs/s (single-reader speedup: 1.44x)
+--- trial 12: base ---
+Queue put+get single-reader (64B, batch=256):    2879538 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1975131 msgs/s (single-reader speedup: 1.46x)
+--- trial 12: change ---
+Queue put+get single-reader (64B, batch=256):    2706811 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1851227 msgs/s (single-reader speedup: 1.46x)
+--- trial 13: change ---
+Queue put+get single-reader (64B, batch=256):    2507076 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1937259 msgs/s (single-reader speedup: 1.29x)
+--- trial 13: base ---
+Queue put+get single-reader (64B, batch=256):    2928338 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1900305 msgs/s (single-reader speedup: 1.54x)
+--- trial 14: base ---
+Queue put+get single-reader (64B, batch=256):    2971030 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):     469955 msgs/s (single-reader speedup: 6.32x)
+--- trial 14: change ---
+Queue put+get single-reader (64B, batch=256):    2440525 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1916073 msgs/s (single-reader speedup: 1.27x)
+--- trial 15: change ---
+Queue put+get single-reader (64B, batch=256):    2722726 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1889637 msgs/s (single-reader speedup: 1.44x)
+--- trial 15: base ---
+Queue put+get single-reader (64B, batch=256):    2632075 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1916288 msgs/s (single-reader speedup: 1.37x)
+--- trial 16: base ---
+Queue put+get single-reader (64B, batch=256):    2956106 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955717 msgs/s (single-reader speedup: 1.51x)
+--- trial 16: change ---
+Queue put+get single-reader (64B, batch=256):    3010504 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927834 msgs/s (single-reader speedup: 1.56x)
+--- trial 17: change ---
+Queue put+get single-reader (64B, batch=256):    2662598 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1890169 msgs/s (single-reader speedup: 1.41x)
+--- trial 17: base ---
+Queue put+get single-reader (64B, batch=256):    3002710 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1937926 msgs/s (single-reader speedup: 1.55x)
+--- trial 18: base ---
+Queue put+get single-reader (64B, batch=256):    2639247 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1956484 msgs/s (single-reader speedup: 1.35x)
+--- trial 18: change ---
+Queue put+get single-reader (64B, batch=256):    2634637 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876112 msgs/s (single-reader speedup: 1.40x)
+--- trial 19: change ---
+Queue put+get single-reader (64B, batch=256):    2816253 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1930121 msgs/s (single-reader speedup: 1.46x)
+--- trial 19: base ---
+Queue put+get single-reader (64B, batch=256):    2741655 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1955442 msgs/s (single-reader speedup: 1.40x)
+--- trial 20: base ---
+Queue put+get single-reader (64B, batch=256):    2486513 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1899897 msgs/s (single-reader speedup: 1.31x)
+--- trial 20: change ---
+Queue put+get single-reader (64B, batch=256):    2885950 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1928490 msgs/s (single-reader speedup: 1.50x)
+--- trial 21: change ---
+Queue put+get single-reader (64B, batch=256):    2443553 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1935628 msgs/s (single-reader speedup: 1.26x)
+--- trial 21: base ---
+Queue put+get single-reader (64B, batch=256):    2568849 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1859025 msgs/s (single-reader speedup: 1.38x)
+--- trial 22: base ---
+Queue put+get single-reader (64B, batch=256):    2800930 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1976917 msgs/s (single-reader speedup: 1.42x)
+--- trial 22: change ---
+Queue put+get single-reader (64B, batch=256):    2928034 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1826762 msgs/s (single-reader speedup: 1.60x)
+--- trial 23: change ---
+Queue put+get single-reader (64B, batch=256):    2775484 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1834291 msgs/s (single-reader speedup: 1.51x)
+--- trial 23: base ---
+Queue put+get single-reader (64B, batch=256):    2570501 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942876 msgs/s (single-reader speedup: 1.32x)
+--- trial 24: base ---
+Queue put+get single-reader (64B, batch=256):    2415898 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942933 msgs/s (single-reader speedup: 1.24x)
+--- trial 24: change ---
+Queue put+get single-reader (64B, batch=256):    2731735 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1888955 msgs/s (single-reader speedup: 1.45x)
+--- trial 25: change ---
+Queue put+get single-reader (64B, batch=256):    2686522 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1900799 msgs/s (single-reader speedup: 1.41x)
+--- trial 25: base ---
+Queue put+get single-reader (64B, batch=256):    2843880 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1942454 msgs/s (single-reader speedup: 1.46x)
+--- trial 26: base ---
+Queue put+get single-reader (64B, batch=256):    2981030 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1963909 msgs/s (single-reader speedup: 1.52x)
+--- trial 26: change ---
+Queue put+get single-reader (64B, batch=256):    2772998 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1876125 msgs/s (single-reader speedup: 1.48x)
+--- trial 27: change ---
+Queue put+get single-reader (64B, batch=256):    3019678 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1934012 msgs/s (single-reader speedup: 1.56x)
+--- trial 27: base ---
+Queue put+get single-reader (64B, batch=256):    2959606 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927063 msgs/s (single-reader speedup: 1.54x)
+--- trial 28: base ---
+Queue put+get single-reader (64B, batch=256):    2719581 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1960397 msgs/s (single-reader speedup: 1.39x)
+--- trial 28: change ---
+Queue put+get single-reader (64B, batch=256):    2499323 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1911515 msgs/s (single-reader speedup: 1.31x)
+--- trial 29: change ---
+Queue put+get single-reader (64B, batch=256):    2898294 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1931723 msgs/s (single-reader speedup: 1.50x)
+--- trial 29: base ---
+Queue put+get single-reader (64B, batch=256):    2580794 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1905404 msgs/s (single-reader speedup: 1.35x)
+--- trial 30: base ---
+Queue put+get single-reader (64B, batch=256):    2902337 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1961505 msgs/s (single-reader speedup: 1.48x)
+--- trial 30: change ---
+Queue put+get single-reader (64B, batch=256):    2693706 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1896919 msgs/s (single-reader speedup: 1.42x)
+load average: 6.50, 5.81, 6.72
+```
+
+### Raw output, `bench_queue_max_wait` at `3379f96c` (9 runs)
+
+```text
+--- max-wait run 1 ---
+(a) no waits          SR put+get (64B, B=256):    2354511 msgs/s | MR put+get+ack:    1942667 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2878579 msgs/s (1.223x) | MR put+get+ack:    1898713 msgs/s (0.977x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2711235 msgs/s | drain(put_total)=   2636377 msgs/s | drain(live)=    659094 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 2 ---
+(a) no waits          SR put+get (64B, B=256):    3018616 msgs/s | MR put+get+ack:    1943405 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2883778 msgs/s (0.955x) | MR put+get+ack:    1700576 msgs/s (0.875x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2705392 msgs/s | drain(put_total)=   2697837 msgs/s | drain(live)=    674459 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 3 ---
+(a) no waits          SR put+get (64B, B=256):    3041704 msgs/s | MR put+get+ack:    1924944 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2851052 msgs/s (0.937x) | MR put+get+ack:    1867351 msgs/s (0.970x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1037849 msgs/s | drain(put_total)=   2539947 msgs/s | drain(live)=    634987 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 4 ---
+(a) no waits          SR put+get (64B, B=256):    3086542 msgs/s | MR put+get+ack:    1944473 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2525977 msgs/s (0.818x) | MR put+get+ack:    1892605 msgs/s (0.973x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2689174 msgs/s | drain(put_total)=   4199052 msgs/s | drain(live)=   1049763 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 5 ---
+(a) no waits          SR put+get (64B, B=256):    3036023 msgs/s | MR put+get+ack:    1920337 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2860109 msgs/s (0.942x) | MR put+get+ack:    1871107 msgs/s (0.974x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2639947 msgs/s | drain(put_total)=   2494507 msgs/s | drain(live)=    623627 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 6 ---
+(a) no waits          SR put+get (64B, B=256):    2837626 msgs/s | MR put+get+ack:    1897707 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2892427 msgs/s (1.019x) | MR put+get+ack:    1884463 msgs/s (0.993x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2680466 msgs/s | drain(put_total)=   2818812 msgs/s | drain(live)=    704703 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 7 ---
+(a) no waits          SR put+get (64B, B=256):    2586893 msgs/s | MR put+get+ack:    1872467 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2880750 msgs/s (1.114x) | MR put+get+ack:    1515981 msgs/s (0.810x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2741306 msgs/s | drain(put_total)=   2801146 msgs/s | drain(live)=    700287 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 8 ---
+(a) no waits          SR put+get (64B, B=256):    3060802 msgs/s | MR put+get+ack:    1931667 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2879030 msgs/s (0.941x) | MR put+get+ack:    1787805 msgs/s (0.926x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2679404 msgs/s | drain(put_total)=   4206479 msgs/s | drain(live)=   1051620 msgs/s (live=25600, expired=76800)
+ok
+--- max-wait run 9 ---
+(a) no waits          SR put+get (64B, B=256):    3112466 msgs/s | MR put+get+ack:    1892609 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2911961 msgs/s (0.936x) | MR put+get+ack:    1906993 msgs/s (1.008x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2725259 msgs/s | drain(put_total)=   2729201 msgs/s | drain(live)=    682300 msgs/s (live=25600, expired=76800)
+ok
+load average: 6.12, 5.75, 6.70
+```

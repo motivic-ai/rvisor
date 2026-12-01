@@ -283,7 +283,7 @@ fn build_minimal_arm64_elf(entry_vaddr: u64) -> Vec<u8> {
 }
 
 // ============================================================================
-// RVDT v1 frame helpers for driving `/run/rvisor/data` directly through SandboxFs
+// RVDT v2 frame helpers for driving `/run/rvisor/data` directly through SandboxFs
 // ============================================================================
 
 struct TestSandboxHarness {
@@ -409,7 +409,7 @@ impl TestSandboxHarness {
 fn encode_rvdt_request(opcode: u16, stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HDR_LEN + payload.len());
     out.extend_from_slice(b"RVDT");
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&opcode.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -607,8 +607,8 @@ fn worker_relay_serves_ring_and_queue_with_namespace_pinning() {
 
     // Hello + Ping
     let mut hello = Vec::new();
-    hello.extend_from_slice(&1u16.to_le_bytes());
-    hello.extend_from_slice(&1u16.to_le_bytes());
+    hello.extend_from_slice(&2u16.to_le_bytes());
+    hello.extend_from_slice(&2u16.to_le_bytes());
     put_bytes(&mut hello, b"p22-test");
     let (st, _) = sb.rpc(fd, OP_HELLO, 1, &hello);
     assert_eq!(st, STATUS_OK);
@@ -674,6 +674,7 @@ fn worker_relay_serves_ring_and_queue_with_namespace_pinning() {
 
     let mut put = Vec::new();
     put.extend_from_slice(&queue_id.to_le_bytes());
+    put.extend_from_slice(&0u64.to_le_bytes()); // max_wait_ms
     put.extend_from_slice(&1u32.to_le_bytes());
     put_bytes(&mut put, b"job-payload-1");
     let (st, _) = sb.rpc(fd, OP_QUEUE_PUT, 8, &put);
