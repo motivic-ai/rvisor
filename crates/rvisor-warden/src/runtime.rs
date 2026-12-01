@@ -655,7 +655,7 @@ impl RunningSandbox {
         fs_config.arm64_hwcap2 = hwcap2;
         let image = boot.rootfs.take();
         if let Some(image) = &image {
-            fs_config.root = RootSource::Image(Arc::clone(image) as _);
+            fs_config.root = RootSource::Rvim(Arc::clone(image));
         }
 
         let quiescence = QuiescenceDomain::new();
@@ -936,7 +936,33 @@ impl RunningSandbox {
         let guest_cpu = active_arch_guest_cpu(sandbox_guest_cpu).unwrap_or_else(boot_guest_cpu);
         let (hwcap, hwcap2) = guest_hwcap_pair(&guest_cpu);
         let nic = fs_override.nic;
+        let mut image_roots = restored
+            .manifest
+            .fs_roots
+            .iter()
+            .filter(|r| r.fs_kind == crate::fs_mount::RVIM_FS_KIND);
+        let root = if let Some(image) = image_roots.next() {
+            if image.mount_path != "/"
+                || image_roots.next().is_some()
+                || !restored
+                    .manifest
+                    .fs_roots
+                    .iter()
+                    .any(|r| r.fs_kind == RVFS_FS_KIND)
+            {
+                return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                    "invalid image root or missing VFS state".into(),
+                )));
+            }
+            RootSource::Rvim(Arc::new(crate::rootfs::RvimExtentImageSource::load(
+                Arc::clone(store),
+                &image.root_blob,
+            )?))
+        } else {
+            RootSource::Empty
+        };
         let fs_cfg = SandboxFsConfig {
+            root,
             guest: GuestFsConfig::new(restored.effective_job_id, "", "", JobTier::OnDemand)
                 .with_sandbox_epoch(restored.sandbox_epoch),
             arm64_hwcap: hwcap,

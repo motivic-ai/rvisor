@@ -610,6 +610,11 @@ impl FrozenSnapshot {
         });
     }
 
+    /// Include an existing content-addressed filesystem index in the manifest's GC roots.
+    pub fn push_fs_root(&mut self, root: FsRootRef) {
+        self.options.fs_roots.push(root);
+    }
+
     /// Attach a serialized filesystem/metadata payload (e.g. `RVFS0001` `VfsSnapshot` bytes)
     /// to be committed as a data blob referenced from `manifest.fs_roots`.
     pub fn push_fs_root_blob(

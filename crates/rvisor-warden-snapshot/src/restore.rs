@@ -988,7 +988,9 @@ impl SnapshotEngine {
                                     vma.len,
                                 ))
                             })?;
-                            if end > fc_size {
+                            // Linux maps the final partial file page through its page
+                            // boundary. Keep the actual byte size on the FileContent.
+                            if end.div_ceil(PAGE_SIZE_U64) > fc_size.div_ceil(PAGE_SIZE_U64) {
                                 return Err(SnapshotError::InvalidManifest(format!(
                                     "shared_anon VMA [{:#x}..{:#x}) range [{:#x}..{:#x}) exceeds FileContent size {fc_size:#x} for object_id {fid:#x}",
                                     vma.start,

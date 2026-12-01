@@ -364,6 +364,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
                     )?
                 {
+                    if let Some(root_blob) = self.fs_guard.export_image(&thread, store.as_ref())? {
+                        frozen.push_fs_root(rvisor_warden_snapshot::FsRootRef {
+                            mount_path: "/".into(),
+                            fs_kind: crate::fs_mount::RVIM_FS_KIND.into(),
+                            root_blob,
+                            lease_epoch: 0,
+                        });
+                    }
                     frozen.push_fs_root_blob(
                         RVFS_MOUNT_PATH,
                         RVFS_FS_KIND,
