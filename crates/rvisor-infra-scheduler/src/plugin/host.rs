@@ -1129,11 +1129,11 @@ fn execute_slot_batch(
     }
 
     // Short-circuit unsupported `JobKind`s BEFORE invoking Wasmtime so direct `place_batch`
-    // calls with `JobKind::ImageBuild` refuse cleanly with `worker_id: None`, zero
+    // calls with `JobKind::Workflow` refuse cleanly with `worker_id: None`, zero
     // spurious `fallback_count`, and zero Wasmtime instance reset/teardown.
     let has_unsupported_kind = requests.iter().any(|r| match r.request.kind {
-        JobKind::Sandbox | JobKind::Function => false,
-        JobKind::ImageBuild | JobKind::Workflow => true,
+        JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => false,
+        JobKind::Workflow => true,
     });
     if has_unsupported_kind {
         let mut schedulable_indices = Vec::with_capacity(b);
@@ -1147,7 +1147,7 @@ fn execute_slot_batch(
 
         for (idx, req) in requests.iter().enumerate() {
             match req.request.kind {
-                JobKind::Sandbox | JobKind::Function => {
+                JobKind::Sandbox | JobKind::Function | JobKind::ImageBuild => {
                     schedulable_indices.push(idx);
                     schedulable_reqs.push(req.clone());
                     decisions.push(PlacementDecision {
@@ -1158,7 +1158,7 @@ fn execute_slot_batch(
                         fallback_reason: FallbackReason::None,
                     });
                 }
-                JobKind::ImageBuild | JobKind::Workflow => {
+                JobKind::Workflow => {
                     decisions.push(PlacementDecision {
                         job_id: req.job_id,
                         worker_id: None,
@@ -2906,7 +2906,7 @@ mod tests {
     }
 
     #[test]
-    fn place_batch_short_circuits_image_build_without_wasm_fallback() {
+    fn place_batch_short_circuits_workflow_and_places_image_build_without_wasm_fallback() {
         let now = Instant::now();
         let meta = WorkerHostMeta::compliant(HostArch::X86_64, now + Duration::from_secs(60));
         let mut table = WorkerTable::with_capacity(2);
@@ -2937,30 +2937,40 @@ mod tests {
 
         let mut build_req = make_req(10, JobTier::OnDemand, 500, 256, 1);
         build_req.request.kind = JobKind::ImageBuild;
+        let mut wf_req = make_req(12, JobTier::OnDemand, 500, 256, 1);
+        wf_req.request.kind = JobKind::Workflow;
         let sandbox_req = make_req(11, JobTier::OnDemand, 500, 256, 1);
 
-        // 1. Pure ImageBuild batch -> zero Wasm invocation, zero fallback_count.
-        let res_only_build = host.place_batch(&table, &reservations, &[build_req.clone()], 0, now);
-        assert_eq!(res_only_build.decisions.len(), 1);
-        assert_eq!(res_only_build.decisions[0].worker_id, None);
+        // 1. Pure Workflow batch -> zero Wasm invocation, zero fallback_count.
+        let res_only_wf = host.place_batch(&table, &reservations, &[wf_req.clone()], 0, now);
+        assert_eq!(res_only_wf.decisions.len(), 1);
+        assert_eq!(res_only_wf.decisions[0].worker_id, None);
         assert_eq!(
-            res_only_build.decisions[0].fallback_reason,
+            res_only_wf.decisions[0].fallback_reason,
             FallbackReason::None
         );
-        assert_eq!(res_only_build.trace.placed_count, 0);
-        assert_eq!(res_only_build.trace.fallback_count, 0);
-        assert_eq!(res_only_build.trace.fuel_consumed, 0);
+        assert_eq!(res_only_wf.trace.placed_count, 0);
+        assert_eq!(res_only_wf.trace.fallback_count, 0);
+        assert_eq!(res_only_wf.trace.fuel_consumed, 0);
         assert_eq!(
-            res_only_build.trace.batch_fallback_reason,
+            res_only_wf.trace.batch_fallback_reason,
             FallbackReason::None
         );
 
-        // 2. Mixed [ImageBuild, Sandbox] batch -> Sandbox places cleanly, ImageBuild refused, fallback_count == 0.
-        let res_mixed = host.place_batch(&table, &reservations, &[build_req, sandbox_req], 0, now);
-        assert_eq!(res_mixed.decisions.len(), 2);
+        // 2. Mixed [Workflow, ImageBuild, Sandbox] batch -> ImageBuild and Sandbox place cleanly,
+        //    Workflow refused with fallback_count == 0.
+        let res_mixed = host.place_batch(
+            &table,
+            &reservations,
+            &[wf_req, build_req, sandbox_req],
+            0,
+            now,
+        );
+        assert_eq!(res_mixed.decisions.len(), 3);
         assert_eq!(res_mixed.decisions[0].worker_id, None);
         assert_eq!(res_mixed.decisions[1].worker_id, Some(1));
-        assert_eq!(res_mixed.trace.placed_count, 1);
+        assert_eq!(res_mixed.decisions[2].worker_id, Some(1));
+        assert_eq!(res_mixed.trace.placed_count, 2);
         assert_eq!(res_mixed.trace.fallback_count, 0);
         assert_eq!(res_mixed.trace.batch_fallback_reason, FallbackReason::None);
     }
