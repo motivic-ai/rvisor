@@ -924,3 +924,52 @@ StrideGap | max_gap  | RangeGETs |    Fetched |  S3 GETs |    LocalDirStore |   
 128 KiB   | 256 KiB  |        33 |  28.88 MiB |       33 |          4.41 ms |        247.63 ms |                —
 EXIT=0
 ```
+## Full durable checkpoint on a live Python sandbox
+
+Measured the source job cgroup on Linux 7.0.0-1014-aws, Ubuntu 24.04.5 LTS x86-64, 64 vCPUs on one Intel Xeon Platinum 8488C, ext4 local blob storage. Both wardens used Rust 1.100.0 in the release profile. A dedicated local control plane, worker and Python SDK client ran on the same host. The guest image was `python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159`, seeded in this stack as `ubuntu`. The guest allocated the specified bytes of random data and waited on stdin. Each row used a freshly created sandbox; median of three runs per cell. Each round alternated the two binaries, running 0, 32 and 96 MiB in each. All 18 source-termination and restore SHA-256 challenges passed.
+
+From the worker host with the SDK environment for an existing local stack loaded, run the same driver against each release warden:
+
+```sh
+PYTHONPATH=python/src python3 python/benchmarks/checkpoint_residency.py \
+    --image ubuntu --cgroup-root "$WORKER_CGROUP_ROOT" --repeat 3 --payload-mib 0 32 96
+```
+
+The benchmark reads the source cgroup's kernel `memory.peak` at checkpoint return. In all 18 trials it exceeded the value observed before the call. RSS high-water is `VmHWM` of the main warden. CPU is the source job cgroup's CPU time during the API call. Wall time includes the local SDK, control plane and worker. Post-checkpoint cgroup memory was sampled 250 ms after return. The guest controls allocation size with `os.urandom`; Python and kernel pages are additional.
+
+| Guest payload MiB | Warden | Ready MiB | Peak MiB | After 250 ms MiB | RSS HWM MiB | Checkpoint ms | Source CPU ms |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 0 | `730803d6` | 23.7 | 37.7 | 30.0 | 39.5 | 38.3 | 20.7 |
+| 0 | `32a942a8` | 23.8 | 31.0 | 30.0 | 31.1 | 31.5 | 15.8 |
+| 32 | `730803d6` | 55.8 | 168.5 | 97.3 | 138.5 | 100.3 | 84.3 |
+| 32 | `32a942a8` | 56.0 | 106.3 | 96.7 | 72.6 | 66.3 | 49.6 |
+| 96 | `730803d6` | 120.3 | 432.5 | 291.0 | 336.2 | 264.1 | 209.5 |
+| 96 | `32a942a8` | 120.5 | 240.9 | 230.0 | 141.6 | 169.5 | 103.8 |
+
+At 96 MiB the bounded packer saves 191.6 MiB of source cgroup peak (44%) and 194.6 MiB of main-warden RSS high-water (58%). Median checkpoint latency falls from 264.1 to 169.5 ms, and source CPU falls from 209.5 to 103.8 ms. The previous commit first allocated a separate Vec for each live page and then copied the bytes into a list of all contiguous runs. The bounded packer indexes the frozen pages and flushes a single contiguous chunk at the configured cap, 8 MiB by default. Per-page sorting and lineage metadata still grow with the populated page count.
+
+On all three optimized 96 MiB trials, 250 ms after the checkpoint returned, memory.stat accounted for 111.5 MiB of shared memory and 101.1 MiB of filesystem cache (`file - shmem`). The median anonymous usage was 10.0 MiB. The cgroup also charges kernel memory. Kernel accounting updates are asynchronous, so a sampled breakdown can lag memory.current. This experiment covers one quiescent source, durable full capture and a local filesystem. It does not measure dirtying during capture, delta mode, object storage, gVisor, Modal or arm64.
+
+Raw release runs, rounded to 0.1. MiB uses 2²⁰ bytes.
+
+```text
+revision repeat guest_MiB ready_MiB peak_MiB after_MiB warden_HWM_MiB wall_ms cpu_ms
+730803d6 1 0 23.7 37.7 30.0 39.4 39.7 20.4
+730803d6 1 32 55.8 168.5 97.3 138.5 91.6 83.3
+730803d6 1 96 120.5 432.7 335.0 335.0 267.0 209.2
+730803d6 2 0 23.3 37.2 29.8 39.5 38.3 20.8
+730803d6 2 32 55.8 168.2 97.0 138.4 100.3 84.6
+730803d6 2 96 120.3 432.5 291.0 336.3 264.1 209.5
+730803d6 3 0 23.8 38.0 30.1 39.6 35.4 20.7
+730803d6 3 32 55.8 168.5 97.3 138.7 102.8 84.3
+730803d6 3 96 120.0 432.2 290.9 336.2 261.2 210.4
+32a942a8 1 0 23.8 31.4 30.3 31.2 34.5 15.8
+32a942a8 1 32 55.4 106.0 96.4 72.6 81.6 49.6
+32a942a8 1 96 120.5 241.7 230.7 141.9 169.5 103.3
+32a942a8 2 0 23.8 31.0 29.8 31.1 31.5 15.6
+32a942a8 2 32 56.3 106.8 97.3 72.5 66.3 48.3
+32a942a8 2 96 120.5 240.9 230.0 141.6 149.5 103.8
+32a942a8 3 0 23.1 30.8 30.0 31.0 28.1 18.0
+32a942a8 3 32 56.0 106.3 96.7 72.8 66.1 51.2
+32a942a8 3 96 119.7 240.9 230.0 141.6 189.1 111.1
+```
