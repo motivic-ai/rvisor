@@ -1712,4 +1712,97 @@ mod tests {
 
         handle.shutdown();
     }
+
+    #[test]
+    fn load_all_handles_over_twenty_max_size_entries_through_real_data_server() {
+        let dir = TempDirGuard::new("max-batch");
+        let (handle, addr) = start_test_data_server(
+            &dir.0,
+            rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
+        );
+        let backing = DataFunctionBacking::new(vec![addr]);
+
+        let max_image = "i".repeat(MAX_ENCODED_STRING_LEN);
+        let max_digest = "d".repeat(MAX_ENCODED_STRING_LEN);
+        let max_replicas: Vec<TrackedReplica> = (0..MAX_ENCODED_REPLICAS_PER_REVISION as u64)
+            .map(|seq| TrackedReplica {
+                job_id: JobId {
+                    shard: 0,
+                    sequence: seq + 1,
+                },
+                stopping: seq % 2 == 1,
+                terminate_delivered: seq % 2 == 1,
+            })
+            .collect();
+        let max_pending: Vec<u64> = (0..MAX_ENCODED_REPLICAS_PER_REVISION as u64).collect();
+
+        let build_max_entry = |idx: u64| -> FunctionPoolEntry {
+            let name = format!("max-pool-{idx:02}");
+            let mut rec = FunctionPoolRecord::new(1, &name, 1000 + MAX_FUNCTION_REVISIONS as u64);
+            rec.revision = MAX_FUNCTION_REVISIONS as u64;
+            rec.image = Some(max_image.clone());
+            rec.spec_digest = Some(max_digest.clone());
+            rec.max_replicas = MAX_ENCODED_REPLICAS_PER_REVISION as u32;
+            let mut revisions = BTreeMap::new();
+            for r in 1..=(MAX_FUNCTION_REVISIONS as u64) {
+                revisions.insert(
+                    r,
+                    StoredRevision {
+                        meta: FunctionRevision {
+                            revision: r,
+                            image: Some(max_image.clone()),
+                            spec_digest: Some(max_digest.clone()),
+                            queue_object_id: 1000 + r,
+                            created_at_unix_ms: 1_700_000_000_000 + r,
+                        },
+                        desired_replicas: MAX_ENCODED_REPLICAS_PER_REVISION as u32,
+                        next_replica_slot: MAX_ENCODED_REPLICAS_PER_REVISION as u64,
+                        replicas: max_replicas.clone(),
+                        pending_slots: max_pending.clone(),
+                    },
+                );
+            }
+            FunctionPoolEntry {
+                generation: idx + 1,
+                slot_seed: [idx as u8; 16],
+                current: rec,
+                highest_revision: MAX_FUNCTION_REVISIONS as u64,
+                revisions,
+            }
+        };
+
+        let entry_count = 21u64;
+        let mut expected_sizes = BTreeMap::new();
+        for idx in 0..entry_count {
+            let entry = build_max_entry(idx);
+            let encoded = encode_entry(&entry).expect("largest valid entry must encode");
+            assert!(encoded.len() > 1_000_000, "encoded len={}", encoded.len());
+            assert!(encoded.len() <= MAX_ENCODED_ENTRY_BYTES);
+            let key = function_store_key(1, &entry.current.name);
+            backing
+                .cas(&key, None, Some(&encoded))
+                .expect("write max entry");
+            expected_sizes.insert(key, encoded.len());
+        }
+
+        let loaded = backing
+            .load_all()
+            .expect("load_all must batch >20 max-size entries under MAX_DATA_FRAME_LEN");
+        assert_eq!(loaded.len(), entry_count as usize);
+        for (key, raw) in loaded {
+            assert_eq!(expected_sizes.get(&key).copied(), Some(raw.len()));
+            let decoded = decode_entry(&raw).expect("decode max entry");
+            assert_eq!(decoded.revisions.len(), MAX_FUNCTION_REVISIONS);
+            assert_eq!(
+                decoded.revisions[&1].replicas.len(),
+                MAX_ENCODED_REPLICAS_PER_REVISION
+            );
+            assert_eq!(
+                decoded.revisions[&1].pending_slots.len(),
+                MAX_ENCODED_REPLICAS_PER_REVISION
+            );
+        }
+
+        handle.shutdown();
+    }
 }

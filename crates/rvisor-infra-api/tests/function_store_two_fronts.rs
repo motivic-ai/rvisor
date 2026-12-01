@@ -581,6 +581,24 @@ fn scale_call(addr: SocketAddr, name: &str, revision: u64, desired: u32) -> Http
     api_call(addr, "POST", "/v1/internal/functions/scale", Some(&body))
 }
 
+fn try_scale_call(
+    addr: SocketAddr,
+    name: &str,
+    revision: u64,
+    desired: u32,
+) -> std::io::Result<HttpResp> {
+    let body = format!(
+        r#"{{"tenant_id":0,"name":"{name}","revision":{revision},"desired_replicas":{desired},"sample":{{"queued":1,"in_flight":0,"oldest_queued_age_ms":10,"sampled_at_unix_ms":1700000000100}}}}"#
+    );
+    http_request(
+        addr,
+        "POST",
+        "/v1/internal/functions/scale",
+        Some(ADMIN_KEY),
+        Some(&body),
+    )
+}
+
 struct AutoMockWorker {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -990,6 +1008,101 @@ fn two_api_fronts_share_durable_function_store_across_restarts_races_and_failove
     let decoded = decode_revisions_from_raw(&raw);
     let tracked_up: BTreeSet<JobId> = decoded[&2].replicas.iter().copied().collect();
     assert_eq!(tracked_up, after_up, "no untracked job after scale up");
+
+    // Extend Step 2: kill A mid-flight while scaling up for 5 rounds with short random delays,
+    // asserting on B after each round that live replica jobs equal tracked replicas within a deadline.
+    let mut prng_state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15u64, |d| d.as_nanos() as u64)
+        | 1;
+    for kill_round in 0..5u32 {
+        front_a.restart();
+        wait_until(
+            Duration::from_secs(5),
+            "live jobs placed before in-flight kill round",
+            || {
+                live_function_jobs_on_log(&log)
+                    .iter()
+                    .all(|&id| log.query_job(id).state == JobState::Running)
+            },
+        );
+        let r = scale_call(front_b.addr(), "echo-fn", 2, 1);
+        assert_eq!(
+            r.status, 200,
+            "kill round {kill_round}: scale down to 1 on B failed: {}",
+            r.body
+        );
+        wait_until(
+            Duration::from_secs(5),
+            "single baseline replica placed",
+            || {
+                let live = live_function_jobs_on_log(&log);
+                live.len() == 1
+                    && live
+                        .iter()
+                        .all(|&id| log.query_job(id).state == JobState::Running)
+            },
+        );
+
+        let target_up = 5 + (kill_round % 3); // 5, 6, 7, 5, 6 (within max_replicas=8)
+        let addr_a = front_a.addr();
+        let scale_thread = thread::spawn(move || {
+            let _ = try_scale_call(addr_a, "echo-fn", 2, target_up);
+        });
+
+        // Short pseudo-random delay (1..=15 ms) so SIGKILL lands across steps (a)/(b)/(c).
+        prng_state ^= prng_state << 13;
+        prng_state ^= prng_state >> 7;
+        prng_state ^= prng_state << 17;
+        let delay_ms = 1 + (prng_state % 15);
+        thread::sleep(Duration::from_millis(delay_ms));
+
+        front_a.kill_sigkill();
+        let _ = scale_thread.join();
+
+        wait_until(
+            Duration::from_secs(8),
+            &format!("kill round {kill_round}: B converges live jobs == tracked replicas"),
+            || {
+                let st_resp = api_call(front_b.addr(), "GET", "/v1/functions/echo-fn/status", None);
+                if st_resp.status != 200 {
+                    return false;
+                }
+                let Some(raw) = data.read_raw_entry("0/echo-fn", Duration::from_secs(2)) else {
+                    return false;
+                };
+                let dec = decode_revisions_from_raw(&raw);
+                let Some(rev2) = dec.get(&2) else {
+                    return false;
+                };
+                if !rev2.pending_slots.is_empty() {
+                    return false;
+                }
+                let tracked: BTreeSet<JobId> = rev2.replicas.iter().copied().collect();
+                let live = live_function_jobs_on_log(&log);
+                if tracked != live {
+                    return false;
+                }
+                matches!(
+                    extract_rev_status(&st_resp.body, 2),
+                    Some((_, starting, ready, 0)) if (starting + ready) as usize == tracked.len()
+                )
+            },
+        );
+    }
+
+    // Leave rev 2 at 4 placed replicas on B before Step 3 restarts A.
+    wait_until(
+        Duration::from_secs(5),
+        "live jobs placed before restoring 4 replicas",
+        || {
+            live_function_jobs_on_log(&log)
+                .iter()
+                .all(|&id| log.query_job(id).state == JobState::Running)
+        },
+    );
+    let r = scale_call(front_b.addr(), "echo-fn", 2, 4);
+    assert_eq!(r.status, 200, "restore 4 replicas on B failed: {}", r.body);
 
     // -------------------------------------------------------------------------
     // Step 3: Restart A; it serves the definition and replicas as B left them.

@@ -3705,4 +3705,978 @@ mod tests {
         assert_ne!(id0, store_a.replica_request_id(2, 7, "infer", 1, 0));
         assert_ne!(id0, store_b.replica_request_id(1, 7, "infer", 1, 0));
     }
+
+    const TEST_SPEC_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn test_http_req(method: &str, path: &str, query: Option<&str>, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: query.map(ToOwned::to_owned),
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: body.as_bytes().to_vec(),
+            keep_alive: false,
+        }
+    }
+
+    struct InProcessWorker {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        term_handle: Option<JoinHandle<()>>,
+        placer_handle: Option<JoinHandle<()>>,
+        terminates_received: Arc<Mutex<Vec<JobId>>>,
+    }
+
+    impl InProcessWorker {
+        fn start(log: rvisor_infra_log::SharedShardLog, auto_place: bool) -> Self {
+            use rvisor_infra_log::ReadyReport;
+            use rvisor_infra_log::rpc::WorkerSummary;
+            use rvisor_protocol::{
+                Attempt, ExitReason, ExitRecord, FrameHeader, HostArch, LeaseTerm, PlacementEpoch,
+                PlacementRecord, TerminateResponse, WorkerId, WorkerMessage,
+            };
+            use std::io::{Read as _, Write as _};
+            use std::net::TcpListener;
+            use std::sync::atomic::AtomicBool;
+
+            const WORKER_ID: WorkerId = 77;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test worker");
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            log.register_worker(WorkerSummary {
+                worker_id: WORKER_ID,
+                identity: "in-proc-test-worker".into(),
+                listen_addr: addr.to_string(),
+                arch: HostArch::X86_64,
+                lease_term: LeaseTerm(1),
+                total_cpu_millis: 64_000,
+                free_cpu_millis: 64_000,
+                total_memory_mib: 65_536,
+                free_memory_mib: 65_536,
+                reclaimable: false,
+                draining: false,
+                active_jobs: 0,
+            });
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let terminates_received = Arc::new(Mutex::new(Vec::new()));
+
+            let stop_term = Arc::clone(&stop);
+            let log_term = log.clone();
+            let rec_term = Arc::clone(&terminates_received);
+            let term_handle = thread::spawn(move || {
+                while !stop_term.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut hdr_buf = [0u8; FrameHeader::WIRE_LEN];
+                            if stream.read_exact(&mut hdr_buf).is_err() {
+                                continue;
+                            }
+                            let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+                                continue;
+                            };
+                            let mut full = Vec::with_capacity(
+                                FrameHeader::WIRE_LEN + hdr.payload_len as usize,
+                            );
+                            full.extend_from_slice(&hdr_buf);
+                            let mut payload = vec![0u8; hdr.payload_len as usize];
+                            if stream.read_exact(&mut payload).is_err() {
+                                continue;
+                            }
+                            full.extend_from_slice(&payload);
+                            let Ok((_, WorkerMessage::TerminateRequest(req))) =
+                                WorkerMessage::decode_frame(&full)
+                            else {
+                                continue;
+                            };
+                            rec_term.lock().unwrap().push(req.job_id);
+                            let _ = log_term.append_exit(
+                                rvisor_protocol::LeaderTerm(1),
+                                ExitRecord {
+                                    record_version: RECORD_VERSION,
+                                    job_id: req.job_id,
+                                    reason: ExitReason::Exited,
+                                    worker_id: WORKER_ID,
+                                    epoch: PlacementEpoch(1),
+                                    attempt: Attempt(1),
+                                    exit_code: 0,
+                                    exited_at_unix_ms: now_unix_ms(),
+                                },
+                            );
+                            let reply = WorkerMessage::TerminateResponse(TerminateResponse {
+                                job_id: req.job_id,
+                                status: TerminateStatus::AlreadyExited,
+                            });
+                            if let Ok(wire) = reply.encode_frame(hdr.correlation_id) {
+                                let _ = stream.write_all(&wire);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let placer_handle = if auto_place {
+                let stop_p = Arc::clone(&stop);
+                let log_p = log;
+                Some(thread::spawn(move || {
+                    while !stop_p.load(Ordering::Acquire) {
+                        for job in log_p.list_jobs() {
+                            if job.state == JobState::Pending
+                                && log_p
+                                    .append_placement(
+                                        rvisor_protocol::LeaderTerm(1),
+                                        PlacementRecord::assigned(
+                                            job.job_id,
+                                            WORKER_ID,
+                                            Attempt(1),
+                                            PlacementEpoch(1),
+                                            0,
+                                            0,
+                                        ),
+                                    )
+                                    .is_ok()
+                            {
+                                log_p.report_ready(ReadyReport {
+                                    job_id: job.job_id,
+                                    attempt: Attempt(1),
+                                    epoch: PlacementEpoch(1),
+                                    ready: true,
+                                    control_endpoint: format!(
+                                        "unix:///tmp/fn-test-{}-{}.sock",
+                                        job.job_id.shard, job.job_id.sequence
+                                    ),
+                                    error_code: 0,
+                                    error_message: String::new(),
+                                });
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }))
+            } else {
+                None
+            };
+
+            Self {
+                stop,
+                term_handle: Some(term_handle),
+                placer_handle,
+                terminates_received,
+            }
+        }
+
+        fn place_now(log: &rvisor_infra_log::SharedShardLog, job_id: JobId) {
+            use rvisor_infra_log::ReadyReport;
+            use rvisor_protocol::{Attempt, PlacementEpoch, PlacementRecord};
+            let _ = log.append_placement(
+                rvisor_protocol::LeaderTerm(1),
+                PlacementRecord::assigned(job_id, 77, Attempt(1), PlacementEpoch(1), 0, 0),
+            );
+            log.report_ready(ReadyReport {
+                job_id,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(1),
+                ready: true,
+                control_endpoint: format!(
+                    "unix:///tmp/fn-test-{}-{}.sock",
+                    job_id.shard, job_id.sequence
+                ),
+                error_code: 0,
+                error_message: String::new(),
+            });
+        }
+    }
+
+    impl Drop for InProcessWorker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.term_handle.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = self.placer_handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn make_test_api_state(
+        log: rvisor_infra_log::SharedShardLog,
+        backing: Arc<dyn FunctionStoreBacking>,
+    ) -> Arc<ApiState> {
+        use crate::backend::LogBackend;
+        use crate::directory::{IngressDirectory, TenantAliasDirectory};
+        use crate::internal_ingress::{SignRateLimiter, VersionWaiterSlots, WakeDemandTracker};
+        use crate::tenancy::TenantRegistry;
+        use crate::{ApiBackend, CertificateKeySource, IngressSignRateLimit};
+        use std::sync::atomic::AtomicBool;
+
+        Arc::new(ApiState {
+            backend: LogBackend::from_config(ApiBackend::EmbeddedLog(log), Duration::from_secs(1))
+                .expect("embedded backend"),
+            admin_key: None,
+            ingress_signer_key: None,
+            tenants: TenantRegistry::new(),
+            aliases: TenantAliasDirectory::new(),
+            ingress: IngressDirectory::default(),
+            certs: CertificateKeySource::new(),
+            service_tokens: crate::service_auth::ServiceTokenStore::new(),
+            router_tokens: crate::router_tokens::RouterTokenStore::new(),
+            functions: Arc::new(FunctionPoolStore::with_backing(backing, None)),
+            workflows: crate::workflows::WorkflowStore::new(),
+            ingress_wakeup_handler: None,
+            wake_demand: WakeDemandTracker::new(),
+            version_waiters: VersionWaiterSlots::new(1),
+            ingress_remote_signer: None,
+            ingress_sign_limiter: SignRateLimiter::new(IngressSignRateLimit::default()),
+            cron_triggers: crate::cron::CronTriggerStore::new(),
+            membership: None,
+            spec_store: None,
+            worker_rpc_timeout: Duration::from_secs(1),
+            terminate_wait_timeout: Duration::from_secs(2),
+            default_wait_timeout_ms: 1000,
+            enable_batch_tier: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            attaches: crate::console::AttachSlots::new(1),
+            peer_key: None,
+            attach_ticket_issuer: None,
+            attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
+            attach_ticket_edge_addr: None,
+        })
+    }
+
+    fn live_fn_jobs(log: &rvisor_infra_log::SharedShardLog) -> Vec<JobId> {
+        log.list_jobs()
+            .into_iter()
+            .filter(|j| {
+                j.state != JobState::Exited
+                    && log
+                        .query_job(j.job_id)
+                        .create_request
+                        .is_some_and(|r| r.kind == JobKind::Function)
+            })
+            .map(|j| j.job_id)
+            .collect()
+    }
+
+    fn seed_pending_slot_entry(
+        backing: &MemoryFunctionBacking,
+        tenant_id: TenantId,
+        name: &str,
+        desired: u32,
+        include_rev2_current: bool,
+    ) -> FunctionPoolEntry {
+        let mut rec = FunctionPoolRecord::new(tenant_id, name, 501);
+        rec.spec_digest = Some(TEST_SPEC_HEX.to_owned());
+        rec.min_replicas = 0;
+        rec.max_replicas = 8;
+        let rev1 = StoredRevision {
+            meta: FunctionRevision {
+                revision: 1,
+                image: None,
+                spec_digest: Some(TEST_SPEC_HEX.to_owned()),
+                queue_object_id: 501,
+                created_at_unix_ms: 1_700_000_000_000,
+            },
+            desired_replicas: desired,
+            next_replica_slot: 1,
+            replicas: Vec::new(),
+            pending_slots: vec![0],
+        };
+        let mut revisions = BTreeMap::from([(1, rev1)]);
+        let highest_revision = if include_rev2_current {
+            rec.revision = 2;
+            rec.queue_object_id = 502;
+            revisions.insert(
+                2,
+                StoredRevision::new(FunctionRevision {
+                    revision: 2,
+                    image: None,
+                    spec_digest: Some(TEST_SPEC_HEX.to_owned()),
+                    queue_object_id: 502,
+                    created_at_unix_ms: 1_700_000_000_001,
+                }),
+            );
+            2
+        } else {
+            1
+        };
+        let entry = FunctionPoolEntry {
+            generation: 1,
+            slot_seed: [0x5a; 16],
+            current: rec,
+            highest_revision,
+            revisions,
+        };
+        let encoded = encode_entry(&entry).unwrap();
+        backing
+            .cas(&function_store_key(tenant_id, name), None, Some(&encoded))
+            .unwrap();
+        entry
+    }
+
+    fn precreate_slot_job(
+        state: &ApiState,
+        entry: &FunctionPoolEntry,
+        revision: u64,
+        slot: u64,
+    ) -> JobId {
+        let digest = resolve_revision_spec_digest(&entry.revisions[&revision].meta).unwrap();
+        match spawn_one_replica_slot(
+            state,
+            &entry.current,
+            entry.slot_seed,
+            entry.generation,
+            revision,
+            slot,
+            digest,
+        )
+        .expect("precreate slot job")
+        {
+            PendingSlotOutcome::Created { job_id, .. } => job_id,
+            PendingSlotOutcome::SkipSlot => panic!("unexpected skip on fresh slot"),
+        }
+    }
+
+    #[test]
+    fn stale_read_never_overwrites_newer_cache_entry_without_lock() {
+        use std::sync::mpsc;
+
+        struct PausingGetBacking {
+            inner: Arc<MemoryFunctionBacking>,
+            pause_next_get: std::sync::atomic::AtomicBool,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl FunctionStoreBacking for PausingGetBacking {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                self.inner.load_all()
+            }
+
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                let res = self.inner.get(key);
+                if self.pause_next_get.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.resume_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                res
+            }
+
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let backing = Arc::new(PausingGetBacking {
+            inner: Arc::new(MemoryFunctionBacking::new()),
+            pause_next_get: std::sync::atomic::AtomicBool::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            resume_rx: Mutex::new(Some(resume_rx)),
+        });
+        let store = Arc::new(FunctionPoolStore::with_backing(backing.clone(), None));
+
+        let mut rec = FunctionPoolRecord::new(1, "race-cache", 10);
+        rec.image = Some("img:v1".to_owned());
+        rec.min_replicas = 1;
+        store.create(rec).unwrap();
+
+        // Pause the reader thread right after reading V1 (min_replicas=1) from the backing,
+        // before load_entry_fresh applies V1 into the cache.
+        backing.pause_next_get.store(true, Ordering::Release);
+        let reader_store = Arc::clone(&store);
+        let reader = thread::spawn(move || {
+            let loaded = reader_store
+                .load_entry_fresh(1, "race-cache")
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.entry.current.min_replicas, 1);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader reached backing.get");
+
+        // Commit V2 (min_replicas=5) without holding lock_function.
+        store
+            .update(
+                1,
+                "race-cache",
+                FunctionPoolUpdate {
+                    min_replicas: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.get(1, "race-cache").unwrap().min_replicas, 5);
+
+        // Resume the stale reader; its epoch check must discard V1 so the cache keeps V2.
+        resume_tx.send(()).unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            store.get(1, "race-cache").unwrap().min_replicas,
+            5,
+            "stale read must never overwrite a newer cached write"
+        );
+    }
+
+    #[test]
+    fn oversized_strings_and_max_replicas_return_400_and_encode_failure_is_500() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let state = make_test_api_state(log, backing);
+        let auth = AuthIdentity::Tenant(1);
+
+        // 1. Oversized `image` on create -> 400.
+        let big_str = "a".repeat(MAX_ENCODED_STRING_LEN + 1);
+        let req = test_http_req(
+            "POST",
+            "/v1/functions",
+            None,
+            &format!(r#"{{"name":"ok-fn","queue_object_id":10,"image":"{big_str}"}}"#),
+        );
+        let resp = dispatch_functions(&req, auth, &state);
+        assert_eq!(resp.status, 400);
+
+        // 2. Oversized `spec_digest` on create -> 400.
+        let req = test_http_req(
+            "POST",
+            "/v1/functions",
+            None,
+            &format!(r#"{{"name":"ok-fn","queue_object_id":10,"spec_digest":"{big_str}"}}"#),
+        );
+        let resp = dispatch_functions(&req, auth, &state);
+        assert_eq!(resp.status, 400);
+
+        // 3. Oversized `max_replicas` on create -> 400.
+        let too_many = MAX_ENCODED_REPLICAS_PER_REVISION + 1;
+        let req = test_http_req(
+            "POST",
+            "/v1/functions",
+            None,
+            &format!(r#"{{"name":"ok-fn","queue_object_id":10,"max_replicas":{too_many}}}"#),
+        );
+        let resp = dispatch_functions(&req, auth, &state);
+        assert_eq!(resp.status, 400);
+
+        // Create a valid pool, then verify PATCH rejects oversized strings and max_replicas with 400.
+        let req = test_http_req(
+            "POST",
+            "/v1/functions",
+            None,
+            r#"{"name":"ok-fn","queue_object_id":10,"image":"img:v1"}"#,
+        );
+        assert_eq!(dispatch_functions(&req, auth, &state).status, 201);
+
+        let patch_img = test_http_req(
+            "PATCH",
+            "/v1/functions/ok-fn",
+            None,
+            &format!(r#"{{"image":"{big_str}"}}"#),
+        );
+        assert_eq!(dispatch_functions(&patch_img, auth, &state).status, 400);
+
+        let patch_digest = test_http_req(
+            "PATCH",
+            "/v1/functions/ok-fn",
+            None,
+            &format!(r#"{{"spec_digest":"{big_str}"}}"#),
+        );
+        assert_eq!(dispatch_functions(&patch_digest, auth, &state).status, 400);
+
+        let patch_max = test_http_req(
+            "PATCH",
+            "/v1/functions/ok-fn",
+            None,
+            &format!(r#"{{"max_replicas":{too_many}}}"#),
+        );
+        assert_eq!(dispatch_functions(&patch_max, auth, &state).status, 400);
+
+        // 4. Residual encode failure (bypassing validate) returns non-retryable 500 internal_error.
+        let mut unencodable = state
+            .functions
+            .load_entry_fresh(1, "ok-fn")
+            .unwrap()
+            .unwrap();
+        unencodable.entry.current.image = Some("z".repeat(MAX_ENCODED_STRING_LEN + 1));
+        let err = state
+            .functions
+            .cas_entry(1, "ok-fn", Some(&unencodable.raw), Some(&unencodable.entry))
+            .expect_err("oversized entry must fail encode");
+        assert!(matches!(err, CasEntryError::Encode(_)));
+        let Err(step_resp) = try_cas_step(
+            &state,
+            1,
+            "ok-fn",
+            &unencodable.raw,
+            Some(&unencodable.entry),
+        ) else {
+            panic!("try_cas_step must return HTTP 500 on encode error");
+        };
+        assert_eq!(step_resp.status, 500);
+        assert!(
+            !step_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("retry-after")),
+            "500 internal_error must not carry Retry-After"
+        );
+        let body = String::from_utf8(step_resp.body).unwrap();
+        assert!(body.contains("error=internal_error"), "body={body}");
+    }
+
+    #[test]
+    fn pending_slot_with_existing_log_job_resolved_by_scale_delete_retire_and_status() {
+        // Sub-case A: scale-up tracks existing job and creates no second one.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let entry = seed_pending_slot_entry(&backing, 1, "fn-scale", 1, false);
+            let pre_job = precreate_slot_job(&state, &entry, 1, 0);
+            InProcessWorker::place_now(&log, pre_job);
+
+            let req = test_http_req(
+                "POST",
+                "/v1/internal/functions/scale",
+                None,
+                r#"{"tenant_id":1,"name":"fn-scale","revision":1,"desired_replicas":1,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#,
+            );
+            let resp = handle_internal_scale_function(&req, &state);
+            assert_eq!(resp.status, 200);
+            assert_eq!(live_fn_jobs(&log), vec![pre_job]);
+            let stored = state
+                .functions
+                .load_entry_fresh(1, "fn-scale")
+                .unwrap()
+                .unwrap()
+                .entry;
+            assert!(stored.revisions[&1].pending_slots.is_empty());
+            assert_eq!(stored.revisions[&1].replicas.len(), 1);
+            assert_eq!(stored.revisions[&1].replicas[0].job_id, pre_job);
+        }
+
+        // Sub-case B: delete terminates existing pending-slot job and removes entry.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let entry = seed_pending_slot_entry(&backing, 1, "fn-del", 1, false);
+            let pre_job = precreate_slot_job(&state, &entry, 1, 0);
+            InProcessWorker::place_now(&log, pre_job);
+
+            let req = test_http_req("DELETE", "/v1/functions/fn-del", None, "");
+            let resp = dispatch_functions(&req, AuthIdentity::Tenant(1), &state);
+            assert_eq!(resp.status, 200);
+            assert!(live_fn_jobs(&log).is_empty());
+            assert!(
+                state
+                    .functions
+                    .load_entry_fresh(1, "fn-del")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Sub-case C: retire of that revision terminates it and removes the revision.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let entry = seed_pending_slot_entry(&backing, 1, "fn-retire", 1, true);
+            let pre_job = precreate_slot_job(&state, &entry, 1, 0);
+            InProcessWorker::place_now(&log, pre_job);
+
+            let req = test_http_req("DELETE", "/v1/functions/fn-retire/revisions/1", None, "");
+            let resp = dispatch_functions(&req, AuthIdentity::Tenant(1), &state);
+            assert_eq!(resp.status, 200);
+            assert!(live_fn_jobs(&log).is_empty());
+            let stored = state
+                .functions
+                .load_entry_fresh(1, "fn-retire")
+                .unwrap()
+                .unwrap()
+                .entry;
+            assert!(!stored.revisions.contains_key(&1));
+        }
+
+        // Sub-case D: status path prune resolves it.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let entry = seed_pending_slot_entry(&backing, 1, "fn-status", 1, false);
+            assert!(state.functions.poll_now());
+            let pre_job = precreate_slot_job(&state, &entry, 1, 0);
+            InProcessWorker::place_now(&log, pre_job);
+
+            let req = test_http_req("GET", "/v1/functions/fn-status/status", None, "");
+            let resp = dispatch_functions(&req, AuthIdentity::Tenant(1), &state);
+            assert_eq!(resp.status, 200);
+            assert_eq!(live_fn_jobs(&log), vec![pre_job]);
+            let stored = state
+                .functions
+                .load_entry_fresh(1, "fn-status")
+                .unwrap()
+                .unwrap()
+                .entry;
+            assert!(stored.revisions[&1].pending_slots.is_empty());
+            assert_eq!(stored.revisions[&1].replicas.len(), 1);
+            assert_eq!(stored.revisions[&1].replicas[0].job_id, pre_job);
+        }
+    }
+
+    #[test]
+    fn pending_slot_without_log_job_resolved_by_scale_and_delete() {
+        // Sub-case A: scale-up creates and tracks the pending slot.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let _entry = seed_pending_slot_entry(&backing, 1, "fn-scale-new", 1, false);
+            assert!(live_fn_jobs(&log).is_empty());
+
+            let req = test_http_req(
+                "POST",
+                "/v1/internal/functions/scale",
+                None,
+                r#"{"tenant_id":1,"name":"fn-scale-new","revision":1,"desired_replicas":1,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#,
+            );
+            let resp = handle_internal_scale_function(&req, &state);
+            assert_eq!(resp.status, 200);
+            let live = live_fn_jobs(&log);
+            assert_eq!(live.len(), 1);
+            let stored = state
+                .functions
+                .load_entry_fresh(1, "fn-scale-new")
+                .unwrap()
+                .unwrap()
+                .entry;
+            assert!(stored.revisions[&1].pending_slots.is_empty());
+            assert_eq!(stored.revisions[&1].replicas.len(), 1);
+            assert_eq!(stored.revisions[&1].replicas[0].job_id, live[0]);
+        }
+
+        // Sub-case B: delete leaves no live job and removes the entry.
+        {
+            let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+                0,
+                rvisor_protocol::LeaderTerm(1),
+            ));
+            let _worker = InProcessWorker::start(log.clone(), true);
+            let backing = Arc::new(MemoryFunctionBacking::new());
+            let state = make_test_api_state(log.clone(), backing.clone());
+
+            let _entry = seed_pending_slot_entry(&backing, 1, "fn-del-new", 1, false);
+            assert!(live_fn_jobs(&log).is_empty());
+
+            let req = test_http_req("DELETE", "/v1/functions/fn-del-new", None, "");
+            let resp = dispatch_functions(&req, AuthIdentity::Tenant(1), &state);
+            assert_eq!(resp.status, 200);
+            assert!(live_fn_jobs(&log).is_empty());
+            assert!(
+                state
+                    .functions
+                    .load_entry_fresh(1, "fn-del-new")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_live_replica_terminated_on_next_mutation() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let worker = InProcessWorker::start(log.clone(), true);
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let state = make_test_api_state(log.clone(), backing.clone());
+
+        let mut entry = seed_pending_slot_entry(&backing, 1, "fn-stopping", 0, false);
+        let job_id = precreate_slot_job(&state, &entry, 1, 0);
+        InProcessWorker::place_now(&log, job_id);
+
+        // Replace entry with no pending slots and one live replica marked `stopping`
+        // (simulating a crash right after Step (a) of scale-down).
+        let raw_before = backing
+            .get(&function_store_key(1, "fn-stopping"))
+            .unwrap()
+            .unwrap();
+        let rev1 = entry.revisions.get_mut(&1).unwrap();
+        rev1.pending_slots.clear();
+        rev1.replicas.push(TrackedReplica {
+            job_id,
+            stopping: true,
+            terminate_delivered: false,
+        });
+        let encoded = encode_entry(&entry).unwrap();
+        backing
+            .cas(
+                &function_store_key(1, "fn-stopping"),
+                Some(&raw_before),
+                Some(&encoded),
+            )
+            .unwrap();
+
+        // Next mutation (PATCH) must resolve the undelivered stopping intent first.
+        let req = test_http_req(
+            "PATCH",
+            "/v1/functions/fn-stopping",
+            None,
+            r#"{"buffer_replicas":1}"#,
+        );
+        let resp = dispatch_functions(&req, AuthIdentity::Tenant(1), &state);
+        assert_eq!(resp.status, 200);
+        assert!(live_fn_jobs(&log).is_empty());
+        assert_eq!(*worker.terminates_received.lock().unwrap(), vec![job_id]);
+        let stored = state
+            .functions
+            .load_entry_fresh(1, "fn-stopping")
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert!(stored.revisions[&1].replicas.is_empty());
+        assert_eq!(stored.current.buffer_replicas, 1);
+    }
+
+    #[test]
+    fn interrupted_start_across_delete_and_recreate_never_attaches_or_leaks_old_job() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        // Backing wrapper for process A that pauses right before Step (c)'s CAS (the 2nd CAS
+        // on the key during scale-up: 1st is Step (a) recording pending_slots, then Step (b)
+        // creates the job on the log, then 2nd CAS is Step (c)).
+        struct PauseOnNthCas {
+            inner: Arc<MemoryFunctionBacking>,
+            target_cas: usize,
+            seen: AtomicUsize,
+            paused_tx: Mutex<Option<mpsc::Sender<()>>>,
+            resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl FunctionStoreBacking for PauseOnNthCas {
+            fn load_all(&self) -> Result<Vec<(String, Vec<u8>)>, FunctionBackingError> {
+                self.inner.load_all()
+            }
+
+            fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FunctionBackingError> {
+                self.inner.get(key)
+            }
+
+            fn cas(
+                &self,
+                key: &str,
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), FunctionBackingError> {
+                let n = self.seen.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == self.target_cas {
+                    if let Some(tx) = self.paused_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.resume_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                self.inner.cas(key, expected, new_value)
+            }
+        }
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), true);
+        let shared = Arc::new(MemoryFunctionBacking::new());
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        // CAS #1 = create on A, CAS #2 = Step (a) pending_slots on A, CAS #3 = Step (c) on A.
+        let backing_a = Arc::new(PauseOnNthCas {
+            inner: Arc::clone(&shared),
+            target_cas: 3,
+            seen: AtomicUsize::new(0),
+            paused_tx: Mutex::new(Some(paused_tx)),
+            resume_rx: Mutex::new(Some(resume_rx)),
+        });
+
+        let state_a = make_test_api_state(log.clone(), backing_a);
+        let state_b = make_test_api_state(log.clone(), shared.clone());
+
+        // Process A creates "collide" (generation = 1, slot_seed = seed_a).
+        let create_body = format!(
+            r#"{{"name":"collide","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":701,"min_replicas":0,"max_replicas":4}}"#
+        );
+        let resp = dispatch_functions(
+            &test_http_req("POST", "/v1/functions", None, &create_body),
+            AuthIdentity::Tenant(1),
+            &state_a,
+        );
+        assert_eq!(resp.status, 201);
+        let seed_a = state_a
+            .functions
+            .load_entry_fresh(1, "collide")
+            .unwrap()
+            .unwrap()
+            .entry
+            .slot_seed;
+
+        // Start scale-up on A; it will finish Step (a) and Step (b) and pause right before Step (c).
+        let state_a_thread = Arc::clone(&state_a);
+        let scale_a = thread::spawn(move || {
+            let req = test_http_req(
+                "POST",
+                "/v1/internal/functions/scale",
+                None,
+                r#"{"tenant_id":1,"name":"collide","revision":1,"desired_replicas":1,"sample":{"queued":1,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#,
+            );
+            handle_internal_scale_function(&req, &state_a_thread)
+        });
+        paused_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("process A reached Step (c) after Step (b)");
+
+        // Verify A's Step (b) created exactly one job on the log for the old entry.
+        let old_jobs = live_fn_jobs(&log);
+        assert_eq!(old_jobs.len(), 1);
+        let old_job = old_jobs[0];
+
+        // Process B deletes "collide" (which must resolve & terminate `old_job`) and recreates
+        // "collide" with the same name and the same generation (1) but a new slot_seed.
+        let del_resp = dispatch_functions(
+            &test_http_req("DELETE", "/v1/functions/collide", None, ""),
+            AuthIdentity::Tenant(1),
+            &state_b,
+        );
+        assert_eq!(del_resp.status, 200);
+        assert_eq!(log.query_job(old_job).state, JobState::Exited);
+
+        let recreate_resp = dispatch_functions(
+            &test_http_req("POST", "/v1/functions", None, &create_body),
+            AuthIdentity::Tenant(1),
+            &state_b,
+        );
+        assert_eq!(recreate_resp.status, 201);
+        let new_entry = state_b
+            .functions
+            .load_entry_fresh(1, "collide")
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(new_entry.generation, 1);
+        assert_ne!(new_entry.slot_seed, seed_a);
+
+        // Resume process A's continuation.
+        resume_tx.send(()).unwrap();
+        let a_resp = scale_a.join().unwrap();
+        assert_eq!(a_resp.status, 200);
+
+        // Old job must remain exited and NOT attached to the new entry; tracked replicas must
+        // match the live jobs on the log exactly.
+        assert_eq!(log.query_job(old_job).state, JobState::Exited);
+        let final_entry = state_b
+            .functions
+            .load_entry_fresh(1, "collide")
+            .unwrap()
+            .unwrap()
+            .entry;
+        assert_eq!(final_entry.slot_seed, new_entry.slot_seed);
+        assert!(final_entry.revisions[&1].pending_slots.is_empty());
+        let tracked: Vec<JobId> = final_entry.revisions[&1]
+            .replicas
+            .iter()
+            .map(|r| r.job_id)
+            .collect();
+        assert!(!tracked.contains(&old_job));
+        assert_eq!(tracked, live_fn_jobs(&log));
+        assert_eq!(tracked.len(), 1);
+    }
+
+    #[test]
+    fn background_poll_finishes_pending_slot_without_requests() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let _worker = InProcessWorker::start(log.clone(), true);
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let state = make_test_api_state(log.clone(), backing.clone());
+
+        let _entry = seed_pending_slot_entry(&backing, 1, "fn-bg-poll", 1, false);
+        assert!(live_fn_jobs(&log).is_empty());
+
+        state
+            .functions
+            .start_poll_loop(Some(Arc::downgrade(&state)), Duration::from_millis(20));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let loaded = state
+                .functions
+                .load_entry_fresh(1, "fn-bg-poll")
+                .unwrap()
+                .unwrap()
+                .entry;
+            let live = live_fn_jobs(&log);
+            if loaded.revisions[&1].pending_slots.is_empty()
+                && loaded.revisions[&1].replicas.len() == 1
+                && live == vec![loaded.revisions[&1].replicas[0].job_id]
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background poll did not resolve pending slot before deadline"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        state.functions.shutdown();
+    }
 }
